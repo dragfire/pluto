@@ -6,12 +6,10 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::registry::Registry;
+use crate::registry::{Named, Registry};
 
 #[async_trait]
-#[async_trait]
-pub trait Tool: Send + Sync {
-    fn name(&self) -> &'static str;
+pub trait Tool: Named + Send + Sync {
     fn schema(&self) -> serde_json::Value;
     async fn execute(&self, raw_args: &str) -> Result<String>;
 }
@@ -25,12 +23,14 @@ struct ReadFileArgs {
 
 pub struct ReadFileTool;
 
-#[async_trait]
-impl Tool for ReadFileTool {
+impl Named for ReadFileTool {
     fn name(&self) -> &'static str {
         "read_file"
     }
+}
 
+#[async_trait]
+impl Tool for ReadFileTool {
     fn schema(&self) -> serde_json::Value {
         let schema = schemars::schema_for!(ReadFileArgs);
         serde_json::to_value(&schema).unwrap()

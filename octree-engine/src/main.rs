@@ -8,15 +8,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use dotenvy::dotenv;
 use repomap::RepoMap;
 use tracing_subscriber::EnvFilter;
 
 use crate::agent::{Agent, AgentState};
-use crate::registry::Registry;
 use crate::store::{HistoryStore, Message, MockDb, Role};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    dotenv().ok();
     tracing_subscriber::fmt()
         .without_time()
         .with_env_filter(EnvFilter::from_default_env())
@@ -34,7 +35,7 @@ async fn main() -> Result<()> {
 
     let agent = Agent {
         history_store: db.clone(),
-        llm_providers: Registry::new(),
+        llm_providers: providers::default_registry(),
         active_provider_id: "google".to_string(),
         tools: tools::default_registry(),
     };

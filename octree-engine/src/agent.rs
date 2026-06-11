@@ -25,23 +25,19 @@ impl<H: HistoryStore> Agent<H> {
     pub async fn step_agent(&self, session_id: &str) -> Result<AgentState> {
         let history = self.history_store.load_history(session_id).await?;
         let current_state = self.history_store.get_state(session_id).await?;
-        
+
         let next_state = match current_state {
             AgentState::AwaitingUser => AgentState::AwaitingUser,
             AgentState::Thinking => {
                 tracing::debug!("State: Thinking...");
-
-                let mock_response = if history.len() < 3 {
-                    LlmResponse::ToolCall {
-                        name: "read_file".to_string(),
-                        args: r#"{ "absolute_path": "octree-engine/Cargo.toml" }"#.to_string(),
-                    }
-                } else {
-                    LlmResponse::Text("I have analyzed the RepoMap.".to_string())
-                };
-
-                match mock_response {
+                let provider = self
+                    .llm_providers
+                    .get(&self.active_provider_id)
+                    .expect("Active provider not found in registry");
+                let response = provider.send_messages(&history).await?;
+                match response {
                     LlmResponse::Text(text) => {
+                        tracing::info!(response = %text, "LLM Response");
                         let msg = Message {
                             role: Role::Assistant,
                             content: text,

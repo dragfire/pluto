@@ -1,6 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub trait Named {
+    fn name(&self) -> &'static str;
+}
+
 pub struct Registry<T: ?Sized> {
     items: HashMap<String, Arc<T>>,
 }
@@ -18,5 +22,12 @@ impl<T: ?Sized> Registry<T> {
 
     pub fn get(&self, key: &str) -> Option<Arc<T>> {
         self.items.get(key).cloned()
+    }
+}
+
+impl<T: Named + ?Sized> Registry<T> {
+    pub fn add(&mut self, item: Arc<T>) {
+        let name = item.name();
+        self.register(name, item);
     }
 }
