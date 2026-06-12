@@ -14,6 +14,9 @@
 - [x] `pluto-cli` REPL with `rustyline` and `termimad` rendering
 - [x] `max_iterations` guard in the agent loop
 - [x] Rename project from `octree` to `pluto`
+- [x] Serde derives on all domain types (`AgentState`, `ToolCall`, `Message`, `Role`)
+- [x] `ListDirTool` for directory inspection
+- [x] Agent autonomous sandbox security audit & canonicalize patch
 
 ## In Progress
 
@@ -21,7 +24,6 @@
 
 ## Up Next
 
-- [ ] Serde derives on all domain types (`AgentState`, `ToolCall`, `Message`, `Role`)
 - [ ] `AgentEvent` enum and `tokio::sync::broadcast` event bus
 - [ ] `SqliteStore` — replace `MockDb` with `sqlx` + SQLite persistence
 - [ ] Background orchestration — `Agent::spawn_background_worker()`

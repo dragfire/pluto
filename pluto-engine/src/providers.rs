@@ -260,15 +260,34 @@ pub async fn select_best_free_model(client: &reqwest::Client) -> Result<String> 
         .await
         .context("Failed to parse model list")?;
 
-    let best = response["data"]
+    use rand::prelude::IndexedRandom;
+
+    let all_models = response["data"]
         .as_array()
-        .context("Unexpected model list format")?
+        .context("Unexpected model list format")?;
+
+    let mut valid_models: Vec<_> = all_models
         .iter()
         .filter(|m| {
             m["pricing"]["prompt"].as_str() == Some("0")
                 && m["pricing"]["completion"].as_str() == Some("0")
+                && m["context_length"].as_u64().unwrap_or(0) >= 32000
         })
-        .max_by_key(|m| m["context_length"].as_u64().unwrap_or(0))
+        .collect();
+
+    // Fallback to all free models if none meet the context length
+    if valid_models.is_empty() {
+        valid_models = all_models
+            .iter()
+            .filter(|m| {
+                m["pricing"]["prompt"].as_str() == Some("0")
+                    && m["pricing"]["completion"].as_str() == Some("0")
+            })
+            .collect();
+    }
+
+    let best = valid_models
+        .choose(&mut rand::rng())
         .and_then(|m| m["id"].as_str())
         .context("No free models found on OpenRouter")?
         .to_string();

@@ -59,6 +59,23 @@ All tools are defined in `pluto-engine/src/tools.rs` and registered via `build_r
 
 ---
 
+## `list_dir`
+
+**Description:** Lists the contents of a directory.
+
+**Arguments:**
+
+| Field | Type | Description |
+|---|---|---|
+| `absolute_path` | `string` | Absolute path to the directory. Resolved and sandboxed through `ExecutionContext`. |
+
+**Behavior:**
+- The path is resolved relative to the workspace root via `ExecutionContext::resolve_sandboxed()`.
+- If the resolved path falls outside the workspace root, the tool returns a permission-denied error.
+- Returns a sorted list of entries prefixed with `[DIR]`, `[FILE]`, or `[LNK]`.
+
+---
+
 ## `ExecutionContext`
 
 Not a tool itself, but a shared context passed to every tool's `execute()` method.
@@ -69,6 +86,9 @@ Not a tool itself, but a shared context passed to every tool's `execute()` metho
 
 **`resolve_sandboxed(raw: &str) -> Result<PathBuf>`:**
 - If `raw` is absolute, uses it as-is; if relative, joins it with `workspace_root`.
+- Uses semantic path canonicalization (`fs::canonicalize`) to definitively resolve symlinks, `.`, and `..` components.
+- If a file doesn't exist yet, it gracefully attempts to canonicalize its parent directory instead.
+- Includes a strict security guard that violently rejects unresolved `..` components to prevent directory traversal bypasses.
 - Validates that the final resolved path starts with `workspace_root`.
 - Returns `Err` with a permission-denied message if the path escapes the workspace.
 
