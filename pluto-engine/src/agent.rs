@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
 use crate::providers::{LlmProviderRegistry, LlmResponse, ToolCall};
 use crate::store::{HistoryStore, Message, Role};
 use crate::tools::{ExecutionContext, ToolRegistry};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentState {
     AwaitingUser,
     Thinking,
