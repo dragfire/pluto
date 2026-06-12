@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod config;
 mod providers;
 mod registry;
 mod store;
@@ -29,18 +30,22 @@ async fn main() -> Result<()> {
     let llm_context = assembler.assemble();
     let session_id = "session_123";
 
+    // Load config
+    let config = config::EngineConfig::load("../octree.toml")
+        .or_else(|_| config::EngineConfig::load("octree.toml"))?;
+
     let db = Arc::new(MockDb {
         messages: Mutex::new(Vec::new()),
         states: Mutex::new(HashMap::new()),
     });
 
-    let llm_providers = providers::default_registry().await?;
-    let tools = tools::default_registry();
+    let llm_providers = providers::build_registry(&config.providers).await?;
+    let tools = tools::build_registry(&config.tools);
 
     let agent = Agent {
         history_store: db.clone(),
         llm_providers,
-        active_provider_id: "openrouter".to_string(),
+        active_provider_id: config.agent.active_provider.clone(),
         tools,
     };
 

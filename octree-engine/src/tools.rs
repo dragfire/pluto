@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::config::ToolsConfig;
 use crate::registry::{Named, Registry};
 
 #[async_trait]
@@ -64,8 +65,15 @@ impl Tool for ReadFileTool {
     }
 }
 
-pub fn default_registry() -> ToolRegistry {
+pub fn build_registry(config: &ToolsConfig) -> ToolRegistry {
     let mut reg: ToolRegistry = Registry::new();
-    reg.register("read_file", Arc::new(ReadFileTool));
+    
+    for tool_name in &config.enabled {
+        match tool_name.as_str() {
+            "read_file" => reg.add(Arc::new(ReadFileTool)),
+            _ => tracing::warn!("Unknown tool requested in config: {}", tool_name),
+        }
+    }
+    
     reg
 }
