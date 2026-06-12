@@ -35,8 +35,8 @@ async fn main() -> Result<()> {
 
     let agent = Agent {
         history_store: db.clone(),
-        llm_providers: providers::default_registry(),
-        active_provider_id: "google".to_string(),
+        llm_providers: providers::default_registry().await?,
+        active_provider_id: "openrouter".to_string(),
         tools: tools::default_registry(),
     };
 
@@ -50,6 +50,15 @@ async fn main() -> Result<()> {
                 "You are an expert engineer. Here is the repository map:\n{}",
                 llm_context
             ),
+        },
+    )
+    .await?;
+    db.save_message(
+        session_id,
+        Message {
+            role: Role::User,
+            content: "Analyze the repository map and summarize what this codebase does."
+                .to_string(),
         },
     )
     .await?;
