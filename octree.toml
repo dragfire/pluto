@@ -8,4 +8,4 @@ model = "auto" # Set to a specific model ID or "auto" for best free model
 model = "gemini-2.0-flash"
 
 [tools]
-enabled = ["read_file"]
+enabled = ["read_file", "write_file", "bash"]

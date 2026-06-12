@@ -6,26 +6,30 @@ pub trait Named {
 }
 
 pub struct Registry<T: ?Sized> {
-    items: HashMap<String, Arc<T>>,
+    map: HashMap<String, Arc<T>>,
 }
 
 impl<T: ?Sized> Registry<T> {
     pub fn new() -> Self {
         Self {
-            items: HashMap::new(),
+            map: HashMap::new(),
         }
     }
 
     pub fn register(&mut self, key: impl Into<String>, item: Arc<T>) {
-        self.items.insert(key.into(), item);
+        self.map.insert(key.into(), item);
     }
 
     pub fn get(&self, key: &str) -> Option<Arc<T>> {
-        self.items.get(key).cloned()
+        self.map.get(key).cloned()
     }
 
     pub fn items(&self) -> impl Iterator<Item = (&String, &Arc<T>)> {
-        self.items.iter()
+        self.map.iter()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Arc<T>> {
+        self.map.values()
     }
 }
 

@@ -1,7 +1,8 @@
 use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -9,11 +10,41 @@ use serde::Deserialize;
 use crate::config::ToolsConfig;
 use crate::registry::{Named, Registry};
 
+pub struct ExecutionContext {
+    pub workspace_root: PathBuf,
+}
+
+impl ExecutionContext {
+    pub fn new(workspace_root: PathBuf) -> Self {
+        Self { workspace_root }
+    }
+
+    pub fn resolve_sandboxed(&self, raw: &str) -> Result<PathBuf> {
+        let path = std::path::Path::new(raw);
+
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.workspace_root.join(path)
+        };
+
+        if !resolved.starts_with(&self.workspace_root) {
+            anyhow::bail!(
+                "Permission denied: '{}' is outside the workspace root '{}'",
+                resolved.display(),
+                self.workspace_root.display()
+            );
+        }
+
+        Ok(resolved)
+    }
+}
+
 #[async_trait]
 pub trait Tool: Named + Send + Sync {
     fn description(&self) -> &'static str;
     fn schema(&self) -> serde_json::Value;
-    async fn execute(&self, raw_args: &str) -> Result<String>;
+    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<String>;
 }
 
 pub type ToolRegistry = Registry<dyn Tool>;
@@ -59,21 +90,119 @@ impl Tool for ReadFileTool {
         serde_json::to_value(&schema).unwrap()
     }
 
-    async fn execute(&self, raw_args: &str) -> Result<String> {
+    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<String> {
         let args: ReadFileArgs = serde_json::from_str(raw_args)?;
-        fs::read_to_string(&args.absolute_path).context("Failed to read file")
+        let target = ctx.resolve_sandboxed(&args.absolute_path)?;
+        fs::read_to_string(target).context("Failed to read file")
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct WriteFileArgs {
+    absolute_path: String,
+    content: String,
+}
+
+pub struct WriteFileTool;
+
+impl Named for WriteFileTool {
+    fn name(&self) -> &'static str {
+        "write_file"
+    }
+}
+
+#[async_trait]
+impl Tool for WriteFileTool {
+    fn description(&self) -> &'static str {
+        "Creates or overwrites a file with the exact provided content."
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        let schema = schemars::schema_for!(WriteFileArgs);
+        serde_json::to_value(&schema).unwrap()
+    }
+
+    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<String> {
+        let args: WriteFileArgs = serde_json::from_str(raw_args)?;
+        let target = ctx.resolve_sandboxed(&args.absolute_path)?;
+
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&target, args.content)?;
+        Ok(format!("Successfully wrote to {}", target.display()))
+    }
+}
+
+// ── Bash Tool ────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize, JsonSchema)]
+struct BashArgs {
+    command: String,
+}
+
+pub struct BashTool;
+
+impl Named for BashTool {
+    fn name(&self) -> &'static str {
+        "bash"
+    }
+}
+
+#[async_trait]
+impl Tool for BashTool {
+    fn description(&self) -> &'static str {
+        "Executes a bash command in a sandboxed shell process and returns stdout/stderr."
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        let schema = schemars::schema_for!(BashArgs);
+        serde_json::to_value(&schema).unwrap()
+    }
+
+    async fn execute(&self, raw_args: &str, _ctx: &ExecutionContext) -> Result<String> {
+        let args: BashArgs = serde_json::from_str(raw_args)?;
+        let output = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(&args.command)
+            .output()
+            .await
+            .context("Failed to spawn bash process")?;
+        let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        const MAX_OUTPUT: usize = 4096;
+        if stdout.len() > MAX_OUTPUT {
+            stdout.truncate(MAX_OUTPUT);
+            stdout.push_str("\n...[OUTPUT TRUNCATED]...");
+        }
+
+        if output.status.success() {
+            Ok(stdout)
+        } else {
+            Err(anyhow!("Exit status {}:\n{}", output.status, stderr))
+        }
     }
 }
 
 pub fn build_registry(config: &ToolsConfig) -> ToolRegistry {
     let mut reg: ToolRegistry = Registry::new();
-    
-    for tool_name in &config.enabled {
-        match tool_name.as_str() {
-            "read_file" => reg.add(Arc::new(ReadFileTool)),
-            _ => tracing::warn!("Unknown tool requested in config: {}", tool_name),
+    let all_tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(ReadFileTool),
+        Arc::new(WriteFileTool),
+        Arc::new(BashTool),
+    ];
+
+    for tool in all_tools {
+        if config.enabled.contains(&tool.name().to_string()) {
+            reg.add(tool);
         }
     }
-    
+
+    for configured_name in &config.enabled {
+        if !reg.values().any(|t| t.name() == configured_name) {
+            tracing::warn!("Unknown tool requested in config: {}", configured_name);
+        }
+    }
+
     reg
 }

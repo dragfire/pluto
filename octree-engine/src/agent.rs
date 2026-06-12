@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use crate::providers::{LlmProviderRegistry, LlmResponse, ToolCall};
 use crate::store::{HistoryStore, Message, Role};
-use crate::tools::ToolRegistry;
+use crate::tools::{ExecutionContext, ToolRegistry};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentState {
@@ -19,6 +19,7 @@ pub struct Agent<H: HistoryStore> {
     pub llm_providers: LlmProviderRegistry,
     pub active_provider_id: String,
     pub tools: ToolRegistry,
+    pub execution_context: ExecutionContext,
 }
 
 impl<H: HistoryStore> Agent<H> {
@@ -65,7 +66,7 @@ impl<H: HistoryStore> Agent<H> {
                     let id = call.id.clone();
                     async move {
                         let result = match tool {
-                            Some(t) => match t.execute(&args).await {
+                            Some(t) => match t.execute(&args, &self.execution_context).await {
                                 Ok(output) => output,
                                 Err(e) => format!("Tool Error: {}", e),
                             },
@@ -117,14 +118,26 @@ impl<H: HistoryStore> Agent<H> {
     pub async fn run_loop(&self, session_id: &str) -> Result<()> {
         tracing::info!("--- BOOTING THE AGENT LOOP ---");
 
+        const MAX_ITERATIONS: usize = 10;
+        let mut iterations = 0;
+
         loop {
+            if iterations >= MAX_ITERATIONS {
+                tracing::warn!("Agent hit max iterations limit ({})", MAX_ITERATIONS);
+                break;
+            }
             let state = self.step_agent(session_id).await?;
-            if state == AgentState::Finished {
+            iterations += 1;
+            if state == AgentState::Finished || state == AgentState::AwaitingUser {
                 break;
             }
         }
 
-        tracing::info!("--- ENGINE SHUT DOWN ---");
+        tracing::info!(
+            "--- ENGINE SHUT DOWN (iterations: {}/{}) ---",
+            iterations,
+            MAX_ITERATIONS
+        );
 
         Ok(())
     }
