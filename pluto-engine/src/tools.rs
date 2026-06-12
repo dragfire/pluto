@@ -51,6 +51,14 @@ impl ExecutionContext {
                         )
                     })?;
                 let canonical_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                
+                if canonical_parent.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)) {
+                    anyhow::bail!(
+                        "Permission denied: '{}' contains unresolved relative components",
+                        candidate.display()
+                    );
+                }
+
                 canonical_parent.join(
                     candidate
                         .file_name()
@@ -314,4 +322,120 @@ pub fn build_registry(config: &ToolsConfig) -> ToolRegistry {
     }
 
     reg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use tempfile::TempDir;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
+    fn setup_sandbox() -> (TempDir, ExecutionContext) {
+        let temp_dir = TempDir::new().unwrap();
+        let ctx = ExecutionContext::new(temp_dir.path().to_path_buf());
+        (temp_dir, ctx)
+    }
+
+    #[test]
+    fn test_normal_relative_path() {
+        let (dir, ctx) = setup_sandbox();
+        let file_path = dir.path().join("test.txt");
+        File::create(&file_path).unwrap();
+
+        let resolved = ctx.resolve_sandboxed("test.txt").unwrap();
+        assert_eq!(resolved, fs::canonicalize(file_path).unwrap());
+    }
+
+    #[test]
+    fn test_absolute_path_inside() {
+        let (dir, ctx) = setup_sandbox();
+        let file_path = dir.path().join("test.txt");
+        File::create(&file_path).unwrap();
+
+        let resolved = ctx.resolve_sandboxed(file_path.to_str().unwrap()).unwrap();
+        assert_eq!(resolved, fs::canonicalize(file_path).unwrap());
+    }
+
+    #[test]
+    fn test_absolute_path_outside() {
+        let (_dir, ctx) = setup_sandbox();
+        let res = ctx.resolve_sandboxed("/etc/passwd");
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_llm_relative_slash_hallucination_fails_securely() {
+        let (dir, ctx) = setup_sandbox();
+        let file_path = dir.path().join("test.txt");
+        File::create(&file_path).unwrap();
+
+        // LLM hallucinates an absolute slash to a workspace file.
+        // Without the hack, this should fail because "/test.txt" is outside the workspace.
+        let res = ctx.resolve_sandboxed("/test.txt");
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_llm_absolute_slash_hallucination_non_existent() {
+        let (_dir, ctx) = setup_sandbox();
+        let res = ctx.resolve_sandboxed("/non_existent_file.txt");
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_path_traversal_safe() {
+        let (dir, ctx) = setup_sandbox();
+        let sub_dir = dir.path().join("subdir");
+        fs::create_dir(&sub_dir).unwrap();
+        let file_path = dir.path().join("test.txt");
+        File::create(&file_path).unwrap();
+
+        let resolved = ctx.resolve_sandboxed("subdir/../test.txt").unwrap();
+        assert_eq!(resolved, fs::canonicalize(file_path).unwrap());
+    }
+
+    #[test]
+    fn test_path_traversal_escape() {
+        let (dir, ctx) = setup_sandbox();
+        let sub_dir = dir.path().join("subdir");
+        fs::create_dir(&sub_dir).unwrap();
+
+        let res = ctx.resolve_sandboxed("subdir/../../../etc/passwd");
+        println!("RES: {:?}", res);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_symlink_escape() {
+        let (dir, ctx) = setup_sandbox();
+        let link_path = dir.path().join("evil_link");
+        symlink("/etc/passwd", &link_path).unwrap();
+
+        let res = ctx.resolve_sandboxed("evil_link");
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_uncreated_file_fallback() {
+        let (dir, ctx) = setup_sandbox();
+        let sub_dir = dir.path().join("subdir");
+        fs::create_dir(&sub_dir).unwrap();
+
+        let resolved = ctx.resolve_sandboxed("subdir/new_file.txt").unwrap();
+        let expected = fs::canonicalize(&sub_dir).unwrap().join("new_file.txt");
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn test_uncreated_file_with_traversal_escape() {
+        let (dir, ctx) = setup_sandbox();
+        let sub_dir = dir.path().join("subdir");
+        fs::create_dir(&sub_dir).unwrap();
+
+        let res = ctx.resolve_sandboxed("subdir/../../../new_file.txt");
+        assert!(res.is_err());
+    }
 }
