@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::providers::{LlmProviderRegistry, LlmResponse};
+use crate::providers::{LlmProviderRegistry, LlmResponse, ToolCall};
 use crate::store::{HistoryStore, Message, Role};
 use crate::tools::ToolRegistry;
 
@@ -10,7 +10,7 @@ use crate::tools::ToolRegistry;
 pub enum AgentState {
     AwaitingUser,
     Thinking,
-    ExecutingTool { name: String, args: String },
+    ExecutingTool { calls: Vec<ToolCall> },
     Finished,
 }
 
@@ -34,53 +34,74 @@ impl<H: HistoryStore> Agent<H> {
                     .llm_providers
                     .get(&self.active_provider_id)
                     .expect("Active provider not found in registry");
-                let response = provider.send_messages(&history).await?;
+                let tool_schemas = self.tools.schemas();
+                let response = provider.send_messages(&history, &tool_schemas).await?;
                 match response {
                     LlmResponse::Text(text) => {
                         tracing::info!(response = %text, "LLM Response");
                         let msg = Message {
                             role: Role::Assistant,
                             content: text,
+                            tool_call_id: None,
                         };
                         self.history_store.save_message(session_id, msg).await?;
                         AgentState::Finished
                     }
-                    LlmResponse::ToolCall { name, args } => {
-                        tracing::info!(tool = %name, args = %args, "Agent Tool Request");
-                        AgentState::ExecutingTool { name, args }
+                    LlmResponse::ToolCalls(calls) => {
+                        for call in &calls {
+                            tracing::info!(tool = %call.name, args = %call.args, "Agent Tool Request");
+                        }
+                        AgentState::ExecutingTool { calls }
                     }
                 }
             }
-            AgentState::ExecutingTool { name, args } => {
-                tracing::debug!(tool = %name, args = %args, "State: Executing Tool...");
+            AgentState::ExecutingTool { calls } => {
+                tracing::debug!(count = calls.len(), "State: Executing Tools...");
 
-                let tool_result = match self.tools.get(&name) {
-                    Some(tool) => match tool.execute(&args).await {
-                        Ok(output) => output,
-                        Err(e) => format!("Tool Error: {}", e),
-                    },
-                    None => format!("Error: Unknown tool '{}'", name),
-                };
+                let futures = calls.iter().map(|call| {
+                    let tool = self.tools.get(&call.name);
+                    let name = call.name.clone();
+                    let args = call.args.clone();
+                    let id = call.id.clone();
+                    async move {
+                        let result = match tool {
+                            Some(t) => match t.execute(&args).await {
+                                Ok(output) => output,
+                                Err(e) => format!("Tool Error: {}", e),
+                            },
+                            None => format!("Error: Unknown tool '{}'", name),
+                        };
+                        (id, name, result)
+                    }
+                });
 
-                let lines: Vec<&str> = tool_result.lines().collect();
-                if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
-                    tracing::debug!(
-                        first_line = first,
-                        last_line = last,
-                        total_lines = lines.len(),
-                        "Tool Result Preview"
-                    );
+                let results = futures::future::join_all(futures).await;
+
+                for (id, name, result) in results {
+                    let lines: Vec<&str> = result.lines().collect();
+                    if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
+                        tracing::debug!(
+                            tool = %name,
+                            first_line = first,
+                            last_line = last,
+                            total_lines = lines.len(),
+                            "Tool Result Preview"
+                        );
+                    } else {
+                        tracing::debug!(tool = %name, "Tool returned empty result");
+                    }
+
+                    self.history_store
+                        .save_message(
+                            session_id,
+                            Message {
+                                role: Role::Tool,
+                                content: result,
+                                tool_call_id: Some(id),
+                            },
+                        )
+                        .await?;
                 }
-
-                self.history_store
-                    .save_message(
-                        session_id,
-                        Message {
-                            role: Role::Tool,
-                            content: format!("Tool Result: {}", tool_result),
-                        },
-                    )
-                    .await?;
 
                 AgentState::Thinking
             }

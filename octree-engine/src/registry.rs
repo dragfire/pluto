@@ -23,6 +23,10 @@ impl<T: ?Sized> Registry<T> {
     pub fn get(&self, key: &str) -> Option<Arc<T>> {
         self.items.get(key).cloned()
     }
+
+    pub fn items(&self) -> impl Iterator<Item = (&String, &Arc<T>)> {
+        self.items.iter()
+    }
 }
 
 impl<T: Named + ?Sized> Registry<T> {

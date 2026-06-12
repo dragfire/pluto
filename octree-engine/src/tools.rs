@@ -10,11 +10,29 @@ use crate::registry::{Named, Registry};
 
 #[async_trait]
 pub trait Tool: Named + Send + Sync {
+    fn description(&self) -> &'static str;
     fn schema(&self) -> serde_json::Value;
     async fn execute(&self, raw_args: &str) -> Result<String>;
 }
 
 pub type ToolRegistry = Registry<dyn Tool>;
+
+impl ToolRegistry {
+    pub fn schemas(&self) -> Vec<serde_json::Value> {
+        self.items()
+            .map(|(_, tool)| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name(),
+                        "description": tool.description(),
+                        "parameters": tool.schema(),
+                    }
+                })
+            })
+            .collect()
+    }
+}
 
 #[derive(Deserialize, JsonSchema)]
 struct ReadFileArgs {
@@ -31,6 +49,10 @@ impl Named for ReadFileTool {
 
 #[async_trait]
 impl Tool for ReadFileTool {
+    fn description(&self) -> &'static str {
+        "Reads the exact contents of a file from the local filesystem."
+    }
+
     fn schema(&self) -> serde_json::Value {
         let schema = schemars::schema_for!(ReadFileArgs);
         serde_json::to_value(&schema).unwrap()

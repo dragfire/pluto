@@ -18,6 +18,7 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub content: String,
+    pub tool_call_id: Option<String>,
 }
 
 #[async_trait]

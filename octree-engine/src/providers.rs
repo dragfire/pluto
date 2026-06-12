@@ -2,92 +2,69 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use serde::Deserialize;
 
-use crate::registry::Registry;
+use crate::registry::{Named, Registry};
 use crate::store::{Message, Role};
+
+// ── Public domain types ───────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: String,
+}
 
 pub enum LlmResponse {
     Text(String),
-    ToolCall { name: String, args: String },
+    ToolCalls(Vec<ToolCall>),
 }
 
+// ── Trait ─────────────────────────────────────────────────────────────────────
+
 #[async_trait]
-pub trait LlmProvider: Send + Sync {
-    async fn send_messages(&self, history: &[Message]) -> Result<LlmResponse>;
+pub trait LlmProvider: Named + Send + Sync {
+    async fn send_messages(
+        &self,
+        history: &[Message],
+        tools: &[serde_json::Value],
+    ) -> Result<LlmResponse>;
 }
 
 pub type LlmProviderRegistry = Registry<dyn LlmProvider>;
 
-pub struct GoogleProvider {
-    pub client: reqwest::Client,
-    pub model: String,
-    pub api_key: String,
+// ── OpenRouter response schema (private parsing types) ────────────────────────
+
+#[derive(Deserialize)]
+struct OpenRouterResponse {
+    choices: Vec<OaChoice>,
 }
 
-impl GoogleProvider {
-    pub fn new(model: impl Into<String>, api_key: impl Into<String>) -> Self {
-        return GoogleProvider {
-            client: reqwest::Client::new(),
-            model: model.into(),
-            api_key: api_key.into(),
-        };
-    }
+#[derive(Deserialize)]
+struct OaChoice {
+    message: OaMessage,
 }
 
-#[async_trait]
-impl LlmProvider for GoogleProvider {
-    async fn send_messages(&self, history: &[Message]) -> Result<LlmResponse> {
-        let mut contents = Vec::new();
-        for msg in history {
-            let role_str = match msg.role {
-                Role::User | Role::System => "user",
-                Role::Assistant | Role::Tool => "model",
-            };
-            contents.push(serde_json::json!({
-                "role": role_str,
-                "parts": [{ "text": msg.content}]
-            }));
-        }
-
-        let payload = serde_json::json!({
-            "contents": contents,
-        });
-
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-            self.model, self.api_key
-        );
-
-        tracing::debug!("Sending request to Gemini...");
-
-        let response = self.client.post(&url).json(&payload).send().await;
-        match response {
-            Ok(res) => {
-                let json_body: serde_json::Value = res
-                    .json()
-                    .await
-                    .context("Failed to parse Gemini JSON response")?;
-                if let Some(error) = json_body.get("error") {
-                    let code = error["code"].as_u64().unwrap_or(0);
-                    let message = error["message"].as_str().unwrap_or("Unknown error");
-                    tracing::error!(code = code, message = message, "Gemini API error");
-                    anyhow::bail!("Gemini API error {}: {}", code, message);
-                }
-                tracing::debug!(body = %json_body, "Raw Gemini response");
-
-                let response_text = json_body["candidates"][0]["content"]["parts"][0]["text"]
-                    .as_str()
-                    .unwrap_or("Error: Gemini returned empty or unexpected format");
-
-                Ok(LlmResponse::Text(response_text.to_string()))
-            }
-            Err(e) => {
-                tracing::error!(error =? e, "Failed to hit Gemini API");
-                Err(e).context("Network error hitting Gemini AOI")
-            }
-        }
-    }
+#[derive(Deserialize)]
+struct OaMessage {
+    content: Option<String>,
+    tool_calls: Option<Vec<OaToolCall>>,
 }
+
+#[derive(Deserialize)]
+struct OaToolCall {
+    id: String,
+    function: OaFunction,
+}
+
+#[derive(Deserialize)]
+struct OaFunction {
+    name: String,
+    arguments: String,
+}
+
+// ── OpenRouter provider ───────────────────────────────────────────────────────
 
 pub struct OpenRouterProvider {
     pub client: reqwest::Client,
@@ -95,9 +72,19 @@ pub struct OpenRouterProvider {
     pub api_key: String,
 }
 
+impl Named for OpenRouterProvider {
+    fn name(&self) -> &'static str {
+        "openrouter"
+    }
+}
+
 #[async_trait]
 impl LlmProvider for OpenRouterProvider {
-    async fn send_messages(&self, history: &[Message]) -> Result<LlmResponse> {
+    async fn send_messages(
+        &self,
+        history: &[Message],
+        tools: &[serde_json::Value],
+    ) -> Result<LlmResponse> {
         let messages: Vec<serde_json::Value> = history
             .iter()
             .map(|msg| {
@@ -105,16 +92,28 @@ impl LlmProvider for OpenRouterProvider {
                     Role::System => "system",
                     Role::User => "user",
                     Role::Assistant => "assistant",
-                    Role::Tool => "user", // Tool results go back as user turn
+                    Role::Tool => "tool",
                 };
-                serde_json::json!({ "role": role, "content": msg.content })
+                let mut json = serde_json::json!({ "role": role, "content": msg.content });
+                if let Some(id) = &msg.tool_call_id {
+                    json["tool_call_id"] = serde_json::json!(id);
+                }
+                json
             })
             .collect();
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "model": self.model,
             "messages": messages,
         });
+
+        // Only send tools if there are any — some models reject an empty array
+        if !tools.is_empty() {
+            payload["tools"] = serde_json::json!(tools);
+            payload["tool_choice"] = serde_json::json!("auto");
+        }
+
+        tracing::debug!("Sending request to OpenRouter...");
 
         let response = self
             .client
@@ -125,39 +124,130 @@ impl LlmProvider for OpenRouterProvider {
             .await
             .context("Network error hitting OpenRouter")?;
 
-        let json: serde_json::Value = response
-            .json()
-            .await
-            .context("Failed to parse OpenRouter response")?;
+        // Check HTTP error codes before parsing body
+        let status = response.status();
+        let body = response.text().await.context("Failed to read response body")?;
 
-        tracing::debug!(body = %json, "Raw OpenRouter response");
-
-        if let Some(error) = json.get("error") {
-            anyhow::bail!(
-                "OpenRouter error: {}",
-                error["message"].as_str().unwrap_or("unknown")
-            );
+        if !status.is_success() {
+            tracing::error!(status = %status, body = %body, "OpenRouter API error");
+            anyhow::bail!("OpenRouter API error {}: {}", status, body);
         }
 
-        let text = json["choices"][0]["message"]["content"]
+        tracing::debug!(body = %body, "Raw OpenRouter response");
+
+        let parsed: OpenRouterResponse = serde_json::from_str(&body)
+            .context("Failed to deserialize OpenRouter response")?;
+
+        let message = &parsed
+            .choices
+            .into_iter()
+            .next()
+            .context("OpenRouter returned empty choices")?
+            .message;
+
+        // Tool calls take priority over text
+        if let Some(raw_calls) = &message.tool_calls {
+            let calls: Vec<ToolCall> = raw_calls
+                .iter()
+                .map(|c| ToolCall {
+                    id: c.id.clone(),
+                    name: c.function.name.clone(),
+                    args: c.function.arguments.clone(),
+                })
+                .collect();
+
+            if !calls.is_empty() {
+                tracing::debug!(count = calls.len(), "LLM requested tool calls");
+                return Ok(LlmResponse::ToolCalls(calls));
+            }
+        }
+
+        let text = message
+            .content
+            .clone()
+            .context("LLM returned neither text nor tool calls")?;
+
+        Ok(LlmResponse::Text(text))
+    }
+}
+
+// ── Google provider (raw Gemini — kept for reference) ─────────────────────────
+
+pub struct GoogleProvider {
+    pub client: reqwest::Client,
+    pub model: String,
+    pub api_key: String,
+}
+
+impl Named for GoogleProvider {
+    fn name(&self) -> &'static str {
+        "google"
+    }
+}
+
+#[async_trait]
+impl LlmProvider for GoogleProvider {
+    async fn send_messages(
+        &self,
+        history: &[Message],
+        _tools: &[serde_json::Value],
+    ) -> Result<LlmResponse> {
+        let contents: Vec<serde_json::Value> = history
+            .iter()
+            .map(|msg| {
+                let role = match msg.role {
+                    Role::User | Role::System => "user",
+                    Role::Assistant | Role::Tool => "model",
+                };
+                let mut json = serde_json::json!({
+                    "role": role,
+                    "parts": [{ "text": msg.content }]
+                });
+                if let Some(id) = &msg.tool_call_id {
+                    json["tool_call_id"] = serde_json::json!(id);
+                }
+                json
+            })
+            .collect();
+
+        let payload = serde_json::json!({ "contents": contents });
+
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+            self.model, self.api_key
+        );
+
+        tracing::debug!("Sending request to Gemini...");
+
+        let response = self
+            .client
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .context("Network error hitting Gemini API")?;
+
+        let status = response.status();
+        let body = response.text().await.context("Failed to read Gemini response body")?;
+
+        if !status.is_success() {
+            tracing::error!(status = %status, body = %body, "Gemini API error");
+            anyhow::bail!("Gemini API error {}: {}", status, body);
+        }
+
+        let json: serde_json::Value =
+            serde_json::from_str(&body).context("Failed to parse Gemini response")?;
+
+        let text = json["candidates"][0]["content"]["parts"][0]["text"]
             .as_str()
-            .unwrap_or("Error: unexpected response format")
+            .context("Unexpected Gemini response shape")?
             .to_string();
 
         Ok(LlmResponse::Text(text))
     }
 }
 
-// pub fn default_registry() -> LlmProviderRegistry {
-//     let mut registry: LlmProviderRegistry = LlmProviderRegistry::new();
-//     let api_key = std::env::var("GEMINI_API_KEY").expect("Missing GEMINI_API_KEY");
-//     registry.register(
-//         "google",
-//         Arc::new(GoogleProvider::new("gemini-2.0-flash", api_key)),
-//     );
-//     registry
-// }
-//
+// ── Registry factory ──────────────────────────────────────────────────────────
 
 pub async fn select_best_free_model(client: &reqwest::Client) -> Result<String> {
     let response: serde_json::Value = client
@@ -174,14 +264,10 @@ pub async fn select_best_free_model(client: &reqwest::Client) -> Result<String> 
         .context("Unexpected model list format")?
         .iter()
         .filter(|m| {
-            // Filter for truly free models
             m["pricing"]["prompt"].as_str() == Some("0")
                 && m["pricing"]["completion"].as_str() == Some("0")
         })
-        .max_by_key(|m| {
-            // Pick the one with the largest context window
-            m["context_length"].as_u64().unwrap_or(0)
-        })
+        .max_by_key(|m| m["context_length"].as_u64().unwrap_or(0))
         .and_then(|m| m["id"].as_str())
         .context("No free models found on OpenRouter")?
         .to_string();
@@ -192,16 +278,13 @@ pub async fn select_best_free_model(client: &reqwest::Client) -> Result<String> 
 
 pub async fn default_registry() -> Result<LlmProviderRegistry> {
     let mut registry: LlmProviderRegistry = Registry::new();
-    let api_key = std::env::var("OPENROUTER_API_KEY").expect("Missing OPENROUTER_API_KEY");
+    let api_key = std::env::var("OPENROUTER_API_KEY").context("Missing OPENROUTER_API_KEY")?;
     let client = reqwest::Client::new();
     let model = select_best_free_model(&client).await?;
-    registry.register(
-        "openrouter",
-        Arc::new(OpenRouterProvider {
-            client: reqwest::Client::new(),
-            model,
-            api_key,
-        }),
-    );
+    registry.add(Arc::new(OpenRouterProvider {
+        client,
+        model,
+        api_key,
+    }));
     Ok(registry)
 }

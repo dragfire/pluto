@@ -1,8 +1,8 @@
 pub mod agent;
-pub mod providers;
-pub mod registry;
-pub mod store;
-pub mod tools;
+mod providers;
+mod registry;
+mod store;
+mod tools;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -27,20 +27,22 @@ async fn main() -> Result<()> {
 
     tracing::info!("Assembling the context map. Please wait...");
     let llm_context = assembler.assemble();
+    let session_id = "session_123";
 
     let db = Arc::new(MockDb {
-        messages: Mutex::new(vec![]),
+        messages: Mutex::new(Vec::new()),
         states: Mutex::new(HashMap::new()),
     });
 
+    let llm_providers = providers::default_registry().await?;
+    let tools = tools::default_registry();
+
     let agent = Agent {
         history_store: db.clone(),
-        llm_providers: providers::default_registry().await?,
+        llm_providers,
         active_provider_id: "openrouter".to_string(),
-        tools: tools::default_registry(),
+        tools,
     };
-
-    let session_id = "session_1";
 
     db.save_message(
         session_id,
@@ -50,15 +52,21 @@ async fn main() -> Result<()> {
                 "You are an expert engineer. Here is the repository map:\n{}",
                 llm_context
             ),
+            tool_call_id: None,
         },
     )
     .await?;
+
+    let prompt =  "I see from the repository map that we have a function called `default_registry` in
+  `providers.rs`. Please use your tools to read that file and tell me exactly which provider it registers by
+  default."
+                .to_string();
     db.save_message(
         session_id,
         Message {
             role: Role::User,
-            content: "Analyze the repository map and summarize what this codebase does."
-                .to_string(),
+            content: prompt,
+            tool_call_id: None,
         },
     )
     .await?;
