@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
@@ -17,36 +17,64 @@ pub struct ExecutionContext {
 
 impl ExecutionContext {
     pub fn new(workspace_root: PathBuf) -> Self {
+        // Canonicalize eagerly so the root itself is a clean absolute path.
+        // If the path doesn't exist yet, fall back to the original.
+        let workspace_root = std::fs::canonicalize(&workspace_root)
+            .unwrap_or(workspace_root);
         Self { workspace_root }
     }
 
     pub fn resolve_sandboxed(&self, raw: &str) -> Result<PathBuf> {
-        let mut path = Path::new(raw);
+        let raw_path = PathBuf::from(raw);
 
-        // If it's absolute but doesn't start with the workspace root, the LLM
-        // likely hallucinated a project-relative path with a leading slash.
-        // Strip the OS root prefix to treat it as relative.
-        if path.is_absolute() && !path.starts_with(&self.workspace_root) {
-            if let Ok(stripped) = path.strip_prefix("/") {
-                path = stripped;
-            }
-        }
-
-        let resolved = if path.is_absolute() {
-            path.to_path_buf()
+        // Build the candidate: absolute as-is, relative joined to workspace.
+        let candidate = if raw_path.is_absolute() {
+            raw_path
         } else {
-            self.workspace_root.join(path)
+            self.workspace_root.join(raw_path)
         };
 
-        if !resolved.starts_with(&self.workspace_root) {
+        // Canonicalize to resolve `..`, `.`, and symlinks.
+        // If the file doesn't exist yet (e.g. write_file target),
+        // canonicalize the parent directory and re-append the file name.
+        let canonical = match std::fs::canonicalize(&candidate) {
+            Ok(p) => p,
+            Err(_) => {
+                // File/dir may not exist yet — canonicalize what we can.
+                let parent = candidate
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Permission denied: '{}' has no parent directory",
+                            candidate.display()
+                        )
+                    })?;
+                let canonical_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                canonical_parent.join(
+                    candidate
+                        .file_name()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Permission denied: '{}' has no file name component",
+                                candidate.display()
+                            )
+                        })?,
+                )
+            }
+        };
+
+        // Final check: the canonical path must be inside the workspace root.
+        if !canonical.starts_with(&self.workspace_root) {
             anyhow::bail!(
-                "Permission denied: '{}' is outside the workspace root '{}'",
-                resolved.display(),
+                "Permission denied: '{}' resolves to '{}' which is outside the workspace root '{}'",
+                raw,
+                canonical.display(),
                 self.workspace_root.display()
             );
         }
 
-        Ok(resolved)
+        Ok(canonical)
     }
 }
 
