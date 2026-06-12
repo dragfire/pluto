@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
@@ -20,7 +20,16 @@ impl ExecutionContext {
     }
 
     pub fn resolve_sandboxed(&self, raw: &str) -> Result<PathBuf> {
-        let path = std::path::Path::new(raw);
+        let mut path = Path::new(raw);
+
+        // If it's absolute but doesn't start with the workspace root, the LLM
+        // likely hallucinated a project-relative path with a leading slash.
+        // Strip the OS root prefix to treat it as relative.
+        if path.is_absolute() && !path.starts_with(&self.workspace_root) {
+            if let Ok(stripped) = path.strip_prefix("/") {
+                path = stripped;
+            }
+        }
 
         let resolved = if path.is_absolute() {
             path.to_path_buf()
@@ -172,7 +181,11 @@ impl Tool for BashTool {
         let stderr = String::from_utf8_lossy(&output.stderr);
         const MAX_OUTPUT: usize = 4096;
         if stdout.len() > MAX_OUTPUT {
-            stdout.truncate(MAX_OUTPUT);
+            let mut end = MAX_OUTPUT;
+            while !stdout.is_char_boundary(end) && end > 0 {
+                end -= 1;
+            }
+            stdout.truncate(end);
             stdout.push_str("\n...[OUTPUT TRUNCATED]...");
         }
 

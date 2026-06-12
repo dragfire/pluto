@@ -15,12 +15,31 @@ use pluto_engine::providers;
 use pluto_engine::store::{HistoryStore, Message, MockDb, Role};
 use pluto_engine::tools::{self, ExecutionContext};
 
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::Layer;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenv().ok();
-    tracing_subscriber::fmt()
+
+    let file_appender = tracing_appender::rolling::never(".", "pluto.log");
+    let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
+
+    let file_layer = tracing_subscriber::fmt::layer()
+        .with_writer(non_blocking)
+        .with_ansi(false);
+
+    let stderr_layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
         .without_time()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_filter(EnvFilter::from_default_env());
+
+    tracing_subscriber::registry()
+        .with(file_layer.with_filter(tracing_subscriber::EnvFilter::new(
+            "pluto_engine=debug,pluto_cli=debug",
+        )))
+        .with(stderr_layer)
         .init();
 
     let assembler = RepoMap::new(".");
