@@ -1,12 +1,12 @@
 [package]
-name = "octree-cli"
+name = "pluto-cli"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 anyhow = "1.0.102"
 dotenvy = "0.15.7"
-octree-engine = { version = "0.1.0", path = "../octree-engine" }
+pluto-engine = { version = "0.1.0", path = "../pluto-engine" }
 repomap = { version = "0.1.0", path = "../repomap" }
 rustyline = "18.0.0"
 termimad = "0.34.1"

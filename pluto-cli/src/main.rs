@@ -9,11 +9,11 @@ use repomap::RepoMap;
 use termimad::print_text;
 use tracing_subscriber::EnvFilter;
 
-use octree_engine::agent::{Agent, AgentState};
-use octree_engine::config::EngineConfig;
-use octree_engine::providers;
-use octree_engine::store::{HistoryStore, Message, MockDb, Role};
-use octree_engine::tools::{self, ExecutionContext};
+use pluto_engine::agent::{Agent, AgentState};
+use pluto_engine::config::EngineConfig;
+use pluto_engine::providers;
+use pluto_engine::store::{HistoryStore, Message, MockDb, Role};
+use pluto_engine::tools::{self, ExecutionContext};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -31,7 +31,7 @@ async fn main() -> Result<()> {
 
     // Load config
     let config =
-        EngineConfig::load("octree.toml").or_else(|_| EngineConfig::load("../octree.toml"))?;
+        EngineConfig::load("pluto.toml").or_else(|_| EngineConfig::load("../pluto.toml"))?;
 
     let db = Arc::new(MockDb {
         messages: Mutex::new(Vec::new()),

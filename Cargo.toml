@@ -2,6 +2,6 @@
 resolver = "3"
 members = [
 	"repomap",
-	"octree-engine",
-	"octree-cli"
+	"pluto-engine",
+	"pluto-cli"
 ]
