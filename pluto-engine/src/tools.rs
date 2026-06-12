@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::config::ToolsConfig;
+use crate::providers::ToolCall;
 use crate::registry::{Named, Registry};
 
 pub struct ExecutionContext {
@@ -72,6 +73,16 @@ impl ToolRegistry {
                 })
             })
             .collect()
+    }
+
+    pub async fn execute_call(&self, call: &ToolCall, ctx: &ExecutionContext) -> String {
+        match self.get(&call.name) {
+            Some(tool) => match tool.execute(&call.args, ctx).await {
+                Ok(output) => output,
+                Err(e) => format!("Tool Error: {}", e),
+            },
+            None => format!("Error: Unknown tool '{}'", call.name),
+        }
     }
 }
 
@@ -197,12 +208,69 @@ impl Tool for BashTool {
     }
 }
 
+// ── ListDir Tool ─────────────────────────────────────────────────────────────
+
+#[derive(Deserialize, JsonSchema)]
+struct ListDirArgs {
+    absolute_path: String,
+}
+
+pub struct ListDirTool;
+
+impl Named for ListDirTool {
+    fn name(&self) -> &'static str {
+        "list_dir"
+    }
+}
+
+#[async_trait]
+impl Tool for ListDirTool {
+    fn description(&self) -> &'static str {
+        "Lists the contents of a directory."
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        let schema = schemars::schema_for!(ListDirArgs);
+        serde_json::to_value(&schema).unwrap()
+    }
+
+    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<String> {
+        let args: ListDirArgs = serde_json::from_str(raw_args)?;
+        let target = ctx.resolve_sandboxed(&args.absolute_path)?;
+
+        let mut entries = fs::read_dir(&target)
+            .with_context(|| format!("Failed to read directory {}", target.display()))?
+            .peekable();
+
+        if entries.peek().is_none() {
+            return Ok(format!("Directory '{}' is empty.", target.display()));
+        }
+
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let prefix = if file_type.is_dir() {
+                "[DIR] "
+            } else if file_type.is_symlink() {
+                "[LNK] "
+            } else {
+                "[FILE] "
+            };
+            names.push(format!("{}{}", prefix, entry.file_name().to_string_lossy()));
+        }
+        names.sort();
+        Ok(names.join("\n"))
+    }
+}
+
 pub fn build_registry(config: &ToolsConfig) -> ToolRegistry {
     let mut reg: ToolRegistry = Registry::new();
     let all_tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(ReadFileTool),
         Arc::new(WriteFileTool),
         Arc::new(BashTool),
+        Arc::new(ListDirTool),
     ];
 
     for tool in all_tools {

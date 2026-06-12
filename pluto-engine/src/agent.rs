@@ -59,38 +59,14 @@ impl<H: HistoryStore> Agent<H> {
             AgentState::ExecutingTool { calls } => {
                 tracing::debug!(count = calls.len(), "State: Executing Tools...");
 
-                let futures = calls.iter().map(|call| {
-                    let tool = self.tools.get(&call.name);
-                    let name = call.name.clone();
-                    let args = call.args.clone();
-                    let id = call.id.clone();
-                    async move {
-                        let result = match tool {
-                            Some(t) => match t.execute(&args, &self.execution_context).await {
-                                Ok(output) => output,
-                                Err(e) => format!("Tool Error: {}", e),
-                            },
-                            None => format!("Error: Unknown tool '{}'", name),
-                        };
-                        (id, name, result)
-                    }
+                let futures = calls.iter().map(|call| async move {
+                    let result = self.tools.execute_call(call, &self.execution_context).await;
+                    (call, result)
                 });
-
                 let results = futures::future::join_all(futures).await;
 
-                for (id, name, result) in results {
-                    let lines: Vec<&str> = result.lines().collect();
-                    if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
-                        tracing::debug!(
-                            tool = %name,
-                            first_line = first,
-                            last_line = last,
-                            total_lines = lines.len(),
-                            "Tool Result Preview"
-                        );
-                    } else {
-                        tracing::debug!(tool = %name, "Tool returned empty result");
-                    }
+                for (call, result) in results {
+                    log_tool_preview(&call.name, &result);
 
                     self.history_store
                         .save_message(
@@ -98,7 +74,7 @@ impl<H: HistoryStore> Agent<H> {
                             Message {
                                 role: Role::Tool,
                                 content: result,
-                                tool_call_id: Some(id),
+                                tool_call_id: Some(call.id.clone()),
                             },
                         )
                         .await?;
@@ -118,7 +94,7 @@ impl<H: HistoryStore> Agent<H> {
     pub async fn run_loop(&self, session_id: &str) -> Result<()> {
         tracing::info!("--- BOOTING THE AGENT LOOP ---");
 
-        const MAX_ITERATIONS: usize = 10;
+        const MAX_ITERATIONS: usize = 80;
         let mut iterations = 0;
 
         loop {
@@ -140,5 +116,20 @@ impl<H: HistoryStore> Agent<H> {
         );
 
         Ok(())
+    }
+}
+
+fn log_tool_preview(name: &str, output: &str) {
+    let lines: Vec<&str> = output.lines().collect();
+    if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
+        tracing::debug!(
+            tool = name,
+            first_line = first,
+            last_line = last,
+            total_lines = lines.len(),
+            "Tool Result Preview"
+        );
+    } else {
+        tracing::debug!(tool = name, "Tool returned empty result");
     }
 }
