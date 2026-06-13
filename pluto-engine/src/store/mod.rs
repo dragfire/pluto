@@ -1,3 +1,7 @@
+pub mod sqlite;
+pub use sqlite::SqliteStore;
+use sqlx::prelude::FromRow;
+
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -15,8 +19,9 @@ pub enum Role {
     Tool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Message {
+    #[sqlx(json)]
     pub role: Role,
     pub content: String,
     pub tool_call_id: Option<String>,

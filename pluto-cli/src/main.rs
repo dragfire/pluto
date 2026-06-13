@@ -1,7 +1,6 @@
-use std::collections::HashMap;
 use std::env;
 use std::io::{Write, stdout};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Result;
 use dotenvy::dotenv;
@@ -12,12 +11,12 @@ use tracing_subscriber::EnvFilter;
 use pluto_engine::agent::{Agent, AgentState};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::providers;
-use pluto_engine::store::{HistoryStore, Message, MockDb, Role};
+use pluto_engine::store::{HistoryStore, Message, Role, SqliteStore};
 use pluto_engine::tools::{self, ExecutionContext};
 
+use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::Layer;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -52,10 +51,9 @@ async fn main() -> Result<()> {
     let config =
         EngineConfig::load("pluto.toml").or_else(|_| EngineConfig::load("../pluto.toml"))?;
 
-    let db = Arc::new(MockDb {
-        messages: Mutex::new(Vec::new()),
-        states: Mutex::new(HashMap::new()),
-    });
+    let db_path = env::current_dir()?.join("pluto.db");
+
+    let db = Arc::new(SqliteStore::connect(db_path.to_str().unwrap()).await?);
 
     let llm_providers = providers::build_registry(&config.providers).await?;
     let tools_reg = tools::build_registry(&config.tools);
