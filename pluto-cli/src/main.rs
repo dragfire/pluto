@@ -1,11 +1,13 @@
-use std::env;
 use std::io::{Write, stdout};
+use std::path::Path;
 use std::sync::Arc;
+use std::{env, fs};
 
 use anyhow::Result;
 use dotenvy::dotenv;
 use repomap::RepoMap;
 use termimad::print_text;
+use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
 use pluto_engine::agent::{Agent, AgentState};
@@ -18,12 +20,11 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    dotenv().ok();
-
-    let file_appender = tracing_appender::rolling::never(".", "pluto.log");
-    let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
+fn init_tracing(logs_dir: impl AsRef<Path>) -> WorkerGuard {
+    let logs_dir_path = logs_dir.as_ref();
+    fs::create_dir_all(logs_dir_path).expect("Failed to create log directory");
+    let file_appender = tracing_appender::rolling::never(logs_dir_path, "pluto.log");
+    let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
     let file_layer = tracing_subscriber::fmt::layer()
         .with_writer(non_blocking)
@@ -36,17 +37,41 @@ async fn main() -> Result<()> {
 
     tracing_subscriber::registry()
         .with(file_layer.with_filter(tracing_subscriber::EnvFilter::new(
-            "pluto_engine=debug,pluto_cli=debug",
+            "repomap=debug,pluto_engine=debug,pluto_cli=debug",
         )))
         .with(stderr_layer)
         .init();
+    guard
+}
 
-    let assembler = RepoMap::new(".");
-
+async fn add_repomap(db: Arc<dyn HistoryStore>, session_id: &str) -> Result<()> {
     tracing::info!("Assembling the context map. Please wait...");
-    let llm_context = assembler.assemble();
-    let session_id = "cli_session_1";
 
+    let llm_context = RepoMap::new(".").assemble();
+
+    db.save_message(
+        session_id,
+        Message {
+            role: Role::System,
+            content: format!(
+                "You are an expert software engineer. Here is the repository map:\n{}",
+                llm_context
+            ),
+            tool_call_id: None,
+        },
+    )
+    .await?;
+
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    dotenv().ok();
+    let project_dirs = directories::ProjectDirs::from("", "", "pluto")
+        .expect("Failed to determine application directories");
+    let data_dir = project_dirs.data_dir();
+    let _guard = init_tracing(&data_dir.join("logs"));
     // Load config
     let config =
         EngineConfig::load("pluto.toml").or_else(|_| EngineConfig::load("../pluto.toml"))?;
@@ -66,21 +91,10 @@ async fn main() -> Result<()> {
         execution_context: ExecutionContext::new(env::current_dir()?),
     };
 
-    db.save_message(
-        session_id,
-        Message {
-            role: Role::System,
-            content: format!(
-                "You are an expert software engineer. Here is the repository map:\n{}",
-                llm_context
-            ),
-            tool_call_id: None,
-        },
-    )
-    .await?;
-
+    let session_id = "cli_session_1";
+    add_repomap(db.clone(), session_id).await?;
     let mut rl = rustyline::DefaultEditor::new()?;
-    println!("🐙 Octree Agent CLI");
+    println!("🐙 Pluto");
     println!("Type 'exit' to quit.");
 
     loop {

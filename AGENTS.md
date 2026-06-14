@@ -15,3 +15,9 @@
 - NEVER write documentation/diagrams to `.md` files unless explicitly asked. Show it directly in the terminal first.
 - For project implementation code, provide only a clean, high-level structural skeleton for me to fill out. Do not provide exhaustive implementation details or extra help unless explicitly asked.
 - For educational, conceptual, or documentation queries, provide full, working code examples to clearly illustrate the concept.
+
+## Implementation Plans
+When drafting an implementation plan, you must:
+1. Define concrete data models (e.g., exact `serde` structs for API payloads) rather than vague concepts.
+2. Define explicit edge-case and state-machine transitions (e.g., `StopReason`).
+3. Provide a safe, step-by-step migration sequence (e.g., building parallel methods instead of immediately gutting existing ones).

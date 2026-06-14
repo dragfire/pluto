@@ -32,7 +32,7 @@
 
 ## Future Ideas
 
-- [ ] `RepoMapTool` — make repo map an on-demand tool instead of static system prompt
+- [ ] `RepoMapTool` — make repo map an on-demand tool instead of static system prompt. Should be able to query a directory and produce map of that directory (agent scoped). Limit token budget (12... more files of exceeded limit). Plan what happens when directory map exceeds token budget.
 - [ ] `pluto-cli` polish — `.pluto_history` file, graceful Ctrl+C, error recovery
 - [ ] Tool permission profiles in config (safe / standard / full)
 - [ ] Web UI frontend consuming the `pluto-server` SSE stream
