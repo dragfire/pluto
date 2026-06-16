@@ -1,9 +1,11 @@
+use std::io::Write;
 use std::sync::Arc;
 
 use anyhow::Result;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
-use crate::providers::{LlmProviderRegistry, LlmResponse, ToolCall};
+use crate::providers::{LlmProviderRegistry, LlmResponse, StreamEvent, ToolCall};
 use crate::store::{HistoryStore, Message, Role};
 use crate::tools::{ExecutionContext, ToolRegistry};
 
@@ -37,25 +39,43 @@ impl<H: HistoryStore> Agent<H> {
                     .get(&self.active_provider_id)
                     .expect("Active provider not found in registry");
                 let tool_schemas = self.tools.schemas();
-                let response = provider.send_messages(&history, &tool_schemas).await?;
-                match response {
-                    LlmResponse::Text(text) => {
-                        tracing::info!(response = %text, "LLM Response");
-                        let msg = Message {
-                            role: Role::Assistant,
-                            content: text,
-                            tool_call_id: None,
-                        };
-                        self.history_store.save_message(session_id, msg).await?;
-                        AgentState::Finished
-                    }
-                    LlmResponse::ToolCalls(calls) => {
-                        for call in &calls {
-                            tracing::info!(tool = %call.name, args = %call.args, "Agent Tool Request");
-                        }
-                        AgentState::ExecutingTool { calls }
+
+                let mut events_stream = provider.stream(&history, &tool_schemas).await?;
+
+                while let Some(stream_event) = events_stream.next().await {
+                    match stream_event {
+                        Ok(event) => match event {
+                            StreamEvent::TextChunk(text) => {
+                                print!("{}", text);
+                                std::io::stdout().flush().ok();
+                            }
+                            _ => {}
+                        },
+                        Err(e) => {}
                     }
                 }
+
+                AgentState::Finished
+
+                // let response = provider.send_messages(&history, &tool_schemas).await?;
+                // match response {
+                //     LlmResponse::Text(text) => {
+                //         tracing::info!(response = %text, "LLM Response");
+                //         let msg = Message {
+                //             role: Role::Assistant,
+                //             content: text,
+                //             tool_call_id: None,
+                //         };
+                //         self.history_store.save_message(session_id, msg).await?;
+                //         AgentState::Finished
+                //     }
+                //     LlmResponse::ToolCalls(calls) => {
+                //         for call in &calls {
+                //             tracing::info!(tool = %call.name, args = %call.args, "Agent Tool Request");
+                //         }
+                //         AgentState::ExecutingTool { calls }
+                //     }
+                // }
             }
             AgentState::ExecutingTool { calls } => {
                 tracing::debug!(count = calls.len(), "State: Executing Tools...");

@@ -1,9 +1,12 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
-use crate::providers::{LlmProvider, LlmResponse};
+use crate::providers::{LlmProvider, LlmResponse, TokenStream};
 use crate::registry::Named;
 use crate::store::{Message, Role};
+use crate::tools::Tool;
 
 pub struct GoogleProvider {
     pub client: reqwest::Client,
@@ -60,7 +63,10 @@ impl LlmProvider for GoogleProvider {
             .context("Network error hitting Gemini API")?;
 
         let status = response.status();
-        let body = response.text().await.context("Failed to read Gemini response body")?;
+        let body = response
+            .text()
+            .await
+            .context("Failed to read Gemini response body")?;
 
         if !status.is_success() {
             tracing::error!(status = %status, body = %body, "Gemini API error");
@@ -76,5 +82,13 @@ impl LlmProvider for GoogleProvider {
             .to_string();
 
         Ok(LlmResponse::Text(text))
+    }
+
+    async fn stream(
+        &self,
+        _history: &[Message],
+        _tools: &[serde_json::Value],
+    ) -> Result<TokenStream> {
+        unimplemented!();
     }
 }

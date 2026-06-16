@@ -1,10 +1,13 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde::Deserialize;
 
-use crate::providers::{LlmProvider, LlmResponse, ToolCall};
+use crate::providers::{LlmProvider, LlmResponse, StopReason, StreamEvent, TokenStream, ToolCall};
 use crate::registry::Named;
 use crate::store::{Message, Role};
+use crate::tools::Tool;
+use std::sync::Arc;
 
 #[derive(Deserialize)]
 struct OpenRouterResponse {
@@ -34,11 +37,63 @@ struct OaFunction {
     arguments: String,
 }
 
+// ---------- Stream Types ---------
+#[derive(Deserialize, Debug)]
+pub struct StreamChunk {
+    pub id: String,
+    pub object: String,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ChunkChoice>,
+    pub usage: Option<ChunkUsage>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct ChunkChoice {
+    pub index: u32,
+    pub delta: ChunkDelta,
+    pub finish_reason: Option<String>,
+    pub native_finish_reason: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct ChunkDelta {
+    pub role: Option<String>,
+    pub content: Option<String>,
+    pub reasoning: Option<String>,
+    pub tool_calls: Option<Vec<ChunkToolCall>>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct ChunkToolCall {
+    pub index: u32,
+
+    pub id: Option<String>,
+    pub call_type: Option<String>,
+    pub function: Option<ChunkFunction>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct ChunkFunction {
+    pub name: Option<String>,
+
+    pub arguments: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct ChunkUsage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
+}
+
 pub struct OpenRouterProvider {
     pub client: reqwest::Client,
     pub model: String,
     pub api_key: String,
 }
+
+impl OpenRouterProvider {}
 
 impl Named for OpenRouterProvider {
     fn name(&self) -> &'static str {
@@ -92,7 +147,10 @@ impl LlmProvider for OpenRouterProvider {
             .context("Network error hitting OpenRouter")?;
 
         let status = response.status();
-        let body = response.text().await.context("Failed to read response body")?;
+        let body = response
+            .text()
+            .await
+            .context("Failed to read response body")?;
 
         if !status.is_success() {
             tracing::error!(status = %status, body = %body, "OpenRouter API error");
@@ -101,8 +159,8 @@ impl LlmProvider for OpenRouterProvider {
 
         tracing::debug!("Received OpenRouter response ({} bytes)", body.len());
 
-        let parsed: OpenRouterResponse = serde_json::from_str(&body)
-            .context("Failed to deserialize OpenRouter response")?;
+        let parsed: OpenRouterResponse =
+            serde_json::from_str(&body).context("Failed to deserialize OpenRouter response")?;
 
         let message = &parsed
             .choices
@@ -133,5 +191,197 @@ impl LlmProvider for OpenRouterProvider {
             .context("LLM returned neither text nor tool calls")?;
 
         Ok(LlmResponse::Text(text))
+    }
+
+    async fn stream(
+        &self,
+        history: &[Message],
+        tools: &[serde_json::Value],
+    ) -> Result<TokenStream> {
+        let messages: Vec<serde_json::Value> = history
+            .iter()
+            .map(|msg| {
+                let role = match msg.role {
+                    Role::System => "system",
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                    Role::Tool => "tool",
+                };
+                let mut json = serde_json::json!({ "role": role, "content": msg.content });
+                if let Some(id) = &msg.tool_call_id {
+                    json["tool_call_id"] = serde_json::json!(id);
+                }
+                json
+            })
+            .collect();
+
+        let mut payload = serde_json::json!({
+            "model": self.model,
+            "messages": messages,
+            "stream": true
+        });
+
+        if !tools.is_empty() {
+            payload["tools"] = serde_json::json!(tools);
+            payload["tool_choice"] = serde_json::json!("auto");
+        }
+
+        tracing::debug!("Sending request to OpenRouter...");
+
+        let response = self
+            .client
+            .post("https://openrouter.ai/api/v1/chat/completions")
+            .bearer_auth(&self.api_key)
+            .json(&payload)
+            .send()
+            .await
+            .context("Network error hitting OpenRouter")?;
+
+        let status = response.status();
+
+        if !status.is_success() {
+            anyhow::bail!("OpenRouter API error {}", status);
+        }
+        let stream = async_stream::stream! {
+                    let mut bytes_stream = response.bytes_stream();
+                    let mut buffer: Vec<u8> = Vec::new();
+                    while let Some(chunk_res) = bytes_stream.next().await {
+        let chunk  = chunk_res.unwrap();
+         buffer.extend_from_slice(&chunk);
+                        while let Some(event) = parse_chunk(&mut buffer) {
+                            let is_done = matches!(event, StreamEvent::Done { .. });
+                            yield Ok(event);
+                            if is_done {
+                                break;
+                            }
+                        }
+                    }
+
+                    yield Ok(StreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: None,
+                    });
+                };
+
+        Ok(Box::pin(stream))
+    }
+}
+
+fn parse_chunk(buffer: &mut Vec<u8>) -> Option<StreamEvent> {
+    while let Some(index) = buffer.windows(2).position(|w| w == b"\n\n") {
+        let event_bytes: Vec<u8> = buffer.drain(..=index + 1).collect();
+        if let Ok(text) = String::from_utf8(event_bytes) {
+            let clean_text = text.trim();
+
+            if let Some(json_str) = clean_text.strip_prefix("data: ") {
+                if json_str == "[DONE]" {
+                    return Some(StreamEvent::Done {
+                        stop_reason: StopReason::EndTurn,
+                        usage: None,
+                    });
+                }
+                if json_str.starts_with(":") {
+                    continue;
+                }
+                match serde_json::from_str::<StreamChunk>(json_str) {
+                    Ok(stream_chunk) => {
+                        let choice = stream_chunk.choices.first().unwrap();
+                        // Process text chunk
+                        if let Some(content) = choice.delta.content.as_ref() {
+                            return Some(StreamEvent::TextChunk(content.to_string()));
+                        }
+                        // Process tool calls
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, payload = %json_str, "Failed to parse SSE chunk");
+                        return Some(StreamEvent::Error(e.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+
+    use dotenvy::dotenv;
+
+    use super::*;
+
+    const MOCK_STREAM: &str = r#"
+: OPENROUTER PROCESSING
+
+data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}
+
+: OPENROUTER PROCESSING
+
+data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-4o","choices":[{"index":0,"delta":{"content":" world"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"loc"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ation\":\"SF\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-123","object":"chat.completion.chunk","created":1694268190,"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":9,"completion_tokens":12,"total_tokens":21}}
+
+data: [DONE]
+"#;
+
+    #[tokio::test]
+    async fn test_stream() {
+        dotenv().ok();
+        let provider = OpenRouterProvider {
+            client: reqwest::Client::new(),
+            model: "openrouter/owl-alpha".to_string(),
+            api_key: env::var("OPENROUTER_API_KEY").unwrap(),
+        };
+        let history = vec![Message {
+            role: Role::User,
+            content: "Hey, How is it going? read any 1 file in pluto-engine!".to_string(),
+            tool_call_id: None,
+        }];
+        let tools = vec![serde_json::Value::Null];
+
+        let lines = MOCK_STREAM.lines();
+
+        for line in lines {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            // 1. Ignore Heartbeats
+            if line.starts_with(':') {
+                println!("Ignored heartbeat");
+                continue;
+            }
+
+            // 2. Handle [DONE]
+            if line == "data: [DONE]" {
+                println!("Stream finished gracefully");
+                break;
+            }
+
+            // 3. Strip the "data: " prefix and parse the JSON
+            if let Some(json_str) = line.strip_prefix("data: ") {
+                let chunk: StreamChunk = serde_json::from_str(json_str).unwrap();
+
+                // Your logic here!
+                println!("Successfully parsed chunk ID: {:#?}", chunk);
+            }
+        }
+
+        match provider.stream(&history, &tools).await {
+            Ok(event) => {}
+            Err(e) => {
+                eprintln!("Error: {:?}", e);
+            }
+        }
     }
 }

@@ -1,15 +1,53 @@
 pub mod google;
 pub mod openrouter;
 
+use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::Stream;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ProvidersConfig;
 use crate::registry::{Named, Registry};
 use crate::store::Message;
+use crate::tools::Tool;
+
+// --------- Streaming ------------
+#[derive(Debug)]
+pub enum StreamEvent {
+    // A chunk of text content
+    TextChunk(String),
+
+    // A chunk of Reasoning (CoT) text
+    ReasoningChunk(String),
+
+    ToolCalls(Vec<ToolCall>),
+
+    // Terminal event: stream is complete
+    Done {
+        stop_reason: StopReason,
+        usage: Option<TokenUsage>,
+    },
+
+    // An error occurred mid-stream
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum StopReason {
+    EndTurn,
+    MaxTokens,
+    ToolCalls,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenUsage {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -23,13 +61,20 @@ pub enum LlmResponse {
     ToolCalls(Vec<ToolCall>),
 }
 
+type TokenStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>>>>;
+
 #[async_trait]
 pub trait LlmProvider: Named + Send + Sync {
+    // Non-streaming
     async fn send_messages(
         &self,
         history: &[Message],
         tools: &[serde_json::Value],
     ) -> Result<LlmResponse>;
+
+    // Returns a streaming response
+    async fn stream(&self, history: &[Message], tools: &[serde_json::Value])
+    -> Result<TokenStream>;
 }
 
 pub type LlmProviderRegistry = Registry<dyn LlmProvider>;

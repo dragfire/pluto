@@ -30,13 +30,31 @@ impl Tool for BashTool {
         serde_json::to_value(&schema).unwrap()
     }
 
-    async fn execute(&self, raw_args: &str, _ctx: &ExecutionContext) -> Result<String> {
+    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<String> {
         let args: BashArgs = serde_json::from_str(raw_args)?;
-        let output = tokio::process::Command::new("sh")
+
+        // Layer 1: Command Blacklist
+        let dangerous_commands = ["sudo ", "su ", "mkfs", "passwd", "rm -rf /", "chown -R"];
+        for bad_cmd in dangerous_commands.iter() {
+            if args.command.contains(bad_cmd) {
+                return Err(anyhow::anyhow!("Security Error: Command containing '{}' is blacklisted.", bad_cmd));
+            }
+        }
+
+        // Layer 2: Confinement & Env Stripping
+        let output_future = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(&args.command)
-            .output()
+            .current_dir(&ctx.workspace_root)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", std::env::var("HOME").unwrap_or_default())
+            .output();
+
+        // Layer 3: Execution Timeout
+        let output = tokio::time::timeout(std::time::Duration::from_secs(15), output_future)
             .await
+            .context("Security Error: Process timed out after 15 seconds and was killed")?
             .context("Failed to spawn bash process")?;
         let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr);

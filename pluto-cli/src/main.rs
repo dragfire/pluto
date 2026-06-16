@@ -71,10 +71,9 @@ async fn main() -> Result<()> {
     let project_dirs = directories::ProjectDirs::from("", "", "pluto")
         .expect("Failed to determine application directories");
     let data_dir = project_dirs.data_dir();
-    let _guard = init_tracing(&data_dir.join("logs"));
+    let _guard = init_tracing(data_dir.join("logs"));
     // Load config
-    let config =
-        EngineConfig::load("pluto.toml").or_else(|_| EngineConfig::load("../pluto.toml"))?;
+    let config = EngineConfig::load("pluto.toml").expect("pluto.toml failed to load");
 
     let db_path = env::current_dir()?.join("pluto.db");
 
@@ -92,7 +91,7 @@ async fn main() -> Result<()> {
     };
 
     let session_id = "cli_session_1";
-    add_repomap(db.clone(), session_id).await?;
+    // add_repomap(db.clone(), session_id).await?;
     let mut rl = rustyline::DefaultEditor::new()?;
     println!("🐙 Pluto");
     println!("Type 'exit' to quit.");
