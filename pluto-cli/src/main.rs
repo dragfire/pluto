@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 use std::path::Path;
+use std::process::exit;
 use std::sync::Arc;
 use std::{env, fs};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -133,7 +134,7 @@ async fn main() -> Result<()> {
         let agent = Arc::clone(&agent);
         let session_id_clone = session_id.clone();
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             if let Err(e) = agent.run_loop(&session_id_clone).await {
                 tracing::error!(error = %e, "run_loop failed");
                 let _ = agent.emit(AgentEvent::Error(e.to_string())).await;
@@ -180,6 +181,13 @@ async fn main() -> Result<()> {
                 }
                 _ => {}
             }
+        }
+        if let Err(e) = handle.await {
+            if e.is_panic() {
+                eprintln!("Agent run loop panicked: {}", e);
+                exit(1);
+            }
+            eprintln!("Error: run_loop {}", e);
         }
         tracing::debug!("event_rx loop exited");
     }
