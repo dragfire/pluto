@@ -7,6 +7,8 @@ use crate::providers::{LlmProvider, LlmResponse, StopReason, StreamEvent, TokenS
 use crate::registry::Named;
 use crate::store::{Message, Role};
 use crate::tools::Tool;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Index;
 use std::sync::Arc;
 
 #[derive(Deserialize)]
@@ -247,10 +249,11 @@ impl LlmProvider for OpenRouterProvider {
         let stream = async_stream::stream! {
                     let mut bytes_stream = response.bytes_stream();
                     let mut buffer: Vec<u8> = Vec::new();
+                    let mut tool_calls: BTreeMap<u32, ToolCall> = BTreeMap::new();
                     while let Some(chunk_res) = bytes_stream.next().await {
         let chunk  = chunk_res.unwrap();
          buffer.extend_from_slice(&chunk);
-                        while let Some(event) = parse_chunk(&mut buffer) {
+                        while let Some(event) = parse_chunk(&mut buffer, &mut tool_calls) {
                             let is_done = matches!(event, StreamEvent::Done { .. });
                             yield Ok(event);
                             if is_done {
@@ -269,11 +272,15 @@ impl LlmProvider for OpenRouterProvider {
     }
 }
 
-fn parse_chunk(buffer: &mut Vec<u8>) -> Option<StreamEvent> {
+fn parse_chunk(
+    buffer: &mut Vec<u8>,
+    tool_calls: &mut BTreeMap<u32, ToolCall>,
+) -> Option<StreamEvent> {
     while let Some(index) = buffer.windows(2).position(|w| w == b"\n\n") {
         let event_bytes: Vec<u8> = buffer.drain(..=index + 1).collect();
         if let Ok(text) = String::from_utf8(event_bytes) {
             let clean_text = text.trim();
+            tracing::debug!(text = %text, "bytes (text)");
 
             if let Some(json_str) = clean_text.strip_prefix("data: ") {
                 if json_str == "[DONE]" {
@@ -291,19 +298,57 @@ fn parse_chunk(buffer: &mut Vec<u8>) -> Option<StreamEvent> {
                             continue;
                         };
 
-                        if let Some(reson) = &choice.finish_reason {
-                            if reson == "stop" {
+                        // 1. Process tool calls first
+                        if let Some(tool_calls_deltas) = &choice.delta.tool_calls {
+                            for tool_call_delta in tool_calls_deltas {
+                                let entry =
+                                    tool_calls.entry(tool_call_delta.index).or_insert(ToolCall {
+                                        id: String::new(),
+                                        name: String::new(),
+                                        args: String::new(),
+                                    });
+
+                                if let Some(id) = &tool_call_delta.id {
+                                    entry.id = id.clone();
+                                }
+
+                                if let Some(func) = &tool_call_delta.function {
+                                    if let Some(name) = &func.name {
+                                        entry.name = name.clone();
+                                    }
+
+                                    if let Some(args) = &func.arguments {
+                                        entry.args.push_str(args);
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Check for completion
+                        if let Some(reason) = &choice.finish_reason {
+                            if reason == "stop" {
                                 return Some(StreamEvent::Done {
                                     stop_reason: StopReason::EndTurn,
                                     usage: None,
                                 });
                             }
+
+                            if reason == "tool_calls" {
+                                let completed: Vec<ToolCall> =
+                                    std::mem::take(tool_calls).into_values().collect();
+                                if !completed.is_empty() {
+                                    tracing::debug!(assembled_tool_calls = ?completed, "Assembled tool calls");
+                                    return Some(StreamEvent::ToolCalls(completed));
+                                }
+                            }
                         }
-                        // Process text chunk
+
+                        // 3. Finally, process text chunk
                         if let Some(content) = choice.delta.content.as_ref() {
-                            return Some(StreamEvent::TextChunk(content.to_string()));
+                            if !content.is_empty() {
+                                return Some(StreamEvent::TextChunk(content.to_string()));
+                            }
                         }
-                        // Process tool calls
                     }
                     Err(e) => {
                         tracing::error!(error = %e, payload = %json_str, "Failed to parse SSE chunk");
@@ -328,7 +373,8 @@ mod tests {
     // Helper to test single chunk parsing logic
     fn parse_single_event(payload: &str) -> Option<StreamEvent> {
         let mut buffer = payload.as_bytes().to_vec();
-        parse_chunk(&mut buffer)
+        let mut map: BTreeMap<u32, ToolCall> = BTreeMap::new();
+        parse_chunk(&mut buffer, &mut map)
     }
 
     #[test]

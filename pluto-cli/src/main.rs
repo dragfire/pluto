@@ -1,3 +1,4 @@
+use std::fmt::write;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -88,8 +89,8 @@ async fn main() -> Result<()> {
         event_tx,
     });
 
-    let session_id = "cli_session_1";
-    // add_repomap(db.clone(), session_id).await?;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    // add_repomap(db.clone(), &session_id).await?;
 
     println!("🐙 Pluto");
     println!("Type 'exit' to quit.");
@@ -117,7 +118,7 @@ async fn main() -> Result<()> {
         }
 
         db.save_message(
-            session_id,
+            &session_id,
             Message {
                 role: Role::User,
                 content: input.to_string(),
@@ -126,14 +127,15 @@ async fn main() -> Result<()> {
         )
         .await?;
 
-        db.update_state(session_id, AgentState::Thinking).await?;
+        db.update_state(&session_id, AgentState::Thinking).await?;
 
         println!("⏳Thinking...");
 
         let agent = Arc::clone(&agent);
+        let session_id_clone = session_id.clone();
 
         tokio::spawn(async move {
-            if let Err(e) = agent.run_loop(session_id).await {
+            if let Err(e) = agent.run_loop(&session_id_clone).await {
                 tracing::error!(error = %e, "run_loop failed");
                 let _ = agent.emit(AgentEvent::Error(e.to_string())).await;
             }
@@ -149,10 +151,19 @@ async fn main() -> Result<()> {
                 }
                 AgentEvent::Done => {
                     println!();
-                    break;
                 }
+                AgentEvent::StateChanged(state) => match state {
+                    AgentState::ExecutingTool { .. } => {
+                        println!("🛠️  Executing tools...");
+                    }
+                    AgentState::Finished | AgentState::AwaitingUser => {
+                        break;
+                    }
+                    _ => {}
+                },
                 AgentEvent::Error(e) => {
                     tracing::error!(error = %e, "Agent error");
+                    eprintln!("Error: {}", e);
                     break;
                 }
                 _ => {}
