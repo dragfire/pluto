@@ -1,4 +1,4 @@
-use std::io::{Write, stdout};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::{env, fs};
@@ -10,7 +10,7 @@ use termimad::print_text;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
-use pluto_engine::agent::{Agent, AgentState};
+use pluto_engine::agent::{Agent, AgentEvent, AgentState};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::providers;
 use pluto_engine::store::{HistoryStore, Message, Role, SqliteStore};
@@ -30,16 +30,12 @@ fn init_tracing(logs_dir: impl AsRef<Path>) -> WorkerGuard {
         .with_writer(non_blocking)
         .with_ansi(false);
 
-    let stderr_layer = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .without_time()
-        .with_filter(EnvFilter::from_default_env());
-
+    // stderr_layer removed: raw stderr writes corrupt rustyline-async's prompt.
+    // All logs go to the file layer.
     tracing_subscriber::registry()
         .with(file_layer.with_filter(tracing_subscriber::EnvFilter::new(
             "repomap=debug,pluto_engine=debug,pluto_cli=debug",
         )))
-        .with(stderr_layer)
         .init();
     guard
 }
@@ -82,65 +78,87 @@ async fn main() -> Result<()> {
     let llm_providers = providers::build_registry(&config.providers).await?;
     let tools_reg = tools::build_registry(&config.tools);
 
-    let agent = Agent {
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<AgentEvent>(1024);
+    let agent = Arc::new(Agent {
         history_store: db.clone(),
         llm_providers,
         active_provider_id: config.agent.active_provider.clone(),
         tools: tools_reg,
         execution_context: ExecutionContext::new(env::current_dir()?),
-    };
+        event_tx,
+    });
 
     let session_id = "cli_session_1";
     // add_repomap(db.clone(), session_id).await?;
-    let mut rl = rustyline::DefaultEditor::new()?;
+
     println!("🐙 Pluto");
     println!("Type 'exit' to quit.");
 
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut stdout = io::stdout();
+
     loop {
-        let readline = rl.readline("\n>> ");
-        match readline {
-            Ok(line) => {
-                let input = line.trim();
-                if input.is_empty() {
-                    continue;
+        print!("\n>> ");
+        stdout.flush()?;
+
+        let mut line = String::new();
+        let bytes_read = reader.read_line(&mut line)?;
+        if bytes_read == 0 {
+            break; // EOF
+        }
+
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+        if input == "exit" || input == "quit" {
+            break;
+        }
+
+        db.save_message(
+            session_id,
+            Message {
+                role: Role::User,
+                content: input.to_string(),
+                tool_call_id: None,
+            },
+        )
+        .await?;
+
+        db.update_state(session_id, AgentState::Thinking).await?;
+
+        println!("⏳Thinking...");
+
+        let agent = Arc::clone(&agent);
+
+        tokio::spawn(async move {
+            if let Err(e) = agent.run_loop(session_id).await {
+                tracing::error!(error = %e, "run_loop failed");
+                let _ = agent.emit(AgentEvent::Error(e.to_string())).await;
+            }
+        });
+
+        tracing::debug!("waiting for events...");
+        while let Some(event) = event_rx.recv().await {
+            tracing::debug!("got event: {:?}", event);
+            match event {
+                AgentEvent::TextChunk(text) => {
+                    print!("{}", text);
+                    stdout.flush()?;
                 }
-                if input == "exit" || input == "quit" {
+                AgentEvent::Done => {
+                    println!();
                     break;
                 }
-                rl.add_history_entry(input)?;
-
-                db.save_message(
-                    session_id,
-                    Message {
-                        role: Role::User,
-                        content: input.to_string(),
-                        tool_call_id: None,
-                    },
-                )
-                .await?;
-
-                db.update_state(session_id, AgentState::Thinking).await?;
-
-                print!("⏳Thinking...");
-                stdout().flush().unwrap();
-
-                // Run the agent until it finishes its current thought loop
-                agent.run_loop(session_id).await?;
-
-                // Get the last assistant message to print
-                let history = db.load_history(session_id).await?;
-                if let Some(last_msg) = history.last() {
-                    if matches!(last_msg.role, Role::Assistant) {
-                        // \r moves to the start of the line
-                        // \x1B[2K clears the entire line
-                        print!("\r\x1B[2K");
-                        print!("\n🤖: ");
-                        print_text(&last_msg.content);
-                    }
+                AgentEvent::Error(e) => {
+                    tracing::error!(error = %e, "Agent error");
+                    break;
                 }
+                _ => {}
             }
-            Err(_) => break,
         }
+        tracing::debug!("event_rx loop exited");
     }
 
     Ok(())

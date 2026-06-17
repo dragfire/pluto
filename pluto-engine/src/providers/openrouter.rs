@@ -240,7 +240,9 @@ impl LlmProvider for OpenRouterProvider {
         let status = response.status();
 
         if !status.is_success() {
-            anyhow::bail!("OpenRouter API error {}", status);
+            let error_body = response.text().await.unwrap_or_default();
+            tracing::error!(status = %status, body = %error_body, "OpenRouter streaming API error");
+            anyhow::bail!("OpenRouter API error {}: {}", status, error_body);
         }
         let stream = async_stream::stream! {
                     let mut bytes_stream = response.bytes_stream();
@@ -288,6 +290,15 @@ fn parse_chunk(buffer: &mut Vec<u8>) -> Option<StreamEvent> {
                         let Some(choice) = stream_chunk.choices.first() else {
                             continue;
                         };
+
+                        if let Some(reson) = &choice.finish_reason {
+                            if reson == "stop" {
+                                return Some(StreamEvent::Done {
+                                    stop_reason: StopReason::EndTurn,
+                                    usage: None,
+                                });
+                            }
+                        }
                         // Process text chunk
                         if let Some(content) = choice.delta.content.as_ref() {
                             return Some(StreamEvent::TextChunk(content.to_string()));
@@ -312,6 +323,65 @@ mod tests {
     use dotenvy::dotenv;
 
     use super::*;
+    use crate::providers::{StopReason, StreamEvent};
+
+    // Helper to test single chunk parsing logic
+    fn parse_single_event(payload: &str) -> Option<StreamEvent> {
+        let mut buffer = payload.as_bytes().to_vec();
+        parse_chunk(&mut buffer)
+    }
+
+    #[test]
+    fn test_parse_chunk_heartbeat() {
+        let result = parse_single_event(": OPENROUTER PROCESSING\n\n");
+        assert!(matches!(result, None), "Heartbeats should return None");
+    }
+
+    #[test]
+    fn test_parse_chunk_text() {
+        let chunk = r#"data: {"id":"1","object":"chunk","created":123,"model":"m","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}"#;
+        let payload = format!("{}\n\n", chunk);
+        let result = parse_single_event(&payload);
+
+        assert!(
+            matches!(result, Some(StreamEvent::TextChunk(text)) if text == "Hello"),
+            "Expected TextChunk('Hello')"
+        );
+    }
+
+    #[test]
+    fn test_parse_chunk_finish_reason_stop() {
+        // This test asserts our fix for the 5-second delay!
+        let chunk = r#"data: {"id":"1","object":"chunk","created":123,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+        let payload = format!("{}\n\n", chunk);
+        let result = parse_single_event(&payload);
+
+        assert!(
+            matches!(
+                result,
+                Some(StreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    ..
+                })
+            ),
+            "Expected StreamEvent::Done when finish_reason is 'stop'"
+        );
+    }
+
+    #[test]
+    fn test_parse_chunk_explicit_done() {
+        let result = parse_single_event("data: [DONE]\n\n");
+        assert!(
+            matches!(
+                result,
+                Some(StreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    ..
+                })
+            ),
+            "Expected StreamEvent::Done when '[DONE]' is received"
+        );
+    }
 
     const MOCK_STREAM: &str = r#"
 : OPENROUTER PROCESSING
