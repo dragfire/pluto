@@ -1,8 +1,9 @@
 use std::fmt::write;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::{env, fs};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 use anyhow::Result;
 use dotenvy::dotenv;
@@ -95,8 +96,8 @@ async fn main() -> Result<()> {
     println!("🐙 Pluto");
     println!("Type 'exit' to quit.");
 
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
+    let stdin = tokio::io::stdin();
+    let mut reader = BufReader::new(stdin);
     let mut stdout = io::stdout();
 
     loop {
@@ -104,7 +105,7 @@ async fn main() -> Result<()> {
         stdout.flush()?;
 
         let mut line = String::new();
-        let bytes_read = reader.read_line(&mut line)?;
+        let bytes_read = reader.read_line(&mut line).await?;
         if bytes_read == 0 {
             break; // EOF
         }
@@ -146,7 +147,7 @@ async fn main() -> Result<()> {
             tracing::debug!("got event: {:?}", event);
             match event {
                 AgentEvent::TextChunk(text) => {
-                    print!("{}", text);
+                    print_text(&text);
                     stdout.flush()?;
                 }
                 AgentEvent::Done => {
