@@ -23,6 +23,7 @@ pub enum AgentEvent {
     ReasoningChunk(String),
     ToolStarted { name: String, args: String },
     ToolResult { name: String, output: String },
+    StreamUsage { input_tokens: u32, output_tokens: u32 },
     TurnComplete,
     Error(String),
 }
@@ -74,6 +75,12 @@ impl<H: HistoryStore> Agent<H> {
                                     .append(&mut calls);
                             }
                             StreamEvent::Done { stop_reason, usage } => {
+                                if let Some(u) = usage {
+                                    let _ = self.emit(AgentEvent::StreamUsage {
+                                        input_tokens: u.input_tokens,
+                                        output_tokens: u.output_tokens,
+                                    }).await;
+                                }
                                 break;
                             }
                             StreamEvent::Error(e) => {

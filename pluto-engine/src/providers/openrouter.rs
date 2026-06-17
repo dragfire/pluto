@@ -3,7 +3,9 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use serde::Deserialize;
 
-use crate::providers::{LlmProvider, LlmResponse, StopReason, StreamEvent, TokenStream, ToolCall};
+use crate::providers::{
+    LlmProvider, LlmResponse, StopReason, StreamEvent, TokenStream, TokenUsage, ToolCall,
+};
 use crate::registry::Named;
 use crate::store::{Message, Role};
 use crate::tools::Tool;
@@ -220,7 +222,10 @@ impl LlmProvider for OpenRouterProvider {
         let mut payload = serde_json::json!({
             "model": self.model,
             "messages": messages,
-            "stream": true
+            "stream": true,
+            "stream_options": {
+                "include_usage": true
+            }
         });
 
         if !tools.is_empty() {
@@ -250,10 +255,11 @@ impl LlmProvider for OpenRouterProvider {
                     let mut bytes_stream = response.bytes_stream();
                     let mut buffer: Vec<u8> = Vec::new();
                     let mut tool_calls: BTreeMap<u32, ToolCall> = BTreeMap::new();
+                    let mut last_usage: Option<TokenUsage> = None;
                     while let Some(chunk_res) = bytes_stream.next().await {
         let chunk  = chunk_res.unwrap();
          buffer.extend_from_slice(&chunk);
-                        while let Some(event) = parse_chunk(&mut buffer, &mut tool_calls) {
+                        while let Some(event) = parse_chunk(&mut buffer, &mut tool_calls, &mut last_usage) {
                             let is_done = matches!(event, StreamEvent::Done { .. });
                             yield Ok(event);
                             if is_done {
@@ -264,7 +270,7 @@ impl LlmProvider for OpenRouterProvider {
 
                     yield Ok(StreamEvent::Done {
                         stop_reason: StopReason::EndTurn,
-                        usage: None,
+                        usage: last_usage,
                     });
                 };
 
@@ -275,18 +281,19 @@ impl LlmProvider for OpenRouterProvider {
 fn parse_chunk(
     buffer: &mut Vec<u8>,
     tool_calls: &mut BTreeMap<u32, ToolCall>,
+    last_usage: &mut Option<TokenUsage>,
 ) -> Option<StreamEvent> {
     while let Some(index) = buffer.windows(2).position(|w| w == b"\n\n") {
         let event_bytes: Vec<u8> = buffer.drain(..=index + 1).collect();
         if let Ok(text) = String::from_utf8(event_bytes) {
             let clean_text = text.trim();
-            tracing::debug!(text = %text, "bytes (text)");
+            tracing::debug!(text = %text, "bytes");
 
             if let Some(json_str) = clean_text.strip_prefix("data: ") {
                 if json_str == "[DONE]" {
                     return Some(StreamEvent::Done {
                         stop_reason: StopReason::EndTurn,
-                        usage: None,
+                        usage: last_usage.take(),
                     });
                 }
                 if json_str.starts_with(":") {
@@ -294,6 +301,13 @@ fn parse_chunk(
                 }
                 match serde_json::from_str::<StreamChunk>(json_str) {
                     Ok(stream_chunk) => {
+                        if let Some(u) = &stream_chunk.usage {
+                            *last_usage = Some(TokenUsage {
+                                input_tokens: u.prompt_tokens,
+                                output_tokens: u.completion_tokens,
+                            });
+                        }
+
                         let Some(choice) = stream_chunk.choices.first() else {
                             continue;
                         };
@@ -329,7 +343,7 @@ fn parse_chunk(
                             if reason == "stop" {
                                 return Some(StreamEvent::Done {
                                     stop_reason: StopReason::EndTurn,
-                                    usage: None,
+                                    usage: last_usage.take(),
                                 });
                             }
 
@@ -374,7 +388,8 @@ mod tests {
     fn parse_single_event(payload: &str) -> Option<StreamEvent> {
         let mut buffer = payload.as_bytes().to_vec();
         let mut map: BTreeMap<u32, ToolCall> = BTreeMap::new();
-        parse_chunk(&mut buffer, &mut map)
+        let mut usage = None;
+        parse_chunk(&mut buffer, &mut map, &mut usage)
     }
 
     #[test]

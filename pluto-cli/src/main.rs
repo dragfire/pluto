@@ -156,6 +156,13 @@ async fn main() -> Result<()> {
                     println!("Tool Result: {}({})", name, output);
                     stdout.flush()?;
                 }
+                AgentEvent::StreamUsage {
+                    input_tokens,
+                    output_tokens,
+                } => {
+                    print!("\n(Input: {} Output: {})", input_tokens, output_tokens);
+                    stdout.flush()?;
+                }
                 AgentEvent::TurnComplete => {
                     println!();
                     break;
