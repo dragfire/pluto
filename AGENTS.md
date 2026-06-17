@@ -15,6 +15,7 @@
 - For **implementation work**: provide scaffolding only (struct/trait/enum with `todo!()` bodies). I fill in the logic.
 - For **educational/conceptual questions**: always provide full working examples.
 - **Unlocking full implementation**: only if I explicitly say I am stuck and give permission. Default back to scaffolding after.
+- **Verify external API signatures before writing code**: read the actual docs or source for return types, enum variants, and trait bounds. Do not infer from summaries or web search snippets. Getting it wrong and being corrected is not acceptable.
 
 ## Architecture Discussions
 - Present options with honest trade-offs, not a single correct answer.

@@ -61,7 +61,7 @@ pub enum LlmResponse {
     ToolCalls(Vec<ToolCall>),
 }
 
-type TokenStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>>>>;
+type TokenStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
 
 #[async_trait]
 pub trait LlmProvider: Named + Send + Sync {

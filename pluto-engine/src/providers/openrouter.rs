@@ -285,7 +285,9 @@ fn parse_chunk(buffer: &mut Vec<u8>) -> Option<StreamEvent> {
                 }
                 match serde_json::from_str::<StreamChunk>(json_str) {
                     Ok(stream_chunk) => {
-                        let choice = stream_chunk.choices.first().unwrap();
+                        let Some(choice) = stream_chunk.choices.first() else {
+                            continue;
+                        };
                         // Process text chunk
                         if let Some(content) = choice.delta.content.as_ref() {
                             return Some(StreamEvent::TextChunk(content.to_string()));

@@ -17,15 +17,33 @@ pub enum AgentState {
     Finished,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentEvent {
+    TextChunk(String),
+    ReasoningChunk(String),
+    ToolStarted { name: String, args: String },
+    ToolResult { name: String, output: String },
+    StateChanged(AgentState),
+    Done,
+    Error(String),
+}
+
 pub struct Agent<H: HistoryStore> {
     pub history_store: Arc<H>,
     pub llm_providers: LlmProviderRegistry,
     pub active_provider_id: String,
     pub tools: ToolRegistry,
     pub execution_context: ExecutionContext,
+    pub event_tx: tokio::sync::mpsc::Sender<AgentEvent>,
 }
 
 impl<H: HistoryStore> Agent<H> {
+    pub async fn emit(&self, event: AgentEvent) -> Result<()> {
+        tracing::debug!("emit: {:?}", event);
+        self.event_tx.send(event).await?;
+        Ok(())
+    }
+
     pub async fn step_agent(&self, session_id: &str) -> Result<AgentState> {
         let history = self.history_store.load_history(session_id).await?;
         let current_state = self.history_store.get_state(session_id).await?;
@@ -46,8 +64,15 @@ impl<H: HistoryStore> Agent<H> {
                     match stream_event {
                         Ok(event) => match event {
                             StreamEvent::TextChunk(text) => {
-                                print!("{}", text);
-                                std::io::stdout().flush().ok();
+                                self.emit(AgentEvent::TextChunk(text)).await?;
+                            }
+                            StreamEvent::Done { stop_reason, usage } => {
+                                self.emit(AgentEvent::Done).await?;
+                                break;
+                            }
+                            StreamEvent::Error(e) => {
+                                self.emit(AgentEvent::Error(e)).await?;
+                                break;
                             }
                             _ => {}
                         },
