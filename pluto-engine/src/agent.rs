@@ -23,8 +23,7 @@ pub enum AgentEvent {
     ReasoningChunk(String),
     ToolStarted { name: String, args: String },
     ToolResult { name: String, output: String },
-    StateChanged(AgentState),
-    Done,
+    TurnComplete,
     Error(String),
 }
 
@@ -70,10 +69,11 @@ impl<H: HistoryStore> Agent<H> {
                                 self.emit(AgentEvent::TextChunk(text)).await?;
                             }
                             StreamEvent::ToolCalls(mut calls) => {
-                                pending_tool_calls.get_or_insert_with(Vec::new).append(&mut calls);
+                                pending_tool_calls
+                                    .get_or_insert_with(Vec::new)
+                                    .append(&mut calls);
                             }
                             StreamEvent::Done { stop_reason, usage } => {
-                                self.emit(AgentEvent::Done).await?;
                                 break;
                             }
                             StreamEvent::Error(e) => {
@@ -101,45 +101,25 @@ impl<H: HistoryStore> Agent<H> {
                 } else {
                     AgentState::Finished
                 }
-
-                // let response = provider.send_messages(&history, &tool_schemas).await?;
-                // match response {
-                //     LlmResponse::Text(text) => {
-                //         tracing::info!(response = %text, "LLM Response");
-                //         let msg = Message {
-                //             role: Role::Assistant,
-                //             content: text,
-                //             tool_call_id: None,
-                //         };
-                //         self.history_store.save_message(session_id, msg).await?;
-                //         AgentState::Finished
-                //     }
-                //     LlmResponse::ToolCalls(calls) => {
-                //         for call in &calls {
-                //             tracing::info!(tool = %call.name, args = %call.args, "Agent Tool Request");
-                //         }
-                //         AgentState::ExecutingTool { calls }
-                //     }
-                // }
             }
             AgentState::ExecutingTool { calls } => {
                 tracing::debug!(count = calls.len(), "State: Executing Tools...");
 
-                let futures = calls.iter().map(|call| async move {
-                    let result = self.tools.execute_call(call, &self.execution_context).await;
-                    (call, result)
-                });
-                let results = futures::future::join_all(futures).await;
+                for call in &calls {
+                    let output = self.tools.execute_call(call, &self.execution_context).await;
 
-                for (call, result) in results {
-                    log_tool_preview(&call.name, &result);
+                    log_tool_preview(&call.name, &output);
+                    self.emit(AgentEvent::ToolResult {
+                        name: call.name.clone(),
+                        output: output.clone(),
+                    });
 
                     self.history_store
                         .save_message(
                             session_id,
                             Message {
                                 role: Role::Tool,
-                                content: result,
+                                content: output,
                                 tool_call_id: Some(call.id.clone()),
                             },
                         )
@@ -170,10 +150,9 @@ impl<H: HistoryStore> Agent<H> {
             }
             let state = self.step_agent(session_id).await?;
             iterations += 1;
-            
-            let _ = self.emit(AgentEvent::StateChanged(state.clone())).await;
 
             if state == AgentState::Finished || state == AgentState::AwaitingUser {
+                self.emit(AgentEvent::TurnComplete);
                 break;
             }
         }

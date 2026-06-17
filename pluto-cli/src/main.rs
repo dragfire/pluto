@@ -1,4 +1,3 @@
-use std::fmt::write;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -10,7 +9,6 @@ use dotenvy::dotenv;
 use repomap::RepoMap;
 use termimad::print_text;
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::EnvFilter;
 
 use pluto_engine::agent::{Agent, AgentEvent, AgentState};
 use pluto_engine::config::EngineConfig;
@@ -147,21 +145,21 @@ async fn main() -> Result<()> {
             tracing::debug!("got event: {:?}", event);
             match event {
                 AgentEvent::TextChunk(text) => {
-                    print_text(&text);
+                    print!("{}", &text);
                     stdout.flush()?;
                 }
-                AgentEvent::Done => {
-                    println!();
+                AgentEvent::ToolStarted { name, args } => {
+                    println!("Calling Tool: {}({})", name, args);
+                    stdout.flush()?;
                 }
-                AgentEvent::StateChanged(state) => match state {
-                    AgentState::ExecutingTool { .. } => {
-                        println!("🛠️  Executing tools...");
-                    }
-                    AgentState::Finished | AgentState::AwaitingUser => {
-                        break;
-                    }
-                    _ => {}
-                },
+                AgentEvent::ToolResult { name, output } => {
+                    println!("Tool Result: {}({})", name, output);
+                    stdout.flush()?;
+                }
+                AgentEvent::TurnComplete => {
+                    println!();
+                    break;
+                }
                 AgentEvent::Error(e) => {
                     tracing::error!(error = %e, "Agent error");
                     eprintln!("Error: {}", e);
