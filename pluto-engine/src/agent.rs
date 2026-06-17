@@ -152,7 +152,7 @@ impl<H: HistoryStore> Agent<H> {
             iterations += 1;
 
             if state == AgentState::Finished || state == AgentState::AwaitingUser {
-                self.emit(AgentEvent::TurnComplete);
+                self.emit(AgentEvent::TurnComplete).await?;
                 break;
             }
         }
