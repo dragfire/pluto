@@ -8,10 +8,7 @@ use crate::providers::{
 };
 use crate::registry::Named;
 use crate::store::{Message, Role};
-use crate::tools::Tool;
-use std::collections::{BTreeMap, HashMap};
-use std::ops::Index;
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 struct OpenRouterResponse {

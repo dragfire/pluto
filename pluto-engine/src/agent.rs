@@ -21,9 +21,18 @@ pub enum AgentState {
 pub enum AgentEvent {
     TextChunk(String),
     ReasoningChunk(String),
-    ToolStarted { name: String, args: String },
-    ToolResult { name: String, output: String },
-    StreamUsage { input_tokens: u32, output_tokens: u32 },
+    ToolStarted {
+        name: String,
+        args: String,
+    },
+    ToolResult {
+        name: String,
+        output: String,
+    },
+    StreamUsage {
+        input_tokens: u32,
+        output_tokens: u32,
+    },
     TurnComplete,
     Error(String),
 }
@@ -43,7 +52,6 @@ impl<H: HistoryStore> Agent<H> {
         self.event_tx.send(event).await?;
         Ok(())
     }
-
     pub async fn step_agent(&self, session_id: &str) -> Result<AgentState> {
         let history = self.history_store.load_history(session_id).await?;
         let current_state = self.history_store.get_state(session_id).await?;
@@ -76,10 +84,12 @@ impl<H: HistoryStore> Agent<H> {
                             }
                             StreamEvent::Done { stop_reason, usage } => {
                                 if let Some(u) = usage {
-                                    let _ = self.emit(AgentEvent::StreamUsage {
-                                        input_tokens: u.input_tokens,
-                                        output_tokens: u.output_tokens,
-                                    }).await;
+                                    let _ = self
+                                        .emit(AgentEvent::StreamUsage {
+                                            input_tokens: u.input_tokens,
+                                            output_tokens: u.output_tokens,
+                                        })
+                                        .await;
                                 }
                                 break;
                             }
@@ -143,7 +153,7 @@ impl<H: HistoryStore> Agent<H> {
             .await?;
         Ok(next_state)
     }
-
+    #[tracing::instrument(skip(self), fields(session_id = %session_id))]
     pub async fn run_loop(&self, session_id: &str) -> Result<()> {
         tracing::info!("--- BOOTING THE AGENT LOOP ---");
 
