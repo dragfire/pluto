@@ -141,6 +141,9 @@ async fn main() -> Result<()> {
         });
 
         tracing::debug!("waiting for events...");
+        let mut turn_input_tokens = 0;
+        let mut turn_output_tokens = 0;
+
         while let Some(event) = event_rx.recv().await {
             tracing::debug!("got event: {:?}", event);
             match event {
@@ -149,22 +152,25 @@ async fn main() -> Result<()> {
                     stdout.flush()?;
                 }
                 AgentEvent::ToolStarted { name, args } => {
-                    println!("Calling Tool: {}({})", name, args);
+                    println!("\n\n[🔧 Executing {}] {}", name, args);
                     stdout.flush()?;
                 }
                 AgentEvent::ToolResult { name, output } => {
-                    println!("Tool Result: {}({})", name, output);
+                    println!("[✅ Finished {}]", name);
                     stdout.flush()?;
                 }
                 AgentEvent::StreamUsage {
                     input_tokens,
                     output_tokens,
                 } => {
-                    print!("\n(Input: {} Output: {})", input_tokens, output_tokens);
-                    stdout.flush()?;
+                    turn_input_tokens += input_tokens;
+                    turn_output_tokens += output_tokens;
                 }
                 AgentEvent::TurnComplete => {
-                    println!();
+                    println!(
+                        "\n📊 Turn Usage: {} input tokens, {} output tokens",
+                        turn_input_tokens, turn_output_tokens
+                    );
                     break;
                 }
                 AgentEvent::Error(e) => {

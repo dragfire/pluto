@@ -123,13 +123,18 @@ impl<H: HistoryStore> Agent<H> {
                 tracing::debug!(count = calls.len(), "State: Executing Tools...");
 
                 for call in &calls {
+                    let _ = self.emit(AgentEvent::ToolStarted {
+                        name: call.name.clone(),
+                        args: call.args.clone(),
+                    }).await;
+
                     let output = self.tools.execute_call(call, &self.execution_context).await;
 
                     log_tool_preview(&call.name, &output);
-                    self.emit(AgentEvent::ToolResult {
+                    let _ = self.emit(AgentEvent::ToolResult {
                         name: call.name.clone(),
                         output: output.clone(),
-                    });
+                    }).await;
 
                     self.history_store
                         .save_message(
