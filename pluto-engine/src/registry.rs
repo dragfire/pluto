@@ -9,6 +9,12 @@ pub struct Registry<T: ?Sized> {
     map: HashMap<String, Arc<T>>,
 }
 
+impl<T: ?Sized> Default for Registry<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: ?Sized> Registry<T> {
     pub fn new() -> Self {
         Self {

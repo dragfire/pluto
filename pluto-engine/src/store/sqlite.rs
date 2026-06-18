@@ -18,7 +18,7 @@ pub struct SqliteStore {
 impl SqliteStore {
     pub async fn connect(path: &str) -> Result<Self> {
         let options = SqliteConnectOptions::new()
-            .filename(&path)
+            .filename(path)
             .create_if_missing(true);
 
         let pool = SqlitePoolOptions::new()
@@ -75,7 +75,7 @@ impl HistoryStore for SqliteStore {
             "INSERT INTO messages (role, session_id, tool_call_id, content) VALUES (?, ?, ?, ?)",
         )
         .bind(Json(&msg.role))
-        .bind(&session_id)
+        .bind(session_id)
         .bind(&msg.tool_call_id)
         .bind(&msg.content)
         .execute(&self.pool)
