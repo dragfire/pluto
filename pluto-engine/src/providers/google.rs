@@ -1,4 +1,3 @@
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -6,7 +5,6 @@ use async_trait::async_trait;
 use crate::providers::{LlmProvider, LlmResponse, TokenStream};
 use crate::registry::Named;
 use crate::store::{Message, Role};
-use crate::tools::Tool;
 
 pub struct GoogleProvider {
     pub client: reqwest::Client,

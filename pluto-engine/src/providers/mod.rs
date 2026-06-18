@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use crate::config::ProvidersConfig;
 use crate::registry::{Named, Registry};
 use crate::store::Message;
-use crate::tools::Tool;
 
 // --------- Streaming ------------
 #[derive(Debug)]
