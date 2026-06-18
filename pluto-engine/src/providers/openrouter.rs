@@ -355,10 +355,10 @@ fn parse_chunk(
                         }
 
                         // 3. Finally, process text chunk
-                        if let Some(content) = choice.delta.content.as_ref() {
-                            if !content.is_empty() {
-                                return Some(StreamEvent::TextChunk(content.to_string()));
-                            }
+                        if let Some(content) = choice.delta.content.as_ref()
+                            && !content.is_empty()
+                        {
+                            return Some(StreamEvent::TextChunk(content.to_string()));
                         }
                     }
                     Err(e) => {

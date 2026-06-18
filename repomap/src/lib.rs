@@ -2,7 +2,6 @@ use ignore::WalkBuilder;
 use std::fs;
 use std::path::PathBuf;
 use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator, Tree};
-use tree_sitter_rust;
 
 pub trait AstParser {
     fn language(&self) -> Language;
@@ -115,12 +114,12 @@ impl RepoMap {
 
                 final_context.push_str(&format!("\n\n--- File: {:?} ---\n", file.display()));
 
-                if let Some(parser) = self.get_parser(extension) {
-                    if let Some(tree) = parser.parse_code(&content) {
-                        let skeleton = parser.elide_code(&content, &tree);
-                        final_context.push_str(&skeleton);
-                        continue;
-                    }
+                if let Some(parser) = self.get_parser(extension)
+                    && let Some(tree) = parser.parse_code(&content)
+                {
+                    let skeleton = parser.elide_code(&content, &tree);
+                    final_context.push_str(&skeleton);
+                    continue;
                 }
 
                 // Fallback for files without a parser
