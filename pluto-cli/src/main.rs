@@ -8,7 +8,6 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use anyhow::Result;
 use dotenvy::dotenv;
 use repomap::RepoMap;
-use termimad::print_text;
 use tracing_appender::non_blocking::WorkerGuard;
 
 use pluto_engine::agent::{Agent, AgentEvent, AgentState};
@@ -152,6 +151,7 @@ async fn main() -> Result<()> {
                     print!("{}", &text);
                     stdout.flush()?;
                 }
+                AgentEvent::ReasoningChunk(text) => todo!(),
                 AgentEvent::ToolStarted { name, args } => {
                     println!("\n\n[🔧 Executing {}] {}", name, args);
                     stdout.flush()?;
@@ -179,7 +179,6 @@ async fn main() -> Result<()> {
                     eprintln!("Error: {}", e);
                     break;
                 }
-                _ => {}
             }
         }
         if let Err(e) = handle.await {
