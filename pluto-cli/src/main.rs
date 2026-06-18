@@ -151,12 +151,12 @@ async fn main() -> Result<()> {
                     print!("{}", &text);
                     stdout.flush()?;
                 }
-                AgentEvent::ReasoningChunk(text) => todo!(),
+                AgentEvent::ReasoningChunk(_text) => todo!(),
                 AgentEvent::ToolStarted { name, args } => {
                     println!("\n\n[🔧 Executing {}] {}", name, args);
                     stdout.flush()?;
                 }
-                AgentEvent::ToolResult { name, output } => {
+                AgentEvent::ToolResult { name, output: _ } => {
                     println!("[✅ Finished {}]", name);
                     stdout.flush()?;
                 }
