@@ -104,7 +104,7 @@ async fn main() -> Result<()> {
     let session_id = uuid::Uuid::new_v4().to_string();
     // add_repomap(db.clone(), &session_id).await?;
 
-    println!("🐙 Pluto");
+    println!("🐙 Pluto [session_id: {}]", session_id);
     println!("Type 'exit' to quit.");
 
     let stdin = tokio::io::stdin();
