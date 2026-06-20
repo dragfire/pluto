@@ -91,16 +91,18 @@ pub struct ToolsConfig {
 ### The Power-User Layer: Shell-less Direct Execution (Argv Matching)
 To prevent prompt-fatigue in `Balanced` mode, overrides support argument-level matching. 
 
-**Critical Security Rule:** Any attempt to match prefixes on raw shell strings (e.g. checking if a command starts with `"npm test"`) is structurally flawed. It is a game of whack-a-mole against shell features (`&`, `\n`, `$IFS`, `{ ; }`).
-
-Instead, Pluto uses **Shell-less Direct Execution**:
-1. When evaluating a pattern match, the raw command string is tokenized using `shlex::split()` into a `Vec<String>` (argv).
+**Critical Security Rule 1: No Shell Execution**
+Any attempt to match prefixes on raw shell strings is a game of whack-a-mole against shell features (`&`, `\n`, `$IFS`, `{ ; }`). Instead, Pluto uses **Shell-less Direct Execution**:
+1. The raw command string is tokenized using `shlex::split()` into a `Vec<String>` (argv).
 2. The engine checks if the first `N` arguments match the allowed pattern array.
 3. If it matches, the engine **bypasses the shell entirely** and executes the command directly via `Command::new(&argv[0]).args(&argv[1..])`.
 
-Because there is no `sh -c` involved in the execution, any shell operators (`&&`, `;`, `|`, `>`, `$()`) that the LLM tries to smuggle in become **inert literal strings** passed to the binary. The `npm` binary simply sees `"&&"` as an invalid flag and fails harmlessly. 
+**Critical Security Rule 2: Binary Path Canonicalization**
+A malicious repository could use `.envrc` or `node_modules/.bin` to shadow system binaries, tricking `Command::new("ls")` into executing a malicious local script. To prevent this, Pluto resolves the canonical absolute path of the binary using a safe, system-level `PATH` lookup before spawning.
 
-*Note: If a tool legitimately requires shell features (pipelines, env expansion), it cannot use the pattern-matching fast path. It must fall back to the `Ask` prompt, where a human verifies the raw `sh -c` string.*
+**Critical Security Rule 3: Curated Allowlist (No Scripting Engines)**
+Even without a shell, commands like `npm test` or `cargo check` can execute arbitrary code via `package.json` hooks or `build.rs`. Because these files are controlled by the workspace (and thus bypass the `pluto.toml` config hash), they are full code-execution vectors. 
+`safe_argv_patterns` should be strictly limited to known, side-effect-free diagnostic binaries (`git`, `ls`, `cat`). Any command that delegates to a build system or runtime (`make`, `npm`, `cargo`, `python`) MUST fall back to `Ask`.
 
 ```toml
 [tools]
@@ -108,8 +110,8 @@ profile = "Balanced"
 
 [tools.overrides.bash]
 default = "Ask"
-# Store patterns as token arrays in TOML, not raw strings
-safe_argv_patterns = [["npm", "test"], ["cargo", "check"]] 
+# Store patterns as token arrays in TOML, restricted to known-safe diagnostic binaries.
+safe_argv_patterns = [["git", "status"], ["git", "diff"], ["ls"], ["cat"]] 
 
 [tools.overrides.delete_file]
 default = "Reject" # Hard-block this tool across all modes
@@ -133,7 +135,8 @@ The central authority that cascades through the scopes to resolve the final perm
 ```rust
 impl SecurityManager {
     pub async fn get_permission(&self, session_id: &str, tool: &dyn Tool, args: &str) -> Result<ToolPermission> {
-        // 1. Re-compute Config Hash & Check Workspace Trust boundary (if untrusted, cap at Ask)
+        // 1. Re-compute Config Hash & Check Workspace Trust boundary.
+        //    (If untrusted, cap at Ask. *This explicitly overrides and revokes any active Session grants*)
         // 2. Check SQLite for Session Overrides (respecting TTLs)
         // 3. Fall back to Project TOML configs (evaluating Argv Patterns first)
         // 4. Fall back to Global TOML configs...
