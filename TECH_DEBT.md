@@ -5,7 +5,6 @@ This document tracks technical debt and architectural improvements to be impleme
 ## 1. Tool Trait Split (Typed + Dyn)
 **Target:** `pluto-engine/src/tools/mod.rs`
 **Context:** Currently, the `Tool` trait requires every tool implementer to manually generate JSON schemas (`fn schema()`) and parse raw JSON strings (`fn execute()`). This creates boilerplate and stringly-typed execution.
-
 **Action:**
 Implement the "Typed + Dyn Trait Split" pattern.
 

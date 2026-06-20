@@ -8,7 +8,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::config::ToolsConfig;
-use crate::providers::ToolCall;
+use crate::providers::openai_types::ToolCall;
 use crate::registry::{Named, Registry};
 
 pub use context::ExecutionContext;

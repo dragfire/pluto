@@ -1,5 +1,8 @@
 pub mod google;
+pub mod openai;
+pub mod openai_types;
 pub mod openrouter;
+pub mod utils;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -10,68 +13,19 @@ use futures::Stream;
 use serde::{Deserialize, Serialize};
 
 use crate::config::ProvidersConfig;
+use crate::providers::openai_types::StreamEvent;
 use crate::registry::{Named, Registry};
 use crate::store::Message;
 
-// --------- Streaming ------------
-#[derive(Debug)]
-pub enum StreamEvent {
-    // A chunk of text content
-    TextChunk(String),
-
-    // A chunk of Reasoning (CoT) text
-    ReasoningChunk(String),
-
-    ToolCalls(Vec<ToolCall>),
-
-    // Terminal event: stream is complete
-    Done {
-        stop_reason: StopReason,
-        usage: Option<TokenUsage>,
-    },
-
-    // An error occurred mid-stream
-    Error(String),
-}
-
-#[derive(Debug, Clone)]
-pub enum StopReason {
-    EndTurn,
-    MaxTokens,
-    ToolCalls,
-    Error,
-}
-
-#[derive(Debug, Clone)]
-pub struct TokenUsage {
-    pub input_tokens: u32,
-    pub output_tokens: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub args: String,
-}
-
-pub enum LlmResponse {
-    Text(String),
-    ToolCalls(Vec<ToolCall>),
-}
-
 type TokenStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
+
+pub trait SseStreamParser: Send + 'static {
+    fn parse_event(&mut self, event: eventsource_stream::Event) -> Result<Option<StreamEvent>>;
+}
 
 #[async_trait]
 pub trait LlmProvider: Named + Send + Sync {
-    // Non-streaming
-    async fn send_messages(
-        &self,
-        history: &[Message],
-        tools: &[serde_json::Value],
-    ) -> Result<LlmResponse>;
-
-    // Returns a streaming response
+    // Returns a token stream
     async fn stream(&self, history: &[Message], tools: &[serde_json::Value])
     -> Result<TokenStream>;
 }
@@ -135,11 +89,11 @@ pub async fn build_registry(config: &ProvidersConfig) -> Result<LlmProviderRegis
         } else {
             or_cfg.model.clone()
         };
-        registry.add(Arc::new(openrouter::OpenRouterProvider {
-            client: client.clone(),
+        registry.add(Arc::new(openrouter::new_openrouter(
+            client.clone(),
             model,
             api_key,
-        }));
+        )));
     }
 
     if let Some(g_cfg) = &config.google {

@@ -4,7 +4,8 @@ use anyhow::Result;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
-use crate::providers::{LlmProviderRegistry, StreamEvent, ToolCall};
+use crate::providers::LlmProviderRegistry;
+use crate::providers::openai_types::{StreamEvent, ToolCall};
 use crate::store::{HistoryStore, Message, Role};
 use crate::tools::{ExecutionContext, ToolRegistry};
 
@@ -81,7 +82,10 @@ impl<H: HistoryStore> Agent<H> {
                                     .get_or_insert_with(Vec::new)
                                     .append(&mut calls);
                             }
-                            StreamEvent::Done { stop_reason: _, usage } => {
+                            StreamEvent::Done {
+                                stop_reason: _,
+                                usage,
+                            } => {
                                 if let Some(u) = usage {
                                     let _ = self
                                         .emit(AgentEvent::StreamUsage {

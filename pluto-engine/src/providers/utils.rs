@@ -1,0 +1,70 @@
+use std::collections::BTreeMap;
+
+use anyhow::anyhow;
+use eventsource_stream::Eventsource;
+use futures::StreamExt;
+
+use crate::providers::{SseStreamParser, TokenStream, openai_types::ToolCall};
+
+pub fn stream_sse<P>(response: reqwest::Response, mut parser: P) -> TokenStream
+where
+    P: SseStreamParser,
+{
+    let stream = async_stream::stream! {
+        let mut event_stream = response.bytes_stream().eventsource();
+        while let Some(event_res) = event_stream.next().await {
+            match event_res {
+                Ok(event) => match parser.parse_event(event) {
+                    Ok(Some(parsed_event)) => {
+                        let is_done = matches!(parsed_event, super::StreamEvent::Done { .. });
+                        yield Ok(parsed_event);
+                        if is_done {
+                            break;
+                        }
+                    }
+                    Ok(None) => continue,
+                    Err(e) => {
+                        yield Err(e);
+                        break;
+                    }
+                },
+                Err(e) => {
+                    yield Err(anyhow!("SSE Error: {}", e));
+                    break;
+                }
+            }
+        }
+    };
+    Box::pin(stream)
+}
+
+pub struct ToolCallAssembler {
+    calls: BTreeMap<u32, ToolCall>,
+}
+
+impl ToolCallAssembler {
+    pub fn new() -> Self {
+        Self {
+            calls: BTreeMap::new(),
+        }
+    }
+
+    pub fn push_id(&mut self, index: u32, id: String) {
+        let entry = self.calls.entry(index).or_insert(ToolCall::default());
+        entry.id = id;
+    }
+
+    pub fn push_name(&mut self, index: u32, name: String) {
+        let entry = self.calls.entry(index).or_insert(ToolCall::default());
+        entry.name = name;
+    }
+
+    pub fn push_args(&mut self, index: u32, args: String) {
+        let entry = self.calls.entry(index).or_insert(ToolCall::default());
+        entry.args.push_str(&args);
+    }
+
+    pub fn assemble(&mut self) -> Vec<ToolCall> {
+        std::mem::take(&mut self.calls).into_values().collect()
+    }
+}

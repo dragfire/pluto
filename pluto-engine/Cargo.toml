@@ -8,6 +8,7 @@ anyhow = "1.0.102"
 async-stream = "0.3.6"
 async-trait = "0.1.89"
 dotenvy = "0.15.7"
+eventsource-stream = "0.2.3"
 futures = "0.3.32"
 rand = "0.10.1"
 repomap = { path = "../repomap" }
