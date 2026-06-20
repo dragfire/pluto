@@ -95,7 +95,7 @@ To prevent prompt-fatigue in `Balanced` mode, overrides support argument-level m
 
 Instead, Pluto uses **Shell-less Direct Execution**:
 1. When evaluating a pattern match, the raw command string is tokenized using `shlex::split()` into a `Vec<String>` (argv).
-2. The engine checks if the first `N` arguments match the allowed pattern (e.g. `argv[0] == "npm" && argv[1] == "test"`).
+2. The engine checks if the first `N` arguments match the allowed pattern array.
 3. If it matches, the engine **bypasses the shell entirely** and executes the command directly via `Command::new(&argv[0]).args(&argv[1..])`.
 
 Because there is no `sh -c` involved in the execution, any shell operators (`&&`, `;`, `|`, `>`, `$()`) that the LLM tries to smuggle in become **inert literal strings** passed to the binary. The `npm` binary simply sees `"&&"` as an invalid flag and fails harmlessly. 
@@ -108,11 +108,23 @@ profile = "Balanced"
 
 [tools.overrides.bash]
 default = "Ask"
-# Evaluated against the tokenized Argv array. Executed WITHOUT a shell (`sh -c`).
-safe_argv_patterns = [["npm", "test"], ["git", "status"]] 
+# Store patterns as token arrays in TOML, not raw strings
+safe_argv_patterns = [["npm", "test"], ["cargo", "check"]] 
 
 [tools.overrides.delete_file]
 default = "Reject" # Hard-block this tool across all modes
+```
+
+```rust
+// The exact mechanism used to verify the match before Shell-less Direct Execution
+fn is_safe_prefix_match(command: &str, allowed_prefix: &[&str]) -> bool {
+    let argv = match shlex::split(command) {
+        Some(v) => v,
+        None => return false, // unparsable (unbalanced quotes etc.) -> Ask
+    };
+    argv.len() >= allowed_prefix.len()
+        && argv[..allowed_prefix.len()] == allowed_prefix[..]
+}
 ```
 
 ### The Security Manager
