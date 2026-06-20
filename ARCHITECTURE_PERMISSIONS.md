@@ -88,13 +88,19 @@ pub struct ToolsConfig {
 }
 ```
 
-### The Power-User Layer: Strict Argument Rejection
+### The Power-User Layer: Shell-less Direct Execution (Argv Matching)
 To prevent prompt-fatigue in `Balanced` mode, overrides support argument-level matching. 
 
-**Strict Lexer Rejection:** Simple glob prefixes (like `npm test*`) are strictly forbidden, as they reintroduce the blacklist bypass flaw (e.g. `npm test && rm -rf /`). Pluto enforces a "Strict Lexer Rejection" mechanism. Before a prefix match is evaluated, the raw command string is scanned. If *any* of the following shell control characters are present, the command is immediately hard-rejected to `Ask`:
-- `&&`, `||`, `;`, `|`, `>`, `<`, `$`, `` ` ``, `\n`
+**Critical Security Rule:** Any attempt to match prefixes on raw shell strings (e.g. checking if a command starts with `"npm test"`) is structurally flawed. It is a game of whack-a-mole against shell features (`&`, `\n`, `$IFS`, `{ ; }`).
 
-Only if the string is entirely free of shell chaining/substitution operators is the prefix allowed to match.
+Instead, Pluto uses **Shell-less Direct Execution**:
+1. When evaluating a pattern match, the raw command string is tokenized using `shlex::split()` into a `Vec<String>` (argv).
+2. The engine checks if the first `N` arguments match the allowed pattern (e.g. `argv[0] == "npm" && argv[1] == "test"`).
+3. If it matches, the engine **bypasses the shell entirely** and executes the command directly via `Command::new(&argv[0]).args(&argv[1..])`.
+
+Because there is no `sh -c` involved in the execution, any shell operators (`&&`, `;`, `|`, `>`, `$()`) that the LLM tries to smuggle in become **inert literal strings** passed to the binary. The `npm` binary simply sees `"&&"` as an invalid flag and fails harmlessly. 
+
+*Note: If a tool legitimately requires shell features (pipelines, env expansion), it cannot use the pattern-matching fast path. It must fall back to the `Ask` prompt, where a human verifies the raw `sh -c` string.*
 
 ```toml
 [tools]
@@ -102,8 +108,8 @@ profile = "Balanced"
 
 [tools.overrides.bash]
 default = "Ask"
-# Prefix matches are ONLY evaluated if the Strict Lexer Rejection passes.
-safe_prefixes = ["npm test", "git status"] 
+# Evaluated against the tokenized Argv array. Executed WITHOUT a shell (`sh -c`).
+safe_argv_patterns = [["npm", "test"], ["git", "status"]] 
 
 [tools.overrides.delete_file]
 default = "Reject" # Hard-block this tool across all modes
@@ -117,7 +123,7 @@ impl SecurityManager {
     pub async fn get_permission(&self, session_id: &str, tool: &dyn Tool, args: &str) -> Result<ToolPermission> {
         // 1. Re-compute Config Hash & Check Workspace Trust boundary (if untrusted, cap at Ask)
         // 2. Check SQLite for Session Overrides (respecting TTLs)
-        // 3. Fall back to Project TOML configs (evaluating Strict Lexer Patterns first)
+        // 3. Fall back to Project TOML configs (evaluating Argv Patterns first)
         // 4. Fall back to Global TOML configs...
         // 5. Resolve using tool.policies().into_iter().max().unwrap_or(ToolPolicy::Danger)
     }
