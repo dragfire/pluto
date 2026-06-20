@@ -8,6 +8,7 @@ pub struct EngineConfig {
     pub providers: ProvidersConfig,
     #[serde(default)]
     pub tools: ToolsConfig,
+    pub log_level: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
