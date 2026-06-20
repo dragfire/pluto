@@ -1,47 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-// --------- Streaming ------------
-#[derive(Debug)]
-pub enum StreamEvent {
-    // A chunk of text content
-    TextChunk(String),
-
-    // A chunk of Reasoning (CoT) text
-    ReasoningChunk(String),
-
-    ToolCalls(Vec<ToolCall>),
-
-    // Terminal event: stream is complete
-    Done {
-        stop_reason: StopReason,
-        usage: Option<TokenUsage>,
-    },
-
-    // An error occurred mid-stream
-    Error(String),
-}
-
-#[derive(Debug, Clone)]
-pub enum StopReason {
-    EndTurn,
-    MaxTokens,
-    ToolCalls,
-    Error,
-}
-
-#[derive(Debug, Clone)]
-pub struct TokenUsage {
-    pub input_tokens: u32,
-    pub output_tokens: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub args: String,
-}
-
 // ---------- Stream Types ---------
 #[derive(Deserialize, Debug)]
 pub struct StreamChunk {

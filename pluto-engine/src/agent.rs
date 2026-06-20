@@ -6,8 +6,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
-use crate::providers::LlmProviderRegistry;
-use crate::providers::openai_types::{StreamEvent, ToolCall};
+use crate::providers::{LlmProviderRegistry, StreamEvent, ToolCall};
 use crate::store::{HistoryStore, Message, Role};
 use crate::tools::{ExecutionContext, ToolRegistry};
 

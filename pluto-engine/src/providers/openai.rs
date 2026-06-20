@@ -3,8 +3,8 @@ use async_trait::async_trait;
 
 use crate::{
     providers::{
-        LlmProvider, SseStreamParser, TokenStream,
-        openai_types::{StopReason, StreamChunk, StreamEvent, TokenUsage, ToolCall},
+        LlmProvider, SseStreamParser, StopReason, StreamEvent, TokenStream, TokenUsage, ToolCall,
+        openai_types::StreamChunk,
         utils::{ToolCallAssembler, stream_sse},
     },
     registry::Named,

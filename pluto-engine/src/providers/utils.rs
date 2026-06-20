@@ -4,7 +4,7 @@ use anyhow::anyhow;
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
 
-use crate::providers::{SseStreamParser, TokenStream, openai_types::ToolCall};
+use crate::providers::{SseStreamParser, TokenStream, ToolCall};
 
 pub fn stream_sse<P>(response: reqwest::Response, mut parser: P) -> TokenStream
 where
