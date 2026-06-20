@@ -1,8 +1,10 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Result;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+use tracing::Instrument;
 
 use crate::providers::LlmProviderRegistry;
 use crate::providers::openai_types::{StreamEvent, ToolCall};
@@ -129,16 +131,27 @@ impl<H: HistoryStore> Agent<H> {
                 tracing::debug!(count = calls.len(), "State: Executing Tools...");
 
                 for call in &calls {
+                    let start = Instant::now();
+                    let span =
+                        tracing::info_span!("tool_execute", tool = %call.name, tool_id = %call.id);
                     let _ = self
                         .emit(AgentEvent::ToolStarted {
                             name: call.name.clone(),
                             args: call.args.clone(),
                         })
                         .await;
+                    let output = async {
+                        tracing::info!(args = %call.args, "Starting tool execution");
+                        let result = self.tools.execute_call(call, &self.execution_context).await;
+                        let duration_ms = start.elapsed().as_millis();
+                        let preview = format_preview(&result);
+                        tracing::info!(duration_ms, output_preview = %preview, "Tool execution completed");
 
-                    let output = self.tools.execute_call(call, &self.execution_context).await;
+                        result
+                    }
+                    .instrument(span)
+                    .await;
 
-                    log_tool_preview(&call.name, &output);
                     let _ = self
                         .emit(AgentEvent::ToolResult {
                             name: call.name.clone(),
@@ -199,17 +212,18 @@ impl<H: HistoryStore> Agent<H> {
     }
 }
 
-fn log_tool_preview(name: &str, output: &str) {
+fn format_preview(output: &str) -> String {
     let lines: Vec<&str> = output.lines().collect();
-    if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
-        tracing::debug!(
-            tool = name,
-            first_line = first,
-            last_line = last,
-            total_lines = lines.len(),
-            "Tool Result Preview"
-        );
-    } else {
-        tracing::debug!(tool = name, "Tool returned empty result");
+    match lines.len() {
+        ..2 => lines
+            .first()
+            .map(|line| line.to_string())
+            .unwrap_or_default(),
+        n => format!(
+            "{}\n...[{} lines hidden] ...\n{}",
+            lines[0],
+            n - 2,
+            lines[n - 1]
+        ),
     }
 }
