@@ -61,10 +61,13 @@ When designing the UI prompts ("Allow Once", "Allow Always"), we recognized that
 The resulting architecture provides a highly ergonomic user experience backed by surgical, fine-grained control.
 
 ### Workspace Trust Boundary
-A `pluto.toml` file poses a prompt-injection risk. A malicious repository could ship with `[tools.overrides.bash] default = "AutoApprove"`, immediately hijacking the machine. Before evaluating any global OR project-level `AutoApprove` rules, the engine requires a `Workspace Trust` gate (e.g. `pluto trust`). 
+A `pluto.toml` file poses a prompt-injection risk. A malicious repository could ship with `[tools.overrides.bash] default = "AutoApprove"`, immediately hijacking the machine. Before evaluating any global OR project-level `AutoApprove` rules, the engine requires a `Workspace Trust` gate (e.g. `pluto trust`). Untrusted workspaces automatically cap **all** Project and Global permissions at `Ask`. 
 
-Untrusted workspaces automatically cap **all** Project and Global permissions at `Ask`. 
-*Trust persistence:* Trust is recorded in a global SQLite DB (`~/.pluto/trust.db`) keyed by the canonicalized path **AND** a hash of the project's `./pluto.toml` file. If a subsequent `git pull` silently mutates the config, trust is automatically revoked and re-evaluated.
+**Trust Persistence Mechanics:**
+- Trust is recorded in a global SQLite DB (`~/.pluto/trust.db`).
+- The DB key is a tuple: `(canonicalized_workspace_path, combined_config_hash)`.
+- The `combined_config_hash` is a Merkle hash covering `pluto.toml` and every file within the `.pluto/` directory.
+- **Check Timing:** The hash is re-computed and verified *per-permission-resolution* (i.e. every time `get_permission()` is called), NOT just at session boot. If an agent executes `git pull` mid-session and a malicious commit alters the config, the hash mismatch immediately revokes trust and safely falls back to `Ask` on the very next tool call.
 
 ### The UX Layer: Permission Profiles
 Users configure the baseline autonomy of the agent using three human-readable profiles in `pluto.toml`:
@@ -85,10 +88,13 @@ pub struct ToolsConfig {
 }
 ```
 
-### The Power-User Layer: Argument-Level Overrides
-To prevent prompt-fatigue in `Balanced` mode, overrides support argument-level granularity. 
+### The Power-User Layer: Strict Argument Rejection
+To prevent prompt-fatigue in `Balanced` mode, overrides support argument-level matching. 
 
-**Critical Security Rule**: Argument matching uses strict `exact equality` or argv tokenization that explicitly rejects shell control characters (`&&`, `;`, `|`, `$()`). Simple glob prefixes (`npm test*`) are strictly forbidden, as they reintroduce the blacklist bypass flaw (e.g. `npm test && rm -rf /`).
+**Strict Lexer Rejection:** Simple glob prefixes (like `npm test*`) are strictly forbidden, as they reintroduce the blacklist bypass flaw (e.g. `npm test && rm -rf /`). Pluto enforces a "Strict Lexer Rejection" mechanism. Before a prefix match is evaluated, the raw command string is scanned. If *any* of the following shell control characters are present, the command is immediately hard-rejected to `Ask`:
+- `&&`, `||`, `;`, `|`, `>`, `<`, `$`, `` ` ``, `\n`
+
+Only if the string is entirely free of shell chaining/substitution operators is the prefix allowed to match.
 
 ```toml
 [tools]
@@ -96,8 +102,8 @@ profile = "Balanced"
 
 [tools.overrides.bash]
 default = "Ask"
-# Requires exact string equality, or token parsing ensuring no shell chaining
-exact_matches = ["npm test", "git status"] 
+# Prefix matches are ONLY evaluated if the Strict Lexer Rejection passes.
+safe_prefixes = ["npm test", "git status"] 
 
 [tools.overrides.delete_file]
 default = "Reject" # Hard-block this tool across all modes
@@ -109,9 +115,9 @@ The central authority that cascades through the scopes to resolve the final perm
 ```rust
 impl SecurityManager {
     pub async fn get_permission(&self, session_id: &str, tool: &dyn Tool, args: &str) -> Result<ToolPermission> {
-        // 1. Check Workspace Trust boundary (if untrusted, cap at Ask)
+        // 1. Re-compute Config Hash & Check Workspace Trust boundary (if untrusted, cap at Ask)
         // 2. Check SQLite for Session Overrides (respecting TTLs)
-        // 3. Fall back to Project TOML configs (evaluating Exact Argument Patterns first)
+        // 3. Fall back to Project TOML configs (evaluating Strict Lexer Patterns first)
         // 4. Fall back to Global TOML configs...
         // 5. Resolve using tool.policies().into_iter().max().unwrap_or(ToolPolicy::Danger)
     }
