@@ -1,4 +1,4 @@
-# Pluto Roadmap
+# Pluto Roadmap & Technical Debt
 
 ## Completed
 
@@ -17,23 +17,28 @@
 - [x] Serde derives on all domain types (`AgentState`, `ToolCall`, `Message`, `Role`)
 - [x] `ListDirTool` for directory inspection
 - [x] Agent autonomous sandbox security audit & canonicalize patch
-
-## In Progress
-
-- [ ] Streaming architecture — refactor `LlmProvider` to return a token stream instead of blocking on the full response
+- [x] Streaming architecture — refactored `LlmProvider` to return a token stream
+- [x] `AgentEvent` enum and `tokio::sync::broadcast` event bus (in CLI)
+- [x] `SqliteStore` — replaced `MockDb` with `sqlx` + SQLite persistence
+- [x] Architecture design for `SecurityManager` (Tool permission profiles, overrides, profiles)
 
 ## Up Next
 
-- [ ] `AgentEvent` enum and `tokio::sync::broadcast` event bus
-- [ ] `SqliteStore` — replace `MockDb` with `sqlx` + SQLite persistence
+- [ ] Google Provider completion (implement `stream()` and JSON tools for Gemini)
+- [ ] Implement `SecurityManager` and `AwaitingToolConfirmation` state mechanics
+- [ ] Implement the "Typed + Dyn Trait Split" pattern for tools (`TypedTool` vs `DynTool`) to remove JSON schema boilerplate
 - [ ] Background orchestration — `Agent::spawn_background_worker()`
-- [ ] `AwaitingToolConfirmation` state for human-in-the-loop tool approval
 - [ ] `pluto-server` — `axum` API with SSE streaming endpoint
+
+## Logging Improvements Backlog
+- **Session-wide spans**: Wrap each *turn* in a span with `session_id`, `turn_id`, and `model`.
+- **Tool execution spans**: Add a span logging args, latency, and errors for profiling.
+- **Token usage structured logging**: Enables log parsers to aggregate usage.
+- **`StreamEvent` structured logging**: Visibility into LLM behavior; easy spotting of unexpected tool calls.
 
 ## Future Ideas
 
-- [ ] `RepoMapTool` — make repo map an on-demand tool instead of static system prompt. Should be able to query a directory and produce map of that directory (agent scoped). Limit token budget (12... more files of exceeded limit). Plan what happens when directory map exceeds token budget.
-- [ ] `pluto-cli` polish — `.pluto_history` file, graceful Ctrl+C, error recovery
-- [ ] Tool permission profiles in config (safe / standard / full)
-- [ ] Web UI frontend consuming the `pluto-server` SSE stream
-- [ ] Multi-agent orchestration (agents spawning sub-agents)
+- [ ] `RepoMapTool` — make repo map an on-demand tool instead of static system prompt.
+- [ ] `pluto-cli` polish — `.pluto_history` file, graceful Ctrl+C, error recovery.
+- [ ] Web UI frontend consuming the `pluto-server` SSE stream.
+- [ ] Multi-agent orchestration (agents spawning sub-agents).
