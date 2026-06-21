@@ -27,6 +27,9 @@
 - [ ] Google Provider completion (implement `stream()` and JSON tools for Gemini)
 - [ ] Implement `SecurityManager` and `AwaitingToolConfirmation` state mechanics
 - [ ] Implement the "Typed + Dyn Trait Split" pattern for tools (`TypedTool` vs `DynTool`) to remove JSON schema boilerplate
+- [ ] Implement **VCR / WireMock Testing Strategy**:
+  - Create a `MockProvider` (using `wiremock` pattern) for high-concurrency parallel agent stress testing.
+  - Finalize parallel agent stress testing with a `Builder` pattern for mocking SSE stream payloads.
 - [ ] Background orchestration — `Agent::spawn_background_worker()`
 - [ ] `pluto-server` — `axum` API with SSE streaming endpoint
 
