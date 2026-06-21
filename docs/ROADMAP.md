@@ -39,9 +39,31 @@
 - **Token usage structured logging**: Enables log parsers to aggregate usage.
 - **`StreamEvent` structured logging**: Visibility into LLM behavior; easy spotting of unexpected tool calls.
 
+## Path to v1.0 (Public Release)
+
+To confidently announce Pluto on Reddit/HN without getting ridiculed for glaring vulnerabilities or terrible UX, the following criteria must be met:
+
+### 1. Bulletproof Security
+- [ ] **SecurityManager Implementation**: `AutoApprove`, `Ask`, and `Reject` state mechanics must be fully wired up.
+- [ ] **Workspace Trust Boundary**: Implement the Merkle hash `combined_config_hash` verification for `pluto.toml` and `.pluto/` so cloning a malicious repo cannot hijack the agent.
+- [ ] **Shell-less Bash Execution**: Ensure the `BashTool` parses arguments without passing through `sh -c` to eliminate injection vulnerabilities.
+
+### 2. Multi-Platform Polyglot Support
+- [ ] **Tree-sitter Expansion**: The `repomap` currently lacks support for non-Rust languages. Add `tree-sitter` definitions for TypeScript, Python, and Go so the agent is useful to web and data devs.
+
+### 3. TUI & CLI Polish
+- [ ] **Ratatui Dashboard**: Migrate from the basic `rustyline` REPL to a rich `ratatui` dashboard. Consume the `tokio::sync::broadcast` `AgentEvent` channel to render live tool-execution spinners, split-panes for logs vs chat, and interactive approval modals.
+- [ ] **Graceful Shutdown**: Implement `tokio::signal::ctrl_c()` so hitting `Ctrl+C` cleanly cancels tools without corrupting the DB or leaving dangling processes.
+- [ ] **History & Recovery**: Add proper fallback error recovery if the LLM provider crashes mid-stream.
+- [ ] **Binary Diet**: Trim bloated `tokio` features (remove `"full"`) and optimize `Cargo.toml` so `cargo install` is fast and lightweight.
+
+### 4. Docs & Marketing
+- [ ] **Showcase Repository**: Build an `examples/` directory demonstrating `Balanced` vs `Autonomous` modes via `pluto.toml`.
+- [ ] **Terminal Recording**: Generate a high-quality `vhs` (charmbracelet) GIF for the `README.md` showing Pluto autonomously solving a bug and then pausing for user permission before executing tests.
+
 ## Future Ideas
 
 - [ ] `RepoMapTool` — make repo map an on-demand tool instead of static system prompt.
 - [ ] `pluto-cli` polish — `.pluto_history` file, graceful Ctrl+C, error recovery.
 - [ ] Web UI frontend consuming the `pluto-server` SSE stream.
-- [ ] Multi-agent orchestration (agents spawning sub-agents).
+- [ ] **DAG YAML Orchestration**: Elevate the engine to parse a `pipeline.yaml` DAG graph, deterministically routing execution between specialized agents across a shared `SqliteStore` blackboard (a Rust-native declarative alternative to LangGraph).
