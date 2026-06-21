@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentState;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::Type)]
+#[sqlx(type_name = "TEXT", rename_all = "lowercase")]
 pub enum Role {
     User,
     Assistant,
@@ -18,7 +19,6 @@ pub enum Role {
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Message {
-    #[sqlx(json)]
     pub role: Role,
     pub content: String,
     pub tool_call_id: Option<String>,

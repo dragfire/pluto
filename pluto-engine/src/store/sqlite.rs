@@ -74,7 +74,7 @@ impl HistoryStore for SqliteStore {
         sqlx::query(
             "INSERT INTO messages (role, session_id, tool_call_id, content) VALUES (?, ?, ?, ?)",
         )
-        .bind(Json(&msg.role))
+        .bind(&msg.role)
         .bind(session_id)
         .bind(&msg.tool_call_id)
         .bind(&msg.content)
@@ -84,17 +84,15 @@ impl HistoryStore for SqliteStore {
     }
 
     async fn get_state(&self, session_id: &str) -> Result<AgentState> {
-        let row_opt = sqlx::query("SELECT state_json FROM agent_states WHERE session_id = ?")
-            .bind(session_id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row_opt: Option<String> =
+            sqlx::query_scalar("SELECT state_json FROM agent_states WHERE session_id = ?")
+                .bind(session_id)
+                .fetch_optional(&self.pool)
+                .await?;
 
-        Ok(row_opt
-            .map(|row| {
-                let Json(state): Json<AgentState> = row.get("state_json");
-                state
-            })
-            .unwrap_or(AgentState::AwaitingUser))
+        row_opt
+            .map(|row| serde_json::from_str(&row).map_err(Into::into))
+            .unwrap_or(Ok(AgentState::AwaitingUser))
     }
 
     async fn update_state(&self, session_id: &str, state: AgentState) -> Result<()> {
