@@ -53,6 +53,7 @@ To confidently announce Pluto on Reddit/HN without getting ridiculed for glaring
 
 ### 3. TUI & CLI Polish
 - [ ] **Ratatui Dashboard**: Migrate from the basic `rustyline` REPL to a rich `ratatui` dashboard. Consume the `tokio::sync::broadcast` `AgentEvent` channel to render live tool-execution spinners, split-panes for logs vs chat, and interactive approval modals.
+- [ ] **Multi-Tab Worktree UI**: Each tab spawns an independent `TabSession` (own `session_id`, `ExecutionContext`, `broadcast::Receiver<AgentEvent>`) backed by a `git worktree`. A `WorktreeManager` handles worktree create/destroy lifecycle. The `ratatui` event loop uses `tokio::select!` to multiplex terminal input and all tab event channels simultaneously. Tab switching routes keypresses only to the active agent.
 - [ ] **Graceful Shutdown**: Implement `tokio::signal::ctrl_c()` so hitting `Ctrl+C` cleanly cancels tools without corrupting the DB or leaving dangling processes.
 - [ ] **History & Recovery**: Add proper fallback error recovery if the LLM provider crashes mid-stream.
 - [ ] **Binary Diet**: Trim bloated `tokio` features (remove `"full"`) and optimize `Cargo.toml` so `cargo install` is fast and lightweight.
