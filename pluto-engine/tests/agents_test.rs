@@ -1,4 +1,4 @@
-use std::{fmt::format, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use futures::StreamExt;
 use pluto_engine::providers::{

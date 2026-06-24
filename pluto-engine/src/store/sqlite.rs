@@ -1,7 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use sqlx::{
-    Row, SqlitePool,
+    SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
     types::Json,
 };

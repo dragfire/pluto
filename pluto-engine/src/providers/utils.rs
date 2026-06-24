@@ -42,6 +42,12 @@ pub struct ToolCallAssembler {
     calls: BTreeMap<u32, ToolCall>,
 }
 
+impl Default for ToolCallAssembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ToolCallAssembler {
     pub fn new() -> Self {
         Self {
@@ -50,17 +56,17 @@ impl ToolCallAssembler {
     }
 
     pub fn push_id(&mut self, index: u32, id: String) {
-        let entry = self.calls.entry(index).or_insert(ToolCall::default());
+        let entry = self.calls.entry(index).or_default();
         entry.id = id;
     }
 
     pub fn push_name(&mut self, index: u32, name: String) {
-        let entry = self.calls.entry(index).or_insert(ToolCall::default());
+        let entry = self.calls.entry(index).or_default();
         entry.name = name;
     }
 
     pub fn push_args(&mut self, index: u32, args: String) {
-        let entry = self.calls.entry(index).or_insert(ToolCall::default());
+        let entry = self.calls.entry(index).or_default();
         entry.args.push_str(&args);
     }
 

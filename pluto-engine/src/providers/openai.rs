@@ -48,6 +48,12 @@ pub struct OpenAiParser {
     last_usage: Option<TokenUsage>,
 }
 
+impl Default for OpenAiParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OpenAiParser {
     pub fn new() -> Self {
         Self {
