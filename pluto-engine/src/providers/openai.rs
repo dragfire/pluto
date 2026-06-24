@@ -69,6 +69,7 @@ impl SseStreamParser for OpenAiParser {
         let mut last_usage: Option<TokenUsage> = None;
 
         if data == "[DONE]" {
+            tracing::debug!("Stream finished: [DONE] sentinel received");
             return Ok(Some(StreamEvent::Done {
                 stop_reason: StopReason::EndTurn,
                 usage: last_usage,
@@ -107,6 +108,7 @@ impl SseStreamParser for OpenAiParser {
         // 2. Check for completion
         if let Some(reason) = &choice.finish_reason {
             if reason == "stop" {
+                tracing::debug!("Stream finished: finish_reason=stop");
                 return Ok(Some(StreamEvent::Done {
                     stop_reason: StopReason::EndTurn,
                     usage: last_usage.take(),
@@ -126,6 +128,7 @@ impl SseStreamParser for OpenAiParser {
         if let Some(content) = choice.delta.content.as_ref()
             && !content.is_empty()
         {
+            tracing::debug!(content = %content, "TextChunk");
             return Ok(Some(StreamEvent::TextChunk(content.to_string())));
         }
 
@@ -171,7 +174,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
             payload["tool_choice"] = serde_json::json!("auto");
         }
 
-        tracing::debug!("Sending request to OpenRouter...");
+        tracing::debug!(url = %self.base_url, model = %self.model, provider = %self.name, "Sending stream request");
 
         let response = self
             .client
