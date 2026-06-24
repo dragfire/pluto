@@ -25,6 +25,7 @@ pub struct ProvidersConfig {
 #[derive(Debug, Deserialize)]
 pub struct OpenRouterConfig {
     pub model: String,
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

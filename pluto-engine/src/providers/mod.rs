@@ -134,6 +134,7 @@ pub async fn build_registry(config: &ProvidersConfig) -> Result<LlmProviderRegis
             client.clone(),
             model,
             api_key,
+            or_cfg.base_url.clone(),
         )));
     }
 

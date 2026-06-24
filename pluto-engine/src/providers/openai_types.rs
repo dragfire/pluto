@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 // ---------- Stream Types ---------
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Default)]
 pub struct StreamChunk {
     pub id: String,
     pub object: String,
@@ -11,7 +11,7 @@ pub struct StreamChunk {
     pub usage: Option<ChunkUsage>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Default)]
 pub struct ChunkChoice {
     pub index: u32,
     pub delta: ChunkDelta,
@@ -19,7 +19,7 @@ pub struct ChunkChoice {
     pub native_finish_reason: Option<String>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Default)]
 pub struct ChunkDelta {
     pub role: Option<String>,
     pub content: Option<String>,
@@ -27,7 +27,7 @@ pub struct ChunkDelta {
     pub tool_calls: Option<Vec<ChunkToolCall>>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Default)]
 pub struct ChunkToolCall {
     pub index: u32,
 
@@ -36,14 +36,14 @@ pub struct ChunkToolCall {
     pub function: Option<ChunkFunction>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Default)]
 pub struct ChunkFunction {
     pub name: Option<String>,
 
     pub arguments: Option<String>,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct ChunkUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
