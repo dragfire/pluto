@@ -13,9 +13,15 @@ use wiremock::{
 
 #[tokio::test]
 async fn test_parallel_agents() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_test_writer()
+        .try_init();
+
     let server = MockServer::start().await;
     let sse_payload = StreamPayloadBuilder::new()
         .chunk(|c| c.content("Thinking..."))
+        .chunk(|c| c.content("Let me make some tool calls"))
         .chunk(|c| {
             c.add_tool_call(Some("call_1"), Some("bash"), Some("{}"))
                 .finish_reason("tool_calls")
