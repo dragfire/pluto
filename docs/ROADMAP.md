@@ -52,11 +52,15 @@ To confidently announce Pluto on Reddit/HN without getting ridiculed for glaring
 - [ ] **Tree-sitter Expansion**: The `repomap` currently lacks support for non-Rust languages. Add `tree-sitter` definitions for TypeScript, Python, and Go so the agent is useful to web and data devs.
 
 ### 3. TUI & CLI Polish
-- [ ] **Ratatui Dashboard**: Migrate from the basic `rustyline` REPL to a rich `ratatui` dashboard. Consume the `tokio::sync::broadcast` `AgentEvent` channel to render live tool-execution spinners, split-panes for logs vs chat, and interactive approval modals.
-- [ ] **Multi-Tab Worktree UI**: Each tab spawns an independent `TabSession` (own `session_id`, `ExecutionContext`, `broadcast::Receiver<AgentEvent>`) backed by a `git worktree`. A `WorktreeManager` handles worktree create/destroy lifecycle. The `ratatui` event loop uses `tokio::select!` to multiplex terminal input and all tab event channels simultaneously. Tab switching routes keypresses only to the active agent.
-- [ ] **Graceful Shutdown**: Implement `tokio::signal::ctrl_c()` so hitting `Ctrl+C` cleanly cancels tools without corrupting the DB or leaving dangling processes.
-- [ ] **History & Recovery**: Add proper fallback error recovery if the LLM provider crashes mid-stream.
-- [ ] **Binary Diet**: Trim bloated `tokio` features (remove `"full"`) and optimize `Cargo.toml` so `cargo install` is fast and lightweight.
+
+Ratatui migration follows a layered architecture — each sprint ships independently and unlocks the next layer via `pluto.toml` feature flags.
+
+- [ ] **Sprint 1 — Core (Layer 0)**: Replace `rustyline` REPL with a `ratatui` event loop. `crossterm` for input. `tokio::select!` multiplexes keypresses and `AgentEvent` channel. Same UX as today but fully rendered. Includes graceful `Ctrl+C` shutdown.
+- [ ] **Sprint 2 — Sidebar (Layer 1)**: Add optional sidebar panel (`sidebar = true` in `pluto.toml`) with live tool tracker + token usage bars. Corresponds to Design B.
+- [ ] **Sprint 3 — Conversation Style (Layer 2)**: Alternative message renderer with role labels and message blocks (`style = "conversation"`). Corresponds to Design C.
+- [ ] **Sprint 4 — Multi-Tab Worktree (Layer 3)**: Tab bar + `TabSession` + `WorktreeManager`. Gated behind `tabs = true`. Requires `WorktreeManager` to land first. Corresponds to Design D.
+- [ ] **History & Recovery**: Proper fallback error recovery if the LLM provider crashes mid-stream.
+- [ ] **Binary Diet**: Trim bloated `tokio` features (remove `"full"`) and optimize `Cargo.toml`.
 
 ### 4. Docs & Marketing
 - [ ] **Showcase Repository**: Build an `examples/` directory demonstrating `Balanced` vs `Autonomous` modes via `pluto.toml`.
