@@ -23,6 +23,7 @@ pub struct ChunkChoice {
 pub struct ChunkDelta {
     pub role: Option<String>,
     pub content: Option<String>,
+    #[serde(alias = "reasoning_content")]
     pub reasoning: Option<String>,
     pub tool_calls: Option<Vec<ChunkToolCall>>,
 }

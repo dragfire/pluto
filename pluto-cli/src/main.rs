@@ -151,7 +151,7 @@ where
                             crossterm::event::KeyCode::Char('c')
                                 if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
                             {
-                                app.set_quit();
+                                app.cancel_or_quit();
                             }
 
                             crossterm::event::KeyCode::Char('q') => {
@@ -175,7 +175,7 @@ where
                                     let agent_clone = Arc::clone(&agent);
                                     let session_id_clone = session_id.to_string();
 
-                                    tokio::spawn(async move {
+                                    let task = tokio::spawn(async move {
                                         if let Err(e) = agent_clone.run_loop(&session_id_clone).await {
                                             tracing::error!(error = %e, "run_loop failed");
                                             let _ = agent_clone
@@ -183,6 +183,7 @@ where
                                                 .await;
                                         }
                                     });
+                                    app.agent_task = Some(task.abort_handle());
                                 }
                             }
 

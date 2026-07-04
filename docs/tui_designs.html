@@ -1,974 +1,628 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Pluto TUI — Design Previews</title>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <style>
-    :root {
-      --bg: #0d0d0f;
-      --surface: #141418;
-      --border: #2a2a35;
-      --text: #c9d1d9;
-      --muted: #6e7681;
-      --accent: #7c6af7;
-      --accent2: #3fb9a0;
-      --warn: #e3a046;
-      --error: #f47067;
-      --success: #57ab5a;
-      --blue: #539bf5;
-    }
-
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-
-    body {
-      background: var(--bg);
-      color: var(--text);
-      font-family: 'Inter', sans-serif;
-      min-height: 100vh;
-      padding: 48px 32px;
-    }
-
-    h1 {
-      font-size: 28px;
-      font-weight: 700;
-      background: linear-gradient(135deg, #7c6af7, #3fb9a0);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      margin-bottom: 8px;
-    }
-
-    .subtitle {
-      color: var(--muted);
-      font-size: 14px;
-      margin-bottom: 48px;
-    }
-
-    .design-section {
-      margin-bottom: 72px;
-    }
-
-    .design-label {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 16px;
-    }
-
-    .design-label h2 {
-      font-size: 18px;
-      font-weight: 600;
-      color: var(--text);
-    }
-
-    .badge {
-      font-size: 11px;
-      font-weight: 600;
-      padding: 3px 10px;
-      border-radius: 20px;
-      letter-spacing: 0.5px;
-      text-transform: uppercase;
-    }
-
-    .badge-simple { background: #2a2a35; color: var(--muted); }
-    .badge-recommended { background: rgba(124,106,247,0.2); color: var(--accent); border: 1px solid rgba(124,106,247,0.4); }
-    .badge-advanced { background: rgba(63,185,160,0.15); color: var(--accent2); border: 1px solid rgba(63,185,160,0.3); }
-
-    .design-desc {
-      color: var(--muted);
-      font-size: 13px;
-      margin-bottom: 20px;
-      max-width: 680px;
-      line-height: 1.6;
-    }
-
-    /* Terminal frame */
-    .terminal {
-      background: #0a0a0c;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      overflow: hidden;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 13px;
-      box-shadow: 0 24px 80px rgba(0,0,0,0.6), 0 0 0 1px rgba(255,255,255,0.03);
-      max-width: 900px;
-    }
-
-    .terminal-chrome {
-      background: #1a1a20;
-      border-bottom: 1px solid var(--border);
-      padding: 10px 16px;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .dot { width: 12px; height: 12px; border-radius: 50%; }
-    .dot-red { background: #ff5f57; }
-    .dot-yellow { background: #febc2e; }
-    .dot-green { background: #28c840; }
-
-    .terminal-title {
-      flex: 1;
-      text-align: center;
-      color: var(--muted);
-      font-size: 12px;
-      font-family: 'JetBrains Mono', monospace;
-    }
-
-    /* ============= DESIGN 1: Minimal Split ============= */
-    .d1-container {
-      display: flex;
-      flex-direction: column;
-      height: 480px;
-    }
-
-    .d1-titlebar {
-      background: #111116;
-      border-bottom: 1px solid var(--border);
-      padding: 6px 14px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 12px;
-    }
-
-    .d1-title-left { display: flex; align-items: center; gap: 10px; }
-    .d1-logo { color: var(--accent); font-weight: 700; }
-    .d1-session { color: var(--muted); font-size: 11px; }
-
-    .d1-status {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 11px;
-    }
-
-    .status-dot {
-      width: 7px; height: 7px;
-      border-radius: 50%;
-      animation: pulse 1.5s infinite;
-    }
-
-    .status-thinking { background: var(--warn); box-shadow: 0 0 6px var(--warn); }
-    .status-idle { background: var(--success); }
-    .status-tool { background: var(--blue); box-shadow: 0 0 6px var(--blue); }
-
-    @keyframes pulse {
-      0%, 100% { opacity: 1; }
-      50% { opacity: 0.4; }
-    }
-
-    .d1-output {
-      flex: 1;
-      padding: 14px;
-      overflow-y: auto;
-      line-height: 1.7;
-    }
-
-    .d1-input-bar {
-      border-top: 1px solid var(--border);
-      padding: 10px 14px;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      background: #0d0d10;
-    }
-
-    .d1-prompt { color: var(--accent); font-weight: 700; }
-    .d1-cursor {
-      display: inline-block;
-      width: 2px; height: 15px;
-      background: var(--accent);
-      animation: blink 1s infinite;
-      vertical-align: middle;
-      margin-left: 2px;
-    }
-
-    @keyframes blink {
-      0%, 100% { opacity: 1; }
-      50% { opacity: 0; }
-    }
-
-    .msg-user { color: var(--blue); }
-    .msg-agent { color: var(--text); }
-    .msg-tool { color: var(--warn); }
-    .msg-tool-result { color: var(--success); }
-    .msg-muted { color: var(--muted); }
-    .msg-accent { color: var(--accent); }
-    .msg-error { color: var(--error); }
-
-    /* ============= DESIGN 2: Dashboard ============= */
-    .d2-container {
-      display: flex;
-      flex-direction: column;
-      height: 520px;
-    }
-
-    .d2-titlebar {
-      background: #111116;
-      border-bottom: 1px solid var(--border);
-      padding: 0 14px;
-      display: flex;
-      align-items: stretch;
-      height: 36px;
-    }
-
-    .d2-tab {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      padding: 0 14px;
-      font-size: 12px;
-      color: var(--muted);
-      border-bottom: 2px solid transparent;
-      cursor: pointer;
-    }
-
-    .d2-tab.active {
-      color: var(--text);
-      border-bottom-color: var(--accent);
-    }
-
-    .d2-tab-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent2); }
-    .d2-tab-dot2 { width: 6px; height: 6px; border-radius: 50%; background: var(--blue); }
-
-    .d2-spacer { flex: 1; }
-
-    .d2-meta {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      font-size: 11px;
-      color: var(--muted);
-    }
-
-    .d2-body {
-      display: flex;
-      flex: 1;
-      overflow: hidden;
-    }
-
-    .d2-main {
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-      border-right: 1px solid var(--border);
-    }
-
-    .d2-chat { flex: 1; padding: 14px; overflow-y: auto; line-height: 1.7; }
-
-    .d2-sidebar {
-      width: 240px;
-      display: flex;
-      flex-direction: column;
-    }
-
-    .d2-sidebar-section {
-      border-bottom: 1px solid var(--border);
-      padding: 10px 12px;
-    }
-
-    .d2-sidebar-title {
-      font-size: 10px;
-      text-transform: uppercase;
-      letter-spacing: 1px;
-      color: var(--muted);
-      margin-bottom: 8px;
-      font-weight: 600;
-    }
-
-    .tool-item {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 11px;
-      padding: 4px 0;
-    }
-
-    .tool-icon { font-size: 13px; }
-
-    .tool-running {
-      color: var(--warn);
-    }
-
-    .tool-done {
-      color: var(--success);
-    }
-
-    .tool-queued {
-      color: var(--muted);
-    }
-
-    .usage-bar-wrap {
-      margin-top: 4px;
-    }
-
-    .usage-label {
-      display: flex;
-      justify-content: space-between;
-      font-size: 10px;
-      color: var(--muted);
-      margin-bottom: 4px;
-    }
-
-    .usage-bar {
-      height: 3px;
-      background: #2a2a35;
-      border-radius: 2px;
-      overflow: hidden;
-    }
-
-    .usage-fill {
-      height: 100%;
-      border-radius: 2px;
-    }
-
-    .fill-purple { background: var(--accent); width: 42%; }
-    .fill-teal { background: var(--accent2); width: 28%; }
-
-    .d2-input-bar {
-      border-top: 1px solid var(--border);
-      padding: 10px 14px;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      background: #0d0d10;
-    }
-
-    .spinner {
-      display: inline-block;
-      animation: spin 1s linear infinite;
-    }
-
-    @keyframes spin {
-      from { transform: rotate(0deg); }
-      to { transform: rotate(360deg); }
-    }
-
-    /* ============= DESIGN 3: Focused / Claude-style ============= */
-    .d3-container {
-      display: flex;
-      flex-direction: column;
-      height: 500px;
-    }
-
-    .d3-header {
-      padding: 12px 18px;
-      background: linear-gradient(90deg, rgba(124,106,247,0.08), transparent);
-      border-bottom: 1px solid rgba(124,106,247,0.15);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-
-    .d3-logo {
-      font-size: 14px;
-      font-weight: 700;
-      color: var(--accent);
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .d3-pills {
-      display: flex;
-      gap: 8px;
-    }
-
-    .pill {
-      font-size: 10px;
-      padding: 3px 9px;
-      border-radius: 20px;
-      border: 1px solid;
-    }
-
-    .pill-model { border-color: rgba(124,106,247,0.3); color: var(--accent); }
-    .pill-session { border-color: var(--border); color: var(--muted); }
-    .pill-idle { border-color: rgba(87,171,90,0.3); color: var(--success); }
-    .pill-thinking { border-color: rgba(227,160,70,0.3); color: var(--warn); }
-
-    .d3-output {
-      flex: 1;
-      padding: 20px 60px;
-      overflow-y: auto;
-      line-height: 1.8;
-    }
-
-    .d3-msg-wrap {
-      margin-bottom: 16px;
-    }
-
-    .d3-role {
-      font-size: 10px;
-      text-transform: uppercase;
-      letter-spacing: 1px;
-      font-weight: 600;
-      margin-bottom: 4px;
-    }
-
-    .role-user { color: var(--blue); }
-    .role-assistant { color: var(--accent); }
-    .role-tool { color: var(--warn); }
-
-    .d3-content {
-      color: var(--text);
-      font-size: 13px;
-    }
-
-    .d3-tool-block {
-      background: rgba(227,160,70,0.06);
-      border: 1px solid rgba(227,160,70,0.2);
-      border-radius: 6px;
-      padding: 8px 12px;
-      margin-top: 4px;
-      font-size: 12px;
-    }
-
-    .d3-footer {
-      padding: 12px 60px;
-      border-top: 1px solid var(--border);
-      background: rgba(0,0,0,0.2);
-    }
-
-    .d3-input-wrap {
-      background: #1a1a22;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 14px;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      transition: border-color 0.2s;
-    }
-
-    .d3-input-wrap:hover { border-color: var(--accent); }
-
-    .d3-input-text { flex: 1; color: var(--text); font-size: 13px; }
-    .d3-hint { font-size: 11px; color: var(--muted); margin-top: 6px; text-align: center; }
-
-    /* ============= DESIGN 4: Multi-Tab ============= */
-    .d4-container {
-      display: flex;
-      flex-direction: column;
-      height: 520px;
-    }
-
-    .d4-tabbar {
-      display: flex;
-      align-items: stretch;
-      background: #0f0f14;
-      border-bottom: 1px solid var(--border);
-      padding: 0 8px;
-      height: 38px;
-      overflow-x: auto;
-    }
-
-    .d4-tab {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      padding: 0 14px;
-      font-size: 12px;
-      color: var(--muted);
-      border-bottom: 2px solid transparent;
-      white-space: nowrap;
-      cursor: pointer;
-    }
-
-    .d4-tab.active {
-      color: var(--text);
-      border-bottom-color: var(--accent);
-      background: rgba(124,106,247,0.05);
-    }
-
-    .d4-tab-indicator {
-      width: 7px; height: 7px;
-      border-radius: 50%;
-    }
-
-    .ind-thinking { background: var(--warn); animation: pulse 1.5s infinite; }
-    .ind-idle { background: var(--muted); }
-    .ind-done { background: var(--success); }
-
-    .d4-new-tab {
-      display: flex;
-      align-items: center;
-      padding: 0 12px;
-      color: var(--muted);
-      font-size: 16px;
-      cursor: pointer;
-    }
-
-    .d4-new-tab:hover { color: var(--accent); }
-
-    .d4-body {
-      display: flex;
-      flex: 1;
-      overflow: hidden;
-    }
-
-    .d4-output {
-      flex: 1;
-      padding: 14px 18px;
-      line-height: 1.7;
-      overflow-y: auto;
-    }
-
-    .d4-status-strip {
-      border-top: 1px solid var(--border);
-      background: #0d0d10;
-      padding: 4px 14px;
-      display: flex;
-      align-items: center;
-      gap: 16px;
-      font-size: 11px;
-      color: var(--muted);
-    }
-
-    .d4-status-item { display: flex; align-items: center; gap: 5px; }
-    .d4-status-item .val { color: var(--text); }
-
-    .d4-input-bar {
-      border-top: 1px solid var(--border);
-      padding: 10px 14px;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      background: #0a0a0d;
-    }
-
-    /* ============ Shared output line helpers =========== */
-    .line { margin-bottom: 2px; }
-    .line-gap { margin-bottom: 10px; }
-
-    /* Confirmation modal overlay */
-    .d2-modal-overlay {
-      display: none;
-    }
-
-    /* selector buttons */
-    .design-actions {
-      display: flex;
-      gap: 12px;
-      margin-top: 20px;
-    }
-
-    .btn {
-      padding: 9px 22px;
-      border-radius: 6px;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-      border: none;
-      transition: all 0.2s;
-      font-family: 'Inter', sans-serif;
-    }
-
-    .btn-primary {
-      background: var(--accent);
-      color: #fff;
-    }
-
-    .btn-primary:hover { background: #6a57e8; transform: translateY(-1px); }
-
-    .btn-secondary {
-      background: transparent;
-      color: var(--muted);
-      border: 1px solid var(--border);
-    }
-
-    .btn-secondary:hover { border-color: var(--accent); color: var(--accent); }
-
-    .selection-badge {
-      display: none;
-      align-items: center;
-      gap: 6px;
-      font-size: 13px;
-      color: var(--success);
-      font-weight: 600;
-    }
-
-    .selection-badge.visible { display: flex; }
-
-    hr {
-      border: none;
-      border-top: 1px solid var(--border);
-      margin: 64px 0;
-    }
-
-    .italic { font-style: italic; }
-    .bold { font-weight: 600; }
-
-    /* Scrollbar styling */
-    ::-webkit-scrollbar { width: 4px; }
-    ::-webkit-scrollbar-track { background: transparent; }
-    ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
-  </style>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Pluto TUI — Design Gallery</title>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet"/>
+<style>
+/* ── THEMES ── */
+[data-theme="midnight"] {
+  --bg:#0d0d0f;--surface:#141418;--border:#2a2a35;--text:#c9d1d9;--muted:#6e7681;
+  --accent:#7c6af7;--accent2:#3fb9a0;--success:#57ab5a;--warn:#e3a046;--error:#f47067;
+}
+[data-theme="catppuccin"] {
+  --bg:#1e1e2e;--surface:#24273a;--border:#363654;--text:#cdd6f4;--muted:#6c7086;
+  --accent:#cba6f7;--accent2:#89dceb;--success:#a6e3a1;--warn:#fab387;--error:#f38ba8;
+}
+[data-theme="tokyo"] {
+  --bg:#1a1b26;--surface:#16161e;--border:#2f3549;--text:#a9b1d6;--muted:#565f89;
+  --accent:#7aa2f7;--accent2:#73daca;--success:#9ece6a;--warn:#e0af68;--error:#f7768e;
+}
+[data-theme="gruvbox"] {
+  --bg:#1d2021;--surface:#282828;--border:#3c3836;--text:#ebdbb2;--muted:#928374;
+  --accent:#d3869b;--accent2:#8ec07c;--success:#b8bb26;--warn:#fabd2f;--error:#cc241d;
+}
+[data-theme="nord"] {
+  --bg:#2e3440;--surface:#3b4252;--border:#434c5e;--text:#eceff4;--muted:#4c566a;
+  --accent:#88c0d0;--accent2:#a3be8c;--success:#a3be8c;--warn:#ebcb8b;--error:#bf616a;
+}
+
+*{box-sizing:border-box;margin:0;padding:0;}
+body{background:var(--bg);color:var(--text);font-family:'Inter',sans-serif;min-height:100vh;padding:0;}
+::-webkit-scrollbar{width:4px;height:4px;}
+::-webkit-scrollbar-track{background:transparent;}
+::-webkit-scrollbar-thumb{background:var(--border);border-radius:2px;}
+
+/* ── PAGE HEADER ── */
+.page-header{
+  position:sticky;top:0;z-index:100;
+  background:rgba(13,13,15,0.92);backdrop-filter:blur(16px);
+  border-bottom:1px solid var(--border);
+  padding:16px 40px;
+  display:flex;align-items:center;justify-content:space-between;
+}
+.page-title{font-size:20px;font-weight:700;background:linear-gradient(135deg,var(--accent),var(--accent2));-webkit-background-clip:text;-webkit-text-fill-color:transparent;}
+.page-subtitle{font-size:12px;color:var(--muted);margin-top:2px;}
+.theme-switcher{display:flex;gap:6px;align-items:center;}
+.theme-btn{
+  padding:5px 14px;border-radius:20px;font-size:12px;font-weight:600;cursor:pointer;
+  border:1px solid var(--border);background:var(--surface);color:var(--muted);
+  font-family:'Inter',sans-serif;transition:all .2s;
+}
+.theme-btn:hover{border-color:var(--accent);color:var(--accent);}
+.theme-btn.active{background:var(--accent);color:#fff;border-color:var(--accent);}
+
+/* ── MAIN CONTENT ── */
+.content{padding:48px 40px;max-width:1100px;margin:0 auto;}
+.section{margin-bottom:72px;}
+.section-header{display:flex;align-items:center;gap:12px;margin-bottom:12px;}
+.section-title{font-size:18px;font-weight:600;}
+.badge{font-size:10px;font-weight:700;padding:3px 10px;border-radius:20px;letter-spacing:.5px;text-transform:uppercase;}
+.badge-default{background:var(--surface);color:var(--muted);border:1px solid var(--border);}
+.badge-rec{background:rgba(124,106,247,.15);color:var(--accent);border:1px solid rgba(124,106,247,.3);}
+.badge-adv{background:rgba(63,185,160,.12);color:var(--accent2);border:1px solid rgba(63,185,160,.25);}
+.badge-new{background:rgba(227,160,70,.12);color:var(--warn);border:1px solid rgba(227,160,70,.25);}
+.section-desc{font-size:13px;color:var(--muted);line-height:1.7;max-width:720px;margin-bottom:20px;}
+hr{border:none;border-top:1px solid var(--border);margin:64px 0;}
+
+/* ── TERMINAL FRAME ── */
+.terminal{
+  background:#050507;border:1px solid var(--border);border-radius:10px;overflow:hidden;
+  font-family:'JetBrains Mono',monospace;font-size:12.5px;
+  box-shadow:0 20px 60px rgba(0,0,0,.5),0 0 0 1px rgba(255,255,255,.03);
+}
+.t-chrome{background:var(--surface);border-bottom:1px solid var(--border);padding:9px 14px;display:flex;align-items:center;gap:8px;}
+.dot{width:12px;height:12px;border-radius:50%;}
+.dot-r{background:#ff5f57;}.dot-y{background:#febc2e;}.dot-g{background:#28c840;}
+.t-title{flex:1;text-align:center;font-size:11px;color:var(--muted);}
+
+/* ── SHARED WIDGETS ── */
+.titlebar{background:rgba(0,0,0,.3);border-bottom:1px solid var(--border);padding:5px 13px;display:flex;align-items:center;justify-content:space-between;font-size:11px;}
+.tb-left{display:flex;align-items:center;gap:10px;}
+.tb-logo{color:var(--accent);font-weight:700;font-size:12px;}
+.tb-sep{color:var(--border);}
+.tb-muted{color:var(--muted);}
+.status-row{display:flex;align-items:center;gap:6px;}
+.sdot{width:7px;height:7px;border-radius:50%;}
+.sdot-think{background:var(--warn);box-shadow:0 0 5px var(--warn);animation:pulse 1.4s infinite;}
+.sdot-idle{background:var(--success);}
+.sdot-tool{background:var(--accent);box-shadow:0 0 5px var(--accent);animation:pulse 1.4s infinite;}
+.s-think{color:var(--warn);}
+.s-idle{color:var(--success);}
+.s-tool{color:var(--accent);}
+.output{padding:13px 14px;line-height:1.75;overflow-y:auto;}
+.inputbar{border-top:1px solid var(--border);padding:9px 13px;display:flex;align-items:center;gap:9px;background:rgba(0,0,0,.25);}
+.prompt{color:var(--accent);font-weight:700;}
+.cursor{display:inline-block;width:2px;height:13px;background:var(--accent);animation:blink 1s infinite;vertical-align:middle;margin-left:1px;}
+.spinner{display:inline-block;animation:spin 1s linear infinite;}
+@keyframes blink{0%,100%{opacity:1;}50%{opacity:0;}}
+@keyframes pulse{0%,100%{opacity:1;}50%{opacity:.35;}}
+@keyframes spin{from{transform:rotate(0deg);}to{transform:rotate(360deg);}}
+
+.c-user{color:var(--accent2);}
+.c-agent{color:var(--text);}
+.c-tool{color:var(--warn);}
+.c-ok{color:var(--success);}
+.c-mut{color:var(--muted);}
+.c-acc{color:var(--accent);}
+.c-err{color:var(--error);}
+.ln{margin-bottom:1px;}
+.lg{margin-bottom:9px;}
+
+/* ── SELECT BTN ── */
+.actions{display:flex;align-items:center;gap:12px;margin-top:18px;}
+.btn-sel{padding:8px 20px;border-radius:6px;font-size:13px;font-weight:600;cursor:pointer;border:none;background:var(--accent);color:#fff;font-family:'Inter',sans-serif;transition:all .15s;}
+.btn-sel:hover{opacity:.85;transform:translateY(-1px);}
+.sel-badge{display:none;align-items:center;gap:6px;font-size:13px;color:var(--success);font-weight:600;}
+.sel-badge.vis{display:flex;}
+
+/* ═══════════════════════════════════════════
+   DESIGN 1 — MINIMAL SPLIT
+═══════════════════════════════════════════ */
+.d1{display:flex;flex-direction:column;height:420px;}
+.d1 .output{flex:1;}
+
+/* ═══════════════════════════════════════════
+   DESIGN 2 — DASHBOARD
+═══════════════════════════════════════════ */
+.d2{display:flex;flex-direction:column;height:480px;}
+.d2-tabbar{background:rgba(0,0,0,.3);border-bottom:1px solid var(--border);display:flex;align-items:stretch;padding:0 8px;height:34px;}
+.d2-tab{display:flex;align-items:center;gap:7px;padding:0 13px;font-size:11px;color:var(--muted);border-bottom:2px solid transparent;cursor:pointer;}
+.d2-tab.active{color:var(--text);border-bottom-color:var(--accent);}
+.d2-tab-dot{width:6px;height:6px;border-radius:50%;background:var(--accent2);}
+.d2-tab-dot2{width:6px;height:6px;border-radius:50%;background:var(--accent);}
+.d2-spacer{flex:1;}
+.d2-meta{display:flex;align-items:center;gap:14px;font-size:11px;color:var(--muted);padding-right:6px;}
+.d2-body{display:flex;flex:1;overflow:hidden;}
+.d2-main{flex:1;display:flex;flex-direction:column;border-right:1px solid var(--border);}
+.d2-main .output{flex:1;}
+.d2-side{width:220px;display:flex;flex-direction:column;}
+.d2-sec{border-bottom:1px solid var(--border);padding:9px 11px;}
+.d2-stitle{font-size:9.5px;text-transform:uppercase;letter-spacing:1px;color:var(--muted);margin-bottom:7px;font-weight:700;}
+.tool-item{display:flex;align-items:center;gap:7px;font-size:11px;padding:3px 0;}
+.tool-r{color:var(--warn);}.tool-ok{color:var(--success);}.tool-q{color:var(--muted);}
+.ubar-wrap{margin-top:4px;}
+.ubar-label{display:flex;justify-content:space-between;font-size:10px;color:var(--muted);margin-bottom:3px;}
+.ubar{height:3px;background:var(--border);border-radius:2px;overflow:hidden;}
+.ubar-fill{height:100%;border-radius:2px;}
+.fill-a{background:var(--accent);width:44%;}
+.fill-b{background:var(--accent2);width:27%;}
+
+/* ═══════════════════════════════════════════
+   DESIGN 3 — CONVERSATION
+═══════════════════════════════════════════ */
+.d3{display:flex;flex-direction:column;height:480px;}
+.d3-hdr{padding:11px 16px;background:linear-gradient(90deg,rgba(124,106,247,.07),transparent);border-bottom:1px solid rgba(124,106,247,.13);display:flex;align-items:center;justify-content:space-between;}
+.d3-logo{font-size:13px;font-weight:700;color:var(--accent);}
+.pills{display:flex;gap:7px;}
+.pill{font-size:10px;padding:3px 9px;border-radius:20px;border:1px solid;font-family:'JetBrains Mono',monospace;}
+.pill-model{border-color:rgba(124,106,247,.3);color:var(--accent);}
+.pill-sess{border-color:var(--border);color:var(--muted);}
+.pill-think{border-color:rgba(227,160,70,.3);color:var(--warn);}
+.pill-idle{border-color:rgba(87,171,90,.3);color:var(--success);}
+.d3-out{flex:1;padding:16px 56px;line-height:1.85;overflow-y:auto;}
+.d3-msg{margin-bottom:14px;}
+.d3-role{font-size:9.5px;text-transform:uppercase;letter-spacing:1px;font-weight:700;margin-bottom:3px;}
+.role-u{color:var(--accent2);}.role-a{color:var(--accent);}.role-t{color:var(--warn);}
+.d3-body{font-size:12.5px;color:var(--text);}
+.d3-tool-blk{background:rgba(227,160,70,.05);border:1px solid rgba(227,160,70,.18);border-radius:5px;padding:7px 11px;margin-top:4px;font-size:11px;color:var(--muted);}
+.d3-foot{padding:10px 56px;border-top:1px solid var(--border);}
+.d3-inp{background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:9px 13px;display:flex;align-items:center;gap:9px;}
+.d3-inp:hover{border-color:var(--accent);}
+.d3-hint{font-size:10.5px;color:var(--muted);text-align:center;margin-top:5px;}
+
+/* ═══════════════════════════════════════════
+   DESIGN 4 — MULTI-TAB WORKTREE
+═══════════════════════════════════════════ */
+.d4{display:flex;flex-direction:column;height:480px;}
+.d4-tabs{display:flex;align-items:stretch;background:rgba(0,0,0,.3);border-bottom:1px solid var(--border);padding:0 6px;height:36px;}
+.d4-tab{display:flex;align-items:center;gap:7px;padding:0 13px;font-size:11px;color:var(--muted);border-bottom:2px solid transparent;white-space:nowrap;cursor:pointer;}
+.d4-tab.active{color:var(--text);border-bottom-color:var(--accent);}
+.ind{width:7px;height:7px;border-radius:50%;}
+.ind-t{background:var(--warn);animation:pulse 1.4s infinite;}
+.ind-i{background:var(--muted);}
+.ind-d{background:var(--success);}
+.d4-add{display:flex;align-items:center;padding:0 10px;color:var(--muted);font-size:17px;cursor:pointer;}
+.d4-add:hover{color:var(--accent);}
+.d4-out{flex:1;padding:13px 16px;overflow-y:auto;line-height:1.75;}
+.d4-strip{border-top:1px solid var(--border);background:rgba(0,0,0,.2);padding:3px 13px;display:flex;align-items:center;gap:16px;font-size:10.5px;color:var(--muted);}
+.d4-strip .val{color:var(--text);}
+.d4-strip-right{margin-left:auto;font-size:10px;}
+
+/* ═══════════════════════════════════════════
+   DESIGN 5 — ZEN MODE
+═══════════════════════════════════════════ */
+.d5{display:flex;flex-direction:column;height:420px;position:relative;}
+.d5-corner{position:absolute;top:10px;right:14px;font-size:12px;color:var(--muted);z-index:2;}
+.d5-out{flex:1;padding:32px 80px;line-height:1.9;overflow-y:auto;font-size:13px;}
+.d5-inp{border-top:1px solid rgba(255,255,255,.04);padding:10px 80px;background:rgba(0,0,0,.15);display:flex;align-items:center;gap:9px;opacity:.5;transition:opacity .3s;}
+.d5-inp:hover{opacity:1;}
+.d5-prompt{color:var(--accent);font-size:12px;}
+
+/* ═══════════════════════════════════════════
+   DESIGN 6 — SPLIT PANE (DIFF)
+═══════════════════════════════════════════ */
+.d6{display:flex;flex-direction:column;height:480px;}
+.d6-body{display:flex;flex:1;overflow:hidden;}
+.d6-diff{width:50%;border-right:1px solid var(--border);display:flex;flex-direction:column;}
+.d6-diff-hdr{background:var(--surface);border-bottom:1px solid var(--border);padding:6px 12px;font-size:10.5px;color:var(--muted);display:flex;align-items:center;justify-content:space-between;}
+.d6-diff-body{flex:1;padding:10px 0;overflow-y:auto;line-height:1.65;font-size:11.5px;}
+.diff-ln{padding:0 12px;display:flex;gap:8px;}
+.diff-ln.add{background:rgba(87,171,90,.1);color:var(--success);}
+.diff-ln.rem{background:rgba(244,112,103,.08);color:var(--error);}
+.diff-ln.ctx{color:var(--muted);}
+.diff-num{min-width:24px;color:var(--muted);user-select:none;font-size:10.5px;}
+.diff-sign{min-width:14px;}
+.d6-chat{flex:1;display:flex;flex-direction:column;}
+.d6-chat .output{flex:1;}
+
+/* ═══════════════════════════════════════════
+   DESIGN 7 — LOG / DEV MODE
+═══════════════════════════════════════════ */
+.d7{display:flex;flex-direction:column;height:460px;}
+.d7-filterbar{border-bottom:1px solid var(--border);padding:7px 13px;display:flex;align-items:center;gap:9px;background:rgba(0,0,0,.2);}
+.d7-filter-inp{flex:1;background:var(--surface);border:1px solid var(--border);border-radius:5px;padding:4px 10px;color:var(--text);font-size:11.5px;font-family:'JetBrains Mono',monospace;}
+.d7-filter-inp:focus{outline:none;border-color:var(--accent);}
+.lv-badges{display:flex;gap:6px;}
+.lv{font-size:9.5px;font-weight:700;padding:2px 7px;border-radius:3px;letter-spacing:.5px;cursor:pointer;}
+.lv-d{background:rgba(110,118,129,.15);color:var(--muted);}
+.lv-i{background:rgba(63,185,160,.13);color:var(--accent2);}
+.lv-w{background:rgba(227,160,70,.13);color:var(--warn);}
+.lv-e{background:rgba(244,112,103,.13);color:var(--error);}
+.d7-logs{flex:1;padding:8px 0;overflow-y:auto;line-height:1.65;}
+.log-ln{display:flex;align-items:flex-start;gap:8px;padding:2px 13px;font-size:11px;}
+.log-ln:hover{background:rgba(255,255,255,.03);}
+.log-ts{color:var(--muted);min-width:82px;font-size:10.5px;}
+.log-lvl{min-width:40px;}
+.log-tgt{color:var(--accent);min-width:160px;font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.log-msg{color:var(--text);flex:1;}
+
+/* ═══════════════════════════════════════════
+   DESIGN 8 — COMPACT / DENSE
+═══════════════════════════════════════════ */
+.d8{display:flex;flex-direction:column;height:360px;}
+.d8-hdr{background:rgba(0,0,0,.35);border-bottom:1px solid var(--border);padding:3px 10px;display:flex;align-items:center;justify-content:space-between;font-size:10.5px;}
+.d8-out{flex:1;padding:5px 10px;overflow-y:auto;line-height:1.55;font-size:11.5px;}
+.d8-inp{border-top:1px solid var(--border);padding:4px 10px;display:flex;align-items:center;gap:6px;font-size:11.5px;background:rgba(0,0,0,.2);}
+.d8-status{border-top:1px solid var(--border);padding:2px 10px;display:flex;gap:12px;font-size:10px;color:var(--muted);background:rgba(0,0,0,.3);}
+.d8-status .val{color:var(--text);}
+.d8-lu{color:var(--accent2);}.d8-la{color:var(--accent);}.d8-lt{color:var(--warn);}
+</style>
 </head>
-<body>
+<body data-theme="midnight">
 
-  <h1>Pluto TUI — Design Previews</h1>
-  <p class="subtitle">Pick a layout to implement with ratatui. All designs consume the same AgentEvent broadcast channel.</p>
+<!-- PAGE HEADER -->
+<div class="page-header">
+  <div>
+    <div class="page-title">▸ Pluto TUI — Design Gallery</div>
+    <div class="page-subtitle">8 layouts · 5 themes · Pick one to implement</div>
+  </div>
+  <div class="theme-switcher">
+    <span style="font-size:11px;color:var(--muted);margin-right:4px;">Theme:</span>
+    <button class="theme-btn active" onclick="setTheme('midnight',this)">Midnight</button>
+    <button class="theme-btn" onclick="setTheme('catppuccin',this)">Catppuccin</button>
+    <button class="theme-btn" onclick="setTheme('tokyo',this)">Tokyo Night</button>
+    <button class="theme-btn" onclick="setTheme('gruvbox',this)">Gruvbox</button>
+    <button class="theme-btn" onclick="setTheme('nord',this)">Nord</button>
+  </div>
+</div>
 
-  <!-- ============================= DESIGN 1 ============================= -->
-  <div class="design-section">
-    <div class="design-label">
-      <h2>Design A — Minimal Split</h2>
-      <span class="badge badge-simple">Simple</span>
-    </div>
-    <p class="design-desc">
-      A clean two-pane layout: scrollable output on top, single-line input on the bottom.
-      Status is shown in the title bar. No sidebar. Ideal for fast iteration — closest to current behaviour but with full ratatui rendering.
-    </p>
+<div class="content">
 
-    <div class="terminal">
-      <div class="terminal-chrome">
-        <div class="dot dot-red"></div>
-        <div class="dot dot-yellow"></div>
-        <div class="dot dot-green"></div>
-        <div class="terminal-title">pluto — ~/dev/pluto</div>
+<!-- ═══════════════════ D1 MINIMAL ═══════════════════ -->
+<div class="section">
+  <div class="section-header">
+    <h2 class="section-title">A — Minimal Split</h2>
+    <span class="badge badge-default">Layer 0 · Sprint 1</span>
+  </div>
+  <p class="section-desc">Title bar + scrollable output + single-line input. The base layer — fastest to ship, identical UX to today but fully ratatui rendered. Includes Ctrl+C graceful shutdown.</p>
+  <div class="terminal">
+    <div class="t-chrome"><div class="dot dot-r"></div><div class="dot dot-y"></div><div class="dot dot-g"></div><div class="t-title">pluto — ~/dev/pluto</div></div>
+    <div class="d1">
+      <div class="titlebar">
+        <div class="tb-left"><span class="tb-logo">▸ pluto</span><span class="tb-sep">│</span><span class="tb-muted">session: a3f9b2c1</span><span class="tb-sep">│</span><span class="tb-muted">deepseek-r1</span></div>
+        <div class="status-row"><div class="sdot sdot-think"></div><span class="s-think">Thinking...</span></div>
       </div>
-      <div class="d1-container">
-        <div class="d1-titlebar">
-          <div class="d1-title-left">
-            <span class="d1-logo">▸ pluto</span>
-            <span class="d1-session">session: a3f9b2c1</span>
-            <span style="color:var(--muted);font-size:11px;">│</span>
-            <span style="font-size:11px;color:var(--muted);">openrouter · deepseek-r1</span>
-          </div>
-          <div class="d1-status">
-            <div class="status-dot status-thinking"></div>
-            <span style="color:var(--warn)">Thinking...</span>
-          </div>
-        </div>
-
-        <div class="d1-output">
-          <div class="line msg-muted">─── Session started ──────────────────────────────</div>
-          <div class="line-gap"></div>
-          <div class="line"><span class="msg-user">You  </span> Fix the authentication bug in auth.rs</div>
-          <div class="line-gap"></div>
-          <div class="line"><span class="msg-accent">Pluto</span> I'll start by reading the file to understand the current implementation.</div>
-          <div class="line-gap"></div>
-          <div class="line"><span class="msg-tool">🔧 read_file</span> <span class="msg-muted">src/auth.rs</span></div>
-          <div class="line"><span class="msg-tool-result">✅ done</span> <span class="msg-muted">342 bytes</span></div>
-          <div class="line-gap"></div>
-          <div class="line"><span class="msg-accent">Pluto</span> Found the issue. The JWT expiry check is using <span class="msg-tool">system time</span> instead of</div>
-          <div class="line"><span class="msg-muted">      </span> <span class="msg-tool">the token's issued-at claim</span>. Writing the fix now...</div>
-          <div class="line-gap"></div>
-          <div class="line"><span class="msg-tool">🔧 write_file</span> <span class="msg-muted">src/auth.rs</span></div>
-          <div class="line"><span class="msg-tool-result">✅ done</span></div>
-          <div class="line-gap"></div>
-          <div class="line"><span class="msg-accent">Pluto</span> Running tests to confirm the fix<span class="spinner">⠇</span></div>
-        </div>
-
-        <div class="d1-input-bar">
-          <span class="d1-prompt">&gt;&gt;</span>
-          <span>look good, commit it</span>
-          <span class="d1-cursor"></span>
-        </div>
+      <div class="output">
+        <div class="ln c-mut">─── Session started ─────────────────────────</div>
+        <div class="lg"></div>
+        <div class="ln"><span class="c-user">You   </span> Fix the auth bug in src/auth.rs</div>
+        <div class="lg"></div>
+        <div class="ln"><span class="c-acc">Pluto </span> I'll read the file first to understand the current implementation.</div>
+        <div class="lg"></div>
+        <div class="ln"><span class="c-tool">🔧 read_file</span> <span class="c-mut">src/auth.rs</span></div>
+        <div class="ln"><span class="c-ok">✅ done</span> <span class="c-mut">342 bytes · 11ms</span></div>
+        <div class="lg"></div>
+        <div class="ln"><span class="c-acc">Pluto </span> Found it — JWT expiry checks <span class="c-tool">SystemTime::now()</span> instead of the token's</div>
+        <div class="ln"><span class="c-mut">        </span><span class="c-tool">iat</span> claim. Race condition under load. Patching...</div>
+        <div class="lg"></div>
+        <div class="ln"><span class="c-tool">🔧 write_file</span> <span class="c-mut">src/auth.rs</span></div>
+        <div class="ln"><span class="c-ok">✅ done</span></div>
+        <div class="lg"></div>
+        <div class="ln"><span class="c-acc">Pluto </span> Running tests to confirm<span class="spinner"> ⠇</span></div>
       </div>
-    </div>
-
-    <div class="design-actions">
-      <button class="btn btn-primary" onclick="select('A')">Select Design A</button>
-      <div class="selection-badge" id="sel-A">✓ Selected</div>
+      <div class="inputbar"><span class="prompt">&gt;&gt;</span><span class="c-mut">looks good, commit it</span><span class="cursor"></span></div>
     </div>
   </div>
+  <div class="actions"><button class="btn-sel" onclick="sel('A')">Select A</button><div class="sel-badge" id="sel-A">✓ Selected</div></div>
+</div>
 
-  <hr />
+<hr/>
 
-  <!-- ============================= DESIGN 2 ============================= -->
-  <div class="design-section">
-    <div class="design-label">
-      <h2>Design B — Dashboard with Sidebar</h2>
-      <span class="badge badge-recommended">Recommended</span>
-    </div>
-    <p class="design-desc">
-      Main chat pane on the left, live tool-execution tracker + token usage bars on the right sidebar.
-      Tab bar at the top for future multi-agent support. The sidebar shows real-time tool state,
-      making it obvious what the agent is doing without polluting the chat output.
-    </p>
-
-    <div class="terminal">
-      <div class="terminal-chrome">
-        <div class="dot dot-red"></div>
-        <div class="dot dot-yellow"></div>
-        <div class="dot dot-green"></div>
-        <div class="terminal-title">pluto — ~/dev/pluto</div>
+<!-- ═══════════════════ D2 DASHBOARD ═══════════════════ -->
+<div class="section">
+  <div class="section-header">
+    <h2 class="section-title">B — Dashboard + Sidebar</h2>
+    <span class="badge badge-rec">Recommended · Layer 1 · Sprint 2</span>
+  </div>
+  <p class="section-desc">Layer 0 + right sidebar with live tool tracker, token usage bars, session info. Tab bar at top for future multi-agent. Enabled via <code style="color:var(--accent)">sidebar = true</code> in pluto.toml.</p>
+  <div class="terminal">
+    <div class="t-chrome"><div class="dot dot-r"></div><div class="dot dot-y"></div><div class="dot dot-g"></div><div class="t-title">pluto — ~/dev/pluto</div></div>
+    <div class="d2">
+      <div class="d2-tabbar">
+        <div class="d2-tab active"><div class="d2-tab-dot"></div>auth-fix</div>
+        <div class="d2-tab"><div class="d2-tab-dot2"></div>api-endpoint</div>
+        <div class="d2-spacer"></div>
+        <div class="d2-meta"><span>deepseek-r1</span><span class="s-think" style="display:flex;align-items:center;gap:5px"><div class="sdot sdot-think"></div>Thinking</span></div>
       </div>
-      <div class="d2-container">
-        <div class="d2-titlebar">
-          <div class="d2-tab active">
-            <div class="d2-tab-dot"></div>
-            auth-fix
+      <div class="d2-body">
+        <div class="d2-main">
+          <div class="output">
+            <div class="ln c-mut" style="margin-bottom:8px">─── a3f9b2c1 ─────────────────────────────────</div>
+            <div class="ln"><span class="c-user">You   </span> Fix the auth bug in src/auth.rs</div>
+            <div class="lg"></div>
+            <div class="ln"><span class="c-acc">Pluto </span> Reading the file first.</div>
+            <div class="lg"></div>
+            <div class="ln"><span class="c-acc">Pluto </span> Found it — JWT expiry uses <span class="c-tool">SystemTime</span> not <span class="c-tool">iat</span>.</div>
+            <div class="ln">        Race condition under load. Patching...</div>
+            <div class="lg"></div>
+            <div class="ln"><span class="c-acc">Pluto </span> Running test suite<span class="spinner"> ⠇</span></div>
           </div>
-          <div class="d2-tab">
-            <div class="d2-tab-dot2"></div>
-            api-endpoint
-          </div>
-          <div class="d2-spacer"></div>
-          <div class="d2-meta">
-            <span>deepseek-r1</span>
-            <span style="color:var(--warn)">● Thinking</span>
-          </div>
+          <div class="inputbar"><span class="prompt">&gt;&gt;</span><span class="c-mut">Ask anything...</span><span class="cursor"></span></div>
         </div>
-
-        <div class="d2-body">
-          <div class="d2-main">
-            <div class="d2-chat">
-              <div class="line msg-muted" style="margin-bottom:10px;">─── a3f9b2c1 ──────────────────────────────</div>
-              <div class="line"><span class="msg-user">You  </span> Fix the authentication bug in auth.rs</div>
-              <div class="line-gap"></div>
-              <div class="line"><span class="msg-accent">Pluto</span> Reading the file first to understand the current state.</div>
-              <div class="line-gap"></div>
-              <div class="line"><span class="msg-accent">Pluto</span> Found it. JWT expiry uses system time instead of the</div>
-              <div class="line">       token's <span class="msg-tool">iat</span> claim. This causes race conditions under</div>
-              <div class="line">       high load. Patching now...</div>
-              <div class="line-gap"></div>
-              <div class="line"><span class="msg-accent">Pluto</span> Fix applied. Running the test suite<span class="spinner">⠇</span></div>
-            </div>
-            <div class="d2-input-bar">
-              <span class="d1-prompt">&gt;&gt;</span>
-              <span style="color:var(--muted)">Ask anything...</span>
-              <span class="d1-cursor"></span>
-            </div>
+        <div class="d2-side">
+          <div class="d2-sec">
+            <div class="d2-stitle">Tool Activity</div>
+            <div class="tool-item tool-ok">✅ <span>read_file</span><span style="color:var(--muted);font-size:10px;margin-left:auto">11ms</span></div>
+            <div class="tool-item tool-ok">✅ <span>write_file</span><span style="color:var(--muted);font-size:10px;margin-left:auto">7ms</span></div>
+            <div class="tool-item tool-r"><span class="spinner">⠇</span> <span>bash</span><span style="font-size:10px;margin-left:auto;color:var(--muted)">cargo test</span></div>
+            <div class="tool-item tool-q">○ <span style="color:var(--muted)">bash</span><span style="font-size:10px;margin-left:auto">queued</span></div>
           </div>
-
-          <div class="d2-sidebar">
-            <div class="d2-sidebar-section">
-              <div class="d2-sidebar-title">Tool Activity</div>
-              <div class="tool-item tool-done">
-                <span class="tool-icon">✅</span>
-                <span>read_file</span>
-                <span style="color:var(--muted);font-size:10px;margin-left:auto">12ms</span>
-              </div>
-              <div class="tool-item tool-done">
-                <span class="tool-icon">✅</span>
-                <span>write_file</span>
-                <span style="color:var(--muted);font-size:10px;margin-left:auto">8ms</span>
-              </div>
-              <div class="tool-item tool-running">
-                <span class="tool-icon spinner">⠇</span>
-                <span>bash</span>
-                <span style="font-size:10px;margin-left:auto">cargo test</span>
-              </div>
-            </div>
-
-            <div class="d2-sidebar-section">
-              <div class="d2-sidebar-title">Token Usage</div>
-              <div class="usage-bar-wrap">
-                <div class="usage-label"><span>Input</span><span>2,140</span></div>
-                <div class="usage-bar"><div class="usage-fill fill-purple"></div></div>
-              </div>
-              <div class="usage-bar-wrap" style="margin-top:8px">
-                <div class="usage-label"><span>Output</span><span>847</span></div>
-                <div class="usage-bar"><div class="usage-fill fill-teal"></div></div>
-              </div>
-            </div>
-
-            <div class="d2-sidebar-section">
-              <div class="d2-sidebar-title">Session</div>
-              <div style="font-size:11px;color:var(--muted);line-height:1.8;">
-                <div>ID: <span style="color:var(--text)">a3f9b2c1</span></div>
-                <div>Turns: <span style="color:var(--text)">3</span></div>
-                <div>Model: <span style="color:var(--accent)">deepseek-r1</span></div>
-              </div>
+          <div class="d2-sec">
+            <div class="d2-stitle">Token Usage</div>
+            <div class="ubar-wrap"><div class="ubar-label"><span>Input</span><span>2,140</span></div><div class="ubar"><div class="ubar-fill fill-a"></div></div></div>
+            <div class="ubar-wrap" style="margin-top:7px"><div class="ubar-label"><span>Output</span><span>847</span></div><div class="ubar"><div class="ubar-fill fill-b"></div></div></div>
+          </div>
+          <div class="d2-sec">
+            <div class="d2-stitle">Session</div>
+            <div style="font-size:10.5px;color:var(--muted);line-height:1.9">
+              <div>ID: <span style="color:var(--text)">a3f9b2c1</span></div>
+              <div>Turns: <span style="color:var(--text)">3</span></div>
+              <div>Model: <span style="color:var(--accent)">deepseek-r1</span></div>
             </div>
           </div>
         </div>
       </div>
-    </div>
-
-    <div class="design-actions">
-      <button class="btn btn-primary" onclick="select('B')">Select Design B</button>
-      <div class="selection-badge" id="sel-B">✓ Selected</div>
     </div>
   </div>
+  <div class="actions"><button class="btn-sel" onclick="sel('B')">Select B</button><div class="sel-badge" id="sel-B">✓ Selected</div></div>
+</div>
 
-  <hr />
+<hr/>
 
-  <!-- ============================= DESIGN 3 ============================= -->
-  <div class="design-section">
-    <div class="design-label">
-      <h2>Design C — Focused / Conversation</h2>
-      <span class="badge badge-simple">Minimal</span>
-    </div>
-    <p class="design-desc">
-      Centered, wide-margin chat view inspired by Claude's web UI — adapted for the terminal.
-      Distinct role labels above each message. Tool calls rendered as subtle blocks.
-      Clean and readable for long conversations.
-    </p>
-
-    <div class="terminal">
-      <div class="terminal-chrome">
-        <div class="dot dot-red"></div>
-        <div class="dot dot-yellow"></div>
-        <div class="dot dot-green"></div>
-        <div class="terminal-title">pluto — ~/dev/pluto</div>
-      </div>
-      <div class="d3-container">
-        <div class="d3-header">
-          <div class="d3-logo">▸ pluto</div>
-          <div class="d3-pills">
-            <span class="pill pill-model">deepseek-r1</span>
-            <span class="pill pill-session">a3f9b2c1</span>
-            <span class="pill pill-thinking">● Thinking</span>
-          </div>
-        </div>
-
-        <div class="d3-output">
-          <div class="d3-msg-wrap">
-            <div class="d3-role role-user">You</div>
-            <div class="d3-content">Fix the authentication bug in auth.rs</div>
-          </div>
-
-          <div class="d3-msg-wrap">
-            <div class="d3-role role-assistant">Pluto</div>
-            <div class="d3-content">I'll read the file to understand the current implementation before making any changes.</div>
-          </div>
-
-          <div class="d3-msg-wrap">
-            <div class="d3-role role-tool">Tool · read_file</div>
-            <div class="d3-tool-block">
-              <div style="color:var(--muted);font-size:11px;">src/auth.rs → 342 bytes · ✅ 12ms</div>
-            </div>
-          </div>
-
-          <div class="d3-msg-wrap">
-            <div class="d3-role role-assistant">Pluto</div>
-            <div class="d3-content">Found the issue. The JWT expiry check uses <span style="color:var(--warn)">SystemTime::now()</span> instead of the token's <span style="color:var(--warn)">iat</span> claim, causing race conditions. Applying the fix...</div>
-          </div>
-
-          <div class="d3-msg-wrap">
-            <div class="d3-role role-tool">Tool · write_file</div>
-            <div class="d3-tool-block">
-              <div style="color:var(--muted);font-size:11px;">src/auth.rs → written · ✅ 8ms</div>
-            </div>
-          </div>
-
-          <div class="d3-msg-wrap">
-            <div class="d3-role role-assistant">Pluto</div>
-            <div class="d3-content">Running the test suite to confirm<span class="spinner"> ⠇</span></div>
-          </div>
-        </div>
-
-        <div class="d3-footer">
-          <div class="d3-input-wrap">
-            <span style="color:var(--accent)">▸</span>
-            <span class="d3-input-text">looks good, commit it<span class="d1-cursor"></span></span>
-          </div>
-          <div class="d3-hint">Enter to send · Ctrl+C to cancel · Ctrl+Q to quit</div>
+<!-- ═══════════════════ D3 CONVERSATION ═══════════════════ -->
+<div class="section">
+  <div class="section-header">
+    <h2 class="section-title">C — Conversation Style</h2>
+    <span class="badge badge-default">Layer 2 · Sprint 3</span>
+  </div>
+  <p class="section-desc">Centered wide-margin layout with distinct role labels per message. Tool calls render as subtle bordered blocks. Enabled via <code style="color:var(--accent)">style = "conversation"</code>.</p>
+  <div class="terminal">
+    <div class="t-chrome"><div class="dot dot-r"></div><div class="dot dot-y"></div><div class="dot dot-g"></div><div class="t-title">pluto — ~/dev/pluto</div></div>
+    <div class="d3">
+      <div class="d3-hdr">
+        <div class="d3-logo">▸ pluto</div>
+        <div class="pills">
+          <span class="pill pill-model">deepseek-r1</span>
+          <span class="pill pill-sess">a3f9b2c1</span>
+          <span class="pill pill-think">● Thinking</span>
         </div>
       </div>
-    </div>
-
-    <div class="design-actions">
-      <button class="btn btn-primary" onclick="select('C')">Select Design C</button>
-      <div class="selection-badge" id="sel-C">✓ Selected</div>
+      <div class="d3-out">
+        <div class="d3-msg"><div class="d3-role role-u">You</div><div class="d3-body">Fix the authentication bug in src/auth.rs</div></div>
+        <div class="d3-msg"><div class="d3-role role-a">Pluto</div><div class="d3-body">I'll read the file first before making any changes.</div></div>
+        <div class="d3-msg"><div class="d3-role role-t">Tool · read_file</div><div class="d3-tool-blk">src/auth.rs → 342 bytes · ✅ 11ms</div></div>
+        <div class="d3-msg"><div class="d3-role role-a">Pluto</div><div class="d3-body">Found it. The JWT expiry check uses <span style="color:var(--warn)">SystemTime::now()</span> instead of the token's <span style="color:var(--warn)">iat</span> claim — causes race conditions under load. Applying the fix now.</div></div>
+        <div class="d3-msg"><div class="d3-role role-t">Tool · write_file</div><div class="d3-tool-blk">src/auth.rs → written · ✅ 7ms</div></div>
+        <div class="d3-msg"><div class="d3-role role-a">Pluto</div><div class="d3-body">Running tests to confirm<span class="spinner"> ⠇</span></div></div>
+      </div>
+      <div class="d3-foot">
+        <div class="d3-inp"><span style="color:var(--accent)">▸</span><span style="flex:1;color:var(--muted)">looks good, commit it<span class="cursor"></span></span></div>
+        <div class="d3-hint">Enter to send · Ctrl+C cancel · Ctrl+Q quit</div>
+      </div>
     </div>
   </div>
+  <div class="actions"><button class="btn-sel" onclick="sel('C')">Select C</button><div class="sel-badge" id="sel-C">✓ Selected</div></div>
+</div>
 
-  <hr />
+<hr/>
 
-  <!-- ============================= DESIGN 4 ============================= -->
-  <div class="design-section">
-    <div class="design-label">
-      <h2>Design D — Multi-Tab Worktree</h2>
-      <span class="badge badge-advanced">Advanced</span>
-    </div>
-    <p class="design-desc">
-      Full multi-agent layout from day one. Each tab is a live agent backed by a <code style="color:var(--accent)">git worktree</code>.
-      Tab indicators pulse while the agent is active. Status strip at the bottom shows per-tab context.
-      This is the most ambitious design — requires <code style="color:var(--accent)">WorktreeManager</code> to land first.
-    </p>
-
-    <div class="terminal">
-      <div class="terminal-chrome">
-        <div class="dot dot-red"></div>
-        <div class="dot dot-yellow"></div>
-        <div class="dot dot-green"></div>
-        <div class="terminal-title">pluto — ~/dev/pluto</div>
+<!-- ═══════════════════ D4 MULTI-TAB ═══════════════════ -->
+<div class="section">
+  <div class="section-header">
+    <h2 class="section-title">D — Multi-Tab Worktree</h2>
+    <span class="badge badge-adv">Layer 3 · Sprint 4</span>
+  </div>
+  <p class="section-desc">Each tab = one agent + one <code style="color:var(--accent)">git worktree</code>. Animated per-tab status indicators. Status strip at bottom. Enabled via <code style="color:var(--accent)">tabs = true</code> — requires WorktreeManager to land first.</p>
+  <div class="terminal">
+    <div class="t-chrome"><div class="dot dot-r"></div><div class="dot dot-y"></div><div class="dot dot-g"></div><div class="t-title">pluto — ~/dev/pluto</div></div>
+    <div class="d4">
+      <div class="d4-tabs">
+        <div class="d4-tab active"><div class="ind ind-t"></div>auth-fix</div>
+        <div class="d4-tab"><div class="ind ind-i"></div>api-endpoint</div>
+        <div class="d4-tab"><div class="ind ind-d"></div>write-tests</div>
+        <div class="d4-add">+</div>
       </div>
-      <div class="d4-container">
-        <div class="d4-tabbar">
-          <div class="d4-tab active">
-            <div class="d4-tab-indicator ind-thinking"></div>
-            auth-fix
-          </div>
-          <div class="d4-tab">
-            <div class="d4-tab-indicator ind-idle"></div>
-            api-endpoint
-          </div>
-          <div class="d4-tab">
-            <div class="d4-tab-indicator ind-done"></div>
-            write-tests
-          </div>
-          <div class="d4-new-tab">+</div>
-        </div>
-
-        <div class="d4-body">
-          <div class="d4-output">
-            <div class="line msg-muted" style="margin-bottom:10px;">─── auth-fix · a3f9b2c1 ──────────────────────────</div>
-            <div class="line"><span class="msg-user">You  </span> Fix the authentication bug in auth.rs</div>
-            <div class="line-gap"></div>
-            <div class="line"><span class="msg-accent">Pluto</span> Reading auth.rs...</div>
-            <div class="line"><span class="msg-tool">✅ read_file</span> <span class="msg-muted">src/auth.rs</span></div>
-            <div class="line-gap"></div>
-            <div class="line"><span class="msg-accent">Pluto</span> Found it — JWT expiry uses <span class="msg-tool">SystemTime</span> instead of <span class="msg-tool">iat</span>.</div>
-            <div class="line"><span class="msg-tool">✅ write_file</span> <span class="msg-muted">src/auth.rs patched</span></div>
-            <div class="line"><span class="msg-tool">🔧 bash</span>  <span class="msg-muted">cargo test</span> <span class="spinner">⠇</span></div>
-            <div class="line-gap"></div>
-            <div class="line msg-muted" style="font-size:11px;">Tab 2 (api-endpoint): idle · Tab 3 (write-tests): ✅ complete</div>
-          </div>
-        </div>
-
-        <div class="d4-status-strip">
-          <div class="d4-status-item">
-            <span>tab</span>
-            <span class="val">1/3</span>
-          </div>
-          <div class="d4-status-item">
-            <span>model</span>
-            <span class="val" style="color:var(--accent)">deepseek-r1</span>
-          </div>
-          <div class="d4-status-item">
-            <span>tokens</span>
-            <span class="val">2,987</span>
-          </div>
-          <div class="d4-status-item">
-            <span>worktree</span>
-            <span class="val" style="color:var(--accent2)">~/.pluto/worktrees/a3f9b2c1</span>
-          </div>
-          <div style="flex:1"></div>
-          <div style="color:var(--muted)">Ctrl+T new tab · Ctrl+W close · 1-9 switch</div>
-        </div>
-
-        <div class="d4-input-bar">
-          <span class="d1-prompt">&gt;&gt;</span>
-          <span style="color:var(--muted)">Ask anything... (active tab: auth-fix)</span>
-          <span class="d1-cursor"></span>
-        </div>
+      <div class="d4-out">
+        <div class="ln c-mut" style="margin-bottom:8px">─── auth-fix · a3f9b2c1 ──────────────────────</div>
+        <div class="ln"><span class="c-user">You   </span> Fix the auth bug in src/auth.rs</div>
+        <div class="lg"></div>
+        <div class="ln"><span class="c-acc">Pluto </span> Reading auth.rs...</div>
+        <div class="ln"><span class="c-ok">✅ read_file</span> <span class="c-mut">src/auth.rs</span></div>
+        <div class="lg"></div>
+        <div class="ln"><span class="c-acc">Pluto </span> JWT expiry uses <span class="c-tool">SystemTime</span> not <span class="c-tool">iat</span>. Patched.</div>
+        <div class="ln"><span class="c-ok">✅ write_file</span> <span class="c-mut">src/auth.rs</span></div>
+        <div class="ln"><span class="c-tool">🔧 bash</span> <span class="c-mut">cargo test</span><span class="spinner"> ⠇</span></div>
+        <div class="lg"></div>
+        <div class="ln c-mut" style="font-size:11px">Tab 2 idle · Tab 3 ✅ complete</div>
       </div>
-    </div>
-
-    <div class="design-actions">
-      <button class="btn btn-primary" onclick="select('D')">Select Design D</button>
-      <div class="selection-badge" id="sel-D">✓ Selected</div>
+      <div class="d4-strip">
+        <span>tab <span class="val">1/3</span></span>
+        <span>model <span class="val" style="color:var(--accent)">deepseek-r1</span></span>
+        <span>tokens <span class="val">2,987</span></span>
+        <span>worktree <span class="val" style="color:var(--accent2)">~/.pluto/worktrees/a3f9b2c1</span></span>
+        <div class="d4-strip-right">Ctrl+T new · Ctrl+W close · 1-9 switch</div>
+      </div>
+      <div class="inputbar"><span class="prompt">&gt;&gt;</span><span class="c-mut">Ask anything... (active: auth-fix)</span><span class="cursor"></span></div>
     </div>
   </div>
+  <div class="actions"><button class="btn-sel" onclick="sel('D')">Select D</button><div class="sel-badge" id="sel-D">✓ Selected</div></div>
+</div>
 
-  <script>
-    let current = null;
-    function select(id) {
-      if (current) {
-        document.getElementById('sel-' + current).classList.remove('visible');
-      }
-      current = id;
-      document.getElementById('sel-' + id).classList.add('visible');
-    }
-  </script>
+<hr/>
 
+<!-- ═══════════════════ D5 ZEN ═══════════════════ -->
+<div class="section">
+  <div class="section-header">
+    <h2 class="section-title">E — Zen Mode</h2>
+    <span class="badge badge-new">Focus · opt-in</span>
+  </div>
+  <p class="section-desc">Zero chrome. Full-width centered output. Input bar fades in on hover/keypress. Status shown as a single glyph in the corner. For deep focus sessions where visual noise is the enemy.</p>
+  <div class="terminal">
+    <div class="t-chrome"><div class="dot dot-r"></div><div class="dot dot-y"></div><div class="dot dot-g"></div><div class="t-title">pluto</div></div>
+    <div class="d5">
+      <div class="d5-corner"><span class="spinner c-mut">⠇</span></div>
+      <div class="d5-out">
+        <div class="lg"></div>
+        <div class="ln c-mut" style="margin-bottom:14px;text-align:center;font-size:11px">· · ·</div>
+        <div class="ln c-mut" style="margin-bottom:16px">Fix the authentication bug in src/auth.rs</div>
+        <div class="ln c-agent">Reading the file to understand the current implementation.</div>
+        <div class="lg"></div>
+        <div class="ln c-agent">Found it. The JWT expiry check compares against <span class="c-tool">SystemTime::now()</span> instead of the token's own <span class="c-tool">iat</span> claim — this causes a race condition under high concurrency. Patching now.</div>
+        <div class="lg"></div>
+        <div class="ln c-agent">Fix applied. Running the test suite<span class="spinner"> ⠇</span></div>
+      </div>
+      <div class="d5-inp"><span class="d5-prompt">·</span><span class="c-mut" style="flex:1">looks good, commit it<span class="cursor"></span></span></div>
+    </div>
+  </div>
+  <div class="actions"><button class="btn-sel" onclick="sel('E')">Select E</button><div class="sel-badge" id="sel-E">✓ Selected</div></div>
+</div>
+
+<hr/>
+
+<!-- ═══════════════════ D6 SPLIT PANE ═══════════════════ -->
+<div class="section">
+  <div class="section-header">
+    <h2 class="section-title">F — Split Pane (Diff View)</h2>
+    <span class="badge badge-adv">Advanced · opt-in</span>
+  </div>
+  <p class="section-desc">Left pane shows the live diff of the last file the agent wrote. Right pane is the chat stream. Inspired by Cursor/Zed. Enabled via <code style="color:var(--accent)">split = true</code>.</p>
+  <div class="terminal">
+    <div class="t-chrome"><div class="dot dot-r"></div><div class="dot dot-y"></div><div class="dot dot-g"></div><div class="t-title">pluto — split view</div></div>
+    <div class="d6">
+      <div class="titlebar">
+        <div class="tb-left"><span class="tb-logo">▸ pluto</span><span class="tb-sep">│</span><span class="tb-muted">a3f9b2c1</span></div>
+        <div class="status-row"><div class="sdot sdot-tool"></div><span class="s-tool">write_file</span></div>
+      </div>
+      <div class="d6-body">
+        <div class="d6-diff">
+          <div class="d6-diff-hdr"><span style="color:var(--text)">src/auth.rs</span><span>+4 -2</span></div>
+          <div class="d6-diff-body">
+            <div class="diff-ln ctx"><span class="diff-num">18</span><span class="diff-sign"> </span><span>fn verify_token(token: &str) -> Result&lt;Claims&gt; {</span></div>
+            <div class="diff-ln ctx"><span class="diff-num">19</span><span class="diff-sign"> </span><span>    let claims = decode_jwt(token)?;</span></div>
+            <div class="diff-ln rem"><span class="diff-num">20</span><span class="diff-sign">-</span><span>    let now = SystemTime::now()</span></div>
+            <div class="diff-ln rem"><span class="diff-num">21</span><span class="diff-sign">-</span><span>        .duration_since(UNIX_EPOCH)?.as_secs();</span></div>
+            <div class="diff-ln add"><span class="diff-num">20</span><span class="diff-sign">+</span><span>    let now = claims.iat</span></div>
+            <div class="diff-ln add"><span class="diff-num">21</span><span class="diff-sign">+</span><span>        + TOKEN_VALIDITY_SECS;</span></div>
+            <div class="diff-ln ctx"><span class="diff-num">22</span><span class="diff-sign"> </span><span>    if claims.exp &lt; now {</span></div>
+            <div class="diff-ln ctx"><span class="diff-num">23</span><span class="diff-sign"> </span><span>        return Err(AuthError::TokenExpired);</span></div>
+            <div class="diff-ln add"><span class="diff-num">24</span><span class="diff-sign">+</span><span>    // iat-based expiry is race-free</span></div>
+            <div class="diff-ln add"><span class="diff-num">25</span><span class="diff-sign">+</span><span>    validate_claims(&amp;claims)?;</span></div>
+            <div class="diff-ln ctx"><span class="diff-num">26</span><span class="diff-sign"> </span><span>    Ok(claims)</span></div>
+            <div class="diff-ln ctx"><span class="diff-num">27</span><span class="diff-sign"> </span><span>}</span></div>
+          </div>
+        </div>
+        <div class="d6-chat">
+          <div class="output" style="flex:1">
+            <div class="ln"><span class="c-user">You   </span> Fix the auth bug</div>
+            <div class="lg"></div>
+            <div class="ln"><span class="c-ok">✅ read_file</span> <span class="c-mut">src/auth.rs</span></div>
+            <div class="lg"></div>
+            <div class="ln"><span class="c-acc">Pluto </span> Patching the <span class="c-tool">iat</span> claim issue...</div>
+            <div class="ln"><span class="c-tool">🔧 write_file</span><span class="spinner"> ⠇</span></div>
+          </div>
+          <div class="inputbar"><span class="prompt">&gt;&gt;</span><span class="c-mut">looks good...</span><span class="cursor"></span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="actions"><button class="btn-sel" onclick="sel('F')">Select F</button><div class="sel-badge" id="sel-F">✓ Selected</div></div>
+</div>
+
+<hr/>
+
+<!-- ═══════════════════ D7 LOG ═══════════════════ -->
+<div class="section">
+  <div class="section-header">
+    <h2 class="section-title">G — Log / Dev Mode</h2>
+    <span class="badge badge-default">Debug · opt-in</span>
+  </div>
+  <p class="section-desc">Raw structured tracing output with timestamps, log level badges, and module targets. Live grep filter bar at top. For contributors debugging the engine internals. Enabled via <code style="color:var(--accent)">--dev-logs</code> flag.</p>
+  <div class="terminal">
+    <div class="t-chrome"><div class="dot dot-r"></div><div class="dot dot-y"></div><div class="dot dot-g"></div><div class="t-title">pluto --dev-logs</div></div>
+    <div class="d7">
+      <div class="d7-filterbar">
+        <span style="color:var(--muted);font-size:11px">filter:</span>
+        <input class="d7-filter-inp" value="openai" readonly/>
+        <div class="lv-badges">
+          <span class="lv lv-d">DEBUG</span>
+          <span class="lv lv-i">INFO</span>
+          <span class="lv lv-w">WARN</span>
+          <span class="lv lv-e">ERROR</span>
+        </div>
+      </div>
+      <div class="d7-logs">
+        <div class="log-ln"><span class="log-ts">05:13:55.047</span><span class="lv lv-i log-lvl">INFO</span><span class="log-tgt">pluto_engine::agent</span><span class="log-msg c-text">run_loop started session=a3f9b2c1</span></div>
+        <div class="log-ln"><span class="log-ts">05:13:55.048</span><span class="lv lv-d log-lvl">DEBUG</span><span class="log-tgt">pluto_engine::providers::openai</span><span class="log-msg">Sending stream request url=https://openrouter.ai model=deepseek-r1</span></div>
+        <div class="log-ln"><span class="log-ts">05:13:55.312</span><span class="lv lv-d log-lvl">DEBUG</span><span class="log-tgt">pluto_engine::providers::openai</span><span class="log-msg c-ok">TextChunk content="I'll read the file first"</span></div>
+        <div class="log-ln"><span class="log-ts">05:13:55.318</span><span class="lv lv-d log-lvl">DEBUG</span><span class="log-tgt">pluto_engine::providers::openai</span><span class="log-msg c-ok">TextChunk content=" to understand"</span></div>
+        <div class="log-ln"><span class="log-ts">05:13:55.902</span><span class="lv lv-d log-lvl">DEBUG</span><span class="log-tgt">pluto_engine::providers::openai</span><span class="log-msg" style="color:var(--warn)">Assembled tool calls assembled_tool_calls=[ToolCall { id: "call_1", name: "read_file" }]</span></div>
+        <div class="log-ln"><span class="log-ts">05:13:55.903</span><span class="lv lv-i log-lvl">INFO</span><span class="log-tgt">pluto_engine::tools::read_file</span><span class="log-msg">executing path=src/auth.rs</span></div>
+        <div class="log-ln"><span class="log-ts">05:13:55.914</span><span class="lv lv-i log-lvl">INFO</span><span class="log-tgt">pluto_engine::tools::read_file</span><span class="log-msg c-ok">done bytes=342 latency=11ms</span></div>
+        <div class="log-ln"><span class="log-ts">05:13:55.921</span><span class="lv lv-d log-lvl">DEBUG</span><span class="log-tgt">pluto_engine::providers::openai</span><span class="log-msg">Sending stream request url=https://openrouter.ai model=deepseek-r1</span></div>
+        <div class="log-ln"><span class="log-ts">05:13:57.041</span><span class="lv lv-d log-lvl">DEBUG</span><span class="log-tgt">pluto_engine::providers::openai</span><span class="log-msg" style="color:var(--warn)">Assembled tool calls assembled_tool_calls=[ToolCall { id: "call_2", name: "write_file" }]</span></div>
+        <div class="log-ln"><span class="log-ts">05:13:57.042</span><span class="lv lv-w log-lvl">WARN</span><span class="log-tgt">pluto_engine::tools</span><span class="log-msg c-warn">write_file: overwriting existing file path=src/auth.rs</span></div>
+        <div class="log-ln"><span class="log-ts">05:13:57.049</span><span class="lv lv-i log-lvl">INFO</span><span class="log-tgt">pluto_engine::tools::write_file</span><span class="log-msg c-ok">done bytes=398 latency=7ms</span></div>
+        <div class="log-ln"><span class="log-ts">05:13:57.055</span><span class="lv lv-d log-lvl">DEBUG</span><span class="log-tgt">pluto_engine::providers::openai</span><span class="log-msg">Stream finished: [DONE] sentinel received</span></div>
+      </div>
+    </div>
+  </div>
+  <div class="actions"><button class="btn-sel" onclick="sel('G')">Select G</button><div class="sel-badge" id="sel-G">✓ Selected</div></div>
+</div>
+
+<hr/>
+
+<!-- ═══════════════════ D8 COMPACT ═══════════════════ -->
+<div class="section">
+  <div class="section-header">
+    <h2 class="section-title">H — Compact / Dense</h2>
+    <span class="badge badge-default">80×24 · opt-in</span>
+  </div>
+  <p class="section-desc">Ultra-high information density for small terminals and tmux panes. Abbreviated prefixes, inline token counts, single-char status indicators. Zero wasted lines. Enabled via <code style="color:var(--accent)">style = "compact"</code>.</p>
+  <div class="terminal">
+    <div class="t-chrome"><div class="dot dot-r"></div><div class="dot dot-y"></div><div class="dot dot-g"></div><div class="t-title">pluto</div></div>
+    <div class="d8">
+      <div class="d8-hdr">
+        <span><span class="c-acc">▸pluto</span> <span class="c-mut">a3f9b2c1</span></span>
+        <span><span class="c-mut">deepseek-r1</span> <span class="c-tool">⠇think</span></span>
+      </div>
+      <div class="d8-out">
+        <div class="ln"><span class="d8-lu c-user">U›</span> Fix auth bug src/auth.rs</div>
+        <div class="ln"><span class="d8-la c-acc">A›</span> Reading file first.</div>
+        <div class="ln"><span class="d8-lt c-tool">T›</span> read_file src/auth.rs <span class="c-ok">✓</span> <span class="c-mut">11ms</span></div>
+        <div class="ln"><span class="d8-la c-acc">A›</span> JWT uses <span class="c-tool">SystemTime</span> not <span class="c-tool">iat</span>. Race cond. Patching.</div>
+        <div class="ln"><span class="d8-lt c-tool">T›</span> write_file src/auth.rs <span class="c-ok">✓</span> <span class="c-mut">7ms</span></div>
+        <div class="ln"><span class="d8-lt c-tool">T›</span> bash cargo test <span class="spinner">⠇</span></div>
+      </div>
+      <div class="d8-status">
+        <span>in:<span class="val">2140</span></span>
+        <span>out:<span class="val">847</span></span>
+        <span>turns:<span class="val">3</span></span>
+        <span>tools:<span class="val">3</span></span>
+        <span style="margin-left:auto">⠇ thinking</span>
+      </div>
+      <div class="d8-inp"><span class="prompt c-acc">›</span><span class="c-mut">looks good, commit it<span class="cursor"></span></span></div>
+    </div>
+  </div>
+  <div class="actions"><button class="btn-sel" onclick="sel('H')">Select H</button><div class="sel-badge" id="sel-H">✓ Selected</div></div>
+</div>
+
+</div><!-- /content -->
+
+<script>
+function setTheme(name, btn) {
+  document.body.setAttribute('data-theme', name);
+  document.querySelectorAll('.theme-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+}
+
+let cur = null;
+function sel(id) {
+  if (cur) document.getElementById('sel-'+cur).classList.remove('vis');
+  cur = id;
+  document.getElementById('sel-'+id).classList.add('vis');
+}
+</script>
 </body>
 </html>

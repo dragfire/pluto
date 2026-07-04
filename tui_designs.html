@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Pluto TUI — Radical Designs</title>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet"/>
+<style>
+/* ── THEMES (from docs/tui_designs.html) ── */
+[data-theme="midnight"] {
+  --bg:#0d0d0f;--surface:#141418;--border:#2a2a35;--text:#c9d1d9;--muted:#6e7681;
+  --accent:#7c6af7;--accent2:#3fb9a0;--success:#57ab5a;--warn:#e3a046;--error:#f47067;
+}
+[data-theme="catppuccin"] {
+  --bg:#1e1e2e;--surface:#24273a;--border:#363654;--text:#cdd6f4;--muted:#6c7086;
+  --accent:#cba6f7;--accent2:#89dceb;--success:#a6e3a1;--warn:#fab387;--error:#f38ba8;
+}
+[data-theme="tokyo"] {
+  --bg:#1a1b26;--surface:#16161e;--border:#2f3549;--text:#a9b1d6;--muted:#565f89;
+  --accent:#7aa2f7;--accent2:#73daca;--success:#9ece6a;--warn:#e0af68;--error:#f7768e;
+}
+[data-theme="gruvbox"] {
+  --bg:#1d2021;--surface:#282828;--border:#3c3836;--text:#ebdbb2;--muted:#928374;
+  --accent:#d3869b;--accent2:#8ec07c;--success:#b8bb26;--warn:#fabd2f;--error:#cc241d;
+}
+[data-theme="nord"] {
+  --bg:#2e3440;--surface:#3b4252;--border:#434c5e;--text:#eceff4;--muted:#4c566a;
+  --accent:#88c0d0;--accent2:#a3be8c;--success:#a3be8c;--warn:#ebcb8b;--error:#bf616a;
+}
+
+*{box-sizing:border-box;margin:0;padding:0;}
+body{background:var(--bg);color:var(--text);font-family:'Inter',sans-serif;min-height:100vh;padding:0;}
+::-webkit-scrollbar{width:4px;height:4px;}
+::-webkit-scrollbar-track{background:transparent;}
+::-webkit-scrollbar-thumb{background:var(--border);border-radius:2px;}
+
+/* ── PAGE HEADER ── */
+.page-header{
+  position:sticky;top:0;z-index:100;
+  background:rgba(13,13,15,0.92);backdrop-filter:blur(16px);
+  border-bottom:1px solid var(--border);
+  padding:16px 40px;
+  display:flex;align-items:center;justify-content:space-between;
+}
+.page-title{font-size:20px;font-weight:700;background:linear-gradient(135deg,var(--accent),var(--accent2));-webkit-background-clip:text;-webkit-text-fill-color:transparent;}
+.page-subtitle{font-size:12px;color:var(--muted);margin-top:2px;}
+
+.theme-select{
+  background:var(--surface);border:1px solid var(--border);color:var(--text);
+  padding:6px 12px;border-radius:6px;font-size:12px;font-family:'Inter',sans-serif;
+  cursor:pointer;outline:none;
+}
+.theme-select:focus{border-color:var(--accent);}
+
+/* ── MAIN CONTENT ── */
+.content{padding:48px 40px;max-width:1100px;margin:0 auto;}
+.section{margin-bottom:72px;}
+.section-header{display:flex;align-items:center;gap:12px;margin-bottom:12px;}
+.section-title{font-size:18px;font-weight:600;}
+.badge{font-size:10px;font-weight:700;padding:3px 10px;border-radius:20px;letter-spacing:.5px;text-transform:uppercase;}
+.badge-default{background:var(--surface);color:var(--muted);border:1px solid var(--border);}
+.badge-adv{background:rgba(63,185,160,.12);color:var(--accent2);border:1px solid rgba(63,185,160,.25);}
+.section-desc{font-size:13px;color:var(--muted);line-height:1.7;max-width:720px;margin-bottom:20px;}
+hr{border:none;border-top:1px solid var(--border);margin:64px 0;}
+
+/* ── TERMINAL FRAME ── */
+.terminal{
+  background:#050507;border:1px solid var(--border);border-radius:10px;overflow:hidden;
+  font-family:'JetBrains Mono',monospace;font-size:12.5px;
+  box-shadow:0 20px 60px rgba(0,0,0,.5),0 0 0 1px rgba(255,255,255,.03);
+}
+.t-chrome{background:var(--surface);border-bottom:1px solid var(--border);padding:9px 14px;display:flex;align-items:center;gap:8px;}
+.dot{width:12px;height:12px;border-radius:50%;}
+.dot-r{background:#ff5f57;}.dot-y{background:#febc2e;}.dot-g{background:#28c840;}
+.t-title{flex:1;text-align:center;font-size:11px;color:var(--muted);}
+
+/* ── SHARED WIDGETS ── */
+.output{padding:13px 14px;line-height:1.75;overflow-y:auto;}
+.inputbar{border-top:1px solid var(--border);padding:9px 13px;display:flex;align-items:center;gap:9px;background:rgba(0,0,0,.25);}
+.prompt{color:var(--accent);font-weight:700;}
+.cursor{display:inline-block;width:2px;height:13px;background:var(--accent);animation:blink 1s infinite;vertical-align:middle;margin-left:1px;}
+.spinner{display:inline-block;animation:spin 1s linear infinite;}
+@keyframes blink{0%,100%{opacity:1;}50%{opacity:0;}}
+@keyframes spin{from{transform:rotate(0deg);}to{transform:rotate(360deg);}}
+
+.c-user{color:var(--accent2);}
+.c-agent{color:var(--text);}
+.c-tool{color:var(--warn);}
+.c-ok{color:var(--success);}
+.c-mut{color:var(--muted);}
+.c-acc{color:var(--accent);}
+.c-err{color:var(--error);}
+.ln{margin-bottom:1px;}
+.lg{margin-bottom:9px;}
+
+/* ── SELECT BTN ── */
+.actions{display:flex;align-items:center;gap:12px;margin-top:18px;}
+.btn-sel{padding:8px 20px;border-radius:6px;font-size:13px;font-weight:600;cursor:pointer;border:none;background:var(--accent);color:#fff;font-family:'Inter',sans-serif;transition:all .15s;}
+.btn-sel:hover{opacity:.85;transform:translateY(-1px);}
+.sel-badge{display:none;align-items:center;gap:6px;font-size:13px;color:var(--success);font-weight:600;}
+.sel-badge.vis{display:flex;}
+
+/* ── SPECIFIC LAYOUTS ── */
+
+/* A. Helix / Bottom REPL */
+.l-helix{display:flex;flex-direction:column;height:420px;}
+.l-helix .output{flex:1;}
+.hx-status{display:flex;justify-content:space-between;padding:3px 13px;background:var(--surface);font-size:11px;color:var(--muted);border-top:1px solid var(--border);}
+.hx-mode{font-weight:700;color:var(--text);}
+
+/* B. Tree View */
+.l-tree{display:flex;flex-direction:column;height:420px;position:relative;}
+.tree-node{display:flex;gap:8px;padding-left:14px;position:relative;}
+.tree-node::before{content:'';position:absolute;left:5px;top:0;bottom:0;border-left:1px solid var(--border);}
+.tree-node.last::before{bottom:50%;}
+
+/* C. Palette Overlay */
+.l-pal{display:flex;flex-direction:column;height:420px;position:relative;}
+.pal-modal{position:absolute;top:20%;left:50%;transform:translateX(-50%);width:70%;background:var(--bg);border:1px solid var(--border);border-radius:8px;box-shadow:0 10px 40px rgba(0,0,0,0.8);overflow:hidden;}
+.pal-inp{padding:12px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px;font-size:13px;}
+.pal-list{padding:6px 0;max-height:200px;overflow-y:auto;}
+.pal-item{padding:6px 14px;display:flex;gap:8px;align-items:center;font-size:11.5px;}
+.pal-item.active{background:var(--surface);color:var(--accent);}
+
+/* D. Timeline */
+.l-time{display:flex;flex-direction:column;height:380px;}
+.tl-track{flex:1;display:flex;gap:16px;padding:20px;overflow-x:auto;}
+.tl-card{width:220px;flex-shrink:0;border:1px solid var(--border);background:var(--surface);border-radius:6px;display:flex;flex-direction:column;}
+.tl-card.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);}
+.tl-hdr{padding:8px 12px;border-bottom:1px solid var(--border);font-size:11.5px;font-weight:700;}
+.tl-body{padding:12px;font-size:11.5px;color:var(--text);flex:1;line-height:1.6;}
+</style>
+</head>
+<body data-theme="midnight">
+
+<div class="page-header">
+  <div>
+    <div class="page-title">▸ Pluto TUI — Radical Layouts</div>
+    <div class="page-subtitle">New paradigms built on the original design system</div>
+  </div>
+  <div>
+    <span style="font-size:11px;color:var(--muted);margin-right:6px;">Theme:</span>
+    <select id="theme-dropdown" class="theme-select" onchange="document.body.setAttribute('data-theme', this.value)">
+      <option value="midnight">Midnight</option>
+      <option value="catppuccin">Catppuccin</option>
+      <option value="tokyo">Tokyo Night</option>
+      <option value="gruvbox">Gruvbox</option>
+      <option value="nord">Nord</option>
+    </select>
+  </div>
+</div>
+
+<div class="content">
+
+<!-- ═══════════════════ A. THE HELIX ═══════════════════ -->
+<div class="section">
+  <div class="section-header">
+    <h2 class="section-title">A — The Helix (Bottom REPL)</h2>
+    <span class="badge badge-default">New Idea</span>
+  </div>
+  <p class="section-desc">Maximizes space for raw terminal output and code. The agent lives entirely in a sleek 3-line strip at the bottom of your screen, behaving exactly like Vim's command line or Helix's prompt.</p>
+  <div class="terminal">
+    <div class="t-chrome"><div class="dot dot-r"></div><div class="dot dot-y"></div><div class="dot dot-g"></div><div class="t-title">pluto</div></div>
+    <div class="l-helix">
+      <div class="output">
+        <div class="ln c-mut">~/dev/project $ cargo test</div>
+        <div class="ln">   <span class="c-ok">Compiling</span> auth-lib v0.1.0</div>
+        <div class="ln">    <span class="c-ok">Finished</span> test [unoptimized + debuginfo]</div>
+        <div class="lg"></div>
+        <div class="ln c-mut">test result: ok. 15 passed; 0 failed.</div>
+        <div class="lg"></div>
+        <div class="ln c-mut">~/dev/project $ <span class="cursor" style="animation:none;background:var(--muted)"></span></div>
+      </div>
+      <div class="hx-status">
+        <span class="hx-mode">INSERT</span>
+        <span>pluto · a3f9b2c1 · 14k/128k</span>
+      </div>
+      <div class="inputbar">
+        <span class="prompt c-acc">Pluto ❯</span><span class="c-mut" style="flex:1">run tests and fix any failing cases<span class="cursor"></span></span>
+      </div>
+    </div>
+  </div>
+  <div class="actions"><button class="btn-sel" onclick="sel('A')">Select A</button><div class="sel-badge" id="sel-A">✓ Selected</div></div>
+</div>
+
+<hr/>
+
+<!-- ═══════════════════ B. THOUGHT TREE ═══════════════════ -->
+<div class="section">
+  <div class="section-header">
+    <h2 class="section-title">B — The Thought Tree</h2>
+    <span class="badge badge-adv">Experimental</span>
+  </div>
+  <p class="section-desc">Ditches the traditional chat stream. The agent's reasoning, tool calls, and sub-tasks are represented as a hierarchical, expanding tree of goals.</p>
+  <div class="terminal">
+    <div class="t-chrome"><div class="dot dot-r"></div><div class="dot dot-y"></div><div class="dot dot-g"></div><div class="t-title">pluto --tree</div></div>
+    <div class="l-tree">
+      <div class="output">
+        <div class="ln c-mut" style="margin-bottom:12px">─── Execution Graph ────────────────────────</div>
+        <div class="ln"><span class="c-ok">▼ [✓]</span> <span class="c-text">Goal: Fix authentication race condition</span></div>
+        <div class="tree-node">
+          <div class="ln"><span class="c-ok">├─ [✓]</span> <span class="c-mut">Read src/auth.rs</span></div>
+        </div>
+        <div class="tree-node">
+          <div class="ln"><span class="c-acc">├─ [⠇]</span> <span class="c-text">Identify missing secret key injection</span></div>
+        </div>
+        <div class="tree-node" style="margin-left:22px">
+          <div class="ln"><span class="c-mut">├─ Checking decode() parameters...</span></div>
+        </div>
+        <div class="tree-node" style="margin-left:22px">
+          <div class="ln"><span class="c-mut">└─ Reading related struct `DecodingKey`</span></div>
+        </div>
+        <div class="tree-node last">
+          <div class="ln"><span class="c-mut">└─ [ ]</span> <span class="c-mut">Apply fix and verify tests</span></div>
+        </div>
+      </div>
+      <div class="inputbar">
+        <span class="prompt c-acc">❯</span><span class="c-mut" style="flex:1">add constraint: ensure edge cases are covered<span class="cursor"></span></span>
+      </div>
+    </div>
+  </div>
+  <div class="actions"><button class="btn-sel" onclick="sel('B')">Select B</button><div class="sel-badge" id="sel-B">✓ Selected</div></div>
+</div>
+
+<hr/>
+
+<!-- ═══════════════════ C. PALETTE OVERLAY ═══════════════════ -->
+<div class="section">
+  <div class="section-header">
+    <h2 class="section-title">C — Palette Overlay (Omnibar)</h2>
+    <span class="badge badge-default">New Idea</span>
+  </div>
+  <p class="section-desc">Background is your code or shell. Pressing a hotkey summons an Omnibar overlay for fuzzy searching files, issuing agent commands, or selecting models.</p>
+  <div class="terminal">
+    <div class="t-chrome"><div class="dot dot-r"></div><div class="dot dot-y"></div><div class="dot dot-g"></div><div class="t-title">pluto</div></div>
+    <div class="l-pal">
+      <div class="output c-mut" style="opacity:0.3">
+        fn verify_token(token: &str) -> Result&lt;Claims&gt; {<br>
+            let claims = decode_jwt(token)?;<br>
+            // ...<br>
+        }
+      </div>
+      
+      <!-- Overlay -->
+      <div class="pal-modal">
+        <div class="pal-inp">
+          <span class="prompt c-acc">Search / Command ❯</span><span class="c-text">auth<span class="cursor"></span></span>
+        </div>
+        <div class="pal-list">
+          <div class="pal-item active"><span class="c-acc">▸</span> <span class="c-mut" style="width:60px">File</span> <span>src/auth.rs</span></div>
+          <div class="pal-item"><span style="visibility:hidden">▸</span> <span class="c-mut" style="width:60px">File</span> <span>src/middleware/auth.rs</span></div>
+          <div class="pal-item"><span style="visibility:hidden">▸</span> <span class="c-mut" style="width:60px">Agent</span> <span>Fix auth race condition (History)</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="actions"><button class="btn-sel" onclick="sel('C')">Select C</button><div class="sel-badge" id="sel-C">✓ Selected</div></div>
+</div>
+
+<hr/>
+
+<!-- ═══════════════════ D. TIMELINE ═══════════════════ -->
+<div class="section">
+  <div class="section-header">
+    <h2 class="section-title">D — Horizontal Timeline</h2>
+    <span class="badge badge-adv">Experimental</span>
+  </div>
+  <p class="section-desc">A Kanban-style flow. The agent's process expands horizontally across distinct pipeline stages (Investigate → Code → Verify).</p>
+  <div class="terminal">
+    <div class="t-chrome"><div class="dot dot-r"></div><div class="dot dot-y"></div><div class="dot dot-g"></div><div class="t-title">pluto --flow</div></div>
+    <div class="l-time">
+      <div class="inputbar" style="border-top:none; border-bottom:1px solid var(--border);">
+        <span class="prompt c-acc">Instruction ❯</span><span class="c-text">Refactor auth.rs to use valid lifetimes<span class="cursor"></span></span>
+      </div>
+      <div class="tl-track">
+        
+        <div class="tl-card">
+          <div class="tl-hdr c-ok">✓ 1. Investigate</div>
+          <div class="tl-body">
+            Read 3 files.<br><br>
+            Found borrow checker issues with <span class="c-acc">Claims&lt;'a&gt;</span>.
+          </div>
+        </div>
+
+        <div class="tl-card active">
+          <div class="tl-hdr c-acc">⠇ 2. Edit Code</div>
+          <div class="tl-body">
+            Modifying decode() parameters...<br><br>
+            <span class="c-tool">🔧 write_file</span> <span class="c-mut">src/auth.rs</span>
+          </div>
+        </div>
+
+        <div class="tl-card" style="opacity:0.4;">
+          <div class="tl-hdr c-mut">○ 3. Verify</div>
+          <div class="tl-body">
+            Pending test execution...
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </div>
+  <div class="actions"><button class="btn-sel" onclick="sel('D')">Select D</button><div class="sel-badge" id="sel-D">✓ Selected</div></div>
+</div>
+
+</div><!-- /content -->
+
+<script>
+let cur = null;
+function sel(id) {
+  if (cur) document.getElementById('sel-'+cur).classList.remove('vis');
+  cur = id;
+  document.getElementById('sel-'+id).classList.add('vis');
+}
+</script>
+</body>
+</html>

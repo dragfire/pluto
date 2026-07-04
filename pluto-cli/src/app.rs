@@ -17,15 +17,35 @@ pub(crate) struct App {
     status: AppStatus,
     input_tokens: u32,
     output_tokens: u32,
-    should_quit: bool,
-    scroll: usize,
+    pub should_quit: bool,
+    pub scroll: usize,
+    pub agent_task: Option<tokio::task::AbortHandle>,
 }
 
 impl App {
     pub fn new(session_id: String) -> Self {
         Self {
             session_id,
-            ..Self::default()
+            input: String::new(),
+            output_lines: Vec::new(),
+            scroll: 0,
+            should_quit: false,
+            status: AppStatus::Idle,
+            input_tokens: 0,
+            output_tokens: 0,
+            agent_task: None,
+        }
+    }
+
+    pub fn cancel_or_quit(&mut self) {
+        if matches!(self.status, AppStatus::Thinking | AppStatus::ToolRunning(_)) {
+            if let Some(handle) = self.agent_task.take() {
+                handle.abort();
+            }
+            self.status = AppStatus::Idle;
+            self.push_line("🚫 Cancelled by user".to_string());
+        } else {
+            self.should_quit = true;
         }
     }
 
@@ -130,7 +150,29 @@ impl App {
             }
 
             AgentEvent::ReasoningChunk(chunk) => {
-                self.push_line(format!("💭 {}", chunk));
+                let max_idx = self.output_lines.len().saturating_sub(1);
+                let at_bottom = self.output_lines.is_empty() || self.scroll == max_idx;
+
+                for (i, part) in chunk.split('\n').enumerate() {
+                    if i == 0 {
+                        match self.output_lines.last_mut() {
+                            Some(last) => {
+                                // If the last line is empty or just created, prefix it
+                                if last.is_empty() {
+                                    last.push_str("💭 ");
+                                }
+                                last.push_str(part);
+                            }
+                            None => self.output_lines.push(format!("💭 {}", part)),
+                        }
+                    } else {
+                        self.output_lines.push(format!("💭 {}", part));
+                    }
+                }
+
+                if at_bottom {
+                    self.scroll = self.output_lines.len().saturating_sub(1);
+                }
             }
             AgentEvent::ToolStarted { name, args } => {
                 self.status = AppStatus::ToolRunning(name.clone());

@@ -6,6 +6,7 @@
 - We are sparring partners.
 
 ## Rules of Engagement
+- **NEVER** assume. Ask me first if not sure.
 - **NEVER** make changes or move on to the next phase without my explicit permission.
 - Wait for my go-ahead before executing implementation plans.
 - Default to production-grade Rust patterns. Avoid MVP shortcuts.

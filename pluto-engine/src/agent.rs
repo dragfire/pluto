@@ -101,7 +101,9 @@ impl<H: HistoryStore> Agent<H> {
                                 self.emit(AgentEvent::Error(e)).await?;
                                 break;
                             }
-                            _ => {}
+                            StreamEvent::ReasoningChunk(text) => {
+                                self.emit(AgentEvent::ReasoningChunk(text)).await?;
+                            }
                         },
                         Err(e) => {
                             self.emit(AgentEvent::Error(e.to_string())).await?;

@@ -20,6 +20,7 @@ pub struct AgentConfig {
 pub struct ProvidersConfig {
     pub openrouter: Option<OpenRouterConfig>,
     pub google: Option<GoogleConfig>,
+    pub lmstudio: Option<OpenRouterConfig>,
 }
 
 #[derive(Debug, Deserialize)]

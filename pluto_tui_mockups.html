@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pluto Agent TUI Concepts</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+    <style>
+        /* Core System Tokens */
+        :root {
+            --bg-base: #09090b;
+            --bg-gradient: radial-gradient(circle at top right, #1a1a2e, #09090b);
+            --glass-bg: rgba(255, 255, 255, 0.03);
+            --glass-border: rgba(255, 255, 255, 0.08);
+            --fg-main: #e2e8f0;
+            --fg-muted: #94a3b8;
+            --accent: #a855f7;
+            --accent-glow: rgba(168, 85, 247, 0.5);
+            --accent-secondary: #3b82f6;
+            --success: #10b981;
+            --warning: #f59e0b;
+            --danger: #ef4444;
+            --font-ui: 'Inter', sans-serif;
+            --font-mono: 'Fira Code', monospace;
+            --shadow-lg: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
+            --transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            background-color: var(--bg-base);
+            background-image: var(--bg-gradient);
+            color: var(--fg-main);
+            font-family: var(--font-ui);
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 2rem;
+        }
+
+        .header-controls {
+            display: flex;
+            gap: 1.5rem;
+            margin-bottom: 2rem;
+            background: var(--glass-bg);
+            padding: 1rem 2rem;
+            border-radius: 100px;
+            border: 1px solid var(--glass-border);
+            backdrop-filter: blur(12px);
+            box-shadow: 0 10px 30px rgba(0,0,0,0.1);
+        }
+
+        .control-group {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+        }
+
+        label { font-size: 0.875rem; font-weight: 500; color: var(--fg-muted); letter-spacing: 0.05em; text-transform: uppercase; }
+
+        select {
+            appearance: none;
+            background: rgba(0, 0, 0, 0.2);
+            color: var(--fg-main);
+            border: 1px solid var(--glass-border);
+            padding: 0.5rem 2rem 0.5rem 1rem;
+            border-radius: 8px;
+            font-family: var(--font-ui);
+            font-size: 0.875rem;
+            cursor: pointer;
+            outline: none;
+            transition: var(--transition);
+        }
+
+        select:hover, select:focus { border-color: var(--accent); box-shadow: 0 0 10px var(--accent-glow); }
+
+        .terminal-window {
+            width: 100%;
+            max-width: 1200px;
+            height: 75vh;
+            min-height: 650px;
+            background: var(--glass-bg);
+            border: 1px solid var(--glass-border);
+            border-radius: 16px;
+            box-shadow: var(--shadow-lg);
+            backdrop-filter: blur(16px);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            font-family: var(--font-mono);
+            position: relative;
+        }
+
+        .terminal-header {
+            display: flex;
+            align-items: center;
+            padding: 1rem;
+            border-bottom: 1px solid var(--glass-border);
+            background: rgba(0, 0, 0, 0.1);
+        }
+
+        .traffic-lights { display: flex; gap: 8px; }
+        .light { width: 12px; height: 12px; border-radius: 50%; }
+        .light.red { background: #ff5f56; }
+        .light.yellow { background: #ffbd2e; }
+        .light.green { background: #27c93f; }
+
+        .terminal-title {
+            flex: 1;
+            text-align: center;
+            font-size: 0.875rem;
+            color: var(--fg-muted);
+            font-weight: 500;
+            letter-spacing: 0.05em;
+        }
+
+        .layout-container {
+            position: relative;
+            flex: 1;
+            overflow: hidden;
+        }
+
+        .layout-view {
+            position: absolute;
+            inset: 0;
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.4s ease, transform 0.4s ease;
+            transform: translateY(10px);
+            display: flex;
+        }
+
+        .layout-view.active {
+            opacity: 1;
+            pointer-events: auto;
+            transform: translateY(0);
+        }
+
+        .accent-text { color: var(--accent); text-shadow: 0 0 8px var(--accent-glow); }
+        .success-text { color: var(--success); }
+        .warning-text { color: var(--warning); }
+        .danger-text { color: var(--danger); }
+        .muted-text { color: var(--fg-muted); }
+
+        /* --- Layout 1: Repl & Thinking --- */
+        .repl-layout { flex-direction: column; padding: 1.5rem; gap: 1rem; }
+        
+        .chat-history {
+            flex: 1;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 1.5rem;
+            padding-bottom: 2rem;
+        }
+
+        .message { display: flex; flex-direction: column; gap: 0.5rem; max-width: 80%; }
+        .message.user { align-self: flex-end; }
+        .message.agent { align-self: flex-start; }
+        
+        .message-role { font-family: var(--font-ui); font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.1em; color: var(--fg-muted); }
+        
+        .message-content {
+            background: rgba(255,255,255,0.05);
+            padding: 1rem 1.5rem;
+            border-radius: 12px;
+            border: 1px solid var(--glass-border);
+            font-size: 0.875rem;
+            line-height: 1.5;
+        }
+        .message.user .message-content { border-color: var(--accent-secondary); background: rgba(59, 130, 246, 0.1); }
+        
+        .tool-call {
+            margin-top: 0.5rem;
+            background: rgba(0,0,0,0.2);
+            border: 1px solid var(--glass-border);
+            border-radius: 8px;
+            padding: 0.75rem;
+            font-size: 0.8rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.5rem;
+        }
+        .tool-header { display: flex; align-items: center; gap: 0.5rem; color: var(--accent); }
+        
+        .agent-status-bar {
+            background: rgba(0,0,0,0.3);
+            border: 1px solid var(--glass-border);
+            border-radius: 8px;
+            padding: 1rem;
+            display: flex;
+            align-items: center;
+            gap: 1rem;
+        }
+        
+        .spinner {
+            width: 16px;
+            height: 16px;
+            border: 2px solid var(--glass-border);
+            border-top-color: var(--accent);
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+
+        /* --- Layout 2: Execution Sandbox --- */
+        .sandbox-layout { flex-direction: row; }
+        
+        .sandbox-sidebar {
+            width: 300px;
+            border-right: 1px solid var(--glass-border);
+            padding: 1.5rem;
+            display: flex;
+            flex-direction: column;
+            gap: 1.5rem;
+            background: rgba(0,0,0,0.1);
+        }
+
+        .section-title { font-family: var(--font-ui); font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.1em; color: var(--fg-muted); margin-bottom: 0.75rem; }
+        
+        .perm-item {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 0.5rem;
+            background: rgba(255,255,255,0.03);
+            border-radius: 6px;
+            margin-bottom: 0.5rem;
+            font-size: 0.875rem;
+        }
+
+        .sandbox-main {
+            flex: 1;
+            padding: 2rem;
+            display: flex;
+            flex-direction: column;
+            gap: 2rem;
+        }
+
+        .confirmation-dialog {
+            background: rgba(0,0,0,0.2);
+            border: 1px solid var(--warning);
+            border-radius: 12px;
+            padding: 2rem;
+            box-shadow: 0 0 20px rgba(245, 158, 11, 0.1);
+        }
+        
+        .dialog-actions {
+            display: flex;
+            gap: 1rem;
+            margin-top: 1.5rem;
+        }
+        .btn {
+            padding: 0.75rem 1.5rem;
+            border-radius: 8px;
+            font-family: var(--font-ui);
+            font-weight: 600;
+            font-size: 0.875rem;
+            cursor: pointer;
+            transition: var(--transition);
+        }
+        .btn-primary { background: var(--success); color: #000; border: none; }
+        .btn-primary:hover { box-shadow: 0 0 15px var(--success); }
+        .btn-secondary { background: transparent; color: var(--fg-main); border: 1px solid var(--glass-border); }
+        .btn-secondary:hover { background: rgba(255,255,255,0.1); }
+
+        /* --- Layout 3: Dashboard Grid --- */
+        .grid-layout {
+            padding: 1.5rem;
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 1.5rem;
+        }
+
+        .dash-card {
+            background: rgba(0, 0, 0, 0.1);
+            border: 1px solid var(--glass-border);
+            border-radius: 12px;
+            padding: 1.5rem;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .state-machine {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-top: 1rem;
+            position: relative;
+        }
+        
+        .state-machine::before {
+            content: "";
+            position: absolute;
+            top: 50%;
+            left: 0;
+            right: 0;
+            height: 2px;
+            background: var(--glass-border);
+            z-index: 1;
+        }
+
+        .state-node {
+            background: var(--bg-base);
+            border: 2px solid var(--glass-border);
+            padding: 0.5rem 1rem;
+            border-radius: 100px;
+            font-size: 0.75rem;
+            z-index: 2;
+            color: var(--fg-muted);
+        }
+        .state-node.active {
+            border-color: var(--accent);
+            color: var(--accent);
+            box-shadow: 0 0 15px var(--accent-glow);
+        }
+
+        .terminal-footer {
+            padding: 0.75rem 1.5rem;
+            border-top: 1px solid var(--glass-border);
+            background: rgba(0, 0, 0, 0.2);
+            display: flex;
+            justify-content: space-between;
+            font-family: var(--font-ui);
+            font-size: 0.75rem;
+            color: var(--fg-muted);
+        }
+    </style>
+</head>
+<body>
+
+    <div class="header-controls">
+        <div class="control-group">
+            <label>Pluto Architecture Views</label>
+            <select onchange="switchLayout(this.value)">
+                <option value="layout-repl">1. Agent REPL & History</option>
+                <option value="layout-sandbox">2. Sandbox & Security</option>
+                <option value="layout-grid">3. Engine Dashboard</option>
+            </select>
+        </div>
+    </div>
+
+    <div class="terminal-window">
+        <div class="terminal-header">
+            <div class="traffic-lights">
+                <div class="light red"></div>
+                <div class="light yellow"></div>
+                <div class="light green"></div>
+            </div>
+            <div class="terminal-title">pluto-cli — autonomous_mode</div>
+            <div style="width: 52px;"></div>
+        </div>
+
+        <div class="layout-container">
+            
+            <!-- LAYOUT 1: Agent REPL -->
+            <div id="layout-repl" class="layout-view repl-layout active">
+                <div class="chat-history">
+                    <div class="message user">
+                        <div class="message-role">User</div>
+                        <div class="message-content">Find all instances of hardcoded secrets in the src/ directory and replace them with env var lookups.</div>
+                    </div>
+                    
+                    <div class="message agent">
+                        <div class="message-role">Pluto Agent</div>
+                        <div class="message-content">
+                            I will use `grep_search` to scan the `src/` directory for common secret patterns (like 'password', 'api_key', 'secret').
+                            
+                            <div class="tool-call">
+                                <div class="tool-header">
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+                                    Tool Call: grep_search
+                                </div>
+                                <div>Query: "(?i)(password|secret|api_key)\\s*="</div>
+                                <div>Path: "src/"</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                
+                <div class="agent-status-bar">
+                    <div class="spinner"></div>
+                    <div>
+                        <span class="accent-text">Thinking...</span>
+                        <span class="muted-text"> Processing tool output from grep_search</span>
+                    </div>
+                </div>
+
+                <div style="display: flex; align-items: center; gap: 1rem; background: rgba(0,0,0,0.5); padding: 1rem 1.5rem; border-radius: 12px; border: 1px solid var(--accent); box-shadow: 0 0 20px rgba(168, 85, 247, 0.15); margin-top: auto;">
+                    <span class="accent-text" style="font-weight: bold;">❯</span>
+                    <span style="font-family: var(--font-mono); font-size: 1rem;">I want to replace the hardcoded DB URL too</span>
+                    <span style="display: inline-block; width: 10px; height: 1.2rem; background: var(--accent); animation: spin 1s step-end infinite;"></span>
+                </div>
+            </div>
+
+            <!-- LAYOUT 2: Execution Sandbox -->
+            <div id="layout-sandbox" class="layout-view sandbox-layout">
+                <div class="sandbox-sidebar">
+                    <div>
+                        <div class="section-title">Context Window</div>
+                        <div style="font-size: 2rem; color: var(--accent); margin-bottom: 0.25rem;">4,092</div>
+                        <div class="muted-text" style="font-size: 0.75rem;">Tokens Used / 128,000</div>
+                    </div>
+                    
+                    <div>
+                        <div class="section-title">Active Permissions</div>
+                        <div class="perm-item">
+                            <span>Read: ./src</span>
+                            <span class="success-text">✔</span>
+                        </div>
+                        <div class="perm-item">
+                            <span>Write: ./Cargo.toml</span>
+                            <span class="success-text">✔</span>
+                        </div>
+                        <div class="perm-item" style="border: 1px solid var(--danger);">
+                            <span>Execute: curl</span>
+                            <span class="danger-text">BLOCK</span>
+                        </div>
+                    </div>
+                </div>
+                
+                <div class="sandbox-main">
+                    <div class="confirmation-dialog">
+                        <div style="display: flex; align-items: center; gap: 1rem; margin-bottom: 1rem;">
+                            <div style="background: rgba(245, 158, 11, 0.2); padding: 0.5rem; border-radius: 8px; color: var(--warning);">
+                                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                            </div>
+                            <h3 style="font-family: var(--font-ui);">Agent is requesting execution</h3>
+                        </div>
+                        <p style="color: var(--fg-muted); margin-bottom: 1.5rem; font-family: var(--font-ui);">
+                            The agent wants to run the following bash command in the execution sandbox:
+                        </p>
+                        
+                        <pre style="background: rgba(0,0,0,0.3); padding: 1rem; border-radius: 8px; border: 1px solid var(--glass-border); color: var(--success);"><code>cargo add tokio --features full</code></pre>
+                        
+                        <div class="dialog-actions">
+                            <button class="btn btn-primary">Approve</button>
+                            <button class="btn btn-secondary">Reject</button>
+                            <button class="btn btn-secondary" style="border-style: dashed;">Approve Always for `cargo add`</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- LAYOUT 3: Engine Dashboard -->
+            <div id="layout-grid" class="layout-view grid-layout">
+                <div class="dash-card">
+                    <div class="section-title">Agent State Machine</div>
+                    <div class="state-machine">
+                        <div class="state-node">Awaiting User</div>
+                        <div class="state-node">Thinking</div>
+                        <div class="state-node active">Awaiting Tool</div>
+                        <div class="state-node">Executing</div>
+                    </div>
+                </div>
+                
+                <div class="dash-card">
+                    <div class="section-title">SqliteStore History</div>
+                    <div style="display: flex; flex-direction: column; gap: 0.75rem; margin-top: 1rem;">
+                        <div style="display: flex; justify-content: space-between; font-size: 0.875rem;">
+                            <span>DB Size</span> <span class="accent-text">24.1 MB</span>
+                        </div>
+                        <div style="display: flex; justify-content: space-between; font-size: 0.875rem;">
+                            <span>Steps Logged</span> <span>1,240</span>
+                        </div>
+                        <div style="display: flex; justify-content: space-between; font-size: 0.875rem;">
+                            <span>WAL Mode</span> <span class="success-text">Active</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="dash-card" style="grid-column: span 2;">
+                    <div class="section-title">Tool Registry Active Plugins</div>
+                    <div style="display: flex; gap: 1rem; margin-top: 1rem; flex-wrap: wrap;">
+                        <div style="background: rgba(255,255,255,0.05); padding: 0.5rem 1rem; border-radius: 6px; border: 1px solid var(--glass-border); font-size: 0.875rem;">
+                            <span class="success-text">●</span> bash_command
+                        </div>
+                        <div style="background: rgba(255,255,255,0.05); padding: 0.5rem 1rem; border-radius: 6px; border: 1px solid var(--glass-border); font-size: 0.875rem;">
+                            <span class="success-text">●</span> grep_search
+                        </div>
+                        <div style="background: rgba(255,255,255,0.05); padding: 0.5rem 1rem; border-radius: 6px; border: 1px solid var(--glass-border); font-size: 0.875rem;">
+                            <span class="success-text">●</span> read_file
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+        </div>
+
+        <div class="terminal-footer">
+            <div>Engine DB: <span class="accent-text">pluto.db</span></div>
+            <div>Mode: <span class="warning-text">Awaiting Tool Confirmation</span></div>
+        </div>
+    </div>
+
+    <script>
+        function switchLayout(layoutId) {
+            document.querySelectorAll('.layout-view').forEach(el => {
+                el.classList.remove('active');
+            });
+            document.getElementById(layoutId).classList.add('active');
+        }
+    </script>
+</body>
+</html>

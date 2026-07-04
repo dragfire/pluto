@@ -61,7 +61,7 @@ pub struct ToolCall {
 type TokenStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
 
 pub trait SseStreamParser: Send + 'static {
-    fn parse_event(&mut self, event: eventsource_stream::Event) -> Result<Option<StreamEvent>>;
+    fn parse_event(&mut self, event: eventsource_stream::Event) -> Result<Vec<StreamEvent>>;
 }
 
 #[async_trait]
@@ -73,63 +73,13 @@ pub trait LlmProvider: Named + Send + Sync {
 
 pub type LlmProviderRegistry = Registry<dyn LlmProvider>;
 
-pub async fn select_best_free_model(client: &reqwest::Client) -> Result<String> {
-    let response: serde_json::Value = client
-        .get("https://openrouter.ai/api/v1/models")
-        .send()
-        .await
-        .context("Failed to fetch OpenRouter model list")?
-        .json()
-        .await
-        .context("Failed to parse model list")?;
-
-    use rand::prelude::IndexedRandom;
-
-    let all_models = response["data"]
-        .as_array()
-        .context("Unexpected model list format")?;
-
-    let mut valid_models: Vec<_> = all_models
-        .iter()
-        .filter(|m| {
-            m["pricing"]["prompt"].as_str() == Some("0")
-                && m["pricing"]["completion"].as_str() == Some("0")
-                && m["context_length"].as_u64().unwrap_or(0) >= 32000
-        })
-        .collect();
-
-    // Fallback to all free models if none meet the context length
-    if valid_models.is_empty() {
-        valid_models = all_models
-            .iter()
-            .filter(|m| {
-                m["pricing"]["prompt"].as_str() == Some("0")
-                    && m["pricing"]["completion"].as_str() == Some("0")
-            })
-            .collect();
-    }
-
-    let best = valid_models
-        .choose(&mut rand::rng())
-        .and_then(|m| m["id"].as_str())
-        .context("No free models found on OpenRouter")?
-        .to_string();
-
-    tracing::info!(model = %best, "Auto-selected free model");
-    Ok(best)
-}
-
 pub async fn build_registry(config: &ProvidersConfig) -> Result<LlmProviderRegistry> {
     let mut registry: LlmProviderRegistry = Registry::new();
     let client = reqwest::Client::new();
 
     if let Some(or_cfg) = &config.openrouter {
         let api_key = std::env::var("OPENROUTER_API_KEY").context("Missing OPENROUTER_API_KEY")?;
-        let model = if or_cfg.model == "auto" {
-            select_best_free_model(&client).await?
-        } else {
-            or_cfg.model.clone()
-        };
+        let model = or_cfg.model.clone();
         registry.add(Arc::new(openrouter::new_openrouter(
             client.clone(),
             model,
@@ -145,6 +95,28 @@ pub async fn build_registry(config: &ProvidersConfig) -> Result<LlmProviderRegis
             model: g_cfg.model.clone(),
             api_key,
         }));
+    }
+
+    if let Some(lm_cfg) = &config.lmstudio {
+        // Fallback to "lm-studio" if the env var isn't perfectly set
+        let api_key = std::env::var("DUMMY_KEY").unwrap_or_else(|_| "lm-studio".to_string());
+
+        let mut base_url = lm_cfg
+            .base_url
+            .clone()
+            .unwrap_or_else(|| "http://localhost:1234/v1".to_string());
+        // Ensure it points to the chat completions endpoint if just the base path was given
+        if !base_url.ends_with("/chat/completions") {
+            base_url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        }
+
+        registry.add(Arc::new(openai::OpenAiCompatibleProvider::new(
+            client.clone(),
+            base_url,
+            lm_cfg.model.clone(),
+            api_key,
+            "lmstudio",
+        )));
     }
 
     Ok(registry)

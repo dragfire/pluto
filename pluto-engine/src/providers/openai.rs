@@ -64,16 +64,18 @@ impl OpenAiParser {
 }
 
 impl SseStreamParser for OpenAiParser {
-    fn parse_event(&mut self, event: eventsource_stream::Event) -> Result<Option<StreamEvent>> {
-        let data = event.data;
-        let mut last_usage: Option<TokenUsage> = None;
-
-        if data == "[DONE]" {
-            tracing::debug!("Stream finished: [DONE] sentinel received");
-            return Ok(Some(StreamEvent::Done {
+    fn parse_event(&mut self, event: eventsource_stream::Event) -> Result<Vec<StreamEvent>> {
+        if event.data == "[DONE]" {
+            tracing::debug!("Stream finished: [DONE]");
+            return Ok(vec![StreamEvent::Done {
                 stop_reason: StopReason::EndTurn,
-                usage: last_usage,
-            }));
+                usage: self.last_usage.take(),
+            }]);
+        }
+
+        let data = event.data;
+        if data.is_empty() {
+            return Ok(vec![]);
         }
         let stream_chunk: StreamChunk = serde_json::from_str::<StreamChunk>(&data)?;
         if let Some(u) = &stream_chunk.usage {
@@ -83,8 +85,10 @@ impl SseStreamParser for OpenAiParser {
             });
         }
         let Some(choice) = stream_chunk.choices.first() else {
-            return Ok(None);
+            return Ok(vec![]);
         };
+
+        let mut events = Vec::new();
 
         // 1. Process tool calls first
         if let Some(tc_deltas) = &choice.delta.tool_calls {
@@ -107,34 +111,45 @@ impl SseStreamParser for OpenAiParser {
             }
         }
 
-        // 2. Check for completion
+        // 2. Check for tool_calls completion
         if let Some(reason) = &choice.finish_reason {
-            if reason == "stop" {
-                tracing::debug!("Stream finished: finish_reason=stop");
-                return Ok(Some(StreamEvent::Done {
-                    stop_reason: StopReason::EndTurn,
-                    usage: last_usage.take(),
-                }));
-            }
-
             if reason == "tool_calls" {
                 let completed: Vec<ToolCall> = self.tc_assembler.assemble();
                 if !completed.is_empty() {
                     tracing::debug!(assembled_tool_calls = ?completed, "Assembled tool calls");
-                    return Ok(Some(StreamEvent::ToolCalls(completed)));
+                    events.push(StreamEvent::ToolCalls(completed));
                 }
             }
         }
 
-        // 3. Finally, process text chunk
-        if let Some(content) = choice.delta.content.as_ref()
-            && !content.is_empty()
-        {
-            tracing::debug!(content = %content, "TextChunk");
-            return Ok(Some(StreamEvent::TextChunk(content.to_string())));
+        // 3. Process reasoning chunk
+        if let Some(reasoning) = choice.delta.reasoning.as_ref() {
+            if !reasoning.is_empty() {
+                tracing::debug!(reasoning = %reasoning, "ReasoningChunk");
+                events.push(StreamEvent::ReasoningChunk(reasoning.to_string()));
+            }
         }
 
-        Ok(None)
+        // 4. Finally, process text chunk
+        if let Some(content) = choice.delta.content.as_ref() {
+            if !content.is_empty() {
+                tracing::debug!(content = %content, "TextChunk");
+                events.push(StreamEvent::TextChunk(content.to_string()));
+            }
+        }
+
+        // 5. If finished with "stop", emit Done LAST (after yielding any final text/tool_calls)
+        if let Some(reason) = &choice.finish_reason {
+            if reason == "stop" {
+                tracing::debug!("Stream finished: finish_reason=stop");
+                events.push(StreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                    usage: self.last_usage.take(),
+                });
+            }
+        }
+
+        Ok(events)
     }
 }
 

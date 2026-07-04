@@ -15,14 +15,20 @@ where
         while let Some(event_res) = event_stream.next().await {
             match event_res {
                 Ok(event) => match parser.parse_event(event) {
-                    Ok(Some(parsed_event)) => {
-                        let is_done = matches!(parsed_event, super::StreamEvent::Done { .. });
-                        yield Ok(parsed_event);
-                        if is_done {
+                    Ok(events) => {
+                        let mut stream_done = false;
+                        for parsed_event in events {
+                            let is_done = matches!(parsed_event, super::StreamEvent::Done { .. });
+                            yield Ok(parsed_event);
+                            if is_done {
+                                stream_done = true;
+                                break;
+                            }
+                        }
+                        if stream_done {
                             break;
                         }
                     }
-                    Ok(None) => continue,
                     Err(e) => {
                         yield Err(e);
                         break;
