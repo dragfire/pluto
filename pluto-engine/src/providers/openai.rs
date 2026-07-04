@@ -82,7 +82,9 @@ impl SseStreamParser for OpenAiParser {
                 output_tokens: u.completion_tokens,
             });
         }
-        let choice = stream_chunk.choices.first().unwrap();
+        let Some(choice) = stream_chunk.choices.first() else {
+            return Ok(None);
+        };
 
         // 1. Process tool calls first
         if let Some(tc_deltas) = &choice.delta.tool_calls {

@@ -4,12 +4,9 @@ pub(crate) mod ui;
 use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::prelude::Backend;
-use std::io::{self, Write};
 use std::path::Path;
-use std::process::exit;
 use std::sync::Arc;
 use std::{env, fs, hint};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
 use anyhow::Result;
@@ -113,12 +110,14 @@ async fn main() -> Result<()> {
     let session_id = uuid::Uuid::new_v4().to_string();
     // add_repomap(db.clone(), &session_id).await?;
     crossterm::terminal::enable_raw_mode()?;
+    crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
     let mut terminal = ratatui::init();
     let app = App::new(session_id.clone());
 
     let result = run_app(&mut terminal, app, agent, &session_id, &db, &mut event_rx).await;
 
     ratatui::restore();
+    crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
     crossterm::terminal::disable_raw_mode()?;
     result
 }
@@ -195,6 +194,34 @@ where
                                 app.pop_char();
                             }
 
+                            crossterm::event::KeyCode::PageUp => {
+                                app.scroll_up(10);
+                            }
+
+                            crossterm::event::KeyCode::PageDown => {
+                                app.scroll_down(10);
+                            }
+
+                            crossterm::event::KeyCode::Up => {
+                                app.scroll_up(1);
+                            }
+
+                            crossterm::event::KeyCode::Down => {
+                                app.scroll_down(1);
+                            }
+
+                            _ => {}
+                        }
+                    }
+
+                    crossterm::event::Event::Mouse(mouse) => {
+                        match mouse.kind {
+                            crossterm::event::MouseEventKind::ScrollUp => {
+                                app.scroll_up(3);
+                            }
+                            crossterm::event::MouseEventKind::ScrollDown => {
+                                app.scroll_down(3);
+                            }
                             _ => {}
                         }
                     }

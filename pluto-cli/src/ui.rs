@@ -50,10 +50,9 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     let list = List::new(items).block(Block::new().borders(Borders::NONE));
 
-    // Pin to the last item so new output auto-scrolls to bottom
     let mut state = ListState::default();
     if !app.output_lines().is_empty() {
-        state.select(Some(app.output_lines().len() - 1));
+        state.select(Some(app.scroll_position()));
     }
 
     frame.render_stateful_widget(list, chunks[1], &mut state);

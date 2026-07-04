@@ -18,6 +18,7 @@ pub(crate) struct App {
     input_tokens: u32,
     output_tokens: u32,
     should_quit: bool,
+    scroll: usize,
 }
 
 impl App {
@@ -34,6 +35,19 @@ impl App {
 
     pub fn output_lines(&self) -> &[String] {
         &self.output_lines
+    }
+
+    pub fn scroll_position(&self) -> usize {
+        self.scroll
+    }
+
+    pub fn scroll_up(&mut self, amount: usize) {
+        self.scroll = self.scroll.saturating_sub(amount);
+    }
+
+    pub fn scroll_down(&mut self, amount: usize) {
+        let max = self.output_lines.len().saturating_sub(1);
+        self.scroll = std::cmp::min(self.scroll + amount, max);
     }
 
     pub fn input(&self) -> &str {
@@ -83,14 +97,22 @@ impl App {
     }
 
     pub fn push_line(&mut self, line: String) {
+        let max_idx = self.output_lines.len().saturating_sub(1);
+        let at_bottom = self.output_lines.is_empty() || self.scroll == max_idx;
+        
         self.output_lines.push(line);
+        
+        if at_bottom {
+            self.scroll = self.output_lines.len() - 1;
+        }
     }
 
     pub fn handle_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::TextChunk(chunk) => {
-                // Chunks are sub-word tokens — append to the current line.
-                // Only start a new line when the chunk contains '\n'.
+                let max_idx = self.output_lines.len().saturating_sub(1);
+                let at_bottom = self.output_lines.is_empty() || self.scroll == max_idx;
+
                 for (i, part) in chunk.split('\n').enumerate() {
                     if i == 0 {
                         match self.output_lines.last_mut() {
@@ -100,6 +122,10 @@ impl App {
                     } else {
                         self.output_lines.push(part.to_string());
                     }
+                }
+
+                if at_bottom {
+                    self.scroll = self.output_lines.len().saturating_sub(1);
                 }
             }
 
@@ -112,7 +138,12 @@ impl App {
             }
             AgentEvent::ToolResult { name, output } => {
                 self.status = AppStatus::Thinking;
-                self.push_line(format!("Tool Result: {}", &output[..25]));
+                let truncated = if output.chars().count() > 50 {
+                    format!("{}...", output.chars().take(47).collect::<String>())
+                } else {
+                    output
+                };
+                self.push_line(format!("Tool Result: {}", truncated));
             }
             AgentEvent::StreamUsage {
                 input_tokens,
