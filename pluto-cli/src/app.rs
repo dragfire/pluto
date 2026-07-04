@@ -1,0 +1,133 @@
+use pluto_engine::agent::AgentEvent;
+
+#[derive(Debug, Default)]
+pub(crate) enum AppStatus {
+    #[default]
+    Idle,
+    Thinking,
+    ToolRunning(String),
+    Error(String),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct App {
+    session_id: String,
+    output_lines: Vec<String>,
+    input: String,
+    status: AppStatus,
+    input_tokens: u32,
+    output_tokens: u32,
+    should_quit: bool,
+}
+
+impl App {
+    pub fn new(session_id: String) -> Self {
+        Self {
+            session_id,
+            ..Self::default()
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn output_lines(&self) -> &[String] {
+        &self.output_lines
+    }
+
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+
+    pub fn token_usage(&self) -> (u32, u32) {
+        (self.input_tokens, self.output_tokens)
+    }
+
+    pub fn should_quit(&self) -> bool {
+        self.should_quit
+    }
+
+    pub fn status(&self) -> &AppStatus {
+        &self.status
+    }
+    
+    pub fn set_status(&mut self, status: AppStatus) {
+        self.status = status;
+    }
+    
+    pub fn set_quit(&mut self) {
+        self.should_quit = true;
+    }
+
+    pub fn push_char(&mut self, c: char) {
+        self.input.push(c);
+    }
+
+    pub fn pop_char(&mut self) {
+        self.input.pop();
+    }
+
+    /// Drains the input buffer, adds it to the output, sets status to Thinking,
+    /// and returns the input string if it wasn't empty.
+    pub fn submit_input(&mut self) -> Option<String> {
+        let input = std::mem::take(&mut self.input);
+        if input.is_empty() {
+            return None;
+        }
+        
+        self.push_line(format!("You: {}", input));
+        self.status = AppStatus::Thinking;
+        
+        Some(input)
+    }
+
+    pub fn push_line(&mut self, line: String) {
+        self.output_lines.push(line);
+    }
+
+    pub fn handle_event(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::TextChunk(chunk) => {
+                // Chunks are sub-word tokens — append to the current line.
+                // Only start a new line when the chunk contains '\n'.
+                for (i, part) in chunk.split('\n').enumerate() {
+                    if i == 0 {
+                        match self.output_lines.last_mut() {
+                            Some(last) => last.push_str(part),
+                            None => self.output_lines.push(part.to_string()),
+                        }
+                    } else {
+                        self.output_lines.push(part.to_string());
+                    }
+                }
+            }
+
+            AgentEvent::ReasoningChunk(chunk) => {
+                self.push_line(format!("💭 {}", chunk));
+            }
+            AgentEvent::ToolStarted { name, args } => {
+                self.status = AppStatus::ToolRunning(name.clone());
+                self.push_line(format!("Tool: {}({})", name, args));
+            }
+            AgentEvent::ToolResult { name, output } => {
+                self.status = AppStatus::Thinking;
+                self.push_line(format!("Tool Result: {}", &output[..25]));
+            }
+            AgentEvent::StreamUsage {
+                input_tokens,
+                output_tokens,
+            } => {
+                self.input_tokens += input_tokens;
+                self.output_tokens += output_tokens;
+            }
+            AgentEvent::TurnComplete => {
+                self.status = AppStatus::Idle;
+            }
+            AgentEvent::Error(e) => {
+                self.status = AppStatus::Error(e.clone());
+                self.push_line(format!("❌ Error: {}", e));
+            }
+        }
+    }
+}

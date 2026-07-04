@@ -1,9 +1,16 @@
+pub(crate) mod app;
+pub(crate) mod ui;
+
+use futures::StreamExt;
+use ratatui::Terminal;
+use ratatui::prelude::Backend;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::exit;
 use std::sync::Arc;
-use std::{env, fs};
+use std::{env, fs, hint};
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::mpsc;
 
 use anyhow::Result;
 use dotenvy::dotenv;
@@ -19,6 +26,8 @@ use pluto_engine::tools::{self, ExecutionContext};
 
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+
+use crate::app::App;
 
 fn init_tracing(logs_dir: impl AsRef<Path>, filter: &str, enable_console: bool) -> WorkerGuard {
     let logs_dir_path = logs_dir.as_ref();
@@ -103,105 +112,109 @@ async fn main() -> Result<()> {
 
     let session_id = uuid::Uuid::new_v4().to_string();
     // add_repomap(db.clone(), &session_id).await?;
+    crossterm::terminal::enable_raw_mode()?;
+    let mut terminal = ratatui::init();
+    let app = App::new(session_id.clone());
 
-    println!("🐙 Pluto [session_id: {}]", session_id);
-    println!("Type 'exit' to quit.");
+    let result = run_app(&mut terminal, app, agent, &session_id, &db, &mut event_rx).await;
 
-    let stdin = tokio::io::stdin();
-    let mut reader = BufReader::new(stdin);
-    let mut stdout = io::stdout();
+    ratatui::restore();
+    crossterm::terminal::disable_raw_mode()?;
+    result
+}
+
+async fn run_app<H: HistoryStore + Send + Sync + 'static, B: Backend>(
+    terminal: &mut Terminal<B>,
+    mut app: app::App,
+    agent: Arc<Agent<H>>,
+    session_id: &str,
+    db: &Arc<SqliteStore>,
+    event_rx: &mut mpsc::Receiver<AgentEvent>,
+) -> Result<()>
+where
+    <B as Backend>::Error: Send + Sync + 'static,
+{
+    let mut crossterm_events = crossterm::event::EventStream::new();
 
     loop {
-        print!("\n>> ");
-        stdout.flush()?;
+        terminal.draw(|frame| ui::render(frame, &app))?;
 
-        let mut line = String::new();
-        let bytes_read = reader.read_line(&mut line).await?;
-        if bytes_read == 0 {
-            break; // EOF
+        tokio::select! {
+            // Branch 1: terminal keypresses
+            Some(Ok(event)) = crossterm_events.next() => {
+                match event {
+                    crossterm::event::Event::Key(key) => {
+                        if key.kind != crossterm::event::KeyEventKind::Press {
+                            continue;
+                        }
+
+                        match key.code {
+                            crossterm::event::KeyCode::Char('c')
+                                if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
+                            {
+                                app.set_quit();
+                            }
+
+                            crossterm::event::KeyCode::Char('q') => {
+                                app.set_quit();
+                            }
+
+                            crossterm::event::KeyCode::Enter => {
+                                if let Some(input) = app.submit_input() {
+                                    db.save_message(
+                                        session_id,
+                                        Message {
+                                            role: Role::User,
+                                            content: input,
+                                            tool_call_id: None,
+                                        },
+                                    )
+                                    .await?;
+
+                                    db.update_state(session_id, AgentState::Thinking).await?;
+
+                                    let agent_clone = Arc::clone(&agent);
+                                    let session_id_clone = session_id.to_string();
+
+                                    tokio::spawn(async move {
+                                        if let Err(e) = agent_clone.run_loop(&session_id_clone).await {
+                                            tracing::error!(error = %e, "run_loop failed");
+                                            let _ = agent_clone
+                                                .emit(AgentEvent::Error(e.to_string()))
+                                                .await;
+                                        }
+                                    });
+                                }
+                            }
+
+                            crossterm::event::KeyCode::Char(c) => {
+                                app.push_char(c);
+                            }
+
+                            crossterm::event::KeyCode::Backspace => {
+                                app.pop_char();
+                            }
+
+                            _ => {}
+                        }
+                    }
+
+                    // Ratatui handles resize on next draw — no action needed
+                    crossterm::event::Event::Resize(_, _) => {}
+
+                    _ => {}
+                }
+            }
+
+            // Branch 2: agent events from the engine
+            Some(event) = event_rx.recv() => {
+                app.handle_event(event);
+            }
         }
 
-        let input = line.trim();
-        if input.is_empty() {
-            continue;
-        }
-        if input == "exit" || input == "quit" {
+        if app.should_quit() {
             break;
         }
-
-        db.save_message(
-            &session_id,
-            Message {
-                role: Role::User,
-                content: input.to_string(),
-                tool_call_id: None,
-            },
-        )
-        .await?;
-
-        db.update_state(&session_id, AgentState::Thinking).await?;
-
-        println!("⏳Thinking...");
-
-        let agent = Arc::clone(&agent);
-        let session_id_clone = session_id.clone();
-
-        let handle = tokio::spawn(async move {
-            if let Err(e) = agent.run_loop(&session_id_clone).await {
-                tracing::error!(error = %e, "run_loop failed");
-                let _ = agent.emit(AgentEvent::Error(e.to_string())).await;
-            }
-        });
-
-        tracing::debug!("waiting for events...");
-        let mut turn_input_tokens = 0;
-        let mut turn_output_tokens = 0;
-
-        while let Some(event) = event_rx.recv().await {
-            tracing::debug!("got event: {:?}", event);
-            match event {
-                AgentEvent::TextChunk(text) => {
-                    print!("{}", &text);
-                    stdout.flush()?;
-                }
-                AgentEvent::ReasoningChunk(_text) => todo!(),
-                AgentEvent::ToolStarted { name, args } => {
-                    println!("\n\n[🔧 Executing {}] {}", name, args);
-                    stdout.flush()?;
-                }
-                AgentEvent::ToolResult { name, output: _ } => {
-                    println!("[✅ Finished {}]", name);
-                    stdout.flush()?;
-                }
-                AgentEvent::StreamUsage {
-                    input_tokens,
-                    output_tokens,
-                } => {
-                    turn_input_tokens += input_tokens;
-                    turn_output_tokens += output_tokens;
-                }
-                AgentEvent::TurnComplete => {
-                    println!(
-                        "\n📊 Turn Usage: {} input tokens, {} output tokens",
-                        turn_input_tokens, turn_output_tokens
-                    );
-                    break;
-                }
-                AgentEvent::Error(e) => {
-                    tracing::error!(error = %e, "Agent error");
-                    eprintln!("Error: {}", e);
-                    break;
-                }
-            }
-        }
-        if let Err(e) = handle.await {
-            if e.is_panic() {
-                eprintln!("Agent run loop panicked: {}", e);
-                exit(1);
-            }
-            eprintln!("Error: run_loop {}", e);
-        }
-        tracing::debug!("event_rx loop exited");
     }
 
     Ok(())
