@@ -2,6 +2,7 @@ use ratatui::style::{Color, Modifier, Style};
 
 use crate::config::ThemeConfig;
 
+#[derive(Clone)]
 pub struct Theme {
     pub user: Style,
     pub assistant: Style,
@@ -19,15 +20,11 @@ impl Theme {
         Self {
             user: Style::new().fg(Color::Cyan),
             assistant: Style::new().fg(Color::White),
-            reasoning: Style::new()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
+            reasoning: Style::new().fg(Color::Gray).add_modifier(Modifier::ITALIC),
             tool_call: Style::new().fg(Color::Yellow),
             tool_result: Style::new().fg(Color::Green),
             error: Style::new().fg(Color::Red),
-            status_bar: Style::new()
-                .fg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
+            status_bar: Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
             border: Style::new().fg(Color::DarkGray),
             input: Style::new().fg(Color::White),
         }
@@ -37,15 +34,11 @@ impl Theme {
         Self {
             user: Style::new().fg(Color::Blue),
             assistant: Style::new().fg(Color::Black),
-            reasoning: Style::new()
-                .fg(Color::Gray)
-                .add_modifier(Modifier::ITALIC),
+            reasoning: Style::new().fg(Color::Gray).add_modifier(Modifier::ITALIC),
             tool_call: Style::new().fg(Color::Yellow),
             tool_result: Style::new().fg(Color::Green),
             error: Style::new().fg(Color::Red),
-            status_bar: Style::new()
-                .fg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
+            status_bar: Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
             border: Style::new().fg(Color::Gray),
             input: Style::new().fg(Color::Black),
         }

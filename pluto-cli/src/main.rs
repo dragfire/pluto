@@ -8,6 +8,7 @@ use ratatui::Terminal;
 use ratatui::prelude::Backend;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use std::{env, fs, hint};
 use tokio::sync::mpsc;
 
@@ -142,7 +143,7 @@ where
     let mut crossterm_events = crossterm::event::EventStream::new();
 
     loop {
-        terminal.draw(|frame| ui::render(frame, &app))?;
+        terminal.draw(|frame| ui::render(frame, &mut app))?;
 
         tokio::select! {
             // Branch 1: terminal keypresses
@@ -158,10 +159,6 @@ where
                                 if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
                             {
                                 app.cancel_or_quit();
-                            }
-
-                            crossterm::event::KeyCode::Char('q') => {
-                                app.set_quit();
                             }
 
                             crossterm::event::KeyCode::Enter => {
@@ -244,6 +241,10 @@ where
             Some(event) = event_rx.recv() => {
                 app.handle_event(event);
             }
+             _ = tokio::time::sleep(Duration::from_millis(80)) => {
+            app.tick();  // only redraws when Thinking/ToolRunning
+        }
+
         }
 
         if app.should_quit() {

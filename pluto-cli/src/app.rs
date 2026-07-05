@@ -1,3 +1,5 @@
+use std::usize;
+
 use pluto_engine::agent::AgentEvent;
 
 use crate::theme::Theme;
@@ -16,6 +18,7 @@ pub(crate) enum OutputLine {
     User(String),
     Assistant(String),
     Reasoning(String),
+    Thinking,
     ToolCall {
         id: String,
         name: String,
@@ -31,8 +34,13 @@ impl OutputLine {
     /// Flat string representation for renderers that haven't switched to full match yet.
     pub fn content(&self) -> &str {
         match self {
-            Self::User(s) | Self::Assistant(s) | Self::Reasoning(s) | Self::Error(s) | Self::System(s) => s,
+            Self::User(s)
+            | Self::Assistant(s)
+            | Self::Reasoning(s)
+            | Self::Error(s)
+            | Self::System(s) => s,
             Self::ToolCall { name, .. } => name,
+            Self::Thinking => "Thinking...",
         }
     }
 }
@@ -45,9 +53,14 @@ pub(crate) struct App {
     input_tokens: u32,
     output_tokens: u32,
     pub should_quit: bool,
-    pub scroll: usize,
+    /// `usize::MAX` means pinned to bottom; otherwise a raw row offset.
+    scroll: usize,
+    /// Updated by the render function each frame.
+    total_rows: usize,
+    viewport_height: usize,
     pub agent_task: Option<tokio::task::AbortHandle>,
     pub theme: Theme,
+    tick: usize,
 }
 
 impl App {
@@ -56,13 +69,16 @@ impl App {
             session_id,
             input: String::new(),
             output_lines: Vec::new(),
-            scroll: 0,
+            scroll: usize::MAX, // pinned to bottom
+            total_rows: 0,
+            viewport_height: 0,
             should_quit: false,
             status: AppStatus::Idle,
             input_tokens: 0,
             output_tokens: 0,
             agent_task: None,
             theme,
+            tick: 0,
         }
     }
 
@@ -71,7 +87,7 @@ impl App {
             if let Some(handle) = self.agent_task.take() {
                 handle.abort();
             }
-            self.status = AppStatus::Idle;
+            self.set_status(AppStatus::Idle);
             self.push_line(OutputLine::System("🚫 Cancelled by user".into()));
         } else {
             self.should_quit = true;
@@ -87,16 +103,31 @@ impl App {
     }
 
     pub fn scroll_position(&self) -> usize {
-        self.scroll
+        if self.scroll == usize::MAX {
+            self.total_rows.saturating_sub(self.viewport_height)
+        } else {
+            self.scroll
+        }
+    }
+
+    /// Called by the render function each frame to feed back visual row counts.
+    pub fn update_scroll_bounds(&mut self, total_rows: usize, viewport_height: usize) {
+        self.total_rows = total_rows;
+        self.viewport_height = viewport_height;
     }
 
     pub fn scroll_up(&mut self, amount: usize) {
-        self.scroll = self.scroll.saturating_sub(amount);
+        let current = self.scroll_position();
+        self.scroll = current.saturating_sub(amount);
     }
 
     pub fn scroll_down(&mut self, amount: usize) {
-        let max = self.output_lines.len().saturating_sub(1);
-        self.scroll = std::cmp::min(self.scroll + amount, max);
+        if self.scroll == usize::MAX {
+            return;
+        }
+        let max = self.total_rows.saturating_sub(self.viewport_height);
+        let next = self.scroll.saturating_add(amount);
+        self.scroll = if next >= max { usize::MAX } else { next };
     }
 
     pub fn input(&self) -> &str {
@@ -135,6 +166,11 @@ impl App {
         self.input.pop();
     }
 
+    pub fn tick(&mut self) -> usize {
+        self.tick += 1;
+        self.tick
+    }
+
     /// Drains the input buffer, adds it to the output, sets status to Thinking,
     /// and returns the input string if it wasn't empty.
     pub fn submit_input(&mut self) -> Option<String> {
@@ -144,45 +180,55 @@ impl App {
         }
 
         self.push_line(OutputLine::User(format!("You: {}", input)));
-        self.status = AppStatus::Thinking;
+        self.push_line(OutputLine::Thinking);
+        self.set_status(AppStatus::Thinking);
 
         Some(input)
     }
 
     pub fn push_line(&mut self, line: OutputLine) {
-        let max_idx = self.output_lines.len().saturating_sub(1);
-        let at_bottom = self.output_lines.is_empty() || self.scroll == max_idx;
-
+        let at_bottom = self.scroll == usize::MAX;
         self.output_lines.push(line);
-
         if at_bottom {
-            self.scroll = self.output_lines.len() - 1;
+            self.scroll = usize::MAX; // stay pinned
         }
     }
 
     pub fn update_tool_result(&mut self, id: &str, output: String) {
         for line in self.output_lines.iter_mut().rev() {
-            if let OutputLine::ToolCall { id: tool_id, output: tool_output, .. } = line {
-                if tool_id == id {
-                    *tool_output = Some(output);
-                    return;
-                }
+            if let OutputLine::ToolCall {
+                id: tool_id,
+                output: tool_output,
+                ..
+            } = line
+                && tool_id == id
+            {
+                *tool_output = Some(output);
+                return;
             }
+        }
+    }
+
+    pub fn dismiss_thinking(&mut self) {
+        if matches!(self.output_lines().last(), Some(OutputLine::Thinking)) {
+            self.output_lines.pop();
         }
     }
 
     pub fn handle_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::TextChunk(chunk) => {
-                let max_idx = self.output_lines.len().saturating_sub(1);
-                let at_bottom = self.output_lines.is_empty() || self.scroll == max_idx;
+                self.dismiss_thinking();
+                let at_bottom = self.scroll == usize::MAX;
 
                 let mut parts = chunk.split('\n');
 
                 if let Some(first) = parts.next() {
                     match self.output_lines.last_mut() {
                         Some(OutputLine::Assistant(content)) => content.push_str(first),
-                        _ => self.output_lines.push(OutputLine::Assistant(first.to_string())),
+                        _ => self
+                            .output_lines
+                            .push(OutputLine::Assistant(first.to_string())),
                     }
                 }
 
@@ -190,13 +236,13 @@ impl App {
                     .extend(parts.map(|p| OutputLine::Assistant(p.to_string())));
 
                 if at_bottom {
-                    self.scroll = self.output_lines.len().saturating_sub(1);
+                    self.scroll = usize::MAX;
                 }
             }
 
             AgentEvent::ReasoningChunk(chunk) => {
-                let max_idx = self.output_lines.len().saturating_sub(1);
-                let at_bottom = self.output_lines.is_empty() || self.scroll == max_idx;
+                self.dismiss_thinking();
+                let at_bottom = self.scroll == usize::MAX;
 
                 match self.output_lines.last_mut() {
                     Some(OutputLine::Reasoning(content)) => content.push_str(&chunk),
@@ -204,11 +250,11 @@ impl App {
                 }
 
                 if at_bottom {
-                    self.scroll = self.output_lines.len().saturating_sub(1);
+                    self.scroll = usize::MAX;
                 }
             }
             AgentEvent::ToolStarted { id, name, args } => {
-                self.status = AppStatus::ToolRunning(name.clone());
+                self.set_status(AppStatus::ToolRunning(name.clone()));
                 self.push_line(OutputLine::ToolCall {
                     id,
                     name,
@@ -217,8 +263,12 @@ impl App {
                     is_expanded: false,
                 });
             }
-            AgentEvent::ToolResult { id, name: _, output } => {
-                self.status = AppStatus::Thinking;
+            AgentEvent::ToolResult {
+                id,
+                name: _,
+                output,
+            } => {
+                self.set_status(AppStatus::Thinking);
                 self.update_tool_result(&id, output);
             }
             AgentEvent::StreamUsage {
@@ -233,7 +283,8 @@ impl App {
                 self.push_line(OutputLine::System(String::new()));
             }
             AgentEvent::Error(e) => {
-                self.status = AppStatus::Error(e.clone());
+                self.dismiss_thinking();
+                self.set_status(AppStatus::Error(e.clone()));
                 self.push_line(OutputLine::Error(format!("❌ {}", e)));
             }
         }
