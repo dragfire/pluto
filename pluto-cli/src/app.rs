@@ -60,7 +60,10 @@ impl App {
     }
 
     pub fn submit_input(&mut self) -> Option<String> {
-        if self.input.is_empty() { return None; }
+        if self.input.is_empty() {
+            return None;
+        }
+        self.set_status(AppStatus::Thinking);
         Some(std::mem::take(&mut self.input))
     }
 
@@ -100,31 +103,53 @@ impl App {
         self.should_quit = true;
     }
 
-    pub fn handle_event(&mut self, event: AgentEvent) {
+    pub fn handle_event(&mut self, event: AgentEvent) -> Option<OutputLine> {
+        let mut finalized = None;
         match event {
             AgentEvent::TextChunk(chunk) => {
+                self.set_status(AppStatus::Idle);
                 match &mut self.active_line {
                     Some(OutputLine::Assistant(s)) => s.push_str(&chunk),
-                    _ => self.active_line = Some(OutputLine::Assistant(chunk)),
+                    _ => {
+                        finalized = self.active_line.take();
+                        self.active_line = Some(OutputLine::Assistant(chunk));
+                    }
                 }
             }
             AgentEvent::ReasoningChunk(chunk) => {
+                self.set_status(AppStatus::Idle);
                 match &mut self.active_line {
                     Some(OutputLine::Reasoning(s)) => s.push_str(&chunk),
-                    _ => self.active_line = Some(OutputLine::Reasoning(chunk)),
+                    _ => {
+                        finalized = self.active_line.take();
+                        self.active_line = Some(OutputLine::Reasoning(chunk));
+                    }
                 }
             }
             AgentEvent::ToolStarted { id, name, args } => {
+                finalized = self.active_line.take();
                 self.set_status(AppStatus::ToolRunning(name.clone()));
-                self.active_line = Some(OutputLine::ToolCall { id, name, args, output: None });
+                self.active_line = Some(OutputLine::ToolCall {
+                    id,
+                    name,
+                    args,
+                    output: None,
+                });
             }
-            AgentEvent::ToolResult { id: _, name: _, output } => {
+            AgentEvent::ToolResult {
+                id: _,
+                name: _,
+                output,
+            } => {
                 self.set_status(AppStatus::Thinking);
                 if let Some(OutputLine::ToolCall { output: out, .. }) = &mut self.active_line {
                     *out = Some(output);
                 }
             }
-            AgentEvent::StreamUsage { input_tokens, output_tokens } => {
+            AgentEvent::StreamUsage {
+                input_tokens,
+                output_tokens,
+            } => {
                 self.input_tokens += input_tokens;
                 self.output_tokens += output_tokens;
             }
@@ -132,9 +157,11 @@ impl App {
                 self.status = AppStatus::Idle;
             }
             AgentEvent::Error(e) => {
+                finalized = self.active_line.take();
                 self.set_status(AppStatus::Error(e.clone()));
                 self.active_line = Some(OutputLine::Error(e));
             }
         }
+        finalized
     }
 }

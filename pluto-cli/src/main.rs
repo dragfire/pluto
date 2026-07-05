@@ -131,9 +131,12 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
 
     crossterm::terminal::enable_raw_mode()?;
     let mut crossterm_events = crossterm::event::EventStream::new();
-    renderer.draw_input(&app)?;
+    renderer.draw(&app)?;
 
     loop {
+        let mut needs_draw = false;
+        let mut is_complete = false;
+
         tokio::select! {
             Some(Ok(event)) = crossterm_events.next() => {
                 if let crossterm::event::Event::Key(key) = event {
@@ -145,6 +148,8 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                         }
                         crossterm::event::KeyCode::Enter => {
                             if let Some(input) = app.submit_input() {
+                                renderer.cement_input()?;
+                                
                                 db.save_message(
                                     session_id,
                                     pluto_engine::store::Message {
@@ -154,7 +159,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                                     },
                                 ).await?;
                                 db.update_state(session_id, AgentState::Thinking).await?;
-                                
+
                                 let agent_clone = Arc::clone(&agent);
                                 let session_id_clone = session_id.to_string();
                                 let task = tokio::spawn(async move {
@@ -169,23 +174,29 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                         crossterm::event::KeyCode::Backspace => app.pop_char(),
                         _ => {}
                     }
-                    renderer.draw_input(&app)?;
+                    needs_draw = true;
                 }
             }
             Some(event) = event_rx.recv() => {
-                let is_complete = matches!(event, AgentEvent::TurnComplete);
-                app.handle_event(event);
-                if is_complete {
-                    renderer.finalize_turn()?;
-                } else {
-                    renderer.draw_stream(&app)?;
+                is_complete = matches!(event, AgentEvent::TurnComplete);
+                if let Some(finalized_line) = app.handle_event(event) {
+                    renderer.print_finalized(&app, finalized_line)?;
                 }
+                needs_draw = true;
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => {
                 if matches!(app.status, app::AppStatus::Thinking | app::AppStatus::ToolRunning(_)) {
                     renderer.tick();
-                    renderer.draw_stream(&app)?;
+                    needs_draw = true;
                 }
+            }
+        }
+
+        if needs_draw {
+            renderer.draw(&app)?;
+            if is_complete {
+                renderer.finalize_turn()?;
+                app.active_line = None;
             }
         }
     }
