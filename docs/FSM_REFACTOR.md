@@ -19,29 +19,34 @@ We will shift the agent to an **Event-Driven Actor Model**. The FSM will no long
     ┌──────────┐ (LlmFailed) ┌──────────┐ (LlmDone, 0 calls) ┌──────┐
     │ Faulted  │◄────────────│ Thinking │───────────────────►│ Idle │
     └──────────┘             └──────────┘                    └──────┘
-                                  ▲              │
-                                  │              │ (LlmDone, N calls)
-                                  │              ▼
-                           (ToolCompleted) ┌────────────────┐
-                           (pending == 0)  │ ExecutingTools │
-                                  │        │  { pending }   │
-                                  │        └────────────────┘
-                                  │              │
-                                  └──────────────┘
-                                  (ToolCompleted)
-                                   (pending > 0)
+          │                       ▲              │              ▲  ▲
+          │                       │              │              │  │
+          │                       │              ▼              │  │
+          │                (ToolCompleted) ┌────────────────┐   │  │
+          │                (pending == 0)  │ ExecutingTools │   │  │
+          │                       │        │  { pending }   │   │  │
+          │                       │        └────────────────┘   │  │
+          │                       │              │              │  │
+          │                       └──────────────┘              │  │
+          │                       (ToolCompleted)               │  │
+          │                        (pending > 0)                │  │
+          │                                                     │  │
+          └────────────────────────(CancelRequested)────────────┘  │
+                                   (CancelRequested)───────────────┘
 ```
 
 ## 3. Scaffolding & Types
 
 ### 3.1 Persistent FSM State
 ```rust
+use std::collections::HashSet;
+
 /// The persistent state of the agent FSM.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentState {
     Idle,
     Thinking,
-    ExecutingTools { pending: usize },
+    ExecutingTools { pending: HashSet<String> },
     Faulted(String),
 }
 ```
@@ -75,7 +80,46 @@ impl<H: HistoryStore> Agent<H> {
     /// Pure state transition logic. Takes the current state and an input,
     /// returns the next state. This method performs NO network or blocking I/O.
     pub fn transition(&self, state: AgentState, input: &FsmInput) -> AgentState {
-        todo!("Implement the state graph transitions")
+        // An exhaustive match matrix ensures the compiler forces us to handle
+        // every single intersection of (State x Event).
+        match (state, input) {
+            // --- Normal flow ---
+            (AgentState::Idle, FsmInput::UserMessage(_)) => AgentState::Thinking,
+            
+            (AgentState::Thinking, FsmInput::LlmCompleted { calls }) => {
+                if calls.is_empty() {
+                    AgentState::Idle
+                } else {
+                    let pending = calls.iter().map(|c| c.id.clone()).collect();
+                    AgentState::ExecutingTools { pending }
+                }
+            }
+            (AgentState::Thinking, FsmInput::LlmFailed(msg)) => AgentState::Faulted(msg.clone()),
+            
+            (AgentState::ExecutingTools { mut pending }, FsmInput::ToolCompleted { id, .. }) 
+            | (AgentState::ExecutingTools { mut pending }, FsmInput::ToolFailed { id, .. }) => {
+                pending.remove(id); // Self-verifying membership prevents counter drift
+                if pending.is_empty() {
+                    AgentState::Thinking
+                } else {
+                    AgentState::ExecutingTools { pending }
+                }
+            }
+
+            // --- Cancellations ---
+            (_, FsmInput::CancelRequested) => AgentState::Idle,
+
+            // --- Fault Recovery ---
+            (AgentState::Faulted(_), FsmInput::UserMessage(_)) => AgentState::Thinking,
+
+            // --- Illegal / Ignored Events (The "Sink" cells) ---
+            // Note: ToolCompleted during Thinking is chronologically impossible 
+            // since tools are only spawned AFTER LlmCompleted. Such events are dropped/logged.
+            (state, _) => {
+                tracing::warn!("Unhandled FSM transition: {:?} with {:?}", state, input);
+                state // remain unchanged
+            }
+        }
     }
 
     /// The core actor event loop. Processes `input_rx`, computes state updates, 
@@ -91,9 +135,9 @@ impl<H: HistoryStore> Agent<H> {
 2. A `UserMessage` event arrives via the channel.
 3. `transition()` returns `Thinking`. The `run_loop` updates the DB and spawns a `tokio::spawn` task to handle the LLM stream.
 4. The background task streams chunks to the UI, then completes, sending `LlmCompleted { calls: [A, B] }` back to the `run_loop`'s channel.
-5. `transition()` returns `ExecutingTools { pending: 2 }`.
+5. `transition()` returns `ExecutingTools { pending: {"A", "B"} }`.
 6. `run_loop` spawns two separate `tokio::spawn` tasks for tools A and B. They run concurrently.
-7. Tool A finishes, sending `ToolCompleted`. `transition()` returns `ExecutingTools { pending: 1 }`.
-8. Tool B finishes, sending `ToolCompleted`. `transition()` sees pending is now 0 and returns `Thinking`.
+7. Tool A finishes, sending `ToolCompleted`. `transition()` removes "A" and returns `ExecutingTools { pending: {"B"} }`.
+8. Tool B finishes, sending `ToolCompleted`. `transition()` removes "B", sees pending is now empty, and returns `Thinking`.
 9. The `run_loop` spawns a new LLM task to evaluate the tool results.
 10. The LLM task finishes with `LlmCompleted { calls: [] }`. `transition()` returns `Idle`. Turn is over.
