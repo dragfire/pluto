@@ -2,7 +2,7 @@ use crate::app::{AgentPhase, App};
 use crate::theme::Theme;
 use crossterm::style::Color;
 use crossterm::style::Stylize;
-use crossterm::{cursor, execute, terminal};
+use crossterm::{cursor, execute, queue, terminal};
 use std::io::{Stdout, Write, stdout};
 use termimad::MadSkin;
 
@@ -88,49 +88,49 @@ impl Renderer {
     /// repositions the cursor at the start of that region.
     fn erase_live_region(&mut self) -> std::io::Result<()> {
         let total_up = self.last_rendered_lines + (self.last_input_lines - 1);
-        execute!(self.stdout, cursor::MoveToColumn(0))?;
+        queue!(self.stdout, cursor::MoveToColumn(0))?;
         if total_up > 0 {
-            execute!(self.stdout, cursor::MoveUp(total_up))?;
+            queue!(self.stdout, cursor::MoveUp(total_up))?;
         }
-        execute!(self.stdout, terminal::Clear(terminal::ClearType::FromCursorDown))
+        queue!(self.stdout, terminal::Clear(terminal::ClearType::FromCursorDown))
     }
 
     /// Renders a single `AgentPhase` variant as raw-mode-safe text to stdout.
     /// Returns the number of terminal rows written.
-    fn render_phase(&self, phase: &AgentPhase, width: u16) -> std::io::Result<u16> {
+    fn render_phase(&mut self, phase: &AgentPhase, width: u16) -> std::io::Result<u16> {
         match phase {
             AgentPhase::Streaming(text) => {
                 // termimad handles its own ANSI styling for markdown.
                 let formatted = format!("{}", self.skin.term_text(text));
                 let lines = count_rendered_lines(&formatted, width);
-                print!("{}", to_raw(&formatted));
+                write!(self.stdout, "{}", to_raw(&formatted))?;
                 Ok(lines)
             }
 
             AgentPhase::Reasoning(text) => {
                 let lines = count_rendered_lines(text, width);
-                print!("{}", to_raw(text).clone().with(self.theme.reasoning));
+                write!(self.stdout, "{}", to_raw(text).clone().with(self.theme.reasoning))?;
                 Ok(lines)
             }
 
             AgentPhase::ToolRunning { name, args } => {
                 let block = format!("⚙  {}({})", name, args);
                 let lines = count_rendered_lines(&block, width);
-                print!("{}", to_raw(&block).clone().with(self.theme.tool_call));
+                write!(self.stdout, "{}", to_raw(&block).clone().with(self.theme.tool_call))?;
                 Ok(lines)
             }
 
             AgentPhase::ToolComplete { name, args, output } => {
                 let block = format!("⚙  {}({}) -> {}", name, args, output);
                 let lines = count_rendered_lines(&block, width);
-                print!("{}", to_raw(&block).clone().with(self.theme.tool_result));
+                write!(self.stdout, "{}", to_raw(&block).clone().with(self.theme.tool_result))?;
                 Ok(lines)
             }
 
             AgentPhase::Error(e) => {
                 let block = format!("❌ {}", e);
                 let lines = count_rendered_lines(&block, width);
-                print!("{}", to_raw(&block).clone().with(self.theme.error));
+                write!(self.stdout, "{}", to_raw(&block).clone().with(self.theme.error))?;
                 Ok(lines)
             }
 
@@ -140,11 +140,11 @@ impl Renderer {
     }
 
     /// Draws the spinner line for busy phases. Returns rows written (always 1).
-    fn draw_spinner(&self, label: &str, color: Color) -> u16 {
+    fn draw_spinner(&mut self, label: &str, color: Color) -> std::io::Result<u16> {
         let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let frame = frames[self.tick % frames.len()];
-        print!("{} {}...\r\n", frame.with(color), label);
-        1
+        write!(self.stdout, "{} {}...\r\n", frame.with(color), label)?;
+        Ok(1)
     }
 
     // ── Public API ─────────────────────────────────────────────────────────────
@@ -154,6 +154,7 @@ impl Renderer {
     pub fn draw(&mut self, app: &App) -> std::io::Result<()> {
         let (width, _) = terminal::size().unwrap_or((80, 24));
 
+        queue!(self.stdout, cursor::Hide)?;
         self.erase_live_region()?;
 
         let mut drawn_lines = 0u16;
@@ -164,16 +165,19 @@ impl Renderer {
 
         if app.phase.is_busy() {
             drawn_lines += match &app.phase {
-                AgentPhase::Thinking => self.draw_spinner("Thinking", self.theme.assistant),
+                AgentPhase::Thinking => self.draw_spinner("Thinking", self.theme.assistant)?,
                 AgentPhase::ToolRunning { name, .. } => {
-                    self.draw_spinner(name, self.theme.tool_call)
+                    self.draw_spinner(name, self.theme.tool_call)?
                 }
                 _ => 0,
             };
         }
 
         self.last_rendered_lines = drawn_lines;
-        self.draw_input(app)
+        self.draw_input(app)?;
+        
+        queue!(self.stdout, cursor::Show)?;
+        self.stdout.flush()
     }
 
     /// Permanently cements a finalized phase to the terminal scrollback buffer,
@@ -181,20 +185,22 @@ impl Renderer {
     /// Called when `App::handle_event` returns a `Some(prev_phase)`.
     pub fn print_finalized(&mut self, phase: AgentPhase) -> std::io::Result<()> {
         let (width, _) = terminal::size().unwrap_or((80, 24));
+        queue!(self.stdout, cursor::Hide)?;
         self.erase_live_region()?;
         self.render_phase(&phase, width)?;
         self.last_rendered_lines = 0;
         self.last_input_lines = 1;
+        queue!(self.stdout, cursor::Show)?;
         self.stdout.flush()
     }
 
     /// Cements the input bar text to the scrollback buffer on Enter.
     /// Resets tracking so the next draw starts fresh below it.
     pub fn cement_input(&mut self) -> std::io::Result<()> {
-        print!("\r\n");
+        write!(self.stdout, "\r\n")?;
         self.last_input_lines = 1;
         self.last_rendered_lines = 0;
-        Ok(())
+        self.stdout.flush()
     }
 
     fn draw_input(&mut self, app: &App) -> std::io::Result<()> {
@@ -202,8 +208,7 @@ impl Renderer {
         let prompt_len = 3 + app.input.chars().count();
         let input_lines = (prompt_len as u16 / width) + 1;
 
-        print!("{}", format!(">> {}", app.input).with(self.theme.user));
-        self.stdout.flush()?;
+        write!(self.stdout, "{}", format!(">> {}", app.input).with(self.theme.user))?;
 
         self.last_input_lines = input_lines;
         Ok(())
