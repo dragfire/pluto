@@ -1,32 +1,38 @@
-use crate::app::{App, AppStatus, OutputLine};
+use crate::app::{AgentPhase, App};
 use crate::theme::Theme;
 use crossterm::style::Color;
 use crossterm::style::Stylize;
 use crossterm::{cursor, execute, terminal};
-use std::io::{Stdout, stdout};
+use std::io::{Stdout, Write, stdout};
 use termimad::MadSkin;
 
 pub struct Renderer {
     stdout: Stdout,
+    /// Height of the live content region (active phase + spinner), in terminal rows.
     last_rendered_lines: u16,
+    /// Height of the input bar, in terminal rows.
     last_input_lines: u16,
     tick: usize,
     pub theme: Theme,
     pub skin: MadSkin,
 }
 
+// ── Module-level helpers ───────────────────────────────────────────────────────
+
+/// Calculates the number of terminal rows a string will occupy,
+/// accounting for line-wrapping at the given terminal width.
 fn count_rendered_lines(text: &str, width: u16) -> u16 {
-    let clean_text = if text.ends_with('\n') {
+    // Strip a trailing newline so we don't count a phantom blank line.
+    let clean = if text.ends_with('\n') {
         &text[..text.len() - 1]
     } else {
         text
     };
-    if clean_text.is_empty() {
+    if clean.is_empty() {
         return 1;
     }
-
-    let mut count = 0;
-    for line in clean_text.split('\n') {
+    let mut count = 0u16;
+    for line in clean.split('\n') {
         let chars = line.chars().count() as u16;
         if chars == 0 {
             count += 1;
@@ -37,16 +43,27 @@ fn count_rendered_lines(text: &str, width: u16) -> u16 {
     count
 }
 
+/// Converts a raw string to raw-mode-safe output.
+/// Replaces bare `\n` with `\r\n` and guarantees a trailing `\r\n`.
+fn to_raw(s: &str) -> String {
+    let mut out = s.replace('\n', "\r\n");
+    if !out.ends_with("\r\n") {
+        out.push_str("\r\n");
+    }
+    out
+}
+
+// ── Renderer ───────────────────────────────────────────────────────────────────
+
 impl Renderer {
     pub fn new(theme: Theme) -> Self {
-        let skin = MadSkin::default();
         Self {
             stdout: stdout(),
             last_rendered_lines: 0,
             last_input_lines: 1,
             tick: 0,
             theme,
-            skin,
+            skin: MadSkin::default(),
         }
     }
 
@@ -54,178 +71,114 @@ impl Renderer {
         self.tick += 1;
     }
 
-    fn draw_spinner(&self, label: &str, color: Color) {
+    // ── Private helpers ────────────────────────────────────────────────────────
+
+    /// Erases the entire live region (content + input bar prompt) and
+    /// repositions the cursor at the start of that region.
+    fn erase_live_region(&mut self) -> std::io::Result<()> {
+        let total_up = self.last_rendered_lines + (self.last_input_lines - 1);
+        execute!(self.stdout, cursor::MoveToColumn(0))?;
+        if total_up > 0 {
+            execute!(self.stdout, cursor::MoveUp(total_up))?;
+        }
+        execute!(self.stdout, terminal::Clear(terminal::ClearType::FromCursorDown))
+    }
+
+    /// Renders a single `AgentPhase` variant as raw-mode-safe text to stdout.
+    /// Returns the number of terminal rows written.
+    fn render_phase(&self, phase: &AgentPhase, width: u16) -> std::io::Result<u16> {
+        match phase {
+            AgentPhase::Streaming(text) => {
+                // termimad handles its own ANSI styling for markdown.
+                let formatted = format!("{}", self.skin.term_text(text));
+                let lines = count_rendered_lines(&formatted, width);
+                print!("{}", to_raw(&formatted));
+                Ok(lines)
+            }
+
+            AgentPhase::Reasoning(text) => {
+                let lines = count_rendered_lines(text, width);
+                print!("{}", to_raw(text).clone().with(self.theme.reasoning));
+                Ok(lines)
+            }
+
+            AgentPhase::ToolRunning { name, args } => {
+                let block = format!("⚙  {}({})", name, args);
+                let lines = count_rendered_lines(&block, width);
+                print!("{}", to_raw(&block).clone().with(self.theme.tool_call));
+                Ok(lines)
+            }
+
+            AgentPhase::ToolComplete { name, args, output } => {
+                let block = format!("⚙  {}({}) -> {}", name, args, output);
+                let lines = count_rendered_lines(&block, width);
+                print!("{}", to_raw(&block).clone().with(self.theme.tool_result));
+                Ok(lines)
+            }
+
+            AgentPhase::Error(e) => {
+                let block = format!("❌ {}", e);
+                let lines = count_rendered_lines(&block, width);
+                print!("{}", to_raw(&block).clone().with(self.theme.error));
+                Ok(lines)
+            }
+
+            // Idle and Thinking have no content to render.
+            AgentPhase::Idle | AgentPhase::Thinking => Ok(0),
+        }
+    }
+
+    /// Draws the spinner line for busy phases. Returns rows written (always 1).
+    fn draw_spinner(&self, label: &str, color: Color) -> u16 {
         let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let frame = frames[self.tick % frames.len()];
         print!("{} {}...\r\n", frame.with(color), label);
+        1
     }
 
-    fn clear_spinner(&mut self) {}
+    // ── Public API ─────────────────────────────────────────────────────────────
 
+    /// Redraws the entire live region: active content + optional spinner + input bar.
+    /// Called every tick from the main loop.
     pub fn draw(&mut self, app: &App) -> std::io::Result<()> {
         let (width, _) = terminal::size().unwrap_or((80, 24));
-        let total_up = self.last_rendered_lines + (self.last_input_lines - 1);
 
-        execute!(self.stdout, cursor::MoveToColumn(0))?;
-        if total_up > 0 {
-            execute!(self.stdout, cursor::MoveUp(total_up))?;
-        }
-        execute!(
-            self.stdout,
-            terminal::Clear(terminal::ClearType::FromCursorDown)
-        )?;
+        self.erase_live_region()?;
 
-        let mut drawn_lines = 0;
+        let mut drawn_lines = 0u16;
 
-        if let Some(line) = &app.active_line {
-            match line {
-                OutputLine::Assistant(text) => {
-                    self.clear_spinner();
-                    let formatted_string = format!("{}", self.skin.term_text(&text));
-                    let safe_string = formatted_string.replace('\n', "\r\n");
-                    print!("{}", safe_string);
-                    if !safe_string.ends_with("\r\n") {
-                        print!("\r\n");
-                    }
-                    drawn_lines += formatted_string.lines().count() as u16;
-                }
-                OutputLine::Reasoning(text) => {
-                    self.clear_spinner();
-                    drawn_lines += count_rendered_lines(text, width);
-                    let safe_string = text.replace('\n', "\r\n");
-                    print!("{}", safe_string.clone().with(self.theme.reasoning));
-                    if !safe_string.ends_with("\r\n") {
-                        print!("\r\n");
-                    }
-                }
-                OutputLine::ToolCall {
-                    name, args, output, ..
-                } => {
-                    if let Some(out) = output {
-                        let block = format!("⚙  {}({}) -> {}", name, args, out);
-                        drawn_lines += count_rendered_lines(&block, width);
-                        let safe_block = block.replace('\n', "\r\n");
-                        print!("{}", safe_block.clone().with(self.theme.tool_result));
-                        if !safe_block.ends_with("\r\n") {
-                            print!("\r\n");
-                        }
-                    } else {
-                        let block = format!("⚙  {}({})", name, args);
-                        drawn_lines += count_rendered_lines(&block, width);
-                        let safe_block = block.replace('\n', "\r\n");
-                        print!("{}", safe_block.clone().with(self.theme.tool_call));
-                        if !safe_block.ends_with("\r\n") {
-                            print!("\r\n");
-                        }
-                    }
-                }
-                OutputLine::Error(e) => {
-                    self.clear_spinner();
-                    let block = format!("❌ {}", e);
-                    drawn_lines += count_rendered_lines(&block, width);
-                    let safe_block = block.replace('\n', "\r\n");
-                    print!("{}", safe_block.clone().with(self.theme.error));
-                    if !safe_block.ends_with("\r\n") {
-                        print!("\r\n");
-                    }
-                }
-            }
+        if app.phase.has_content() {
+            drawn_lines += self.render_phase(&app.phase, width)?;
         }
 
-        match app.status {
-            AppStatus::Thinking => {
-                self.draw_spinner("Thinking", self.theme.assistant);
-                drawn_lines += 1;
-            }
-            AppStatus::ToolRunning(ref name) => {
-                self.draw_spinner("Running", self.theme.tool_call);
-                drawn_lines += 1;
-            }
-            _ => {}
+        if app.phase.is_busy() {
+            drawn_lines += match &app.phase {
+                AgentPhase::Thinking => self.draw_spinner("Thinking", self.theme.assistant),
+                AgentPhase::ToolRunning { name, .. } => {
+                    self.draw_spinner(name, self.theme.tool_call)
+                }
+                _ => 0,
+            };
         }
 
         self.last_rendered_lines = drawn_lines;
-
         self.draw_input(app)
     }
 
-    fn draw_input(&mut self, app: &App) -> std::io::Result<()> {
+    /// Permanently cements a finalized phase to the terminal scrollback buffer,
+    /// then resets the live region tracking.
+    /// Called when `App::handle_event` returns a `Some(prev_phase)`.
+    pub fn print_finalized(&mut self, phase: AgentPhase) -> std::io::Result<()> {
         let (width, _) = terminal::size().unwrap_or((80, 24));
-        let prompt_len = 3 + app.input.chars().count();
-        let input_lines = (prompt_len as u16 / width) + 1;
-
-        use crossterm::style::Stylize;
-        use std::io::Write;
-        print!("{}", format!(">> {}", app.input).with(self.theme.user));
-        self.stdout.flush()?;
-
-        self.last_input_lines = input_lines;
-        Ok(())
-    }
-
-    pub fn print_finalized(&mut self, _app: &App, line: OutputLine) -> std::io::Result<()> {
-        let width = terminal::size()?.0;
-        let total_up = self.last_rendered_lines + (self.last_input_lines - 1);
-
-        execute!(self.stdout, cursor::MoveToColumn(0))?;
-        if total_up > 0 {
-            execute!(self.stdout, cursor::MoveUp(total_up))?;
-        }
-        execute!(
-            self.stdout,
-            terminal::Clear(terminal::ClearType::FromCursorDown)
-        )?;
-
-        match line {
-            OutputLine::Assistant(text) => {
-                let formatted_string = format!("{}", self.skin.term_text(&text));
-                let safe_string = formatted_string.replace('\n', "\r\n");
-                print!("{}", safe_string);
-                if !safe_string.ends_with("\r\n") {
-                    print!("\r\n");
-                }
-            }
-            OutputLine::Reasoning(text) => {
-                let safe_string = text.replace('\n', "\r\n");
-                print!("{}", safe_string.clone().with(self.theme.reasoning));
-                if !safe_string.ends_with("\r\n") {
-                    print!("\r\n");
-                }
-            }
-            OutputLine::ToolCall {
-                name, args, output, ..
-            } => {
-                if let Some(out) = output {
-                    let block = format!("⚙  {}({}) -> {}", name, args, out);
-                    let safe_block = block.replace('\n', "\r\n");
-                    print!("{}", safe_block.clone().with(self.theme.tool_result));
-                    if !safe_block.ends_with("\r\n") {
-                        print!("\r\n");
-                    }
-                } else {
-                    let block = format!("⚙  {}({})", name, args);
-                    let safe_block = block.replace('\n', "\r\n");
-                    print!("{}", safe_block.clone().with(self.theme.tool_call));
-                    if !safe_block.ends_with("\r\n") {
-                        print!("\r\n");
-                    }
-                }
-            }
-            OutputLine::Error(e) => {
-                let block = format!("❌ {}", e);
-                let safe_block = block.replace('\n', "\r\n");
-                print!("{}", safe_block.clone().with(self.theme.error));
-                if !safe_block.ends_with("\r\n") {
-                    print!("\r\n");
-                }
-            }
-        }
-
+        self.erase_live_region()?;
+        self.render_phase(&phase, width)?;
         self.last_rendered_lines = 0;
         self.last_input_lines = 1;
-        Ok(())
+        self.stdout.flush()
     }
 
+    /// Cements the input bar text to the scrollback buffer on Enter.
+    /// Resets tracking so the next draw starts fresh below it.
     pub fn cement_input(&mut self) -> std::io::Result<()> {
         print!("\r\n");
         self.last_input_lines = 1;
@@ -233,8 +186,15 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn finalize_turn(&mut self) -> std::io::Result<()> {
-        self.last_rendered_lines = 0;
+    fn draw_input(&mut self, app: &App) -> std::io::Result<()> {
+        let (width, _) = terminal::size().unwrap_or((80, 24));
+        let prompt_len = 3 + app.input.chars().count();
+        let input_lines = (prompt_len as u16 / width) + 1;
+
+        print!("{}", format!(">> {}", app.input).with(self.theme.user));
+        self.stdout.flush()?;
+
+        self.last_input_lines = input_lines;
         Ok(())
     }
 }

@@ -1,53 +1,65 @@
-use std::usize;
-
 use pluto_engine::agent::AgentEvent;
 
-use crate::theme::Theme;
-
+/// The single source of truth for what the agent is currently doing.
+/// Replaces the old `AppStatus` + `active_line: Option<OutputLine>` pair.
+/// Illegal combinations (e.g. Thinking + live assistant text) are now unrepresentable.
 #[derive(Debug)]
-pub(crate) enum OutputLine {
-    Assistant(String),
+pub(crate) enum AgentPhase {
+    /// No agent turn in progress. Input bar is live.
+    Idle,
+    /// Waiting for the first token. Spinner shown.
+    Thinking,
+    /// Streaming assistant text. Spinner hidden.
+    Streaming(String),
+    /// Streaming reasoning/thinking tokens. Shown in a distinct style.
     Reasoning(String),
-    ToolCall {
-        id: String,
-        name: String,
-        args: String,
-        output: Option<String>,
-    },
+    /// A tool call is in-flight. Spinner shown alongside the tool name.
+    ToolRunning { name: String, args: String },
+    /// Tool call completed with its result. Ready to be finalized.
+    ToolComplete { name: String, args: String, output: String },
+    /// A terminal error state.
     Error(String),
 }
 
-#[derive(Debug, Default)]
-pub(crate) enum AppStatus {
-    #[default]
-    Idle,
-    Thinking,
-    ToolRunning(String),
-    Error(String),
+impl AgentPhase {
+    /// Returns true if this phase has renderable live content (not just a spinner).
+    pub fn has_content(&self) -> bool {
+        matches!(
+            self,
+            AgentPhase::Streaming(_)
+                | AgentPhase::Reasoning(_)
+                | AgentPhase::ToolRunning { .. }
+                | AgentPhase::ToolComplete { .. }
+                | AgentPhase::Error(_)
+        )
+    }
+
+    /// Returns true if a spinner should be shown for this phase.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, AgentPhase::Thinking | AgentPhase::ToolRunning { .. })
+    }
 }
 
 pub(crate) struct App {
     pub session_id: String,
-    pub status: AppStatus,
+    pub phase: AgentPhase,
+    pub input: String,
     pub input_tokens: u32,
     pub output_tokens: u32,
     pub should_quit: bool,
     pub agent_task: Option<tokio::task::AbortHandle>,
-    pub active_line: Option<OutputLine>,
-    pub input: String,
 }
 
 impl App {
     pub fn new(session_id: String) -> Self {
         Self {
             session_id,
-            should_quit: false,
-            status: AppStatus::Idle,
+            phase: AgentPhase::Idle,
+            input: String::new(),
             input_tokens: 0,
             output_tokens: 0,
+            should_quit: false,
             agent_task: None,
-            active_line: None,
-            input: String::new(),
         }
     }
 
@@ -63,105 +75,102 @@ impl App {
         if self.input.is_empty() {
             return None;
         }
-        self.set_status(AppStatus::Thinking);
+        self.phase = AgentPhase::Thinking;
         Some(std::mem::take(&mut self.input))
     }
 
     pub fn cancel_or_quit(&mut self) {
-        if matches!(self.status, AppStatus::Thinking | AppStatus::ToolRunning(_)) {
-            if let Some(handle) = self.agent_task.take() {
-                handle.abort();
+        match self.phase {
+            AgentPhase::Thinking
+            | AgentPhase::Streaming(_)
+            | AgentPhase::Reasoning(_)
+            | AgentPhase::ToolRunning { .. } => {
+                if let Some(handle) = self.agent_task.take() {
+                    handle.abort();
+                }
+                self.phase = AgentPhase::Idle;
             }
-            self.set_status(AppStatus::Idle);
-            todo!("Print cancellation message to stdout");
-        } else {
-            self.should_quit = true;
+            _ => {
+                self.should_quit = true;
+            }
         }
     }
 
-    pub fn session_id(&self) -> &str {
-        &self.session_id
-    }
-
-    pub fn token_usage(&self) -> (u32, u32) {
-        (self.input_tokens, self.output_tokens)
-    }
-
-    pub fn should_quit(&self) -> bool {
-        self.should_quit
-    }
-
-    pub fn status(&self) -> &AppStatus {
-        &self.status
-    }
-
-    pub fn set_status(&mut self, status: AppStatus) {
-        self.status = status;
-    }
-
-    pub fn set_quit(&mut self) {
-        self.should_quit = true;
-    }
-
-    pub fn handle_event(&mut self, event: AgentEvent) -> Option<OutputLine> {
-        let mut finalized = None;
+    /// Handles an incoming agent event, transitioning the FSM.
+    ///
+    /// Returns the *previous* phase when a content-bearing transition occurs,
+    /// so the caller can cement it to the terminal via `renderer.print_finalized(prev)`.
+    pub fn handle_event(&mut self, event: AgentEvent) -> Option<AgentPhase> {
         match event {
             AgentEvent::TextChunk(chunk) => {
-                self.set_status(AppStatus::Idle);
-                match &mut self.active_line {
-                    Some(OutputLine::Assistant(s)) => s.push_str(&chunk),
-                    _ => {
-                        finalized = self.active_line.take();
-                        self.active_line = Some(OutputLine::Assistant(chunk));
-                    }
+                // Accumulate into existing Streaming phase without a transition.
+                if let AgentPhase::Streaming(s) = &mut self.phase {
+                    s.push_str(&chunk);
+                    return None;
                 }
+                // Any other phase → finalize it and start Streaming.
+                let prev = self.take_finalized();
+                self.phase = AgentPhase::Streaming(chunk);
+                prev
             }
+
             AgentEvent::ReasoningChunk(chunk) => {
-                self.set_status(AppStatus::Idle);
-                match &mut self.active_line {
-                    Some(OutputLine::Reasoning(s)) => s.push_str(&chunk),
-                    _ => {
-                        finalized = self.active_line.take();
-                        self.active_line = Some(OutputLine::Reasoning(chunk));
+                if let AgentPhase::Reasoning(s) = &mut self.phase {
+                    s.push_str(&chunk);
+                    return None;
+                }
+                let prev = self.take_finalized();
+                self.phase = AgentPhase::Reasoning(chunk);
+                prev
+            }
+
+            AgentEvent::ToolStarted { id: _, name, args } => {
+                // Always finalize whatever was live (e.g. trailing Streaming text).
+                let prev = self.take_finalized();
+                self.phase = AgentPhase::ToolRunning { name, args };
+                prev
+            }
+
+            AgentEvent::ToolResult { id: _, name: _, output } => {
+                // Replace ToolRunning with Thinking; return the completed call to cement.
+                let prev = std::mem::replace(&mut self.phase, AgentPhase::Thinking);
+                match prev {
+                    AgentPhase::ToolRunning { name, args } => {
+                        Some(AgentPhase::ToolComplete { name, args, output })
                     }
+                    _ => None,
                 }
             }
-            AgentEvent::ToolStarted { id, name, args } => {
-                finalized = self.active_line.take();
-                self.set_status(AppStatus::ToolRunning(name.clone()));
-                self.active_line = Some(OutputLine::ToolCall {
-                    id,
-                    name,
-                    args,
-                    output: None,
-                });
-            }
-            AgentEvent::ToolResult {
-                id: _,
-                name: _,
-                output,
-            } => {
-                self.set_status(AppStatus::Thinking);
-                if let Some(OutputLine::ToolCall { output: out, .. }) = &mut self.active_line {
-                    *out = Some(output);
-                }
-            }
-            AgentEvent::StreamUsage {
-                input_tokens,
-                output_tokens,
-            } => {
+
+            AgentEvent::StreamUsage { input_tokens, output_tokens } => {
                 self.input_tokens += input_tokens;
                 self.output_tokens += output_tokens;
+                None
             }
+
             AgentEvent::TurnComplete => {
-                self.status = AppStatus::Idle;
+                // Finalize whatever was streaming (last assistant text block).
+                let prev = self.take_finalized();
+                self.phase = AgentPhase::Idle;
+                prev
             }
+
             AgentEvent::Error(e) => {
-                finalized = self.active_line.take();
-                self.set_status(AppStatus::Error(e.clone()));
-                self.active_line = Some(OutputLine::Error(e));
+                // Discard any in-progress content; surface the error via draw().
+                self.take_finalized();
+                self.phase = AgentPhase::Error(e);
+                None
             }
         }
-        finalized
+    }
+
+    /// If the current phase has cementable content, replaces it with `Idle`
+    /// and returns the old phase. Otherwise returns `None`.
+    fn take_finalized(&mut self) -> Option<AgentPhase> {
+        if self.phase.has_content() {
+            Some(std::mem::replace(&mut self.phase, AgentPhase::Idle))
+        } else {
+            None
+        }
     }
 }

@@ -6,7 +6,6 @@ pub(crate) mod ui;
 use futures::StreamExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 use std::{env, fs};
 use tokio::sync::mpsc;
 
@@ -135,7 +134,6 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
 
     loop {
         let mut needs_draw = false;
-        let mut is_complete = false;
 
         tokio::select! {
             Some(Ok(event)) = crossterm_events.next() => {
@@ -149,7 +147,6 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                         crossterm::event::KeyCode::Enter => {
                             if let Some(input) = app.submit_input() {
                                 renderer.cement_input()?;
-                                
                                 db.save_message(
                                     session_id,
                                     pluto_engine::store::Message {
@@ -178,14 +175,13 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                 }
             }
             Some(event) = event_rx.recv() => {
-                is_complete = matches!(event, AgentEvent::TurnComplete);
-                if let Some(finalized_line) = app.handle_event(event) {
-                    renderer.print_finalized(&app, finalized_line)?;
+                if let Some(finalized) = app.handle_event(event) {
+                    renderer.print_finalized(finalized)?;
                 }
                 needs_draw = true;
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => {
-                if matches!(app.status, app::AppStatus::Thinking | app::AppStatus::ToolRunning(_)) {
+                if app.phase.is_busy() {
                     renderer.tick();
                     needs_draw = true;
                 }
@@ -194,10 +190,6 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
 
         if needs_draw {
             renderer.draw(&app)?;
-            if is_complete {
-                renderer.finalize_turn()?;
-                app.active_line = None;
-            }
         }
     }
 
