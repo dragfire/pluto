@@ -19,26 +19,37 @@ pub struct Renderer {
 
 // ── Module-level helpers ───────────────────────────────────────────────────────
 
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ansi = false;
+    for c in s.chars() {
+        if in_ansi {
+            if c.is_ascii_alphabetic() {
+                in_ansi = false;
+            }
+        } else if c == '\x1b' {
+            in_ansi = true;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Calculates the number of terminal rows a string will occupy,
 /// accounting for line-wrapping at the given terminal width.
 fn count_rendered_lines(text: &str, width: u16) -> u16 {
+    let text = strip_ansi(text);
     // Strip a trailing newline so we don't count a phantom blank line.
-    let clean = if text.ends_with('\n') {
-        &text[..text.len() - 1]
-    } else {
-        text
-    };
+    let clean = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(&text);
     if clean.is_empty() {
         return 1;
     }
     let mut count = 0u16;
     for line in clean.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
         let chars = line.chars().count() as u16;
-        if chars == 0 {
-            count += 1;
-        } else {
-            count += (chars + width - 1) / width;
-        }
+        count += (chars / width) + 1;
     }
     count
 }
