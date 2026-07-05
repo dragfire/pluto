@@ -5,36 +5,36 @@ use crate::theme::Theme;
 use crossterm::style::Color;
 use crossterm::style::Stylize;
 use crossterm::{cursor, queue, terminal};
-use std::io::{BufWriter, Stdout, Write, stdout};
+use std::io::{BufWriter, Result, Stdout, Write, stdout};
 use termimad::MadSkin;
 use util::{count_rendered_lines, to_raw};
 
 pub trait TerminalOps {
-    fn hide_cursor(&mut self) -> std::io::Result<()>;
-    fn show_cursor(&mut self) -> std::io::Result<()>;
-    fn move_to_column(&mut self, col: u16) -> std::io::Result<()>;
-    fn move_up(&mut self, rows: u16) -> std::io::Result<()>;
-    fn clear_from_cursor_down(&mut self) -> std::io::Result<()>;
+    fn hide_cursor(&mut self) -> Result<()>;
+    fn show_cursor(&mut self) -> Result<()>;
+    fn move_to_column(&mut self, col: u16) -> Result<()>;
+    fn move_up(&mut self, rows: u16) -> Result<()>;
+    fn clear_from_cursor_down(&mut self) -> Result<()>;
 }
 
 impl<W: Write> TerminalOps for W {
-    fn hide_cursor(&mut self) -> std::io::Result<()> {
+    fn hide_cursor(&mut self) -> Result<()> {
         queue!(self, cursor::Hide)
     }
 
-    fn show_cursor(&mut self) -> std::io::Result<()> {
+    fn show_cursor(&mut self) -> Result<()> {
         queue!(self, cursor::Show)
     }
 
-    fn move_to_column(&mut self, col: u16) -> std::io::Result<()> {
+    fn move_to_column(&mut self, col: u16) -> Result<()> {
         queue!(self, cursor::MoveToColumn(col))
     }
 
-    fn move_up(&mut self, rows: u16) -> std::io::Result<()> {
+    fn move_up(&mut self, rows: u16) -> Result<()> {
         queue!(self, cursor::MoveUp(rows))
     }
 
-    fn clear_from_cursor_down(&mut self) -> std::io::Result<()> {
+    fn clear_from_cursor_down(&mut self) -> Result<()> {
         queue!(self, terminal::Clear(terminal::ClearType::FromCursorDown))
     }
 }
@@ -70,7 +70,7 @@ impl Renderer {
 
     /// Erases the entire live region (content + input bar prompt) and
     /// repositions the cursor at the start of that region.
-    fn erase_live_region(&mut self) -> std::io::Result<()> {
+    fn erase_live_region(&mut self) -> Result<()> {
         let total_up = self.last_rendered_lines + (self.last_input_lines - 1);
         self.stdout.move_to_column(0)?;
         if total_up > 0 {
@@ -79,9 +79,15 @@ impl Renderer {
         self.stdout.clear_from_cursor_down()
     }
 
+    fn render_themed_block(&mut self, text: &str, color: Color, width: u16) -> Result<u16> {
+        let lines = count_rendered_lines(text, width);
+        write!(self.stdout, "{}", to_raw(text).with(color))?;
+        Ok(lines)
+    }
+
     /// Renders a single `AgentPhase` variant as raw-mode-safe text to stdout.
     /// Returns the number of terminal rows written.
-    fn render_phase(&mut self, phase: &AgentPhase, width: u16) -> std::io::Result<u16> {
+    fn render_phase(&mut self, phase: &AgentPhase, width: u16) -> Result<u16> {
         match phase {
             AgentPhase::Streaming(text) => {
                 // termimad handles its own ANSI styling for markdown.
@@ -90,41 +96,25 @@ impl Renderer {
                 write!(self.stdout, "{}", to_raw(&formatted))?;
                 Ok(lines)
             }
-
             AgentPhase::Reasoning(text) => {
-                let lines = count_rendered_lines(text, width);
-                write!(self.stdout, "{}", to_raw(text).clone().with(self.theme.reasoning))?;
-                Ok(lines)
+                self.render_themed_block(text, self.theme.reasoning, width)
             }
-
             AgentPhase::ToolRunning { name, args } => {
-                let block = format!("⚙  {}({})", name, args);
-                let lines = count_rendered_lines(&block, width);
-                write!(self.stdout, "{}", to_raw(&block).clone().with(self.theme.tool_call))?;
-                Ok(lines)
+                self.render_themed_block(&format!("⚙  {}({})", name, args), self.theme.tool_call, width)
             }
-
             AgentPhase::ToolComplete { name, args, output } => {
-                let block = format!("⚙  {}({}) -> {}", name, args, output);
-                let lines = count_rendered_lines(&block, width);
-                write!(self.stdout, "{}", to_raw(&block).clone().with(self.theme.tool_result))?;
-                Ok(lines)
+                self.render_themed_block(&format!("⚙  {}({}) -> {}", name, args, output), self.theme.tool_result, width)
             }
-
             AgentPhase::Error(e) => {
-                let block = format!("❌ {}", e);
-                let lines = count_rendered_lines(&block, width);
-                write!(self.stdout, "{}", to_raw(&block).clone().with(self.theme.error))?;
-                Ok(lines)
+                self.render_themed_block(&format!("❌ {}", e), self.theme.error, width)
             }
-
             // Idle and Thinking have no content to render.
             AgentPhase::Idle | AgentPhase::Thinking => Ok(0),
         }
     }
 
     /// Draws the spinner line for busy phases. Returns rows written (always 1).
-    fn draw_spinner(&mut self, label: &str, color: Color) -> std::io::Result<u16> {
+    fn draw_spinner(&mut self, label: &str, color: Color) -> Result<u16> {
         let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let frame = frames[self.tick % frames.len()];
         write!(self.stdout, "{} {}...\r\n", frame.with(color), label)?;
@@ -135,7 +125,7 @@ impl Renderer {
 
     /// Redraws the entire live region: active content + optional spinner + input bar.
     /// Called every tick from the main loop.
-    pub fn draw(&mut self, app: &App) -> std::io::Result<()> {
+    pub fn draw(&mut self, app: &App) -> Result<()> {
         let (width, _) = terminal::size().unwrap_or((80, 24));
 
         self.stdout.hide_cursor()?;
@@ -159,7 +149,7 @@ impl Renderer {
 
         self.last_rendered_lines = drawn_lines;
         self.draw_input(app)?;
-        
+
         self.stdout.show_cursor()?;
         self.stdout.flush()
     }
@@ -167,7 +157,7 @@ impl Renderer {
     /// Permanently cements a finalized phase to the terminal scrollback buffer,
     /// then resets the live region tracking.
     /// Called when `App::handle_event` returns a `Some(prev_phase)`.
-    pub fn print_finalized(&mut self, phase: AgentPhase) -> std::io::Result<()> {
+    pub fn print_finalized(&mut self, phase: AgentPhase) -> Result<()> {
         let (width, _) = terminal::size().unwrap_or((80, 24));
         self.stdout.hide_cursor()?;
         self.erase_live_region()?;
@@ -180,19 +170,23 @@ impl Renderer {
 
     /// Cements the input bar text to the scrollback buffer on Enter.
     /// Resets tracking so the next draw starts fresh below it.
-    pub fn cement_input(&mut self) -> std::io::Result<()> {
+    pub fn cement_input(&mut self) -> Result<()> {
         write!(self.stdout, "\r\n")?;
         self.last_input_lines = 1;
         self.last_rendered_lines = 0;
         self.stdout.flush()
     }
 
-    fn draw_input(&mut self, app: &App) -> std::io::Result<()> {
+    fn draw_input(&mut self, app: &App) -> Result<()> {
         let (width, _) = terminal::size().unwrap_or((80, 24));
         let prompt_len = 3 + app.input.chars().count();
         let input_lines = (prompt_len as u16 / width) + 1;
 
-        write!(self.stdout, "{}", format!(">> {}", app.input).with(self.theme.user))?;
+        write!(
+            self.stdout,
+            "{}",
+            format!(">> {}", app.input).with(self.theme.user)
+        )?;
 
         self.last_input_lines = input_lines;
         Ok(())
