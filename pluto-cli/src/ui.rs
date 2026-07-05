@@ -1,111 +1,137 @@
-use ratatui::{
-    Frame,
-    layout::{Constraint, Layout},
-    style::{Color, Style},
-    text::{Line, Span, Text},
-    widgets::{Block, Borders, Paragraph, Wrap},
-};
+use crate::app::{App, OutputLine};
+use crate::theme::Theme;
+use std::io::{stdout, Stdout};
+use termimad::MadSkin;
+use crossterm::{cursor, execute, terminal};
 
-use crate::app::{App, AppStatus, OutputLine};
+pub struct Renderer {
+    stdout: Stdout,
+    last_rendered_lines: u16,
+    tick: usize,
+    pub theme: Theme,
+    pub skin: MadSkin,
+}
 
-pub fn render(frame: &mut Frame, app: &mut App) {
-    let chunks = Layout::default()
-        .direction(ratatui::layout::Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(0),
-            Constraint::Length(3),
-        ])
-        .split(frame.area());
+fn count_rendered_lines(text: &str, width: u16) -> u16 {
+    let clean_text = if text.ends_with('\n') { &text[..text.len()-1] } else { text };
+    if clean_text.is_empty() { return 1; }
+    
+    let mut count = 0;
+    for line in clean_text.split('\n') {
+        let chars = line.chars().count() as u16;
+        if chars == 0 {
+            count += 1;
+        } else {
+            count += (chars + width - 1) / width;
+        }
+    }
+    count
+}
 
-    let status_str = match &app.status() {
-        AppStatus::Idle => ("Idle", Color::Green),
-        AppStatus::Thinking => ("Thinking...", Color::Yellow),
-        AppStatus::ToolRunning(name) => (name.as_str(), Color::Cyan),
-        AppStatus::Error(_) => ("Error", Color::Red),
-    };
+impl Renderer {
+    pub fn new(theme: Theme) -> Self {
+        let skin = MadSkin::default();
+        Self {
+            stdout: stdout(),
+            last_rendered_lines: 0,
+            tick: 0,
+            theme,
+            skin,
+        }
+    }
 
-    let theme = app.theme().clone();
+    pub fn tick(&mut self) {
+        self.tick += 1;
+    }
 
-    let title = Paragraph::new(Line::from(vec![
-        Span::styled("▸ pluto  ", theme.status_bar),
-        Span::styled(
-            format!(
-                "session: {}  ",
-                &app.session_id().get(..8).unwrap_or(app.session_id())
-            ),
-            Style::new().fg(Color::LightGreen),
-        ),
-        Span::styled(format!("[{}]", status_str.0), Style::new().fg(status_str.1)),
-    ]));
+    pub fn draw_stream(&mut self, app: &App) -> std::io::Result<()> {
+        let (width, _) = terminal::size().unwrap_or((80, 24));
+        let prompt_len = 3 + app.input.chars().count();
+        let input_lines = (prompt_len as u16 / width) + 1;
+        
+        let total_up = self.last_rendered_lines + (input_lines - 1);
+        
+        execute!(self.stdout, cursor::MoveToColumn(0))?;
+        if total_up > 0 {
+            execute!(self.stdout, cursor::MoveUp(total_up))?;
+        }
+        execute!(self.stdout, terminal::Clear(terminal::ClearType::FromCursorDown))?;
 
-    frame.render_widget(title, chunks[0]);
-
-    let tick = app.tick();
-
-    // Build a styled Line for each OutputLine variant.
-    // Use owned strings (clone) so styled_lines has no borrow on app,
-    // allowing us to call app.update_scroll_bounds() below.
-    let styled_lines: Vec<Line> = app
-        .output_lines()
-        .iter()
-        .map(|l| match l {
-            OutputLine::User(s) => Line::from(s.clone()).style(theme.user),
-            OutputLine::Assistant(s) => Line::from(s.clone()).style(theme.assistant),
-            OutputLine::Reasoning(s) => Line::from(format!("💭 {s}")).style(theme.reasoning),
-            OutputLine::Thinking => {
-                const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-                let frame = FRAMES[tick % FRAMES.len()];
-                Line::from(format!("{frame} Thinking...")).style(theme.reasoning)
+        self.last_rendered_lines = 0;
+        
+        use crossterm::style::Stylize;
+        match app.status {
+            crate::app::AppStatus::Thinking => {
+                let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                let frame = frames[self.tick % frames.len()];
+                println!("{} Thinking...", frame.with(self.theme.assistant));
+                self.last_rendered_lines = 1;
             }
-            OutputLine::ToolCall {
-                name, args, output, ..
-            } => {
-                let label = match output {
-                    Some(out) => format!("⚙ {name}({args})  ↳ {out}"),
-                    None => format!("⚙ {name}({args})"),
-                };
-                Line::from(label).style(theme.tool_call)
+            crate::app::AppStatus::ToolRunning(ref name) => {
+                let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                let frame = frames[self.tick % frames.len()];
+                println!("{} Running {}...", frame.with(self.theme.tool_call), name);
+                self.last_rendered_lines = 1;
             }
-            OutputLine::Error(s) => Line::from(s.clone()).style(theme.error),
-            OutputLine::System(s) => Line::from(s.clone()),
-        })
-        .collect();
-
-    // Compute the total visual row count after wrapping.
-    let viewport_width = chunks[1].width.max(1) as usize;
-    let viewport_height = chunks[1].height as usize;
-    let total_rows: usize = styled_lines
-        .iter()
-        .map(|l| {
-            let w = l.width();
-            if w == 0 {
-                1
-            } else {
-                w.div_ceil(viewport_width)
+            _ => {
+                if let Some(line) = &app.active_line {
+                    match line {
+                        OutputLine::Assistant(text) => {
+                            let formatted_string = format!("{}", self.skin.term_text(&text));
+                            print!("{}", formatted_string);
+                            if !formatted_string.ends_with('\n') {
+                                println!();
+                            }
+                            self.last_rendered_lines = formatted_string.lines().count() as u16;
+                        }
+                        OutputLine::Reasoning(text) => {
+                            self.last_rendered_lines = count_rendered_lines(text, width);
+                            let formatted_string = format!("{}", text.clone().with(self.theme.reasoning));
+                            println!("{}", formatted_string);
+                        }
+                        OutputLine::ToolCall { name, args, output, .. } => {
+                            if let Some(out) = output {
+                                let block = format!("⚙  {}({}) -> {}", name, args, out);
+                                self.last_rendered_lines = count_rendered_lines(&block, width);
+                                println!("{}", block.with(self.theme.tool_result));
+                            } else {
+                                let block = format!("⚙  {}({})", name, args);
+                                self.last_rendered_lines = count_rendered_lines(&block, width);
+                                println!("{}", block.with(self.theme.tool_call));
+                            }
+                        }
+                        OutputLine::Error(e) => {
+                            let block = format!("❌ {}", e);
+                            self.last_rendered_lines = count_rendered_lines(&block, width);
+                            println!("{}", block.with(self.theme.error));
+                        }
+                    }
+                }
             }
-        })
-        .sum::<usize>()
-        .max(1);
+        }
+        
+        self.draw_input(app)
+    }
 
-    // Feed real row counts back to App so scroll_up/scroll_down are accurate.
-    app.update_scroll_bounds(total_rows, viewport_height);
+    pub fn draw_input(&mut self, app: &App) -> std::io::Result<()> {
+        let (width, _) = terminal::size().unwrap_or((80, 24));
+        let prompt_len = 3 + app.input.chars().count();
+        let input_lines = (prompt_len as u16 / width) + 1;
+        
+        execute!(self.stdout, cursor::MoveToColumn(0))?;
+        if input_lines > 1 {
+            execute!(self.stdout, cursor::MoveUp(input_lines - 1))?;
+        }
+        execute!(self.stdout, terminal::Clear(terminal::ClearType::FromCursorDown))?;
+        
+        use crossterm::style::Stylize;
+        use std::io::Write;
+        print!("{}", format!(">> {}", app.input).with(self.theme.user));
+        self.stdout.flush()
+    }
 
-    let scroll_offset = app.scroll_position() as u16;
-
-    let output = Paragraph::new(Text::from(styled_lines))
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_offset, 0));
-
-    frame.render_widget(output, chunks[1]);
-
-    let input_text = format!(">> {}█", app.input());
-
-    let input = Paragraph::new(input_text).style(theme.input).block(
-        Block::new()
-            .borders(Borders::TOP)
-            .border_style(theme.border),
-    );
-
-    frame.render_widget(input, chunks[2]);
+    pub fn finalize_turn(&mut self) -> std::io::Result<()> {
+        self.last_rendered_lines = 0;
+        Ok(())
+    }
 }

@@ -4,12 +4,10 @@ pub(crate) mod theme;
 pub(crate) mod ui;
 
 use futures::StreamExt;
-use ratatui::Terminal;
-use ratatui::prelude::Backend;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use std::{env, fs, hint};
+use std::{env, fs};
 use tokio::sync::mpsc;
 
 use anyhow::Result;
@@ -113,144 +111,85 @@ async fn main() -> Result<()> {
     });
 
     let session_id = uuid::Uuid::new_v4().to_string();
-    // add_repomap(db.clone(), &session_id).await?;
-    crossterm::terminal::enable_raw_mode()?;
-    crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
-    let mut terminal = ratatui::init();
+
     let cli_config = CliConfig::load("pluto.toml").unwrap_or_default();
-    let theme = Theme::from(&cli_config.theme);
-    let app = App::new(session_id.clone(), theme);
+    let app = App::new(session_id.clone());
 
-    let result = run_app(&mut terminal, app, agent, &session_id, &db, &mut event_rx).await;
-
-    ratatui::restore();
-    crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
-    crossterm::terminal::disable_raw_mode()?;
-    result
+    run_app(app, agent, &session_id, &db, &mut event_rx, &cli_config).await
 }
 
-async fn run_app<H: HistoryStore + Send + Sync + 'static, B: Backend>(
-    terminal: &mut Terminal<B>,
+async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     mut app: app::App,
     agent: Arc<Agent<H>>,
     session_id: &str,
     db: &Arc<SqliteStore>,
     event_rx: &mut mpsc::Receiver<AgentEvent>,
-) -> Result<()>
-where
-    <B as Backend>::Error: Send + Sync + 'static,
-{
+    cli_config: &CliConfig,
+) -> Result<()> {
+    let theme = Theme::from(&cli_config.theme);
+    let mut renderer = ui::Renderer::new(theme);
+
+    crossterm::terminal::enable_raw_mode()?;
     let mut crossterm_events = crossterm::event::EventStream::new();
+    renderer.draw_input(&app)?;
 
     loop {
-        terminal.draw(|frame| ui::render(frame, &mut app))?;
-
         tokio::select! {
-            // Branch 1: terminal keypresses
             Some(Ok(event)) = crossterm_events.next() => {
-                match event {
-                    crossterm::event::Event::Key(key) => {
-                        if key.kind != crossterm::event::KeyEventKind::Press {
-                            continue;
+                if let crossterm::event::Event::Key(key) = event {
+                    if key.kind != crossterm::event::KeyEventKind::Press { continue; }
+                    match key.code {
+                        crossterm::event::KeyCode::Char('c') if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+                            app.cancel_or_quit();
+                            if app.should_quit { break; }
                         }
-
-                        match key.code {
-                            crossterm::event::KeyCode::Char('c')
-                                if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
-                            {
-                                app.cancel_or_quit();
+                        crossterm::event::KeyCode::Enter => {
+                            if let Some(input) = app.submit_input() {
+                                db.save_message(
+                                    session_id,
+                                    pluto_engine::store::Message {
+                                        role: pluto_engine::store::Role::User,
+                                        content: input,
+                                        tool_call_id: None,
+                                    },
+                                ).await?;
+                                db.update_state(session_id, AgentState::Thinking).await?;
+                                
+                                let agent_clone = Arc::clone(&agent);
+                                let session_id_clone = session_id.to_string();
+                                let task = tokio::spawn(async move {
+                                    if let Err(e) = agent_clone.run_loop(&session_id_clone).await {
+                                        let _ = agent_clone.emit(AgentEvent::Error(e.to_string())).await;
+                                    }
+                                });
+                                app.agent_task = Some(task.abort_handle());
                             }
-
-                            crossterm::event::KeyCode::Enter => {
-                                if let Some(input) = app.submit_input() {
-                                    db.save_message(
-                                        session_id,
-                                        Message {
-                                            role: Role::User,
-                                            content: input,
-                                            tool_call_id: None,
-                                        },
-                                    )
-                                    .await?;
-
-                                    db.update_state(session_id, AgentState::Thinking).await?;
-
-                                    let agent_clone = Arc::clone(&agent);
-                                    let session_id_clone = session_id.to_string();
-
-                                    let task = tokio::spawn(async move {
-                                        if let Err(e) = agent_clone.run_loop(&session_id_clone).await {
-                                            tracing::error!(error = %e, "run_loop failed");
-                                            let _ = agent_clone
-                                                .emit(AgentEvent::Error(e.to_string()))
-                                                .await;
-                                        }
-                                    });
-                                    app.agent_task = Some(task.abort_handle());
-                                }
-                            }
-
-                            crossterm::event::KeyCode::Char(c) => {
-                                app.push_char(c);
-                            }
-
-                            crossterm::event::KeyCode::Backspace => {
-                                app.pop_char();
-                            }
-
-                            crossterm::event::KeyCode::PageUp => {
-                                app.scroll_up(10);
-                            }
-
-                            crossterm::event::KeyCode::PageDown => {
-                                app.scroll_down(10);
-                            }
-
-                            crossterm::event::KeyCode::Up => {
-                                app.scroll_up(1);
-                            }
-
-                            crossterm::event::KeyCode::Down => {
-                                app.scroll_down(1);
-                            }
-
-                            _ => {}
                         }
+                        crossterm::event::KeyCode::Char(c) => app.push_char(c),
+                        crossterm::event::KeyCode::Backspace => app.pop_char(),
+                        _ => {}
                     }
-
-                    crossterm::event::Event::Mouse(mouse) => {
-                        match mouse.kind {
-                            crossterm::event::MouseEventKind::ScrollUp => {
-                                app.scroll_up(3);
-                            }
-                            crossterm::event::MouseEventKind::ScrollDown => {
-                                app.scroll_down(3);
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    // Ratatui handles resize on next draw — no action needed
-                    crossterm::event::Event::Resize(_, _) => {}
-
-                    _ => {}
+                    renderer.draw_input(&app)?;
                 }
             }
-
-            // Branch 2: agent events from the engine
             Some(event) = event_rx.recv() => {
+                let is_complete = matches!(event, AgentEvent::TurnComplete);
                 app.handle_event(event);
+                if is_complete {
+                    renderer.finalize_turn()?;
+                } else {
+                    renderer.draw_stream(&app)?;
+                }
             }
-             _ = tokio::time::sleep(Duration::from_millis(80)) => {
-            app.tick();  // only redraws when Thinking/ToolRunning
-        }
-
-        }
-
-        if app.should_quit() {
-            break;
+            _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => {
+                if matches!(app.status, app::AppStatus::Thinking | app::AppStatus::ToolRunning(_)) {
+                    renderer.tick();
+                    renderer.draw_stream(&app)?;
+                }
+            }
         }
     }
 
+    crossterm::terminal::disable_raw_mode()?;
     Ok(())
 }
