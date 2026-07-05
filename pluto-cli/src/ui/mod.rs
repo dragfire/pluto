@@ -1,10 +1,43 @@
+pub mod util;
+
 use crate::app::{AgentPhase, App};
 use crate::theme::Theme;
 use crossterm::style::Color;
 use crossterm::style::Stylize;
-use crossterm::{cursor, execute, queue, terminal};
+use crossterm::{cursor, queue, terminal};
 use std::io::{BufWriter, Stdout, Write, stdout};
 use termimad::MadSkin;
+use util::{count_rendered_lines, to_raw};
+
+pub trait TerminalOps {
+    fn hide_cursor(&mut self) -> std::io::Result<()>;
+    fn show_cursor(&mut self) -> std::io::Result<()>;
+    fn move_to_column(&mut self, col: u16) -> std::io::Result<()>;
+    fn move_up(&mut self, rows: u16) -> std::io::Result<()>;
+    fn clear_from_cursor_down(&mut self) -> std::io::Result<()>;
+}
+
+impl<W: Write> TerminalOps for W {
+    fn hide_cursor(&mut self) -> std::io::Result<()> {
+        queue!(self, cursor::Hide)
+    }
+
+    fn show_cursor(&mut self) -> std::io::Result<()> {
+        queue!(self, cursor::Show)
+    }
+
+    fn move_to_column(&mut self, col: u16) -> std::io::Result<()> {
+        queue!(self, cursor::MoveToColumn(col))
+    }
+
+    fn move_up(&mut self, rows: u16) -> std::io::Result<()> {
+        queue!(self, cursor::MoveUp(rows))
+    }
+
+    fn clear_from_cursor_down(&mut self) -> std::io::Result<()> {
+        queue!(self, terminal::Clear(terminal::ClearType::FromCursorDown))
+    }
+}
 
 pub struct Renderer {
     stdout: BufWriter<Stdout>,
@@ -16,59 +49,6 @@ pub struct Renderer {
     pub theme: Theme,
     pub skin: MadSkin,
 }
-
-// ── Module-level helpers ───────────────────────────────────────────────────────
-
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_ansi = false;
-    for c in s.chars() {
-        if in_ansi {
-            if c.is_ascii_alphabetic() {
-                in_ansi = false;
-            }
-        } else if c == '\x1b' {
-            in_ansi = true;
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Calculates the number of terminal rows a string will occupy,
-/// accounting for line-wrapping at the given terminal width.
-fn count_rendered_lines(text: &str, width: u16) -> u16 {
-    let text = strip_ansi(text);
-    // Strip a trailing newline so we don't count a phantom blank line.
-    let clean = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(&text);
-    if clean.is_empty() {
-        return 1;
-    }
-    let mut count = 0u16;
-    for line in clean.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let chars = line.chars().count() as u16;
-        if chars == 0 {
-            count += 1;
-        } else {
-            count += ((chars - 1) / width) + 1;
-        }
-    }
-    count
-}
-
-/// Converts a raw string to raw-mode-safe output.
-/// Replaces bare `\n` with `\r\n` and guarantees a trailing `\r\n`.
-fn to_raw(s: &str) -> String {
-    let mut out = s.replace('\n', "\r\n");
-    if !out.ends_with("\r\n") {
-        out.push_str("\r\n");
-    }
-    out
-}
-
-// ── Renderer ───────────────────────────────────────────────────────────────────
 
 impl Renderer {
     pub fn new(theme: Theme) -> Self {
@@ -92,11 +72,11 @@ impl Renderer {
     /// repositions the cursor at the start of that region.
     fn erase_live_region(&mut self) -> std::io::Result<()> {
         let total_up = self.last_rendered_lines + (self.last_input_lines - 1);
-        queue!(self.stdout, cursor::MoveToColumn(0))?;
+        self.stdout.move_to_column(0)?;
         if total_up > 0 {
-            queue!(self.stdout, cursor::MoveUp(total_up))?;
+            self.stdout.move_up(total_up)?;
         }
-        queue!(self.stdout, terminal::Clear(terminal::ClearType::FromCursorDown))
+        self.stdout.clear_from_cursor_down()
     }
 
     /// Renders a single `AgentPhase` variant as raw-mode-safe text to stdout.
@@ -158,7 +138,7 @@ impl Renderer {
     pub fn draw(&mut self, app: &App) -> std::io::Result<()> {
         let (width, _) = terminal::size().unwrap_or((80, 24));
 
-        queue!(self.stdout, cursor::Hide)?;
+        self.stdout.hide_cursor()?;
         self.erase_live_region()?;
 
         let mut drawn_lines = 0u16;
@@ -180,7 +160,7 @@ impl Renderer {
         self.last_rendered_lines = drawn_lines;
         self.draw_input(app)?;
         
-        queue!(self.stdout, cursor::Show)?;
+        self.stdout.show_cursor()?;
         self.stdout.flush()
     }
 
@@ -189,12 +169,12 @@ impl Renderer {
     /// Called when `App::handle_event` returns a `Some(prev_phase)`.
     pub fn print_finalized(&mut self, phase: AgentPhase) -> std::io::Result<()> {
         let (width, _) = terminal::size().unwrap_or((80, 24));
-        queue!(self.stdout, cursor::Hide)?;
+        self.stdout.hide_cursor()?;
         self.erase_live_region()?;
         self.render_phase(&phase, width)?;
         self.last_rendered_lines = 0;
         self.last_input_lines = 1;
-        queue!(self.stdout, cursor::Show)?;
+        self.stdout.show_cursor()?;
         self.stdout.flush()
     }
 
