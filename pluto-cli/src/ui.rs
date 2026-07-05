@@ -3,11 +3,11 @@ use crate::theme::Theme;
 use crossterm::style::Color;
 use crossterm::style::Stylize;
 use crossterm::{cursor, execute, queue, terminal};
-use std::io::{Stdout, Write, stdout};
+use std::io::{BufWriter, Stdout, Write, stdout};
 use termimad::MadSkin;
 
 pub struct Renderer {
-    stdout: Stdout,
+    stdout: BufWriter<Stdout>,
     /// Height of the live content region (active phase + spinner), in terminal rows.
     last_rendered_lines: u16,
     /// Height of the input bar, in terminal rows.
@@ -49,7 +49,11 @@ fn count_rendered_lines(text: &str, width: u16) -> u16 {
     for line in clean.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let chars = line.chars().count() as u16;
-        count += (chars / width) + 1;
+        if chars == 0 {
+            count += 1;
+        } else {
+            count += ((chars - 1) / width) + 1;
+        }
     }
     count
 }
@@ -69,7 +73,7 @@ fn to_raw(s: &str) -> String {
 impl Renderer {
     pub fn new(theme: Theme) -> Self {
         Self {
-            stdout: stdout(),
+            stdout: BufWriter::new(stdout()),
             last_rendered_lines: 0,
             last_input_lines: 1,
             tick: 0,

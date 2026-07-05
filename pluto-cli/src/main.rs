@@ -181,7 +181,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                 needs_draw = true;
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => {
-                if app.phase.is_busy() {
+                if matches!(app.phase, app::AgentPhase::Thinking | app::AgentPhase::ToolRunning { .. }) {
                     renderer.tick();
                     needs_draw = true;
                 }
