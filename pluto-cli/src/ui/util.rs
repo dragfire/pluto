@@ -1,7 +1,3 @@
-
-
-
-
 /// Strip ANSI escape codes from a string
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -23,7 +19,10 @@ pub fn strip_ansi(s: &str) -> String {
 /// Calculate how many terminal rows a string will occupy
 pub fn count_rendered_lines(text: &str, width: u16) -> u16 {
     let text = strip_ansi(text);
-    let clean = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(&text);
+    let clean = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
     if clean.is_empty() {
         return 1;
     }
