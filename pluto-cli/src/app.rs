@@ -1,5 +1,7 @@
 use pluto_engine::agent::AgentEvent;
 
+use crate::theme::Theme;
+
 #[derive(Debug, Default)]
 pub(crate) enum AppStatus {
     #[default]
@@ -9,10 +11,35 @@ pub(crate) enum AppStatus {
     Error(String),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
+pub(crate) enum OutputLine {
+    User(String),
+    Assistant(String),
+    Reasoning(String),
+    ToolCall {
+        id: String,
+        name: String,
+        args: String,
+        output: Option<String>,
+        is_expanded: bool,
+    },
+    Error(String),
+    System(String),
+}
+
+impl OutputLine {
+    /// Flat string representation for renderers that haven't switched to full match yet.
+    pub fn content(&self) -> &str {
+        match self {
+            Self::User(s) | Self::Assistant(s) | Self::Reasoning(s) | Self::Error(s) | Self::System(s) => s,
+            Self::ToolCall { name, .. } => name,
+        }
+    }
+}
+
 pub(crate) struct App {
     session_id: String,
-    output_lines: Vec<String>,
+    output_lines: Vec<OutputLine>,
     input: String,
     status: AppStatus,
     input_tokens: u32,
@@ -20,10 +47,11 @@ pub(crate) struct App {
     pub should_quit: bool,
     pub scroll: usize,
     pub agent_task: Option<tokio::task::AbortHandle>,
+    pub theme: Theme,
 }
 
 impl App {
-    pub fn new(session_id: String) -> Self {
+    pub fn new(session_id: String, theme: Theme) -> Self {
         Self {
             session_id,
             input: String::new(),
@@ -34,6 +62,7 @@ impl App {
             input_tokens: 0,
             output_tokens: 0,
             agent_task: None,
+            theme,
         }
     }
 
@@ -43,7 +72,7 @@ impl App {
                 handle.abort();
             }
             self.status = AppStatus::Idle;
-            self.push_line("🚫 Cancelled by user".to_string());
+            self.push_line(OutputLine::System("🚫 Cancelled by user".into()));
         } else {
             self.should_quit = true;
         }
@@ -53,7 +82,7 @@ impl App {
         &self.session_id
     }
 
-    pub fn output_lines(&self) -> &[String] {
+    pub fn output_lines(&self) -> &[OutputLine] {
         &self.output_lines
     }
 
@@ -85,11 +114,15 @@ impl App {
     pub fn status(&self) -> &AppStatus {
         &self.status
     }
-    
+
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
     pub fn set_status(&mut self, status: AppStatus) {
         self.status = status;
     }
-    
+
     pub fn set_quit(&mut self) {
         self.should_quit = true;
     }
@@ -109,21 +142,32 @@ impl App {
         if input.is_empty() {
             return None;
         }
-        
-        self.push_line(format!("You: {}", input));
+
+        self.push_line(OutputLine::User(format!("You: {}", input)));
         self.status = AppStatus::Thinking;
-        
+
         Some(input)
     }
 
-    pub fn push_line(&mut self, line: String) {
+    pub fn push_line(&mut self, line: OutputLine) {
         let max_idx = self.output_lines.len().saturating_sub(1);
         let at_bottom = self.output_lines.is_empty() || self.scroll == max_idx;
-        
+
         self.output_lines.push(line);
-        
+
         if at_bottom {
             self.scroll = self.output_lines.len() - 1;
+        }
+    }
+
+    pub fn update_tool_result(&mut self, id: &str, output: String) {
+        for line in self.output_lines.iter_mut().rev() {
+            if let OutputLine::ToolCall { id: tool_id, output: tool_output, .. } = line {
+                if tool_id == id {
+                    *tool_output = Some(output);
+                    return;
+                }
+            }
         }
     }
 
@@ -133,16 +177,17 @@ impl App {
                 let max_idx = self.output_lines.len().saturating_sub(1);
                 let at_bottom = self.output_lines.is_empty() || self.scroll == max_idx;
 
-                for (i, part) in chunk.split('\n').enumerate() {
-                    if i == 0 {
-                        match self.output_lines.last_mut() {
-                            Some(last) => last.push_str(part),
-                            None => self.output_lines.push(part.to_string()),
-                        }
-                    } else {
-                        self.output_lines.push(part.to_string());
+                let mut parts = chunk.split('\n');
+
+                if let Some(first) = parts.next() {
+                    match self.output_lines.last_mut() {
+                        Some(OutputLine::Assistant(content)) => content.push_str(first),
+                        _ => self.output_lines.push(OutputLine::Assistant(first.to_string())),
                     }
                 }
+
+                self.output_lines
+                    .extend(parts.map(|p| OutputLine::Assistant(p.to_string())));
 
                 if at_bottom {
                     self.scroll = self.output_lines.len().saturating_sub(1);
@@ -153,39 +198,28 @@ impl App {
                 let max_idx = self.output_lines.len().saturating_sub(1);
                 let at_bottom = self.output_lines.is_empty() || self.scroll == max_idx;
 
-                for (i, part) in chunk.split('\n').enumerate() {
-                    if i == 0 {
-                        match self.output_lines.last_mut() {
-                            Some(last) => {
-                                // If the last line is empty or just created, prefix it
-                                if last.is_empty() {
-                                    last.push_str("💭 ");
-                                }
-                                last.push_str(part);
-                            }
-                            None => self.output_lines.push(format!("💭 {}", part)),
-                        }
-                    } else {
-                        self.output_lines.push(format!("💭 {}", part));
-                    }
+                match self.output_lines.last_mut() {
+                    Some(OutputLine::Reasoning(content)) => content.push_str(&chunk),
+                    _ => self.output_lines.push(OutputLine::Reasoning(chunk)),
                 }
 
                 if at_bottom {
                     self.scroll = self.output_lines.len().saturating_sub(1);
                 }
             }
-            AgentEvent::ToolStarted { name, args } => {
+            AgentEvent::ToolStarted { id, name, args } => {
                 self.status = AppStatus::ToolRunning(name.clone());
-                self.push_line(format!("Tool: {}({})", name, args));
+                self.push_line(OutputLine::ToolCall {
+                    id,
+                    name,
+                    args,
+                    output: None,
+                    is_expanded: false,
+                });
             }
-            AgentEvent::ToolResult { name, output } => {
+            AgentEvent::ToolResult { id, name: _, output } => {
                 self.status = AppStatus::Thinking;
-                let truncated = if output.chars().count() > 50 {
-                    format!("{}...", output.chars().take(47).collect::<String>())
-                } else {
-                    output
-                };
-                self.push_line(format!("Tool Result: {}", truncated));
+                self.update_tool_result(&id, output);
             }
             AgentEvent::StreamUsage {
                 input_tokens,
@@ -196,10 +230,11 @@ impl App {
             }
             AgentEvent::TurnComplete => {
                 self.status = AppStatus::Idle;
+                self.push_line(OutputLine::System(String::new()));
             }
             AgentEvent::Error(e) => {
                 self.status = AppStatus::Error(e.clone());
-                self.push_line(format!("❌ Error: {}", e));
+                self.push_line(OutputLine::Error(format!("❌ {}", e)));
             }
         }
     }

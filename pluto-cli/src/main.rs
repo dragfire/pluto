@@ -1,4 +1,6 @@
 pub(crate) mod app;
+pub(crate) mod config;
+pub(crate) mod theme;
 pub(crate) mod ui;
 
 use futures::StreamExt;
@@ -25,6 +27,8 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::app::App;
+use crate::config::CliConfig;
+use crate::theme::Theme;
 
 fn init_tracing(logs_dir: impl AsRef<Path>, filter: &str, enable_console: bool) -> WorkerGuard {
     let logs_dir_path = logs_dir.as_ref();
@@ -112,7 +116,9 @@ async fn main() -> Result<()> {
     crossterm::terminal::enable_raw_mode()?;
     crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
     let mut terminal = ratatui::init();
-    let app = App::new(session_id.clone());
+    let cli_config = CliConfig::load("pluto.toml").unwrap_or_default();
+    let theme = Theme::from(&cli_config.theme);
+    let app = App::new(session_id.clone(), theme);
 
     let result = run_app(&mut terminal, app, agent, &session_id, &db, &mut event_rx).await;
 

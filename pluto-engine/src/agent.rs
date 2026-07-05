@@ -23,10 +23,12 @@ pub enum AgentEvent {
     TextChunk(String),
     ReasoningChunk(String),
     ToolStarted {
+        id: String,
         name: String,
         args: String,
     },
     ToolResult {
+        id: String,
         name: String,
         output: String,
     },
@@ -137,6 +139,7 @@ impl<H: HistoryStore> Agent<H> {
                         tracing::info_span!("tool_execute", tool = %call.name, tool_id = %call.id);
                     let _ = self
                         .emit(AgentEvent::ToolStarted {
+                            id: call.id.clone(),
                             name: call.name.clone(),
                             args: call.args.clone(),
                         })
@@ -155,6 +158,7 @@ impl<H: HistoryStore> Agent<H> {
 
                     let _ = self
                         .emit(AgentEvent::ToolResult {
+                            id: call.id.clone(),
                             name: call.name.clone(),
                             output: output.clone(),
                         })

@@ -25,10 +25,12 @@ pub fn render(frame: &mut Frame, app: &App) {
         AppStatus::Error(_) => ("Error", Color::Red),
     };
 
+    let theme = &app.theme();
+
     let title = Paragraph::new(Line::from(vec![
         Span::styled(
             "▸ pluto  ",
-            Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+            theme.status_bar,
         ),
         Span::styled(
             format!(
@@ -45,7 +47,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     let items: Vec<ListItem> = app
         .output_lines()
         .iter()
-        .map(|l| ListItem::new(l.as_str()))
+        .map(|l| ListItem::new(l.content()))
         .collect();
 
     let list = List::new(items).block(Block::new().borders(Borders::NONE));
@@ -60,11 +62,11 @@ pub fn render(frame: &mut Frame, app: &App) {
     let input_text = format!(">> {}█", app.input());
 
     let input = Paragraph::new(input_text)
-        .style(Style::new().fg(Color::White))
+        .style(theme.input)
         .block(
             Block::new()
                 .borders(Borders::TOP)
-                .border_style(Style::new().fg(Color::DarkGray)),
+                .border_style(theme.border),
         );
 
     frame.render_widget(input, chunks[2]);
