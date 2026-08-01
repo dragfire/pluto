@@ -6,15 +6,15 @@ use crossterm::{cursor, queue, terminal};
 #[cfg(test)]
 use unicode_width::UnicodeWidthChar;
 
-use crate::ui::view::{Frame, HitMap};
+use crate::ui::view::Frame;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermOp {
     HideCursor,
     ShowCursor,
-    MoveToRow(u16),
-    ClearLine,
-    ClearAll,
+    MoveUp(u16),
+    MoveToColumn(u16),
+    ClearFromCursorDown,
     Write(String),
 }
 
@@ -46,9 +46,14 @@ impl TermSink for StdoutSink {
         match op {
             TermOp::HideCursor => queue!(self.out, cursor::Hide),
             TermOp::ShowCursor => queue!(self.out, cursor::Show),
-            TermOp::MoveToRow(row) => queue!(self.out, cursor::MoveTo(0, *row)),
-            TermOp::ClearLine => queue!(self.out, terminal::Clear(terminal::ClearType::CurrentLine)),
-            TermOp::ClearAll => queue!(self.out, terminal::Clear(terminal::ClearType::All)),
+            TermOp::MoveUp(rows) => queue!(self.out, cursor::MoveUp(*rows)),
+            TermOp::MoveToColumn(column) => queue!(self.out, cursor::MoveToColumn(*column)),
+            TermOp::ClearFromCursorDown => {
+                queue!(
+                    self.out,
+                    terminal::Clear(terminal::ClearType::FromCursorDown)
+                )
+            }
             TermOp::Write(text) => write!(self.out, "{text}"),
         }
     }
@@ -58,42 +63,53 @@ impl TermSink for StdoutSink {
     }
 }
 
-/// Compute the terminal ops that turn `prev` into `next`, and the hit map
-/// (terminal row -> tool id) for `next`'s viewport.
+/// Compute the terminal ops that turn `prev` into `next` in main-buffer mode.
 ///
-/// The app owns the whole screen (alternate buffer). Lines are anchored at the
-/// top (row 0) and repositioned each frame by their changed text, so no
-/// terminal scrollback is produced and every line's on-screen row is stable —
-/// which is what makes mouse hit-testing deterministic. `clear_all` is true on
-/// the first frame, when the screen must be wiped before redrawing.
-pub fn repaint(prev: &Frame, next: &Frame, clear_all: bool) -> (Vec<TermOp>, HitMap) {
-    let mut ops = vec![TermOp::HideCursor];
-    if clear_all {
-        ops.push(TermOp::ClearAll);
+/// Cemented rows are emitted once (their `id` tracked via `emitted_cement`) and
+/// scroll naturally into the terminal's scrollback. The bottom "live region"
+/// (`rows` + `input` + `status`) is redrawn each frame by moving the cursor up
+/// to the start of the previous live region and clearing from there down, so
+/// the transcript scrolls like Claude/Codex while the prompt stays pinned.
+/// Returns the new `emitted_cement` watermark.
+pub fn repaint(prev: &Frame, next: &Frame, emitted_cement: u64) -> (Vec<TermOp>, u64) {
+    let mut ops = vec![TermOp::HideCursor, TermOp::MoveToColumn(0)];
+    let rows_up = prev.height().saturating_sub(1) as u16; // height() is usize
+    if rows_up > 0 {
+        ops.push(TermOp::MoveUp(rows_up));
     }
-    let len = prev.height().max(next.height());
+    ops.push(TermOp::ClearFromCursorDown);
 
-    for row in 0..len {
-        let old = prev.lines.get(row).map(|l| l.text.as_str());
-        let new = next.lines.get(row).map(|l| l.text.as_str());
-        if old == new {
-            continue;
+    let mut lines = Vec::with_capacity(
+        next.cement.len() + next.rows.len() + next.input.len() + next.status.len(),
+    );
+    lines.extend(
+        next.cement
+            .iter()
+            .filter(|row| row.id > emitted_cement)
+            .map(|row| row.text.as_str()),
+    );
+    lines.extend(next.rows.iter().map(String::as_str));
+    lines.extend(next.input.iter().map(String::as_str));
+    lines.extend(next.status.iter().map(String::as_str));
+
+    if let Some((last, rest)) = lines.split_last() {
+        let mut body = String::new();
+        for line in rest {
+            body.push_str(line);
+            body.push_str("\r\n");
         }
-        ops.push(TermOp::MoveToRow(row as u16));
-        ops.push(TermOp::ClearLine);
-        if let Some(text) = new {
-            ops.push(TermOp::Write(text.to_string()));
-        }
+        body.push_str(last);
+        ops.push(TermOp::Write(body));
     }
     ops.push(TermOp::ShowCursor);
 
-    let mut hits = HitMap::new();
-    for (row, line) in next.lines.iter().enumerate() {
-        if let Some(id) = line.tool {
-            hits.insert(row as u16, id);
-        }
-    }
-    (ops, hits)
+    let emitted = next
+        .cement
+        .iter()
+        .map(|row| row.id)
+        .max()
+        .unwrap_or(emitted_cement);
+    (ops, emitted)
 }
 
 #[cfg(test)]
@@ -141,12 +157,6 @@ impl VirtualTerminal {
             self.scrollback.push(first);
             self.screen.push(vec![' '; self.width as usize]);
             self.cursor.1 = self.height - 1;
-        }
-    }
-
-    fn clear_line(&mut self) {
-        for cell in &mut self.screen[self.cursor.1 as usize] {
-            *cell = ' ';
         }
     }
 
@@ -198,15 +208,15 @@ impl TermSink for VirtualTerminal {
         match op {
             TermOp::HideCursor => self.cursor_hidden = true,
             TermOp::ShowCursor => self.cursor_hidden = false,
-            TermOp::MoveToRow(row) => {
-                self.cursor = (0, (*row).min(self.height - 1));
-            }
-            TermOp::ClearLine => self.clear_line(),
-            TermOp::ClearAll => {
-                for row in &mut self.screen {
+            TermOp::MoveUp(rows) => self.cursor.1 = self.cursor.1.saturating_sub(*rows),
+            TermOp::MoveToColumn(column) => self.cursor.0 = (*column).min(self.width - 1),
+            TermOp::ClearFromCursorDown => {
+                for cell in &mut self.screen[self.cursor.1 as usize][self.cursor.0 as usize..] {
+                    *cell = ' ';
+                }
+                for row in self.screen.iter_mut().skip(self.cursor.1 as usize + 1) {
                     row.fill(' ');
                 }
-                self.cursor = (0, 0);
             }
             TermOp::Write(text) => self.write_text(text),
         }
@@ -221,82 +231,83 @@ impl TermSink for VirtualTerminal {
 #[cfg(test)]
 mod tests {
     use super::{TermOp, TermSink, VirtualTerminal, repaint};
-    use crate::ui::view::ScreenLine;
+    use crate::ui::view::{CementRow, Frame};
 
     #[test]
-    fn conditional_move_to_preserves_previous_rows_not_in_next() {
-        let previous = crate::ui::view::Frame {
-            lines: vec![
-                ScreenLine::plain("one".to_string()),
-                ScreenLine::plain("two".to_string()),
-                ScreenLine::plain("three".to_string()),
+    fn only_unemitted_cement_is_written_once() {
+        let previous = Frame {
+            cement: vec![CementRow {
+                id: 1,
+                text: "old".to_string(),
+            }],
+            height: 2,
+            ..Frame::default()
+        };
+        let next = Frame {
+            cement: vec![
+                CementRow {
+                    id: 1,
+                    text: "old".to_string(),
+                },
+                CementRow {
+                    id: 2,
+                    text: "new".to_string(),
+                },
             ],
-            cement_live: false,
+            height: 2,
+            ..Frame::default()
         };
-        let next = crate::ui::view::Frame {
-            lines: vec![ScreenLine::plain("one".to_string())],
-            cement_live: false,
-        };
-        let (ops, hits) = repaint(&previous, &next, false);
-        // Row 0 unchanged, row 1+ cleared.
-        assert!(ops.iter().any(|op| matches!(op, TermOp::MoveToRow(1))));
-        assert_eq!(ops.iter().filter(|o| matches!(o, TermOp::Write(_))).count(), 0);
-        assert!(hits.is_empty());
+        let (ops, emitted) = repaint(&previous, &next, 1);
+        assert_eq!(emitted, 2);
+        // New cement (id 2) is written, existing (id 1) is not re-emitted.
+        assert!(ops.iter().any(|op| matches!(op, TermOp::Write(w) if w.contains("new"))));
+        assert!(ops.iter().any(|op| matches!(op, TermOp::MoveUp(_))));
+        assert!(ops.iter().any(|op| matches!(op, TermOp::ClearFromCursorDown)));
     }
 
     #[test]
-    fn write_only_changed_rows() {
-        let previous = crate::ui::view::Frame {
-            lines: vec![
-                ScreenLine::plain("same".to_string()),
-                ScreenLine::plain("old".to_string()),
-            ],
-            cement_live: false,
+    fn repaint_writes_live_region_and_advances_emitted_watermark() {
+        let next = Frame {
+            cement: vec![CementRow {
+                id: 5,
+                text: "cemented".to_string(),
+            }],
+            height: 0,
+            ..Frame::default()
         };
-        let next = crate::ui::view::Frame {
-            lines: vec![
-                ScreenLine::plain("same".to_string()),
-                ScreenLine::plain("new".to_string()),
-            ],
-            cement_live: false,
-        };
-        let (ops, hits) = repaint(&previous, &next, false);
-        // Only row 1 is rewritten.
-        assert!(!ops.iter().any(|op| matches!(op, TermOp::MoveToRow(0))));
-        assert!(ops.iter().any(|op| matches!(op, TermOp::Write(w) if w == "new")));
-        assert!(hits.is_empty());
+        let (ops, emitted) = repaint(&Frame::default(), &next, 0);
+        assert_eq!(emitted, 5);
+        assert!(ops.iter().any(|op| matches!(op, TermOp::Write(w) if w.contains("cemented"))));
     }
 
     #[test]
-    fn repaint_emits_hit_map_for_tool_rows() {
-        let next = crate::ui::view::Frame {
-            lines: vec![
-                ScreenLine::plain("head".to_string()),
-                ScreenLine::tool("▸ ⚙ bash ls".to_string(), 42),
-            ],
-            cement_live: false,
-        };
-        let (ops, hits) = repaint(&crate::ui::view::Frame::default(), &next, true);
-        assert_eq!(hits.get(&1), Some(&42));
-        assert!(ops.iter().any(|op| matches!(op, TermOp::Write(_))));
-    }
-
-    #[test]
-    fn virtual_terminal_move_to_is_absolute() {
-        let mut terminal = VirtualTerminal::new(20, 5);
+    fn virtual_terminal_clears_old_live_rows() {
+        let mut terminal = VirtualTerminal::new(10, 4);
         terminal
-            .exec(&TermOp::Write("old".to_string()))
+            .exec(&TermOp::Write("old\r\nsecond".to_string()))
             .unwrap();
         terminal
-            .exec(&TermOp::MoveToRow(3))
-            .and_then(|_| terminal.exec(&TermOp::ClearLine))
-            .and_then(|_| terminal.exec(&TermOp::Write("new".to_string())))
+            .exec(&TermOp::MoveToColumn(0))
+            .and_then(|_| terminal.exec(&TermOp::MoveUp(1)))
+            .and_then(|_| terminal.exec(&TermOp::ClearFromCursorDown))
             .unwrap();
-        assert_eq!(terminal.visible_lines()[0], "old                 ");
+
+        assert_eq!(terminal.visible_lines()[0], "          ");
+        assert_eq!(terminal.visible_lines()[1], "          ");
+    }
+
+    #[test]
+    fn virtual_terminal_scrolls_rows_into_scrollback() {
+        let mut terminal = VirtualTerminal::new(10, 2);
+        terminal
+            .exec(&TermOp::Write("one\r\ntwo\r\nthree".to_string()))
+            .unwrap();
+
+        assert_eq!(terminal.scrollback_lines(), vec!["one       ".to_string()]);
         assert_eq!(
-            terminal.visible_lines()[3],
-            "new                 "
+            terminal.visible_lines(),
+            vec!["two       ".to_string(), "three     ".to_string()]
         );
-        assert!(terminal.scrollback_lines().is_empty());
     }
 }
+

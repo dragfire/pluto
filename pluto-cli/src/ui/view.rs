@@ -1,8 +1,6 @@
 //! Pure screen layout. This module converts model values into rows and never
 //! performs terminal I/O or cursor movement.
 
-use std::collections::HashMap;
-
 use crossterm::style::{Color, Stylize};
 use termimad::MadSkin;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -13,43 +11,33 @@ use pluto_engine::agent::ToolStatus;
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// A single rendered terminal line, optionally tagged with the cement id of a
-/// tool call so the UI can hit-test mouse clicks back to a tool.
+/// A line of already-committed (cemented) transcript, tagged with the cement
+/// id so the renderer only emits each line once into scrollback.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScreenLine {
+pub struct CementRow {
+    pub id: u64,
     pub text: String,
-    pub tool: Option<u64>,
 }
 
-impl ScreenLine {
-    pub(crate) fn plain(text: String) -> Self {
-        Self { text, tool: None }
-    }
-
-    pub(crate) fn tool(text: String, id: u64) -> Self {
-        Self {
-            text,
-            tool: Some(id),
-        }
-    }
-}
-
+/// The layout of the current screen. In main-buffer mode the `cement` lines are
+/// appended into the terminal's natural scrollback, and only the bottom "live
+/// region" (`rows` + `input` + `status`) is redrawn each frame.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Frame {
-    /// The ordered lines to draw, clipped to the viewport (bottom-anchored so
-    /// the input + status stay visible).
-    pub lines: Vec<ScreenLine>,
+    pub cement: Vec<CementRow>,
+    pub rows: Vec<String>,
+    pub input: Vec<String>,
+    pub status: Vec<String>,
+    /// Height of the redrawn live region (rows + input + status).
+    pub height: usize,
     pub cement_live: bool,
 }
 
 impl Frame {
     pub fn height(&self) -> usize {
-        self.lines.len()
+        self.height
     }
 }
-
-/// Hit-test map: terminal row -> tool cement id, from the last viewport clip.
-pub type HitMap = HashMap<u16, u64>;
 
 pub fn layout(
     screen: &Screen,
@@ -61,60 +49,36 @@ pub fn layout(
     let width = width.max(1);
     let layout = screen.layout;
 
-    // Transcript = cemented + live content (scrollable region).
-    let mut body: Vec<ScreenLine> = Vec::new();
+    let mut cement = Vec::new();
     for item in &screen.cemented {
-        body.extend(render_cemented_item(
-            item,
-            screen.is_tool_expanded(item.id),
-            width,
-            screen.tick,
-            skin,
-            theme,
-            layout,
-        ));
-    }
-    for line in render_item(
-        &screen.live,
-        width,
-        screen.tick,
-        skin,
-        theme,
-        layout,
-    ) {
-        body.push(ScreenLine::plain(line));
+        for text in render_cemented_item(item, width, screen.tick, skin, theme, layout) {
+            cement.push(CementRow { id: item.id, text });
+        }
     }
 
-    // Footer = input box + status, always pinned at the bottom.
-    let mut footer: Vec<ScreenLine> = render_input_box(&screen.input, width, theme);
-    footer.extend(render_status(screen, width, theme).into_iter().map(ScreenLine::plain));
+    let rows = render_item(&screen.live, width, screen.tick, skin, theme, layout);
+    let input = render_input_box(&screen.input, width, theme);
+    let status = render_status(screen, width, theme).into_iter().collect::<Vec<_>>();
 
+    let height = rows.len() + input.len() + status.len();
     let term_height = term_height.max(1) as usize;
-    let footer_len = footer.len();
-    // Height available for the transcript before the pinned footer.
-    let body_window = term_height.saturating_sub(footer_len).max(1);
-    // Max scroll such that we never show a blank window before older content.
-    let max_scroll = body.len().saturating_sub(body_window);
-    let scroll = screen.scroll.min(max_scroll);
+    // cement_live: when the uncommitted live region overflows the terminal, the
+    // renderer cements the live content so it scrolls instead of growing.
+    let cement_live = !rows.is_empty() && height > term_height;
 
-    // Bottom-anchored window shifted up by `scroll`; footer stays pinned below.
-    let body_start = body.len().saturating_sub(body_window + scroll);
-    let body_end = body.len().saturating_sub(scroll);
-    let mut lines = body[body_start..body_end].to_vec();
-    lines.extend(footer);
-
-    // cement_live: true when the live (uncemented) transcript overflows the
-    // body window, prompting the renderer to cement it.
-    let live_region = render_item(&screen.live, width, screen.tick, skin, theme, layout).len()
-        + render_input_box(&screen.input, width, theme).len();
-    let cement_live = live_region > body_window;
-
-    Frame { lines, cement_live }
+    Frame {
+        cement,
+        rows,
+        input,
+        status,
+        height,
+        cement_live,
+    }
 }
 
 /// Render the prompt input inside a rounded-corner border box (`╭─╮│╰─╯`),
 /// matching the CSS "curved border around the input" styling.
-fn render_input_box(input: &str, width: u16, theme: &Theme) -> Vec<ScreenLine> {
+fn render_input_box(input: &str, width: u16, theme: &Theme) -> Vec<String> {
     let width = width.max(4) as usize;
     let inner = width.saturating_sub(4); // room for "│ " + " │"
     let prompt = format!("> {input}");
@@ -122,15 +86,15 @@ fn render_input_box(input: &str, width: u16, theme: &Theme) -> Vec<ScreenLine> {
     let rule = "─".repeat(inner + 2);
 
     let mut lines = Vec::new();
-    lines.push(ScreenLine::plain(styled(&format!("╭{rule}╮"), theme.user)));
+    lines.push(styled(&format!("╭{rule}╮"), theme.user));
     for line in content {
         let pad = inner.saturating_sub(UnicodeWidthStr::width(line.as_str()));
-        lines.push(ScreenLine::plain(styled(
+        lines.push(styled(
             &format!("│ {line}{} │", " ".repeat(pad)),
             theme.user,
-        )));
+        ));
     }
-    lines.push(ScreenLine::plain(styled(&format!("╰{rule}╯"), theme.user)));
+    lines.push(styled(&format!("╰{rule}╯"), theme.user));
     lines
 }
 
@@ -149,37 +113,33 @@ fn render_status(screen: &Screen, width: u16, theme: &Theme) -> Vec<String> {
 
 fn render_cemented_item(
     item: &CementedItem,
-    expanded: bool,
     width: u16,
     tick: usize,
     skin: &MadSkin,
     theme: &Theme,
     layout: UiLayout,
-) -> Vec<ScreenLine> {
+) -> Vec<String> {
     if let LiveContent::ToolComplete { output, .. } = &item.content {
-        return render_tool(item, output, expanded, width, theme, layout);
+        return render_tool(item, output, width, theme, layout);
     }
     render_item(&item.content, width, tick, skin, theme, layout)
-        .into_iter()
-        .map(ScreenLine::plain)
-        .collect()
 }
 
+/// Render a completed tool call as plain text (summary + output body) that
+/// scrolls into the terminal transcript, like Claude/Codex. No expand/collapse.
 fn render_tool(
     item: &CementedItem,
     output: &str,
-    expanded: bool,
     width: u16,
     theme: &Theme,
     layout: UiLayout,
-) -> Vec<ScreenLine> {
+) -> Vec<String> {
     let (name, args, status) = match &item.content {
         LiveContent::ToolComplete {
             name, args, status, ..
         } => (name.as_str(), args.as_str(), *status),
         _ => ("?", "", ToolStatus::Ok),
     };
-    let chevron = if expanded { "▾" } else { "▸" };
     let core = match layout {
         UiLayout::Classic => format!("{name}({args})"),
         UiLayout::Hybrid => format!("{name}: {args}"),
@@ -190,17 +150,10 @@ fn render_tool(
         ToolStatus::Ok => (theme.tool_result, "✓"),
         ToolStatus::Err => (theme.error, "✗"),
     };
-    // Chevron trails on the right, mirroring the CSS collapsible caret.
-    let summary = format!("{marker} ⚙ {core} {chevron}");
-    let mut lines = vec![ScreenLine::tool(
-        themed_wrapped(&summary, width, color).join("\r\n"),
-        item.id,
-    )];
-    if expanded && !output.is_empty() {
-        let body = themed_wrapped(output, width, color);
-        for line in body {
-            lines.push(ScreenLine::tool(line, item.id));
-        }
+    let summary = format!("{marker} ⚙ {core}");
+    let mut lines = themed_wrapped(&summary, width, color);
+    if !output.is_empty() {
+        lines.extend(themed_wrapped(output, width, color));
     }
     lines
 }
@@ -235,9 +188,9 @@ pub fn render_item(
         LiveContent::Reasoning(text) => themed_wrapped(text, width, theme.reasoning),
         LiveContent::ToolRunning { name, args } => {
             let label = match layout {
-                UiLayout::Classic => format!("◌ ⚙  {name}({args}) ▸"),
-                UiLayout::Hybrid => format!("◌ ⚙ {name}: {args} ▸"),
-                UiLayout::Zen => format!("{name} {args} ▸"),
+                UiLayout::Classic => format!("◌ ⚙  {name}({args})"),
+                UiLayout::Hybrid => format!("◌ ⚙ {name}: {args}"),
+                UiLayout::Zen => format!("{name} {args}"),
             };
             themed_wrapped(&label, width, theme.tool_call)
         }
@@ -332,12 +285,24 @@ pub fn strip_ansi(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{layout, render_item, strip_ansi, wrap_text, ScreenLine};
+    use super::{layout, render_item, render_tool, strip_ansi, wrap_text};
     use crate::theme::Theme;
-    use crate::ui::model::{LiveContent, Mode, Screen, UiLayout};
+    use crate::ui::model::{CementedItem, LiveContent, Mode, Screen, UiLayout};
     use termimad::MadSkin;
     use unicode_width::UnicodeWidthStr;
     use pluto_engine::agent::ToolStatus;
+
+    fn tool_item(id: u64, status: ToolStatus) -> CementedItem {
+        CementedItem {
+            id,
+            content: LiveContent::ToolComplete {
+                name: "bash".to_string(),
+                args: "ls".to_string(),
+                output: "chunk\ncontent".to_string(),
+                status,
+            },
+        }
+    }
 
     #[test]
     fn wraps_wide_characters_by_display_width() {
@@ -347,55 +312,25 @@ mod tests {
     }
 
     #[test]
-    fn layout_bottom_anchors_lines_to_term_height() {
+    fn layout_height_matches_live_region() {
         let mut screen = Screen::new();
+        screen.on_text_chunk("one two three".to_string());
         screen.input = "x".to_string();
-        let frame = layout(&screen, 40, 8, &MadSkin::default(), &Theme::dark());
-        // Footer (input box + status) stays pinned; total lines never exceed
-        // the terminal height.
-        assert!(frame.lines.len() <= 8);
-        assert!(frame.lines.last().is_some());
+        let frame = layout(&screen, 40, 20, &MadSkin::default(), &Theme::dark());
+
+        assert_eq!(frame.height, frame.rows.len() + frame.input.len() + frame.status.len());
         assert!(!frame.cement_live);
     }
 
     #[test]
-    fn scroll_reveals_older_transcript_while_footer_stays_pinned() {
+    fn cement_rows_are_tagged_with_ids() {
         let mut screen = Screen::new();
-        // One transaction: an echo (cemented) + an answer fragment.
-        screen.cemented.push(crate::ui::model::CementedItem {
-            id: 1,
-            content: LiveContent::Echo("q1".to_string()),
+        screen.cemented.push(CementedItem {
+            id: 7,
+            content: LiveContent::Echo("hi".to_string()),
         });
-        // A moderately long answer that wraps to a couple lines, so the body
-        // slightly overflows the small scroll window and scrolling back
-        // reveals the older echo.
-        screen.cemented.push(crate::ui::model::CementedItem {
-            id: 2,
-            content: LiveContent::Reasoning(
-                "one two three four five six".to_string(),
-            ),
-        });
-        screen.input = "x".to_string();
-        let at_bottom = layout(&screen, 60, 5, &MadSkin::default(), &Theme::dark());
-        let bottom_text: String = at_bottom.lines.iter().map(|l| strip_ansi(&l.text)).collect();
-        assert!(bottom_text.contains("[build]"), "footer: {bottom_text}");
-
-        // Scroll all the way back; the older echo must appear while the footer
-        // (input box + status) stays pinned to the bottom window.
-        screen.scroll_up();
-        screen.scroll_up();
-        screen.scroll_up();
-        let scrolled = layout(&screen, 60, 5, &MadSkin::default(), &Theme::dark());
-        let last_scrolled: String = scrolled
-            .lines
-            .iter()
-            .map(|l| strip_ansi(&l.text))
-            .collect();
-        assert!(
-            last_scrolled.contains("[build]"),
-            "footer must stay pinned, got: {last_scrolled}"
-        );
-        assert!(last_scrolled.contains("q1"), "older transcript not revealed: {last_scrolled}");
+        let frame = layout(&screen, 40, 20, &MadSkin::default(), &Theme::dark());
+        assert!(frame.cement.iter().any(|row| row.id == 7));
     }
 
     #[test]
@@ -404,7 +339,7 @@ mod tests {
         screen.on_usage(100, 42);
         screen.input = "x".to_string();
         let frame = layout(&screen, 80, 20, &MadSkin::default(), &Theme::dark());
-        let status = strip_ansi(&frame.lines.last().unwrap().text);
+        let status = strip_ansi(&frame.status.last().unwrap());
         assert!(status.contains("[build]"), "status: {status}");
         assert!(status.contains("classic"), "status: {status}");
         assert!(status.contains("ctx 100/200000"), "status: {status}");
@@ -469,35 +404,25 @@ mod tests {
     }
 
     #[test]
-    fn screenline_default_has_no_tool_tag() {
-        assert_eq!(ScreenLine::plain("x".into()).tool, None);
-    }
-
-    #[test]
     fn tool_summary_shows_status_marker() {
-        use crate::ui::model::CementedItem;
-        let skin = MadSkin::default();
         let theme = Theme::dark();
-        let make = |status: ToolStatus| {
-            let item = CementedItem {
-                id: 1,
-                content: LiveContent::ToolComplete {
-                    name: "bash".to_string(),
-                    args: "ls".to_string(),
-                    output: "out".to_string(),
-                    status,
-                },
+        let mk = |item: &CementedItem| {
+            let output = match &item.content {
+                LiveContent::ToolComplete { output, .. } => output.as_str(),
+                _ => "",
             };
-            super::render_cemented_item(
-                &item, false, 40, 0, &skin, &theme, UiLayout::Classic,
-            )
+            render_tool(item, output, 40, &theme, UiLayout::Classic)
         };
+        let ok = mk(&tool_item(1, ToolStatus::Ok));
+        let err = mk(&tool_item(2, ToolStatus::Err));
 
-        let ok_row = &make(ToolStatus::Ok)[0];
-        assert!(strip_ansi(&ok_row.text).contains("✓"), "{ok_row:?}");
-        let err_row = &make(ToolStatus::Err)[0];
-        assert!(strip_ansi(&err_row.text).contains("✗"), "{err_row:?}");
-        // Collapsed: only the summary line, no body.
-        assert_eq!(make(ToolStatus::Ok).len(), 1);
+        let ok_first = strip_ansi(&ok[0]);
+        let err_first = strip_ansi(&err[0]);
+        assert!(ok_first.contains("✓"), "ok: {ok_first}");
+        assert!(err_first.contains("✗"), "err: {err_first}");
+        assert!(ok_first.contains("bash"), "ok summary: {ok_first}");
+        // Text-only: the output body lines are included, not hidden by a
+        // collapsible expander.
+        assert!(ok.iter().any(|line| strip_ansi(line).contains("chunk")));
     }
 }

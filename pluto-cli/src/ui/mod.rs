@@ -6,7 +6,7 @@ use std::io::Result;
 
 use term::{StdoutSink, TermSink, repaint};
 use termimad::MadSkin;
-use view::{Frame, HitMap, layout};
+use view::{Frame, layout};
 
 use crate::theme::Theme;
 
@@ -15,10 +15,8 @@ pub struct Renderer<S: TermSink> {
     theme: Theme,
     skin: MadSkin,
     previous: Frame,
-    hits: HitMap,
-    /// True until the first frame has been drawn; the first repaint clears the
-    /// screen so the app owns the full alternate-buffer viewport.
-    first: bool,
+    /// Watermark of the last cement row already emitted into scrollback.
+    emitted_cement: u64,
 }
 
 impl Renderer<StdoutSink> {
@@ -34,20 +32,13 @@ impl<S: TermSink> Renderer<S> {
             theme,
             skin: MadSkin::default(),
             previous: Frame::default(),
-            hits: HitMap::new(),
-            first: true,
+            emitted_cement: 0,
         }
     }
 
     #[cfg(test)]
     pub fn into_sink(self) -> S {
         self.sink
-    }
-
-    /// If a tool call is rendered on the given terminal row, return its cement
-    /// id. Rows are absolute (0-based from the top of the viewport).
-    pub fn hit_at(&self, row: u16) -> Option<u64> {
-        self.hits.get(&row).copied()
     }
 
     pub fn draw(
@@ -62,14 +53,13 @@ impl<S: TermSink> Renderer<S> {
             next = layout(screen, width, terminal_height, &self.skin, &self.theme);
         }
 
-        let (ops, hits) = repaint(&self.previous, &next, self.first);
+        let (ops, emitted_cement) = repaint(&self.previous, &next, self.emitted_cement);
         for op in &ops {
             self.sink.exec(op)?;
         }
         self.sink.flush()?;
         self.previous = next;
-        self.hits = hits;
-        self.first = false;
+        self.emitted_cement = emitted_cement;
         Ok(())
     }
 }
@@ -102,11 +92,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_rows_are_hittable_and_toggle_expands_body() {
+    fn tool_output_scrolls_into_the_transcript() {
         let terminal = VirtualTerminal::new(40, 20);
         let mut renderer = Renderer::with_sink(terminal, Theme::dark());
         let mut screen = Screen::new();
 
+        // A completed tool call is cemented and becomes part of the scrollback
+        // transcript (text-only, no expander).
         screen.on_event(AgentEvent::ToolStarted {
             id: "t1".to_string(),
             name: "bash".to_string(),
@@ -120,34 +112,10 @@ mod tests {
         });
         renderer.draw(&mut screen, 40, 20).unwrap();
 
-        // Find the tool's row via the hit map, then toggle it and re-draw.
-        let tool_row = (0..20u16).find(|row| renderer.hit_at(*row) == Some(1)).expect("tool row");
-        let before = renderer.hit_at(tool_row);
-        assert_eq!(before, Some(1));
-
-        screen.toggle_tool(before.unwrap());
-        renderer.draw(&mut screen, 40, 20).unwrap();
-
-        let terminal = renderer.into_sink();
-        let visible = terminal.visible_lines();
-        assert!(visible.iter().any(|line| line.contains("file1")), "expanded body");
-        assert!(visible.iter().any(|line| line.contains("file2")), "expanded body");
-    }
-
-    #[test]
-    fn renderer_clears_and_top_anchors_the_full_viewport() {
-        let terminal = VirtualTerminal::new(40, 8);
-        let mut renderer = Renderer::with_sink(terminal, Theme::dark());
-        let mut screen = Screen::new();
-        screen.input = "hello".to_string();
-        renderer.draw(&mut screen, 40, 8).unwrap();
-
-        // The first frame clears the whole screen and anchors at the top: the
-        // status line is the last rendered row near the bottom, and rows above
-        // it hold the input box prompt.
         let visible = renderer.into_sink().visible_lines();
-        assert!(visible.iter().any(|line| line.contains("> hello")));
-        assert!(visible.iter().any(|line| line.contains("[build]")));
+        let joined = visible.join("\n");
+        assert!(joined.contains("file1"), "tool output in transcript: {joined}");
+        assert!(joined.contains("file2"), "tool output in transcript: {joined}");
     }
 }
 
