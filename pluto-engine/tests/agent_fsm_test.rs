@@ -20,12 +20,10 @@ use futures::Stream;
 use tokio::sync::mpsc;
 
 use pluto_engine::agent::{
-    transition, Agent, AgentRunner, AgentEvent, AgentInput, AgentSpec, AgentState, LlmPhase,
-    ToolFilter,
+    Agent, AgentEvent, AgentInput, AgentRunner, AgentSpec, AgentState, LlmPhase, ToolFilter,
+    transition,
 };
-use pluto_engine::providers::{
-    LlmProvider, StreamEvent, ToolCall, ToolCallId, TokenUsage,
-};
+use pluto_engine::providers::{LlmProvider, StreamEvent, TokenUsage, ToolCall, ToolCallId};
 use pluto_engine::registry::Named;
 use pluto_engine::store::{HistoryStore, Message};
 use pluto_engine::tools::{ExecutionContext, Tool, ToolRegistry};
@@ -176,7 +174,12 @@ mod transition_idle {
     #[ignore]
     fn prompt_starts_turn() {
         let next = transition(AgentState::Idle, &AgentInput::Prompt("hi".into()));
-        assert_eq!(next, AgentState::AwaitingLlm { phase: LlmPhase::Connecting });
+        assert_eq!(
+            next,
+            AgentState::AwaitingLlm {
+                phase: LlmPhase::Connecting
+            }
+        );
     }
 
     #[test]
@@ -186,14 +189,24 @@ mod transition_idle {
             AgentInput::LlmCompleted { calls: vec![] },
             AgentInput::LlmFailed("err".into()),
             AgentInput::LlmCancelled,
-            AgentInput::ToolCompleted { id: "x".into(), result: "r".into() },
-            AgentInput::ToolFailed { id: "x".into(), error: "e".into() },
+            AgentInput::ToolCompleted {
+                id: "x".into(),
+                result: "r".into(),
+            },
+            AgentInput::ToolFailed {
+                id: "x".into(),
+                error: "e".into(),
+            },
             AgentInput::CancelRequested,
             AgentInput::StreamingStarted,
             AgentInput::ReasoningStarted,
         ] {
             let next = transition(AgentState::Idle, &input);
-            assert_eq!(next, AgentState::Idle, "Idle should be unchanged for {input:?}");
+            assert_eq!(
+                next,
+                AgentState::Idle,
+                "Idle should be unchanged for {input:?}"
+            );
         }
     }
 }
@@ -209,7 +222,11 @@ mod transition_awaiting_llm {
     #[ignore]
     fn streaming_started_sets_streaming_phase_from_any_phase() {
         // Includes the reason→assistant switch and the idempotent case.
-        for phase in [LlmPhase::Connecting, LlmPhase::Streaming, LlmPhase::Reasoning] {
+        for phase in [
+            LlmPhase::Connecting,
+            LlmPhase::Streaming,
+            LlmPhase::Reasoning,
+        ] {
             let next = transition(awaiting(phase), &AgentInput::StreamingStarted);
             assert_eq!(next, awaiting(LlmPhase::Streaming));
         }
@@ -219,7 +236,11 @@ mod transition_awaiting_llm {
     #[ignore]
     fn reasoning_started_sets_reasoning_phase_from_any_phase() {
         // Includes the assistant→reason interleave models sometimes produce.
-        for phase in [LlmPhase::Connecting, LlmPhase::Streaming, LlmPhase::Reasoning] {
+        for phase in [
+            LlmPhase::Connecting,
+            LlmPhase::Streaming,
+            LlmPhase::Reasoning,
+        ] {
             let next = transition(awaiting(phase), &AgentInput::ReasoningStarted);
             assert_eq!(next, awaiting(LlmPhase::Reasoning));
         }
@@ -248,7 +269,12 @@ mod transition_awaiting_llm {
             &AgentInput::LlmCompleted { calls },
         );
         let expected_pending = HashSet::from([ToolCallId::from("a")]);
-        assert_eq!(next, AgentState::ExecutingTools { pending: expected_pending });
+        assert_eq!(
+            next,
+            AgentState::ExecutingTools {
+                pending: expected_pending
+            }
+        );
     }
 
     #[test]
@@ -275,8 +301,14 @@ mod transition_awaiting_llm {
     fn orphan_tool_events_are_dropped_preserving_phase() {
         let state = awaiting(LlmPhase::Streaming);
         for input in [
-            AgentInput::ToolCompleted { id: "x".into(), result: "r".into() },
-            AgentInput::ToolFailed { id: "x".into(), error: "e".into() },
+            AgentInput::ToolCompleted {
+                id: "x".into(),
+                result: "r".into(),
+            },
+            AgentInput::ToolFailed {
+                id: "x".into(),
+                error: "e".into(),
+            },
         ] {
             let next = transition(state.clone(), &input);
             assert_eq!(next, state, "orphan event should be dropped for {input:?}");
@@ -312,56 +344,95 @@ mod transition_executing_tools {
     #[test]
     #[ignore]
     fn tool_completed_last_one_transitions_to_awaiting_llm() {
-        let state = AgentState::ExecutingTools { pending: pending(&["a"]) };
+        let state = AgentState::ExecutingTools {
+            pending: pending(&["a"]),
+        };
         let next = transition(
             state,
-            &AgentInput::ToolCompleted { id: "a".into(), result: "done".into() },
+            &AgentInput::ToolCompleted {
+                id: "a".into(),
+                result: "done".into(),
+            },
         );
-        assert_eq!(next, AgentState::AwaitingLlm { phase: LlmPhase::Connecting });
+        assert_eq!(
+            next,
+            AgentState::AwaitingLlm {
+                phase: LlmPhase::Connecting
+            }
+        );
     }
 
     #[test]
     #[ignore]
     fn tool_completed_not_last_stays_executing() {
-        let state = AgentState::ExecutingTools { pending: pending(&["a", "b"]) };
+        let state = AgentState::ExecutingTools {
+            pending: pending(&["a", "b"]),
+        };
         let next = transition(
             state,
-            &AgentInput::ToolCompleted { id: "a".into(), result: "done".into() },
+            &AgentInput::ToolCompleted {
+                id: "a".into(),
+                result: "done".into(),
+            },
         );
-        let expected = AgentState::ExecutingTools { pending: pending(&["b"]) };
+        let expected = AgentState::ExecutingTools {
+            pending: pending(&["b"]),
+        };
         assert_eq!(next, expected);
     }
 
     #[test]
     #[ignore]
     fn tool_failed_last_one_transitions_to_awaiting_llm() {
-        let state = AgentState::ExecutingTools { pending: pending(&["a"]) };
+        let state = AgentState::ExecutingTools {
+            pending: pending(&["a"]),
+        };
         let next = transition(
             state,
-            &AgentInput::ToolFailed { id: "a".into(), error: "boom".into() },
+            &AgentInput::ToolFailed {
+                id: "a".into(),
+                error: "boom".into(),
+            },
         );
-        assert_eq!(next, AgentState::AwaitingLlm { phase: LlmPhase::Connecting });
+        assert_eq!(
+            next,
+            AgentState::AwaitingLlm {
+                phase: LlmPhase::Connecting
+            }
+        );
     }
 
     #[test]
     #[ignore]
     fn tool_failed_not_last_stays_executing() {
-        let state = AgentState::ExecutingTools { pending: pending(&["a", "b"]) };
+        let state = AgentState::ExecutingTools {
+            pending: pending(&["a", "b"]),
+        };
         let next = transition(
             state,
-            &AgentInput::ToolFailed { id: "a".into(), error: "boom".into() },
+            &AgentInput::ToolFailed {
+                id: "a".into(),
+                error: "boom".into(),
+            },
         );
-        let expected = AgentState::ExecutingTools { pending: pending(&["b"]) };
+        let expected = AgentState::ExecutingTools {
+            pending: pending(&["b"]),
+        };
         assert_eq!(next, expected);
     }
 
     #[test]
     #[ignore]
     fn unknown_tool_id_is_dropped() {
-        let state = AgentState::ExecutingTools { pending: pending(&["a"]) };
+        let state = AgentState::ExecutingTools {
+            pending: pending(&["a"]),
+        };
         let next = transition(
             state.clone(),
-            &AgentInput::ToolCompleted { id: "unknown".into(), result: "r".into() },
+            &AgentInput::ToolCompleted {
+                id: "unknown".into(),
+                result: "r".into(),
+            },
         );
         assert_eq!(next, state); // unchanged — unknown ID not in pending
     }
@@ -369,7 +440,9 @@ mod transition_executing_tools {
     #[test]
     #[ignore]
     fn cancel_requested_clears_pending_and_returns_idle() {
-        let state = AgentState::ExecutingTools { pending: pending(&["a", "b"]) };
+        let state = AgentState::ExecutingTools {
+            pending: pending(&["a", "b"]),
+        };
         let next = transition(state, &AgentInput::CancelRequested);
         assert_eq!(next, AgentState::Idle);
     }
@@ -377,7 +450,9 @@ mod transition_executing_tools {
     #[test]
     #[ignore]
     fn prompt_is_dropped() {
-        let state = AgentState::ExecutingTools { pending: pending(&["a"]) };
+        let state = AgentState::ExecutingTools {
+            pending: pending(&["a"]),
+        };
         let next = transition(state.clone(), &AgentInput::Prompt("hi".into()));
         assert_eq!(next, state);
     }
@@ -385,7 +460,9 @@ mod transition_executing_tools {
     #[test]
     #[ignore]
     fn llm_events_are_dropped() {
-        let state = AgentState::ExecutingTools { pending: pending(&["a"]) };
+        let state = AgentState::ExecutingTools {
+            pending: pending(&["a"]),
+        };
         for input in [
             AgentInput::LlmCompleted { calls: vec![] },
             AgentInput::LlmFailed("err".into()),
@@ -394,7 +471,10 @@ mod transition_executing_tools {
             AgentInput::ReasoningStarted,
         ] {
             let next = transition(state.clone(), &input);
-            assert_eq!(next, state, "ExecutingTools should be unchanged for {input:?}");
+            assert_eq!(
+                next, state,
+                "ExecutingTools should be unchanged for {input:?}"
+            );
         }
     }
 }
@@ -409,7 +489,12 @@ mod transition_faulted {
             AgentState::Faulted("old error".into()),
             &AgentInput::Prompt("retry".into()),
         );
-        assert_eq!(next, AgentState::AwaitingLlm { phase: LlmPhase::Connecting });
+        assert_eq!(
+            next,
+            AgentState::AwaitingLlm {
+                phase: LlmPhase::Connecting
+            }
+        );
     }
 
     #[test]
@@ -432,8 +517,14 @@ mod transition_faulted {
             AgentInput::LlmCompleted { calls: vec![] },
             AgentInput::LlmFailed("late".into()),
             AgentInput::LlmCancelled,
-            AgentInput::ToolCompleted { id: "x".into(), result: "r".into() },
-            AgentInput::ToolFailed { id: "x".into(), error: "e".into() },
+            AgentInput::ToolCompleted {
+                id: "x".into(),
+                result: "r".into(),
+            },
+            AgentInput::ToolFailed {
+                id: "x".into(),
+                error: "e".into(),
+            },
             AgentInput::CancelRequested,
             AgentInput::StreamingStarted,
             AgentInput::ReasoningStarted,
@@ -546,7 +637,10 @@ system_prompt = "hi"
 tools = ["read_file", "bash"]
 "#;
         let spec: AgentSpec = toml::from_str(toml).unwrap();
-        assert_eq!(spec.tools, ToolFilter::Subset(vec!["read_file".into(), "bash".into()]));
+        assert_eq!(
+            spec.tools,
+            ToolFilter::Subset(vec!["read_file".into(), "bash".into()])
+        );
     }
 
     #[test]
@@ -584,7 +678,10 @@ tools = "maybe"
                 StreamEvent::TextChunk("hello".into()),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::EndTurn,
-                    usage: Some(TokenUsage { input_tokens: 10, output_tokens: 5 }),
+                    usage: Some(TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                    }),
                 },
             ],
         );
@@ -593,17 +690,17 @@ tools = "maybe"
 
         let runner_clone = Arc::clone(&runner);
         let sid = session_id.clone();
-        let loop_handle = tokio::spawn(async move {
-            runner_clone.run_loop(&sid, input_rx).await
-        });
+        let loop_handle = tokio::spawn(async move { runner_clone.run_loop(&sid, input_rx).await });
 
-        input_tx.send(AgentInput::Prompt("hi".into())).await.unwrap();
+        input_tx
+            .send(AgentInput::Prompt("hi".into()))
+            .await
+            .unwrap();
 
         // Drain events with a timeout.
         let mut events = vec![];
         while let Ok(Some(event)) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv())
-                .await
+            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
         {
             events.push(event.clone());
             if matches!(event, AgentEvent::TurnComplete) {
@@ -621,27 +718,30 @@ tools = "maybe"
     #[tokio::test]
     #[ignore]
     async fn cancel_during_awaiting_llm() {
-        let provider = MockProvider::new("mock", vec![
-            StreamEvent::TextChunk("partial".into()),
-            // No Done event — the stream will be cancelled.
-        ]);
+        let provider = MockProvider::new(
+            "mock",
+            vec![
+                StreamEvent::TextChunk("partial".into()),
+                // No Done event — the stream will be cancelled.
+            ],
+        );
         let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
         let session_id = "test-cancel".to_string();
 
         let runner_clone = Arc::clone(&runner);
         let sid = session_id.clone();
-        let loop_handle = tokio::spawn(async move {
-            runner_clone.run_loop(&sid, input_rx).await
-        });
+        let loop_handle = tokio::spawn(async move { runner_clone.run_loop(&sid, input_rx).await });
 
-        input_tx.send(AgentInput::Prompt("hi".into())).await.unwrap();
+        input_tx
+            .send(AgentInput::Prompt("hi".into()))
+            .await
+            .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         input_tx.send(AgentInput::CancelRequested).await.unwrap();
 
         let mut events = vec![];
         while let Ok(Some(event)) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv())
-                .await
+            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
         {
             events.push(event);
         }
@@ -656,24 +756,26 @@ tools = "maybe"
     #[tokio::test]
     #[ignore]
     async fn faulted_recovery() {
-        let provider = MockProvider::new("mock", vec![
-            StreamEvent::Error("network blip".into()),
-        ]);
+        let provider = MockProvider::new("mock", vec![StreamEvent::Error("network blip".into())]);
         let (runner, input_tx, input_rx, _event_rx) = build_mock_runner(provider, vec![]);
         let session_id = "test-faulted".to_string();
 
         let runner_clone = Arc::clone(&runner);
         let sid = session_id.clone();
-        let loop_handle = tokio::spawn(async move {
-            runner_clone.run_loop(&sid, input_rx).await
-        });
+        let loop_handle = tokio::spawn(async move { runner_clone.run_loop(&sid, input_rx).await });
 
         // First message triggers a stream error → Faulted.
-        input_tx.send(AgentInput::Prompt("hi".into())).await.unwrap();
+        input_tx
+            .send(AgentInput::Prompt("hi".into()))
+            .await
+            .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         // Second message should recover: Faulted + Prompt → AwaitingLlm.
-        input_tx.send(AgentInput::Prompt("retry".into())).await.unwrap();
+        input_tx
+            .send(AgentInput::Prompt("retry".into()))
+            .await
+            .unwrap();
 
         // TODO: assert state transitions to AwaitingLlm then Idle.
         // Requires run_loop to be implemented.
@@ -685,23 +787,22 @@ tools = "maybe"
     #[tokio::test]
     #[ignore]
     async fn unknown_tool_id_dropped() {
-        let (runner, input_tx, input_rx, _event_rx) = build_mock_runner(
-            MockProvider::new("mock", vec![]),
-            vec![],
-        );
+        let (runner, input_tx, input_rx, _event_rx) =
+            build_mock_runner(MockProvider::new("mock", vec![]), vec![]);
         let session_id = "test-unknown".to_string();
 
         let runner_clone = Arc::clone(&runner);
         let sid = session_id.clone();
-        let loop_handle = tokio::spawn(async move {
-            runner_clone.run_loop(&sid, input_rx).await
-        });
+        let loop_handle = tokio::spawn(async move { runner_clone.run_loop(&sid, input_rx).await });
 
         // Send a ToolCompleted for a tool that was never spawned.
-        input_tx.send(AgentInput::ToolCompleted {
-            id: "ghost".into(),
-            result: "should be dropped".into(),
-        }).await.unwrap();
+        input_tx
+            .send(AgentInput::ToolCompleted {
+                id: "ghost".into(),
+                result: "should be dropped".into(),
+            })
+            .await
+            .unwrap();
 
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 

@@ -1,5 +1,5 @@
-use std::path::PathBuf;
 use anyhow::Result;
+use std::path::PathBuf;
 
 pub struct ExecutionContext {
     pub workspace_root: PathBuf,
@@ -9,8 +9,7 @@ impl ExecutionContext {
     pub fn new(workspace_root: PathBuf) -> Self {
         // Canonicalize eagerly so the root itself is a clean absolute path.
         // If the path doesn't exist yet, fall back to the original.
-        let workspace_root = std::fs::canonicalize(&workspace_root)
-            .unwrap_or(workspace_root);
+        let workspace_root = std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
         Self { workspace_root }
     }
 
@@ -40,25 +39,27 @@ impl ExecutionContext {
                             candidate.display()
                         )
                     })?;
-                let canonical_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-                
-                if canonical_parent.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)) {
+                let canonical_parent =
+                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+
+                if canonical_parent.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                }) {
                     anyhow::bail!(
                         "Permission denied: '{}' contains unresolved relative components",
                         candidate.display()
                     );
                 }
 
-                canonical_parent.join(
-                    candidate
-                        .file_name()
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Permission denied: '{}' has no file name component",
-                                candidate.display()
-                            )
-                        })?,
-                )
+                canonical_parent.join(candidate.file_name().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Permission denied: '{}' has no file name component",
+                        candidate.display()
+                    )
+                })?)
             }
         };
 
@@ -80,9 +81,9 @@ impl ExecutionContext {
 mod tests {
     use super::*;
     use std::fs::{self, File};
-    use tempfile::TempDir;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
 
     fn setup_sandbox() -> (TempDir, ExecutionContext) {
         let temp_dir = TempDir::new().unwrap();

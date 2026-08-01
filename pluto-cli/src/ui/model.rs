@@ -167,6 +167,9 @@ impl Screen {
     }
 
     pub fn cancel(&mut self) {
+        // Deliberately discards live content without cementing: cancel is the
+        // user saying "never mind", unlike `on_error` where the partial work
+        // is preserved.
         self.live = LiveContent::Empty;
         self.busy = false;
     }
@@ -262,6 +265,11 @@ impl Screen {
     }
 
     pub fn on_error(&mut self, message: String) {
+        // Cement the partially-streamed content before replacing it with the
+        // error: the partial answer is preserved in the transcript, and the
+        // live region does not shrink mid-stream (which made the input box
+        // visibly jump up and back down).
+        self.cement_live();
         self.live = LiveContent::Error(message);
         self.busy = false;
     }

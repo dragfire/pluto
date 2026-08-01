@@ -1,22 +1,24 @@
 [agent]
 active_provider = "lmstudio"
 
-[providers.openrouter]
-# model = "meta-llama/llama-3.1-8b-instruct:free" # Set to a specific model ID or "auto" for best free model
-# model = "auto" # Set to a specific model ID or "auto" for best free model
-model="openrouter/free"
-
 [providers.google]
 model = "gemini-2.0-flash"
+
+[providers.lmstudio]
+api_key_env = "DUMMY_KEY"
+base_url = "http://localhost:1234/v1"
+model = "local-model"
+type = "openai"
+
+[providers.openrouter]
+model = "openrouter/free"
+
+[theme]
+name = "dark"
 
 [tools]
 enabled = ["read_file", "write_file", "bash", "list_dir"]
 
-[providers.lmstudio]
-type = "openai"
-api_key_env = "DUMMY_KEY"
-base_url = "http://localhost:1234/v1"
-model = "local-model"
-
-[theme]
-name = "dark" # options: "dark", "light"
+[ui]
+layout = "hybrid"
+mode = "build"

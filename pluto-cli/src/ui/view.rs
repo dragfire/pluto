@@ -216,20 +216,6 @@ fn render_cemented_item(
     render_item(&item.content, width, tick, skin, theme, layout)
 }
 
-/// Test-only accessor so property tests can derive the expected cemented text
-/// from the model without depending on internal layout plumbing.
-#[cfg(test)]
-pub(crate) fn render_cemented_item_pub(
-    item: &CementedItem,
-    width: u16,
-    tick: usize,
-    skin: &MadSkin,
-    theme: &Theme,
-    layout: UiLayout,
-) -> Vec<String> {
-    render_cemented_item(item, width, tick, skin, theme, layout)
-}
-
 /// Render a completed tool call as plain text (summary + output body) that
 /// scrolls into the terminal transcript, like Claude/Codex. No expand/collapse.
 fn render_tool(
@@ -648,5 +634,101 @@ mod tests {
             assert!(joined.contains("bash"), "{joined}");
             assert!(joined.contains("file1"), "{joined}");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Golden content snapshots (Step 4 of UI_TESTING_IMPROVEMENTS_PLAN.md).
+    // Review/update with `cargo insta review`; the committed `.snap` files are
+    // the byte-level contract for glyphs, padding, wrapping, and styling.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn golden_ansi_stripped_frames() {
+        let skin = MadSkin::default();
+        for ui_layout in [UiLayout::Classic, UiLayout::Hybrid, UiLayout::Zen] {
+            for width in [20u16, 40u16, 80u16] {
+                let mut screen = canonical_screen();
+                screen.layout = ui_layout;
+                let frame = layout(&screen, width, 40, &skin, &Theme::dark());
+                let text: Vec<String> = frame
+                    .lines
+                    .iter()
+                    // Tagged for reviewability; snapshot the plain text lines.
+                    .map(|l| strip_ansi(&l.text))
+                    .collect();
+                let name = format!("ansi_stripped-{ui_layout:?}-{width}");
+                insta::assert_snapshot!(name, text.join("\n"));
+            }
+        }
+    }
+
+    /// One unstripped snapshot per layout pins that styling (ANSI SGR) is
+    /// actually applied, not just the glyphs.
+    #[test]
+    fn golden_styled_single_layout() {
+        // crossterm 0.29 honors NO_COLOR; snapshots must be hermetic.
+        crossterm::style::force_color_output(true);
+        let skin = MadSkin::default();
+        for ui_layout in [UiLayout::Classic, UiLayout::Hybrid, UiLayout::Zen] {
+            let mut screen = canonical_screen();
+            screen.layout = ui_layout;
+            let frame = layout(&screen, 40, 40, &skin, &Theme::dark());
+            let text: Vec<String> = frame.lines.iter().map(|l| l.text.clone()).collect();
+            let name = format!("styled-{ui_layout:?}");
+            insta::assert_snapshot!(name, text.join("\n"));
+        }
+    }
+
+    /// Snapshot the raw `TermOp` stream (Debug format) across a canonical
+    /// session: empty → type → submit → text chunk → tool → turn complete.
+    /// Diffing this reviews the wire protocol the terminal actually receives.
+    #[test]
+    fn golden_raw_op_stream() {
+        // crossterm 0.29 honors NO_COLOR; snapshots must be hermetic.
+        crossterm::style::force_color_output(true);
+        use crate::ui::term::repaint;
+        use crate::ui::view as v;
+        use pluto_engine::agent::{AgentEvent, ToolStatus};
+
+        let (w, h) = (40u16, 12u16);
+        let skin = MadSkin::default();
+        let theme = Theme::dark();
+        let mut recorded: Vec<String> = Vec::new();
+        // Track the previous frame ourselves so repaint sees the real prev.
+        let mut prev = v::Frame::default();
+
+        let mut record = |screen: &Screen, prev: &mut v::Frame, label: &str| {
+            let next = layout(screen, w, h, &skin, &theme);
+            let (ops, _) = repaint(prev, &next, 0);
+            recorded.push(format!("--- {label} ---\n{ops:?}"));
+            *prev = next;
+        };
+
+        record(&Screen::new(), &mut prev, "empty");
+        let mut screen = Screen::new();
+        for c in "hello".chars() {
+            screen.push_char(c);
+        }
+        record(&screen, &mut prev, "typed");
+        screen.submit_input();
+        record(&screen, &mut prev, "submitted");
+        screen.on_event(AgentEvent::TextChunk("answer text".to_string()));
+        record(&screen, &mut prev, "text-chunk");
+        screen.on_event(AgentEvent::ToolStarted {
+            id: "t1".into(),
+            name: "bash".into(),
+            args: "ls".into(),
+        });
+        screen.on_event(AgentEvent::ToolResult {
+            id: "t1".into(),
+            name: "bash".into(),
+            output: "file1\nfile2".into(),
+            status: ToolStatus::Ok,
+        });
+        record(&screen, &mut prev, "tool");
+        screen.on_event(AgentEvent::TurnComplete);
+        record(&screen, &mut prev, "turn-complete");
+
+        insta::assert_snapshot!(recorded.join("\n"));
     }
 }

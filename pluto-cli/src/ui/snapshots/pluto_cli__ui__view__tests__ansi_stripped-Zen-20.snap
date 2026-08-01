@@ -1,0 +1,15 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+summarize
+bold and code table
+✓ ⚙ bash ls
+file1
+file2
+╭──────────────────╮
+│ > 界cmd          │
+╰──────────────────╯
+[build] zen  ctx 
+0/200000  in 0  out 
+0

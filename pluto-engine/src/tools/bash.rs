@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -37,7 +37,10 @@ impl Tool for BashTool {
         let dangerous_commands = ["sudo ", "su ", "mkfs", "passwd", "rm -rf /", "chown -R"];
         for bad_cmd in dangerous_commands.iter() {
             if args.command.contains(bad_cmd) {
-                return Err(anyhow::anyhow!("Security Error: Command containing '{}' is blacklisted.", bad_cmd));
+                return Err(anyhow::anyhow!(
+                    "Security Error: Command containing '{}' is blacklisted.",
+                    bad_cmd
+                ));
             }
         }
 

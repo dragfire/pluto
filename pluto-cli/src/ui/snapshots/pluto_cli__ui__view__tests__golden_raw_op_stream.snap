@@ -1,0 +1,16 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "recorded.join(\"\\n\")"
+---
+--- empty ---
+[HideCursor, MoveToColumn(0), ClearFromCursorDown, Write("\u{1b}[38;5;14m╭──────────────────────────────────────╮\u{1b}[39m\r\n\u{1b}[38;5;14m│ >                                    │\u{1b}[39m\r\n\u{1b}[38;5;14m╰──────────────────────────────────────╯\u{1b}[39m\r\n\u{1b}[38;5;8m[build] classic  ctx 0/200000  in 0  \u{1b}[39m\r\n\u{1b}[38;5;8mout 0\u{1b}[39m"), MoveUp(3), MoveToColumn(4), ShowCursor]
+--- typed ---
+[HideCursor, MoveToColumn(0), MoveUp(1), ClearFromCursorDown, Write("\u{1b}[38;5;14m╭──────────────────────────────────────╮\u{1b}[39m\r\n\u{1b}[38;5;14m│ > hello                              │\u{1b}[39m\r\n\u{1b}[38;5;14m╰──────────────────────────────────────╯\u{1b}[39m\r\n\u{1b}[38;5;8m[build] classic  ctx 0/200000  in 0  \u{1b}[39m\r\n\u{1b}[38;5;8mout 0\u{1b}[39m"), MoveUp(3), MoveToColumn(9), ShowCursor]
+--- submitted ---
+[HideCursor, MoveToColumn(0), MoveUp(1), ClearFromCursorDown, Write("\u{1b}[38;5;14m> hello\u{1b}[39m\r\n\u{1b}[38;5;15m⠋ Thinking...\u{1b}[39m\r\n\u{1b}[38;5;14m╭──────────────────────────────────────╮\u{1b}[39m\r\n\u{1b}[38;5;14m│ >                                    │\u{1b}[39m\r\n\u{1b}[38;5;14m╰──────────────────────────────────────╯\u{1b}[39m\r\n\u{1b}[38;5;8m[build] classic  ctx 0/200000  in 0  \u{1b}[39m\r\n\u{1b}[38;5;8mout 0\u{1b}[39m"), MoveUp(3), MoveToColumn(4), ShowCursor]
+--- text-chunk ---
+[HideCursor, MoveToColumn(0), MoveUp(2), ClearFromCursorDown, Write("\u{1b}[38;5;14m> hello\u{1b}[39m\r\nanswer text\r\n\u{1b}[38;5;14m╭──────────────────────────────────────╮\u{1b}[39m\r\n\u{1b}[38;5;14m│ >                                    │\u{1b}[39m\r\n\u{1b}[38;5;14m╰──────────────────────────────────────╯\u{1b}[39m\r\n\u{1b}[38;5;8m[build] classic  ctx 0/200000  in 0  \u{1b}[39m\r\n\u{1b}[38;5;8mout 0\u{1b}[39m"), MoveUp(3), MoveToColumn(4), ShowCursor]
+--- tool ---
+[HideCursor, MoveToColumn(0), MoveUp(2), ClearFromCursorDown, Write("\u{1b}[38;5;14m> hello\u{1b}[39m\r\nanswer text\r\n\u{1b}[38;5;10m✓ ⚙ bash(ls)\u{1b}[39m\r\n\u{1b}[38;5;10mfile1\u{1b}[39m\r\n\u{1b}[38;5;10mfile2\u{1b}[39m\r\n\u{1b}[38;5;15m⠋ Thinking...\u{1b}[39m\r\n\u{1b}[38;5;14m╭──────────────────────────────────────╮\u{1b}[39m\r\n\u{1b}[38;5;14m│ >                                    │\u{1b}[39m\r\n\u{1b}[38;5;14m╰──────────────────────────────────────╯\u{1b}[39m\r\n\u{1b}[38;5;8m[build] classic  ctx 0/200000  in 0  \u{1b}[39m\r\n\u{1b}[38;5;8mout 0\u{1b}[39m"), MoveUp(3), MoveToColumn(4), ShowCursor]
+--- turn-complete ---
+[HideCursor, MoveToColumn(0), MoveUp(2), ClearFromCursorDown, Write("\u{1b}[38;5;14m> hello\u{1b}[39m\r\nanswer text\r\n\u{1b}[38;5;10m✓ ⚙ bash(ls)\u{1b}[39m\r\n\u{1b}[38;5;10mfile1\u{1b}[39m\r\n\u{1b}[38;5;10mfile2\u{1b}[39m\r\n\u{1b}[38;5;14m╭──────────────────────────────────────╮\u{1b}[39m\r\n\u{1b}[38;5;14m│ >                                    │\u{1b}[39m\r\n\u{1b}[38;5;14m╰──────────────────────────────────────╯\u{1b}[39m\r\n\u{1b}[38;5;8m[build] classic  ctx 0/200000  in 0  \u{1b}[39m\r\n\u{1b}[38;5;8mout 0\u{1b}[39m"), MoveUp(3), MoveToColumn(4), ShowCursor]

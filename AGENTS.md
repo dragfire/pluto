@@ -28,3 +28,11 @@
 - Be direct and neutral. No flattery. No "Great question!".
 - Be concise. No preamble or padding.
 - Tables for comparisons, ASCII for architecture, code blocks for scaffolding.
+
+## Test gate (pluto-cli UI)
+- UI invariants (proptest) + goldens are under `pluto-cli/src/ui/`. Green before merge:
+  `cargo test -p pluto-cli`
+- Full proptest sweep (CI-equivalent, no CI configured): `PROPTEST_CASES=1024 cargo test -p pluto-cli`
+- Goldens: review/update with `cargo insta review` (committed `.snap` files under `pluto-cli/src/ui/snapshots/`).
+- `cargo clippy -p pluto-cli --all-targets -- -D warnings` and `cargo fmt --check` should be clean.
+- New failing proptest cases that shrink to a named scenario should get a named unit test in `ui::regression_seeds` documenting the bug, not just a `cc ...` regression seed.

@@ -447,7 +447,10 @@ impl<H: HistoryStore> AgentRunner<H> {
         session_id: &str,
         mut input_rx: mpsc::Receiver<AgentInput>,
     ) -> Result<()> {
-        tracing::info!("--- BOOTING THE AGENT ACTOR LOOP ({}) ---", self.spec.name());
+        tracing::info!(
+            "--- BOOTING THE AGENT ACTOR LOOP ({}) ---",
+            self.spec.name()
+        );
 
         let max_turns = self.spec.max_turns();
         let turns = 0usize;

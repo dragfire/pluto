@@ -783,3 +783,111 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod jump_regression {
+    //! Regression test for the mid-stream "input box jumps" bug: `on_error`
+    //! used to discard the partially-streamed live content instead of
+    //! cementing it, so the live region shrank and the input box visibly
+    //! jumped up, then back down on the next turn.
+
+    use super::{ALL_FIXTURES, FIXTURES_DIR, FixtureAction, load_fixture};
+    use crate::theme::Theme;
+    use crate::ui::Renderer;
+    use crate::ui::model::Screen;
+    use crate::ui::term::VirtualTerminal;
+    use std::path::Path;
+
+    /// Across every bundled fixture, the input box must never move UP while a
+    /// turn is streaming: the live region only grows (or its content is
+    /// cemented into scrollback, which keeps the box pinned). Moves between
+    /// turns (a fresh prompt after `TurnComplete`/`Error`) are exempt.
+    #[test]
+    fn input_box_never_jumps_up_mid_turn() {
+        let (w, h) = (80u16, 24u16);
+        for file in ALL_FIXTURES {
+            let fixture = load_fixture(&Path::new(FIXTURES_DIR).join(file)).unwrap();
+            let mut renderer = Renderer::with_sink(VirtualTerminal::new(w, h), Theme::dark());
+            let mut screen = Screen::new();
+            let mut prev_row: Option<usize> = None;
+            let mut turn_open = false;
+            for line in &fixture {
+                // Whether the turn is open *before* this line is applied; the
+                // check below must cover the closing event itself (TurnComplete
+                // / Error) since that draw is exactly where the regression
+                // happened.
+                let was_open = turn_open;
+                let mut closes = false;
+                match &line.action {
+                    FixtureAction::Prompt { text } => {
+                        screen.input = text.clone();
+                        screen.submit_input();
+                        turn_open = true;
+                    }
+                    other => {
+                        if let Some(event) = other.agent_event() {
+                            closes = matches!(
+                                event,
+                                pluto_engine::agent::AgentEvent::TurnComplete
+                                    | pluto_engine::agent::AgentEvent::Error(_)
+                            );
+                            screen.on_event(event);
+                        }
+                    }
+                }
+                screen.tick();
+                renderer.draw(&mut screen, w, h).unwrap();
+                let row = renderer
+                    .sink()
+                    .visible_lines()
+                    .iter()
+                    .position(|l| l.trim_start().starts_with('\u{256d}'));
+                if was_open {
+                    if let (Some(p), Some(r)) = (prev_row, row) {
+                        assert!(
+                            r >= p,
+                            "{file}: input box jumped up {p} -> {r} after {:?}",
+                            line.action
+                        );
+                    }
+                }
+                if closes {
+                    turn_open = false;
+                }
+                prev_row = row;
+            }
+        }
+    }
+
+    /// An error mid-stream must not lose the partially-streamed answer: it is
+    /// cemented into the transcript before the error replaces the live region.
+    #[test]
+    fn error_mid_stream_preserves_partial_answer() {
+        use pluto_engine::agent::AgentEvent;
+        let (w, h) = (80u16, 24u16);
+        let mut renderer = Renderer::with_sink(VirtualTerminal::new(w, h), Theme::dark());
+        let mut screen = Screen::new();
+        screen.input = "q".to_string();
+        screen.submit_input();
+        screen.on_event(AgentEvent::TextChunk("partial answer".to_string()));
+        renderer.draw(&mut screen, w, h).unwrap();
+        screen.on_event(AgentEvent::Error("boom".to_string()));
+        renderer.draw(&mut screen, w, h).unwrap();
+
+        let transcript: String = renderer
+            .sink()
+            .scrollback_lines()
+            .into_iter()
+            .chain(renderer.sink().visible_lines())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            transcript.contains("partial answer"),
+            "partial answer lost on error:\n{transcript}"
+        );
+        assert!(
+            transcript.contains("boom"),
+            "error not shown:\n{transcript}"
+        );
+    }
+}

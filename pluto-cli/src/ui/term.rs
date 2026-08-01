@@ -153,6 +153,23 @@ pub struct VirtualTerminal {
     cursor_hidden: bool,
 }
 
+/// Readable text of one cell row. Matches real-terminal semantics: a
+/// double-width character occupies two cells, and the trailing (continuation)
+/// cell is part of that character — it is never emitted as its own blank. So
+/// we append the wide char once and skip its continuation cell.
+#[cfg(test)]
+fn row_to_text(row: &[char]) -> String {
+    let mut out = String::with_capacity(row.len());
+    let mut i = 0;
+    while i < row.len() {
+        let c = row[i];
+        let width = UnicodeWidthChar::width(c).unwrap_or(0);
+        out.push(c);
+        i += width.max(1);
+    }
+    out
+}
+
 #[cfg(test)]
 impl VirtualTerminal {
     pub fn new(width: u16, height: u16) -> Self {
@@ -169,14 +186,11 @@ impl VirtualTerminal {
     }
 
     pub fn visible_lines(&self) -> Vec<String> {
-        self.screen.iter().map(|row| row.iter().collect()).collect()
+        self.screen.iter().map(|row| row_to_text(row)).collect()
     }
 
     pub fn scrollback_lines(&self) -> Vec<String> {
-        self.scrollback
-            .iter()
-            .map(|row| row.iter().collect())
-            .collect()
+        self.scrollback.iter().map(|row| row_to_text(row)).collect()
     }
 
     /// (column, row) of the virtual cursor.
