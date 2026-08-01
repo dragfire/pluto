@@ -36,10 +36,12 @@ pub struct Frame {
     pub caret: Option<Caret>,
 }
 
-/// Terminal cursor position for the input caret.
+/// Terminal cursor position for the input caret, expressed as a row index
+/// within the live region (0 = top of the live region, i.e. the first row line)
+/// and an absolute column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caret {
-    pub rows_up: u16,
+    pub row: u16,
     pub col: u16,
 }
 
@@ -70,14 +72,15 @@ pub fn layout(
     let input = render_input_box(&screen.input, width, theme);
     let status = render_status(screen, width, theme).into_iter().collect::<Vec<_>>();
 
-    // Caret sits on the input box's content line: one row above its bottom
-    // border, and `status.len()` rows above the very last line (the status).
-    // Column accounts for the "│ > " prefix beside the typed text.
+    // Caret sits on the input box's content line (`│ > … │`), which is one row
+    // into the input block. Its row index within the live region is therefore
+    // rows.len() + 1 (0 = first row line). Column accounts for the "│ > " prefix
+    // beside the typed text.
     let cols = width.max(4) as usize;
     let caret_col = (4 + UnicodeWidthStr::width(screen.input.as_str())).min(cols)
         .min(cols.saturating_sub(1)) as u16;
     let caret = Caret {
-        rows_up: (status.len() + 1) as u16,
+        row: (rows.len() + 1) as u16,
         col: caret_col,
     };
 

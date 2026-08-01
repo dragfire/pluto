@@ -74,11 +74,10 @@ impl TermSink for StdoutSink {
 pub fn repaint(prev: &Frame, next: &Frame, emitted_cement: u64) -> (Vec<TermOp>, u64) {
     let mut ops = vec![TermOp::HideCursor, TermOp::MoveToColumn(0)];
 
-    // The previous frame left the cursor at its input caret (rows_up above the
-    // bottom of the live region). To rewind to the start of the live region we
-    // must move up by (height - 1 - caret.rows_up), not height - 1.
-    let caret_rows_up = prev.caret.map(|c| c.rows_up as usize).unwrap_or(0);
-    let rewind = prev.height().saturating_sub(1).saturating_sub(caret_rows_up) as u16;
+    // The previous frame left the cursor at its input caret. `Caret.row` is the
+    // caret's index from the top of the live region, so moving up that many
+    // brings us back to the top of the live region before we clear + redraw.
+    let rewind = prev.caret.map(|c| c.row).unwrap_or(prev.height() as u16);
     if rewind > 0 {
         ops.push(TermOp::MoveUp(rewind));
     }
@@ -107,10 +106,13 @@ pub fn repaint(prev: &Frame, next: &Frame, emitted_cement: u64) -> (Vec<TermOp>,
         ops.push(TermOp::Write(body));
     }
 
-    // Place the cursor at the input caret within the live region.
+    // Place the cursor at the input caret within the live region. After
+    // writing, the cursor is at the bottom (row `height - 1`); move up to the
+    // caret's row then across to its column.
     if let Some(caret) = next.caret {
-        if caret.rows_up > 0 {
-            ops.push(TermOp::MoveUp(caret.rows_up));
+        let rows_up_from_bottom = next.height().saturating_sub(1) - caret.row as usize;
+        if rows_up_from_bottom > 0 {
+            ops.push(TermOp::MoveUp(rows_up_from_bottom as u16));
         }
         ops.push(TermOp::MoveToColumn(caret.col));
     }
