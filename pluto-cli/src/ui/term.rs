@@ -101,6 +101,14 @@ pub fn repaint(prev: &Frame, next: &Frame, emitted_cement: u64) -> (Vec<TermOp>,
         body.push_str(last);
         ops.push(TermOp::Write(body));
     }
+
+    // Place the cursor at the input caret within the live region.
+    if let Some(caret) = next.caret {
+        if caret.rows_up > 0 {
+            ops.push(TermOp::MoveUp(caret.rows_up));
+        }
+        ops.push(TermOp::MoveToColumn(caret.col));
+    }
     ops.push(TermOp::ShowCursor);
 
     let emitted = next
@@ -147,6 +155,11 @@ impl VirtualTerminal {
             .iter()
             .map(|row| row.iter().collect())
             .collect()
+    }
+
+    /// (column, row) of the virtual cursor.
+    pub fn cursor(&self) -> (u16, u16) {
+        self.cursor
     }
 
     fn newline(&mut self) {

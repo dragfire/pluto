@@ -92,6 +92,22 @@ mod tests {
     }
 
     #[test]
+    fn cursor_lands_in_the_input_area() {
+        let terminal = VirtualTerminal::new(40, 8);
+        let mut renderer = Renderer::with_sink(terminal, Theme::dark());
+        let mut screen = Screen::new();
+        screen.input = "hi".to_string();
+        renderer.draw(&mut screen, 40, 8).unwrap();
+
+        let (col, row) = renderer.into_sink().cursor();
+        // The input box is the last element above the single status line. With
+        // a fresh screen the input content line sits one row above its bottom
+        // border, pointed into square (col should be after "│ > hi": 4+2=6).
+        assert_eq!(col, 6);
+        assert!(row <= 3, "cursor should start from the top, got row {row}");
+    }
+
+    #[test]
     fn tool_output_scrolls_into_the_transcript() {
         let terminal = VirtualTerminal::new(40, 20);
         let mut renderer = Renderer::with_sink(terminal, Theme::dark());

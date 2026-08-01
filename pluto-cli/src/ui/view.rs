@@ -31,6 +31,16 @@ pub struct Frame {
     /// Height of the redrawn live region (rows + input + status).
     pub height: usize,
     pub cement_live: bool,
+    /// Where to place the terminal cursor after drawing (the input caret).
+    /// `rows_up` counts from the bottom of the written body; `col` is absolute.
+    pub caret: Option<Caret>,
+}
+
+/// Terminal cursor position for the input caret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caret {
+    pub rows_up: u16,
+    pub col: u16,
 }
 
 impl Frame {
@@ -60,6 +70,17 @@ pub fn layout(
     let input = render_input_box(&screen.input, width, theme);
     let status = render_status(screen, width, theme).into_iter().collect::<Vec<_>>();
 
+    // Caret sits on the input box's content line: one row above its bottom
+    // border, and `status.len()` rows above the very last line (the status).
+    // Column accounts for the "│ > " prefix beside the typed text.
+    let cols = width.max(4) as usize;
+    let caret_col = (4 + UnicodeWidthStr::width(screen.input.as_str())).min(cols)
+        .min(cols.saturating_sub(1)) as u16;
+    let caret = Caret {
+        rows_up: (status.len() + 1) as u16,
+        col: caret_col,
+    };
+
     let height = rows.len() + input.len() + status.len();
     let term_height = term_height.max(1) as usize;
     // cement_live: when the uncommitted live region overflows the terminal, the
@@ -73,6 +94,7 @@ pub fn layout(
         status,
         height,
         cement_live,
+        caret: Some(caret),
     }
 }
 
