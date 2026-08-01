@@ -1,5 +1,6 @@
 pub(crate) mod app;
 pub(crate) mod config;
+pub(crate) mod control;
 pub(crate) mod mock;
 pub(crate) mod theme;
 pub(crate) mod ui;
@@ -30,7 +31,7 @@ use crate::theme::Theme;
 
 enum UiMsg {
     Agent(AgentEvent),
-    Mock(mock::PlaybackControl),
+    Command(control::UiCommand),
     Tick,
 }
 
@@ -182,11 +183,12 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     renderer.draw(&mut screen, width, height)?;
 
     let (ui_tx, mut ui_rx) = mpsc::channel::<UiMsg>(128);
-    let (control_tx, mut control_rx) = mpsc::channel::<mock::PlaybackControl>(16);
+    let (control_tx, mut control_rx) = mpsc::channel::<control::UiCommand>(16);
 
-    // Spawn the long-lived actor loop once at startup. Fixture playback uses
-    // the same runner APIs as the interactive mock; only its input source
-    // differs.
+    // Spawn the long-lived actor loop once at startup. The real engine's
+    // `run_loop` is spawned directly here; all mock modes collapse to a
+    // single `mock::spawn` seam. Fixture playback uses the same runner APIs
+    // as the interactive mock; only its input source differs.
     let _loop_task = match mock_mode {
         None => {
             drop(control_tx);
@@ -200,31 +202,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                 }
             })
         }
-        Some(mock::MockMode::BuiltIn) => {
-            drop(control_tx);
-            let runner_for_mock = Arc::clone(&runner);
-            tokio::spawn(async move {
-                mock::mock_engine(runner_for_mock, input_rx).await;
-            })
-        }
-        Some(mock::MockMode::Fixture(path)) => {
-            let runner_for_fixture = Arc::clone(&runner);
-            tokio::spawn(async move {
-                mock::fixture_engine(runner_for_fixture, path, input_rx, control_tx).await;
-            })
-        }
-        Some(mock::MockMode::Playback(path)) => {
-            let runner_for_playback = Arc::clone(&runner);
-            tokio::spawn(async move {
-                mock::playback_fixture(runner_for_playback, path, input_rx, control_tx).await;
-            })
-        }
-        Some(mock::MockMode::PlaybackAll) => {
-            let runner_for_all = Arc::clone(&runner);
-            tokio::spawn(async move {
-                mock::playback_all_fixtures(runner_for_all, input_rx, control_tx).await;
-            })
-        }
+        Some(mode) => mock::spawn(mode, Arc::clone(&runner), input_rx, control_tx),
     };
 
     let bridge_ui_tx = ui_tx.clone();
@@ -246,7 +224,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                             return;
                         }
                     }
-                    if bridge_ui_tx.send(UiMsg::Mock(control)).await.is_err() {
+                    if bridge_ui_tx.send(UiMsg::Command(control)).await.is_err() {
                         break;
                     }
                 }
@@ -323,7 +301,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                             screen.on_event(event);
                             needs_draw = true;
                         }
-                        UiMsg::Mock(mock::PlaybackControl::Prompt(input)) => {
+                        UiMsg::Command(control::UiCommand::Prompt(input)) => {
                             screen.input = input.clone();
                             screen.submit_input();
                             db.save_message(
@@ -336,11 +314,11 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                             ).await?;
                             needs_draw = true;
                         }
-                        UiMsg::Mock(mock::PlaybackControl::Cancel) => {
+                        UiMsg::Command(control::UiCommand::Cancel) => {
                             screen.cancel();
                             needs_draw = true;
                         }
-                        UiMsg::Mock(mock::PlaybackControl::Quit) => {
+                        UiMsg::Command(control::UiCommand::Quit) => {
                             app.should_quit = true;
                         }
                         UiMsg::Tick => {

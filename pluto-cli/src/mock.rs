@@ -27,6 +27,8 @@ use pluto_engine::store::HistoryStore;
 
 use std::sync::Arc;
 
+use crate::control::UiCommand;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MockMode {
     BuiltIn,
@@ -80,13 +82,6 @@ pub fn parse_mode(args: &[String]) -> Result<Option<MockMode>> {
     }
 
     Ok(mode)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlaybackControl {
-    Prompt(String),
-    Cancel,
-    Quit,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -277,8 +272,8 @@ fn segments(fixture: &[FixtureLine]) -> Vec<FixtureSegment> {
 }
 
 async fn send_control(
-    control_tx: &mpsc::Sender<PlaybackControl>,
-    control: PlaybackControl,
+    control_tx: &mpsc::Sender<UiCommand>,
+    control: UiCommand,
 ) -> bool {
     control_tx.send(control).await.is_ok()
 }
@@ -286,22 +281,22 @@ async fn send_control(
 async fn play_line<H: HistoryStore>(
     runner: &Arc<AgentRunner<H>>,
     line: &FixtureLine,
-    control_tx: &mpsc::Sender<PlaybackControl>,
+    control_tx: &mpsc::Sender<UiCommand>,
 ) -> bool {
     match &line.action {
         FixtureAction::Prompt { text } => {
             if runner.prompt(text.clone()).await.is_err() {
                 return false;
             }
-            send_control(control_tx, PlaybackControl::Prompt(text.clone())).await
+            send_control(control_tx, UiCommand::Prompt(text.clone())).await
         }
         FixtureAction::Cancel => {
             if runner.cancel().await.is_err() {
                 return false;
             }
-            send_control(control_tx, PlaybackControl::Cancel).await
+            send_control(control_tx, UiCommand::Cancel).await
         }
-        FixtureAction::Quit => send_control(control_tx, PlaybackControl::Quit).await,
+        FixtureAction::Quit => send_control(control_tx, UiCommand::Quit).await,
         action => match action.agent_event() {
             Some(event) => runner.emit(event).await.is_ok(),
             None => true,
@@ -317,7 +312,7 @@ async fn play_automated<H: HistoryStore>(
     runner: Arc<AgentRunner<H>>,
     fixture: Vec<FixtureLine>,
     input_rx: mpsc::Receiver<AgentInput>,
-    control_tx: mpsc::Sender<PlaybackControl>,
+    control_tx: mpsc::Sender<UiCommand>,
 ) {
     let _input_drain = tokio::spawn(drain_inputs(input_rx));
     let base_at_ms = fixture.first().map(|line| line.at_ms).unwrap_or(0);
@@ -334,20 +329,20 @@ async fn play_automated<H: HistoryStore>(
         }
     }
 
-    let _ = send_control(&control_tx, PlaybackControl::Quit).await;
+    let _ = send_control(&control_tx, UiCommand::Quit).await;
 }
 
 pub async fn playback_fixture<H: HistoryStore>(
     runner: Arc<AgentRunner<H>>,
     path: PathBuf,
     input_rx: mpsc::Receiver<AgentInput>,
-    control_tx: mpsc::Sender<PlaybackControl>,
+    control_tx: mpsc::Sender<UiCommand>,
 ) {
     match load_fixture(&path) {
         Ok(fixture) => play_automated(runner, fixture, input_rx, control_tx).await,
         Err(error) => {
             let _ = runner.emit(AgentEvent::Error(error.to_string())).await;
-            let _ = send_control(&control_tx, PlaybackControl::Quit).await;
+            let _ = send_control(&control_tx, UiCommand::Quit).await;
         }
     }
 }
@@ -358,7 +353,7 @@ pub async fn playback_fixture<H: HistoryStore>(
 pub async fn playback_all_fixtures<H: HistoryStore>(
     runner: Arc<AgentRunner<H>>,
     input_rx: mpsc::Receiver<AgentInput>,
-    control_tx: mpsc::Sender<PlaybackControl>,
+    control_tx: mpsc::Sender<UiCommand>,
 ) {
     match load_all_fixtures() {
         Ok(fixture) if !fixture.is_empty() => {
@@ -368,11 +363,11 @@ pub async fn playback_all_fixtures<H: HistoryStore>(
             let _ = runner
                 .emit(AgentEvent::Error("no bundled mock fixtures to play".to_string()))
                 .await;
-            let _ = send_control(&control_tx, PlaybackControl::Quit).await;
+            let _ = send_control(&control_tx, UiCommand::Quit).await;
         }
         Err(error) => {
             let _ = runner.emit(AgentEvent::Error(error.to_string())).await;
-            let _ = send_control(&control_tx, PlaybackControl::Quit).await;
+            let _ = send_control(&control_tx, UiCommand::Quit).await;
         }
     }
 }
@@ -381,7 +376,7 @@ async fn play_interactive_segment<H: HistoryStore>(
     runner: &Arc<AgentRunner<H>>,
     segment: &FixtureSegment,
     input_rx: &mut mpsc::Receiver<AgentInput>,
-    control_tx: &mpsc::Sender<PlaybackControl>,
+    control_tx: &mpsc::Sender<UiCommand>,
 ) -> bool {
     let started = tokio::time::Instant::now();
     for line in &segment.lines {
@@ -409,13 +404,13 @@ pub async fn fixture_engine<H: HistoryStore>(
     runner: Arc<AgentRunner<H>>,
     path: PathBuf,
     mut input_rx: mpsc::Receiver<AgentInput>,
-    control_tx: mpsc::Sender<PlaybackControl>,
+    control_tx: mpsc::Sender<UiCommand>,
 ) {
     let fixture = match load_fixture(&path) {
         Ok(fixture) => fixture,
         Err(error) => {
             let _ = runner.emit(AgentEvent::Error(error.to_string())).await;
-            let _ = send_control(&control_tx, PlaybackControl::Quit).await;
+            let _ = send_control(&control_tx, UiCommand::Quit).await;
             return;
         }
     };
@@ -580,6 +575,42 @@ pub async fn mock_engine<H: HistoryStore>(
             if runner.emit(event).await.is_err() {
                 return;
             }
+        }
+    }
+}
+
+/// Spawn the mock driver for a given mode as a background task. This is the
+/// single seam `run_app` uses — all mode knowledge (including which modes
+/// need the UI control channel) lives here rather than in `main.rs`.
+pub fn spawn<H: HistoryStore + 'static>(
+    mode: MockMode,
+    runner: Arc<AgentRunner<H>>,
+    input_rx: mpsc::Receiver<AgentInput>,
+    control_tx: mpsc::Sender<UiCommand>,
+) -> tokio::task::JoinHandle<()> {
+    match mode {
+        // Built-in cycling needs no UI control channel (it never drives
+        // prompt/cancel/quit), so drop the sender to keep the loop honest.
+        MockMode::BuiltIn => {
+            drop(control_tx);
+            tokio::spawn(async move {
+                mock_engine(runner, input_rx).await;
+            })
+        }
+        MockMode::Fixture(path) => {
+            tokio::spawn(async move {
+                fixture_engine(runner, path, input_rx, control_tx).await;
+            })
+        }
+        MockMode::Playback(path) => {
+            tokio::spawn(async move {
+                playback_fixture(runner, path, input_rx, control_tx).await;
+            })
+        }
+        MockMode::PlaybackAll => {
+            tokio::spawn(async move {
+                playback_all_fixtures(runner, input_rx, control_tx).await;
+            })
         }
     }
 }
