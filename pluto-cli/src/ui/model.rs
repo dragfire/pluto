@@ -1,4 +1,5 @@
 use pluto_engine::agent::AgentEvent;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveContent {
@@ -116,6 +117,8 @@ pub struct Screen {
     pub layout: UiLayout,
     pub context_limit: u32,
     pub tick: usize,
+    /// Cement ids of tool calls whose result body is expanded.
+    expanded_tools: HashSet<u64>,
     busy: bool,
     next_cement_id: u64,
 }
@@ -138,6 +141,7 @@ impl Screen {
             layout: UiLayout::Classic,
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
+            expanded_tools: HashSet::new(),
             busy: false,
             next_cement_id: 1,
         }
@@ -180,6 +184,18 @@ impl Screen {
 
     pub fn cycle_layout(&mut self) {
         self.layout = self.layout.cycle();
+    }
+
+    /// Whether the tool result for a given cement id is expanded.
+    pub fn is_tool_expanded(&self, id: u64) -> bool {
+        self.expanded_tools.contains(&id)
+    }
+
+    /// Toggle the expansion of a cemented tool result by its cement id.
+    pub fn toggle_tool(&mut self, id: u64) {
+        if !self.expanded_tools.remove(&id) {
+            self.expanded_tools.insert(id);
+        }
     }
 
     pub fn tick(&mut self) {
@@ -308,6 +324,16 @@ mod tests {
         assert_eq!(screen.mode, Mode::Plan);
         screen.toggle_mode();
         assert_eq!(screen.mode, Mode::Build);
+    }
+
+    #[test]
+    fn tool_expansion_toggles_by_id() {
+        let mut screen = Screen::new();
+        assert!(!screen.is_tool_expanded(7));
+        screen.toggle_tool(7);
+        assert!(screen.is_tool_expanded(7));
+        screen.toggle_tool(7);
+        assert!(!screen.is_tool_expanded(7));
     }
 
     #[test]

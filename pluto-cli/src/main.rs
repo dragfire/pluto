@@ -202,6 +202,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     apply_ui_config(&mut screen, cli_config);
 
     crossterm::terminal::enable_raw_mode()?;
+    crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
     let mut crossterm_events = crossterm::event::EventStream::new();
     let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
     renderer.draw(&mut screen, width, height)?;
@@ -327,6 +328,19 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                                 _ => {}
                             }
                         }
+                        crossterm::event::Event::Mouse(mouse_event)
+                            if mouse_event.kind == crossterm::event::MouseEventKind::Down(
+                                crossterm::event::MouseButton::Left,
+                            ) =>
+                        {
+                            // Viewport rows are 0-based from the terminal top;
+                            // crossterm row is 0-based too.
+                            let row = mouse_event.row;
+                            if let Some(tool_id) = renderer.hit_at(row) {
+                                screen.toggle_tool(tool_id);
+                                needs_draw = true;
+                            }
+                        }
                         crossterm::event::Event::Resize(_, _) => needs_draw = true,
                         _ => {}
                     }
@@ -381,6 +395,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     }
     .await;
 
+    crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
     crossterm::terminal::disable_raw_mode()?;
     result
 }

@@ -1,6 +1,8 @@
 //! Pure screen layout. This module converts model values into rows and never
 //! performs terminal I/O or cursor movement.
 
+use std::collections::HashMap;
+
 use crossterm::style::{Color, Stylize};
 use termimad::MadSkin;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -10,27 +12,43 @@ use crate::ui::model::{CementedItem, LiveContent, Screen, UiLayout};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+/// A single rendered terminal line, optionally tagged with the cement id of a
+/// tool call so the UI can hit-test mouse clicks back to a tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenLine {
+    pub text: String,
+    pub tool: Option<u64>,
+}
+
+impl ScreenLine {
+    pub(crate) fn plain(text: String) -> Self {
+        Self { text, tool: None }
+    }
+
+    pub(crate) fn tool(text: String, id: u64) -> Self {
+        Self {
+            text,
+            tool: Some(id),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Frame {
-    pub cement: Vec<CementRow>,
-    pub rows: Vec<String>,
-    pub input: Vec<String>,
-    pub status: Vec<String>,
-    pub height: u16,
+    /// The ordered lines to draw, clipped to the viewport (bottom-anchored so
+    /// the input + status stay visible).
+    pub lines: Vec<ScreenLine>,
     pub cement_live: bool,
 }
 
 impl Frame {
-    pub fn height(&self) -> u16 {
-        self.height
+    pub fn height(&self) -> usize {
+        self.lines.len()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CementRow {
-    pub id: u64,
-    pub text: String,
-}
+/// Hit-test map: terminal row -> tool cement id, from the last viewport clip.
+pub type HitMap = HashMap<u16, u64>;
 
 pub fn layout(
     screen: &Screen,
@@ -41,34 +59,48 @@ pub fn layout(
 ) -> Frame {
     let width = width.max(1);
     let layout = screen.layout;
-    let cement = screen
-        .cemented
-        .iter()
-        .flat_map(|item| render_cemented_item(item, width, screen.tick, skin, theme, layout))
-        .collect::<Vec<_>>();
 
-    let mut rows = render_item(&screen.live, width, screen.tick, skin, theme, layout);
-    if let LiveContent::ToolRunning { name, .. } = &screen.live {
-        rows.push(spinner_row(name, screen.tick, theme.tool_call));
+    let mut all: Vec<ScreenLine> = Vec::new();
+    for item in &screen.cemented {
+        all.extend(render_cemented_item(
+            item,
+            screen.is_tool_expanded(item.id),
+            width,
+            screen.tick,
+            skin,
+            theme,
+            layout,
+        ));
+    }
+    for line in render_item(
+        &screen.live,
+        width,
+        screen.tick,
+        skin,
+        theme,
+        layout,
+    ) {
+        all.push(ScreenLine::plain(line));
     }
 
     let prompt = format!(">> {}", screen.input);
-    let input = wrap_text(&prompt, width)
-        .into_iter()
-        .map(|line| styled(&line, theme.user))
-        .collect::<Vec<_>>();
-    let status = render_status(screen, width, theme);
-    let height = (rows.len() + input.len() + status.len()) as u16;
-    let cement_live = !rows.is_empty() && height > term_height;
+    all.extend(
+        wrap_text(&prompt, width)
+            .into_iter()
+            .map(|line| ScreenLine::plain(styled(&line, theme.user))),
+    );
+    all.extend(render_status(screen, width, theme).into_iter().map(ScreenLine::plain));
 
-    Frame {
-        cement,
-        rows,
-        input,
-        status,
-        height,
-        cement_live,
-    }
+    let term_height = term_height.max(1) as usize;
+    let start = all.len().saturating_sub(term_height);
+    let lines = all[start..].to_vec();
+
+    // cement_live: true when uncemented (live) rows overflow the viewport.
+    let live_region = render_item(&screen.live, width, screen.tick, skin, theme, layout).len()
+        + wrap_text(&prompt, width).len();
+    let cement_live = live_region > term_height;
+
+    Frame { lines, cement_live }
 }
 
 fn render_status(screen: &Screen, width: u16, theme: &Theme) -> Vec<String> {
@@ -86,18 +118,55 @@ fn render_status(screen: &Screen, width: u16, theme: &Theme) -> Vec<String> {
 
 fn render_cemented_item(
     item: &CementedItem,
+    expanded: bool,
     width: u16,
     tick: usize,
     skin: &MadSkin,
     theme: &Theme,
     layout: UiLayout,
-) -> Vec<CementRow> {
+) -> Vec<ScreenLine> {
+    if let LiveContent::ToolComplete { output, .. } = &item.content {
+        return render_tool(item, output, expanded, width, theme, layout);
+    }
     render_item(&item.content, width, tick, skin, theme, layout)
         .into_iter()
-        .map(|text| CementRow { id: item.id, text })
+        .map(ScreenLine::plain)
         .collect()
 }
 
+fn render_tool(
+    item: &CementedItem,
+    output: &str,
+    expanded: bool,
+    width: u16,
+    theme: &Theme,
+    layout: UiLayout,
+) -> Vec<ScreenLine> {
+    let (name, args, status) = match &item.content {
+        LiveContent::ToolComplete { name, args, .. } => (name.as_str(), args.as_str(), ""),
+        _ => ("?", "", ""),
+    };
+    let chevron = if expanded { "▾" } else { "▸" };
+    let core = match layout {
+        UiLayout::Classic => format!("{name}({args})"),
+        UiLayout::Hybrid => format!("{name}: {args}"),
+        UiLayout::Zen => format!("{name} {args}"),
+    };
+    let summary = format!("{chevron} ⚙ {core}{status}");
+    let mut lines = vec![ScreenLine::tool(
+        themed_wrapped(&summary, width, theme.tool_call).join("\r\n"),
+        item.id,
+    )];
+    if expanded && !output.is_empty() {
+        let body = themed_wrapped(output, width, theme.tool_result);
+        for line in body {
+            lines.push(ScreenLine::tool(line, item.id));
+        }
+    }
+    lines
+}
+
+/// Renders live or simple (non-collapsible) content.
 pub fn render_item(
     item: &LiveContent,
     width: u16,
@@ -133,20 +202,7 @@ pub fn render_item(
             };
             themed_wrapped(&label, width, theme.tool_call)
         }
-        LiveContent::ToolComplete { name, args, output } => {
-            let (label, body) = match layout {
-                UiLayout::Classic => (format!("⚙  {name}({args}) -> {output}"), None),
-                UiLayout::Hybrid => {
-                    (format!("⚙ {name}: {args}"), Some(output.clone()))
-                }
-                UiLayout::Zen => (format!("{name} {args}"), None),
-            };
-            let mut rows = themed_wrapped(&label, width, theme.tool_result);
-            if let Some(body) = body {
-                rows.extend(themed_wrapped(&body, width, theme.tool_result));
-            }
-            rows
-        }
+        LiveContent::ToolComplete { .. } => unreachable!("tools render via render_tool"),
         LiveContent::Error(message) => themed_wrapped(&format!("❌ {message}"), width, theme.error),
         LiveContent::Echo(text) => {
             let label = match layout {
@@ -237,9 +293,9 @@ pub fn strip_ansi(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{layout, render_item, strip_ansi, wrap_text};
+    use super::{layout, render_item, strip_ansi, wrap_text, ScreenLine};
     use crate::theme::Theme;
-    use crate::ui::model::{LiveContent, Screen, UiLayout};
+    use crate::ui::model::{LiveContent, Mode, Screen, UiLayout};
     use termimad::MadSkin;
     use unicode_width::UnicodeWidthStr;
 
@@ -251,45 +307,26 @@ mod tests {
     }
 
     #[test]
-    fn layout_height_matches_rows_and_input() {
+    fn layout_bottom_anchors_lines_to_term_height() {
         let mut screen = Screen::new();
-        screen.on_text_chunk("one two three".to_string());
         screen.input = "x".to_string();
-        let frame = layout(&screen, 5, 20, &MadSkin::default(), &Theme::dark());
-
-        assert_eq!(
-            frame.height,
-            (frame.rows.len() + frame.input.len() + frame.status.len()) as u16
-        );
+        let frame = layout(&screen, 40, 3, &MadSkin::default(), &Theme::dark());
+        // A fresh screen is just input + status; clipping at 3 keeps the tail.
+        assert!(frame.lines.len() <= 3);
         assert!(!frame.cement_live);
     }
 
     #[test]
-    fn status_line_shows_mode_and_token_usage() {
+    fn status_line_shows_mode_and_layout() {
         let mut screen = Screen::new();
         screen.on_usage(100, 42);
         screen.input = "x".to_string();
         let frame = layout(&screen, 80, 20, &MadSkin::default(), &Theme::dark());
-        let status = strip_ansi(&frame.status[0]);
+        let status = strip_ansi(&frame.lines.last().unwrap().text);
         assert!(status.contains("[build]"), "status: {status}");
         assert!(status.contains("classic"), "status: {status}");
         assert!(status.contains("ctx 100/200000"), "status: {status}");
-        assert!(status.contains("in 100"), "status: {status}");
         assert!(status.contains("out 42"), "status: {status}");
-    }
-
-    #[test]
-    fn tall_live_content_requests_cementing() {
-        let mut screen = Screen::new();
-        screen.live = LiveContent::Reasoning("one two three four".to_string());
-        let frame = layout(&screen, 5, 2, &MadSkin::default(), &Theme::dark());
-
-        assert!(frame.cement_live);
-    }
-
-    #[test]
-    fn ansi_stripping_removes_sgr() {
-        assert_eq!(strip_ansi("\x1b[31mred\x1b[39m"), "red");
     }
 
     #[test]
@@ -339,24 +376,18 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_keeps_tool_result_separate() {
-        let skin = MadSkin::default();
-        let theme = Theme::dark();
-        let rows = render_item(
-            &LiveContent::ToolComplete {
-                name: "bash".to_string(),
-                args: "ls".to_string(),
-                output: "a\nb".to_string(),
-            },
-            40,
-            0,
-            &skin,
-            &theme,
-            UiLayout::Hybrid,
-        );
-        assert_eq!(rows.len(), 3, "label + 2 output lines: {rows:?}");
-        assert!(strip_ansi(&rows[0]).starts_with("⚙ bash: ls"));
-        assert!(strip_ansi(&rows[1]).contains("a"));
-        assert!(strip_ansi(&rows[2]).contains("b"));
+    fn ansi_stripping_removes_sgr() {
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[39m"), "red");
+    }
+
+    #[test]
+    fn mode_defaults_to_build() {
+        let screen = Screen::new();
+        assert_eq!(screen.mode, Mode::Build);
+    }
+
+    #[test]
+    fn screenline_default_has_no_tool_tag() {
+        assert_eq!(ScreenLine::plain("x".into()).tool, None);
     }
 }

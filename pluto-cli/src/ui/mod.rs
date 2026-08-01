@@ -6,7 +6,7 @@ use std::io::Result;
 
 use term::{StdoutSink, TermSink, repaint};
 use termimad::MadSkin;
-use view::{Frame, layout};
+use view::{Frame, HitMap, layout};
 
 use crate::theme::Theme;
 
@@ -15,7 +15,7 @@ pub struct Renderer<S: TermSink> {
     theme: Theme,
     skin: MadSkin,
     previous: Frame,
-    emitted_cement: u64,
+    hits: HitMap,
 }
 
 impl Renderer<StdoutSink> {
@@ -31,13 +31,19 @@ impl<S: TermSink> Renderer<S> {
             theme,
             skin: MadSkin::default(),
             previous: Frame::default(),
-            emitted_cement: 0,
+            hits: HitMap::new(),
         }
     }
 
     #[cfg(test)]
     pub fn into_sink(self) -> S {
         self.sink
+    }
+
+    /// If a tool call is rendered on the given terminal row, return its cement
+    /// id. Rows are 0-based from the top of the terminal viewport.
+    pub fn hit_at(&self, row: u16) -> Option<u64> {
+        self.hits.get(&row).copied()
     }
 
     pub fn draw(
@@ -52,13 +58,13 @@ impl<S: TermSink> Renderer<S> {
             next = layout(screen, width, terminal_height, &self.skin, &self.theme);
         }
 
-        let (ops, emitted_cement) = repaint(&self.previous, &next, self.emitted_cement);
+        let (ops, hits) = repaint(&self.previous, &next);
         for op in &ops {
             self.sink.exec(op)?;
         }
         self.sink.flush()?;
         self.previous = next;
-        self.emitted_cement = emitted_cement;
+        self.hits = hits;
         Ok(())
     }
 }
@@ -87,6 +93,38 @@ mod tests {
         let visible = terminal.visible_lines();
         assert!(visible.iter().any(|line| line.starts_with(">> hello")));
         assert!(visible.iter().any(|line| line.starts_with("answer")));
-        assert!(visible.iter().any(|line| line.starts_with(">> ")));
+        assert!(visible.iter().any(|line| line.contains("[build]")));
+    }
+
+    #[test]
+    fn tool_rows_are_hittable_and_toggle_expands_body() {
+        let terminal = VirtualTerminal::new(40, 20);
+        let mut renderer = Renderer::with_sink(terminal, Theme::dark());
+        let mut screen = Screen::new();
+
+        screen.on_event(AgentEvent::ToolStarted {
+            id: "t1".to_string(),
+            name: "bash".to_string(),
+            args: "ls".to_string(),
+        });
+        screen.on_event(AgentEvent::ToolResult {
+            id: "t1".to_string(),
+            name: "bash".to_string(),
+            output: "file1\nfile2".to_string(),
+        });
+        renderer.draw(&mut screen, 40, 20).unwrap();
+
+        // Find the tool's row via the hit map, then toggle it and re-draw.
+        let tool_row = (0..20u16).find(|row| renderer.hit_at(*row) == Some(1)).expect("tool row");
+        let before = renderer.hit_at(tool_row);
+        assert_eq!(before, Some(1));
+
+        screen.toggle_tool(before.unwrap());
+        renderer.draw(&mut screen, 40, 20).unwrap();
+
+        let terminal = renderer.into_sink();
+        let visible = terminal.visible_lines();
+        assert!(visible.iter().any(|line| line.contains("file1")), "expanded body");
+        assert!(visible.iter().any(|line| line.contains("file2")), "expanded body");
     }
 }
