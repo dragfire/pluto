@@ -1,0 +1,33 @@
+{"at_ms":0,"kind":"prompt","text":"Show me a dense table comparing the three storage backends with header rows and aligned columns."}
+{"at_ms":60,"kind":"reasoning_chunk","text":"Render a markdown table. I'll emit the delimiter row and body as separate chunks to stress incremental table rendering. "}
+{"at_ms":180,"kind":"text_chunk","text":"Here is the table of storage backends.\n\n"}
+{"at_ms":240,"kind":"text_chunk","text":"| Backend | Latency | Consistent | Notes |\n|---------|---------|------------|-------|\n"}
+{"at_ms":340,"kind":"text_chunk","text":"| **RocksDB** | 120\u00b5s | yes | embedded, LSM |\n| SQLite | 90\u00b5s | yes | single-file |\n| **S3 + Local** | 4.2ms | *eventual* | object store |\n"}
+{"at_ms":520,"kind":"text_chunk","text":"All three are viable; RocksDB wins on write throughput under concurrency."}
+{"at_ms":640,"kind":"stream_usage","input_tokens":52,"output_tokens":41}
+{"at_ms":680,"kind":"turn_complete"}
+{"at_ms":1000,"kind":"prompt","text":"Now give me a nested list with sub-items and a blockquote, then a fenced code block with Rust."}
+{"at_ms":1080,"kind":"reasoning_chunk","text":"This exercises nested list indentation, blockquote wrapping, and fenced code fences spanning chunks. "}
+{"at_ms":1200,"kind":"text_chunk","text":"Steps to enable the cache:\n\n1. Enable the feature flag\n   - in `Cargo.toml`\n   - optional: for tests only\n2. Rebuild the crate\n   - `cargo build --release`\n   - verify with `--features cache`\n"}
+{"at_ms":1420,"kind":"text_chunk","text":"> Note: the cache is **not** enabled by default.\n>\n> It only activates behind the feature flag.\n\n"}
+{"at_ms":1580,"kind":"text_chunk","text":"```rust\nasync fn main() -> anyhow::Result<()> {\n    let cache = Cache::builder()\n        .max_entries(1024)\n        .build()?;\n    cache.warm().await?;\n    Ok(())\n}\n```\n"}
+{"at_ms":1900,"kind":"text_chunk","text":"The fence stays open across chunks so the renderer accumulates the block without closing early."}
+{"at_ms":2020,"kind":"stream_usage","input_tokens":60,"output_tokens":53}
+{"at_ms":2060,"kind":"turn_complete"}
+{"at_ms":2400,"kind":"prompt","text":"Throw a stubbed tool call that errors partway, then show emphasis marks and strikethrough."}
+{"at_ms":2480,"kind":"reasoning_chunk","text":"Call a tool that will fail, cement the error, then render emphasis and strikethrough spans split mid-token. "}
+{"at_ms":2590,"kind":"tool_started","id":"md-1","name":"bash","args":"df -h /nonexistent"}
+{"at_ms":2870,"kind":"tool_result","id":"md-1","name":"bash","output":"df: /nonexistent: No such file or directory (exit code 1)"}
+{"at_ms":2940,"kind":"text_chunk","text":"That path does not exist, so the command errored. The failure was surfaced inline as usual."}
+{"at_ms":3100,"kind":"text_chunk","text":"Now for emphasis: a **bold** word, an *italic* word, and some `inline code` plus ~~struck~~ text."}
+{"at_ms":3260,"kind":"text_chunk","text":"And nested style: ***bold italic*** alongside a link to the [docs](https://docs.rs/pluto)."}
+{"at_ms":3400,"kind":"stream_usage","input_tokens":44,"output_tokens":36}
+{"at_ms":3440,"kind":"turn_complete"}
+{"at_ms":3800,"kind":"prompt","text":"Last one: a horizontal rule, a heading with wide CJK characters, and an emoji-heavy list."}
+{"at_ms":3880,"kind":"reasoning_chunk","text":"Exercise HR, a CJK heading, and emoji list items with wrapping. "}
+{"at_ms":3990,"kind":"text_chunk","text":"# \u512a\u5316\u7f13\u5b58\u6027\u80fd\n\n---\n\n"}
+{"at_ms":4130,"kind":"text_chunk","text":"- \u26a1 Fast start\n- \ud83d\ude80 Parallel prefill\n- \ud83d\udcc8 Heap: less\n  - zero-copy decode\n  - pooled buffers\n"}
+{"at_ms":4330,"kind":"text_chunk","text":"The heading reflows cleanly even with wide glyphs; the rule collapses to a single line."}
+{"at_ms":4450,"kind":"stream_usage","input_tokens":38,"output_tokens":27}
+{"at_ms":4490,"kind":"turn_complete"}
+{"at_ms":4700,"kind":"quit"}

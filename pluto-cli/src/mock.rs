@@ -32,6 +32,9 @@ pub enum MockMode {
     BuiltIn,
     Fixture(PathBuf),
     Playback(PathBuf),
+    /// Play every bundled fixture back-to-back as one timeline.
+    /// Selected by `--mock-playback-all`.
+    PlaybackAll,
 }
 
 /// Parses mock-related command-line arguments. Unrelated positional arguments
@@ -58,6 +61,7 @@ pub fn parse_mode(args: &[String]) -> Result<Option<MockMode>> {
                 index += 1;
                 Some(MockMode::Playback(PathBuf::from(path)))
             }
+            "--mock-playback-all" => Some(MockMode::PlaybackAll),
             value if value.starts_with("--mock-fixture=") => Some(MockMode::Fixture(
                 PathBuf::from(value.strip_prefix("--mock-fixture=").unwrap()),
             )),
@@ -165,6 +169,56 @@ pub fn load_fixture(path: &Path) -> Result<Vec<FixtureLine>> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read mock fixture {}", path.display()))?;
     parse_fixture(&content, path.display().to_string())
+}
+
+/// Absolute directory containing the bundled fixtures, resolved from the
+/// crate manifest at compile time so `--mock-playback-all` works regardless
+/// of the process working directory.
+const FIXTURES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures");
+
+/// Bundled fixture file names, in run order, shared by `--mock-playback-all`
+/// and the `all_bundled_fixtures_parse` test so the list can't drift.
+pub const ALL_FIXTURES: &[&str] = &[
+    "complex.jsonl",
+    "cancel-and-recover.jsonl",
+    "debug-and-fix.jsonl",
+    "multi-turn-research.jsonl",
+    "review-session.jsonl",
+    "markdown-rendering.jsonl",
+    "stress-mix.jsonl",
+];
+
+/// Load every bundled fixture and splice them into a single playable
+/// timeline: timestamps are rebased onto a shared monotonic clock and every
+/// `Quit` except the last is dropped, since the first `Quit` would otherwise
+/// terminate `play_automated`.
+pub fn load_all_fixtures() -> Result<Vec<FixtureLine>> {
+    let mut combined: Vec<FixtureLine> = Vec::new();
+    let mut offset: u64 = 0;
+    let count = ALL_FIXTURES.len();
+
+    for (index, name) in ALL_FIXTURES.iter().enumerate() {
+        let path = Path::new(FIXTURES_DIR).join(name);
+        let mut fixture = load_fixture(&path)?;
+        let base = fixture.first().map(|line| line.at_ms).unwrap_or(0);
+        let max = fixture.iter().map(|line| line.at_ms).max().unwrap_or(base);
+
+        if index + 1 < count {
+            // Drop the terminating Quit from every fixture except the last so
+            // playback flows across the seam instead of stopping early.
+            if matches!(fixture.last().map(|l| &l.action), Some(FixtureAction::Quit)) {
+                fixture.pop();
+            }
+        }
+
+        for line in &mut fixture {
+            line.at_ms = offset + (line.at_ms - base);
+        }
+        combined.extend(fixture);
+        offset += max - base + 1;
+    }
+
+    Ok(combined)
 }
 
 fn parse_fixture(content: &str, source: String) -> Result<Vec<FixtureLine>> {
@@ -291,6 +345,31 @@ pub async fn playback_fixture<H: HistoryStore>(
 ) {
     match load_fixture(&path) {
         Ok(fixture) => play_automated(runner, fixture, input_rx, control_tx).await,
+        Err(error) => {
+            let _ = runner.emit(AgentEvent::Error(error.to_string())).await;
+            let _ = send_control(&control_tx, PlaybackControl::Quit).await;
+        }
+    }
+}
+
+/// Play every bundled fixture back-to-back as a single timeline. Delegates to
+/// the same `play_automated` loop; a load failure surfaces as an agent error
+/// followed by quit, mirroring `playback_fixture`.
+pub async fn playback_all_fixtures<H: HistoryStore>(
+    runner: Arc<AgentRunner<H>>,
+    input_rx: mpsc::Receiver<AgentInput>,
+    control_tx: mpsc::Sender<PlaybackControl>,
+) {
+    match load_all_fixtures() {
+        Ok(fixture) if !fixture.is_empty() => {
+            play_automated(runner, fixture, input_rx, control_tx).await
+        }
+        Ok(_) => {
+            let _ = runner
+                .emit(AgentEvent::Error("no bundled mock fixtures to play".to_string()))
+                .await;
+            let _ = send_control(&control_tx, PlaybackControl::Quit).await;
+        }
         Err(error) => {
             let _ = runner.emit(AgentEvent::Error(error.to_string())).await;
             let _ = send_control(&control_tx, PlaybackControl::Quit).await;
@@ -508,8 +587,10 @@ pub async fn mock_engine<H: HistoryStore>(
 #[cfg(test)]
 mod tests {
     use super::{
-        FixtureAction, MockMode, MockScript, events_for, parse_fixture, parse_mode, segments,
+        ALL_FIXTURES, FIXTURES_DIR, FixtureAction, MockMode, MockScript, events_for, load_all_fixtures,
+        load_fixture, parse_fixture, parse_mode, segments,
     };
+    use std::path::Path;
     use pluto_engine::agent::AgentEvent;
 
     #[test]
@@ -568,6 +649,47 @@ mod tests {
     }
 
     #[test]
+    fn all_bundled_fixtures_parse() {
+        for file in ALL_FIXTURES {
+            let path = Path::new(FIXTURES_DIR).join(file);
+            let fixture = load_fixture(&path)
+                .unwrap_or_else(|error| panic!("{file} failed: {error}"));
+            assert!(fixture.len() > 5, "{file} too short");
+            assert!(!fixture.is_empty());
+        }
+    }
+
+    #[test]
+    fn combined_fixtures_are_one_monotonic_timeline() {
+        let combined = load_all_fixtures().unwrap();
+        assert!(!combined.is_empty());
+
+        let mut previous = 0u64;
+        let mut quit_count = 0usize;
+        for line in &combined {
+            assert!(line.at_ms >= previous, "timestamps must be nondecreasing");
+            previous = line.at_ms;
+            if matches!(line.action, FixtureAction::Quit) {
+                quit_count += 1;
+            }
+        }
+        assert_eq!(quit_count, 1, "only the final fixture keeps its Quit");
+        assert!(matches!(combined.last().unwrap().action, FixtureAction::Quit));
+    }
+
+    #[test]
+    fn combined_fixtures_cover_all_registered_files() {
+        let sizes: Vec<usize> = ALL_FIXTURES
+            .iter()
+            .map(|file| load_fixture(&Path::new(FIXTURES_DIR).join(file)).unwrap().len())
+            .collect();
+        let combined = load_all_fixtures().unwrap();
+        // 7 {Quit} removed except the final one kept.
+        let expected = sizes.iter().sum::<usize>() - (ALL_FIXTURES.len() - 1);
+        assert_eq!(combined.len(), expected);
+    }
+
+    #[test]
     fn rejects_non_monotonic_fixture_timestamps() {
         let error = parse_fixture(
             "{\"at_ms\":20,\"kind\":\"turn_complete\"}\n{\"at_ms\":10,\"kind\":\"quit\"}",
@@ -587,6 +709,10 @@ mod tests {
         assert_eq!(
             parse_mode(&["--mock-playback".to_string(), "demo.jsonl".to_string()]).unwrap(),
             Some(MockMode::Playback("demo.jsonl".into()))
+        );
+        assert_eq!(
+            parse_mode(&["--mock-playback-all".to_string()]).unwrap(),
+            Some(MockMode::PlaybackAll)
         );
         assert!(
             parse_mode(

@@ -1,0 +1,42 @@
+{"at_ms":0,"kind":"prompt","text":"Run the full check pipeline in one go: fmt, clippy, test, then a release build."}
+{"at_ms":60,"kind":"reasoning_chunk","text":"Four sequential tool calls with no prose between them. This is the tool-barrage path. "}
+{"at_ms":160,"kind":"tool_started","id":"b-1","name":"bash","args":"cargo fmt --check"}
+{"at_ms":400,"kind":"tool_result","id":"b-1","name":"bash","output":"fmt: all files formatted"}
+{"at_ms":470,"kind":"tool_started","id":"b-2","name":"bash","args":"cargo clippy --all-targets -- -D warnings"}
+{"at_ms":1100,"kind":"tool_result","id":"b-2","name":"bash","output":"warning: unused variable `sig` in src/signer.rs:22\n  --> src/signer.rs:22:9\n   |\n22 |     let sig = payload.len();\n   |         ^^^\n\nwarning: `pluto-engine` generated 1 warning\nFinished dev profile [unoptimized + debuginfo]"}
+{"at_ms":1180,"kind":"tool_started","id":"b-3","name":"bash","args":"cargo test --workspace --quiet"}
+{"at_ms":2600,"kind":"tool_result","id":"b-3","name":"bash","output":"test result: ok. 211 passed; 1 ignored; 0 failed"}
+{"at_ms":2670,"kind":"tool_started","id":"b-4","name":"bash","args":"cargo build --release"}
+{"at_ms":5200,"kind":"tool_result","id":"b-4","name":"bash","output":"Compiling pluto-engine v0.1.0\nCompiling pluto-cli v0.1.0\nFinished release profile [optimized]"}
+{"at_ms":5270,"kind":"text_chunk","text":"Pipeline complete. One clippy warning on the unused `sig` binding in signer.rs to clean up."}
+{"at_ms":5400,"kind":"stream_usage","input_tokens":96,"output_tokens":58}
+{"at_ms":5440,"kind":"turn_complete"}
+{"at_ms":5800,"kind":"prompt","text":"The release build is slow. Trace where build time is going and suggest one concrete fix."}
+{"at_ms":5880,"kind":"reasoning_chunk","text":"Need build timing. I'll run a cargo build with timing output to see crate-level duration. "}
+{"at_ms":5970,"kind":"tool_started","id":"r-1","name":"bash","args":"cargo build --release --timings 2>&1 | tail -20"}
+{"at_ms":9050,"kind":"tool_result","id":"r-1","name":"bash","output":"Time:  65.4s total\ncrate    time   #functs\npluto-engine 28.1s  3412\nsyn       15.0s   slip\nserde_derive 9.2s   slip\npluto-cli  8.4s  912"}
+{"at_ms":9130,"kind":"reasoning_chunk","text":"The timing shows pluto-engine dominates at 28s. I re-entered reasoning after the tool. The likely culprit is a heavy serde/syn derive graph every build. "}
+{"at_ms":9240,"kind":"text_chunk","text":"One concrete fix: enable incremental compilation caching for the `syn`/`serde_derive` proc-macro crates or move the big enum derives behind a shared crate so they compile once instead of in the 28s hot path."}
+{"at_ms":9410,"kind":"stream_usage","input_tokens":71,"output_tokens":49}
+{"at_ms":9450,"kind":"turn_complete"}
+{"at_ms":9800,"kind":"prompt","text":"Dump the generated lint report so I can read the full diagnostics."}
+{"at_ms":9870,"kind":"reasoning_chunk","text":"The user wants the raw blob. I'll emit a large tool_result, then the cemented buffer holds it. "}
+{"at_ms":9960,"kind":"tool_started","id":"o-1","name":"bash","args":"cargo clippy --message-format=json 2>/dev/null | head -c 9000"}
+{"at_ms":16300,"kind":"tool_result","id":"o-1","name":"bash","output":"[src/signer.rs:22] unused variable: sig\n[src/keys.rs:78] field `raw` is never read\n[src/keys.rs:121] struct is large: 4 new bytes per instance\n[src/store.rs:304] branches on `bool` are too complex\n[src/store.rs:311] long dependency chain\n[src/net/http.rs:88] manual implementation of `Option::is_some`\n[src/net/http.rs:133] redundant closure\n[src/net/http.rs:140] floating point arithmetic: never use\n[src/engine/fsm.rs:45] too many arguments (8)\n[src/engine/fsm.rs:61] mpsc receiver never polled\n[src/engine/fsm.rs:77] complex branch\n[src/engine/fsm.rs:90] needless `arc` clone\n[src/engine/fsm.rs:104] loop can be a while-let\n[src/config.rs:12] struct field names do not match\n[src/config.rs:30] missing `const` in place of `static`\n[src/config.rs:44] precedence of `as` over multiplication\n[src/render.rs:21] format string uses `{}` instead of `{x}`\n[src/render.rs:58] manual `.ok_or`\n[src/render.rs:66] `matches!` could be `is_some_and`\n[src/render.rs:89] unused lifetime inline\n[src/screen.rs:14] field is never read: `rows`\n[src/screen.rs:33] writes a `Vec` in a loop; flatten is preferred\n[src/screen.rs:48] manual `is_some` guard\n[src/screen.rs:62] allocating a fresh `String` each loop\n[src/screen.rs:71] redundant field init shorthand\n[src/screen.rs:88] comparison-chains could be simd-friendly\n[src/screen.rs:101] module has an unhelpful name\n[src/tee.rs:19] `std::mem::size_of` on a vec\n[src/tee.rs:27] manual range equality\n[src/tee.rs:41] too many closure captures\n[src/tee.rs:60] single-char `&str` could be a byte\n[src/tee.rs:74] redundant `&mut`\n[src/tee.rs:88] needless borrower\n[src/tee.rs:102] clone-on-copy\n[src/warm.rs:11] map clone is avoidable\n[src/warm.rs:22] lazy init could be const\n[src/warm.rs:40] complex control flow\n[src/warm.rs:55] `.iter()` then `.collect()` redundant\n[src/warm.rs:71] double space\n[src/warm.rs:88] `if` chain could be `match`\n[src/warm.rs:105] unnecessary `filter_map`\n[src/warm.rs:120] use of deprecated attribute\n[src/warm.rs:135] shadowed field name\n[src/warm.rs:150] slice compare via `==`\n[src/warm.rs:166] unnecessary `to_vec`\n[src/warm.rs:181] `return` vs last-expr\n[src/warm.rs:196] manual `!` negation\n[src/warm.rs:211] large stack frame listed\n[src/warm.rs:227] struct has extra padding\n[src/warm.rs:243] value reassigned never used\n[src/warm.rs:260] iterator already collected\n[src/warm.rs:276] unnecessary sort clone\n[src/warm.rs:292] unbounded growth possible\n[src/warm.rs:308] manual bool compare\n[src/warm.rs:324] dead code: `scrub`\n[src/warm.rs:340] closure large, likely HIR-heavy\n[src/warm.rs:356] field never read: `id`\n[src/warm.rs:372] redundant pattern binding\n[src/warm.rs:388] `.len() == 0` or `.is_empty()`\n[src/warm.rs:404] manual char equality\n[src/warm.rs:420] chained method call\n[src/warm.rs:436] one-letter enum variant\n[src/warm.rs:452] prefer `is_some_and` over `.map().unwrap_or(false)`\n[src/warm.rs:468] floating comparison with `==`\n[src/warm.rs:484] stringly-typed enum\n[src/warm.rs:500] temp clone then move\n[src/warm.rs:516] useless format\n[src/warm.rs:532] nested `if let`\n[src/warm.rs:548] bool cast to int\n[src/warm.rs:564] map entry pattern\n[src/warm.rs:580] double negation\n[src/warm.rs:596] unnecessary return\n[src/warm.rs:612] verbose hex literal\n[src/warm.rs:628] `.count() == 0`\n[src/warm.rs:644] uses `unwrap()` on Option\n[src/warm.rs:660] overly long constant name\n[src/warm.rs:676] repeated field off-by-one\n[src/warm.rs:692] struct literal redundant\n[src/warm.rs:708] index panic risk\n[src/warm.rs:724] needless bitshift\n[src/warm.rs:740] shadow on bool\n[src/warm.rs:756] range inclusive pattern\n"}
+{"at_ms":16380,"kind":"text_chunk","text":"That is the full lint dump, ~92 diagnostics across the crate. The buffer should have cemented the whole blob for scrolling."}
+{"at_ms":16600,"kind":"stream_usage","input_tokens":203,"output_tokens":33}
+{"at_ms":16640,"kind":"turn_complete"}
+{"at_ms":17100,"kind":"prompt","text":"Give a reasoning-only answer with no final wording."}
+{"at_ms":17170,"kind":"reasoning_chunk","text":"The user explicitly asked for reasoning only. I will not emit any assistant text; this turn ends on the reason block alone. "}
+{"at_ms":17260,"kind":"turn_complete"}
+{"at_ms":17600,"kind":"prompt","text":"Throw some degenerate output at the renderer: whitespace chunks and an interrupted final answer."}
+{"at_ms":17680,"kind":"reasoning_chunk","text":"Whitespace-only chunks and a stream that stops without turn_complete. "}
+{"at_ms":17790,"kind":"text_chunk","text":"    \n\t\n  \n"}
+{"at_ms":17850,"kind":"text_chunk","text":"A real answer starts here, and then the stream is interrupted before finishing."}
+{"at_ms":17920,"kind":"text_chunk","text":"This tail los"}
+{"at_ms":17940,"kind":"error","message":"mock provider disconnected mid-stream"}
+{"at_ms":18200,"kind":"prompt","text":"Okay, wrap it up with the final summary."}
+{"at_ms":18280,"kind":"text_chunk","text":"## Wrap-up\n\nGenerated fixtures cover barrage, reentrant reasoning, big blobs, and edge cases. Done."}
+{"at_ms":18460,"kind":"stream_usage","input_tokens":18,"output_tokens":14}
+{"at_ms":18500,"kind":"turn_complete"}
+{"at_ms":18700,"kind":"quit"}

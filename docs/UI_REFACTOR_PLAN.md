@@ -92,12 +92,15 @@ The mock driver supports deterministic built-in scripts and JSONL fixtures:
 cargo run -- --mock
 cargo run -- --mock-fixture pluto-cli/fixtures/complex.jsonl
 cargo run -- --mock-playback pluto-cli/fixtures/complex.jsonl
+cargo run -- --mock-playback-all
 ```
 
 `--mock-fixture` waits for each user prompt, then replays the next fixture
 segment. `--mock-playback` drives prompts, events, cancellation, and quit
-without keyboard input. Fixture timestamps are absolute `at_ms` offsets from
-the beginning of playback and must be nondecreasing:
+without keyboard input. `--mock-playback-all` splices every bundled fixture
+into one back-to-back timeline (timestamps rebased, intermediate `Quit`s
+dropped), useful for a full demo or soak. Fixture timestamps are absolute
+`at_ms` offsets from the beginning of playback and must be nondecreasing:
 
 ```jsonl
 {"at_ms":0,"kind":"prompt","text":"Inspect the repository"}

@@ -219,6 +219,12 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                 mock::playback_fixture(runner_for_playback, path, input_rx, control_tx).await;
             })
         }
+        Some(mock::MockMode::PlaybackAll) => {
+            let runner_for_all = Arc::clone(&runner);
+            tokio::spawn(async move {
+                mock::playback_all_fixtures(runner_for_all, input_rx, control_tx).await;
+            })
+        }
     };
 
     let bridge_ui_tx = ui_tx.clone();
