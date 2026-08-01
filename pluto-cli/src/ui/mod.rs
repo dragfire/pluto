@@ -185,7 +185,7 @@ mod tests {
 /// frame's live region.
 #[cfg(test)]
 mod repaint_proptests {
-    use super::{Renderer, repaint};
+    use super::Renderer;
     use crate::theme::Theme;
     use crate::ui::model::{Screen, UiLayout};
     use crate::ui::term::VirtualTerminal;
@@ -324,8 +324,6 @@ mod repaint_proptests {
                 apply(&mut screen, step);
                 renderer.draw(&mut screen, width, height).unwrap();
                 let frame = renderer.last_frame().clone();
-        let (ops,_) = repaint(&crate::ui::view::Frame::default(), &frame, 0);
-        eprintln!("OPS={:?}", ops);
                 let term_h = height as usize;
 
                 // (a) scrollback is prefix-stable (append-only).
@@ -364,8 +362,7 @@ mod repaint_proptests {
                     let content = frame
                         .lines
                         .iter()
-                        .filter(|l| l.region == Region::InputContent)
-                        .last()
+                        .rfind(|l| l.region == Region::InputContent)
                         .map(|l| norm(&view::strip_ansi(&l.text)))
                         .unwrap_or_default();
                     let input_visible = !content.is_empty()
