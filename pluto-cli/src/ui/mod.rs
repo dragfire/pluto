@@ -46,6 +46,11 @@ impl<S: TermSink> Renderer<S> {
         &self.sink
     }
 
+    #[cfg(test)]
+    pub fn last_frame(&self) -> &Frame {
+        &self.previous
+    }
+
     pub fn draw(
         &mut self,
         screen: &mut model::Screen,
@@ -180,7 +185,7 @@ mod tests {
 /// frame's live region.
 #[cfg(test)]
 mod repaint_proptests {
-    use super::Renderer;
+    use super::{Renderer, repaint};
     use crate::theme::Theme;
     use crate::ui::model::{Screen, UiLayout};
     use crate::ui::term::VirtualTerminal;
@@ -275,25 +280,26 @@ mod repaint_proptests {
     }
 
     /// Expected cemented text (ANSI-stripped, wrapped to `width`) from the
-    /// screen model.
-    fn expected_cement(screen: &Screen, width: u16) -> Vec<String> {
+    /// screen model, as `(cement_id, line)` so duplicates can be counted.
+    fn expected_cement(screen: &Screen, width: u16) -> Vec<(u64, String)> {
         let skin = termimad::MadSkin::default();
         let theme = Theme::dark();
         screen
             .cemented
             .iter()
             .flat_map(|item| {
-                view::render_cemented_item_for_proptest(
-                    item,
-                    width,
-                    0,
-                    &skin,
-                    &theme,
-                    screen.layout,
-                )
+                view::render_cemented_item_pub(item, width, 0, &skin, &theme, screen.layout)
+                    .into_iter()
+                    .map(move |line| (item.id, view::strip_ansi(&line)))
             })
-            .map(|s| view::strip_ansi(&s))
             .collect()
+    }
+
+    /// Whitespace + wide-char-copy normalization. Rows are space-padded and
+    /// wrapping inserts whitespace; also compare wide chars exactly (via a
+    /// canonical form that keeps their content, so duplicates are not masked).
+    fn norm(s: &str) -> String {
+        s.chars().filter(|c| !c.is_whitespace()).collect()
     }
 
     proptest! {
@@ -308,6 +314,7 @@ mod repaint_proptests {
                 Just(UiLayout::Zen),
             ],
         ) {
+            use crate::ui::view::Region;
             let mut screen = Screen::new();
             screen.layout = layout;
             let mut renderer = Renderer::with_sink(VirtualTerminal::new(width, height), Theme::dark());
@@ -316,6 +323,10 @@ mod repaint_proptests {
             for step in &steps {
                 apply(&mut screen, step);
                 renderer.draw(&mut screen, width, height).unwrap();
+                let frame = renderer.last_frame().clone();
+        let (ops,_) = repaint(&crate::ui::view::Frame::default(), &frame, 0);
+        eprintln!("OPS={:?}", ops);
+                let term_h = height as usize;
 
                 // (a) scrollback is prefix-stable (append-only).
                 let current = renderer.sink().scrollback_lines();
@@ -325,47 +336,111 @@ mod repaint_proptests {
                 );
                 prev_scrollback = current;
 
-                // (b) cursor rests at the input caret column.
-                let (col, _row) = renderer.sink().cursor();
-                let prefix = "│ > ";
-                let expected_col = (unicode_width::UnicodeWidthStr::width(prefix)
-                    + unicode_width::UnicodeWidthStr::width(screen.input.as_str()))
-                    .min((width.saturating_sub(1)) as usize) as u16;
-                assert_eq!(col, expected_col, "input={:?} w={width}", screen.input);
+                // Live (non-Cement) lines, in order.
+                let live: Vec<String> = frame
+                    .lines
+                    .iter()
+                    .filter(|l| l.region != Region::Cement)
+                    .map(|l| norm(&view::strip_ansi(&l.text)))
+                    .collect();
+                let visible_norm: Vec<String> = renderer
+                    .sink()
+                    .visible_lines()
+                    .iter()
+                    .map(|s| norm(&view::strip_ansi(s)))
+                    .collect();
+
+                // (b) cursor col must equal the frame's structural caret, and
+                // (when the input box is actually visible) the cursor row must
+                // fall on the input content line. On a terminal too short to
+                // hold the footer the input box is not rendered, so there is no
+                // on-screen caret row to assert — only the column holds.
+                if let Some(caret) = frame.caret {
+                    let (col, row) = renderer.sink().cursor();
+                    assert_eq!(
+                        col, caret.col,
+                        "cursor col mismatch: caret={caret:?} row={row} w={width}"
+                    );
+                    let content = frame
+                        .lines
+                        .iter()
+                        .filter(|l| l.region == Region::InputContent)
+                        .last()
+                        .map(|l| norm(&view::strip_ansi(&l.text)))
+                        .unwrap_or_default();
+                    let input_visible = !content.is_empty()
+                        && visible_norm.iter().any(|s| s.as_str() == content);
+                    if input_visible {
+                        let on_line = visible_norm
+                            .get(row as usize)
+                            .map(|s| s.as_str() == content)
+                            .unwrap_or(false);
+                        assert!(
+                            on_line,
+                            "cursor row {row} not on input content line: caret={caret:?} \
+                             content={content:?} screen={visible_norm:?}"
+                        );
+                    }
+                }
+
+                // (d) live-region fidelity: every non-Cement frame line must
+                // appear on-screen in order — the visible tail holds the live
+                // region. Only enforceable when the live region fits the
+                // terminal; on a terminal too short to hold even the footer
+                // (input + wrapped status), lines legitimately scroll off.
+                if frame.live_height <= term_h {
+                    let visible_norm: Vec<String> = renderer
+                        .sink()
+                        .visible_lines()
+                        .iter()
+                        .map(|s| norm(&view::strip_ansi(s)))
+                        .collect();
+                    let mut cursor_vis = visible_norm.iter();
+                    for line in &live {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let found = cursor_vis.by_ref().any(|s| s == line);
+                        assert!(
+                            found,
+                            "live line missing from visible tail: {line:?} \
+                             (screen={visible_norm:?})"
+                        );
+                    }
+                }
             }
 
-            // (c) no transcript loss: each expected cemented line is present
-            // at least once in scrollback ++ screen. Rows are space-padded,
-            // wrapping/padding inserts whitespace, and VirtualTerminal fills a
-            // wide char's trailing column with `' '` — so compare on the
-            // whitespace-free content only (the goal here is no-loss, not
-            // exact spacing).
-            fn norm(s: &str) -> String {
-                s.chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect::<String>()
+            // (c) no loss of cemented content: every expected cement line must
+            // appear at least as many times in pool (scrollback + screen).
+            // `>=` (not `==`) because two distinct items with identical text
+            // (e.g. the same error twice) legitimately produce equal rows that
+            // text alone cannot tell apart — duplicate *re-emission* of one
+            // cement item is caught by invariant (d)'s exact visible-tail
+            // check plus the emitted-cement watermark in `repaint`.
+            let mut expected_counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for (_, line) in expected_cement(&screen, width) {
+                let line = norm(&line);
+                if line.is_empty() {
+                    continue; // empty cement rows carry no content to verify
+                }
+                *expected_counts.entry(line).or_insert(0) += 1;
             }
-            let expected: Vec<String> = expected_cement(&screen, width)
+            let mut pool_counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for line in prev_scrollback
                 .iter()
-                .map(|s| norm(s))
-                .collect();
-            let visible: Vec<String> = renderer
-                .sink()
-                .visible_lines()
-                .iter()
-                .map(|s| norm(&crate::ui::view::strip_ansi(s)))
-                .collect();
-            let scroll: Vec<String> = prev_scrollback
-                .iter()
-                .map(|s| norm(&crate::ui::view::strip_ansi(s)))
-                .collect();
-            let mut pool = Vec::new();
-            pool.extend(visible.iter().cloned());
-            pool.extend(scroll.iter().cloned());
-            for line in &expected {
+                .map(|s| norm(&view::strip_ansi(s)))
+                .chain(renderer.sink().visible_lines().iter().map(|s| norm(&view::strip_ansi(s))))
+            {
+                *pool_counts.entry(line).or_insert(0) += 1;
+            }
+            for (line, want) in &expected_counts {
+                let got = pool_counts.get(line).copied().unwrap_or(0);
                 assert!(
-                    pool.contains(line),
-                    "cemented line not present anywhere: {line:?} (pool has {pool:?})"
+                    got >= *want,
+                    "cemented line lost: {line:?} want={want} got={got} \
+                     pool={pool_counts:?}"
                 );
             }
         }

@@ -313,7 +313,7 @@ mod tests {
     fn caret_rewind_moves_up_the_right_amount() {
         // prev has a 5-line live body with the caret 2 rows up from the bottom
         // → rewind must be live_height - 1 - 2 = 2.
-        let chemistry = crate::ui::view::Caret { rows_up: 2, col: 6 };
+        let caret = crate::ui::view::Caret { rows_up: 2, col: 6 };
         let previous = Frame {
             lines: vec![
                 Line::new(Region::Live, "r".into(), None),
@@ -323,7 +323,7 @@ mod tests {
                 Line::new(Region::Status, "s".into(), None),
             ],
             live_height: 5,
-            caret: Some(chemistry),
+            caret: Some(caret),
             ..Frame::default()
         };
         let next = Frame {

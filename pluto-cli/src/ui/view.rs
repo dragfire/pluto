@@ -219,7 +219,7 @@ fn render_cemented_item(
 /// Test-only accessor so property tests can derive the expected cemented text
 /// from the model without depending on internal layout plumbing.
 #[cfg(test)]
-pub(crate) fn render_cemented_item_for_proptest(
+pub(crate) fn render_cemented_item_pub(
     item: &CementedItem,
     width: u16,
     tick: usize,
@@ -274,7 +274,15 @@ pub fn render_item(
 ) -> Vec<String> {
     match item {
         LiveContent::Empty => Vec::new(),
-        LiveContent::Spinner { label } => vec![spinner_row(label, tick, theme.assistant)],
+        LiveContent::Spinner { label } => themed_wrapped(
+            &format!(
+                "{} {}...",
+                SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
+                label
+            ),
+            width,
+            theme.assistant,
+        ),
         LiveContent::Markdown(markdown) => {
             if markdown.is_empty() {
                 return Vec::new();
@@ -317,14 +325,6 @@ fn themed_wrapped(text: &str, width: u16, color: Color) -> Vec<String> {
         .into_iter()
         .map(|line| styled(&line, color))
         .collect()
-}
-
-fn spinner_row(label: &str, tick: usize, color: Color) -> String {
-    format!(
-        "{} {}...",
-        SPINNER_FRAMES[tick % SPINNER_FRAMES.len()].with(color),
-        label
-    )
 }
 
 fn styled(text: &str, color: Color) -> String {
