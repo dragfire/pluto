@@ -73,9 +73,14 @@ impl TermSink for StdoutSink {
 /// Returns the new `emitted_cement` watermark.
 pub fn repaint(prev: &Frame, next: &Frame, emitted_cement: u64) -> (Vec<TermOp>, u64) {
     let mut ops = vec![TermOp::HideCursor, TermOp::MoveToColumn(0)];
-    let rows_up = prev.height().saturating_sub(1) as u16; // height() is usize
-    if rows_up > 0 {
-        ops.push(TermOp::MoveUp(rows_up));
+
+    // The previous frame left the cursor at its input caret (rows_up above the
+    // bottom of the live region). To rewind to the start of the live region we
+    // must move up by (height - 1 - caret.rows_up), not height - 1.
+    let caret_rows_up = prev.caret.map(|c| c.rows_up as usize).unwrap_or(0);
+    let rewind = prev.height().saturating_sub(1).saturating_sub(caret_rows_up) as u16;
+    if rewind > 0 {
+        ops.push(TermOp::MoveUp(rewind));
     }
     ops.push(TermOp::ClearFromCursorDown);
 

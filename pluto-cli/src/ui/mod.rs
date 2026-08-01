@@ -108,6 +108,33 @@ mod tests {
     }
 
     #[test]
+    fn repeated_draws_do_not_clear_lines_above_the_input() {
+        // Simulate typing: several draws with the cursor always ending in the
+        // input area. Each repaint rewinds from the caret — not the terminal
+        // bottom — so previously drawn transcript must not be wiped.
+        let terminal = VirtualTerminal::new(40, 8);
+        let mut renderer = Renderer::with_sink(terminal, Theme::dark());
+        let mut screen = Screen::new();
+
+        screen.submit_input();
+        screen.on_event(AgentEvent::TextChunk("visible answer".to_string()));
+        renderer.draw(&mut screen, 40, 8).unwrap();
+
+        // Now type a couple of characters, redrawing each time.
+        for ch in ['a', 'b', 'c'] {
+            screen.push_char(ch);
+            renderer.draw(&mut screen, 40, 8).unwrap();
+        }
+
+        let visible = renderer.into_sink().visible_lines().join("\n");
+        // The cemented answer must survive the rewinds.
+        assert!(
+            visible.contains("visible answer"),
+            "transcript cleared on redraw:\n{visible}"
+        );
+    }
+
+    #[test]
     fn tool_output_scrolls_into_the_transcript() {
         let terminal = VirtualTerminal::new(40, 20);
         let mut renderer = Renderer::with_sink(terminal, Theme::dark());
