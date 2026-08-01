@@ -86,8 +86,30 @@ tests.
 channel. The driver calls `runner.prompt` and `runner.cancel`; it does not
 construct engine input messages or maintain a second agent phase machine.
 
-The `--mock` mode emits deterministic scripted event sequences for streaming,
-reasoning-to-assistant transitions, tool calls, failures, and cancellation.
+The mock driver supports deterministic built-in scripts and JSONL fixtures:
+
+```text
+cargo run -- --mock
+cargo run -- --mock-fixture pluto-cli/fixtures/complex.jsonl
+cargo run -- --mock-playback pluto-cli/fixtures/complex.jsonl
+```
+
+`--mock-fixture` waits for each user prompt, then replays the next fixture
+segment. `--mock-playback` drives prompts, events, cancellation, and quit
+without keyboard input. Fixture timestamps are absolute `at_ms` offsets from
+the beginning of playback and must be nondecreasing:
+
+```jsonl
+{"at_ms":0,"kind":"prompt","text":"Inspect the repository"}
+{"at_ms":100,"kind":"text_chunk","text":"The answer starts here."}
+{"at_ms":300,"kind":"turn_complete"}
+{"at_ms":450,"kind":"quit"}
+```
+
+Supported actions include `prompt`, `text_chunk`, `reasoning_chunk`,
+`tool_started`, `tool_result`, `stream_usage`, `turn_complete`, `error`,
+`cancel`, and `quit`. The fixture playback uses the same runner event channel
+and public prompt/cancel APIs as the normal CLI path.
 
 ## Bug Coverage
 
@@ -113,3 +135,5 @@ The CLI tests cover:
 - repaint behavior through `VirtualTerminal`;
 - end-to-end frame repaint assertions on visible terminal rows;
 - all mock scripts producing terminal events.
+- JSONL parsing, timestamp validation, prompt segmentation, and bundled
+  complex fixtures.

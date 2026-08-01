@@ -30,6 +30,7 @@ use crate::theme::Theme;
 
 enum UiMsg {
     Agent(AgentEvent),
+    Mock(mock::PlaybackControl),
     Tick,
 }
 
@@ -89,11 +90,12 @@ async fn _add_repomap(db: Arc<dyn HistoryStore>, session_id: &str) -> Result<()>
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenv().ok();
-    let enable_console = std::env::args().any(|arg| arg == "--verbose");
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let enable_console = args.iter().any(|arg| arg == "--verbose");
     // `--mock`: skip providers and the on-disk DB, and drive the UI from a
     // scripted mock engine (see mock.rs) instead of the real FSM run_loop.
     // For TUI development while the engine is still todo!() scaffolding.
-    let mock_mode = std::env::args().any(|arg| arg == "--mock");
+    let mock_mode = mock::parse_mode(&args)?;
     let project_dirs = directories::ProjectDirs::from("", "", "pluto")
         .expect("Failed to determine application directories");
     let data_dir = project_dirs.data_dir();
@@ -101,7 +103,7 @@ async fn main() -> Result<()> {
     let log_level_filter = config.log_level.as_deref().unwrap_or("pluto=debug");
     let _guard = init_tracing(data_dir.join("logs"), log_level_filter, enable_console);
 
-    let db = if mock_mode {
+    let db = if mock_mode.is_some() {
         // In-memory store: Enter still saves the user message, but nothing
         // touches pluto.db.
         Arc::new(SqliteStore::connect(":memory:").await?)
@@ -110,7 +112,7 @@ async fn main() -> Result<()> {
         Arc::new(SqliteStore::connect(db_path.to_str().unwrap()).await?)
     };
 
-    let llm_providers = if mock_mode {
+    let llm_providers = if mock_mode.is_some() {
         // Empty registry — the mock engine never touches providers, and this
         // avoids requiring API keys for UI work.
         providers::LlmProviderRegistry::new()
@@ -168,7 +170,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     mut event_rx: mpsc::Receiver<AgentEvent>,
     input_rx: mpsc::Receiver<pluto_engine::agent::AgentInput>,
     cli_config: &CliConfig,
-    mock_mode: bool,
+    mock_mode: Option<mock::MockMode>,
 ) -> Result<()> {
     let theme = Theme::from(&cli_config.theme);
     let mut renderer = ui::Renderer::new(theme);
@@ -179,31 +181,70 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
     renderer.draw(&mut screen, width, height)?;
 
-    // Spawn the long-lived actor loop once at startup — the real engine
-    // normally, the scripted mock in --mock mode. Both consume the same
-    // input channel and emit on the same event channel.
-    let _loop_task = if mock_mode {
-        let runner_for_mock = Arc::clone(&runner);
-        tokio::spawn(async move {
-            mock::mock_engine(runner_for_mock, input_rx).await;
-        })
-    } else {
-        let session_id_owned = session_id.to_string();
-        let runner_for_loop = Arc::clone(&runner);
-        let runner_for_err = Arc::clone(&runner);
-        tokio::spawn(async move {
-            let result = runner_for_loop.run_loop(&session_id_owned, input_rx).await;
-            if let Err(e) = result {
-                let _ = runner_for_err.emit(AgentEvent::Error(e.to_string())).await;
-            }
-        })
-    };
     let (ui_tx, mut ui_rx) = mpsc::channel::<UiMsg>(128);
-    let event_ui_tx = ui_tx.clone();
+    let (control_tx, mut control_rx) = mpsc::channel::<mock::PlaybackControl>(16);
+
+    // Spawn the long-lived actor loop once at startup. Fixture playback uses
+    // the same runner APIs as the interactive mock; only its input source
+    // differs.
+    let _loop_task = match mock_mode {
+        None => {
+            drop(control_tx);
+            let session_id_owned = session_id.to_string();
+            let runner_for_loop = Arc::clone(&runner);
+            let runner_for_err = Arc::clone(&runner);
+            tokio::spawn(async move {
+                let result = runner_for_loop.run_loop(&session_id_owned, input_rx).await;
+                if let Err(e) = result {
+                    let _ = runner_for_err.emit(AgentEvent::Error(e.to_string())).await;
+                }
+            })
+        }
+        Some(mock::MockMode::BuiltIn) => {
+            drop(control_tx);
+            let runner_for_mock = Arc::clone(&runner);
+            tokio::spawn(async move {
+                mock::mock_engine(runner_for_mock, input_rx).await;
+            })
+        }
+        Some(mock::MockMode::Fixture(path)) => {
+            let runner_for_fixture = Arc::clone(&runner);
+            tokio::spawn(async move {
+                mock::fixture_engine(runner_for_fixture, path, input_rx, control_tx).await;
+            })
+        }
+        Some(mock::MockMode::Playback(path)) => {
+            let runner_for_playback = Arc::clone(&runner);
+            tokio::spawn(async move {
+                mock::playback_fixture(runner_for_playback, path, input_rx, control_tx).await;
+            })
+        }
+    };
+
+    let bridge_ui_tx = ui_tx.clone();
     tokio::spawn(async move {
-        while let Some(event) = event_rx.recv().await {
-            if event_ui_tx.send(UiMsg::Agent(event)).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                Some(event) = event_rx.recv() => {
+                    if bridge_ui_tx.send(UiMsg::Agent(event)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(control) = control_rx.recv() => {
+                    // A playback control is sent only after its preceding
+                    // runner event has been accepted by event_tx. Drain any
+                    // already-queued events before forwarding the control so
+                    // auto-quit cannot skip the fixture's final render.
+                    while let Ok(event) = event_rx.try_recv() {
+                        if bridge_ui_tx.send(UiMsg::Agent(event)).await.is_err() {
+                            return;
+                        }
+                    }
+                    if bridge_ui_tx.send(UiMsg::Mock(control)).await.is_err() {
+                        break;
+                    }
+                }
+                else => break,
             }
         }
     });
@@ -275,6 +316,26 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                         UiMsg::Agent(event) => {
                             screen.on_event(event);
                             needs_draw = true;
+                        }
+                        UiMsg::Mock(mock::PlaybackControl::Prompt(input)) => {
+                            screen.input = input.clone();
+                            screen.submit_input();
+                            db.save_message(
+                                session_id,
+                                Message {
+                                    role: Role::User,
+                                    content: input,
+                                    tool_call_id: None,
+                                },
+                            ).await?;
+                            needs_draw = true;
+                        }
+                        UiMsg::Mock(mock::PlaybackControl::Cancel) => {
+                            screen.cancel();
+                            needs_draw = true;
+                        }
+                        UiMsg::Mock(mock::PlaybackControl::Quit) => {
+                            app.should_quit = true;
                         }
                         UiMsg::Tick => {
                             if screen.is_busy() {

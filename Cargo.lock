@@ -3047,6 +3047,7 @@ dependencies = [
  "futures",
  "repomap",
  "serde",
+ "serde_json",
  "termimad",
  "tokio",
  "toml 0.8.23",

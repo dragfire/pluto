@@ -11,10 +11,13 @@
 //! - Prompts arrive as `AgentInput::Prompt`; cancel as `CancelRequested`.
 //! - On cancel mid-script: stop emitting immediately. The real engine saves
 //!   partial text and returns to `Idle` without emitting a terminal event,
-//!   so the mock does the same — the CLI's `cancel_or_quit` handles the
-//!   local reset.
+//!   so the mock does the same — the UI handles the local reset.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 
 use tokio::sync::mpsc;
 
@@ -24,15 +27,349 @@ use pluto_engine::store::HistoryStore;
 
 use std::sync::Arc;
 
-/// Delay between emitted chunks — slow enough to watch the live region
-/// redraw and to have a cancel window mid-script.
-#[allow(dead_code)] // scaffolding — used by mock_engine once filled in
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MockMode {
+    BuiltIn,
+    Fixture(PathBuf),
+    Playback(PathBuf),
+}
+
+/// Parses mock-related command-line arguments. Unrelated positional arguments
+/// are ignored so this remains compatible with the existing CLI invocation.
+pub fn parse_mode(args: &[String]) -> Result<Option<MockMode>> {
+    let mut mode = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        let argument = args[index].as_str();
+        let parsed = match argument {
+            "--mock" => Some(MockMode::BuiltIn),
+            "--mock-fixture" => {
+                let path = args
+                    .get(index + 1)
+                    .context("--mock-fixture requires a JSONL path")?;
+                index += 1;
+                Some(MockMode::Fixture(PathBuf::from(path)))
+            }
+            "--mock-playback" => {
+                let path = args
+                    .get(index + 1)
+                    .context("--mock-playback requires a JSONL path")?;
+                index += 1;
+                Some(MockMode::Playback(PathBuf::from(path)))
+            }
+            value if value.starts_with("--mock-fixture=") => Some(MockMode::Fixture(
+                PathBuf::from(value.strip_prefix("--mock-fixture=").unwrap()),
+            )),
+            value if value.starts_with("--mock-playback=") => Some(MockMode::Playback(
+                PathBuf::from(value.strip_prefix("--mock-playback=").unwrap()),
+            )),
+            _ => None,
+        };
+
+        if let Some(parsed) = parsed {
+            if mode.replace(parsed).is_some() {
+                bail!("only one mock mode may be specified")
+            }
+        }
+        index += 1;
+    }
+
+    Ok(mode)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaybackControl {
+    Prompt(String),
+    Cancel,
+    Quit,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct FixtureLine {
+    pub at_ms: u64,
+    #[serde(flatten)]
+    pub action: FixtureAction,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FixtureAction {
+    Prompt {
+        text: String,
+    },
+    TextChunk {
+        text: String,
+    },
+    ReasoningChunk {
+        text: String,
+    },
+    ToolStarted {
+        id: String,
+        name: String,
+        args: String,
+    },
+    ToolResult {
+        id: String,
+        name: String,
+        output: String,
+    },
+    StreamUsage {
+        input_tokens: u32,
+        output_tokens: u32,
+    },
+    TurnComplete,
+    Error {
+        message: String,
+    },
+    Cancel,
+    Quit,
+}
+
+impl FixtureAction {
+    fn agent_event(&self) -> Option<AgentEvent> {
+        match self {
+            Self::TextChunk { text } => Some(AgentEvent::TextChunk(text.clone())),
+            Self::ReasoningChunk { text } => Some(AgentEvent::ReasoningChunk(text.clone())),
+            Self::ToolStarted { id, name, args } => Some(AgentEvent::ToolStarted {
+                id: id.clone(),
+                name: name.clone(),
+                args: args.clone(),
+            }),
+            Self::ToolResult { id, name, output } => Some(AgentEvent::ToolResult {
+                id: id.clone(),
+                name: name.clone(),
+                output: output.clone(),
+            }),
+            Self::StreamUsage {
+                input_tokens,
+                output_tokens,
+            } => Some(AgentEvent::StreamUsage {
+                input_tokens: *input_tokens,
+                output_tokens: *output_tokens,
+            }),
+            Self::TurnComplete => Some(AgentEvent::TurnComplete),
+            Self::Error { message } => Some(AgentEvent::Error(message.clone())),
+            Self::Prompt { .. } | Self::Cancel | Self::Quit => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FixtureSegment {
+    base_at_ms: u64,
+    lines: Vec<FixtureLine>,
+}
+
+pub fn load_fixture(path: &Path) -> Result<Vec<FixtureLine>> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read mock fixture {}", path.display()))?;
+    parse_fixture(&content, path.display().to_string())
+}
+
+fn parse_fixture(content: &str, source: String) -> Result<Vec<FixtureLine>> {
+    let mut fixture = Vec::new();
+    let mut previous_at_ms = None;
+
+    for (index, line) in content.lines().enumerate() {
+        let line_number = index + 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry: FixtureLine = serde_json::from_str(line)
+            .with_context(|| format!("invalid fixture entry at {source}:{line_number}"))?;
+        if let Some(previous) = previous_at_ms {
+            if entry.at_ms < previous {
+                bail!("fixture timestamps must be nondecreasing at {source}:{line_number}");
+            }
+        }
+        previous_at_ms = Some(entry.at_ms);
+        fixture.push(entry);
+    }
+
+    if fixture.is_empty() {
+        bail!("mock fixture {source} is empty")
+    }
+    Ok(fixture)
+}
+
+fn segments(fixture: &[FixtureLine]) -> Vec<FixtureSegment> {
+    let mut output = Vec::new();
+    let mut current = None;
+
+    for line in fixture {
+        if let FixtureAction::Prompt { .. } = line.action {
+            if let Some(segment) = current.take() {
+                output.push(segment);
+            }
+            current = Some(FixtureSegment {
+                base_at_ms: line.at_ms,
+                lines: Vec::new(),
+            });
+            continue;
+        }
+
+        let segment = current.get_or_insert_with(|| FixtureSegment {
+            base_at_ms: line.at_ms,
+            lines: Vec::new(),
+        });
+        segment.lines.push(line.clone());
+    }
+
+    if let Some(segment) = current {
+        output.push(segment);
+    }
+    output
+}
+
+async fn send_control(
+    control_tx: &mpsc::Sender<PlaybackControl>,
+    control: PlaybackControl,
+) -> bool {
+    control_tx.send(control).await.is_ok()
+}
+
+async fn play_line<H: HistoryStore>(
+    runner: &Arc<AgentRunner<H>>,
+    line: &FixtureLine,
+    control_tx: &mpsc::Sender<PlaybackControl>,
+) -> bool {
+    match &line.action {
+        FixtureAction::Prompt { text } => {
+            if runner.prompt(text.clone()).await.is_err() {
+                return false;
+            }
+            send_control(control_tx, PlaybackControl::Prompt(text.clone())).await
+        }
+        FixtureAction::Cancel => {
+            if runner.cancel().await.is_err() {
+                return false;
+            }
+            send_control(control_tx, PlaybackControl::Cancel).await
+        }
+        FixtureAction::Quit => send_control(control_tx, PlaybackControl::Quit).await,
+        action => match action.agent_event() {
+            Some(event) => runner.emit(event).await.is_ok(),
+            None => true,
+        },
+    }
+}
+
+async fn drain_inputs(mut input_rx: mpsc::Receiver<AgentInput>) {
+    while input_rx.recv().await.is_some() {}
+}
+
+async fn play_automated<H: HistoryStore>(
+    runner: Arc<AgentRunner<H>>,
+    fixture: Vec<FixtureLine>,
+    input_rx: mpsc::Receiver<AgentInput>,
+    control_tx: mpsc::Sender<PlaybackControl>,
+) {
+    let _input_drain = tokio::spawn(drain_inputs(input_rx));
+    let base_at_ms = fixture.first().map(|line| line.at_ms).unwrap_or(0);
+    let started = tokio::time::Instant::now();
+
+    for line in &fixture {
+        let delay = line.at_ms.saturating_sub(base_at_ms);
+        tokio::time::sleep_until(started + Duration::from_millis(delay)).await;
+        if !play_line(&runner, line, &control_tx).await {
+            return;
+        }
+        if matches!(line.action, FixtureAction::Quit) {
+            return;
+        }
+    }
+
+    let _ = send_control(&control_tx, PlaybackControl::Quit).await;
+}
+
+pub async fn playback_fixture<H: HistoryStore>(
+    runner: Arc<AgentRunner<H>>,
+    path: PathBuf,
+    input_rx: mpsc::Receiver<AgentInput>,
+    control_tx: mpsc::Sender<PlaybackControl>,
+) {
+    match load_fixture(&path) {
+        Ok(fixture) => play_automated(runner, fixture, input_rx, control_tx).await,
+        Err(error) => {
+            let _ = runner.emit(AgentEvent::Error(error.to_string())).await;
+            let _ = send_control(&control_tx, PlaybackControl::Quit).await;
+        }
+    }
+}
+
+async fn play_interactive_segment<H: HistoryStore>(
+    runner: &Arc<AgentRunner<H>>,
+    segment: &FixtureSegment,
+    input_rx: &mut mpsc::Receiver<AgentInput>,
+    control_tx: &mpsc::Sender<PlaybackControl>,
+) -> bool {
+    let started = tokio::time::Instant::now();
+    for line in &segment.lines {
+        let delay = line.at_ms.saturating_sub(segment.base_at_ms);
+        tokio::select! {
+            incoming = input_rx.recv() => match incoming {
+                Some(AgentInput::CancelRequested) => return true,
+                Some(AgentInput::Prompt(_)) => {}
+                Some(_) => {}
+                None => return false,
+            },
+            _ = tokio::time::sleep_until(started + Duration::from_millis(delay)) => {}
+        }
+        if !play_line(runner, line, control_tx).await {
+            return false;
+        }
+        if matches!(line.action, FixtureAction::Quit) {
+            return false;
+        }
+    }
+    true
+}
+
+pub async fn fixture_engine<H: HistoryStore>(
+    runner: Arc<AgentRunner<H>>,
+    path: PathBuf,
+    mut input_rx: mpsc::Receiver<AgentInput>,
+    control_tx: mpsc::Sender<PlaybackControl>,
+) {
+    let fixture = match load_fixture(&path) {
+        Ok(fixture) => fixture,
+        Err(error) => {
+            let _ = runner.emit(AgentEvent::Error(error.to_string())).await;
+            let _ = send_control(&control_tx, PlaybackControl::Quit).await;
+            return;
+        }
+    };
+    let fixture_segments = segments(&fixture);
+    if fixture_segments.is_empty() {
+        let _ = runner
+            .emit(AgentEvent::Error(
+                "mock fixture has no replayable events".to_string(),
+            ))
+            .await;
+        return;
+    }
+
+    let mut segment_index = 0;
+    while let Some(input) = input_rx.recv().await {
+        if !matches!(input, AgentInput::Prompt(_)) {
+            continue;
+        }
+        let segment = &fixture_segments[segment_index % fixture_segments.len()];
+        segment_index += 1;
+        if !play_interactive_segment(&runner, segment, &mut input_rx, &control_tx).await {
+            return;
+        }
+    }
+}
+
+/// Delay between built-in scripted events — slow enough to watch the live
+/// region redraw and to have a cancel window mid-script.
 const CHUNK_DELAY: Duration = Duration::from_millis(30);
 
 /// The canned scripts the mock cycles through, one per prompt, round-robin.
 /// Enough variety to exercise every `Screen`/`AgentEvent` path:
 /// streaming, reasoning, tool calls, errors, and turn completion.
-#[allow(dead_code)] // scaffolding — used once events_for/mock_engine are filled in
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MockScript {
     /// Plain answer: `TextChunk`*N → `StreamUsage` → `TurnComplete`.
@@ -53,7 +390,6 @@ pub enum MockScript {
 impl MockScript {
     /// The full round-robin order. `mock_engine` indexes into this with a
     /// counter incremented per prompt.
-    #[allow(dead_code)] // scaffolding — used by mock_engine once filled in
     pub const ALL: &'static [MockScript] = &[
         MockScript::StreamingReply,
         MockScript::ReasoningThenReply,
@@ -171,7 +507,9 @@ pub async fn mock_engine<H: HistoryStore>(
 
 #[cfg(test)]
 mod tests {
-    use super::{MockScript, events_for};
+    use super::{
+        FixtureAction, MockMode, MockScript, events_for, parse_fixture, parse_mode, segments,
+    };
     use pluto_engine::agent::AgentEvent;
 
     #[test]
@@ -184,5 +522,80 @@ mod tests {
                 Some(AgentEvent::TurnComplete | AgentEvent::Error(_))
             ));
         }
+    }
+
+    #[test]
+    fn parses_absolute_timestamps_and_splits_prompt_segments() {
+        let fixture = parse_fixture(
+            r#"
+            {"at_ms":0,"kind":"prompt","text":"first"}
+            {"at_ms":100,"kind":"text_chunk","text":"one"}
+            {"at_ms":200,"kind":"turn_complete"}
+            {"at_ms":500,"kind":"prompt","text":"second"}
+            {"at_ms":650,"kind":"error","message":"failed"}
+            "#,
+            "test fixture".to_string(),
+        )
+        .unwrap();
+
+        let prompt_count = fixture
+            .iter()
+            .filter(|line| matches!(line.action, FixtureAction::Prompt { .. }))
+            .count();
+        let fixture_segments = segments(&fixture);
+
+        assert_eq!(prompt_count, 2);
+        assert_eq!(fixture_segments.len(), 2);
+        assert_eq!(fixture_segments[0].base_at_ms, 0);
+        assert_eq!(fixture_segments[1].base_at_ms, 500);
+        assert_eq!(fixture_segments[0].lines[0].at_ms, 100);
+    }
+
+    #[test]
+    fn bundled_complex_fixture_parses() {
+        let fixture = parse_fixture(
+            include_str!("../fixtures/complex.jsonl"),
+            "complex.jsonl".to_string(),
+        )
+        .unwrap();
+
+        assert!(fixture.len() > 10);
+        assert!(matches!(fixture[0].action, FixtureAction::Prompt { .. }));
+        assert!(matches!(
+            fixture.last().unwrap().action,
+            FixtureAction::Quit
+        ));
+    }
+
+    #[test]
+    fn rejects_non_monotonic_fixture_timestamps() {
+        let error = parse_fixture(
+            "{\"at_ms\":20,\"kind\":\"turn_complete\"}\n{\"at_ms\":10,\"kind\":\"quit\"}",
+            "test fixture".to_string(),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("nondecreasing"));
+    }
+
+    #[test]
+    fn parses_each_mock_mode() {
+        assert_eq!(
+            parse_mode(&["--mock".to_string()]).unwrap(),
+            Some(MockMode::BuiltIn)
+        );
+        assert_eq!(
+            parse_mode(&["--mock-playback".to_string(), "demo.jsonl".to_string()]).unwrap(),
+            Some(MockMode::Playback("demo.jsonl".into()))
+        );
+        assert!(
+            parse_mode(
+                &["--mock", "--mock-fixture", "demo.jsonl"]
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            )
+            .is_err()
+        );
     }
 }

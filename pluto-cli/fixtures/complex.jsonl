@@ -1,0 +1,16 @@
+{"at_ms":0,"kind":"prompt","text":"Inspect the repository and summarize the architecture"}
+{"at_ms":80,"kind":"reasoning_chunk","text":"I will inspect the workspace structure first. "}
+{"at_ms":160,"kind":"reasoning_chunk","text":"Then I will verify the command path and the renderer."}
+{"at_ms":280,"kind":"text_chunk","text":"The workspace contains a **CLI** and an "}
+{"at_ms":360,"kind":"text_chunk","text":"engine crate.\n\nI will inspect the files next."}
+{"at_ms":480,"kind":"tool_started","id":"tool-1","name":"bash","args":"ls pluto-cli"}
+{"at_ms":700,"kind":"tool_result","id":"tool-1","name":"bash","output":"Cargo.toml\nsrc\nfixtures"}
+{"at_ms":820,"kind":"text_chunk","text":"The UI is driven by a value-based screen model, and tool output is cemented before the next assistant stream."}
+{"at_ms":980,"kind":"stream_usage","input_tokens":42,"output_tokens":31}
+{"at_ms":1020,"kind":"turn_complete"}
+{"at_ms":1300,"kind":"prompt","text":"Now show a wide-character and markdown example"}
+{"at_ms":1400,"kind":"text_chunk","text":"## Rendering check\n\nCJK: 界界界 and emoji: 🚀✨\n\n"}
+{"at_ms":1510,"kind":"text_chunk","text":"This paragraph is deliberately long so narrow terminals exercise wrapping and repainting."}
+{"at_ms":1660,"kind":"stream_usage","input_tokens":18,"output_tokens":29}
+{"at_ms":1700,"kind":"turn_complete"}
+{"at_ms":1850,"kind":"quit"}

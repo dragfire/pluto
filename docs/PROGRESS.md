@@ -84,6 +84,9 @@ behavior, then refactor the inline/scrollback CLI renderer to consume
   - `VirtualTerminal` tests terminal behavior without escape-sequence
     assertions.
   - The mock engine now emits all scripted scenarios and supports cancellation.
+- Added absolute-timestamp JSONL mock fixtures with interactive
+  (`--mock-fixture`) and autonomous (`--mock-playback`) modes, including
+  complex streaming/tool/Unicode and cancel/recovery scenarios.
 
 ### Verification
 

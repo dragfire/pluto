@@ -1,0 +1,9 @@
+{"at_ms":0,"kind":"prompt","text":"Start a stream that will be cancelled"}
+{"at_ms":80,"kind":"text_chunk","text":"This partial answer should disappear when cancellation arrives. "}
+{"at_ms":180,"kind":"text_chunk","text":"More partial output..."}
+{"at_ms":240,"kind":"cancel"}
+{"at_ms":500,"kind":"prompt","text":"Continue after cancellation"}
+{"at_ms":620,"kind":"reasoning_chunk","text":"The previous stream was cancelled cleanly."}
+{"at_ms":740,"kind":"text_chunk","text":"The recovered turn starts from a fresh live region."}
+{"at_ms":860,"kind":"turn_complete"}
+{"at_ms":1000,"kind":"quit"}
