@@ -44,6 +44,41 @@ impl Mode {
     }
 }
 
+/// The terminal layout / presentation grammar, mirroring the design mockup's
+/// axes: how the user echo, reasoning blocks, and tool calls are framed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiLayout {
+    /// Full chrome: `>>` echo prefix, reasoning shown, tools as `⚙ name(args)`.
+    Classic,
+    /// Flat transcript with inline tool status badges.
+    Hybrid,
+    /// Whitespace-lean, no chrome: bare echo, reasoning hidden, tools subtle.
+    Zen,
+}
+
+impl UiLayout {
+    pub fn label(self) -> &'static str {
+        match self {
+            UiLayout::Classic => "classic",
+            UiLayout::Hybrid => "hybrid",
+            UiLayout::Zen => "zen",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            UiLayout::Classic => UiLayout::Hybrid,
+            UiLayout::Hybrid => UiLayout::Zen,
+            UiLayout::Zen => UiLayout::Classic,
+        }
+    }
+
+    /// Zen suppresses reasoning blocks and hides the echo chrome.
+    pub fn shows_reasoning(self) -> bool {
+        !matches!(self, UiLayout::Zen)
+    }
+}
+
 /// Default context window (tokens) used when no configured limit is supplied.
 pub const DEFAULT_CONTEXT_LIMIT: u32 = 200_000;
 
@@ -61,6 +96,7 @@ pub struct Screen {
     pub input_tokens: u32,
     pub output_tokens: u32,
     pub mode: Mode,
+    pub layout: UiLayout,
     pub context_limit: u32,
     pub tick: usize,
     busy: bool,
@@ -82,6 +118,7 @@ impl Screen {
             input_tokens: 0,
             output_tokens: 0,
             mode: Mode::Build,
+            layout: UiLayout::Classic,
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
             busy: false,
@@ -122,6 +159,10 @@ impl Screen {
 
     pub fn toggle_mode(&mut self) {
         self.mode = self.mode.toggle();
+    }
+
+    pub fn cycle_layout(&mut self) {
+        self.layout = self.layout.cycle();
     }
 
     pub fn tick(&mut self) {
@@ -227,8 +268,20 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveContent, Mode, Screen};
+    use super::{LiveContent, Mode, Screen, UiLayout};
     use pluto_engine::agent::AgentEvent;
+
+    #[test]
+    fn layout_cycles_classic_hybrid_zen() {
+        let mut screen = Screen::new();
+        assert_eq!(screen.layout, UiLayout::Classic);
+        screen.cycle_layout();
+        assert_eq!(screen.layout, UiLayout::Hybrid);
+        screen.cycle_layout();
+        assert_eq!(screen.layout, UiLayout::Zen);
+        screen.cycle_layout();
+        assert_eq!(screen.layout, UiLayout::Classic);
+    }
 
     #[test]
     fn mode_toggles_between_plan_and_build() {

@@ -6,7 +6,7 @@ use termimad::MadSkin;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Theme;
-use crate::ui::model::{CementedItem, LiveContent, Screen};
+use crate::ui::model::{CementedItem, LiveContent, Screen, UiLayout};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -40,13 +40,14 @@ pub fn layout(
     theme: &Theme,
 ) -> Frame {
     let width = width.max(1);
+    let layout = screen.layout;
     let cement = screen
         .cemented
         .iter()
-        .flat_map(|item| render_cemented_item(item, width, screen.tick, skin, theme))
+        .flat_map(|item| render_cemented_item(item, width, screen.tick, skin, theme, layout))
         .collect::<Vec<_>>();
 
-    let mut rows = render_item(&screen.live, width, screen.tick, skin, theme);
+    let mut rows = render_item(&screen.live, width, screen.tick, skin, theme, layout);
     if let LiveContent::ToolRunning { name, .. } = &screen.live {
         rows.push(spinner_row(name, screen.tick, theme.tool_call));
     }
@@ -72,8 +73,9 @@ pub fn layout(
 
 fn render_status(screen: &Screen, width: u16, theme: &Theme) -> Vec<String> {
     let text = format!(
-        "[{}] ctx {}/{}  in {}  out {}",
+        "[{}] {}  ctx {}/{}  in {}  out {}",
         screen.mode.label(),
+        screen.layout.label(),
         screen.input_tokens,
         screen.context_limit,
         screen.input_tokens,
@@ -88,8 +90,9 @@ fn render_cemented_item(
     tick: usize,
     skin: &MadSkin,
     theme: &Theme,
+    layout: UiLayout,
 ) -> Vec<CementRow> {
-    render_item(&item.content, width, tick, skin, theme)
+    render_item(&item.content, width, tick, skin, theme, layout)
         .into_iter()
         .map(|text| CementRow { id: item.id, text })
         .collect()
@@ -101,6 +104,7 @@ pub fn render_item(
     tick: usize,
     skin: &MadSkin,
     theme: &Theme,
+    layout: UiLayout,
 ) -> Vec<String> {
     match item {
         LiveContent::Empty => Vec::new(),
@@ -119,17 +123,39 @@ pub fn render_item(
             }
             lines
         }
+        LiveContent::Reasoning(text) if !layout.shows_reasoning() => Vec::new(),
         LiveContent::Reasoning(text) => themed_wrapped(text, width, theme.reasoning),
         LiveContent::ToolRunning { name, args } => {
-            themed_wrapped(&format!("⚙  {name}({args})"), width, theme.tool_call)
+            let label = match layout {
+                UiLayout::Classic => format!("⚙  {name}({args})"),
+                UiLayout::Hybrid => format!("⚙ {name}: {args}"),
+                UiLayout::Zen => format!("{name} {args}"),
+            };
+            themed_wrapped(&label, width, theme.tool_call)
         }
-        LiveContent::ToolComplete { name, args, output } => themed_wrapped(
-            &format!("⚙  {name}({args}) -> {output}"),
-            width,
-            theme.tool_result,
-        ),
+        LiveContent::ToolComplete { name, args, output } => {
+            let (label, body) = match layout {
+                UiLayout::Classic => (format!("⚙  {name}({args}) -> {output}"), None),
+                UiLayout::Hybrid => {
+                    (format!("⚙ {name}: {args}"), Some(output.clone()))
+                }
+                UiLayout::Zen => (format!("{name} {args}"), None),
+            };
+            let mut rows = themed_wrapped(&label, width, theme.tool_result);
+            if let Some(body) = body {
+                rows.extend(themed_wrapped(&body, width, theme.tool_result));
+            }
+            rows
+        }
         LiveContent::Error(message) => themed_wrapped(&format!("❌ {message}"), width, theme.error),
-        LiveContent::Echo(text) => themed_wrapped(&format!(">> {text}"), width, theme.user),
+        LiveContent::Echo(text) => {
+            let label = match layout {
+                UiLayout::Classic => format!(">> {text}"),
+                UiLayout::Hybrid => format!("> {text}"),
+                UiLayout::Zen => text.clone(),
+            };
+            themed_wrapped(&label, width, theme.user)
+        }
     }
 }
 
@@ -211,9 +237,9 @@ pub fn strip_ansi(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{layout, strip_ansi, wrap_text};
+    use super::{layout, render_item, strip_ansi, wrap_text};
     use crate::theme::Theme;
-    use crate::ui::model::{LiveContent, Screen};
+    use crate::ui::model::{LiveContent, Screen, UiLayout};
     use termimad::MadSkin;
     use unicode_width::UnicodeWidthStr;
 
@@ -243,10 +269,10 @@ mod tests {
         let mut screen = Screen::new();
         screen.on_usage(100, 42);
         screen.input = "x".to_string();
-        let frame = layout(&screen, 40, 20, &MadSkin::default(), &Theme::dark());
-
+        let frame = layout(&screen, 80, 20, &MadSkin::default(), &Theme::dark());
         let status = strip_ansi(&frame.status[0]);
         assert!(status.contains("[build]"), "status: {status}");
+        assert!(status.contains("classic"), "status: {status}");
         assert!(status.contains("ctx 100/200000"), "status: {status}");
         assert!(status.contains("in 100"), "status: {status}");
         assert!(status.contains("out 42"), "status: {status}");
@@ -264,5 +290,73 @@ mod tests {
     #[test]
     fn ansi_stripping_removes_sgr() {
         assert_eq!(strip_ansi("\x1b[31mred\x1b[39m"), "red");
+    }
+
+    #[test]
+    fn echo_chrome_varies_by_layout() {
+        let skin = MadSkin::default();
+        let theme = Theme::dark();
+        for (layout, expected) in [
+            (UiLayout::Classic, ">> ping"),
+            (UiLayout::Hybrid, "> ping"),
+            (UiLayout::Zen, "ping"),
+        ] {
+            let rows = render_item(
+                &LiveContent::Echo("ping".to_string()),
+                40,
+                0,
+                &skin,
+                &theme,
+                layout,
+            );
+            assert_eq!(strip_ansi(&rows[0]), expected, "layout {layout:?}");
+        }
+    }
+
+    #[test]
+    fn zen_hides_reasoning() {
+        let skin = MadSkin::default();
+        let theme = Theme::dark();
+        let hidden = render_item(
+            &LiveContent::Reasoning("think".to_string()),
+            40,
+            0,
+            &skin,
+            &theme,
+            UiLayout::Zen,
+        );
+        assert!(hidden.is_empty());
+
+        let shown = render_item(
+            &LiveContent::Reasoning("think".to_string()),
+            40,
+            0,
+            &skin,
+            &theme,
+            UiLayout::Classic,
+        );
+        assert!(!shown.is_empty());
+    }
+
+    #[test]
+    fn hybrid_keeps_tool_result_separate() {
+        let skin = MadSkin::default();
+        let theme = Theme::dark();
+        let rows = render_item(
+            &LiveContent::ToolComplete {
+                name: "bash".to_string(),
+                args: "ls".to_string(),
+                output: "a\nb".to_string(),
+            },
+            40,
+            0,
+            &skin,
+            &theme,
+            UiLayout::Hybrid,
+        );
+        assert_eq!(rows.len(), 3, "label + 2 output lines: {rows:?}");
+        assert!(strip_ansi(&rows[0]).starts_with("⚙ bash: ls"));
+        assert!(strip_ansi(&rows[1]).contains("a"));
+        assert!(strip_ansi(&rows[2]).contains("b"));
     }
 }

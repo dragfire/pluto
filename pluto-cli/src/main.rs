@@ -271,6 +271,11 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                                         screen.toggle_mode();
                                         needs_draw = true;
                                     }
+                                crossterm::event::KeyCode::Char('l')
+                                    if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+                                        screen.cycle_layout();
+                                        needs_draw = true;
+                                    }
                                 crossterm::event::KeyCode::Enter => {
                                     if let Some(input) = screen.submit_input() {
                                         db.save_message(
