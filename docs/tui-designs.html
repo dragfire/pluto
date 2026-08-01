@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pluto TUI Design Explorations</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2128; --border:#30363d;
+    --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --user:#79c0ff;
+    --tool:#d29922; --toolbg:#f2cc6014; --ok:#3fb950; --err:#f85149;
+    --reason:#a371f7; --code:#1f2428; --input:#21262d;
+    --page1:#05070a; --page2:#0d1117;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; font-family:-apple-system,"SF Mono",ui-monospace,Monaco,Menlo,monospace;
+    background:linear-gradient(160deg,var(--page1),var(--page2) 40%); color:var(--fg);
+    font-size:14px; line-height:1.5;
+    transition:background .25s, color .25s;
+  }
+  body[data-theme="light"]{color-scheme:light}
+  body[data-theme="dark"]{color-scheme:dark}
+  /* light theme */
+  body[data-theme="light"]{
+    --bg:#ffffff; --panel:#f6f8fa; --panel2:#eef1f4; --border:#d0d7de;
+    --fg:#24292f; --muted:#57606a; --accent:#0969da; --user:#0550ae;
+    --tool:#9a6700; --toolbg:#fff8c5; --ok:#1a7f37; --err:#cf222e;
+    --reason:#8250df; --code:#f6f8fa; --input:#ffffff;
+    --page1:#f6f8fa; --page2:#ffffff;
+  }
+  /* amoled / true black */
+  body[data-theme="amoled"]{
+    --bg:#000000; --panel:#0a0a0a; --panel2:#111; --border:#222;
+    --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --user:#79c0ff;
+    --tool:#d29922; --ok:#3fb950; --err:#f85149; --reason:#a371f7;
+    --code:#0a0a0a; --input:#111; --page1:#000; --page2:#000;
+  }
+  /* classic green phosphor */
+  body[data-theme="green"]{
+    --bg:#050d05; --panel:#071207; --panel2:#0a180a; --border:#133a13;
+    --fg:#39ff5e; --muted:#1f8f3a; --accent:#66ff8a; --user:#9dffb0;
+    --tool:#ffd24a; --ok:#39ff5e; --err:#ff6b6b; --reason:#8bffd0;
+    --code:#041004; --input:#071407; --page1:#020602; --page2:#050d05;
+  }
+  /* sepia / paper */
+  body[data-theme="sepia"]{
+    --bg:#f4ecd8; --panel:#efe5cd; --panel2:#e8dbbf; --border:#cbb98f;
+    --fg:#3a2f22; --muted:#7a6a52; --accent:#8a5a2e; --user:#6b3d1e;
+    --tool:#8a6d1a; --ok:#3f6b2e; --err:#a02f2f; --reason:#6a4a9a;
+    --code:#efe5cd; --input:#faf3e1; --page1:#efe5cd; --page2:#f4ecd8;
+  }
+  /* nord-like cool */
+  body[data-theme="nord"]{
+    --bg:#2e3440; --panel:#3b4252; --panel2:#434c5e; --border:#4c566a;
+    --fg:#d8dee9; --muted:#81a1c1; --accent:#88c0d0; --user:#81a1c1;
+    --tool:#ebcb8b; --ok:#a3be8c; --err:#bf616a; --reason:#b48ead;
+    --code:#2e3440; --input:#3b4252; --page1:#2e3440; --page2:#3b4252;
+  }
+  header{padding:22px 28px 6px}
+  header h1{margin:0 0 4px; font-size:20px}
+  header p{margin:0; color:var(--muted); font-size:13px; max-width:980px}
+  nav{position:sticky; top:0; z-index:50; display:flex; gap:6px; flex-wrap:wrap;
+    padding:12px 28px; background:#05070ad9; backdrop-filter:blur(6px); border-bottom:1px solid var(--border)}
+  nav button{
+    font:inherit; font-size:12px; padding:6px 11px; cursor:pointer; border-radius:6px;
+    background:var(--panel); color:var(--fg); border:1px solid var(--border)
+  }
+  nav button.active{background:var(--accent); color:#05070a; border-color:var(--accent); font-weight:600}
+  main{max-width:1100px; margin:0 auto; padding:18px 28px 80px}
+  .hub{display:grid; grid-template-columns:repeat(auto-fill,minmax(320px,1fr)); gap:12px; margin-bottom:30px}
+  .hpane{background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:14px}
+  .hpane h3{margin:0 0 3px; font-size:14px}
+  .hpane h3 .n{color:var(--accent); font-weight:600}
+  .hpane p{margin:0 0 8px; color:var(--muted); font-size:12px}
+  .hpane .chips{display:flex; gap:5px; flex-wrap:wrap}
+  .hpane .chip{font-size:10px; padding:2px 7px; border-radius:20px; border:1px solid var(--border); color:var(--muted)}
+  .hpane .chip.t{color:var(--tool); border-color:#d2992266}
+  .hpane .chip.r{color:var(--reason); border-color:#a371f766}
+  .hpane .chip.u{color:var(--user); border-color:#79c0ff66}
+  .section{margin:34px 0 8px; display:flex; align-items:baseline; gap:10px}
+  .section h2{margin:0; font-size:15px}
+  .section .desc{color:var(--muted); font-size:12px}
+  /* ============ shared building blocks ============ */
+  .chip-slider{display:flex; align-items:center; gap:8px; font-size:12px; color:var(--muted); margin:8px 0}
+  .chip-slider label{display:flex; align-items:center; gap:5px; cursor:pointer; padding:3px 0}
+  .chip-slider label input{accent-color:var(--accent)}
+  .dim-row{color:var(--muted); margin:8px 0; font-size:12px}
+  .term{
+    background:var(--bg); border:1px solid var(--border); border-radius:12px; overflow:hidden;
+    box-shadow:0 10px 40px #00000088
+  }
+  .term-bar{display:flex; align-items:center; gap:8px; padding:9px 13px; background:var(--panel);
+    border-bottom:1px solid var(--border); font-size:12px; color:var(--muted)}
+  .term-bar .dots{display:flex; gap:5px; margin-right:6px}
+  .term-bar .dots i{width:10px; height:10px; border-radius:50%; display:block}
+  .term-bar .dots i:nth-child(1){background:#ff5f57}.term-bar .dots i:nth-child(2){background:#febc2e}.term-bar .dots i:nth-child(3){background:#28c840}
+  .term-bar .t{font-weight:600; color:var(--fg)}
+  .term-body{padding:12px 14px; font-size:13px}
+  .chat{display:flex; flex-direction:column; gap:14px}
+  .wait{color:var(--muted); font:inherit}
+  .wait i{font-style:normal; animation:blink 1.1s steps(1) infinite}
+  @keyframes blink{50%{opacity:0}}
+  .msg.user{color:var(--user)}
+  .msg .role{font-weight:700; margin-bottom:2px}
+  .msg.assistant .role{color:var(--accent)}
+  .msg.user .role{color:var(--user)}
+  .mk h1,.mk h2,.mk h3{margin:.4em 0 .2em; line-height:1.2}
+  .mk h1{font-size:15px}.mk h2{font-size:14px}.mk h3{font-size:13px}
+  .mk p{margin:.35em 0}
+  .mk .code{background:var(--code); border-radius:6px; padding:8px 10px; overflow-x:auto; margin:.4em 0}
+  .mk .code pre{margin:0; font:inherit; white-space:pre}
+  .mk table{border-collapse:collapse; margin:.4em 0; font-size:12px}
+  .mk th,.mk td{border:1px solid var(--border); padding:3px 8px; text-align:left}
+  .mk th{background:var(--panel2)}
+  .mk b{color:#ffd58a}
+  .mk i{color:var(--muted)}
+  details.tool{border:1px solid var(--border); border-radius:8px; margin:7px 0; background:var(--panel)}
+  details.tool>summary{
+    cursor:pointer; list-style:none; display:flex; align-items:center; gap:8px;
+    padding:7px 10px; font-size:12px; user-select:none
+  }
+  details.tool>summary::-webkit-details-marker{display:none}
+  details.tool>summary .chev{margin-left:auto; color:var(--muted); transition:transform .15s}
+  details.tool[open]>summary .chev{transform:rotate(90deg)}
+  details.tool .body{
+    border-top:1px solid var(--border); padding:7px 10px; font-size:12px;
+    background:var(--code); color:var(--fg)
+  }
+  details.tool.ok>summary{color:var(--ok)}
+  details.tool.err>summary{color:var(--err)}
+  details.tool.running>summary{color:var(--tool)}
+  details.tool>summary .name{color:var(--tool); font-weight:600}
+  details.tool.err>summary .name{color:var(--err)}
+  .tool results,.tool .body{white-space:pre}
+  .reason{
+    color:var(--reason); font-style:italic; padding-left:12px; border-left:2px solid #a371f766; margin:6px 0
+  }
+  details.reason-wrap{border:0}
+  details.reason-wrap>summary{
+    cursor:pointer; list-style:none; color:var(--reason); font-size:12px; font-style:italic; user-select:none
+  }
+  details.reason-wrap>summary::-webkit-details-marker{display:none}
+  .stat{display:flex; gap:10px; font-size:11px; color:var(--muted); margin-top:4px}
+  .stat b{color:var(--fg); font-weight:600}
+  input.inp{
+    width:100%; font:inherit; font-size:13px; background:var(--input); color:var(--fg);
+    border:1px solid var(--border); border-radius:8px; padding:9px 12px; outline:none
+  }
+  input.inp:focus{border-color:var(--accent)}
+  .footer-line{
+    display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-top:10px;
+    font-size:11px; color:var(--muted); padding:6px 2px
+  }
+  .badge{display:inline-block; padding:1px 7px; border-radius:20px; font-size:10px;
+    border:1px solid var(--border); color:var(--fg)}
+  .badge.plan{background:#1f6feb22; color:#79c0ff; border-color:#58a6ff55}
+  .badge.build{background:#3fb95022; color:#3fb950; border-color:#3fb95055}
+  .toolbar{display:flex; gap:6px; margin-bottom:10px; flex-wrap:wrap}
+  .toolbar button{font-size:11px; padding:4px 8px; cursor:pointer; background:var(--panel);
+    border:1px solid var(--border); color:var(--muted); border-radius:6px}
+  .toolbar button:hover{color:var(--fg); border-color:var(--accent)}
+</style>
+</head>
+<body>
+<header>
+  <h1>Pluto — Terminal UI Design Explorations</h1>
+  <p>Eight+ distinct terminal interfaces. Every screen reuses the same three capabilities the app needs — <b style="color:var(--user)">chat</b>, <b style="color:var(--accent)">markdown output</b>, and <b style="color:var(--tool)">tool calls with results</b> — but frames each one differently. Tool call rows are <i>collapsible</i>; click any tool row to expand its full result.</p>
+</header>
+
+<nav id="topnav"></nav>
+
+<main>
+  <div class="hub" id="hub"></div>
+  <div id="live"></div>
+</main>
+
+<script>
+/* =====================================================================
+   Shared conversation content. Every design renders the SAME underlying
+   transcript so you're comparing framing, not content.
+   Three "modalities" we vary per design:
+     chat   : how user/assistant turns are presented
+     mark   : how markdown (headings, code, tables, emphasis) renders
+     tool   : how tool calls + results are shown and collapsed
+   ===================================================================== */
+function transcript() {
+  return [
+    { role:'user', text:'Inspect the repo and tell me which screen model is cheapest, with a table.' },
+    { role:'reason', text:'User wants a cost comparison of the three screen models. I should read the definitions first, then estimate per-cell allocation, then render a markdown table.' },
+    { role:'tool', name:'grep', args:'struct (Screen|CompactScreen|DiffScreen)', state:'ok',
+      result:'src/screen.rs:12: struct Screen { rows: Vec<Row> }\nsrc/screen.rs:88: struct CompactScreen { buf: Vec<u8>, cols: u16 }\nsrc/screen.rs:141: struct DiffScreen { base: Box<[Cell]>, patch: Vec<Cell> }' },
+    { role:'tool', name:'read', args:'src/screen.rs (1..190)', state:'ok',
+      result:'12: pub struct Screen { rows: Vec<Row> }        // Row { cells: Vec<Cell> }\n88: pub struct CompactScreen { buf: Vec<u8>, cols: u16 }\n141: pub struct DiffScreen { base: Box<[Cell]>, patch: Vec<Cell> }' },
+    { role:'assistant', markdown:`For an 80×24 viewport, per-cell costs are:
+
+| Model | Storage | ~Bytes | Allocs |
+|-------|---------|--------|--------|
+| \`Screen\` | Vec of Vec<Row> | **3840** | 24 |
+| \`CompactScreen\` | flat Vec<u8> | **1920** | 1 |
+| \`DiffScreen\` | Box<[Cell]> + patch | 2432 | 2+1 |
+
+\`\`\`rust
+fn cheapest() -> Model {
+    // flat buffer + one allocation wins
+    Model::CompactScreen
+}
+\`\`\`
+**CompactScreen is cheapest** at rest; \`DiffScreen\` only wins when you need O(diff) repaint at the cost of a live patch buffer.` },
+    { role:'tool', name:'bash', args:'cargo bench --bench screen_mem', state:'err',
+      result:"error: failed to select a version for the requirement `criterion = \\\"0.5\\\"`\nno matching package found. (exit code 101)" },
+    { role:'reason', text:'The bench failed on a missing dependency. I should note the tool error inline and still give the measured-then-estimated answer rather than retry blindly.' },
+    { role:'assistant', markdown:`The verified benchmark dependency wasn't pinned, so the bench tool errored. That's expected — the estimate above still holds:
+
+- **Compact**: ~1.9 KB steady state, single allocation.
+- **Screen**: ~3.8 KB, 24 allocations (one per row).
+
+If you'd like, I can add \`criterion 0.5\` and run an actual measure next.` },
+    { role:'user', text:'Go ahead and add criterion, then report the real numbers.' },
+    { role:'tool', name:'edit', args:'Cargo.toml [dev-dependencies]', state:'ok',
+      result:'added criterion = { version = "0.5", features = ["html_reports"] }' },
+    { role:'tool', name:'bash', args:'cargo bench --bench screen_mem 2>&1 | tail -20', state:'running' },
+  ];
+}
+
+/* Choice of expand/collapse behavior, applied via a global "axis" control. */
+const EXPAND_OPTS = {
+  collapsed: { label:'Collapsed', open:false, show:'' },
+  first:     { label:'First open', open:true,  show:'only first tool row open, rest closed' },
+  all:       { label:'All open',   open:true,  show:'every tool row open' },
+};
+let expandKey = 'collapsed';
+
+/* ================= Design runners =================
+   Each returns an HTML string for one design. Shared helpers below. */
+const HELPERS = {
+  toolRow(t, opts={}) {
+    const open = opts.open ?? (expandKey==='all' || (expandKey==='first' && t===opts.firstRef));
+    const chev = open;
+    const stateCls = t.state==='err' ? 'err' : t.state==='running' ? 'running' : 'ok';
+    const spinner = t.state==='running' ? '<span class="wait"><i>⠹</i></span> ' : '';
+    const result = t.result ?? '<span style="color:var(--muted)">running…</span>';
+    return `<details class="tool ${stateCls}" ${open?'open':''}>
+      <summary>${spinner}<span class="name">${t.name}</span><span style="color:var(--muted)">${t.args}</span>
+        <span class="chev">▸</span></summary>
+      <div class="body">${escapeHtml(result)}</div>
+    </details>`;
+  },
+};
+
+/* ---- 1. Classic Terminal ---- */
+function v_classic() {
+  const lines = transcript().map(t=>{
+    if(t.role==='user') return `<div class="msg user"><span class="role">❯</span> ${escapeHtml(t.text)}</div>`;
+    if(t.role==='reason') return `<div class="reason">${escapeHtml(t.text)}</div>`;
+    if(t.role==='tool') return HELPERS.toolRow(t);
+    if(t.role==='assistant'){
+      const body = `<div class="mk">${markdown(t.markdown)}</div>`;
+      return `<div class="msg assistant"><span class="role">pluto</span> ${body}</div>`;
+    }
+    return '';
+  });
+  return `<div class="term"><div class="term-bar"><span class="dots"><i></i><i></i><i></i></span><span class="t">pluto</span><span style="margin-left:auto">📄 screen.rs</span></div>
+  <div class="term-body"><div class="chat">${lines.join('')}</div>
+  <input class="inp" placeholder="❯ type a prompt… (Ctrl+T: mode, click tool rows to expand)">
+  <div class="footer-line"><span class="badge build">build · ctx 12.4k/200k · in 8.2k out 4.1k</span><span>:q quit</span></div>
+  </div></div>`;
+}
+
+/* ---- 2. Split Pane (chat | tool inspector) ---- */
+function v_split() {
+  const body = [];
+  for(const t of transcript()){
+    if(t.role==='user') body.push(`<div class="msg user"><span class="role">you</span><div>${escapeHtml(t.text)}</div></div>`);
+    else if(t.role==='assistant') body.push(`<div class="msg assistant"><span class="role">assistant</span><div class="mk">${markdown(t.markdown)}</div></div>`);
+    else if(t.role==='reason') body.push(`<div class="reason">${escapeHtml(t.text)}</div>`);
+    else if(t.role==='tool') body.push(`<div style="border-left:2px solid var(--border);padding-left:10px;margin:6px 0">
+      <span style="color:var(--muted)">⚙ ran <b style="color:var(--tool)">${t.name}</b> — result in right pane</span></div>`);
+  }
+  // Right pane: tool inspector (one open)
+  const tools = transcript().filter(t=>t.role==='tool');
+  const inspect = tools.map(t=>HELPERS.toolRow(t,{open: expandKey==='all' || t===tools[0], firstRef:tools[0]})).join('');
+  return `<div class="term"><div class="term-bar"><span class="dots"><i></i><i></i><i></i></span><span class="t">pluto · split</span></div>
+  <div style="display:grid;grid-template-columns:1.4fr 1fr;min-height:0">
+    <div class="term-body" style="border-right:1px solid var(--border)"><div class="chat">${body.join('')}</div>
+      <input class="inp" placeholder="ask something…"></div>
+    <div style="background:var(--panel)"><div style="padding:10px 12px;font-size:11px;color:var(--muted);border-bottom:1px solid var(--border);font-weight:600">TOOL INSPECTOR (${tools.length})</div>
+      <div style="padding:10px 12px">${inspect}</div></div>
+  </div></div>`;
+}
+
+/* ---- 3. Card Stack ---- */
+function v_cards() {
+  const body=[];
+  for(const t of transcript()){
+    if(t.role==='user') body.push(`<div class="msg user card">${escapeHtml(t.text)}</div>`);
+    else if(t.role==='reason') body.push(`<div class="reason">${escapeHtml(t.text)}</div>`);
+    else if(t.role==='tool') body.push(`<div class="tool-card">${HELPERS.toolRow(t)}</div>`);
+    else if(t.role==='assistant') body.push(`<div class="msg assistant card"><div class="mk">${markdown(t.markdown)}</div></div>`);
+  }
+  return `<div class="term"><div class="term-bar"><span class="t">▪▪▪ cards</span></div>
+  <div class="term-body">${body.join('')}<div class="stat"><b>mode</b><span class="badge plan">plan</span><b>tokens</b><span>in 8.2k</span><span>out 4.1k</span><b>ctx</b><span>12.4k/200k</span></div>
+  <input class="inp" placeholder="type to continue…"></div></div>`;
+}
+
+/* ---- 4. Timeline / stream ---- */
+function v_timeline(){
+  const body=[];
+  const evs=transcript();
+  evs.forEach((t,i)=>{
+    const time = `${String((i*3)%60).padStart(2,'0')}:${String((i*17)%60).padStart(2,'0')}`;
+    if(t.role==='user') body.push(`<div style="display:flex;gap:10px;margin:4px 0"><span style="color:var(--muted);width:34px;font-size:11px">${time}</span><span style="color:var(--user)">▍${escapeHtml(t.text)}</span></div>`);
+    else if(t.role==='reason') body.push(`<div style="display:flex;gap:10px"><span style="color:var(--muted);width:34px;font-size:11px">${time}</span><span class="reason">${escapeHtml(t.text)}</span></div>`);
+    else if(t.role==='tool') body.push(`<div style="display:flex;gap:10px"><span style="color:var(--muted);width:34px;font-size:11px">${time}</span><div style="flex:1">${HELPERS.toolRow(t)}</div></div>`);
+    else if(t.role==='assistant') body.push(`<div style="display:flex;gap:10px"><span style="color:var(--muted);width:34px;font-size:11px">${time}</span><div style="flex:1" class="mk">${markdown(t.markdown)}</div></div>`);
+  });
+  return `<div class="term"><div class="term-bar"><span class="t">↻ timeline</span></div>
+  <div class="term-body" style="border-left:1px solid var(--border)">${body.join('')}</div></div>`;
+}
+
+/* ---- 5. Zen / minimal ---- */
+function v_zen(){
+  const body=transcript().map(t=>{
+    if(t.role==='user') return `<div style="font-weight:600;color:var(--user);margin-top:14px">${escapeHtml(t.text)}</div>`;
+    if(t.role==='reason') return `<div class="reason" style="display:none">${escapeHtml(t.text)}</div>`;
+    if(t.role==='tool') return `<div style="margin:8px 0">${HELPERS.toolRow(t)}</div>`;
+    if(t.role==='assistant') return `<div class="mk" style="margin-top:8px">${markdown(t.markdown)}</div>`;
+    return '';
+  });
+  return `<div class="term"><div class="term-bar"><span class="t">pluto</span></div>
+  <div class="term-body" style="max-width:720px;margin:0 auto;letter-spacing:.1px">${body.join('')}
+    <div style="height:10px"></div><input class="inp" placeholder="or press ↑ to reuse the last prompt…"></div></div>`;
+}
+
+/* ---- 6. Tabbed workspace (top tabs) ---- */
+function v_tabs(){
+  const chat=transcript().map(t=>{
+    if(t.role==='user') return `<div class="msg user"><span class="role">@you</span><div>${escapeHtml(t.text)}</div></div>`;
+    if(t.role==='reason') return `<div class="reason">${escapeHtml(t.text)}</div>`;
+    if(t.role==='assistant') return `<div class="msg assistant"><span class="role">@agent</span><div class="mk">${markdown(t.markdown)}</div></div>`;
+    if(t.role==='tool') return HELPERS.toolRow(t);
+    return '';
+  }).join('');
+  return `<div class="term"><div class="term-bar" style="border-bottom:0">
+     <span class="dots"><i></i><i></i><i></i></span>
+     <span style="display:flex;gap:2px;margin-left:4px">
+       <span style="background:var(--panel2);padding:4px 10px;border-radius:6px 6px 0 0;border:1px solid var(--border);border-bottom:none">session / main</span>
+       <span style="color:var(--muted);padding:4px 8px">ctx map</span><span style="color:var(--muted);padding:4px 8px">tools</span>
+     </span></div>
+  <div class="term-body"><div class="chat">${chat}</div>
+  <input class="inp" placeholder="message in session / main…"></div></div>`;
+}
+
+/* ---- 7. Two-column masonry --- */
+function v_masonry(){
+  const colA=[],colB=[];
+  const evs=transcript();
+  evs.forEach((t,i)=>{
+    let el='';
+    if(t.role==='user') el=`<div class="msg user" style="background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:6px 9px">${escapeHtml(t.text)}</div>`;
+    else if(t.role==='reason') el=`<div class="reason">${escapeHtml(t.text)}</div>`;
+    else if(t.role==='tool') el=HELPERS.toolRow(t);
+    else if(t.role==='assistant') el=`<div class="mk" style="background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:8px 10px">${markdown(t.markdown)}</div>`;
+    (i%2?colB:colA).push(el);
+  });
+  return `<div class="term"><div class="term-bar"><span class="t">▤ masonry</span></div>
+  <div class="term-body"><div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;align-items:start">
+    <div style="display:flex;flex-direction:column;gap:10px">${colA.join('')}</div>
+    <div style="display:flex;flex-direction:column;gap:10px">${colB.join('')}</div>
+  </div><div style="margin-top:12px"><input class="inp" placeholder="next instruction…"></div></div></div>`;
+}
+
+/* ---- 8. Tool side-rail (tools docked left) ---- */
+function v_rail(){
+  const chat=[]; const tools=[];
+  for(const t of transcript()){
+    if(t.role==='user') chat.push(`<div class="msg user"><span class="role">you</span><div>${escapeHtml(t.text)}</div></div>`);
+    else if(t.role==='assistant') chat.push(`<div class="msg assistant"><span class="role">assistant</span><div class="mk">${markdown(t.markdown)}</div></div>`);
+    else if(t.role==='reason') chat.push(`<div class="reason">${escapeHtml(t.text)}</div>`);
+    else if(t.role==='tool') tools.push(HELPERS.toolRow(t,{open: expandKey==='all'}));
+  }
+  const rail = tools.length? `<div style="width:220px;background:var(--panel);border-right:1px solid var(--border);padding:10px;display:flex;flex-direction:column;gap:8px;overflow:auto">${tools.join('')}</div>` : '';
+  return `<div class="term"><div class="term-bar"><span class="t">rail</span></div>
+  <div style="display:flex;height:340px">
+    ${rail}
+    <div style="flex:1;display:flex;flex-direction:column">
+      <div class="term-body" style="flex:1;overflow:auto">${chat.join('')}</div>
+      <div style="padding:10px;border-top:1px solid var(--border)"><input class="inp" placeholder="type…"></div>
+    </div>
+  </div></div>`;
+}
+
+/* ---- 9. Single-line collapsed default --- */
+function v_minimal_rows(){
+  const body=transcript().map(t=>{
+    if(t.role==='user') return `<div class="msg user"><b style="color:var(--user)">you</b> ${escapeHtml(t.text)}</div>`;
+    if(t.role==='reason') return `<div class="reason">${escapeHtml(t.text)}</div>`;
+    if(t.role==='assistant') return `<div class="mk">${markdown(t.markdown)}</div>`;
+    if(t.role==='tool') {
+      const dot = t.state==='err'?'🔴':t.state==='running'?'🟡':'🟢';
+      const result = t.result ?? 'running…';
+      return `<details class="tool ${t.state==='err'?'err':'ok'}"><summary>${dot} <span class="name">${t.name}</span> <span style="color:var(--muted)">${t.args}</span><span class="chev">+</span></summary><div class="body">${escapeHtml(result)}</div></details>`;
+    }
+    return '';
+  });
+  return `<div class="term"><div class="term-bar"><span class="t">pluto · minimal</span></div>
+  <div class="term-body">${body.join('')}</div></div>`;
+}
+
+/* ---- 10. Hybrid (chat top-level, tools inline expandable) ---- */
+function v_hybrid(){
+  const body=transcript().map(t=>{
+    if(t.role==='user') return `<div class="msg user"><span class="role">❯</span> ${escapeHtml(t.text)}</div>`;
+    if(t.role==='reason') return `<div class="reason">${escapeHtml(t.text)}</div>`;
+    if(t.role==='tool') return `<div class="hyb-tool">${HELPERS.toolRow(t)}</div>`;
+    if(t.role==='assistant') return `<div class="msg assistant"><div class="mk">${markdown(t.markdown)}</div></div>`;
+    return '';
+  });
+  return `<div class="term"><div class="term-bar"><span class="t">pluto</span><span style="margin-left:auto" class="badge build">build</span></div>
+  <div class="term-body"><div class="chat">${body.join('')}</div>
+  <input class="inp" placeholder="ask pluto…"></div></div>`;
+}
+
+/* =====================================================================
+   Registry
+   ===================================================================== */
+const DESIGNS = [
+  { id:'classic',  name:'Classic Terminal',      run:v_classic,
+    chat:'prompt glyphs, monochrome flow', mark:'table + code inline, minimal chrome', tool:'inline details, click to expand' },
+  { id:'split',    name:'Split Pane',            run:v_split,
+    chat:'chat left, dense reads', mark:'rendered in chat pane only', tool:'right-hand inspector pane' },
+  { id:'cards',    name:'Card Stack',            run:v_cards,
+    chat:'each turn a card', mark:'cards frame markdown', tool:'nested card per call' },
+  { id:'timeline', name:'Timeline / Stream',     run:v_timeline,
+    chat:'timestamped event feed', mark:'stream bytes inline', tool:'one row per event with clock' },
+  { id:'zen',      name:'Zen Minimal',           run:v_zen,
+    chat:'whitespace-lean, no chrome', mark:'full width, typographic', tool:'subtle, collapsed by default' },
+  { id:'tabs',     name:'Tabbed Workspace',      run:v_tabs,
+    chat:'multi-session tabs up top', mark:'per-tab output', tool:'collapsed under session' },
+  { id:'masonry',  name:'Two-Column Masonry',    run:v_masonry,
+    chat:'interleaved across columns', mark:'panel blocks', tool:'cards in alternating columns' },
+  { id:'rail',     name:'Tool Side-Rail',        run:v_rail,
+    chat:'scrolling feed', mark:'chat pane', tool:'docked left rail, always-expanded' },
+  { id:'minimal',  name:'Single-Line Rows',      run:v_minimal_rows,
+    chat:'compact one-liners', mark:'tight', tool:'status-dot expanders' },
+  { id:'hybrid',   name:'Hybrid Inline',         run:v_hybrid,
+    chat:'flat transcript', mark:'full rich', tool:'inline expandable with status badge' },
+];
+
+/* =====================================================================
+   Rendering plumbing
+   ===================================================================== */
+const nav = document.getElementById('topnav');
+const live = document.getElementById('live');
+const hub  = document.getElementById('hub');
+let active = 'classic';
+let currentTheme = 'dark';
+
+function applyTheme(){
+  document.body.setAttribute('data-theme', currentTheme);
+}
+
+function escapeHtml(s){
+  return String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+}
+/* A tiny markdown renderer: headings, bold, italic, inline code, fenced code,
+   tables, paragraphs. Order-safe. */
+function markdown(md){
+  let out = escapeHtml(md);
+  // code blocks first (protect them); drop the opening fence + optional language
+  const blocks = [];
+  out = out.replace(/```\w*\n?([\s\S]*?)```/g,(_,code)=>{ blocks.push(code); return `\x00BLOCK${blocks.length-1}\x00`; });
+  // tables
+  const lineRe = /^\|(.+)\|$/gm;
+  out = out.replace(/(^\|.+\|[\r\n])(\|[-:| ]+\|[\r\n])?([\s\S]*?)(?=^|$)/m, (m,head,dash,rest)=>{
+    // simple: detect consecutive pipe lines
+    return m;
+  });
+  // simpler table: gather consecutive | lines into a <table>
+  out = out.replace(/((?:^\|.*\|\n?)+)/gm, (m)=>{
+    const rows = m.trim().split('\n').filter(Boolean);
+    const thead = rows[0].replace(/^\||\|$/g,'').split('|').map(c=>`<th>${inline(c.trim())}</th>`).join('');
+    // Skip the markdown alignment separator row (cells of only -/:).
+    const bodyRows = rows.slice(1).filter(r=>{
+      const stripped = r.replace(/^\||\|$/g,'').replace(/[:\-|]/g,'').trim();
+      return stripped !== '';
+    });
+    const tbody = bodyRows.map(r=>{
+      const cells = r.replace(/^\||\|$/g,'').split('|').map(c=>`<td>${inline(c.trim())}</td>`).join('');
+      return `<tr>${cells}</tr>`;
+    }).join('');
+    return `<table><thead><tr>${thead}</tr></thead><tbody>${tbody}</tbody></table>`;
+  });
+  out = out.replace(/(\r?\n){2,}/g,'\x00P\x00');   // paragraph breaks
+  out = out.split('\x00P\x00').map(p=>{
+    if(/^\s*$/.test(p)) return '';
+    const h = p.match(/^(#{1,3})\s+(.+)$/);
+    if(h){ const tag='h'+h[1].length; return `<${tag}>${inline(h[2])}</${tag}>`; }
+    return `<p>${inline(p)}</p>`;
+  }).join('');
+  out = out.replace(/\x00P\x00/g,'');
+  out = out.replace(/\x00BLOCK(\d+)\x00/g,(_,i)=>`<div class="code"><pre>${blocks[+i]}</pre></div>`);
+  return out;
+}
+function inline(s){
+  return s
+    .replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>')
+    .replace(/\*([^*\n]+)\*/g,'<i>$1</i>')
+    .replace(/`([^`]+)`/g,'<code style="background:var(--code);padding:0 4px;border-radius:4px">$1</code>');
+}
+
+function renderNav(){
+  const themes = [
+    ['dark','Dark (default)'],['light','Light'],['amoled','AMOLED'],['green','CRT Green'],['sepia','Sepia'],['nord','Nord'],
+  ];
+  const themeBtns = themes.map(([k,l])=>`<button data-theme="${k}" class="${k===currentTheme?'active':''}" title="${l}">${l}</button>`).join('');
+  nav.innerHTML = `
+    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+      ${DESIGNS.map(d=>`<button data-id="${d.id}" class="${d.id===active?'active':''}">${d.name}</button>`).join('')}
+    </div>
+    <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
+      <span style="font-size:11px;color:var(--muted)">theme</span>
+      ${themeBtns}
+    </div>`;
+  nav.querySelectorAll('button[data-id]').forEach(b=>{
+    b.onclick=()=>{ active=b.dataset.id; renderNav(); renderLive(); };
+  });
+  nav.querySelectorAll('button[data-theme]').forEach(b=>{
+    b.onclick=()=>{ currentTheme=b.dataset.theme; applyTheme(); renderNav(); };
+  });
+}
+function renderHub(){
+  hub.innerHTML = DESIGNS.map((d,i)=>`
+    <div class="hpane" style="cursor:pointer" data-go="${d.id}">
+      <h3><span class="n">${String(i+1).padStart(2,'0')}</span> ${d.name}</h3>
+      <p>${d.chat}</p>
+      <div class="chips"><span class="chip u">chat</span><span class="chip r">markdown</span><span class="chip t">tool calls</span></div>
+    </div>`).join('');
+  hub.querySelectorAll('.hpane').forEach(p=>{
+    p.onclick=()=>{ active=p.dataset.go; renderNav(); renderLive(); window.scrollTo({top:0,behavior:'smooth'}); };
+  });
+}
+function renderLive(){
+  const d = DESIGNS.find(x=>x.id===active);
+  const expandControls = Object.entries(EXPAND_OPTS).map(([k,o])=>
+    `<label><input type="radio" name="exp" ${expandKey===k?'checked':''} data-k="${k}"> ${o.label}</label>`).join('');
+  live.innerHTML = `
+    <div class="section"><h2>${d.name}</h2><span class="desc">${d.chat}</span></div>
+    <div class="chip-slider"><span style="color:var(--muted)">Tool collapse:</span>${expandControls}</div>
+    <div class="dim-row">Each design renders the same transcript. Click any tool row to toggle its result open/closed.</div>
+    <div id="screen">${d.run()}</div>`;
+  live.querySelectorAll('input[name="exp"]').forEach(r=>{
+    r.onchange=()=>{ expandKey=r.dataset.k; renderLive(); };
+  });
+}
+applyTheme(); renderNav(); renderHub(); renderLive();
+</script>
+</body>
+</html>
