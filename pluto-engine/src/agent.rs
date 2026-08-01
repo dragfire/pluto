@@ -1,22 +1,304 @@
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
 
 use anyhow::Result;
-use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use tracing::Instrument;
+use tokio::sync::mpsc;
 
-use crate::providers::{LlmProviderRegistry, StreamEvent, ToolCall};
-use crate::store::{HistoryStore, Message, Role};
+use crate::providers::{LlmProviderRegistry, ToolCall, ToolCallId};
+use crate::store::HistoryStore;
 use crate::tools::{ExecutionContext, ToolRegistry};
 
+// ---------------------------------------------------------------------------
+// Agent behavior specification (trait + TOML adapter)
+// ---------------------------------------------------------------------------
+
+/// Filter controlling which tools an agent is allowed to use.
+///
+/// TOML representation:
+/// ```toml
+/// tools = "all"           # All
+/// tools = "none"          # None
+/// tools = ["read_file"]   # Subset
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ToolFilter {
+    /// Agent may use all registered tools.
+    #[default]
+    All,
+    /// Agent may use only the named tools.
+    Subset(Vec<String>),
+    /// Agent may not use any tools (e.g. a planning agent).
+    None,
+}
+
+impl ToolFilter {
+    /// Returns true if the named tool is permitted by this filter.
+    pub fn is_allowed(&self, tool_name: &str) -> bool {
+        match self {
+            ToolFilter::All => true,
+            ToolFilter::None => false,
+            ToolFilter::Subset(names) => names.iter().any(|n| n == tool_name),
+        }
+    }
+}
+
+impl Serialize for ToolFilter {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            ToolFilter::All => serializer.serialize_str("all"),
+            ToolFilter::None => serializer.serialize_str("none"),
+            ToolFilter::Subset(names) => names.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolFilter {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de;
+
+        struct ToolFilterVisitor;
+
+        impl<'de> de::Visitor<'de> for ToolFilterVisitor {
+            type Value = ToolFilter;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str(r#"a string ("all" or "none") or a list of tool names"#)
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                match value {
+                    "all" => Ok(ToolFilter::All),
+                    "none" => Ok(ToolFilter::None),
+                    _ => Err(de::Error::custom(format!(
+                        r#"unknown tool filter "{value}", expected "all" or "none" or a list of tool names"#
+                    ))),
+                }
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                let mut names = Vec::new();
+                while let Some(name) = seq.next_element::<String>()? {
+                    names.push(name);
+                }
+                Ok(ToolFilter::Subset(names))
+            }
+        }
+
+        deserializer.deserialize_any(ToolFilterVisitor)
+    }
+}
+
+/// The behavior interface for an agent. Defines *what* the agent does
+/// (system prompt, which LLM, which tools, turn limit) — not *how* it runs
+/// (that's `AgentRunner`'s job).
+///
+/// `AgentSpec` is the TOML-configurable adapter. Users who need custom
+/// logic (e.g. dynamic tool selection) can implement this trait directly.
+pub trait Agent: Send + Sync {
+    /// Unique name for this agent type (e.g. "build", "plan", "custom-reviewer").
+    fn name(&self) -> &str;
+
+    /// Which LLM provider to use (must match a key in `LlmProviderRegistry`).
+    fn provider_id(&self) -> &str;
+
+    /// System prompt injected as the first message in every LLM call.
+    fn system_prompt(&self) -> &str;
+
+    /// Which tools this agent is allowed to use.
+    fn allowed_tools(&self) -> ToolFilter;
+
+    /// Maximum LLM turns before the agent is forced into `Faulted`.
+    fn max_turns(&self) -> usize;
+}
+
+/// Reserved agent names — users cannot define agents with these names in TOML.
+/// They come pre-configured as built-in `AgentSpec` defaults.
+pub const RESERVED_AGENTS: &[&str] = &["build", "plan"];
+
+/// A TOML-configurable agent spec. Implements the `Agent` trait.
+///
+/// ```toml
+/// [[agents]]
+/// name = "custom-reviewer"
+/// provider = "claude"
+/// system_prompt = "You are a code reviewer..."
+/// tools = ["read_file"]
+/// max_turns = 40
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSpec {
+    pub name: String,
+    pub provider: String,
+    pub system_prompt: String,
+    #[serde(default = "ToolFilter::default")]
+    pub tools: ToolFilter,
+    #[serde(default = "default_max_turns")]
+    pub max_turns: usize,
+}
+
+fn default_max_turns() -> usize {
+    80
+}
+
+impl Agent for AgentSpec {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn provider_id(&self) -> &str {
+        &self.provider
+    }
+
+    fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    fn allowed_tools(&self) -> ToolFilter {
+        self.tools.clone()
+    }
+
+    fn max_turns(&self) -> usize {
+        self.max_turns
+    }
+}
+
+impl AgentSpec {
+    /// Built-in "build" agent — general-purpose coding agent with all tools.
+    pub fn build() -> Self {
+        todo!("define build agent's system prompt + tool filter")
+    }
+
+    /// Built-in "plan" agent — planning-only, no tool execution.
+    pub fn plan() -> Self {
+        todo!("define plan agent's system prompt + no tools")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent FSM state
+// ---------------------------------------------------------------------------
+
+/// The persistent state of the agent FSM.
+///
+/// The LLM-busy period is a single state, `AwaitingLlm`, with a `phase`
+/// field marking what the stream is producing (D8, amended — the former
+/// `Thinking`/`Streaming`/`Reasoning` triad shared five of six transition
+/// arms, so it is one state with a phase marker, not three states):
+/// - `Connecting` — request sent, no tokens yet (spinner only)
+/// - `Streaming` — assistant tokens arriving
+/// - `Reasoning` — reasoning tokens arriving
+///
+/// The state carries **no accumulated text**. The text lives in
+/// `spawn_llm_task`'s local `String` accumulator and is saved to the DB as
+/// a message on completion/cancel (D10). `phase` exists for control flow
+/// and logging only; phase changes are not persisted (D2 persists on
+/// variant change) and are not recovery-critical.
+///
+/// Stored in the `agent_states` table as serde JSON. Persisted only when the
+/// state **variant** changes (D2) so a crash mid-turn leaves a recoverable
+/// record rather than a stuck `AwaitingLlm` row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentState {
-    AwaitingUser,
-    Thinking,
-    ExecutingTool { calls: Vec<ToolCall> },
-    Finished,
+    /// No turn in progress. The agent is waiting for an `AgentInput::Prompt`
+    /// to begin a new turn.
+    Idle,
+    /// An LLM stream is in flight. A background `spawn_llm_task` is running.
+    AwaitingLlm { phase: LlmPhase },
+    /// One or more tool calls are running concurrently. `pending` is the set
+    /// of tool-call IDs that have not yet reported back via `ToolCompleted` or
+    /// `ToolFailed`. The `run_loop` mirrors this set with a `HashMap<String,
+    /// JoinHandle>` for hard-abort on `CancelRequested`.
+    ExecutingTools { pending: HashSet<ToolCallId> },
+    /// A recoverable failure (network error, max-turns overflow, unknown
+    /// provider). Recovery: `Faulted + Prompt -> AwaitingLlm` (D5). A late
+    /// `LlmFailed` arriving here is dropped — the first error is the root
+    /// cause and is kept.
+    Faulted(String),
 }
+
+/// Phase marker within `AgentState::AwaitingLlm` — what the in-flight LLM
+/// stream is currently producing. This is **data, not a state**:
+/// `StreamingStarted`/`ReasoningStarted` update this field on every
+/// reason↔assistant switch; they do not move the FSM to a new variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LlmPhase {
+    /// Request sent, no tokens yet (spinner only).
+    Connecting,
+    /// Assistant tokens are arriving.
+    Streaming,
+    /// Reasoning tokens are arriving.
+    Reasoning,
+}
+
+// ---------------------------------------------------------------------------
+// FSM inputs (drive channel)
+// ---------------------------------------------------------------------------
+
+/// Inputs that drive the FSM forward, consumed by `AgentRunner::run_loop` on
+/// the `input_rx` channel.
+///
+/// Two categories (D9):
+/// - **External** (`Prompt`, `CancelRequested`): sent by frontends via
+///   `AgentRunner::prompt()` / `AgentRunner::cancel()`. Frontends never
+///   construct internal variants.
+/// - **Internal** (`StreamingStarted`, `ReasoningStarted`, `LlmCompleted`,
+///   `LlmFailed`, `LlmCancelled`, `ToolCompleted`, `ToolFailed`): sent
+///   only by background tasks via the private `input_tx` channel.
+///
+/// `TextChunk`/`ReasoningChunk` are NOT here — they're `AgentEvent`s
+/// (rendering channel), not `AgentInput`s (control flow). `spawn_llm_task`
+/// sends `AgentEvent::TextChunk` per token but `AgentInput::StreamingStarted`
+/// only on phase switches (D10).
+#[derive(Debug, Clone)]
+pub enum AgentInput {
+    // ── External (frontend → engine via AgentRunner::prompt() / AgentRunner::cancel()) ──
+    /// A prompt from any source (CLI, CI, web, test). In `Idle` this begins a
+    /// turn; in `Faulted` this recovers; in other states it is dropped+logged.
+    Prompt(String),
+    /// The frontend requested to cancel the current operation.
+    CancelRequested,
+
+    // ── Internal (background tasks → run_loop via private input_tx) ──
+    /// Assistant tokens started arriving. Updates `AwaitingLlm.phase` to
+    /// `LlmPhase::Streaming`. Sent by `spawn_llm_task` on the first assistant
+    /// token AND on every reason→assistant switch; the token chunks
+    /// themselves are `AgentEvent`s only (D10).
+    StreamingStarted,
+    /// Reasoning tokens started arriving. Updates `AwaitingLlm.phase` to
+    /// `LlmPhase::Reasoning`. Sent by `spawn_llm_task` on the first reasoning
+    /// token AND on every assistant→reason switch.
+    ReasoningStarted,
+    /// LLM stream finished successfully. `calls` is the set of tool calls the
+    /// model requested (possibly empty, which ends the turn). `spawn_llm_task`
+    /// saves accumulated text before sending this.
+    LlmCompleted { calls: Vec<ToolCall> },
+    /// LLM stream aborted with an unrecoverable error (network, parse, etc.).
+    LlmFailed(String),
+    /// LLM stream was cancelled via `CancellationToken`. No payload — the
+    /// task saves accumulated partial text to history before sending this (D4).
+    LlmCancelled,
+    /// A background tool task finished successfully.
+    ToolCompleted { id: ToolCallId, result: String },
+    /// A background tool task failed.
+    ToolFailed { id: ToolCallId, error: String },
+}
+
+// ---------------------------------------------------------------------------
+// FSM outputs (UI event channel) — unchanged
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
@@ -40,195 +322,309 @@ pub enum AgentEvent {
     Error(String),
 }
 
-pub struct Agent<H: HistoryStore> {
-    pub history_store: Arc<H>,
-    pub llm_providers: LlmProviderRegistry,
-    pub active_provider_id: String,
-    pub tools: ToolRegistry,
-    pub execution_context: ExecutionContext,
-    pub event_tx: tokio::sync::mpsc::Sender<AgentEvent>,
+// ---------------------------------------------------------------------------
+// AgentRunner (the engine — infrastructure)
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+pub struct AgentRunner<H: HistoryStore> {
+    history_store: Arc<H>,
+    llm_providers: LlmProviderRegistry,
+    tools: ToolRegistry,
+    execution_context: ExecutionContext,
+    event_tx: mpsc::Sender<AgentEvent>,
+    input_tx: mpsc::Sender<AgentInput>,
+    /// The behavior definition — which LLM, system prompt, tools, turn limit.
+    spec: Arc<dyn Agent>,
 }
 
-impl<H: HistoryStore> Agent<H> {
+impl<H: HistoryStore> AgentRunner<H> {
+    pub fn new(
+        history_store: Arc<H>,
+        llm_providers: LlmProviderRegistry,
+        tools: ToolRegistry,
+        execution_context: ExecutionContext,
+        event_tx: mpsc::Sender<AgentEvent>,
+        input_tx: mpsc::Sender<AgentInput>,
+        spec: Arc<dyn Agent>,
+    ) -> Self {
+        Self {
+            history_store,
+            llm_providers,
+            tools,
+            execution_context,
+            event_tx,
+            input_tx,
+            spec,
+        }
+    }
+
+    /// Clones the drive-channel sender so a background task can report back.
+    #[allow(dead_code)]
+    fn input_tx(&self) -> mpsc::Sender<AgentInput> {
+        self.input_tx.clone()
+    }
+
+    // -----------------------------------------------------------------------
+    // Public API for frontends (D9)
+    // -----------------------------------------------------------------------
+
+    /// Send a prompt from any source (CLI, CI, web, test). Sends
+    /// `AgentInput::Prompt(text)` on the internal channel. The engine doesn't
+    /// know about "users" — a prompt is a neutral input.
+    pub async fn prompt(&self, text: String) -> Result<()> {
+        self.input_tx.send(AgentInput::Prompt(text)).await?;
+        Ok(())
+    }
+
+    /// Request cancellation of the current operation. Sends
+    /// `AgentInput::CancelRequested` on the internal channel.
+    pub async fn cancel(&self) -> Result<()> {
+        self.input_tx.send(AgentInput::CancelRequested).await?;
+        Ok(())
+    }
+
     pub async fn emit(&self, event: AgentEvent) -> Result<()> {
         tracing::debug!("emit: {:?}", event);
         self.event_tx.send(event).await?;
         Ok(())
     }
-    pub async fn step_agent(&self, session_id: &str) -> Result<AgentState> {
-        let history = self.history_store.load_history(session_id).await?;
-        let current_state = self.history_store.get_state(session_id).await?;
 
-        let next_state = match current_state {
-            AgentState::AwaitingUser => AgentState::AwaitingUser,
-            AgentState::Thinking => {
-                tracing::debug!("State: Thinking...");
-                let provider = self
-                    .llm_providers
-                    .get(&self.active_provider_id)
-                    .expect("Active provider not found in registry");
-                let tool_schemas = self.tools.schemas();
+    // -----------------------------------------------------------------------
+    // Pure state transition (free function — see below)
+    // -----------------------------------------------------------------------
 
-                let mut events_stream = provider.stream(&history, &tool_schemas).await?;
-                let mut pending_tool_calls: Option<Vec<ToolCall>> = None;
-                let mut accumulated_text = String::new();
+    // `transition` is a standalone function, not a method, because it is pure
+    // and does not depend on `H`. See the module-level `transition` fn.
 
-                while let Some(stream_event) = events_stream.next().await {
-                    match stream_event {
-                        Ok(event) => match event {
-                            StreamEvent::TextChunk(text) => {
-                                accumulated_text.push_str(&text);
-                                self.emit(AgentEvent::TextChunk(text)).await?;
-                            }
-                            StreamEvent::ToolCalls(mut calls) => {
-                                pending_tool_calls
-                                    .get_or_insert_with(Vec::new)
-                                    .append(&mut calls);
-                            }
-                            StreamEvent::Done {
-                                stop_reason: _,
-                                usage,
-                            } => {
-                                if let Some(u) = usage {
-                                    let _ = self
-                                        .emit(AgentEvent::StreamUsage {
-                                            input_tokens: u.input_tokens,
-                                            output_tokens: u.output_tokens,
-                                        })
-                                        .await;
-                                }
-                                break;
-                            }
-                            StreamEvent::Error(e) => {
-                                self.emit(AgentEvent::Error(e)).await?;
-                                break;
-                            }
-                            StreamEvent::ReasoningChunk(text) => {
-                                self.emit(AgentEvent::ReasoningChunk(text)).await?;
-                            }
-                        },
-                        Err(e) => {
-                            self.emit(AgentEvent::Error(e.to_string())).await?;
-                            break;
-                        }
-                    }
-                }
+    // -----------------------------------------------------------------------
+    // Actor event loop
+    // -----------------------------------------------------------------------
 
-                if !accumulated_text.is_empty() {
-                    let msg = Message {
-                        role: Role::Assistant,
-                        content: accumulated_text.clone(),
-                        tool_call_id: None,
-                    };
-                    self.history_store.save_message(session_id, msg).await?;
-                }
+    /// The core actor event loop. Long-lived: spawned once at startup and
+    /// driven entirely by `input_rx`. Processes `AgentInput`s, computes pure
+    /// state transitions via `transition`, persists each transition (D2), and
+    /// spawns background `tokio::task`s for LLM streaming and tool execution.
+    ///
+    /// Reads `self.spec` for: `provider_id` (LLM selection), `system_prompt`
+    /// (injected into every LLM call), `allowed_tools` (filters tool calls
+    /// **before** spawning — disallowed calls never reach `spawn_tool_task`),
+    /// `max_turns` (turn-depth guard).
+    ///
+    /// Tool filtering: when `LlmCompleted { calls }` arrives, `run_loop`
+    /// filters `calls` through `self.spec.allowed_tools().is_allowed(name)`.
+    /// - If all calls are allowed: proceed to `ExecutingTools`, spawn each.
+    /// - If any call is disallowed: emit `AgentEvent::Error`, transition to
+    ///   `Faulted("agent '{name}' cannot use tool '{tool}'")`. The agent
+    ///   never enters `ExecutingTools` with disallowed tools.
+    ///
+    /// Takes `self: Arc<Self>` so it can clone the `Arc` into each spawned
+    /// background task (`spawn_llm_task`, `spawn_tool_task`).
+    ///
+    /// The loop also maintains a `HashMap<ToolCallId, JoinHandle>` mirroring
+    /// `ExecutingTools.pending` for hard-abort on `CancelRequested`, and a
+    /// `CancellationToken` for the live LLM task.
+    ///
+    /// OPEN ITEM (crash recovery): a bootstrapped `AwaitingLlm` or
+    /// `ExecutingTools` state has no live task behind it — the events that
+    /// would move it forward never arrive, and `Prompt` is dropped in those
+    /// states, so the session wedges. Masked today because the `agent_states`
+    /// table is wiped at startup (Phase 0). Needs a reconcile-on-boot
+    /// decision (e.g. coerce any active persisted state to `Faulted` or
+    /// `Idle`) before the table-wipe is ever relaxed.
+    #[tracing::instrument(skip(self, input_rx), fields(session_id = %session_id))]
+    pub async fn run_loop(
+        self: Arc<Self>,
+        session_id: &str,
+        mut input_rx: mpsc::Receiver<AgentInput>,
+    ) -> Result<()> {
+        tracing::info!("--- BOOTING THE AGENT ACTOR LOOP ({}) ---", self.spec.name());
 
-                // 1. Check if we have native JSON calls
-                if let Some(calls) = pending_tool_calls.filter(|c| !c.is_empty()) {
-                    AgentState::ExecutingTool { calls }
-                } else {
-                    AgentState::Finished
-                }
-            }
-            AgentState::ExecutingTool { calls } => {
-                tracing::debug!(count = calls.len(), "State: Executing Tools...");
+        let max_turns = self.spec.max_turns();
+        let turns = 0usize;
+        // The live FSM state, bootstrapped from the store.
+        let state = self.history_store.get_state(session_id).await?;
+        // Mirror of ExecutingTools.pending -> JoinHandles, for hard-abort.
+        // let mut tool_handles: HashMap<ToolCallId, tokio::task::JoinHandle<Result<()>>> = HashMap::new();
+        // CancellationToken for the live LLM task, if any.
+        // let mut llm_cancel: Option<tokio_util::sync::CancellationToken> = None;
 
-                for call in &calls {
-                    let start = Instant::now();
-                    let span =
-                        tracing::info_span!("tool_execute", tool = %call.name, tool_id = %call.id);
-                    let _ = self
-                        .emit(AgentEvent::ToolStarted {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            args: call.args.clone(),
-                        })
-                        .await;
-                    let output = async {
-                        tracing::info!(args = %call.args, "Starting tool execution");
-                        let result = self.tools.execute_call(call, &self.execution_context).await;
-                        let duration_ms = start.elapsed().as_millis();
-                        let preview = format_preview(&result);
-                        tracing::info!(duration_ms, output_preview = %preview, "Tool execution completed");
-
-                        result
-                    }
-                    .instrument(span)
-                    .await;
-
-                    let _ = self
-                        .emit(AgentEvent::ToolResult {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            output: output.clone(),
-                        })
-                        .await;
-
-                    self.history_store
-                        .save_message(
-                            session_id,
-                            Message {
-                                role: Role::Tool,
-                                content: output,
-                                tool_call_id: Some(call.id.clone()),
-                            },
-                        )
-                        .await?;
-                }
-
-                AgentState::Thinking
-            }
-            AgentState::Finished => AgentState::Finished,
-        };
-
-        self.history_store
-            .update_state(session_id, next_state.clone())
-            .await?;
-        Ok(next_state)
-    }
-    #[tracing::instrument(skip(self), fields(session_id = %session_id))]
-    pub async fn run_loop(&self, session_id: &str) -> Result<()> {
-        tracing::info!("--- BOOTING THE AGENT LOOP ---");
-
-        const MAX_ITERATIONS: usize = 80;
-        let mut iterations = 0;
-
-        loop {
-            if iterations >= MAX_ITERATIONS {
-                tracing::warn!("Agent hit max iterations limit ({})", MAX_ITERATIONS);
-                break;
-            }
-            let state = self.step_agent(session_id).await?;
-            iterations += 1;
-
-            if state == AgentState::Finished || state == AgentState::AwaitingUser {
-                self.emit(AgentEvent::TurnComplete).await?;
-                break;
-            }
+        while let Some(input) = input_rx.recv().await {
+            tracing::warn!(
+                ?input,
+                ?state,
+                "run_loop scaffold: input received, not yet processed"
+            );
+            // TODO(Phase 4):
+            //   let next = transition(state.clone(), &input);
+            //   self.history_store.update_state(session_id, next.clone()).await?;
+            //   dispatch side-effects: spawn_llm_task / spawn_tool_task
+            //   tool filtering: on LlmCompleted{calls}, filter via
+            //     self.spec.allowed_tools().is_allowed(name); disallowed
+            //     → Faulted, never spawn_tool_task
+            //   update tool_handles / llm_cancel
+            //   enforce max_turns
+            //   handle CancelRequested (fire CancellationToken / abort handles)
+            //   state = next;
         }
 
         tracing::info!(
-            "--- ENGINE SHUT DOWN (iterations: {}/{}) ---",
-            iterations,
-            MAX_ITERATIONS
+            "--- AGENT ACTOR LOOP SHUT DOWN (turns: {}/{}) ---",
+            turns,
+            max_turns
         );
-
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Background task wrappers (Phase 3)
+    // -----------------------------------------------------------------------
+
+    /// Spawns a background task that streams from the active LLM provider,
+    /// accumulates assistant text, and reports the outcome back on the input
+    /// channel.
+    ///
+    /// Behaviour:
+    /// - Keeps a local `String` accumulator for assistant text and reasoning
+    ///   text (the engine state carries NO text — D10), and a local
+    ///   `LlmPhase` to detect phase switches.
+    /// - On first `TextChunk`: emits `AgentEvent::TextChunk(s)` on `event_tx`
+    ///   AND sends `AgentInput::StreamingStarted` on `input_tx`.
+    /// - On subsequent `TextChunk`s: emits `AgentEvent::TextChunk(s)` only
+    ///   (NO `AgentInput` — not a control-flow event). Pushes to accumulator.
+    /// - On first `ReasoningChunk`: emits `AgentEvent::ReasoningChunk(s)` AND
+    ///   sends `AgentInput::ReasoningStarted`.
+    /// - On subsequent `ReasoningChunk`s: `AgentEvent` only. Pushes to accumulator.
+    /// - On reason→assistant switch: saves reasoning text, sends
+    ///   `AgentInput::StreamingStarted` (phase update to `Streaming`).
+    /// - On assistant→reason switch (models may interleave): sends
+    ///   `AgentInput::ReasoningStarted` (phase update to `Reasoning`).
+    /// - Emits `AgentEvent::StreamUsage` directly on `event_tx`.
+    /// - On normal completion: saves accumulated text to store as assistant
+    ///   message, sends `AgentInput::LlmCompleted { calls }`.
+    /// - On stream error: saves any accumulated partial text, sends
+    ///   `AgentInput::LlmFailed(msg)`.
+    /// - On cancellation (the `cancel_token` is fired by `run_loop` on
+    ///   `CancelRequested`): saves accumulated partial text and sends
+    ///   `AgentInput::LlmCancelled` (no payload — D4).
+    ///
+    /// The returned `JoinHandle` is stored by `run_loop` so the task can be
+    /// awaited or detached as needed.
+    #[allow(dead_code, unused_variables)]
+    fn spawn_llm_task(
+        self: &Arc<Self>,
+        session_id: &str,
+        input_tx: mpsc::Sender<AgentInput>,
+        cancel_token: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        let this = Arc::clone(self);
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            todo!(
+                "Phase 3: stream from provider, accumulate text, emit AgentEvents, save assistant message, send LlmCompleted/LlmFailed/LlmCancelled on input_tx"
+            )
+        })
+    }
+
+    /// Spawns a background task that executes a single tool call and reports
+    /// the outcome back on the input channel.
+    ///
+    /// `run_loop` guarantees that only allowed tool calls reach this method
+    /// (filtered via `self.spec.allowed_tools().is_allowed(name)` before
+    /// spawning). No permission check is performed here.
+    ///
+    /// Behaviour:
+    /// - Emits `AgentEvent::ToolStarted` immediately.
+    /// - Calls `self.tools.execute_call(call, &self.execution_context)`.
+    /// - On `Ok(output)`: emits `AgentEvent::ToolResult`, saves the tool
+    ///   message to the store, sends `AgentInput::ToolCompleted { id, result }`.
+    /// - On `Err(e)`: emits `AgentEvent::ToolResult` with the error string,
+    ///   saves a tool message with the error content, sends
+    ///   `AgentInput::ToolFailed { id, error }`.
+    ///
+    /// Multiple `spawn_tool_task` calls run concurrently — the whole point of
+    /// the refactor. `run_loop` stores each `JoinHandle` in a
+    /// `HashMap<String, JoinHandle>` keyed by `call.id` for hard-abort.
+    #[allow(dead_code, unused_variables)]
+    fn spawn_tool_task(
+        self: &Arc<Self>,
+        session_id: &str,
+        call: ToolCall,
+        input_tx: mpsc::Sender<AgentInput>,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        let this = Arc::clone(self);
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            todo!(
+                "Phase 3: emit ToolStarted, execute_call, emit ToolResult, save tool message, send ToolCompleted/ToolFailed on input_tx"
+            )
+        })
     }
 }
 
-fn format_preview(output: &str) -> String {
-    let lines: Vec<&str> = output.lines().collect();
-    match lines.len() {
-        ..2 => lines
-            .first()
-            .map(|line| line.to_string())
-            .unwrap_or_default(),
-        n => format!(
-            "{}\n...[{} lines hidden] ...\n{}",
-            lines[0],
-            n - 2,
-            lines[n - 1]
-        ),
+// ---------------------------------------------------------------------------
+// Pure state transition (standalone — no dependency on `H`)
+// ---------------------------------------------------------------------------
+
+/// Pure state transition logic. Takes the current state and an input, returns
+/// the next state. Performs NO network or blocking I/O — this is a pure
+/// function of `(state, input)`.
+///
+/// Structure: one outer arm per state, each with a sub-match on the input.
+/// Real transitions are explicit; no-op cells (drop + log) collapse into the
+/// `_` fallback. `run_loop` is responsible for logging dropped inputs at
+/// `warn` level.
+///
+/// See `docs/FSM_REFACTOR_PLAN.md` §4 for the full transition table.
+pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
+    match state {
+        // ---- Idle -------------------------------------------------------
+        // Only Prompt starts a turn; everything else is a spurious event.
+        AgentState::Idle => match input {
+            AgentInput::Prompt(_) => todo!(),
+            _ => AgentState::Idle,
+        },
+
+        // ---- AwaitingLlm ------------------------------------------------
+        // An LLM task is in flight. StreamingStarted/ReasoningStarted update
+        // the phase marker (sent on every reason↔assistant switch, so
+        // interleaved reasoning/assistant text is a legal phase change, not
+        // a drop). LlmCompleted ends the turn (no calls) or starts
+        // ExecutingTools; LlmFailed enters Faulted; LlmCancelled returns to
+        // Idle (text saved by the task before sending). Orphan
+        // ToolCompleted/Failed are dropped. CancelRequested is a no-op
+        // because run_loop fires the CancellationToken first; the real
+        // transition happens when LlmCancelled arrives.
+        AgentState::AwaitingLlm { phase } => match input {
+            AgentInput::StreamingStarted => todo!(),
+            AgentInput::ReasoningStarted => todo!(),
+            AgentInput::LlmCompleted { calls: _ } => todo!(),
+            AgentInput::LlmFailed(_) => todo!(),
+            AgentInput::LlmCancelled => todo!(),
+            _ => AgentState::AwaitingLlm { phase },
+        },
+
+        // ---- ExecutingTools ---------------------------------------------
+        // Tools are running concurrently. ToolCompleted/ToolFailed remove
+        // the ID from pending; when pending empties, transition to
+        // AwaitingLlm (spawn the next LLM turn). CancelRequested aborts all
+        // handles and returns to Idle. Unknown tool IDs are dropped
+        // (self-verifying membership — `run_loop` mirrors pending with a
+        // JoinHandle map).
+        AgentState::ExecutingTools { pending } => match input {
+            AgentInput::ToolCompleted { id: _, result: _ } => todo!(),
+            AgentInput::ToolFailed { id: _, error: _ } => todo!(),
+            AgentInput::CancelRequested => todo!(),
+            _ => AgentState::ExecutingTools { pending },
+        },
+
+        // ---- Faulted ----------------------------------------------------
+        // Recoverable (D5): Prompt starts a fresh turn. A late LlmFailed is
+        // dropped — the first error is the root cause and is kept. All
+        // other events are dropped.
+        AgentState::Faulted(msg) => match input {
+            AgentInput::Prompt(_) => todo!(),
+            _ => AgentState::Faulted(msg),
+        },
     }
 }

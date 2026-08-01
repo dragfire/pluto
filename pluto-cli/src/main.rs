@@ -15,7 +15,7 @@ use repomap::RepoMap;
 use tracing_appender::non_blocking::WorkerGuard;
 
 use tracing_subscriber::fmt::format::FmtSpan;
-use pluto_engine::agent::{Agent, AgentEvent, AgentState};
+use pluto_engine::agent::{Agent, AgentRunner, AgentEvent, AgentSpec, ToolFilter};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::providers;
 use pluto_engine::store::{HistoryStore, Message, Role, SqliteStore};
@@ -100,29 +100,43 @@ async fn main() -> Result<()> {
     let tools_reg = tools::build_registry(&config.tools);
 
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<AgentEvent>(1024);
-    let agent = Arc::new(Agent {
-        history_store: db.clone(),
-        llm_providers,
-        active_provider_id: config.agent.active_provider.clone(),
-        tools: tools_reg,
-        execution_context: ExecutionContext::new(env::current_dir()?),
-        event_tx,
+    let (input_tx, input_rx) = tokio::sync::mpsc::channel(256);
+
+    // Resolve the agent spec: use the built-in "build" reserved agent.
+    // TODO: support selecting from config.agents by name (config.agent.active).
+    let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
+        name: "build".to_string(),
+        provider: config.agent.active_provider.clone(),
+        system_prompt: "You are an expert software engineer.".to_string(),
+        tools: ToolFilter::All,
+        max_turns: 80,
     });
+
+    let runner = Arc::new(AgentRunner::new(
+        db.clone(),
+        llm_providers,
+        tools_reg,
+        ExecutionContext::new(env::current_dir()?),
+        event_tx,
+        input_tx,
+        spec,
+    ));
 
     let session_id = uuid::Uuid::new_v4().to_string();
 
     let cli_config = CliConfig::load("pluto.toml").unwrap_or_default();
     let app = App::new(session_id.clone());
 
-    run_app(app, agent, &session_id, &db, &mut event_rx, &cli_config).await
+    run_app(app, runner, &session_id, &db, &mut event_rx, input_rx, &cli_config).await
 }
 
 async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     mut app: app::App,
-    agent: Arc<Agent<H>>,
+    runner: Arc<AgentRunner<H>>,
     session_id: &str,
     db: &Arc<SqliteStore>,
     event_rx: &mut mpsc::Receiver<AgentEvent>,
+    input_rx: mpsc::Receiver<pluto_engine::agent::AgentInput>,
     cli_config: &CliConfig,
 ) -> Result<()> {
     let theme = Theme::from(&cli_config.theme);
@@ -131,6 +145,18 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     crossterm::terminal::enable_raw_mode()?;
     let mut crossterm_events = crossterm::event::EventStream::new();
     renderer.draw(&app)?;
+
+    // Spawn the long-lived actor loop once at startup.
+    let session_id_owned = session_id.to_string();
+    let runner_for_loop = Arc::clone(&runner);
+    let runner_for_err = Arc::clone(&runner);
+    let loop_task = tokio::spawn(async move {
+        let result = runner_for_loop.run_loop(&session_id_owned, input_rx).await;
+        if let Err(e) = result {
+            let _ = runner_for_err.emit(AgentEvent::Error(e.to_string())).await;
+        }
+    });
+    app.agent_task = Some(loop_task.abort_handle());
 
     loop {
         let mut needs_draw = false;
@@ -141,6 +167,12 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                     if key.kind != crossterm::event::KeyEventKind::Press { continue; }
                     match key.code {
                         crossterm::event::KeyCode::Char('c') if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+                            // Send CancelRequested to the actor loop via the
+                            // public API. The loop fires the CancellationToken
+                            // / aborts tool handles and transitions to Idle.
+                            // The task abort in cancel_or_quit() is a forced
+                            // fallback for when the run_loop itself is wedged.
+                            let _ = runner.cancel().await;
                             app.cancel_or_quit();
                             if app.should_quit { break; }
                         }
@@ -151,20 +183,14 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                                     session_id,
                                     pluto_engine::store::Message {
                                         role: pluto_engine::store::Role::User,
-                                        content: input,
+                                        content: input.clone(),
                                         tool_call_id: None,
                                     },
                                 ).await?;
-                                db.update_state(session_id, AgentState::Thinking).await?;
-
-                                let agent_clone = Arc::clone(&agent);
-                                let session_id_clone = session_id.to_string();
-                                let task = tokio::spawn(async move {
-                                    if let Err(e) = agent_clone.run_loop(&session_id_clone).await {
-                                        let _ = agent_clone.emit(AgentEvent::Error(e.to_string())).await;
-                                    }
-                                });
-                                app.agent_task = Some(task.abort_handle());
+                                // Drive the FSM via the public prompt() API.
+                                // No direct db.update_state — the run_loop
+                                // owns state transitions now.
+                                let _ = runner.prompt(input).await;
                             }
                         }
                         crossterm::event::KeyCode::Char(c) => app.push_char(c),

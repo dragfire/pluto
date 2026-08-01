@@ -16,6 +16,14 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    /// Current schema version. Bump on any breaking change to persisted shapes.
+    /// v1: introduces `AgentState { Idle, AwaitingLlm, ExecutingTools, Faulted }`,
+    /// replacing the old `AwaitingUser`/`Finished` enum. Older rows cannot be
+    /// deserialized into the new enum, so the `agent_states` table is wiped
+    /// once on the first connect at v1.
+    #[allow(dead_code)]
+    const SCHEMA_VERSION: i64 = 1;
+
     pub async fn connect(path: &str) -> Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(path)
@@ -29,6 +37,15 @@ impl SqliteStore {
         sqlx::query("PRAGMA journal_mode = WAL")
             .execute(&pool)
             .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS schema_meta (
+                   key   TEXT PRIMARY KEY,
+                   value TEXT NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS messages (
@@ -55,7 +72,48 @@ impl SqliteStore {
             .execute(&pool)
             .await?;
 
+        Self::run_migrations(&pool).await?;
+
         Ok(Self { pool })
+    }
+
+    /// Runs one-time, forward-only migrations gated by `schema_meta.version`.
+    /// Each migration step bumps the recorded version; idempotent on re-connect
+    /// because the recorded version short-circuits.
+    async fn run_migrations(pool: &SqlitePool) -> Result<()> {
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'version'")
+                .fetch_optional(pool)
+                .await?;
+        let current: i64 = current
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+
+        if current < 1 {
+            // v1: drop legacy agent_states rows (AwaitingUser/Finished) that
+            // cannot deserialize into the new AgentState enum. Messages are
+            // preserved — only FSM state is reset to Idle on next read.
+            sqlx::query("DROP TABLE IF EXISTS agent_states")
+                .execute(pool)
+                .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS agent_states (
+                       session_id TEXT PRIMARY KEY,
+                       state_json TEXT NOT NULL
+                )",
+            )
+            .execute(pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO schema_meta (key, value) VALUES ('version', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .execute(pool)
+            .await?;
+            tracing::info!(from = current, to = 1, "schema migration applied");
+        }
+
+        Ok(())
     }
 }
 
@@ -92,7 +150,7 @@ impl HistoryStore for SqliteStore {
 
         row_opt
             .map(|row| serde_json::from_str(&row).map_err(Into::into))
-            .unwrap_or(Ok(AgentState::AwaitingUser))
+            .unwrap_or(Ok(AgentState::Idle))
     }
 
     async fn update_state(&self, session_id: &str, state: AgentState) -> Result<()> {

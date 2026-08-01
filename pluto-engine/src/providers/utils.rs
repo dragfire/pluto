@@ -4,7 +4,7 @@ use anyhow::anyhow;
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
 
-use crate::providers::{SseStreamParser, TokenStream, ToolCall};
+use crate::providers::{SseStreamParser, TokenStream, ToolCall, ToolCallId};
 
 pub fn stream_sse<P>(response: reqwest::Response, mut parser: P) -> TokenStream
 where
@@ -63,7 +63,7 @@ impl ToolCallAssembler {
 
     pub fn push_id(&mut self, index: u32, id: String) {
         let entry = self.calls.entry(index).or_default();
-        entry.id = id;
+        entry.id = ToolCallId::from(id);
     }
 
     pub fn push_name(&mut self, index: u32, name: String) {

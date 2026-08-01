@@ -1,5 +1,11 @@
 # Event-Driven Agent FSM Proposal
 
+> **Superseded.** This was the original sketch (4-variant `AgentState`,
+> `FsmInput`/`UserMessage` naming). The current design lives in
+> `docs/FSM_REFACTOR_PLAN.md`, which renames the inputs and defines
+> `AgentState` as `Idle | AwaitingLlm { phase } | ExecutingTools { pending }
+> | Faulted`. Kept for history; do not implement from this document.
+
 ## 1. Problem Statement
 The current agent execution loop in `pluto-engine/src/agent.rs` has several architectural limitations:
 - **Redundant States**: `AwaitingUser` and `Finished` both represent the identical semantic state of ending a turn.

@@ -6,12 +6,25 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use thiserror::Error;
 
 use crate::config::ToolsConfig;
 use crate::providers::ToolCall;
 use crate::registry::{Named, Registry};
 
 pub use context::ExecutionContext;
+
+/// Errors produced by the tool registry during `execute_call`.
+///
+/// Distinguishes "tool not found" from "tool ran but returned an error" so the
+/// FSM can emit `ToolFailed` appropriately (D6).
+#[derive(Debug, Error)]
+pub enum ToolError {
+    #[error("unknown tool: {0}")]
+    UnknownTool(String),
+    #[error(transparent)]
+    Execution(#[from] anyhow::Error),
+}
 
 #[async_trait]
 pub trait Tool: Named + Send + Sync {
@@ -38,13 +51,17 @@ impl ToolRegistry {
             .collect()
     }
 
-    pub async fn execute_call(&self, call: &ToolCall, ctx: &ExecutionContext) -> String {
+    /// Executes a single tool call, returning the tool's output string on
+    /// success or a `ToolError` on failure (unknown tool or tool execution
+    /// error). The caller (spawn_tool_task) maps `Err` to `AgentInput::ToolFailed`.
+    pub async fn execute_call(
+        &self,
+        call: &ToolCall,
+        ctx: &ExecutionContext,
+    ) -> std::result::Result<String, ToolError> {
         match self.get(&call.name) {
-            Some(tool) => match tool.execute(&call.args, ctx).await {
-                Ok(output) => output,
-                Err(e) => format!("Tool Error: {}", e),
-            },
-            None => format!("Error: Unknown tool '{}'", call.name),
+            Some(tool) => tool.execute(&call.args, ctx).await.map_err(ToolError::from),
+            None => Err(ToolError::UnknownTool(call.name.clone())),
         }
     }
 }

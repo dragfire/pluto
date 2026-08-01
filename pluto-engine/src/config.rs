@@ -8,12 +8,22 @@ pub struct EngineConfig {
     pub providers: ProvidersConfig,
     #[serde(default)]
     pub tools: ToolsConfig,
+    #[serde(default)]
+    pub agents: Vec<crate::agent::AgentSpec>,
     pub log_level: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 pub struct AgentConfig {
+    /// Which agent to use by default (e.g. "build", "plan", or a custom name).
+    #[serde(default = "default_active_agent")]
+    pub active: String,
+    /// Which provider to use (used for reserved agents if not overridden).
     pub active_provider: String,
+}
+
+fn default_active_agent() -> String {
+    "build".to_string()
 }
 
 #[derive(Debug, Deserialize, Default)]
