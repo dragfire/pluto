@@ -202,7 +202,11 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     apply_ui_config(&mut screen, cli_config);
 
     crossterm::terminal::enable_raw_mode()?;
-    crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
+    crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::EnableMouseCapture,
+        crossterm::terminal::EnterAlternateScreen,
+    )?;
     let mut crossterm_events = crossterm::event::EventStream::new();
     let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
     renderer.draw(&mut screen, width, height)?;
@@ -341,6 +345,18 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                                 needs_draw = true;
                             }
                         }
+                        crossterm::event::Event::Mouse(mouse_event)
+                            if mouse_event.kind == crossterm::event::MouseEventKind::ScrollDown =>
+                        {
+                            screen.scroll_up();
+                            needs_draw = true;
+                        }
+                        crossterm::event::Event::Mouse(mouse_event)
+                            if mouse_event.kind == crossterm::event::MouseEventKind::ScrollUp =>
+                        {
+                            screen.scroll_down();
+                            needs_draw = true;
+                        }
                         crossterm::event::Event::Resize(_, _) => needs_draw = true,
                         _ => {}
                     }
@@ -349,6 +365,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                     match message {
                         UiMsg::Agent(event) => {
                             screen.on_event(event);
+                            screen.scroll_to_bottom();
                             needs_draw = true;
                         }
                         UiMsg::Command(control::UiCommand::Prompt(input)) => {
@@ -395,7 +412,11 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     }
     .await;
 
-    crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)?;
+    crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::DisableMouseCapture,
+        crossterm::terminal::LeaveAlternateScreen,
+    )?;
     crossterm::terminal::disable_raw_mode()?;
     result
 }

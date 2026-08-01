@@ -14,14 +14,13 @@ pub enum TermOp {
     ShowCursor,
     MoveToRow(u16),
     ClearLine,
+    ClearAll,
     Write(String),
 }
 
 pub trait TermSink {
     fn exec(&mut self, op: &TermOp) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
-    /// Current cursor row (0-based) in the terminal.
-    fn cursor_row(&self) -> Result<u16>;
 }
 
 pub struct StdoutSink {
@@ -49,6 +48,7 @@ impl TermSink for StdoutSink {
             TermOp::ShowCursor => queue!(self.out, cursor::Show),
             TermOp::MoveToRow(row) => queue!(self.out, cursor::MoveTo(0, *row)),
             TermOp::ClearLine => queue!(self.out, terminal::Clear(terminal::ClearType::CurrentLine)),
+            TermOp::ClearAll => queue!(self.out, terminal::Clear(terminal::ClearType::All)),
             TermOp::Write(text) => write!(self.out, "{text}"),
         }
     }
@@ -56,22 +56,21 @@ impl TermSink for StdoutSink {
     fn flush(&mut self) -> Result<()> {
         self.out.flush()
     }
-
-    fn cursor_row(&self) -> Result<u16> {
-        let (_, row) = cursor::position()?;
-        Ok(row)
-    }
 }
 
 /// Compute the terminal ops that turn `prev` into `next`, and the hit map
-/// (terminal row -> tool id) for `next`'s viewport clip.
+/// (terminal row -> tool id) for `next`'s viewport.
 ///
-/// The viewport model anchors each line at a fixed terminal row and only
-/// rewrites rows whose text changed (`MoveToRow` + `ClearLine` + write), so no
-/// terminal scrollback is produced and the on-screen position of every line is
-/// stable across frames — which is what makes mouse hit-testing deterministic.
-pub fn repaint(prev: &Frame, next: &Frame, base_row: u16) -> (Vec<TermOp>, HitMap) {
+/// The app owns the whole screen (alternate buffer). Lines are anchored at the
+/// top (row 0) and repositioned each frame by their changed text, so no
+/// terminal scrollback is produced and every line's on-screen row is stable —
+/// which is what makes mouse hit-testing deterministic. `clear_all` is true on
+/// the first frame, when the screen must be wiped before redrawing.
+pub fn repaint(prev: &Frame, next: &Frame, clear_all: bool) -> (Vec<TermOp>, HitMap) {
     let mut ops = vec![TermOp::HideCursor];
+    if clear_all {
+        ops.push(TermOp::ClearAll);
+    }
     let len = prev.height().max(next.height());
 
     for row in 0..len {
@@ -80,7 +79,7 @@ pub fn repaint(prev: &Frame, next: &Frame, base_row: u16) -> (Vec<TermOp>, HitMa
         if old == new {
             continue;
         }
-        ops.push(TermOp::MoveToRow(base_row + row as u16));
+        ops.push(TermOp::MoveToRow(row as u16));
         ops.push(TermOp::ClearLine);
         if let Some(text) = new {
             ops.push(TermOp::Write(text.to_string()));
@@ -91,7 +90,7 @@ pub fn repaint(prev: &Frame, next: &Frame, base_row: u16) -> (Vec<TermOp>, HitMa
     let mut hits = HitMap::new();
     for (row, line) in next.lines.iter().enumerate() {
         if let Some(id) = line.tool {
-            hits.insert(base_row + row as u16, id);
+            hits.insert(row as u16, id);
         }
     }
     (ops, hits)
@@ -111,16 +110,12 @@ pub struct VirtualTerminal {
 #[cfg(test)]
 impl VirtualTerminal {
     pub fn new(width: u16, height: u16) -> Self {
-        Self::with_cursor(width, height, 0)
-    }
-
-    pub fn with_cursor(width: u16, height: u16, cursor_row: u16) -> Self {
         let width = width.max(1);
         let height = height.max(1);
         Self {
             width,
             height,
-            cursor: (0, cursor_row.min(height - 1)),
+            cursor: (0, 0),
             screen: vec![vec![' '; width as usize]; height as usize],
             scrollback: Vec::new(),
             cursor_hidden: false,
@@ -207,6 +202,12 @@ impl TermSink for VirtualTerminal {
                 self.cursor = (0, (*row).min(self.height - 1));
             }
             TermOp::ClearLine => self.clear_line(),
+            TermOp::ClearAll => {
+                for row in &mut self.screen {
+                    row.fill(' ');
+                }
+                self.cursor = (0, 0);
+            }
             TermOp::Write(text) => self.write_text(text),
         }
         Ok(())
@@ -214,10 +215,6 @@ impl TermSink for VirtualTerminal {
 
     fn flush(&mut self) -> Result<()> {
         Ok(())
-    }
-
-    fn cursor_row(&self) -> Result<u16> {
-        Ok(self.cursor.1)
     }
 }
 
@@ -240,7 +237,7 @@ mod tests {
             lines: vec![ScreenLine::plain("one".to_string())],
             cement_live: false,
         };
-        let (ops, hits) = repaint(&previous, &next, 0);
+        let (ops, hits) = repaint(&previous, &next, false);
         // Row 0 unchanged, row 1+ cleared.
         assert!(ops.iter().any(|op| matches!(op, TermOp::MoveToRow(1))));
         assert_eq!(ops.iter().filter(|o| matches!(o, TermOp::Write(_))).count(), 0);
@@ -263,7 +260,7 @@ mod tests {
             ],
             cement_live: false,
         };
-        let (ops, hits) = repaint(&previous, &next, 0);
+        let (ops, hits) = repaint(&previous, &next, false);
         // Only row 1 is rewritten.
         assert!(!ops.iter().any(|op| matches!(op, TermOp::MoveToRow(0))));
         assert!(ops.iter().any(|op| matches!(op, TermOp::Write(w) if w == "new")));
@@ -279,7 +276,7 @@ mod tests {
             ],
             cement_live: false,
         };
-        let (ops, hits) = repaint(&crate::ui::view::Frame::default(), &next, 0);
+        let (ops, hits) = repaint(&crate::ui::view::Frame::default(), &next, true);
         assert_eq!(hits.get(&1), Some(&42));
         assert!(ops.iter().any(|op| matches!(op, TermOp::Write(_))));
     }

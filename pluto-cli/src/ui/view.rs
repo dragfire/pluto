@@ -61,9 +61,10 @@ pub fn layout(
     let width = width.max(1);
     let layout = screen.layout;
 
-    let mut all: Vec<ScreenLine> = Vec::new();
+    // Transcript = cemented + live content (scrollable region).
+    let mut body: Vec<ScreenLine> = Vec::new();
     for item in &screen.cemented {
-        all.extend(render_cemented_item(
+        body.extend(render_cemented_item(
             item,
             screen.is_tool_expanded(item.id),
             width,
@@ -81,21 +82,32 @@ pub fn layout(
         theme,
         layout,
     ) {
-        all.push(ScreenLine::plain(line));
+        body.push(ScreenLine::plain(line));
     }
-    for line in render_input_box(&screen.input, width, theme) {
-        all.push(line);
-    }
-    all.extend(render_status(screen, width, theme).into_iter().map(ScreenLine::plain));
+
+    // Footer = input box + status, always pinned at the bottom.
+    let mut footer: Vec<ScreenLine> = render_input_box(&screen.input, width, theme);
+    footer.extend(render_status(screen, width, theme).into_iter().map(ScreenLine::plain));
 
     let term_height = term_height.max(1) as usize;
-    let start = all.len().saturating_sub(term_height);
-    let lines = all[start..].to_vec();
+    let footer_len = footer.len();
+    // Height available for the transcript before the pinned footer.
+    let body_window = term_height.saturating_sub(footer_len).max(1);
+    // Max scroll such that we never show a blank window before older content.
+    let max_scroll = body.len().saturating_sub(body_window);
+    let scroll = screen.scroll.min(max_scroll);
 
-    // cement_live: true when uncemented (live) rows overflow the viewport.
+    // Bottom-anchored window shifted up by `scroll`; footer stays pinned below.
+    let body_start = body.len().saturating_sub(body_window + scroll);
+    let body_end = body.len().saturating_sub(scroll);
+    let mut lines = body[body_start..body_end].to_vec();
+    lines.extend(footer);
+
+    // cement_live: true when the live (uncemented) transcript overflows the
+    // body window, prompting the renderer to cement it.
     let live_region = render_item(&screen.live, width, screen.tick, skin, theme, layout).len()
         + render_input_box(&screen.input, width, theme).len();
-    let cement_live = live_region > term_height;
+    let cement_live = live_region > body_window;
 
     Frame { lines, cement_live }
 }
@@ -338,10 +350,52 @@ mod tests {
     fn layout_bottom_anchors_lines_to_term_height() {
         let mut screen = Screen::new();
         screen.input = "x".to_string();
-        let frame = layout(&screen, 40, 3, &MadSkin::default(), &Theme::dark());
-        // A fresh screen is just input + status; clipping at 3 keeps the tail.
-        assert!(frame.lines.len() <= 3);
+        let frame = layout(&screen, 40, 8, &MadSkin::default(), &Theme::dark());
+        // Footer (input box + status) stays pinned; total lines never exceed
+        // the terminal height.
+        assert!(frame.lines.len() <= 8);
+        assert!(frame.lines.last().is_some());
         assert!(!frame.cement_live);
+    }
+
+    #[test]
+    fn scroll_reveals_older_transcript_while_footer_stays_pinned() {
+        let mut screen = Screen::new();
+        // One transaction: an echo (cemented) + an answer fragment.
+        screen.cemented.push(crate::ui::model::CementedItem {
+            id: 1,
+            content: LiveContent::Echo("q1".to_string()),
+        });
+        // A moderately long answer that wraps to a couple lines, so the body
+        // slightly overflows the small scroll window and scrolling back
+        // reveals the older echo.
+        screen.cemented.push(crate::ui::model::CementedItem {
+            id: 2,
+            content: LiveContent::Reasoning(
+                "one two three four five six".to_string(),
+            ),
+        });
+        screen.input = "x".to_string();
+        let at_bottom = layout(&screen, 60, 5, &MadSkin::default(), &Theme::dark());
+        let bottom_text: String = at_bottom.lines.iter().map(|l| strip_ansi(&l.text)).collect();
+        assert!(bottom_text.contains("[build]"), "footer: {bottom_text}");
+
+        // Scroll all the way back; the older echo must appear while the footer
+        // (input box + status) stays pinned to the bottom window.
+        screen.scroll_up();
+        screen.scroll_up();
+        screen.scroll_up();
+        let scrolled = layout(&screen, 60, 5, &MadSkin::default(), &Theme::dark());
+        let last_scrolled: String = scrolled
+            .lines
+            .iter()
+            .map(|l| strip_ansi(&l.text))
+            .collect();
+        assert!(
+            last_scrolled.contains("[build]"),
+            "footer must stay pinned, got: {last_scrolled}"
+        );
+        assert!(last_scrolled.contains("q1"), "older transcript not revealed: {last_scrolled}");
     }
 
     #[test]
@@ -425,7 +479,6 @@ mod tests {
         let skin = MadSkin::default();
         let theme = Theme::dark();
         let make = |status: ToolStatus| {
-            let screen = Screen::new();
             let item = CementedItem {
                 id: 1,
                 content: LiveContent::ToolComplete {
