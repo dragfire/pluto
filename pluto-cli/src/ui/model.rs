@@ -21,6 +21,32 @@ pub enum LiveContent {
     Echo(String),
 }
 
+/// Agent operating mode, surfaced in the status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Plan,
+    Build,
+}
+
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Plan => "plan",
+            Mode::Build => "build",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Mode::Plan => Mode::Build,
+            Mode::Build => Mode::Plan,
+        }
+    }
+}
+
+/// Default context window (tokens) used when no configured limit is supplied.
+pub const DEFAULT_CONTEXT_LIMIT: u32 = 200_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CementedItem {
     pub(crate) id: u64,
@@ -34,6 +60,8 @@ pub struct Screen {
     pub input: String,
     pub input_tokens: u32,
     pub output_tokens: u32,
+    pub mode: Mode,
+    pub context_limit: u32,
     pub tick: usize,
     busy: bool,
     next_cement_id: u64,
@@ -53,6 +81,8 @@ impl Screen {
             input: String::new(),
             input_tokens: 0,
             output_tokens: 0,
+            mode: Mode::Build,
+            context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
             busy: false,
             next_cement_id: 1,
@@ -88,6 +118,10 @@ impl Screen {
 
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    pub fn toggle_mode(&mut self) {
+        self.mode = self.mode.toggle();
     }
 
     pub fn tick(&mut self) {
@@ -193,8 +227,18 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveContent, Screen};
+    use super::{LiveContent, Mode, Screen};
     use pluto_engine::agent::AgentEvent;
+
+    #[test]
+    fn mode_toggles_between_plan_and_build() {
+        let mut screen = Screen::new();
+        assert_eq!(screen.mode, Mode::Build);
+        screen.toggle_mode();
+        assert_eq!(screen.mode, Mode::Plan);
+        screen.toggle_mode();
+        assert_eq!(screen.mode, Mode::Build);
+    }
 
     #[test]
     fn phase_switch_cements_previous_content() {

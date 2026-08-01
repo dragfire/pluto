@@ -71,7 +71,9 @@ pub fn repaint(prev: &Frame, next: &Frame, emitted_cement: u64) -> (Vec<TermOp>,
     }
     ops.push(TermOp::ClearFromCursorDown);
 
-    let mut lines = Vec::with_capacity(next.cement.len() + next.rows.len() + next.input.len());
+    let mut lines = Vec::with_capacity(
+        next.cement.len() + next.rows.len() + next.input.len() + next.status.len(),
+    );
     lines.extend(
         next.cement
             .iter()
@@ -80,6 +82,7 @@ pub fn repaint(prev: &Frame, next: &Frame, emitted_cement: u64) -> (Vec<TermOp>,
     );
     lines.extend(next.rows.iter().map(String::as_str));
     lines.extend(next.input.iter().map(String::as_str));
+    lines.extend(next.status.iter().map(String::as_str));
 
     if let Some((last, rest)) = lines.split_last() {
         let mut body = String::new();

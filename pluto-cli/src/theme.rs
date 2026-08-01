@@ -9,6 +9,7 @@ pub struct Theme {
     pub tool_call: Color,
     pub tool_result: Color,
     pub error: Color,
+    pub status: Color,
 }
 
 impl Theme {
@@ -20,6 +21,7 @@ impl Theme {
             tool_call: Color::Yellow,
             tool_result: Color::Green,
             error: Color::Red,
+            status: Color::DarkGrey,
         }
     }
 
@@ -31,6 +33,7 @@ impl Theme {
             tool_call: Color::DarkYellow,
             tool_result: Color::DarkGreen,
             error: Color::DarkRed,
+            status: Color::Grey,
         }
     }
 }

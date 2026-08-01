@@ -15,6 +15,7 @@ pub struct Frame {
     pub cement: Vec<CementRow>,
     pub rows: Vec<String>,
     pub input: Vec<String>,
+    pub status: Vec<String>,
     pub height: u16,
     pub cement_live: bool,
 }
@@ -55,16 +56,30 @@ pub fn layout(
         .into_iter()
         .map(|line| styled(&line, theme.user))
         .collect::<Vec<_>>();
-    let height = (rows.len() + input.len()) as u16;
+    let status = render_status(screen, width, theme);
+    let height = (rows.len() + input.len() + status.len()) as u16;
     let cement_live = !rows.is_empty() && height > term_height;
 
     Frame {
         cement,
         rows,
         input,
+        status,
         height,
         cement_live,
     }
+}
+
+fn render_status(screen: &Screen, width: u16, theme: &Theme) -> Vec<String> {
+    let text = format!(
+        "[{}] ctx {}/{}  in {}  out {}",
+        screen.mode.label(),
+        screen.input_tokens,
+        screen.context_limit,
+        screen.input_tokens,
+        screen.output_tokens,
+    );
+    themed_wrapped(&text, width, theme.status)
 }
 
 fn render_cemented_item(
@@ -216,8 +231,25 @@ mod tests {
         screen.input = "x".to_string();
         let frame = layout(&screen, 5, 20, &MadSkin::default(), &Theme::dark());
 
-        assert_eq!(frame.height, (frame.rows.len() + frame.input.len()) as u16);
+        assert_eq!(
+            frame.height,
+            (frame.rows.len() + frame.input.len() + frame.status.len()) as u16
+        );
         assert!(!frame.cement_live);
+    }
+
+    #[test]
+    fn status_line_shows_mode_and_token_usage() {
+        let mut screen = Screen::new();
+        screen.on_usage(100, 42);
+        screen.input = "x".to_string();
+        let frame = layout(&screen, 40, 20, &MadSkin::default(), &Theme::dark());
+
+        let status = strip_ansi(&frame.status[0]);
+        assert!(status.contains("[build]"), "status: {status}");
+        assert!(status.contains("ctx 100/200000"), "status: {status}");
+        assert!(status.contains("in 100"), "status: {status}");
+        assert!(status.contains("out 42"), "status: {status}");
     }
 
     #[test]
