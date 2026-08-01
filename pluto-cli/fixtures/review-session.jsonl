@@ -1,7 +1,7 @@
 {"at_ms":0,"kind":"prompt","text":"Pull the latest commits for the pluto repo and review the two pending PRs for the renderer change."}
 {"at_ms":60,"kind":"reasoning_chunk","text":"Need network access to fetch. I'll check the remote state, then fetch latest and list the PR branches. "}
 {"at_ms":150,"kind":"tool_started","id":"git-1","name":"bash","args":"git fetch origin && git log --oneline -5 origin/main"}
-{"at_ms":340,"kind":"tool_result","id":"git-1","name":"bash","output":"api.github.com: Operation timed out after 10s (exit code 110)"}
+{"at_ms":340,"kind":"tool_result","id":"git-1","name":"bash","output":"api.github.com: Operation timed out after 10s (exit code 110)","status":"err"}
 {"at_ms":420,"kind":"reasoning_chunk","text":"Fetch timed out — network flake. I'll retry once with a shorter timeout and verbose output to get visibility. "}
 {"at_ms":510,"kind":"tool_started","id":"git-2","name":"bash","args":"GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=5 git fetch origin 2>&1 | tail -5"}
 {"at_ms":1850,"kind":"tool_result","id":"git-2","name":"bash","output":"Fetching origin\nremote: Counting objects: 12, done.\n * [new branch]      renderer/compact-default -> origin/renderer/compact-default"}

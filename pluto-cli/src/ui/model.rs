@@ -1,4 +1,4 @@
-use pluto_engine::agent::AgentEvent;
+use pluto_engine::agent::{AgentEvent, ToolStatus};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +17,7 @@ pub enum LiveContent {
         name: String,
         args: String,
         output: String,
+        status: ToolStatus,
     },
     Error(String),
     Echo(String),
@@ -209,7 +210,9 @@ impl Screen {
             AgentEvent::TextChunk(chunk) => self.on_text_chunk(chunk),
             AgentEvent::ReasoningChunk(chunk) => self.on_reasoning_chunk(chunk),
             AgentEvent::ToolStarted { name, args, .. } => self.on_tool_started(name, args),
-            AgentEvent::ToolResult { output, .. } => self.on_tool_result(output),
+            AgentEvent::ToolResult {
+                output, status, ..
+            } => self.on_tool_result(output, status),
             AgentEvent::StreamUsage {
                 input_tokens,
                 output_tokens,
@@ -247,10 +250,15 @@ impl Screen {
         self.busy = true;
     }
 
-    pub fn on_tool_result(&mut self, output: String) {
+    pub fn on_tool_result(&mut self, output: String, status: ToolStatus) {
         let completed = match std::mem::replace(&mut self.live, LiveContent::Empty) {
             LiveContent::ToolRunning { name, args } => {
-                Some(LiveContent::ToolComplete { name, args, output })
+                Some(LiveContent::ToolComplete {
+                    name,
+                    args,
+                    output,
+                    status,
+                })
             }
             other => {
                 self.live = other;
@@ -302,7 +310,7 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::{LiveContent, Mode, Screen, UiLayout};
-    use pluto_engine::agent::AgentEvent;
+    use pluto_engine::agent::{AgentEvent, ToolStatus};
 
     #[test]
     fn layout_cycles_classic_hybrid_zen() {
@@ -380,6 +388,7 @@ mod tests {
             id: "1".to_string(),
             name: "bash".to_string(),
             output: "file.txt".to_string(),
+            status: ToolStatus::Ok,
         });
 
         assert_eq!(screen.cemented.len(), 1);

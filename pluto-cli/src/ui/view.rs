@@ -9,6 +9,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Theme;
 use crate::ui::model::{CementedItem, LiveContent, Screen, UiLayout};
+use pluto_engine::agent::ToolStatus;
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -143,8 +144,10 @@ fn render_tool(
     layout: UiLayout,
 ) -> Vec<ScreenLine> {
     let (name, args, status) = match &item.content {
-        LiveContent::ToolComplete { name, args, .. } => (name.as_str(), args.as_str(), ""),
-        _ => ("?", "", ""),
+        LiveContent::ToolComplete {
+            name, args, status, ..
+        } => (name.as_str(), args.as_str(), *status),
+        _ => ("?", "", ToolStatus::Ok),
     };
     let chevron = if expanded { "▾" } else { "▸" };
     let core = match layout {
@@ -152,13 +155,18 @@ fn render_tool(
         UiLayout::Hybrid => format!("{name}: {args}"),
         UiLayout::Zen => format!("{name} {args}"),
     };
-    let summary = format!("{chevron} ⚙ {core}{status}");
+    // Color and glyph mirror the HTML: ok → green ✓, err → red ✗.
+    let (color, marker) = match status {
+        ToolStatus::Ok => (theme.tool_result, "✓"),
+        ToolStatus::Err => (theme.error, "✗"),
+    };
+    let summary = format!("{chevron} {marker} ⚙ {core}");
     let mut lines = vec![ScreenLine::tool(
-        themed_wrapped(&summary, width, theme.tool_call).join("\r\n"),
+        themed_wrapped(&summary, width, color).join("\r\n"),
         item.id,
     )];
     if expanded && !output.is_empty() {
-        let body = themed_wrapped(output, width, theme.tool_result);
+        let body = themed_wrapped(output, width, color);
         for line in body {
             lines.push(ScreenLine::tool(line, item.id));
         }
@@ -298,6 +306,7 @@ mod tests {
     use crate::ui::model::{LiveContent, Mode, Screen, UiLayout};
     use termimad::MadSkin;
     use unicode_width::UnicodeWidthStr;
+    use pluto_engine::agent::ToolStatus;
 
     #[test]
     fn wraps_wide_characters_by_display_width() {
@@ -389,5 +398,34 @@ mod tests {
     #[test]
     fn screenline_default_has_no_tool_tag() {
         assert_eq!(ScreenLine::plain("x".into()).tool, None);
+    }
+
+    #[test]
+    fn tool_summary_shows_status_marker() {
+        use crate::ui::model::CementedItem;
+        let skin = MadSkin::default();
+        let theme = Theme::dark();
+        let make = |status: ToolStatus| {
+            let screen = Screen::new();
+            let item = CementedItem {
+                id: 1,
+                content: LiveContent::ToolComplete {
+                    name: "bash".to_string(),
+                    args: "ls".to_string(),
+                    output: "out".to_string(),
+                    status,
+                },
+            };
+            super::render_cemented_item(
+                &item, false, 40, 0, &skin, &theme, UiLayout::Classic,
+            )
+        };
+
+        let ok_row = &make(ToolStatus::Ok)[0];
+        assert!(strip_ansi(&ok_row.text).contains("✓"), "{ok_row:?}");
+        let err_row = &make(ToolStatus::Err)[0];
+        assert!(strip_ansi(&err_row.text).contains("✗"), "{err_row:?}");
+        // Collapsed: only the summary line, no body.
+        assert_eq!(make(ToolStatus::Ok).len(), 1);
     }
 }

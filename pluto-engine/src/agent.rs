@@ -300,6 +300,14 @@ pub enum AgentInput {
 // FSM outputs (UI event channel) — unchanged
 // ---------------------------------------------------------------------------
 
+/// Whether a tool call finished successfully or with an error, surfaced to the
+/// UI so tool summaries can be color-coded (ok/err).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStatus {
+    Ok,
+    Err,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
     TextChunk(String),
@@ -313,6 +321,7 @@ pub enum AgentEvent {
         id: String,
         name: String,
         output: String,
+        status: ToolStatus,
     },
     StreamUsage {
         input_tokens: u32,

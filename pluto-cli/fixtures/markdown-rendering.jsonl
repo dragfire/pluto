@@ -17,7 +17,7 @@
 {"at_ms":2400,"kind":"prompt","text":"Throw a stubbed tool call that errors partway, then show emphasis marks and strikethrough."}
 {"at_ms":2480,"kind":"reasoning_chunk","text":"Call a tool that will fail, cement the error, then render emphasis and strikethrough spans split mid-token. "}
 {"at_ms":2590,"kind":"tool_started","id":"md-1","name":"bash","args":"df -h /nonexistent"}
-{"at_ms":2870,"kind":"tool_result","id":"md-1","name":"bash","output":"df: /nonexistent: No such file or directory (exit code 1)"}
+{"at_ms":2870,"kind":"tool_result","id":"md-1","name":"bash","output":"df: /nonexistent: No such file or directory (exit code 1)","status":"err"}
 {"at_ms":2940,"kind":"text_chunk","text":"That path does not exist, so the command errored. The failure was surfaced inline as usual."}
 {"at_ms":3100,"kind":"text_chunk","text":"Now for emphasis: a **bold** word, an *italic* word, and some `inline code` plus ~~struck~~ text."}
 {"at_ms":3260,"kind":"text_chunk","text":"And nested style: ***bold italic*** alongside a link to the [docs](https://docs.rs/pluto)."}

@@ -111,6 +111,7 @@ mod tests {
             id: "t1".to_string(),
             name: "bash".to_string(),
             output: "file1\nfile2".to_string(),
+            status: pluto_engine::agent::ToolStatus::Ok,
         });
         renderer.draw(&mut screen, 40, 20).unwrap();
 

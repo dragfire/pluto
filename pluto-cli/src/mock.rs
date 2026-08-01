@@ -22,7 +22,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use pluto_engine::agent::AgentRunner;
-use pluto_engine::agent::{AgentEvent, AgentInput};
+use pluto_engine::agent::{AgentEvent, AgentInput, ToolStatus};
 use pluto_engine::store::HistoryStore;
 
 use std::sync::Arc;
@@ -91,6 +91,24 @@ pub struct FixtureLine {
     pub action: FixtureAction,
 }
 
+/// Tool result status in a fixture. Absent defaults to `ok`.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MockStatus {
+    #[default]
+    Ok,
+    Err,
+}
+
+impl From<MockStatus> for ToolStatus {
+    fn from(status: MockStatus) -> Self {
+        match status {
+            MockStatus::Ok => ToolStatus::Ok,
+            MockStatus::Err => ToolStatus::Err,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FixtureAction {
@@ -112,6 +130,8 @@ pub enum FixtureAction {
         id: String,
         name: String,
         output: String,
+        #[serde(default, rename = "status")]
+        status: Option<MockStatus>,
     },
     StreamUsage {
         input_tokens: u32,
@@ -135,10 +155,16 @@ impl FixtureAction {
                 name: name.clone(),
                 args: args.clone(),
             }),
-            Self::ToolResult { id, name, output } => Some(AgentEvent::ToolResult {
+            Self::ToolResult {
+                id,
+                name,
+                output,
+                status,
+            } => Some(AgentEvent::ToolResult {
                 id: id.clone(),
                 name: name.clone(),
                 output: output.clone(),
+                status: (*status).map(Into::into).unwrap_or(ToolStatus::Ok),
             }),
             Self::StreamUsage {
                 input_tokens,
@@ -514,6 +540,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
                 id: "mock-tool-1".to_string(),
                 name: "bash".to_string(),
                 output: "Cargo.toml\npluto-cli\npluto-engine".to_string(),
+                status: ToolStatus::Ok,
             },
             AgentEvent::TextChunk("The tool completed successfully.".to_string()),
             AgentEvent::StreamUsage {
