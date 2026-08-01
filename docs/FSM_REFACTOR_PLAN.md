@@ -10,7 +10,7 @@ This plan supersedes the sketch in `docs/FSM_REFACTOR.md`. It refactors `pluto-e
 > phase marker, not three states. They are now collapsed into
 > `AwaitingLlm { phase: LlmPhase }` (`LlmPhase::Connecting | Streaming |
 > Reasoning`). The CLI never consumed `AgentState` (it renders from
-> `AgentEvent` via its own `AgentPhase`), confirming the split was a
+> `AgentEvent` via its own `Screen` model), confirming the split was a
 > rendering concern that had leaked into the control-flow type. This
 > document is updated throughout to match.
 
@@ -93,7 +93,7 @@ This plan supersedes the sketch in `docs/FSM_REFACTOR.md`. It refactors `pluto-e
                ▼                                  ▼
                ┌─────────────────────────────────────────┐
                │  AgentEvent channel (mpsc<AgentEvent>)  │
-               │  → consumed by pluto-cli LiveRegion     │
+               │  → consumed by pluto-cli Screen model   │
                │  → event-driven rendering (no AgentPhase)│
                └─────────────────────────────────────────┘
 ```
@@ -103,7 +103,8 @@ This plan supersedes the sketch in `docs/FSM_REFACTOR.md`. It refactors `pluto-e
 - **`transition()` is pure** — no I/O, no tokio. State holds `HashSet<ToolCallId>` of pending IDs; `run_loop` keeps a parallel `HashMap<ToolCallId, JoinHandle>`. `transition()` removes IDs from the set; `run_loop` removes handles from the map.
 - **`AgentEvent`s are emitted from the background tasks directly** — `run_loop` is not a UI relay. `spawn_llm_task` sends `AgentEvent::TextChunk` per token (rendering) but `AgentInput::StreamingStarted`/`ReasoningStarted` only on phase switches (control flow). Tokens are not FSM inputs.
 - **`AgentState` stays in `agent`** (D1) — the circular import with `store` is accepted.
-- **`AgentEvent` (output) is unchanged** — the CLI's `LiveRegion` consumes it directly (no `AgentPhase`).
+- **`AgentEvent` (output) is unchanged** — the CLI's `Screen` consumes it
+  directly (no `AgentPhase`).
 - **`Faulted` is recoverable** (D5) — `Faulted + Prompt → AwaitingLlm`.
 - **Persistence is variant-gated** (D2) — `run_loop` calls `update_state` only when `discriminant(state) != discriminant(next)`. Phase changes within `AwaitingLlm` share a discriminant and do not persist. Reduces DB writes to ≤ 3-4 per turn.
 - **Text accumulation is in `spawn_llm_task`** (D10) — the task keeps a local `String`, pushes every chunk, and saves to `history_store` on completion/cancel. `AwaitingLlm.phase` is a marker; it carries no text. `run_loop` does not extract text from state.
@@ -402,21 +403,22 @@ All phases ship as **scaffolding only** (`todo!()` bodies) per AGENTS.md, until 
 
 **This phase is now driven by `docs/UI_REFACTOR_PLAN.md`** — the CLI is event-driven, with no `AgentPhase` and no parallel FSM. This section summarizes the engine-side changes only.
 
-- `run_loop` spawned **once at startup** as a long-lived task (not per-turn). Handle stored on `App`.
-- `App::agent_task` becomes the run_loop task handle, not per-turn.
+- `run_loop` is spawned **once at startup** as a long-lived task (not per-turn).
 - Channel wiring:
   - `input_tx: mpsc::Sender<AgentInput>` is private to `AgentRunner`. Frontends call `runner.prompt(text)` / `runner.cancel()` — they never see `input_tx` or `AgentInput`.
-  - `event_rx` feeds `LiveRegion` event methods directly (no `App::handle_event`).
+  - `event_rx` feeds `Screen::on_event` directly (no `App::handle_event`).
 - On `Enter`:
-  1. `app.submit_input()` → get input string.
+  1. `screen.submit_input()` → get input string and cement the echo.
   2. `db.save_message(session_id, Message { role: User, content: input, .. })`.
   3. `runner.prompt(input).await` — sends `AgentInput::Prompt(text)` internally.
-  4. `live_region.start_thinking()` — immediate visual feedback (CLI's own action).
+  4. `Screen::submit_input()` starts the thinking spinner immediately.
   5. **No `db.update_state(AwaitingLlm)`** — that's now `run_loop`'s job.
 - On `Ctrl-C`:
   1. `runner.cancel().await` — sends `AgentInput::CancelRequested` internally.
   2. **No `handle.abort()`** — `run_loop` handles cancellation via `CancellationToken`. Abort is only a forced fallback if `run_loop` itself wedges (remove after verification).
-- **No `AgentPhase`** — the CLI renders directly from `AgentEvent`s via `LiveRegion`. See `docs/UI_REFACTOR_PLAN.md` for the full CLI design.
+- **No `AgentPhase`** — the CLI renders directly from `AgentEvent`s via the
+  `Screen -> Frame -> TermOp -> TermSink` pipeline. See
+  `docs/UI_REFACTOR_PLAN.md` for the full CLI design.
 - **No `AgentInput` import in CLI** — the CLI calls `runner.prompt()` / `runner.cancel()`. It never constructs or sends `AgentInput` variants.
 - Files: `pluto-cli/src/main.rs`, `pluto-cli/src/app.rs`, `pluto-cli/src/ui/`
 
@@ -452,7 +454,8 @@ All phases ship as **scaffolding only** (`todo!()` bodies) per AGENTS.md, until 
 - `Agent` fields are private; constructed via `new()`.
 - `execute_call` returns `Result<String, ToolError>`.
 - CLI no longer writes `AgentState` to the DB directly.
-- CLI has no `AgentPhase` — renders directly from `AgentEvent`s via `LiveRegion`.
+- CLI has no `AgentPhase` — renders directly from `AgentEvent`s via the
+  `Screen -> Frame -> TermOp -> TermSink` pipeline.
 - CLI never imports or constructs `AgentInput` — calls `agent.prompt()` / `agent.cancel()`.
 - `agent_states` table is wiped on first run of the new version.
 - `MAX_ITERATIONS = 80` preserved as a turn-depth guard in `run_loop`.

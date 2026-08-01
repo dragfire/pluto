@@ -3053,7 +3053,6 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "unicode-segmentation",
  "unicode-width 0.2.2",
  "uuid",
  "pluto-engine",

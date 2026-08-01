@@ -29,8 +29,12 @@ impl SqliteStore {
             .filename(path)
             .create_if_missing(true);
 
+        // SQLite in-memory databases are scoped to one connection. A pool
+        // with multiple connections would create a separate empty database
+        // for each connection, making the schema appear to disappear.
+        let max_connections = if path == ":memory:" { 1 } else { 10 };
         let pool = SqlitePoolOptions::new()
-            .max_connections(10)
+            .max_connections(max_connections)
             .connect_with(options)
             .await?;
 
@@ -85,9 +89,7 @@ impl SqliteStore {
             sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'version'")
                 .fetch_optional(pool)
                 .await?;
-        let current: i64 = current
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let current: i64 = current.and_then(|v| v.parse().ok()).unwrap_or(0);
 
         if current < 1 {
             // v1: drop legacy agent_states rows (AwaitingUser/Finished) that
@@ -163,5 +165,23 @@ impl HistoryStore for SqliteStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SqliteStore;
+    use crate::store::HistoryStore;
+
+    #[tokio::test]
+    async fn in_memory_store_keeps_schema_across_queries() {
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+
+        assert!(store.get_state("session").await.is_ok());
+        store
+            .update_state("session", crate::agent::AgentState::Idle)
+            .await
+            .unwrap();
+        assert!(store.get_state("session").await.is_ok());
     }
 }

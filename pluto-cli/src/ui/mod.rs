@@ -1,194 +1,92 @@
-pub mod util;
+pub mod model;
+pub mod term;
+pub mod view;
 
-use crate::app::{AgentPhase, App};
-use crate::theme::Theme;
-use crossterm::style::Color;
-use crossterm::style::Stylize;
-use crossterm::{cursor, queue, terminal};
-use std::io::{BufWriter, Result, Stdout, Write, stdout};
+use std::io::Result;
+
+use term::{StdoutSink, TermSink, repaint};
 use termimad::MadSkin;
-use util::{count_rendered_lines, to_raw};
+use view::{Frame, layout};
 
-pub trait TerminalOps {
-    fn hide_cursor(&mut self) -> Result<()>;
-    fn show_cursor(&mut self) -> Result<()>;
-    fn move_to_column(&mut self, col: u16) -> Result<()>;
-    fn move_up(&mut self, rows: u16) -> Result<()>;
-    fn clear_from_cursor_down(&mut self) -> Result<()>;
+use crate::theme::Theme;
+
+pub struct Renderer<S: TermSink> {
+    sink: S,
+    theme: Theme,
+    skin: MadSkin,
+    previous: Frame,
+    emitted_cement: u64,
 }
 
-impl<W: Write> TerminalOps for W {
-    fn hide_cursor(&mut self) -> Result<()> {
-        queue!(self, cursor::Hide)
-    }
-
-    fn show_cursor(&mut self) -> Result<()> {
-        queue!(self, cursor::Show)
-    }
-
-    fn move_to_column(&mut self, col: u16) -> Result<()> {
-        queue!(self, cursor::MoveToColumn(col))
-    }
-
-    fn move_up(&mut self, rows: u16) -> Result<()> {
-        queue!(self, cursor::MoveUp(rows))
-    }
-
-    fn clear_from_cursor_down(&mut self) -> Result<()> {
-        queue!(self, terminal::Clear(terminal::ClearType::FromCursorDown))
-    }
-}
-
-pub struct Renderer {
-    stdout: BufWriter<Stdout>,
-    /// Height of the live content region (active phase + spinner), in terminal rows.
-    last_rendered_lines: u16,
-    /// Height of the input bar, in terminal rows.
-    last_input_lines: u16,
-    tick: usize,
-    pub theme: Theme,
-    pub skin: MadSkin,
-}
-
-impl Renderer {
+impl Renderer<StdoutSink> {
     pub fn new(theme: Theme) -> Self {
+        Self::with_sink(StdoutSink::new(), theme)
+    }
+}
+
+impl<S: TermSink> Renderer<S> {
+    pub fn with_sink(sink: S, theme: Theme) -> Self {
         Self {
-            stdout: BufWriter::new(stdout()),
-            last_rendered_lines: 0,
-            last_input_lines: 1,
-            tick: 0,
+            sink,
             theme,
             skin: MadSkin::default(),
+            previous: Frame::default(),
+            emitted_cement: 0,
         }
     }
 
-    pub fn tick(&mut self) {
-        self.tick += 1;
+    #[cfg(test)]
+    pub fn into_sink(self) -> S {
+        self.sink
     }
 
-    // ── Private helpers ────────────────────────────────────────────────────────
-
-    /// Erases the entire live region (content + input bar prompt) and
-    /// repositions the cursor at the start of that region.
-    fn erase_live_region(&mut self) -> Result<()> {
-        let total_up = self.last_rendered_lines + (self.last_input_lines - 1);
-        self.stdout.move_to_column(0)?;
-        if total_up > 0 {
-            self.stdout.move_up(total_up)?;
-        }
-        self.stdout.clear_from_cursor_down()
-    }
-
-    fn render_themed_block(&mut self, text: &str, color: Color, width: u16) -> Result<u16> {
-        let lines = count_rendered_lines(text, width);
-        write!(self.stdout, "{}", to_raw(text).with(color))?;
-        Ok(lines)
-    }
-
-    /// Renders a single `AgentPhase` variant as raw-mode-safe text to stdout.
-    /// Returns the number of terminal rows written.
-    fn render_phase(&mut self, phase: &AgentPhase, width: u16) -> Result<u16> {
-        match phase {
-            AgentPhase::Streaming(text) => {
-                // termimad handles its own ANSI styling for markdown.
-                let formatted = format!("{}", self.skin.term_text(text));
-                let lines = count_rendered_lines(&formatted, width);
-                write!(self.stdout, "{}", to_raw(&formatted))?;
-                Ok(lines)
-            }
-            AgentPhase::Reasoning(text) => {
-                self.render_themed_block(text, self.theme.reasoning, width)
-            }
-            AgentPhase::ToolRunning { name, args } => {
-                self.render_themed_block(&format!("⚙  {}({})", name, args), self.theme.tool_call, width)
-            }
-            AgentPhase::ToolComplete { name, args, output } => {
-                self.render_themed_block(&format!("⚙  {}({}) -> {}", name, args, output), self.theme.tool_result, width)
-            }
-            AgentPhase::Error(e) => {
-                self.render_themed_block(&format!("❌ {}", e), self.theme.error, width)
-            }
-            // Idle and Thinking have no content to render.
-            AgentPhase::Idle | AgentPhase::Thinking => Ok(0),
-        }
-    }
-
-    /// Draws the spinner line for busy phases. Returns rows written (always 1).
-    fn draw_spinner(&mut self, label: &str, color: Color) -> Result<u16> {
-        let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        let frame = frames[self.tick % frames.len()];
-        write!(self.stdout, "{} {}...\r\n", frame.with(color), label)?;
-        Ok(1)
-    }
-
-    // ── Public API ─────────────────────────────────────────────────────────────
-
-    /// Redraws the entire live region: active content + optional spinner + input bar.
-    /// Called every tick from the main loop.
-    pub fn draw(&mut self, app: &App) -> Result<()> {
-        let (width, _) = terminal::size().unwrap_or((80, 24));
-
-        self.stdout.hide_cursor()?;
-        self.erase_live_region()?;
-
-        let mut drawn_lines = 0u16;
-
-        if app.phase.has_content() {
-            drawn_lines += self.render_phase(&app.phase, width)?;
+    pub fn draw(
+        &mut self,
+        screen: &mut model::Screen,
+        width: u16,
+        terminal_height: u16,
+    ) -> Result<()> {
+        let mut next = layout(screen, width, terminal_height, &self.skin, &self.theme);
+        if next.cement_live {
+            screen.cement_live();
+            next = layout(screen, width, terminal_height, &self.skin, &self.theme);
         }
 
-        if app.phase.is_busy() {
-            drawn_lines += match &app.phase {
-                AgentPhase::Thinking => self.draw_spinner("Thinking", self.theme.assistant)?,
-                AgentPhase::ToolRunning { name, .. } => {
-                    self.draw_spinner(name, self.theme.tool_call)?
-                }
-                _ => 0,
-            };
+        let (ops, emitted_cement) = repaint(&self.previous, &next, self.emitted_cement);
+        for op in &ops {
+            self.sink.exec(op)?;
         }
-
-        self.last_rendered_lines = drawn_lines;
-        self.draw_input(app)?;
-
-        self.stdout.show_cursor()?;
-        self.stdout.flush()
-    }
-
-    /// Permanently cements a finalized phase to the terminal scrollback buffer,
-    /// then resets the live region tracking.
-    /// Called when `App::handle_event` returns a `Some(prev_phase)`.
-    pub fn print_finalized(&mut self, phase: AgentPhase) -> Result<()> {
-        let (width, _) = terminal::size().unwrap_or((80, 24));
-        self.stdout.hide_cursor()?;
-        self.erase_live_region()?;
-        self.render_phase(&phase, width)?;
-        self.last_rendered_lines = 0;
-        self.last_input_lines = 1;
-        self.stdout.show_cursor()?;
-        self.stdout.flush()
-    }
-
-    /// Cements the input bar text to the scrollback buffer on Enter.
-    /// Resets tracking so the next draw starts fresh below it.
-    pub fn cement_input(&mut self) -> Result<()> {
-        write!(self.stdout, "\r\n")?;
-        self.last_input_lines = 1;
-        self.last_rendered_lines = 0;
-        self.stdout.flush()
-    }
-
-    fn draw_input(&mut self, app: &App) -> Result<()> {
-        let (width, _) = terminal::size().unwrap_or((80, 24));
-        let prompt_len = 3 + app.input.chars().count();
-        let input_lines = (prompt_len as u16 / width) + 1;
-
-        write!(
-            self.stdout,
-            "{}",
-            format!(">> {}", app.input).with(self.theme.user)
-        )?;
-
-        self.last_input_lines = input_lines;
+        self.sink.flush()?;
+        self.previous = next;
+        self.emitted_cement = emitted_cement;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Renderer;
+    use crate::theme::Theme;
+    use crate::ui::model::Screen;
+    use crate::ui::term::VirtualTerminal;
+    use pluto_engine::agent::AgentEvent;
+
+    #[test]
+    fn renderer_repaints_the_visible_screen_from_frames() {
+        let terminal = VirtualTerminal::new(40, 8);
+        let mut renderer = Renderer::with_sink(terminal, Theme::dark());
+        let mut screen = Screen::new();
+        screen.input = "hello".to_string();
+        renderer.draw(&mut screen, 40, 8).unwrap();
+
+        screen.submit_input();
+        screen.on_event(AgentEvent::TextChunk("answer".to_string()));
+        renderer.draw(&mut screen, 40, 8).unwrap();
+
+        let terminal = renderer.into_sink();
+        let visible = terminal.visible_lines();
+        assert!(visible.iter().any(|line| line.starts_with(">> hello")));
+        assert!(visible.iter().any(|line| line.starts_with("answer")));
+        assert!(visible.iter().any(|line| line.starts_with(">> ")));
     }
 }

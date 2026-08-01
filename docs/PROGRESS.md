@@ -71,15 +71,25 @@ behavior, then refactor the inline/scrollback CLI renderer to consume
   `ToolCallId`, and `AgentRunner`.
 - Added eight passing `ToolFilter` tests covering `is_allowed`, TOML parsing
   for all variants, defaults, and invalid values.
+- Added a `--mock` dev vehicle for TUI work while the engine is scaffolding:
+  `main.rs` boots with an in-memory store and an empty provider registry and
+  spawns `mock::mock_engine` (in `pluto-cli/src/mock.rs`) instead of
+  `run_loop`. The mock answers prompts with scripted `AgentEvent` sequences
+  (streaming, reasoning→reply, tool call, mid-stream failure) at the same
+  channel boundary as the real engine.
+- Completed the CLI UI value pipeline:
+  - `Screen` owns display state and consumes `AgentEvent` values.
+  - Pure `layout` produces `Frame` values with exact physical row counts.
+  - Pure `repaint` produces `TermOp` values executed by `StdoutSink`.
+  - `VirtualTerminal` tests terminal behavior without escape-sequence
+    assertions.
+  - The mock engine now emits all scripted scenarios and supports cancellation.
 
 ### Verification
 
 - `cargo check --workspace --tests` passes.
-- `cargo test --workspace` passes:
-  - 19 active tests pass.
-  - 28 FSM tests remain ignored because their corresponding implementation
-    bodies are deliberate `todo!()` scaffolding.
-- The CLI emits an existing `dead_code` warning for `App::session_id`.
+- `cargo test --workspace` passes; 28 FSM tests remain ignored because their
+  corresponding implementation bodies are deliberate `todo!()` scaffolding.
 
 ## Design Decisions
 
@@ -96,8 +106,9 @@ behavior, then refactor the inline/scrollback CLI renderer to consume
 - `spawn_llm_task` owns streamed-text accumulation and history persistence;
   `AgentEvent::TextChunk` and `AgentEvent::ReasoningChunk` render live output.
 - State persistence occurs only when the state variant changes.
-- The future CLI is event-driven: `AgentEvent` updates `LiveRegion`, with no
-  CLI-side parallel FSM and no `AgentPhase`.
+- The CLI UI is event-driven and value-based: `AgentEvent` updates `Screen`,
+  `layout` produces a `Frame`, and `repaint` produces `TermOp` values for a
+  `TermSink`. There is no CLI-side `AgentPhase` or parallel engine FSM.
 - Methods spawning background tasks retain `self: &Arc<Self>` so spawned tasks
   can own a cloned `Arc` safely.
 
@@ -121,10 +132,9 @@ behavior, then refactor the inline/scrollback CLI renderer to consume
    - Save partial or complete output on cancellation, failure, and completion.
 6. Implement `spawn_tool_task`; calls reaching it have already passed the tool
    filter.
-7. Complete CLI UI Phase 1 in `pluto-cli/src/ui/live.rs`:
-   - Add event-driven `LiveRegion` rendering.
-   - Remove `AgentPhase` and `App::handle_event`.
-   - Remove the abort fallback once cooperative cancellation is verified.
+7. Verify cooperative cancellation against the completed engine FSM when its
+   `run_loop` implementation lands. The UI currently requests cancellation
+   through `AgentRunner::cancel()` and the mock mode exercises the local reset.
 
 ## Important Files
 
@@ -137,6 +147,9 @@ behavior, then refactor the inline/scrollback CLI renderer to consume
   FSM implementation tests.
 - `pluto-cli/src/main.rs`: temporary inline build specification and runner API
   use.
-- `pluto-cli/src/app.rs`: legacy UI state pending the event-driven rewrite.
+- `pluto-cli/src/app.rs`: minimal driver lifecycle state.
+- `pluto-cli/src/ui/model.rs`: value-based screen model and event transitions.
+- `pluto-cli/src/ui/view.rs`: pure model-to-frame layout.
+- `pluto-cli/src/ui/term.rs`: terminal operation IR, stdout sink, and virtual terminal.
 - `docs/FSM_REFACTOR_PLAN.md`: FSM implementation plan.
 - `docs/UI_REFACTOR_PLAN.md`: CLI event-driven UI plan.
