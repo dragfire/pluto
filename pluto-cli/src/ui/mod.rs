@@ -16,6 +16,10 @@ pub struct Renderer<S: TermSink> {
     skin: MadSkin,
     previous: Frame,
     hits: HitMap,
+    /// Terminal row where the viewport is anchored. Captured from the cursor
+    /// on the first draw so we draw from the current cursor, not terminal top.
+    base_row: u16,
+    base_row_set: bool,
 }
 
 impl Renderer<StdoutSink> {
@@ -32,6 +36,8 @@ impl<S: TermSink> Renderer<S> {
             skin: MadSkin::default(),
             previous: Frame::default(),
             hits: HitMap::new(),
+            base_row: 0,
+            base_row_set: false,
         }
     }
 
@@ -41,7 +47,7 @@ impl<S: TermSink> Renderer<S> {
     }
 
     /// If a tool call is rendered on the given terminal row, return its cement
-    /// id. Rows are 0-based from the top of the terminal viewport.
+    /// id. Rows are absolute (0-based from the terminal top).
     pub fn hit_at(&self, row: u16) -> Option<u64> {
         self.hits.get(&row).copied()
     }
@@ -58,7 +64,12 @@ impl<S: TermSink> Renderer<S> {
             next = layout(screen, width, terminal_height, &self.skin, &self.theme);
         }
 
-        let (ops, hits) = repaint(&self.previous, &next);
+        if !self.base_row_set {
+            self.base_row = self.sink.cursor_row()?;
+            self.base_row_set = true;
+        }
+
+        let (ops, hits) = repaint(&self.previous, &next, self.base_row);
         for op in &ops {
             self.sink.exec(op)?;
         }
@@ -91,7 +102,7 @@ mod tests {
 
         let terminal = renderer.into_sink();
         let visible = terminal.visible_lines();
-        assert!(visible.iter().any(|line| line.starts_with(">> hello")));
+        assert!(visible.iter().any(|line| line.starts_with("> hello")));
         assert!(visible.iter().any(|line| line.starts_with("answer")));
         assert!(visible.iter().any(|line| line.contains("[build]")));
     }
@@ -128,4 +139,23 @@ mod tests {
         assert!(visible.iter().any(|line| line.contains("file1")), "expanded body");
         assert!(visible.iter().any(|line| line.contains("file2")), "expanded body");
     }
+
+    #[test]
+    fn renderer_anchors_drawing_at_the_current_cursor_row() {
+        // Cursor starts at row 2; rendering must start there, not at row 0.
+        let terminal = VirtualTerminal::with_cursor(40, 8, 2);
+        let mut renderer = Renderer::with_sink(terminal, Theme::dark());
+        let mut screen = Screen::new();
+        screen.input = "hello".to_string();
+        renderer.draw(&mut screen, 40, 8).unwrap();
+
+        // The bottom status row is the last drawn line; its position must be
+        // base (2) + relative, i.e. the bottom of the anchor block.
+        let visible = renderer.into_sink().visible_lines();
+        // Rows at/above the anchor (0 and 1) must remain untouched/blank.
+        assert_eq!(visible[0], "                                        ");
+        assert_eq!(visible[1], "                                        ");
+        assert!(visible.iter().skip(2).any(|line| line.contains("[build]")));
+    }
 }
+

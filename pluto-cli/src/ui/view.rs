@@ -83,13 +83,9 @@ pub fn layout(
     ) {
         all.push(ScreenLine::plain(line));
     }
-
-    let prompt = format!(">> {}", screen.input);
-    all.extend(
-        wrap_text(&prompt, width)
-            .into_iter()
-            .map(|line| ScreenLine::plain(styled(&line, theme.user))),
-    );
+    for line in render_input_box(&screen.input, width, theme) {
+        all.push(line);
+    }
     all.extend(render_status(screen, width, theme).into_iter().map(ScreenLine::plain));
 
     let term_height = term_height.max(1) as usize;
@@ -98,10 +94,32 @@ pub fn layout(
 
     // cement_live: true when uncemented (live) rows overflow the viewport.
     let live_region = render_item(&screen.live, width, screen.tick, skin, theme, layout).len()
-        + wrap_text(&prompt, width).len();
+        + render_input_box(&screen.input, width, theme).len();
     let cement_live = live_region > term_height;
 
     Frame { lines, cement_live }
+}
+
+/// Render the prompt input inside a rounded-corner border box (`╭─╮│╰─╯`),
+/// matching the CSS "curved border around the input" styling.
+fn render_input_box(input: &str, width: u16, theme: &Theme) -> Vec<ScreenLine> {
+    let width = width.max(4) as usize;
+    let inner = width.saturating_sub(4); // room for "│ " + " │"
+    let prompt = format!("> {input}");
+    let content = wrap_text(&prompt, inner as u16);
+    let rule = "─".repeat(inner + 2);
+
+    let mut lines = Vec::new();
+    lines.push(ScreenLine::plain(styled(&format!("╭{rule}╮"), theme.user)));
+    for line in content {
+        let pad = inner.saturating_sub(UnicodeWidthStr::width(line.as_str()));
+        lines.push(ScreenLine::plain(styled(
+            &format!("│ {line}{} │", " ".repeat(pad)),
+            theme.user,
+        )));
+    }
+    lines.push(ScreenLine::plain(styled(&format!("╰{rule}╯"), theme.user)));
+    lines
 }
 
 fn render_status(screen: &Screen, width: u16, theme: &Theme) -> Vec<String> {
@@ -160,7 +178,8 @@ fn render_tool(
         ToolStatus::Ok => (theme.tool_result, "✓"),
         ToolStatus::Err => (theme.error, "✗"),
     };
-    let summary = format!("{chevron} {marker} ⚙ {core}");
+    // Chevron trails on the right, mirroring the CSS collapsible caret.
+    let summary = format!("{marker} ⚙ {core} {chevron}");
     let mut lines = vec![ScreenLine::tool(
         themed_wrapped(&summary, width, color).join("\r\n"),
         item.id,
@@ -204,9 +223,9 @@ pub fn render_item(
         LiveContent::Reasoning(text) => themed_wrapped(text, width, theme.reasoning),
         LiveContent::ToolRunning { name, args } => {
             let label = match layout {
-                UiLayout::Classic => format!("⚙  {name}({args})"),
-                UiLayout::Hybrid => format!("⚙ {name}: {args}"),
-                UiLayout::Zen => format!("{name} {args}"),
+                UiLayout::Classic => format!("◌ ⚙  {name}({args}) ▸"),
+                UiLayout::Hybrid => format!("◌ ⚙ {name}: {args} ▸"),
+                UiLayout::Zen => format!("{name} {args} ▸"),
             };
             themed_wrapped(&label, width, theme.tool_call)
         }
@@ -214,7 +233,7 @@ pub fn render_item(
         LiveContent::Error(message) => themed_wrapped(&format!("❌ {message}"), width, theme.error),
         LiveContent::Echo(text) => {
             let label = match layout {
-                UiLayout::Classic => format!(">> {text}"),
+                UiLayout::Classic => format!("> {text}"),
                 UiLayout::Hybrid => format!("> {text}"),
                 UiLayout::Zen => text.clone(),
             };
@@ -343,7 +362,7 @@ mod tests {
         let skin = MadSkin::default();
         let theme = Theme::dark();
         for (layout, expected) in [
-            (UiLayout::Classic, ">> ping"),
+            (UiLayout::Classic, "> ping"),
             (UiLayout::Hybrid, "> ping"),
             (UiLayout::Zen, "ping"),
         ] {
