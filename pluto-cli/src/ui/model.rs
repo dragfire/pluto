@@ -194,9 +194,7 @@ impl Screen {
             AgentEvent::TextChunk(chunk) => self.on_text_chunk(chunk),
             AgentEvent::ReasoningChunk(chunk) => self.on_reasoning_chunk(chunk),
             AgentEvent::ToolStarted { name, args, .. } => self.on_tool_started(name, args),
-            AgentEvent::ToolResult {
-                output, status, ..
-            } => self.on_tool_result(output, status),
+            AgentEvent::ToolResult { output, status, .. } => self.on_tool_result(output, status),
             AgentEvent::StreamUsage {
                 input_tokens,
                 output_tokens,
@@ -236,14 +234,12 @@ impl Screen {
 
     pub fn on_tool_result(&mut self, output: String, status: ToolStatus) {
         let completed = match std::mem::replace(&mut self.live, LiveContent::Empty) {
-            LiveContent::ToolRunning { name, args } => {
-                Some(LiveContent::ToolComplete {
-                    name,
-                    args,
-                    output,
-                    status,
-                })
-            }
+            LiveContent::ToolRunning { name, args } => Some(LiveContent::ToolComplete {
+                name,
+                args,
+                output,
+                status,
+            }),
             other => {
                 self.live = other;
                 None

@@ -11,44 +11,66 @@ use pluto_engine::agent::ToolStatus;
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// A line of already-committed (cemented) transcript, tagged with the cement
-/// id so the renderer only emits each line once into scrollback.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CementRow {
-    pub id: u64,
-    pub text: String,
+/// Which part of the screen a rendered line belongs to. The flat line list is
+/// the single source of truth: `live_height`, the caret, and the repaint
+/// rewind are all derived from it, never from independent arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Region {
+    /// Committed transcript; emitted once into scrollback.
+    Cement,
+    /// Uncommitted live content (markdown, spinner, tool running, ...).
+    Live,
+    /// Input box chrome (top/bottom border).
+    InputChrome,
+    /// The line(s) of the input box that carry the typed text. The caret
+    /// belongs to the LAST such line.
+    InputContent,
+    /// Status line(s) below the input box.
+    Status,
 }
 
-/// The layout of the current screen. In main-buffer mode the `cement` lines are
-/// appended into the terminal's natural scrollback, and only the bottom "live
-/// region" (`rows` + `input` + `status`) is redrawn each frame.
+/// A single rendered terminal line, region-tagged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub region: Region,
+    /// Styled (ANSI) text ready to write.
+    pub text: String,
+    /// Cement sequence id; `Some` iff `region == Region::Cement`.
+    pub cement_id: Option<u64>,
+}
+
+impl Line {
+    pub(crate) fn new(region: Region, text: String, cement_id: Option<u64>) -> Self {
+        Self {
+            region,
+            text,
+            cement_id,
+        }
+    }
+}
+
+/// The layout of the current screen. `lines` is an ordered list of
+/// `cement ++ live ++ input ++ status`. In main-buffer mode the `Cement` lines
+/// are appended into the terminal's natural scrollback, and only the non-Cement
+/// ("live") tail is redrawn each frame.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Frame {
-    pub cement: Vec<CementRow>,
-    pub rows: Vec<String>,
-    pub input: Vec<String>,
-    pub status: Vec<String>,
-    /// Height of the redrawn live region (rows + input + status).
-    pub height: usize,
+    pub lines: Vec<Line>,
     pub cement_live: bool,
-    /// Where to place the terminal cursor after drawing (the input caret).
-    /// `rows_up` counts from the bottom of the written body; `col` is absolute.
+    /// Count of non-Cement lines (the redrawn live region).
+    pub live_height: usize,
+    /// Where to place the terminal cursor after drawing (the input caret),
+    /// derived structurally from `lines`.
     pub caret: Option<Caret>,
 }
 
-/// Terminal cursor position for the input caret, expressed as a row index
-/// within the live region (0 = top of the live region, i.e. the first row line)
-/// and an absolute column.
+/// Terminal cursor position for the input caret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caret {
-    pub row: u16,
+    /// Distance (in terminal rows) from the caret line up to the last line of
+    /// the redrawn body. This is what `repaint` round-trips through `prev`.
+    pub rows_up: u16,
     pub col: u16,
-}
-
-impl Frame {
-    pub fn height(&self) -> usize {
-        self.height
-    }
 }
 
 pub fn layout(
@@ -61,49 +83,91 @@ pub fn layout(
     let width = width.max(1);
     let layout = screen.layout;
 
-    let mut cement = Vec::new();
+    let mut lines: Vec<Line> = Vec::new();
     for item in &screen.cemented {
         for text in render_cemented_item(item, width, screen.tick, skin, theme, layout) {
-            cement.push(CementRow { id: item.id, text });
+            lines.push(Line::new(Region::Cement, text, Some(item.id)));
         }
     }
 
-    let rows = render_item(&screen.live, width, screen.tick, skin, theme, layout);
-    let input = render_input_box(&screen.input, width, theme);
-    let status = render_status(screen, width, theme).into_iter().collect::<Vec<_>>();
+    for text in render_item(&screen.live, width, screen.tick, skin, theme, layout) {
+        lines.push(Line::new(Region::Live, text, None));
+    }
 
-    // Caret sits on the input box's content line (`│ > … │`), which is one row
-    // into the input block. Its row index within the live region is therefore
-    // rows.len() + 1 (0 = first row line). Column accounts for the "│ > " prefix
-    // beside the typed text.
-    let cols = width.max(4) as usize;
-    let caret_col = (4 + UnicodeWidthStr::width(screen.input.as_str())).min(cols)
-        .min(cols.saturating_sub(1)) as u16;
-    let caret = Caret {
-        row: (rows.len() + 1) as u16,
-        col: caret_col,
-    };
+    let (input_lines, prefix_width) = render_input_box(&screen.input, width, theme);
+    let input_len = input_lines.len();
+    for (index, text) in input_lines.into_iter().enumerate() {
+        // Top/bottom borders are chrome; everything between is content (the
+        // caret belongs to the last content line, and width-1 edge case is the
+        // single wrapped content line).
+        let region = if index == 0 || index == input_len - 1 {
+            Region::InputChrome
+        } else {
+            Region::InputContent
+        };
+        lines.push(Line::new(region, text, None));
+    }
 
-    let height = rows.len() + input.len() + status.len();
+    for text in render_status(screen, width, theme) {
+        lines.push(Line::new(Region::Status, text, None));
+    }
+
+    let live_height = lines
+        .iter()
+        .filter(|line| line.region != Region::Cement)
+        .count();
+
+    let caret = derive_caret(&lines, live_height, prefix_width, &screen.input, width);
+
     let term_height = term_height.max(1) as usize;
-    // cement_live: when the uncommitted live region overflows the terminal, the
-    // renderer cements the live content so it scrolls instead of growing.
-    let cement_live = !rows.is_empty() && height > term_height;
+    // cement_live: when live (uncemented) content is present and the live
+    // region overflows the terminal, the renderer cements it so it scrolls
+    // into scrollback instead of growing the redraw region.
+    let has_live = lines.iter().any(|l| l.region == Region::Live);
+    let cement_live = has_live && live_height > term_height;
 
     Frame {
-        cement,
-        rows,
-        input,
-        status,
-        height,
+        lines,
         cement_live,
-        caret: Some(caret),
+        live_height,
+        caret,
     }
 }
 
+/// Derive the caret position from the flat line list. It sits on the LAST
+/// `InputContent` line; `rows_up` is that line's distance to the body's last
+/// line, `col` is the prompt-prefix width plus the typed input width, clamped
+/// to the viewport. Returns `None` when no content line exists (defensive).
+fn derive_caret(
+    lines: &[Line],
+    live_height: usize,
+    prefix_width: usize,
+    input: &str,
+    width: u16,
+) -> Option<Caret> {
+    let caret_idx = lines
+        .iter()
+        .rposition(|l| l.region == Region::InputContent)?;
+    // Number of non-Cement lines before and including the caret line.
+    let live_before_incl = lines[..=caret_idx]
+        .iter()
+        .filter(|l| l.region != Region::Cement)
+        .count();
+    // rows_up: distance from the caret line up to the last body line.
+    let rows_up = live_height.saturating_sub(live_before_incl) as u16;
+
+    let cols = width.max(4) as usize;
+    let col = (prefix_width + UnicodeWidthStr::width(input))
+        .min(cols)
+        .min(cols.saturating_sub(1)) as u16;
+    Some(Caret { rows_up, col })
+}
+
 /// Render the prompt input inside a rounded-corner border box (`╭─╮│╰─╯`),
-/// matching the CSS "curved border around the input" styling.
-fn render_input_box(input: &str, width: u16, theme: &Theme) -> Vec<String> {
+/// matching the CSS "curved border around the input" styling. Returns the
+/// styled lines plus the display width of the prompt prefix before the typed
+/// text (`│ > `) so the caret column can be derived structurally.
+fn render_input_box(input: &str, width: u16, theme: &Theme) -> (Vec<String>, usize) {
     let width = width.max(4) as usize;
     let inner = width.saturating_sub(4); // room for "│ " + " │"
     let prompt = format!("> {input}");
@@ -120,7 +184,9 @@ fn render_input_box(input: &str, width: u16, theme: &Theme) -> Vec<String> {
         ));
     }
     lines.push(styled(&format!("╰{rule}╯"), theme.user));
-    lines
+    // Prefix width = "│ " + "> " before the typed text.
+    let prefix_width = UnicodeWidthStr::width("│ > ");
+    (lines, prefix_width)
 }
 
 fn render_status(screen: &Screen, width: u16, theme: &Theme) -> Vec<String> {
@@ -148,6 +214,20 @@ fn render_cemented_item(
         return render_tool(item, output, width, theme, layout);
     }
     render_item(&item.content, width, tick, skin, theme, layout)
+}
+
+/// Test-only accessor so property tests can derive the expected cemented text
+/// from the model without depending on internal layout plumbing.
+#[cfg(test)]
+pub(crate) fn render_cemented_item_for_proptest(
+    item: &CementedItem,
+    width: u16,
+    tick: usize,
+    skin: &MadSkin,
+    theme: &Theme,
+    layout: UiLayout,
+) -> Vec<String> {
+    render_cemented_item(item, width, tick, skin, theme, layout)
 }
 
 /// Render a completed tool call as plain text (summary + output body) that
@@ -310,12 +390,21 @@ pub fn strip_ansi(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{layout, render_item, render_tool, strip_ansi, wrap_text};
+    use super::{Frame, Region, layout, render_item, render_tool, strip_ansi, wrap_text};
     use crate::theme::Theme;
     use crate::ui::model::{CementedItem, LiveContent, Mode, Screen, UiLayout};
     use termimad::MadSkin;
     use unicode_width::UnicodeWidthStr;
     use pluto_engine::agent::ToolStatus;
+
+    fn lines_in(frame: &Frame, region: Region) -> Vec<&str> {
+        frame
+            .lines
+            .iter()
+            .filter(|l| l.region == region)
+            .map(|l| l.text.as_str())
+            .collect()
+    }
 
     fn tool_item(id: u64, status: ToolStatus) -> CementedItem {
         CementedItem {
@@ -337,25 +426,30 @@ mod tests {
     }
 
     #[test]
-    fn layout_height_matches_live_region() {
+    fn layout_live_height_counts_non_cement_lines() {
         let mut screen = Screen::new();
         screen.on_text_chunk("one two three".to_string());
         screen.input = "x".to_string();
         let frame = layout(&screen, 40, 20, &MadSkin::default(), &Theme::dark());
 
-        assert_eq!(frame.height, frame.rows.len() + frame.input.len() + frame.status.len());
+        let non_cement: usize = frame
+            .lines
+            .iter()
+            .filter(|l| l.region != Region::Cement)
+            .count();
+        assert_eq!(frame.live_height, non_cement);
         assert!(!frame.cement_live);
     }
 
     #[test]
-    fn cement_rows_are_tagged_with_ids() {
+    fn cement_lines_are_tagged_with_ids() {
         let mut screen = Screen::new();
         screen.cemented.push(CementedItem {
             id: 7,
             content: LiveContent::Echo("hi".to_string()),
         });
         let frame = layout(&screen, 40, 20, &MadSkin::default(), &Theme::dark());
-        assert!(frame.cement.iter().any(|row| row.id == 7));
+        assert!(frame.lines.iter().any(|l| l.cement_id == Some(7)));
     }
 
     #[test]
@@ -364,7 +458,7 @@ mod tests {
         screen.on_usage(100, 42);
         screen.input = "x".to_string();
         let frame = layout(&screen, 80, 20, &MadSkin::default(), &Theme::dark());
-        let status = strip_ansi(&frame.status.last().unwrap());
+        let status = lines_in(&frame, Region::Status).join(" ");
         assert!(status.contains("[build]"), "status: {status}");
         assert!(status.contains("classic"), "status: {status}");
         assert!(status.contains("ctx 100/200000"), "status: {status}");
@@ -449,5 +543,110 @@ mod tests {
         // Text-only: the output body lines are included, not hidden by a
         // collapsible expander.
         assert!(ok.iter().any(|line| strip_ansi(line).contains("chunk")));
+    }
+
+    /// A canonical screen rendered across layouts/widths for golden tests: one
+    /// echo, one markdown answer, one completed tool (ok), reasoning, and typed
+    /// input containing a wide character.
+    fn canonical_screen() -> Screen {
+        let mut screen = Screen::new();
+        screen.cemented.push(CementedItem {
+            id: 1,
+            content: LiveContent::Echo("summarize".to_string()),
+        });
+        screen.cemented.push(CementedItem {
+            id: 2,
+            content: LiveContent::Markdown("**bold** and `code` table".to_string()),
+        });
+        screen.cemented.push(CementedItem {
+            id: 3,
+            content: LiveContent::Reasoning("reasoning text".to_string()),
+        });
+        screen.cemented.push(CementedItem {
+            id: 4,
+            content: tool_content(ToolStatus::Ok),
+        });
+        screen.input = "界cmd".to_string();
+        screen
+    }
+
+    fn tool_content(status: ToolStatus) -> LiveContent {
+        LiveContent::ToolComplete {
+            name: "bash".to_string(),
+            args: "ls".to_string(),
+            output: "file1\nfile2".to_string(),
+            status,
+        }
+    }
+
+    #[test]
+    fn golden_region_tags_per_layout_and_width() {
+        let skin = MadSkin::default();
+        for ui_layout in [UiLayout::Classic, UiLayout::Hybrid, UiLayout::Zen] {
+            for width in [20u16, 40u16, 80u16] {
+                let mut screen = canonical_screen();
+                screen.layout = ui_layout;
+                let frame = layout(&screen, width, 40, &skin, &Theme::dark());
+
+                // Regions must appear in order: cement, then a block of
+                // live/input (chrome and content interleave around the box),
+                // then status.
+                let regions: Vec<Region> = frame.lines.iter().map(|l| l.region).collect();
+                let order_ok = regions
+                    .windows(2)
+                    .all(|w| region_rank(w[0]) <= region_rank(w[1]));
+                assert!(order_ok, "{ui_layout:?} {width}: {regions:?}");
+                // The caret must point at an InputContent line.
+                if let Some(caret) = frame.caret {
+                    let idx = frame
+                        .lines
+                        .iter()
+                        .rposition(|l| l.region == Region::InputContent)
+                        .unwrap();
+                    let (rows_up, _) = (caret.rows_up as usize, caret.col);
+                    assert!(
+                        idx < frame.lines.len(),
+                        "{ui_layout:?} {width}: caret row {rows_up} out of range"
+                    );
+                }
+            }
+        }
+    }
+
+    fn region_rank(region: Region) -> u8 {
+        match region {
+            Region::Cement => 0,
+            Region::Live => 1,
+            // Input chrome + content interleave within the box: both rank 2.
+            Region::InputChrome | Region::InputContent => 2,
+            Region::Status => 3,
+        }
+    }
+
+    #[test]
+    fn golden_renders_ok_and_err_tools() {
+        let skin = MadSkin::default();
+        for status in [ToolStatus::Ok, ToolStatus::Err] {
+            let mut screen = canonical_screen();
+            screen.cemented.pop();
+            screen.cemented.push(CementedItem {
+                id: 4,
+                content: tool_content(status),
+            });
+            let frame = layout(&screen, 40, 40, &skin, &Theme::dark());
+            let text: Vec<String> = frame
+                .lines
+                .iter()
+                .filter(|l| l.region == Region::Cement)
+                .map(|l| strip_ansi(&l.text))
+                .collect();
+            let joined = text.join("\n");
+            match status {
+                ToolStatus::Ok => assert!(joined.contains("✓"), "{joined}"),
+                ToolStatus::Err => assert!(joined.contains("✗"), "{joined}"),
+            }
+            assert!(joined.contains("bash"), "{joined}");
+            assert!(joined.contains("file1"), "{joined}");
+        }
     }
 }

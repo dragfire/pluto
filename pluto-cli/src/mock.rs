@@ -297,10 +297,7 @@ fn segments(fixture: &[FixtureLine]) -> Vec<FixtureSegment> {
     output
 }
 
-async fn send_control(
-    control_tx: &mpsc::Sender<UiCommand>,
-    control: UiCommand,
-) -> bool {
+async fn send_control(control_tx: &mpsc::Sender<UiCommand>, control: UiCommand) -> bool {
     control_tx.send(control).await.is_ok()
 }
 
@@ -387,7 +384,9 @@ pub async fn playback_all_fixtures<H: HistoryStore>(
         }
         Ok(_) => {
             let _ = runner
-                .emit(AgentEvent::Error("no bundled mock fixtures to play".to_string()))
+                .emit(AgentEvent::Error(
+                    "no bundled mock fixtures to play".to_string(),
+                ))
                 .await;
             let _ = send_control(&control_tx, UiCommand::Quit).await;
         }
@@ -624,29 +623,23 @@ pub fn spawn<H: HistoryStore + 'static>(
                 mock_engine(runner, input_rx).await;
             })
         }
-        MockMode::Fixture(path) => {
-            tokio::spawn(async move {
-                fixture_engine(runner, path, input_rx, control_tx).await;
-            })
-        }
-        MockMode::Playback(path) => {
-            tokio::spawn(async move {
-                playback_fixture(runner, path, input_rx, control_tx).await;
-            })
-        }
-        MockMode::PlaybackAll => {
-            tokio::spawn(async move {
-                playback_all_fixtures(runner, input_rx, control_tx).await;
-            })
-        }
+        MockMode::Fixture(path) => tokio::spawn(async move {
+            fixture_engine(runner, path, input_rx, control_tx).await;
+        }),
+        MockMode::Playback(path) => tokio::spawn(async move {
+            playback_fixture(runner, path, input_rx, control_tx).await;
+        }),
+        MockMode::PlaybackAll => tokio::spawn(async move {
+            playback_all_fixtures(runner, input_rx, control_tx).await;
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ALL_FIXTURES, FIXTURES_DIR, FixtureAction, MockMode, MockScript, events_for, load_all_fixtures,
-        load_fixture, parse_fixture, parse_mode, segments,
+        ALL_FIXTURES, FIXTURES_DIR, FixtureAction, MockMode, MockScript, events_for,
+        load_all_fixtures, load_fixture, parse_fixture, parse_mode, segments,
     };
     use std::path::Path;
     use pluto_engine::agent::AgentEvent;
@@ -710,8 +703,8 @@ mod tests {
     fn all_bundled_fixtures_parse() {
         for file in ALL_FIXTURES {
             let path = Path::new(FIXTURES_DIR).join(file);
-            let fixture = load_fixture(&path)
-                .unwrap_or_else(|error| panic!("{file} failed: {error}"));
+            let fixture =
+                load_fixture(&path).unwrap_or_else(|error| panic!("{file} failed: {error}"));
             assert!(fixture.len() > 5, "{file} too short");
             assert!(!fixture.is_empty());
         }
@@ -732,14 +725,21 @@ mod tests {
             }
         }
         assert_eq!(quit_count, 1, "only the final fixture keeps its Quit");
-        assert!(matches!(combined.last().unwrap().action, FixtureAction::Quit));
+        assert!(matches!(
+            combined.last().unwrap().action,
+            FixtureAction::Quit
+        ));
     }
 
     #[test]
     fn combined_fixtures_cover_all_registered_files() {
         let sizes: Vec<usize> = ALL_FIXTURES
             .iter()
-            .map(|file| load_fixture(&Path::new(FIXTURES_DIR).join(file)).unwrap().len())
+            .map(|file| {
+                load_fixture(&Path::new(FIXTURES_DIR).join(file))
+                    .unwrap()
+                    .len()
+            })
             .collect();
         let combined = load_all_fixtures().unwrap();
         // 7 {Quit} removed except the final one kept.

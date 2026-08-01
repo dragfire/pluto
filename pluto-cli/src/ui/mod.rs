@@ -41,6 +41,11 @@ impl<S: TermSink> Renderer<S> {
         self.sink
     }
 
+    #[cfg(test)]
+    pub fn sink(&self) -> &S {
+        &self.sink
+    }
+
     pub fn draw(
         &mut self,
         screen: &mut model::Screen,
@@ -157,8 +162,212 @@ mod tests {
 
         let visible = renderer.into_sink().visible_lines();
         let joined = visible.join("\n");
-        assert!(joined.contains("file1"), "tool output in transcript: {joined}");
-        assert!(joined.contains("file2"), "tool output in transcript: {joined}");
+        assert!(
+            joined.contains("file1"),
+            "tool output in transcript: {joined}"
+        );
+        assert!(
+            joined.contains("file2"),
+            "tool output in transcript: {joined}"
+        );
     }
 }
 
+/// Property tests for the inline-repaint invariants (see
+/// `UI_INLINE_REPAINT_PLAN.md`): over random event sequences the cemented
+/// scrollback must be append-only, the cursor must always rest at the input
+/// caret, no transcript line may be lost, and the visible tail must equal the
+/// frame's live region.
+#[cfg(test)]
+mod repaint_proptests {
+    use super::Renderer;
+    use crate::theme::Theme;
+    use crate::ui::model::{Screen, UiLayout};
+    use crate::ui::term::VirtualTerminal;
+    use crate::ui::view;
+    use proptest::prelude::*;
+    use pluto_engine::agent::{AgentEvent, ToolStatus};
+
+    /// A random mutation applied to the screen.
+    #[derive(Debug, Clone)]
+    enum Step {
+        Push(char),
+        Pop,
+        Submit,
+        Text(String),
+        Reason(String),
+        ToolOk,
+        ToolErr,
+        TurnComplete,
+        Usage(u32, u32),
+        Error(String),
+        Tick,
+    }
+
+    fn step_strategy() -> impl Strategy<Value = Step> {
+        let wide = prop_oneof![Just('界'), Just('a'), Just('汉'), Just(' '), Just('x')];
+        prop_oneof![
+            wide.prop_map(Step::Push).boxed(),
+            Just(Step::Pop).boxed(),
+            Just(Step::Submit).boxed(),
+            proptest::string::string_regex("[a-z]{0,12}")
+                .unwrap()
+                .prop_map(Step::Text)
+                .boxed(),
+            proptest::string::string_regex("[a-z]{0,12}")
+                .unwrap()
+                .prop_map(Step::Reason)
+                .boxed(),
+            Just(Step::ToolOk).boxed(),
+            Just(Step::ToolErr).boxed(),
+            Just(Step::TurnComplete).boxed(),
+            (0u32..500, 0u32..500)
+                .prop_map(|(i, o)| Step::Usage(i, o))
+                .boxed(),
+            Just(Step::Error("boom".to_string())).boxed(),
+            Just(Step::Tick).boxed(),
+        ]
+    }
+
+    fn apply(screen: &mut Screen, step: &Step) {
+        match step {
+            Step::Push(c) => screen.push_char(*c),
+            Step::Pop => screen.pop_char(),
+            Step::Submit => {
+                screen.submit_input();
+            }
+            Step::Text(t) => screen.on_event(AgentEvent::TextChunk(t.clone())),
+            Step::Reason(t) => screen.on_event(AgentEvent::ReasoningChunk(t.clone())),
+            Step::ToolOk => {
+                screen.on_event(AgentEvent::ToolStarted {
+                    id: "t".into(),
+                    name: "bash".into(),
+                    args: "ls".into(),
+                });
+                screen.on_event(AgentEvent::ToolResult {
+                    id: "t".into(),
+                    name: "bash".into(),
+                    output: "file1\nfile2".into(),
+                    status: ToolStatus::Ok,
+                });
+            }
+            Step::ToolErr => {
+                screen.on_event(AgentEvent::ToolStarted {
+                    id: "t".into(),
+                    name: "bash".into(),
+                    args: "ls".into(),
+                });
+                screen.on_event(AgentEvent::ToolResult {
+                    id: "t".into(),
+                    name: "bash".into(),
+                    output: "boom".into(),
+                    status: ToolStatus::Err,
+                });
+            }
+            Step::TurnComplete => screen.on_event(AgentEvent::TurnComplete),
+            Step::Usage(i, o) => screen.on_event(AgentEvent::StreamUsage {
+                input_tokens: *i,
+                output_tokens: *o,
+            }),
+            Step::Error(e) => screen.on_event(AgentEvent::Error(e.clone())),
+            Step::Tick => screen.tick(),
+        }
+    }
+
+    /// Expected cemented text (ANSI-stripped, wrapped to `width`) from the
+    /// screen model.
+    fn expected_cement(screen: &Screen, width: u16) -> Vec<String> {
+        let skin = termimad::MadSkin::default();
+        let theme = Theme::dark();
+        screen
+            .cemented
+            .iter()
+            .flat_map(|item| {
+                view::render_cemented_item_for_proptest(
+                    item,
+                    width,
+                    0,
+                    &skin,
+                    &theme,
+                    screen.layout,
+                )
+            })
+            .map(|s| view::strip_ansi(&s))
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn repaint_preserves_invariants(
+            steps in proptest::collection::vec(step_strategy(), 1..40),
+            width in 10u16..120u16,
+            height in 4u16..40u16,
+            layout in prop_oneof![
+                Just(UiLayout::Classic),
+                Just(UiLayout::Hybrid),
+                Just(UiLayout::Zen),
+            ],
+        ) {
+            let mut screen = Screen::new();
+            screen.layout = layout;
+            let mut renderer = Renderer::with_sink(VirtualTerminal::new(width, height), Theme::dark());
+            let mut prev_scrollback: Vec<String> = Vec::new();
+
+            for step in &steps {
+                apply(&mut screen, step);
+                renderer.draw(&mut screen, width, height).unwrap();
+
+                // (a) scrollback is prefix-stable (append-only).
+                let current = renderer.sink().scrollback_lines();
+                assert!(
+                    current.starts_with(&prev_scrollback),
+                    "scrollback mutated: prev={prev_scrollback:?} cur={current:?}"
+                );
+                prev_scrollback = current;
+
+                // (b) cursor rests at the input caret column.
+                let (col, _row) = renderer.sink().cursor();
+                let prefix = "│ > ";
+                let expected_col = (unicode_width::UnicodeWidthStr::width(prefix)
+                    + unicode_width::UnicodeWidthStr::width(screen.input.as_str()))
+                    .min((width.saturating_sub(1)) as usize) as u16;
+                assert_eq!(col, expected_col, "input={:?} w={width}", screen.input);
+            }
+
+            // (c) no transcript loss: each expected cemented line is present
+            // at least once in scrollback ++ screen. Rows are space-padded,
+            // wrapping/padding inserts whitespace, and VirtualTerminal fills a
+            // wide char's trailing column with `' '` — so compare on the
+            // whitespace-free content only (the goal here is no-loss, not
+            // exact spacing).
+            fn norm(s: &str) -> String {
+                s.chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+            }
+            let expected: Vec<String> = expected_cement(&screen, width)
+                .iter()
+                .map(|s| norm(s))
+                .collect();
+            let visible: Vec<String> = renderer
+                .sink()
+                .visible_lines()
+                .iter()
+                .map(|s| norm(&crate::ui::view::strip_ansi(s)))
+                .collect();
+            let scroll: Vec<String> = prev_scrollback
+                .iter()
+                .map(|s| norm(&crate::ui::view::strip_ansi(s)))
+                .collect();
+            let mut pool = Vec::new();
+            pool.extend(visible.iter().cloned());
+            pool.extend(scroll.iter().cloned());
+            for line in &expected {
+                assert!(
+                    pool.contains(line),
+                    "cemented line not present anywhere: {line:?} (pool has {pool:?})"
+                );
+            }
+        }
+    }
+}

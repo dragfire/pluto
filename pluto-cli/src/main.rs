@@ -43,11 +43,9 @@ fn apply_ui_config(screen: &mut ui::model::Screen, config: &CliConfig) {
 /// Write the current screen mode/layout back to pluto.toml (best-effort:
 /// persistence failures are logged, not fatal — the toggle still applied).
 fn persist_ui_config(screen: &ui::model::Screen) {
-    if let Err(error) = CliConfig::persist_ui(
-        "pluto.toml",
-        screen.mode.label(),
-        screen.layout.label(),
-    ) {
+    if let Err(error) =
+        CliConfig::persist_ui("pluto.toml", screen.mode.label(), screen.layout.label())
+    {
         tracing::warn!(%error, "failed to persist UI config");
     }
 }

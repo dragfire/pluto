@@ -63,8 +63,7 @@ impl CliConfig {
     pub fn load(path: &str) -> Result<Self> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file at {}", path))?;
-        let config: CliConfig =
-            toml::from_str(&content).context("Failed to parse TOML config")?;
+        let config: CliConfig = toml::from_str(&content).context("Failed to parse TOML config")?;
         Ok(config)
     }
 
@@ -82,11 +81,12 @@ impl CliConfig {
             .context("config root must be a table")?
             .entry("ui")
             .or_insert_with(|| toml::Value::Table(Default::default()));
-        let table = ui
-            .as_table_mut()
-            .context("[ui] must be a table")?;
+        let table = ui.as_table_mut().context("[ui] must be a table")?;
         table.insert("mode".to_string(), toml::Value::String(mode.to_string()));
-        table.insert("layout".to_string(), toml::Value::String(layout.to_string()));
+        table.insert(
+            "layout".to_string(),
+            toml::Value::String(layout.to_string()),
+        );
 
         let out = toml::to_string(&doc).context("Failed to serialize config")?;
         fs::write(path, out).with_context(|| format!("Failed to write config file at {path}"))
@@ -112,9 +112,18 @@ mod tests {
         CliConfig::persist_ui(path.to_str().unwrap(), "plan", "zen").unwrap();
 
         let content = fs::read_to_string(&path).unwrap();
-        assert!(content.contains("max_turns = 80"), "engine key lost:\n{content}");
-        assert!(content.contains("mode = \"plan\""), "mode missing:\n{content}");
-        assert!(content.contains("layout = \"zen\""), "layout missing:\n{content}");
+        assert!(
+            content.contains("max_turns = 80"),
+            "engine key lost:\n{content}"
+        );
+        assert!(
+            content.contains("mode = \"plan\""),
+            "mode missing:\n{content}"
+        );
+        assert!(
+            content.contains("layout = \"zen\""),
+            "layout missing:\n{content}"
+        );
 
         let parsed: CliConfig = toml::from_str(&content).unwrap();
         assert_eq!(parsed.ui.mode, "plan");
