@@ -29,6 +29,29 @@ use tracing_subscriber::util::SubscriberInitExt;
 use crate::config::CliConfig;
 use crate::theme::Theme;
 
+/// Apply persisted mode/layout from config onto a fresh screen, falling back
+/// to the screen defaults for unknown/blank values.
+fn apply_ui_config(screen: &mut ui::model::Screen, config: &CliConfig) {
+    if let Some(mode) = ui::model::Mode::from_label(&config.ui.mode) {
+        screen.mode = mode;
+    }
+    if let Some(layout) = ui::model::UiLayout::from_label(&config.ui.layout) {
+        screen.layout = layout;
+    }
+}
+
+/// Write the current screen mode/layout back to pluto.toml (best-effort:
+/// persistence failures are logged, not fatal — the toggle still applied).
+fn persist_ui_config(screen: &ui::model::Screen) {
+    if let Err(error) = CliConfig::persist_ui(
+        "pluto.toml",
+        screen.mode.label(),
+        screen.layout.label(),
+    ) {
+        tracing::warn!(%error, "failed to persist UI config");
+    }
+}
+
 enum UiMsg {
     Agent(AgentEvent),
     Command(control::UiCommand),
@@ -176,6 +199,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     let theme = Theme::from(&cli_config.theme);
     let mut renderer = ui::Renderer::new(theme);
     let mut screen = ui::model::Screen::new();
+    apply_ui_config(&mut screen, cli_config);
 
     crossterm::terminal::enable_raw_mode()?;
     let mut crossterm_events = crossterm::event::EventStream::new();
@@ -269,11 +293,13 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                                 crossterm::event::KeyCode::Char('t')
                                     if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
                                         screen.toggle_mode();
+                                        persist_ui_config(&screen);
                                         needs_draw = true;
                                     }
                                 crossterm::event::KeyCode::Char('l')
                                     if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
                                         screen.cycle_layout();
+                                        persist_ui_config(&screen);
                                         needs_draw = true;
                                     }
                                 crossterm::event::KeyCode::Enter => {

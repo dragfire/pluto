@@ -166,6 +166,7 @@
 <header>
   <h1>Pluto — Terminal UI Design Explorations</h1>
   <p>Eight+ distinct terminal interfaces. Every screen reuses the same three capabilities the app needs — <b style="color:var(--user)">chat</b>, <b style="color:var(--accent)">markdown output</b>, and <b style="color:var(--tool)">tool calls with results</b> — but frames each one differently. Tool call rows are <i>collapsible</i>; click any tool row to expand its full result.</p>
+  <p style="margin-top:6px;color:var(--muted)">✅ <b style="color:var(--accent)">Implemented in the Rust app</b>: Classic, Hybrid, and Zen layouts (cycled with <code>Ctrl+L</code>; mode with <code>Ctrl+T</code>), persisted to <code>pluto.toml</code> under <code>[ui]</code>. The rest are design explorations for later.</p>
 </header>
 
 <nav id="topnav"></nav>
@@ -425,7 +426,7 @@ function v_hybrid(){
    Registry
    ===================================================================== */
 const DESIGNS = [
-  { id:'classic',  name:'Classic Terminal',      run:v_classic,
+  { id:'classic',  name:'Classic Terminal',      run:v_classic, live:true,
     chat:'prompt glyphs, monochrome flow', mark:'table + code inline, minimal chrome', tool:'inline details, click to expand' },
   { id:'split',    name:'Split Pane',            run:v_split,
     chat:'chat left, dense reads', mark:'rendered in chat pane only', tool:'right-hand inspector pane' },
@@ -433,7 +434,7 @@ const DESIGNS = [
     chat:'each turn a card', mark:'cards frame markdown', tool:'nested card per call' },
   { id:'timeline', name:'Timeline / Stream',     run:v_timeline,
     chat:'timestamped event feed', mark:'stream bytes inline', tool:'one row per event with clock' },
-  { id:'zen',      name:'Zen Minimal',           run:v_zen,
+  { id:'zen',      name:'Zen Minimal',           run:v_zen, live:true,
     chat:'whitespace-lean, no chrome', mark:'full width, typographic', tool:'subtle, collapsed by default' },
   { id:'tabs',     name:'Tabbed Workspace',      run:v_tabs,
     chat:'multi-session tabs up top', mark:'per-tab output', tool:'collapsed under session' },
@@ -443,7 +444,7 @@ const DESIGNS = [
     chat:'scrolling feed', mark:'chat pane', tool:'docked left rail, always-expanded' },
   { id:'minimal',  name:'Single-Line Rows',      run:v_minimal_rows,
     chat:'compact one-liners', mark:'tight', tool:'status-dot expanders' },
-  { id:'hybrid',   name:'Hybrid Inline',         run:v_hybrid,
+  { id:'hybrid',   name:'Hybrid Inline',         run:v_hybrid, live:true,
     chat:'flat transcript', mark:'full rich', tool:'inline expandable with status badge' },
 ];
 
@@ -516,7 +517,7 @@ function renderNav(){
   const themeBtns = themes.map(([k,l])=>`<button data-theme="${k}" class="${k===currentTheme?'active':''}" title="${l}">${l}</button>`).join('');
   nav.innerHTML = `
     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-      ${DESIGNS.map(d=>`<button data-id="${d.id}" class="${d.id===active?'active':''}">${d.name}</button>`).join('')}
+      ${DESIGNS.map(d=>`<button data-id="${d.id}" class="${d.id===active?'active':''}">${d.name}${d.live?' <span style="color:var(--ok);font-size:9px">●</span>':''}</button>`).join('')}
     </div>
     <div style="display:flex;align-items:center;gap:6px;margin-left:auto">
       <span style="font-size:11px;color:var(--muted)">theme</span>
@@ -532,7 +533,7 @@ function renderNav(){
 function renderHub(){
   hub.innerHTML = DESIGNS.map((d,i)=>`
     <div class="hpane" style="cursor:pointer" data-go="${d.id}">
-      <h3><span class="n">${String(i+1).padStart(2,'0')}</span> ${d.name}</h3>
+      <h3><span class="n">${String(i+1).padStart(2,'0')}</span> ${d.name} ${d.live?'<span class="badge build" style="vertical-align:middle">live</span>':''}</h3>
       <p>${d.chat}</p>
       <div class="chips"><span class="chip u">chat</span><span class="chip r">markdown</span><span class="chip t">tool calls</span></div>
     </div>`).join('');

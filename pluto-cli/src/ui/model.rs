@@ -36,6 +36,14 @@ impl Mode {
         }
     }
 
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "plan" => Some(Mode::Plan),
+            "build" => Some(Mode::Build),
+            _ => None,
+        }
+    }
+
     pub fn toggle(self) -> Self {
         match self {
             Mode::Plan => Mode::Build,
@@ -62,6 +70,15 @@ impl UiLayout {
             UiLayout::Classic => "classic",
             UiLayout::Hybrid => "hybrid",
             UiLayout::Zen => "zen",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "classic" => Some(UiLayout::Classic),
+            "hybrid" => Some(UiLayout::Hybrid),
+            "zen" => Some(UiLayout::Zen),
+            _ => None,
         }
     }
 
