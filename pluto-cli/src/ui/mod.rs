@@ -110,7 +110,7 @@ mod tests {
 
         let terminal = renderer.into_sink();
         let visible = terminal.visible_lines();
-        assert!(visible.iter().any(|line| line.starts_with("> hello")));
+        assert!(visible.iter().any(|line| line.starts_with("› hello")));
         assert!(visible.iter().any(|line| line.starts_with("answer")));
         assert!(visible.iter().any(|line| line.contains("[build]")));
     }
@@ -126,7 +126,7 @@ mod tests {
         let (col, row) = renderer.into_sink().cursor();
         // The input box is the last element above the single status line. With
         // a fresh screen the input content line sits one row above its bottom
-        // border, pointed into square (col should be after "│ > hi": 4+2=6).
+        // border, pointed into square (col should be after "│ › hi": 4+2=6).
         assert_eq!(col, 6);
         assert!(row <= 3, "cursor should start from the top, got row {row}");
     }
@@ -218,8 +218,7 @@ mod repaint_proptests {
             width in 10u16..120u16,
             height in 4u16..40u16,
             layout in prop_oneof![
-                Just(UiLayout::Classic),
-                Just(UiLayout::Hybrid),
+                Just(UiLayout::Transcript),
                 Just(UiLayout::Zen),
             ],
         ) {
@@ -435,8 +434,7 @@ mod differential_proptests {
             width in 10u16..120u16,
             height in 4u16..40u16,
             layout in prop_oneof![
-                Just(UiLayout::Classic),
-                Just(UiLayout::Hybrid),
+                Just(UiLayout::Transcript),
                 Just(UiLayout::Zen),
             ],
         ) {

@@ -35,7 +35,7 @@ impl UiConfig {
     }
 
     fn default_layout() -> String {
-        "classic".to_string()
+        "transcript".to_string()
     }
 }
 
@@ -141,7 +141,7 @@ mod tests {
 
         let parsed: CliConfig = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed.ui.mode, "build");
-        assert_eq!(parsed.ui.layout, "classic");
+        assert_eq!(parsed.ui.layout, "transcript");
 
         fs::remove_dir_all(&dir).ok();
     }

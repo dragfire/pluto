@@ -53,31 +53,30 @@ impl Mode {
     }
 }
 
-/// The terminal layout / presentation grammar, mirroring the design mockup's
-/// axes: how the user echo, reasoning blocks, and tool calls are framed.
+/// The terminal layout / presentation grammar. Two modes, per the chosen
+/// design (`docs/tui-designs-stress.html`, design A):
+/// - `Transcript`: full chrome — `›` echo prefix, `∴` reasoning, boxed input,
+///   status line, tool output bodies.
+/// - `Zen`: whitespace-lean — no input box chrome, no status line, reasoning
+///   hidden, tool output bodies suppressed (summaries only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiLayout {
-    /// Full chrome: `>>` echo prefix, reasoning shown, tools as `⚙ name(args)`.
-    Classic,
-    /// Flat transcript with inline tool status badges.
-    Hybrid,
-    /// Whitespace-lean, no chrome: bare echo, reasoning hidden, tools subtle.
+    Transcript,
     Zen,
 }
 
 impl UiLayout {
     pub fn label(self) -> &'static str {
         match self {
-            UiLayout::Classic => "classic",
-            UiLayout::Hybrid => "hybrid",
+            UiLayout::Transcript => "transcript",
             UiLayout::Zen => "zen",
         }
     }
 
     pub fn from_label(label: &str) -> Option<Self> {
         match label {
-            "classic" => Some(UiLayout::Classic),
-            "hybrid" => Some(UiLayout::Hybrid),
+            // Legacy labels from the classic/hybrid/zen era map to Transcript.
+            "transcript" | "classic" | "hybrid" => Some(UiLayout::Transcript),
             "zen" => Some(UiLayout::Zen),
             _ => None,
         }
@@ -85,14 +84,28 @@ impl UiLayout {
 
     pub fn cycle(self) -> Self {
         match self {
-            UiLayout::Classic => UiLayout::Hybrid,
-            UiLayout::Hybrid => UiLayout::Zen,
-            UiLayout::Zen => UiLayout::Classic,
+            UiLayout::Transcript => UiLayout::Zen,
+            UiLayout::Zen => UiLayout::Transcript,
         }
     }
 
-    /// Zen suppresses reasoning blocks and hides the echo chrome.
+    /// Zen suppresses reasoning blocks.
     pub fn shows_reasoning(self) -> bool {
+        !matches!(self, UiLayout::Zen)
+    }
+
+    /// Zen suppresses tool output bodies, keeping only the summary line.
+    pub fn shows_tool_output(self) -> bool {
+        !matches!(self, UiLayout::Zen)
+    }
+
+    /// Zen renders the input without the rounded box chrome.
+    pub fn shows_input_chrome(self) -> bool {
+        !matches!(self, UiLayout::Zen)
+    }
+
+    /// Zen suppresses the status line.
+    pub fn shows_status(self) -> bool {
         !matches!(self, UiLayout::Zen)
     }
 }
@@ -136,7 +149,7 @@ impl Screen {
             input_tokens: 0,
             output_tokens: 0,
             mode: Mode::Build,
-            layout: UiLayout::Classic,
+            layout: UiLayout::Transcript,
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
             busy: false,
@@ -301,15 +314,20 @@ mod tests {
     use pluto_engine::agent::{AgentEvent, ToolStatus};
 
     #[test]
-    fn layout_cycles_classic_hybrid_zen() {
+    fn layout_cycles_transcript_zen() {
         let mut screen = Screen::new();
-        assert_eq!(screen.layout, UiLayout::Classic);
-        screen.cycle_layout();
-        assert_eq!(screen.layout, UiLayout::Hybrid);
+        assert_eq!(screen.layout, UiLayout::Transcript);
         screen.cycle_layout();
         assert_eq!(screen.layout, UiLayout::Zen);
         screen.cycle_layout();
-        assert_eq!(screen.layout, UiLayout::Classic);
+        assert_eq!(screen.layout, UiLayout::Transcript);
+    }
+
+    #[test]
+    fn legacy_layout_labels_map_to_transcript() {
+        assert_eq!(UiLayout::from_label("classic"), Some(UiLayout::Transcript));
+        assert_eq!(UiLayout::from_label("hybrid"), Some(UiLayout::Transcript));
+        assert_eq!(UiLayout::from_label("zen"), Some(UiLayout::Zen));
     }
 
     #[test]

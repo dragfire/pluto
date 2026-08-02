@@ -842,14 +842,12 @@ mod jump_regression {
                     .visible_lines()
                     .iter()
                     .position(|l| l.trim_start().starts_with('\u{256d}'));
-                if was_open {
-                    if let (Some(p), Some(r)) = (prev_row, row) {
-                        assert!(
-                            r >= p,
-                            "{file}: input box jumped up {p} -> {r} after {:?}",
-                            line.action
-                        );
-                    }
+                if was_open && let (Some(p), Some(r)) = (prev_row, row) {
+                    assert!(
+                        r >= p,
+                        "{file}: input box jumped up {p} -> {r} after {:?}",
+                        line.action
+                    );
                 }
                 if closes {
                     turn_open = false;

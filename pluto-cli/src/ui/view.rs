@@ -84,7 +84,12 @@ pub fn layout(
     let layout = screen.layout;
 
     let mut lines: Vec<Line> = Vec::new();
-    for item in &screen.cemented {
+    for (index, item) in screen.cemented.iter().enumerate() {
+        // Turn spacing: one blank line before each user echo (except the very
+        // first transcript item) — the "line height" between turns.
+        if index > 0 && matches!(item.content, LiveContent::Echo(_)) {
+            lines.push(Line::new(Region::Cement, String::new(), Some(item.id)));
+        }
         for text in render_cemented_item(item, width, screen.tick, skin, theme, layout) {
             lines.push(Line::new(Region::Cement, text, Some(item.id)));
         }
@@ -94,13 +99,19 @@ pub fn layout(
         lines.push(Line::new(Region::Live, text, None));
     }
 
-    let (input_lines, prefix_width) = render_input_box(&screen.input, width, theme);
+    // Breathing room above the input box (chrome, so it never affects the
+    // caret). Zen stays lean: no spacer, no box.
+    if layout.shows_input_chrome() {
+        lines.push(Line::new(Region::InputChrome, String::new(), None));
+    }
+    let (input_lines, prefix_width) = render_input_box(&screen.input, width, theme, layout);
     let input_len = input_lines.len();
     for (index, text) in input_lines.into_iter().enumerate() {
-        // Top/bottom borders are chrome; everything between is content (the
-        // caret belongs to the last content line, and width-1 edge case is the
-        // single wrapped content line).
-        let region = if index == 0 || index == input_len - 1 {
+        // In the boxed layout the top/bottom borders are chrome and everything
+        // between is content; in zen there is no chrome at all — every line is
+        // content (the caret belongs to the last one either way).
+        let boxed = layout.shows_input_chrome();
+        let region = if boxed && (index == 0 || index == input_len - 1) {
             Region::InputChrome
         } else {
             Region::InputContent
@@ -108,8 +119,10 @@ pub fn layout(
         lines.push(Line::new(region, text, None));
     }
 
-    for text in render_status(screen, width, theme) {
-        lines.push(Line::new(Region::Status, text, None));
+    if layout.shows_status() {
+        for text in render_status(screen, width, theme) {
+            lines.push(Line::new(Region::Status, text, None));
+        }
     }
 
     let live_height = lines
@@ -163,14 +176,28 @@ fn derive_caret(
     Some(Caret { rows_up, col })
 }
 
-/// Render the prompt input inside a rounded-corner border box (`╭─╮│╰─╯`),
-/// matching the CSS "curved border around the input" styling. Returns the
+/// Render the prompt input. Transcript layout: inside a rounded-corner border
+/// box (`╭─╮│╰─╯`). Zen: bare `› {input}` lines with no chrome. Returns the
 /// styled lines plus the display width of the prompt prefix before the typed
-/// text (`│ > `) so the caret column can be derived structurally.
-fn render_input_box(input: &str, width: u16, theme: &Theme) -> (Vec<String>, usize) {
+/// text so the caret column can be derived structurally.
+fn render_input_box(
+    input: &str,
+    width: u16,
+    theme: &Theme,
+    layout: UiLayout,
+) -> (Vec<String>, usize) {
+    let prompt = format!("› {input}");
+    if !layout.shows_input_chrome() {
+        let prefix_width = UnicodeWidthStr::width("› ");
+        let lines = wrap_text(&prompt, width)
+            .into_iter()
+            .map(|line| styled(&line, theme.user))
+            .collect();
+        return (lines, prefix_width);
+    }
+
     let width = width.max(4) as usize;
     let inner = width.saturating_sub(4); // room for "│ " + " │"
-    let prompt = format!("> {input}");
     let content = wrap_text(&prompt, inner as u16);
     let rule = "─".repeat(inner + 2);
 
@@ -184,8 +211,8 @@ fn render_input_box(input: &str, width: u16, theme: &Theme) -> (Vec<String>, usi
         ));
     }
     lines.push(styled(&format!("╰{rule}╯"), theme.user));
-    // Prefix width = "│ " + "> " before the typed text.
-    let prefix_width = UnicodeWidthStr::width("│ > ");
+    // Prefix width = "│ " + "› " before the typed text.
+    let prefix_width = UnicodeWidthStr::width("│ › ");
     (lines, prefix_width)
 }
 
@@ -231,20 +258,19 @@ fn render_tool(
         } => (name.as_str(), args.as_str(), *status),
         _ => ("?", "", ToolStatus::Ok),
     };
-    let core = match layout {
-        UiLayout::Classic => format!("{name}({args})"),
-        UiLayout::Hybrid => format!("{name}: {args}"),
-        UiLayout::Zen => format!("{name} {args}"),
-    };
-    // Color and glyph mirror the HTML: ok → green ✓, err → red ✗.
+    // ok → green ✓, err → red ✗; summary is the tool call, output body is
+    // indented 2 spaces in muted (suppressed entirely in zen).
     let (color, marker) = match status {
         ToolStatus::Ok => (theme.tool_result, "✓"),
         ToolStatus::Err => (theme.error, "✗"),
     };
-    let summary = format!("{marker} ⚙ {core}");
+    let summary = format!("{marker} {name}({args})");
     let mut lines = themed_wrapped(&summary, width, color);
-    if !output.is_empty() {
-        lines.extend(themed_wrapped(output, width, color));
+    if layout.shows_tool_output() && !output.is_empty() {
+        let body_width = width.saturating_sub(2).max(1);
+        for line in wrap_text(output, body_width) {
+            lines.push(styled(&format!("  {line}"), theme.muted));
+        }
     }
     lines
 }
@@ -261,11 +287,7 @@ pub fn render_item(
     match item {
         LiveContent::Empty => Vec::new(),
         LiveContent::Spinner { label } => themed_wrapped(
-            &format!(
-                "{} {}...",
-                SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
-                label
-            ),
+            &format!("{} {}…", SPINNER_FRAMES[tick % SPINNER_FRAMES.len()], label),
             width,
             theme.assistant,
         ),
@@ -284,25 +306,15 @@ pub fn render_item(
             lines
         }
         LiveContent::Reasoning(text) if !layout.shows_reasoning() => Vec::new(),
-        LiveContent::Reasoning(text) => themed_wrapped(text, width, theme.reasoning),
+        LiveContent::Reasoning(text) => {
+            themed_wrapped(&format!("∴ {text}"), width, theme.reasoning)
+        }
         LiveContent::ToolRunning { name, args } => {
-            let label = match layout {
-                UiLayout::Classic => format!("◌ ⚙  {name}({args})"),
-                UiLayout::Hybrid => format!("◌ ⚙ {name}: {args}"),
-                UiLayout::Zen => format!("{name} {args}"),
-            };
-            themed_wrapped(&label, width, theme.tool_call)
+            themed_wrapped(&format!("◌ {name}({args})"), width, theme.tool_call)
         }
         LiveContent::ToolComplete { .. } => unreachable!("tools render via render_tool"),
-        LiveContent::Error(message) => themed_wrapped(&format!("❌ {message}"), width, theme.error),
-        LiveContent::Echo(text) => {
-            let label = match layout {
-                UiLayout::Classic => format!("> {text}"),
-                UiLayout::Hybrid => format!("> {text}"),
-                UiLayout::Zen => text.clone(),
-            };
-            themed_wrapped(&label, width, theme.user)
-        }
+        LiveContent::Error(message) => themed_wrapped(&format!("✗ {message}"), width, theme.error),
+        LiveContent::Echo(text) => themed_wrapped(&format!("› {text}"), width, theme.user),
     }
 }
 
@@ -446,7 +458,7 @@ mod tests {
         let frame = layout(&screen, 80, 20, &MadSkin::default(), &Theme::dark());
         let status = lines_in(&frame, Region::Status).join(" ");
         assert!(status.contains("[build]"), "status: {status}");
-        assert!(status.contains("classic"), "status: {status}");
+        assert!(status.contains("transcript"), "status: {status}");
         assert!(status.contains("ctx 100/200000"), "status: {status}");
         assert!(status.contains("out 42"), "status: {status}");
     }
@@ -455,11 +467,8 @@ mod tests {
     fn echo_chrome_varies_by_layout() {
         let skin = MadSkin::default();
         let theme = Theme::dark();
-        for (layout, expected) in [
-            (UiLayout::Classic, "> ping"),
-            (UiLayout::Hybrid, "> ping"),
-            (UiLayout::Zen, "ping"),
-        ] {
+        for (layout, expected) in [(UiLayout::Transcript, "› ping"), (UiLayout::Zen, "› ping")]
+        {
             let rows = render_item(
                 &LiveContent::Echo("ping".to_string()),
                 40,
@@ -492,7 +501,7 @@ mod tests {
             0,
             &skin,
             &theme,
-            UiLayout::Classic,
+            UiLayout::Transcript,
         );
         assert!(!shown.is_empty());
     }
@@ -516,7 +525,7 @@ mod tests {
                 LiveContent::ToolComplete { output, .. } => output.as_str(),
                 _ => "",
             };
-            render_tool(item, output, 40, &theme, UiLayout::Classic)
+            render_tool(item, output, 40, &theme, UiLayout::Transcript)
         };
         let ok = mk(&tool_item(1, ToolStatus::Ok));
         let err = mk(&tool_item(2, ToolStatus::Err));
@@ -568,7 +577,7 @@ mod tests {
     #[test]
     fn golden_region_tags_per_layout_and_width() {
         let skin = MadSkin::default();
-        for ui_layout in [UiLayout::Classic, UiLayout::Hybrid, UiLayout::Zen] {
+        for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
             for width in [20u16, 40u16, 80u16] {
                 let mut screen = canonical_screen();
                 screen.layout = ui_layout;
@@ -645,7 +654,7 @@ mod tests {
     #[test]
     fn golden_ansi_stripped_frames() {
         let skin = MadSkin::default();
-        for ui_layout in [UiLayout::Classic, UiLayout::Hybrid, UiLayout::Zen] {
+        for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
             for width in [20u16, 40u16, 80u16] {
                 let mut screen = canonical_screen();
                 screen.layout = ui_layout;
@@ -669,7 +678,7 @@ mod tests {
         // crossterm 0.29 honors NO_COLOR; snapshots must be hermetic.
         crossterm::style::force_color_output(true);
         let skin = MadSkin::default();
-        for ui_layout in [UiLayout::Classic, UiLayout::Hybrid, UiLayout::Zen] {
+        for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
             let mut screen = canonical_screen();
             screen.layout = ui_layout;
             let frame = layout(&screen, 40, 40, &skin, &Theme::dark());

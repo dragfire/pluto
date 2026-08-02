@@ -277,8 +277,12 @@ pub fn expected_content(screen: &Screen) -> Vec<String> {
             }
             crate::ui::model::LiveContent::ToolComplete { name, output, .. } => {
                 push_token(&mut tokens, name);
-                for line in output.lines() {
-                    push_token(&mut tokens, line);
+                // Zen suppresses output bodies (summaries only), so its
+                // transcript legitimately never contains the output lines.
+                if screen.layout.shows_tool_output() {
+                    for line in output.lines() {
+                        push_token(&mut tokens, line);
+                    }
                 }
             }
             crate::ui::model::LiveContent::Error(text) => push_token(&mut tokens, text),

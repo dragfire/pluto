@@ -2,14 +2,15 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
-> summarize
+› summarize
 bold and code table
-reasoning text
-✓ ⚙ bash(ls)
-file1
-file2
+∴ reasoning text
+✓ bash(ls)
+  file1
+  file2
+
 ╭──────────────────────────────────────╮
-│ > 界cmd                              │
+│ › 界cmd                              │
 ╰──────────────────────────────────────╯
-[build] classic  ctx 0/200000  in 0  
+[build] transcript  ctx 0/200000  in 0  
 out 0
