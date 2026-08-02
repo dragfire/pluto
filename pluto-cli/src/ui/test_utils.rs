@@ -131,6 +131,7 @@ pub fn apply(screen: &mut Screen, step: &Step) {
 /// - `HideCursor` → `ESC[?25l`, `ShowCursor` → `ESC[?25h`.
 /// - `ClearFromCursorDown` → `ESC[J`.
 /// - `ClearLine` → `ESC[2K` (erase entire line).
+/// - `Newline` → `ESC[1E` (cursor next line, matches `MoveToNextLine(1)`).
 /// - `Write(s)` → raw bytes.
 pub fn ops_to_ansi(ops: &[TermOp]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -144,6 +145,7 @@ pub fn ops_to_ansi(ops: &[TermOp]) -> Vec<u8> {
             }
             TermOp::ClearFromCursorDown => out.extend_from_slice(b"\x1b[J"),
             TermOp::ClearLine => out.extend_from_slice(b"\x1b[2K"),
+            TermOp::Newline => out.extend_from_slice(b"\x1b[1E"),
             TermOp::Write(text) => out.extend_from_slice(text.as_bytes()),
         }
     }

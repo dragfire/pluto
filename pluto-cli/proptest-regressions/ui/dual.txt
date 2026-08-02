@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 38d36509d97b2d94a990b3d8129ecf06e2e102658394b347bfa0798c66f2a0ae # shrinks to steps = [Push('界'), Tick], widths = [10], heights = [17, 4], layout = Zen
+cc 8122f14efa299b2736e71677b79182c48e96088ceece72394224ce0b98728967 # shrinks to steps = [Push('界'), Push('界'), Push('界'), Push('界'), Push('界'), Push('界'), Push('界'), ToolOk, Tick, Push('界'), Usage(0, 0), Tick, Usage(0, 0), Usage(0, 0)], widths = [10, 10, 10, 10, 10, 10, 10, 10, 10], heights = [10], layout = Transcript

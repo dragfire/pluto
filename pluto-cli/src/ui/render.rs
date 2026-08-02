@@ -1,0 +1,483 @@
+//! Structured render primitives (UI_FRAMEWORK_PLAN.md, Phase 5).
+//!
+//! Widgets produce `RenderLine`s of `Span`s whose styling is **semantic**: a
+//! `Styled` span carries an explicit `Style` that the encoder turns into SGR
+//! bytes. The one exception is `RawAnsi`, an *explicitly opaque* span that
+//! intentionally carries pre-styled ANSI bytes (markdown rendered by termimad)
+//! and passes them through verbatim — a documented compromise, not the normal
+//! path. Display width is always computed from the visible text BEFORE any ANSI
+//! encoding, so styling can never corrupt geometry. A backend encodes these
+//! lines into terminal bytes; tests inspect text and style independently
+//! without an ANSI stripper.
+//!
+//! A `Span` is one of:
+//!
+//! - `Plain` — unstyled text, written verbatim.
+//! - `Styled` — text plus an explicit `Style`; the encoder generates the SGR.
+//! - `RawAnsi` — an opaque fragment of already-styled bytes (markdown rendered
+//!   by termimad), passed through verbatim. It still reports display width from
+//!   its visible text, never its escape bytes. This is an explicit, documented
+//!   limitation: the model is structurally unified, but markdown styling is not
+//!   yet semantically decomposed into `Style`/`Span`.
+
+use crossterm::style::Color;
+
+use crate::ui::geometry;
+
+/// Text attributes (independent of color).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Attributes {
+    pub reverse: bool,
+    pub bold: bool,
+    pub dim: bool,
+}
+
+impl Attributes {
+    /// Whether any attribute is set.
+    pub fn is_empty(self) -> bool {
+        !self.reverse && !self.bold && !self.dim
+    }
+}
+
+/// A fully-declared style applied to a run of text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Style {
+    pub foreground: Option<Color>,
+    pub background: Option<Color>,
+    pub attributes: Attributes,
+}
+
+/// One run of text within a `RenderLine`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Span {
+    /// Unstyled text, written verbatim.
+    Plain(String),
+    /// Text with an explicit style; the encoder generates the SGR.
+    Styled { text: String, style: Style },
+    /// Opaque pre-styled ANSI bytes (markdown), written verbatim. Display width
+    /// is computed from the visible text, not the escape bytes.
+    RawAnsi(String),
+}
+
+impl Span {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Span::Plain(text.into())
+    }
+
+    pub fn styled(text: impl Into<String>, style: Style) -> Self {
+        Span::Styled {
+            text: text.into(),
+            style,
+        }
+    }
+
+    pub fn raw_ansi(text: impl Into<String>) -> Self {
+        Span::RawAnsi(text.into())
+    }
+
+    /// The plain text this span renders (raw fragments include their ANSI).
+    pub fn text(&self) -> &str {
+        match self {
+            Span::Plain(text) | Span::RawAnsi(text) => text,
+            Span::Styled { text, .. } => text,
+        }
+    }
+
+    /// Visible display width. Raw fragments report width from their visible
+    /// text, never their escape bytes.
+    pub fn display_width(&self) -> u16 {
+        match self {
+            Span::Plain(text) | Span::Styled { text, .. } => geometry::str_width(text),
+            Span::RawAnsi(text) => geometry::str_width(&strip_ansi(text)),
+        }
+    }
+}
+
+/// Where a rendered line sits in the final screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Region {
+    Cement,
+    Live,
+    Palette,
+    InputChrome,
+    InputContent,
+    Status,
+}
+
+/// A fully laid-out terminal line: a region tag plus a run of spans. The line
+/// may carry its own attributes (e.g. reverse-video for a selected palette
+/// row), which the encoder wraps around the whole line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderLine {
+    pub region: Region,
+    pub spans: Vec<Span>,
+    /// Present iff `region == Cement`; used for the append-once scrollback
+    /// watermark.
+    pub cement_id: Option<u64>,
+    /// Line-level attributes, applied around the whole encoded line.
+    pub attributes: Attributes,
+}
+
+impl RenderLine {
+    #[cfg_attr(not(test), allow(dead_code))] // exercised by tests; new-pipeline geometry
+    pub fn new(region: Region, text: impl Into<String>) -> Self {
+        Self {
+            region,
+            spans: vec![Span::plain(text)],
+            cement_id: None,
+            attributes: Attributes::default(),
+        }
+    }
+
+    /// Display width of the whole line, computed from visible span text.
+    #[cfg_attr(not(test), allow(dead_code))] // exercised by tests; new-pipeline geometry
+    pub fn display_width(&self) -> u16 {
+        self.spans.iter().map(Span::display_width).sum()
+    }
+
+    /// The plain (unstyled) text of the whole line: span text concatenated,
+    /// with any ANSI in raw fragments stripped. Used for tests and width
+    /// checks that inspect content independent of styling.
+    #[cfg_attr(not(test), allow(dead_code))] // exercised by tests and proptests
+    pub fn plain_text(&self) -> String {
+        self.spans
+            .iter()
+            .map(|span| strip_ansi(span.text()))
+            .collect()
+    }
+}
+
+/// A semantic cursor anchor derived once from the layout. On a natural-scroll
+/// main buffer only relative movement is reliable, so the anchor stores the
+/// caret's distance up from the last live row plus its column — the frame
+/// compiler resolves this to terminal movement, consumers never see raw rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorTarget {
+    pub rows_up: u16,
+    pub column: u16,
+}
+
+/// The natural-scrollback split of a frame (UI_FRAMEWORK_PLAN.md, Phase 9):
+/// lines that are emitted once into scrollback vs. the live tail redrawn each
+/// frame. The model does not know whether a backend uses main-buffer scrollback
+/// or an alternate screen.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScrollbackPlan {
+    pub append: Vec<RenderLine>,
+    pub live_tail: Vec<RenderLine>,
+}
+
+/// The structure a `FrameCompiler` produces: the full ordered logical view of
+/// the screen (`append ++ live_tail` semantics live in the separate
+/// `ScrollbackPlanner`, not here), plus a relative cursor anchor. Purely
+/// characterizable — no watermark/state lives in the frame.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RenderFrame {
+    pub lines: Vec<RenderLine>,
+    pub cursor: Option<CursorTarget>,
+}
+
+/// Strip ANSI SGR/CSI sequences from `text`, leaving plain display text.
+pub fn strip_ansi(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(character) = chars.next() {
+        if character == '\x1b' {
+            if chars.next() == Some('[') {
+                for control in chars.by_ref() {
+                    if ('@'..='~').contains(&control) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
+/// Foreground-color SGR parameter string matching crossterm's `Colored`
+/// encoding (`38;5;N` for named/256 colors, `38;2;r;g;b` for true color), so
+/// encoded output is byte-identical to the legacy `Stylize::with(color)`.
+fn sgr_foreground(color: Color) -> String {
+    format!("38;{}", sgr_color(color))
+}
+
+/// Background-color SGR parameter string (`48;5;N` / `48;2;r;g;b`).
+fn sgr_background(color: Color) -> String {
+    format!("48;{}", sgr_color(color))
+}
+
+fn sgr_color(color: Color) -> String {
+    match color {
+        Color::Rgb { r, g, b } => format!("2;{r};{g};{b}"),
+        Color::AnsiValue(val) => format!("5;{val}"),
+        Color::Black => "5;0".to_string(),
+        Color::DarkGrey => "5;8".to_string(),
+        Color::Red => "5;9".to_string(),
+        Color::DarkRed => "5;1".to_string(),
+        Color::Green => "5;10".to_string(),
+        Color::DarkGreen => "5;2".to_string(),
+        Color::Yellow => "5;11".to_string(),
+        Color::DarkYellow => "5;3".to_string(),
+        Color::Blue => "5;12".to_string(),
+        Color::DarkBlue => "5;4".to_string(),
+        Color::Magenta => "5;13".to_string(),
+        Color::DarkMagenta => "5;5".to_string(),
+        Color::Cyan => "5;14".to_string(),
+        Color::DarkCyan => "5;6".to_string(),
+        Color::White => "5;15".to_string(),
+        Color::Grey => "5;7".to_string(),
+        Color::Reset => "39".to_string(),
+    }
+}
+
+/// SGR attribute params for the line/span attributes (crossterm `Attribute`
+/// codes: reverse 7, bold 1, dim 2).
+fn attribute_params(attributes: Attributes) -> Vec<String> {
+    let mut params = Vec::new();
+    if attributes.reverse {
+        params.push("7".to_string());
+    }
+    if attributes.bold {
+        params.push("1".to_string());
+    }
+    if attributes.dim {
+        params.push("2".to_string());
+    }
+    params
+}
+
+/// Encode one `Span` into ANSI bytes. `Plain` and `RawAnsi` pass through
+/// verbatim; `Styled` emits crossterm-compatible SGR + text + reset.
+pub fn encode_span(span: &Span) -> String {
+    match span {
+        Span::Plain(text) => text.clone(),
+        Span::RawAnsi(text) => text.clone(),
+        Span::Styled { text, style } => {
+            let style = *style;
+            let mut reset_background = false;
+            let mut reset_foreground = false;
+            let mut out = String::new();
+            if let Some(color) = style.background {
+                out.push_str(&format!("\x1b[{}m", sgr_background(color)));
+                reset_background = true;
+            }
+            if let Some(color) = style.foreground {
+                out.push_str(&format!("\x1b[{}m", sgr_foreground(color)));
+                reset_foreground = true;
+            }
+            let params = attribute_params(style.attributes);
+            if !params.is_empty() {
+                out.push_str(&format!("\x1b[{}m", params.join(";")));
+            }
+            out.push_str(text);
+            if !params.is_empty() {
+                // Attributes reset everything (colors too) — mirrors crossterm.
+                out.push_str("\x1b[0m");
+            } else {
+                if reset_background {
+                    out.push_str("\x1b[49m");
+                }
+                if reset_foreground {
+                    out.push_str("\x1b[39m");
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Encode a full line's spans plus line-level attributes into one ANSI byte
+/// string.
+pub fn encode_line(line: &RenderLine) -> String {
+    if line.attributes.is_empty() {
+        return line.spans.iter().map(encode_span).collect();
+    }
+    let params = attribute_params(line.attributes);
+    let mut out = format!("\x1b[{}m", params.join(";"));
+    for span in &line.spans {
+        out.push_str(&encode_span(span));
+    }
+    out.push_str("\x1b[0m");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Attributes, RenderLine, Span, Style, encode_line, encode_span, strip_ansi};
+    use crate::ui::render::Region;
+    use crossterm::style::Color;
+
+    fn rgb(r: u8, g: u8, b: u8) -> Style {
+        Style {
+            foreground: Some(Color::Rgb { r, g, b }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn line_width_is_computed_before_encoding() {
+        let line = RenderLine {
+            region: Region::Live,
+            spans: vec![
+                Span::styled(
+                    "界界",
+                    Style {
+                        foreground: Some(Color::Rgb { r: 1, g: 2, b: 3 }),
+                        attributes: Attributes {
+                            bold: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+                Span::plain("a"),
+            ],
+            ..RenderLine::new(Region::Live, "")
+        };
+        assert_eq!(line.display_width(), 5);
+        assert!(
+            encode_line(&line).contains("\x1b["),
+            "bold span must carry SGR"
+        );
+    }
+
+    #[test]
+    fn reverse_attribute_is_encoded() {
+        let line = RenderLine {
+            spans: vec![Span::plain("x")],
+            attributes: Attributes {
+                reverse: true,
+                ..Default::default()
+            },
+            ..RenderLine::new(Region::Palette, "")
+        };
+        let encoded = encode_line(&line);
+        assert_eq!(encoded, "\x1b[7mx\x1b[0m");
+    }
+
+    #[test]
+    fn styled_true_color_matches_legacy_bytes() {
+        let span = Span::styled("hi", rgb(126, 156, 216));
+        assert_eq!(encode_span(&span), "\x1b[38;2;126;156;216mhi\x1b[39m");
+    }
+
+    #[test]
+    fn raw_ansi_encoding_is_verbatim() {
+        // ANSI escapes are NOT double-escaped: RawAnsi passes through as-is.
+        let span = Span::raw_ansi("\x1b[1mbold\x1b[0m");
+        assert_eq!(encode_span(&span), "\x1b[1mbold\x1b[0m");
+        assert_eq!(encode_span(&span), span.text());
+    }
+
+    #[test]
+    fn ansi_escapes_contribute_zero_display_width() {
+        let span = Span::raw_ansi("\x1b[1mbold\x1b[0m");
+        assert_eq!(span.display_width(), 4, "visible text only");
+    }
+
+    #[test]
+    fn raw_and_styled_spans_preserve_ordering() {
+        let line = RenderLine {
+            region: Region::Live,
+            spans: vec![
+                Span::styled("a", rgb(1, 2, 3)),
+                Span::raw_ansi("\x1b[1mb\x1b[0m"),
+                Span::plain("c"),
+            ],
+            ..RenderLine::new(Region::Live, "")
+        };
+        let encoded = encode_line(&line);
+        assert_eq!(encoded, "\x1b[38;2;1;2;3ma\x1b[39m\x1b[1mb\x1b[0mc");
+        assert_eq!(strip_ansi(&encoded), "abc");
+    }
+
+    // --- P2: RawAnsi / strip_ansi beyond simple SGR --------------------------
+
+    #[test]
+    fn raw_ansi_colored_wide_char_counts_visible_width() {
+        // A wide character under an SGR color: width is the visible glyph (2),
+        // never the escape bytes.
+        let span = Span::raw_ansi("\x1b[38;2;1;2;3m界\x1b[0m");
+        assert_eq!(span.display_width(), 2);
+        assert_eq!(strip_ansi(span.text()), "界");
+    }
+
+    #[test]
+    fn raw_ansi_multiple_sgr_parameters_strip_and_encode() {
+        // A single CSI with several parameters (bold;underline).
+        let span = Span::raw_ansi("\x1b[1;4mstyled\x1b[0m");
+        assert_eq!(strip_ansi(span.text()), "styled");
+        assert_eq!(encode_span(&span), "\x1b[1;4mstyled\x1b[0m");
+        assert_eq!(span.display_width(), 6);
+    }
+
+    #[test]
+    fn styled_span_multiple_colors_and_attribute_emit_params_and_reset() {
+        // bg + fg + bold → bg, fg, attribute params; since an attribute is
+        // present, the reset is the full `\x1b[0m` (mirrors crossterm).
+        let span = Span::styled(
+            "x",
+            Style {
+                foreground: Some(Color::Rgb { r: 1, g: 2, b: 3 }),
+                background: Some(Color::Rgb { r: 4, g: 5, b: 6 }),
+                attributes: Attributes {
+                    bold: true,
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(
+            encode_span(&span),
+            "\x1b[48;2;4;5;6m\x1b[38;2;1;2;3m\x1b[1mx\x1b[0m"
+        );
+    }
+
+    #[test]
+    fn reset_variants_are_handled_per_color() {
+        // Background-only: reset is `\x1b[49m`, not the full `\x1b[0m`.
+        let span = Span::styled(
+            "x",
+            Style {
+                background: Some(Color::Rgb { r: 1, g: 2, b: 3 }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(encode_span(&span), "\x1b[48;2;1;2;3mx\x1b[49m");
+        // A raw fragment carrying explicit reset codes passes through verbatim
+        // (including the empty `\x1b[m` SGR with no parameters).
+        let raw = Span::raw_ansi("\x1b[39;49m\x1b[mreset\x1b[0m");
+        assert_eq!(encode_span(&raw), "\x1b[39;49m\x1b[mreset\x1b[0m");
+        assert_eq!(strip_ansi(raw.text()), "reset");
+    }
+
+    #[test]
+    fn empty_styled_and_raw_fragments_encode_to_no_visible_text() {
+        // Empty styled text: SGR still emitted, but zero visible width.
+        let empty_styled = Span::styled("", rgb(1, 2, 3));
+        assert_eq!(encode_span(&empty_styled), "\x1b[38;2;1;2;3m\x1b[39m");
+        assert_eq!(empty_styled.display_width(), 0);
+
+        // Empty raw fragment: nothing at all.
+        let empty_raw = Span::raw_ansi("");
+        assert_eq!(encode_span(&empty_raw), "");
+        assert_eq!(empty_raw.display_width(), 0);
+    }
+
+    #[test]
+    fn raw_ansi_combining_characters_count_zero_width() {
+        // "e" + combining acute accent (U+0301) renders as one cell: the
+        // combining char contributes zero width even inside a raw fragment.
+        let span = Span::raw_ansi("\x1b[31me\u{0301}\x1b[0m");
+        assert_eq!(span.display_width(), 1);
+        assert_eq!(strip_ansi(span.text()), "e\u{0301}");
+    }
+
+    #[test]
+    fn reset_only_fragment_is_passthrough() {
+        let span = Span::raw_ansi("\x1b[0m");
+        assert_eq!(encode_span(&span), "\x1b[0m");
+    }
+}

@@ -28,17 +28,15 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::config::CliConfig;
 use crate::theme::Theme;
-
-/// Apply persisted mode/layout from config onto a fresh screen, falling back
-/// to the screen defaults for unknown/blank values.
-fn apply_ui_config(screen: &mut ui::model::Screen, config: &CliConfig) {
-    if let Some(mode) = ui::model::Mode::from_label(&config.ui.mode) {
-        screen.mode = mode;
-    }
-    if let Some(layout) = ui::model::UiLayout::from_label(&config.ui.layout) {
-        screen.layout = layout;
-    }
-}
+use crate::ui::Renderer;
+use crate::ui::contract::{
+    Key, PromptDispatch, Reducer, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
+};
+use crate::ui::geometry::Size;
+use crate::ui::model::Screen;
+use crate::ui::shadow::ShadowController;
+use crate::ui::state::UiState;
+use crate::ui::term::{StdoutSink, TeeSink, VirtualTerminal};
 
 /// Write the current screen mode/layout and theme back to pluto.toml
 /// (best-effort: persistence failures are logged, not fatal — the toggle still
@@ -54,49 +52,193 @@ fn persist_ui_config(screen: &ui::model::Screen, theme_name: &str) {
     }
 }
 
-/// Intercept UI slash commands in the Enter handler before they can reach the
-/// agent or the history db. Returns `true` when the input was a consumed UI
-/// command (the input is cleared and no prompt is submitted).
-///
-/// Recognized commands: `/expand` (expand the most recent truncated tool) and
-/// `/expand <n>` (expand the n-th truncated tool). A recognized command is
-/// always consumed — even when it is a silent no-op (`expand_*` returned
-/// `false` because nothing was truncated) — so it never leaks to the LLM.
-/// Unknown commands (including `/expand` with a non-numeric argument) fall
-/// through to a normal submit: the interactive prompt must keep working.
-fn handle_slash_command(screen: &mut ui::model::Screen) -> bool {
-    if !screen.input.trim_start().starts_with('/') {
-        return false;
-    }
-    let trimmed = screen.input.trim();
-    let recognized = match trimmed {
-        "/expand" => true,
-        _ => trimmed
-            .strip_prefix("/expand ")
-            .and_then(|rest| rest.trim().parse::<usize>().ok())
-            .is_some(),
-    };
-    if !recognized {
-        return false;
-    }
-    match trimmed {
-        "/expand" => {
-            screen.expand_latest_tool();
+/// Whether runtime shadow mode is enabled: `--shadow-ui` flag or the
+/// `PLUTO_UI_SHADOW` env var. Dev-only — the legacy renderer stays the live
+/// oracle and the new pipeline only ever renders into an in-memory terminal.
+fn shadow_mode_enabled(args: &[String]) -> bool {
+    let flag = args.iter().any(|arg| arg == "--shadow-ui");
+    let env = env::var("PLUTO_UI_SHADOW")
+        .map(|value| {
+            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("on")
+        })
+        .unwrap_or(false);
+    flag || env
+}
+
+/// The active render pipeline. `Legacy` draws only to stdout; `Shadow` tees the
+/// legacy renderer into stdout + a shadow `VirtualTerminal` (A) and renders the
+/// new pipeline into a second shadow terminal (B), comparing them every frame.
+enum ActiveRenderer {
+    Legacy(Box<Renderer<StdoutSink>>),
+    Shadow(Box<ShadowRenderer>),
+}
+
+struct ShadowRenderer {
+    renderer: Renderer<TeeSink>,
+    controller: ShadowController,
+}
+
+impl ActiveRenderer {
+    fn new(theme: Theme, width: u16, height: u16, shadow: bool) -> Self {
+        if shadow {
+            let tee = TeeSink::new(StdoutSink::new(), VirtualTerminal::new(width, height));
+            ActiveRenderer::Shadow(Box::new(ShadowRenderer {
+                renderer: Renderer::with_sink(tee, theme.clone()),
+                controller: ShadowController::new(theme, width, height),
+            }))
+        } else {
+            ActiveRenderer::Legacy(Box::new(Renderer::with_sink(StdoutSink::new(), theme)))
         }
-        _ => {
-            let n = trimmed
-                .strip_prefix("/expand ")
-                .and_then(|rest| rest.trim().parse::<usize>().ok())
-                .expect("recognized means a valid ordinal");
-            screen.expand_tool(n);
+    }
+
+    fn set_theme(&mut self, theme: Theme) {
+        match self {
+            ActiveRenderer::Legacy(renderer) => renderer.set_theme(theme),
+            ActiveRenderer::Shadow(shadow) => {
+                shadow.renderer.set_theme(theme.clone());
+                shadow.controller.set_theme(theme);
+            }
         }
     }
-    screen.input.clear();
-    // The input no longer starts with `/`; stay consistent with the
-    // "palette open iff input starts with `/`" invariant (a stale palette
-    // would render "no matching command" above the empty input).
-    screen.palette_dismiss();
-    true
+
+    /// Clear-and-repaint resize: both pipelines forget previous geometry so the
+    /// next draw is a full redraw (the terminal reflowed; the legacy surgical
+    /// path assumes its previous frame still matches the screen).
+    fn on_resize(&mut self, width: u16, height: u16) {
+        match self {
+            ActiveRenderer::Legacy(renderer) => renderer.reset_previous(),
+            ActiveRenderer::Shadow(shadow) => {
+                shadow.renderer.reset_previous();
+                shadow
+                    .renderer
+                    .sink_mut()
+                    .shadow_mut()
+                    .resize(width, height);
+                shadow.controller.on_resize(width, height);
+            }
+        }
+    }
+
+    /// Render `state`'s model: normalize/cement ONCE via `UiState::render_frame`,
+    /// then emit the frame. In shadow mode the legacy ops go to stdout + shadow
+    /// A; the new pipeline renders shadow B and any divergence is logged (legacy
+    /// stays authoritative). Emission is side-effect-free on the model — the
+    /// only render-time mutation happened inside `render_frame`.
+    fn render(&mut self, state: &mut UiState, width: u16, height: u16) -> Result<()> {
+        let frame = match self {
+            ActiveRenderer::Legacy(renderer) => {
+                state.render_frame(renderer.skin(), renderer.theme(), width, height)
+            }
+            ActiveRenderer::Shadow(shadow) => state.render_frame(
+                shadow.renderer.skin(),
+                shadow.renderer.theme(),
+                width,
+                height,
+            ),
+        };
+        match self {
+            ActiveRenderer::Legacy(renderer) => renderer.draw_frame(frame, height)?,
+            ActiveRenderer::Shadow(shadow) => {
+                shadow.renderer.draw_frame(frame, height)?;
+                shadow.controller.observe(
+                    state.screen(),
+                    Size::new(width, height),
+                    shadow.renderer.sink().shadow(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Bundled mutable dependencies for `execute_effect`, constructed per effect
+/// batch so the event loop keeps `app`/`renderer`/`theme_name` borrowable
+/// between effect execution and rendering. Plain transport struct.
+struct ExecuteCtx<'a, H: HistoryStore + Send + Sync + 'static> {
+    app: &'a mut app::App,
+    runner: &'a Arc<AgentRunner<H>>,
+    db: &'a Arc<SqliteStore>,
+    session_id: &'a str,
+    renderer: &'a mut ActiveRenderer,
+    theme_name: &'a mut String,
+}
+
+/// Execute one `UiEffect` returned by the reducer. External side effects live
+/// here and nowhere else; the reducer only mutates UI state. `dispatch` decides
+/// whether `SubmitPrompt` also calls `runner.prompt` (direct user submit) or
+/// only persists (bridge drivers pre-submit).
+async fn execute_effect<H: HistoryStore + Send + Sync + 'static>(
+    effect: UiEffect,
+    dispatch: PromptDispatch,
+    ctx: &mut ExecuteCtx<'_, H>,
+    screen: &Screen,
+) -> Result<()> {
+    match effect {
+        UiEffect::SubmitPrompt(text) => {
+            ctx.db
+                .save_message(
+                    ctx.session_id,
+                    Message {
+                        role: Role::User,
+                        content: text.clone(),
+                        tool_call_id: None,
+                    },
+                )
+                .await?;
+            if dispatch == PromptDispatch::SubmitToRunner {
+                ctx.runner.prompt(text).await?;
+            }
+        }
+        UiEffect::CancelAgent => {
+            ctx.runner.cancel().await?;
+        }
+        UiEffect::SetTheme { name, theme } => {
+            ctx.renderer.set_theme(theme);
+            *ctx.theme_name = name;
+        }
+        UiEffect::SetLayout(_) => {
+            // Model already mutated by the reducer; nothing external to do.
+        }
+        UiEffect::PersistPreferences => {
+            persist_ui_config(screen, ctx.theme_name);
+        }
+        UiEffect::Quit => {
+            ctx.app.should_quit = true;
+        }
+    }
+    Ok(())
+}
+
+/// Translate a crossterm key event into the UI's owned key representation.
+fn translate_key(key: crossterm::event::KeyEvent) -> Key {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let control = KeyModifiers::CONTROL;
+    match key.code {
+        KeyCode::Char('c') if key.modifiers.contains(control) => Key::Ctrl('c'),
+        KeyCode::Char('t') if key.modifiers.contains(control) => Key::Ctrl('t'),
+        KeyCode::Char('l') if key.modifiers.contains(control) => Key::Ctrl('l'),
+        KeyCode::Char('o') if key.modifiers.contains(control) => Key::Ctrl('o'),
+        KeyCode::Char(character) => Key::Char(character),
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Esc => Key::Esc,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::Up => Key::Up,
+        KeyCode::Down => Key::Down,
+        _ => Key::Noop,
+    }
+}
+
+impl From<control::UiCommand> for ui::contract::UiCommand {
+    fn from(command: control::UiCommand) -> Self {
+        match command {
+            control::UiCommand::Prompt { text, dispatch } => {
+                ui::contract::UiCommand::Prompt { text, dispatch }
+            }
+            control::UiCommand::Cancel => ui::contract::UiCommand::Cancel,
+            control::UiCommand::Quit => ui::contract::UiCommand::Quit,
+        }
+    }
 }
 
 enum UiMsg {
@@ -229,6 +371,7 @@ async fn main() -> Result<()> {
         input_rx,
         cli_config: &cli_config,
         mock_mode,
+        shadow_mode: shadow_mode_enabled(&args),
     })
     .await
 }
@@ -244,6 +387,7 @@ struct RunAppArgs<'a, H: HistoryStore + Send + Sync + 'static> {
     input_rx: mpsc::Receiver<pluto_engine::agent::AgentInput>,
     cli_config: &'a CliConfig,
     mock_mode: Option<mock::MockMode>,
+    shadow_mode: bool,
 }
 
 async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H>) -> Result<()> {
@@ -256,17 +400,28 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
         input_rx,
         cli_config,
         mock_mode,
+        shadow_mode,
     } = args;
     let theme = Theme::from(&cli_config.theme);
-    let mut renderer = ui::Renderer::new(theme);
-    let mut screen = ui::model::Screen::new();
-    apply_ui_config(&mut screen, cli_config);
+    let mut state = UiState::new();
+    state.apply_config(
+        ui::model::Mode::from_label(&cli_config.ui.mode),
+        ui::model::UiLayout::from_label(&cli_config.ui.layout),
+    );
     let mut theme_name = cli_config.theme.name.clone();
 
     crossterm::terminal::enable_raw_mode()?;
     let mut crossterm_events = crossterm::event::EventStream::new();
-    let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
-    renderer.draw(&mut screen, width, height)?;
+    // Seed the reducer with the real terminal size; UiState is the sole owner
+    // of size, updated only by `UiEvent::Resize`.
+    let (init_width, init_height) = crossterm::terminal::size().unwrap_or((80, 24));
+    let _ = state.reduce(UiEvent::Resize {
+        width: init_width,
+        height: init_height,
+    });
+    let (width, height) = state.size();
+    let mut renderer = ActiveRenderer::new(theme, width, height, shadow_mode);
+    renderer.render(&mut state, width, height)?;
 
     let (ui_tx, mut ui_rx) = mpsc::channel::<UiMsg>(128);
     let (control_tx, mut control_rx) = mpsc::channel::<control::UiCommand>(16);
@@ -320,7 +475,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
     });
     let tick_ui_tx = ui_tx.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(80));
+        let mut interval = tokio::time::interval(TICK_INTERVAL);
         loop {
             interval.tick().await;
             if tick_ui_tx.send(UiMsg::Tick).await.is_err() {
@@ -331,10 +486,10 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
     drop(ui_tx);
 
     let result = async {
-        // Cached terminal size: read once, refresh only on `Resize`. Avoids an
-        // `ioctl` syscall + full relayout on every keystroke (the renderer is
-        // size-agnostic; width/height only change on an actual resize event).
-        let mut size = crossterm::terminal::size().unwrap_or((80, 24));
+        // Cached terminal size lives in UiState (sole owner), updated only by
+        // `UiEvent::Resize` through the reducer; avoids a syscall + full
+        // relayout on every keystroke (the renderer is size-agnostic; width and
+        // height only change on an actual resize event).
         loop {
             let mut needs_draw = false;
 
@@ -345,117 +500,33 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
                             if key.kind != crossterm::event::KeyEventKind::Press {
                                 continue;
                             }
-                            match key.code {
-                                crossterm::event::KeyCode::Char('c')
-                                    if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
-                                        if screen.is_busy() {
-                                            runner.cancel().await?;
-                                            screen.cancel();
-                                            needs_draw = true;
-                                        } else {
-                                            app.should_quit = true;
-                                        }
-                                    }
-                                crossterm::event::KeyCode::Char('t')
-                                    if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
-                                        screen.toggle_mode();
-                                        persist_ui_config(&screen, &theme_name);
-                                        needs_draw = true;
-                                    }
-                                crossterm::event::KeyCode::Char('l')
-                                    if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
-                                        screen.cycle_layout();
-                                        persist_ui_config(&screen, &theme_name);
-                                        needs_draw = true;
-                                    }
-                                crossterm::event::KeyCode::Char('o')
-                                    if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
-                                        // Expand the most recent truncated tool output by
-                                        // cementing a new block. Silent no-op when nothing
-                                        // is truncated.
-                                        if screen.expand_latest_tool() {
-                                            needs_draw = true;
-                                        }
-                                    }
-                                crossterm::event::KeyCode::Up => {
-                                    if screen.palette().is_some() {
-                                        screen.palette_up();
-                                        needs_draw = true;
-                                    }
-                                }
-                                crossterm::event::KeyCode::Down => {
-                                    if screen.palette().is_some() {
-                                        screen.palette_down();
-                                        needs_draw = true;
-                                    }
-                                }
-                                crossterm::event::KeyCode::Esc => {
-                                    if screen.palette().is_some() {
-                                        screen.palette_dismiss();
-                                        needs_draw = true;
-                                    }
-                                }
-                                crossterm::event::KeyCode::Tab => {
-                                    // Complete the selected command into the
-                                    // input (`/name `), closing the palette so
-                                    // a later Enter parses the full command.
-                                    if screen.palette().is_some()
-                                        && let Some(command) =
-                                            screen.palette_selected_command()
-                                    {
-                                        screen.input = format!("/{} ", command.name);
-                                        screen.palette_dismiss();
-                                        needs_draw = true;
-                                    }
-                                }
-                                crossterm::event::KeyCode::Enter => {
-                                    // Slash-command palette: resolve a selection
-                                    // or a raw command. Consumed locally — never
-                                    // reaches the LLM or the history db.
-                                    if let Some(effect) = screen.execute_selected_or_input() {
-                                        screen.input.clear();
-                                        screen.palette_dismiss();
-                                        match effect {
-                                            ui::model::CommandEffect::SetLayout(_) => {
-                                                if screen.apply_effect(&effect) {
-                                                    persist_ui_config(&screen, &theme_name);
-                                                }
-                                            }
-                                            ui::model::CommandEffect::SetTheme(name) => {
-                                                renderer.set_theme(Theme::by_name(name));
-                                                theme_name = name.to_string();
-                                                persist_ui_config(&screen, &theme_name);
-                                            }
-                                        }
-                                        needs_draw = true;
-                                    } else if handle_slash_command(&mut screen) {
-                                        needs_draw = true;
-                                    } else if let Some(input) = screen.submit_input() {
-                                        db.save_message(
-                                            session_id,
-                                            Message {
-                                                role: Role::User,
-                                                content: input.clone(),
-                                                tool_call_id: None,
-                                            },
-                                        ).await?;
-                                        runner.prompt(input).await?;
-                                        needs_draw = true;
-                                    }
-                                }
-                                crossterm::event::KeyCode::Char(character) => {
-                                    screen.push_char(character);
-                                    needs_draw = true;
-                                }
-                                crossterm::event::KeyCode::Backspace => {
-                                    screen.pop_char();
-                                    needs_draw = true;
-                                }
-                                _ => {}
+                            let effects = state.reduce(UiEvent::Key(translate_key(key)));
+                            let mut ctx = ExecuteCtx {
+                                app: &mut app,
+                                runner: &runner,
+                                db,
+                                session_id,
+                                renderer: &mut renderer,
+                                theme_name: &mut theme_name,
+                            };
+                            for effect in effects {
+                                execute_effect(
+                                    effect,
+                                    PromptDispatch::SubmitToRunner,
+                                    &mut ctx,
+                                    state.screen(),
+                                )
+                                .await?;
                             }
+                            needs_draw = true;
                         }
                         crossterm::event::Event::Resize(w, h) => {
-                            size = (w, h);
+                            // Reducer records the new size; both renderers draw
+                            // from the post-reduction state.
+                            let _ = state.reduce(UiEvent::Resize { width: w, height: h });
+                            // Clear-and-repaint: both pipelines forget their
+                            // previous frame so the next draw is a full redraw.
+                            renderer.on_resize(w, h);
                             needs_draw = true;
                         }
                         _ => {}
@@ -464,34 +535,60 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
                 Some(message) = ui_rx.recv() => {
                     match message {
                         UiMsg::Agent(event) => {
-                            screen.on_event(event);
+                            // Sole mutation path: the reducer receives the event
+                            // exactly once; both renderers below consume the
+                            // post-reduction state (never a separate Screen).
+                            let effects = state.reduce(UiEvent::Agent(event));
+                            if !effects.is_empty() {
+                                let mut ctx = ExecuteCtx {
+                                    app: &mut app,
+                                    runner: &runner,
+                                    db,
+                                    session_id,
+                                    renderer: &mut renderer,
+                                    theme_name: &mut theme_name,
+                                };
+                                for effect in effects {
+                                    execute_effect(
+                                        effect,
+                                        PromptDispatch::SubmitToRunner,
+                                        &mut ctx,
+                                        state.screen(),
+                                    )
+                                    .await?;
+                                }
+                            }
                             needs_draw = true;
                         }
-                        UiMsg::Command(control::UiCommand::Prompt(input)) => {
-                            screen.input = input.clone();
-                            screen.submit_input();
-                            db.save_message(
+                        UiMsg::Command(control_command) => {
+                            let command = UiCommand::from(control_command);
+                            // Bridge drivers (the mock) pre-submit to the runner
+                            // before sending the command; the executor must not
+                            // double-submit. Direct key submits dispatch as
+                            // SubmitToRunner instead.
+                            let dispatch = match &command {
+                                UiCommand::Prompt { dispatch, .. } => *dispatch,
+                                _ => PromptDispatch::SubmitToRunner,
+                            };
+                            let effects = state.reduce(UiEvent::Command(command));
+                            let mut ctx = ExecuteCtx {
+                                app: &mut app,
+                                runner: &runner,
+                                db,
                                 session_id,
-                                Message {
-                                    role: Role::User,
-                                    content: input,
-                                    tool_call_id: None,
-                                },
-                            ).await?;
+                                renderer: &mut renderer,
+                                theme_name: &mut theme_name,
+                            };
+                            for effect in effects {
+                                execute_effect(effect, dispatch, &mut ctx, state.screen())
+                                    .await?;
+                            }
                             needs_draw = true;
-                        }
-                        UiMsg::Command(control::UiCommand::Cancel) => {
-                            screen.cancel();
-                            needs_draw = true;
-                        }
-                        UiMsg::Command(control::UiCommand::Quit) => {
-                            app.should_quit = true;
                         }
                         UiMsg::Tick => {
-                            if screen.is_busy() {
-                                screen.tick();
-                                needs_draw = true;
-                            }
+                            let busy = state.screen().is_busy();
+                            let _ = state.reduce(UiEvent::Tick);
+                            needs_draw = busy;
                         }
                     }
                 }
@@ -503,8 +600,8 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
             }
 
             if needs_draw {
-                let (width, height) = size;
-                renderer.draw(&mut screen, width, height)?;
+                let (width, height) = state.size();
+                renderer.render(&mut state, width, height)?;
             }
         }
         Ok::<(), anyhow::Error>(())

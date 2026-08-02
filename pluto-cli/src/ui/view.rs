@@ -1,67 +1,44 @@
 //! Pure screen layout. This module converts model values into rows and never
-//! performs terminal I/O or cursor movement.
+//! performs terminal I/O or cursor movement. `layout` composes the region
+//! components (transcript, palette, input, status); the flat line list it
+//! produces is the single source of truth for the caret, `live_height`, and
+//! the repaint rewind.
 
-use crossterm::style::{Color, Stylize};
 use termimad::MadSkin;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
-use crate::ui::model::{
-    CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, SlashCommand, UiLayout,
-};
-use pluto_engine::agent::ToolStatus;
+use crate::ui::components::input::InputView;
+use crate::ui::components::palette::PaletteView;
+use crate::ui::components::status::StatusView;
+use crate::ui::components::transcript::TranscriptView;
+use crate::ui::components::{View, ViewContext};
+use crate::ui::model::Screen;
 
-const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-/// Which part of the screen a rendered line belongs to. The flat line list is
-/// the single source of truth: `live_height`, the caret, and the repaint
-/// rewind are all derived from it, never from independent arithmetic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Region {
-    /// Committed transcript; emitted once into scrollback.
-    Cement,
-    /// Uncommitted live content (markdown, spinner, tool running, ...).
-    Live,
-    /// Slash-command dropdown candidate rows. Part of the live region: part of
-    /// `live_height`, redrawn every frame, never cemented — the flat line list
-    /// is the single source of truth, so the caret math needs no special cases.
-    Palette,
-    /// Input box chrome (top/bottom border).
-    InputChrome,
-    /// The line(s) of the input box that carry the typed text. The caret
-    /// belongs to the LAST such line.
-    InputContent,
-    /// Status line(s) below the input box.
-    Status,
-}
-
-/// A single rendered terminal line, region-tagged.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Line {
-    pub region: Region,
-    /// Styled (ANSI) text ready to write.
-    pub text: String,
-    /// Cement sequence id; `Some` iff `region == Region::Cement`.
-    pub cement_id: Option<u64>,
-}
-
-impl Line {
-    pub(crate) fn new(region: Region, text: String, cement_id: Option<u64>) -> Self {
-        Self {
-            region,
-            text,
-            cement_id,
-        }
-    }
-}
+// Compat re-exports: text helpers and item renderers live in `components` now;
+// kept here so the layout-adjacent and terminal string-stripping unit tests
+// keep resolving (`view::strip_ansi` strips terminal rows, not `RenderLine`s).
+// `Region` is the single `render::Region` (the old per-file duplicate is gone);
+// `RenderLine` backs `Frame::lines`.
+#[cfg(test)]
+pub use crate::ui::components::text::strip_ansi;
+#[cfg(test)]
+pub(crate) use crate::ui::components::text::wrap_text;
+#[cfg(test)]
+pub(crate) use crate::ui::components::transcript::{render_item, render_tool};
+pub use crate::ui::render::Region;
+pub use crate::ui::render::RenderLine;
 
 /// The layout of the current screen. `lines` is an ordered list of
 /// `cement ++ live ++ input ++ status`. In main-buffer mode the `Cement` lines
 /// are appended into the terminal's natural scrollback, and only the non-Cement
-/// ("live") tail is redrawn each frame.
+/// ("live") tail is redrawn each frame. Lines are structured `RenderLine`s
+/// (region-tagged spans of text+style); both the legacy `term::repaint` and the
+/// new `FrameCompiler` pipeline consume the same flat list, so they cannot
+/// drift on layout.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Frame {
-    pub lines: Vec<Line>,
+    pub lines: Vec<RenderLine>,
     pub cement_live: bool,
     /// Count of non-Cement lines (the redrawn live region).
     pub live_height: usize,
@@ -87,84 +64,40 @@ pub fn layout(
     theme: &Theme,
 ) -> Frame {
     let width = width.max(1);
-    let layout = screen.layout;
+    let mut ctx = ViewContext::new(screen, width, skin, theme);
 
-    let mut lines: Vec<Line> = Vec::new();
-    // 1-based ordinal of each truncated tool in this frame, computed here where
-    // the whole cemented list is visible (stable within the frame; also the
-    // numbering `/expand <n>` uses — see render_tool / UI_TOOL_EXPAND_PLAN.md).
-    let mut truncated_seen = 0usize;
-    for (index, item) in screen.cemented.iter().enumerate() {
-        // Turn spacing: one blank line before each user echo (except the very
-        // first transcript item) — the "line height" between turns.
-        if index > 0 && matches!(item.content, LiveContent::Echo(_)) {
-            lines.push(Line::new(Region::Cement, String::new(), Some(item.id)));
-        }
-        let truncated_ordinal = match &item.content {
-            LiveContent::ToolComplete { output, .. }
-                if output.lines().count() > MAX_TOOL_BODY_LINES =>
-            {
-                truncated_seen += 1;
-                Some(truncated_seen)
-            }
-            _ => None,
-        };
-        for text in render_cemented_item(
-            item,
-            width,
-            screen.tick,
-            skin,
-            theme,
-            layout,
-            truncated_ordinal,
-        ) {
-            lines.push(Line::new(Region::Cement, text, Some(item.id)));
-        }
-    }
-
-    for text in render_item(&screen.live, width, screen.tick, skin, theme, layout) {
-        lines.push(Line::new(Region::Live, text, None));
-    }
+    TranscriptView.render(&mut ctx);
 
     // Slash-command dropdown: slice of the live region inserted before the
     // input. One candidate per row (single terminal line by definition), so
     // caret math (`derive_caret`) picks it up unchanged via line positions.
-    for text in render_palette(screen, width, theme) {
-        lines.push(Line::new(Region::Palette, text, None));
-    }
+    PaletteView.render(&mut ctx);
 
     // Breathing room above the input box (chrome, so it never affects the
     // caret). Zen stays lean: no spacer, no box.
-    if layout.shows_input_chrome() {
-        lines.push(Line::new(Region::InputChrome, String::new(), None));
+    if screen.layout.shows_input_chrome() {
+        ctx.push_plain(Region::InputChrome, "", None);
     }
-    let (input_lines, prefix_width) = render_input_box(&screen.input, width, theme, layout);
-    let input_len = input_lines.len();
-    for (index, text) in input_lines.into_iter().enumerate() {
-        // In the boxed layout the top/bottom borders are chrome and everything
-        // between is content; in zen there is no chrome at all — every line is
-        // content (the caret belongs to the last one either way).
-        let boxed = layout.shows_input_chrome();
-        let region = if boxed && (index == 0 || index == input_len - 1) {
-            Region::InputChrome
-        } else {
-            Region::InputContent
-        };
-        lines.push(Line::new(region, text, None));
+    InputView.render(&mut ctx);
+
+    if screen.layout.shows_status() {
+        StatusView.render(&mut ctx);
     }
 
-    if layout.shows_status() {
-        for text in render_status(screen, width, theme) {
-            lines.push(Line::new(Region::Status, text, None));
-        }
-    }
-
+    let input_prefix_width = ctx.input_prefix_width;
+    let lines = ctx.lines;
     let live_height = lines
         .iter()
         .filter(|line| line.region != Region::Cement)
         .count();
 
-    let caret = derive_caret(&lines, live_height, prefix_width, &screen.input, width);
+    let caret = derive_caret(
+        &lines,
+        live_height,
+        input_prefix_width,
+        &screen.input,
+        width,
+    );
 
     let term_height = term_height.max(1) as usize;
     // cement_live: when live (uncemented) content is present and the live
@@ -181,12 +114,33 @@ pub fn layout(
     }
 }
 
+/// Normalize `screen` into a render-ready frame: lay it out, and when the live
+/// region overflows the terminal apply the `cement_live` transition ONCE, then
+/// re-lay-out. This is the single render-time mutation point on the model —
+/// components lay out and emit from the result without further mutation. The
+/// controller must call this before rendering BOTH pipelines so they operate
+/// on the same normalized model.
+pub fn normalize(
+    screen: &mut Screen,
+    skin: &MadSkin,
+    theme: &Theme,
+    width: u16,
+    term_height: u16,
+) -> Frame {
+    let mut next = layout(screen, width, term_height, skin, theme);
+    if next.cement_live {
+        screen.cement_live();
+        next = layout(screen, width, term_height, skin, theme);
+    }
+    next
+}
+
 /// Derive the caret position from the flat line list. It sits on the LAST
 /// `InputContent` line; `rows_up` is that line's distance to the body's last
 /// line, `col` is the prompt-prefix width plus the typed input width, clamped
 /// to the viewport. Returns `None` when no content line exists (defensive).
 fn derive_caret(
-    lines: &[Line],
+    lines: &[RenderLine],
     live_height: usize,
     prefix_width: usize,
     input: &str,
@@ -210,415 +164,24 @@ fn derive_caret(
     Some(Caret { rows_up, col })
 }
 
-/// Render the prompt input. Transcript layout: inside a rounded-corner border
-/// box (`╭─╮│╰─╯`). Zen: bare `› {input}` lines with no chrome. Returns the
-/// styled lines plus the display width of the prompt prefix before the typed
-/// text so the caret column can be derived structurally.
-fn render_input_box(
-    input: &str,
-    width: u16,
-    theme: &Theme,
-    layout: UiLayout,
-) -> (Vec<String>, usize) {
-    let prompt = format!("› {input}");
-    if !layout.shows_input_chrome() {
-        let prefix_width = UnicodeWidthStr::width("› ");
-        let lines = wrap_text(&prompt, width)
-            .into_iter()
-            .map(|line| styled(&line, theme.user))
-            .collect();
-        return (lines, prefix_width);
-    }
-
-    let width = width.max(4) as usize;
-    let inner = width.saturating_sub(4); // room for "│ " + " │"
-    let content = wrap_text(&prompt, inner as u16);
-    let rule = "─".repeat(inner + 2);
-
-    let mut lines = Vec::new();
-    lines.push(styled(&format!("╭{rule}╮"), theme.user));
-    for line in content {
-        let pad = inner.saturating_sub(UnicodeWidthStr::width(line.as_str()));
-        lines.push(styled(
-            &format!("│ {line}{} │", " ".repeat(pad)),
-            theme.user,
-        ));
-    }
-    lines.push(styled(&format!("╰{rule}╯"), theme.user));
-    // Prefix width = "│ " + "› " before the typed text.
-    let prefix_width = UnicodeWidthStr::width("│ › ");
-    (lines, prefix_width)
-}
-
-fn render_status(screen: &Screen, width: u16, theme: &Theme) -> Vec<String> {
-    let text = format!(
-        "[{}] {}  ctx {}/{}  in {}  out {}",
-        screen.mode.label(),
-        screen.layout.label(),
-        screen.input_tokens,
-        screen.context_limit,
-        screen.input_tokens,
-        screen.output_tokens,
-    );
-    themed_wrapped(&text, width, theme.status)
-}
-
-/// Render the open slash-command palette, one candidate per row, or `[]` when
-/// the palette is closed. The selected row is reversed-video; its marker `▸ `
-/// and name are `theme.user`, the summary `theme.muted`. Zero matches renders a
-/// single muted "no matching command" row. Rows truncate (never wrap) to
-/// `width` — a dropdown row is one terminal line, wrapping would desync the
-/// selection from what's visible.
-fn render_palette(screen: &Screen, width: u16, theme: &Theme) -> Vec<String> {
-    let Some(palette) = screen.palette() else {
-        return Vec::new();
-    };
-    let max_width = width as usize;
-    let candidates = screen.palette_candidates();
-
-    if candidates.is_empty() {
-        let row = truncate_plain("  no matching command", max_width);
-        return vec![styled(&row, theme.muted)];
-    }
-
-    // Widest candidate name, so summaries start at a common column.
-    let name_width = candidates
-        .iter()
-        .map(|command| UnicodeWidthStr::width(command.name))
-        .max()
-        .unwrap_or(0);
-
-    candidates
-        .iter()
-        .enumerate()
-        .map(|(index, command)| {
-            palette_row(
-                index == palette.selected,
-                command,
-                name_width,
-                max_width,
-                theme,
-            )
-        })
-        .collect()
-}
-
-/// Render one palette candidate row. Colors the marker+name `theme.user` and
-/// the summary `theme.muted`, truncating the composed plain text to `width`
-/// (with a trailing `…`) so the row is exactly one terminal line wide.
-fn palette_row(
-    selected: bool,
-    command: &SlashCommand,
-    name_width: usize,
-    width: usize,
-    theme: &Theme,
-) -> String {
-    let marker = if selected { "▸ " } else { "  " };
-    let name = format!("{}{:<name_width$}", marker, command.name);
-    let name_segment = format!("{name}  ");
-    let name_seg_width = UnicodeWidthStr::width(name_segment.as_str());
-
-    let plain = format!("{name_segment}{}", command.summary);
-    let truncated = truncate_plain(&plain, width);
-
-    let mut row = String::new();
-    if UnicodeWidthStr::width(truncated.as_str()) <= name_seg_width {
-        // Truncation cut into the name itself: everything left is name-colored.
-        row.push_str(&styled(&truncated, theme.user));
-    } else {
-        let (name_part, summary_part) = split_at_width(&truncated, name_seg_width);
-        row.push_str(&styled(&name_part, theme.user));
-        if !summary_part.is_empty() {
-            row.push_str(&styled(&summary_part, theme.muted));
-        }
-    }
-
-    if selected {
-        format!("{}", row.reverse())
-    } else {
-        row
-    }
-}
-
-/// Truncate `text` to at most `max_width` display columns, appending `…` when
-/// it would overflow. Never wraps. The result is at most `max_width` wide.
-fn truncate_plain(text: &str, max_width: usize) -> String {
-    if UnicodeWidthStr::width(text) <= max_width {
-        return text.to_string();
-    }
-    let budget = max_width.saturating_sub(1); // room for the trailing `…`
-    let mut prefix = String::new();
-    let mut prefix_width = 0usize;
-    for character in text.chars() {
-        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-        if prefix_width + character_width > budget {
-            break;
-        }
-        prefix.push(character);
-        prefix_width += character_width;
-    }
-    format!("{prefix}…")
-}
-
-/// Split `text` at the `width`-th display column, on a character boundary.
-/// Returns the prefix (width `<= width`) and the remainder.
-fn split_at_width(text: &str, width: usize) -> (String, String) {
-    let mut prefix = String::new();
-    let mut prefix_width = 0usize;
-    for character in text.chars() {
-        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-        if prefix_width + character_width > width {
-            break;
-        }
-        prefix.push(character);
-        prefix_width += character_width;
-        if prefix_width == width {
-            break;
-        }
-    }
-    let suffix = text[prefix.len()..].to_string();
-    (prefix, suffix)
-}
-
-fn render_cemented_item(
-    item: &CementedItem,
-    width: u16,
-    tick: usize,
-    skin: &MadSkin,
-    theme: &Theme,
-    layout: UiLayout,
-    truncated_ordinal: Option<usize>,
-) -> Vec<String> {
-    match &item.content {
-        LiveContent::ToolComplete { output, .. } => {
-            render_tool(item, output, width, theme, layout, truncated_ordinal)
-        }
-        LiveContent::ToolExpanded { name, args, output } => {
-            render_expanded_tool(name, args, output, width, theme)
-        }
-        _ => render_item(&item.content, width, tick, skin, theme, layout),
-    }
-}
-
-/// Render a completed tool call as plain text (summary + output body) that
-/// scrolls into the terminal transcript, like Claude/Codex. Bodies longer than
-/// `MAX_TOOL_BODY_LINES` are truncated at render time with an expand hint; the
-/// rest is reachable via `/expand` / `ctrl+o`, which cements a NEW `ToolExpanded`
-/// item (the truncated original is never mutated).
-///
-/// `truncated_ordinal` is the 1-based ordinal of this tool among all truncated
-/// tools in the frame, computed in `layout()` where the whole cemented list is
-/// visible (never per-item here — that would be unstable). `None` when this
-/// tool is not truncated.
-fn render_tool(
-    item: &CementedItem,
-    output: &str,
-    width: u16,
-    theme: &Theme,
-    layout: UiLayout,
-    truncated_ordinal: Option<usize>,
-) -> Vec<String> {
-    let (name, args, status) = match &item.content {
-        LiveContent::ToolComplete {
-            name, args, status, ..
-        } => (name.as_str(), args.as_str(), *status),
-        _ => ("?", "", ToolStatus::Ok),
-    };
-    let (color, marker) = match status {
-        ToolStatus::Ok => (theme.tool_result, "✓"),
-        ToolStatus::Err => (theme.error, "✗"),
-    };
-    let total_lines = output.lines().count();
-    if total_lines > MAX_TOOL_BODY_LINES {
-        let ordinal = truncated_ordinal.unwrap_or(0);
-        let summary = format!("{marker} #{ordinal} {name}({args})");
-        let mut lines = themed_wrapped(&summary, width, color);
-        if layout.shows_tool_output() {
-            let body_width = width.saturating_sub(2).max(1);
-            for line in wrap_text(&take_lines(output, MAX_TOOL_BODY_LINES), body_width) {
-                lines.push(styled(&format!("  {line}"), theme.muted));
-            }
-        }
-        // The hint renders in BOTH layouts: zen hides the body but still needs
-        // to signal that output exists and how to reach it. One muted line.
-        let hidden = total_lines - MAX_TOOL_BODY_LINES;
-        let hint = format!("  … +{hidden} lines · ctrl+o to expand");
-        lines.extend(themed_wrapped(&hint, width, theme.muted));
-        return lines;
-    }
-    let summary = format!("{marker} {name}({args})");
-    let mut lines = themed_wrapped(&summary, width, color);
-    if layout.shows_tool_output() && !output.is_empty() {
-        let body_width = width.saturating_sub(2).max(1);
-        for line in wrap_text(output, body_width) {
-            lines.push(styled(&format!("  {line}"), theme.muted));
-        }
-    }
-    lines
-}
-
-/// Render a `ToolExpanded` cemented item: header `↳ {name}({args}) — full
-/// output` in `theme.tool_call`, then the full output body with the usual
-/// 2-space muted indent. Renders in BOTH layouts — the explicit user request
-/// overrides zen's summary-only rule (all width-bound invariants still hold;
-/// everything goes through `themed_wrapped`/`styled`).
-fn render_expanded_tool(
-    name: &str,
-    args: &str,
-    output: &str,
-    width: u16,
-    theme: &Theme,
-) -> Vec<String> {
-    let mut lines = themed_wrapped(
-        &format!("↳ {name}({args}) — full output"),
-        width,
-        theme.tool_call,
-    );
-    let body_width = width.saturating_sub(2).max(1);
-    for line in wrap_text(output, body_width) {
-        lines.push(styled(&format!("  {line}"), theme.muted));
-    }
-    lines
-}
-
-/// Renders live or simple (non-collapsible) content.
-pub fn render_item(
-    item: &LiveContent,
-    width: u16,
-    tick: usize,
-    skin: &MadSkin,
-    theme: &Theme,
-    layout: UiLayout,
-) -> Vec<String> {
-    match item {
-        LiveContent::Empty => Vec::new(),
-        LiveContent::Spinner { label } => themed_wrapped(
-            &format!("{} {}…", SPINNER_FRAMES[tick % SPINNER_FRAMES.len()], label),
-            width,
-            theme.assistant,
-        ),
-        LiveContent::Markdown(markdown) => {
-            if markdown.is_empty() {
-                return Vec::new();
-            }
-            let rendered = skin.text(markdown, Some(width as usize)).to_string();
-            let mut lines = rendered.split('\n').map(str::to_string).collect::<Vec<_>>();
-            while lines
-                .last()
-                .is_some_and(|line| strip_ansi(line).trim().is_empty())
-            {
-                lines.pop();
-            }
-            lines
-        }
-        LiveContent::Reasoning(text) if !layout.shows_reasoning() => Vec::new(),
-        LiveContent::Reasoning(text) => {
-            themed_wrapped(&format!("∴ {text}"), width, theme.reasoning)
-        }
-        LiveContent::ToolRunning { name, args } => {
-            themed_wrapped(&format!("◌ {name}({args})"), width, theme.tool_call)
-        }
-        LiveContent::ToolComplete { .. } => unreachable!("tools render via render_tool"),
-        LiveContent::ToolExpanded { .. } => {
-            unreachable!("expanded tools render via render_expanded_tool")
-        }
-        LiveContent::Error(message) => themed_wrapped(&format!("✗ {message}"), width, theme.error),
-        LiveContent::Echo(text) => themed_wrapped(&format!("› {text}"), width, theme.user),
-    }
-}
-
-fn themed_wrapped(text: &str, width: u16, color: Color) -> Vec<String> {
-    wrap_text(text, width)
-        .into_iter()
-        .map(|line| styled(&line, color))
-        .collect()
-}
-
-fn styled(text: &str, color: Color) -> String {
-    format!("{}", text.with(color))
-}
-
-pub fn wrap_text(text: &str, width: u16) -> Vec<String> {
-    let width = width.max(1) as usize;
-    let mut lines = Vec::new();
-
-    for source_line in text.split('\n') {
-        if source_line.is_empty() {
-            lines.push(String::new());
-            continue;
-        }
-
-        let mut current = String::new();
-        let mut current_width = 0usize;
-        for character in source_line.chars() {
-            let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-            if current_width + character_width > width {
-                if let Some((index, _)) = current
-                    .char_indices()
-                    .rev()
-                    .find(|(_, character)| character.is_whitespace())
-                {
-                    let split_at = index + current[index..].chars().next().unwrap().len_utf8();
-                    let remainder = current.split_off(split_at);
-                    lines.push(std::mem::replace(&mut current, remainder));
-                    current_width = UnicodeWidthStr::width(current.as_str());
-                } else if current_width > 0 {
-                    lines.push(std::mem::take(&mut current));
-                    current_width = 0;
-                }
-            }
-            current.push(character);
-            current_width += character_width;
-        }
-        lines.push(current);
-    }
-
-    lines
-}
-
-/// The first `n` source lines of `text` (newline-split). Used to truncate tool
-/// output on source lines BEFORE wrapping, so a single wrapped body line never
-/// silently pushes past the budget.
-fn take_lines(text: &str, n: usize) -> String {
-    text.split('\n').take(n).collect::<Vec<_>>().join("\n")
-}
-
-pub fn strip_ansi(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(character) = chars.next() {
-        if character == '\x1b' {
-            if chars.next() == Some('[') {
-                for control in chars.by_ref() {
-                    if ('@'..='~').contains(&control) {
-                        break;
-                    }
-                }
-            }
-        } else {
-            output.push(character);
-        }
-    }
-    output
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        Frame, MAX_TOOL_BODY_LINES, Region, layout, render_item, render_tool, strip_ansi, wrap_text,
-    };
+    use super::{Frame, Region, layout, render_item, render_tool, strip_ansi, wrap_text};
     use crate::theme::Theme;
-    use crate::ui::model::{CementedItem, LiveContent, Mode, Screen, UiLayout};
+    use crate::ui::model::{
+        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout,
+    };
+    use crate::ui::render::encode_line;
     use termimad::MadSkin;
     use unicode_width::UnicodeWidthStr;
     use pluto_engine::agent::ToolStatus;
 
-    fn lines_in(frame: &Frame, region: Region) -> Vec<&str> {
+    fn lines_in(frame: &Frame, region: Region) -> Vec<String> {
         frame
             .lines
             .iter()
             .filter(|l| l.region == region)
-            .map(|l| l.text.as_str())
+            .map(|l| l.plain_text())
             .collect()
     }
 
@@ -695,7 +258,7 @@ mod tests {
                 &theme,
                 layout,
             );
-            assert_eq!(strip_ansi(&rows[0]), expected, "layout {layout:?}");
+            assert_eq!(rows[0].text(), expected, "layout {layout:?}");
         }
     }
 
@@ -748,14 +311,14 @@ mod tests {
         let ok = mk(&tool_item(1, ToolStatus::Ok));
         let err = mk(&tool_item(2, ToolStatus::Err));
 
-        let ok_first = strip_ansi(&ok[0]);
-        let err_first = strip_ansi(&err[0]);
+        let ok_first = ok[0].text();
+        let err_first = err[0].text();
         assert!(ok_first.contains("✓"), "ok: {ok_first}");
         assert!(err_first.contains("✗"), "err: {err_first}");
         assert!(ok_first.contains("bash"), "ok summary: {ok_first}");
         // Text-only: the output body lines are included, not hidden by a
         // collapsible expander.
-        assert!(ok.iter().any(|line| strip_ansi(line).contains("chunk")));
+        assert!(ok.iter().any(|span| span.text().contains("chunk")));
     }
 
     /// A canonical screen rendered across layouts/widths for golden tests: one
@@ -852,7 +415,7 @@ mod tests {
                 .lines
                 .iter()
                 .filter(|l| l.region == Region::Cement)
-                .map(|l| strip_ansi(&l.text))
+                .map(|l| l.plain_text())
                 .collect();
             let joined = text.join("\n");
             match status {
@@ -904,7 +467,7 @@ mod tests {
             let joined = frame
                 .lines
                 .iter()
-                .map(|l| strip_ansi(&l.text))
+                .map(|l| l.plain_text())
                 .collect::<Vec<_>>()
                 .join("\n");
             // Summary carries the 1-based ordinal in both layouts.
@@ -944,7 +507,7 @@ mod tests {
             let joined = frame
                 .lines
                 .iter()
-                .map(|l| strip_ansi(&l.text))
+                .map(|l| l.plain_text())
                 .collect::<Vec<_>>()
                 .join("\n");
             // Full body renders in BOTH layouts (explicit zen override).
@@ -967,7 +530,7 @@ mod tests {
                 screen.cemented.push(expanded_item.clone());
                 screen.layout = ui_layout;
                 let frame = layout(&screen, width, 40, &skin, &Theme::dark());
-                let text: Vec<String> = frame.lines.iter().map(|l| strip_ansi(&l.text)).collect();
+                let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
                 let name = format!("expand-{ui_layout:?}-{width}");
                 insta::assert_snapshot!(name, text.join("\n"));
             }
@@ -1000,7 +563,7 @@ mod tests {
                         .all(|w| region_rank(w[0]) <= region_rank(w[1])),
                     "{ui_layout:?} {width}: {regions:?}"
                 );
-                let text: Vec<String> = frame.lines.iter().map(|l| strip_ansi(&l.text)).collect();
+                let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
                 insta::assert_snapshot!(
                     format!("palette-open-{ui_layout:?}-{width}"),
                     text.join("\n")
@@ -1015,7 +578,7 @@ mod tests {
                 screen.push_char(character);
             }
             let frame = layout(&screen, 80, 40, &skin, &Theme::dark());
-            let text: Vec<String> = frame.lines.iter().map(|l| strip_ansi(&l.text)).collect();
+            let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
             insta::assert_snapshot!(format!("palette-filter-{ui_layout:?}"), text.join("\n"));
         }
 
@@ -1026,7 +589,7 @@ mod tests {
                 screen.push_char(character);
             }
             let frame = layout(&screen, 80, 40, &skin, &Theme::dark());
-            let text: Vec<String> = frame.lines.iter().map(|l| strip_ansi(&l.text)).collect();
+            let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
             insta::assert_snapshot!(format!("palette-no-match-{ui_layout:?}"), text.join("\n"));
         }
     }
@@ -1040,7 +603,7 @@ mod tests {
         let mut screen = Screen::new();
         screen.push_char('/');
         let frame = layout(&screen, 80, 40, &skin, &Theme::dark());
-        let text: Vec<String> = frame.lines.iter().map(|l| l.text.clone()).collect();
+        let text: Vec<String> = frame.lines.iter().map(encode_line).collect();
         insta::assert_snapshot!(text.join("\n"));
     }
 
@@ -1056,7 +619,7 @@ mod tests {
                     .lines
                     .iter()
                     // Tagged for reviewability; snapshot the plain text lines.
-                    .map(|l| strip_ansi(&l.text))
+                    .map(|l| l.plain_text())
                     .collect();
                 let name = format!("ansi_stripped-{ui_layout:?}-{width}");
                 insta::assert_snapshot!(name, text.join("\n"));
@@ -1075,7 +638,7 @@ mod tests {
             let mut screen = canonical_screen();
             screen.layout = ui_layout;
             let frame = layout(&screen, 40, 40, &skin, &Theme::dark());
-            let text: Vec<String> = frame.lines.iter().map(|l| l.text.clone()).collect();
+            let text: Vec<String> = frame.lines.iter().map(encode_line).collect();
             let name = format!("styled-{ui_layout:?}");
             insta::assert_snapshot!(name, text.join("\n"));
         }

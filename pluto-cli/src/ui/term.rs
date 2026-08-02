@@ -3,9 +3,10 @@
 use std::io::{BufWriter, Result, Stdout, Write, stdout};
 
 use crossterm::{cursor, queue, terminal};
-#[cfg(test)]
 use unicode_width::UnicodeWidthChar;
 
+use crate::ui::backend::{Backend, ClearMode, TerminalCommand};
+use crate::ui::render::{RenderLine, encode_line};
 use crate::ui::view::Frame;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +19,10 @@ pub enum TermOp {
     /// Clear the entire current line (used by the surgical diff repaint to
     /// erase stale trailing text on an in-place-rewritten row).
     ClearLine,
+    /// Advance to the start of the next line (CR + LF); at the bottom this
+    /// scrolls the region into scrollback. Constructed by the `Backend`
+    /// adapter for the new pipeline.
+    Newline,
     Write(String),
 }
 
@@ -51,6 +56,7 @@ impl TermSink for StdoutSink {
             TermOp::ShowCursor => queue!(self.out, cursor::Show),
             TermOp::MoveUp(rows) => queue!(self.out, cursor::MoveUp(*rows)),
             TermOp::MoveToColumn(column) => queue!(self.out, cursor::MoveToColumn(*column)),
+            TermOp::Newline => queue!(self.out, cursor::MoveToNextLine(1)),
             TermOp::ClearFromCursorDown => {
                 queue!(
                     self.out,
@@ -66,6 +72,43 @@ impl TermSink for StdoutSink {
 
     fn flush(&mut self) -> Result<()> {
         self.out.flush()
+    }
+}
+
+/// A `TermSink` that forwards every op to the real terminal AND to an
+/// in-memory shadow terminal (runtime dual-path shadow mode). The legacy
+/// renderer draws through this so the production stdout path is unchanged
+/// while a faithful `VirtualTerminal` oracle captures the same op stream.
+pub struct TeeSink {
+    stdout: StdoutSink,
+    shadow: VirtualTerminal,
+}
+
+impl TeeSink {
+    /// Wrap a real stdout sink with a shadow terminal of the given size.
+    pub fn new(stdout: StdoutSink, shadow: VirtualTerminal) -> Self {
+        Self { stdout, shadow }
+    }
+
+    /// The in-memory terminal capturing the exact ops sent to stdout.
+    pub fn shadow(&self) -> &VirtualTerminal {
+        &self.shadow
+    }
+
+    /// Mutable access for runtime resize (clear-and-repaint policy).
+    pub fn shadow_mut(&mut self) -> &mut VirtualTerminal {
+        &mut self.shadow
+    }
+}
+
+impl TermSink for TeeSink {
+    fn exec(&mut self, op: &TermOp) -> Result<()> {
+        self.stdout.exec(op)?;
+        self.shadow.exec(op)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.stdout.flush()
     }
 }
 
@@ -139,15 +182,17 @@ pub fn repaint(
     (ops, emitted)
 }
 
-/// The live (non-Cement) row texts of a frame, in order, for one-to-one diffing
-/// against another frame of equal `live_height`.
-fn live_texts(frame: &Frame) -> Vec<&str> {
+/// The live (non-Cement) rows of a frame, in order, encoded to their terminal
+/// bytes for one-to-one diffing against another frame of equal `live_height`.
+/// Lines carry full style, so a row whose style changed (but not its text) is
+/// still detected as changed and rewritten.
+fn live_texts(frame: &Frame) -> Vec<String> {
     use crate::ui::view::Region;
     frame
         .lines
         .iter()
         .filter(|line| line.region != Region::Cement)
-        .map(|line| line.text.as_str())
+        .map(encode_line)
         .collect()
 }
 
@@ -159,8 +204,8 @@ fn live_texts(frame: &Frame) -> Vec<&str> {
 fn repaint_surgical(
     prev: &Frame,
     next: &Frame,
-    prev_live: &[&str],
-    next_live: &[&str],
+    prev_live: &[String],
+    next_live: &[String],
     ops: &mut Vec<TermOp>,
 ) {
     let first_changed = prev_live
@@ -254,14 +299,14 @@ fn repaint_full(prev: &Frame, next: &Frame, emitted_cement: u64, ops: &mut Vec<T
                 if id <= emitted_cement {
                     continue;
                 }
-                line.text.as_str()
+                encode_line(line)
             }
-            _ => line.text.as_str(),
+            _ => encode_line(line),
         };
         if wrote_line {
             body.push_str("\r\n");
         }
-        body.push_str(text);
+        body.push_str(&text);
         wrote_line = true;
     }
     if wrote_line {
@@ -273,7 +318,11 @@ fn repaint_full(prev: &Frame, next: &Frame, emitted_cement: u64, ops: &mut Vec<T
     park(next, ops);
 }
 
-#[cfg(test)]
+/// An in-memory terminal emulator. Production role: the shadow terminal that
+/// captures the exact op stream a renderer sends to stdout (runtime dual-path
+/// shadow mode) and the oracle for the differential test harness. Mirrors
+/// real-terminal semantics: natural main-buffer scrollback, double-width char
+/// folding, cursor visibility, and clear/scroll ops.
 #[derive(Debug, Clone)]
 pub struct VirtualTerminal {
     width: u16,
@@ -284,6 +333,7 @@ pub struct VirtualTerminal {
     cursor_hidden: bool,
     /// Ops executed since the last `drain_last()` call — used by the renderer
     /// profiling/assertion harness to inspect per-draw redraw volume.
+    #[cfg(test)]
     last_ops: Vec<TermOp>,
 }
 
@@ -291,7 +341,6 @@ pub struct VirtualTerminal {
 /// double-width character occupies two cells, and the trailing (continuation)
 /// cell is part of that character — it is never emitted as its own blank. So
 /// we append the wide char once and skip its continuation cell.
-#[cfg(test)]
 fn row_to_text(row: &[char]) -> String {
     let mut out = String::with_capacity(row.len());
     let mut i = 0;
@@ -304,7 +353,6 @@ fn row_to_text(row: &[char]) -> String {
     out
 }
 
-#[cfg(test)]
 impl VirtualTerminal {
     pub fn new(width: u16, height: u16) -> Self {
         let width = width.max(1);
@@ -316,6 +364,7 @@ impl VirtualTerminal {
             screen: vec![vec![' '; width as usize]; height as usize],
             scrollback: Vec::new(),
             cursor_hidden: false,
+            #[cfg(test)]
             last_ops: Vec::new(),
         }
     }
@@ -333,9 +382,48 @@ impl VirtualTerminal {
         self.cursor
     }
 
+    /// Whether the cursor is currently hidden by a terminal op.
+    pub fn cursor_hidden(&self) -> bool {
+        self.cursor_hidden
+    }
+
     /// Ops executed since the previous `drain_last()` call, cleared.
+    #[cfg(test)]
     pub fn drain_last(&mut self) -> Vec<TermOp> {
         std::mem::take(&mut self.last_ops)
+    }
+
+    /// Current terminal dimensions `(width, height)`. Part of the runtime
+    /// shadow comparison so a resize divergence between the pipelines surfaces.
+    pub fn dimensions(&self) -> (u16, u16) {
+        (self.width, self.height)
+    }
+
+    /// Resize the terminal model. Modeled as a **clear-and-repaint**: a resize
+    /// (SIGWINCH) blanks the visible screen and resets the cursor to the home
+    /// cell, leaving the chronological scrollback intact with each row resized
+    /// independently (overflow truncated, short rows padded with blanks). This
+    /// is approximate preservation, NOT a reflow: text that wrapped at the old
+    /// width is not re-wrapped at the new one. The renderer's next draw then
+    /// repaints from a clean slate — this is the only resize policy both
+    /// pipelines can reproduce deterministically, since the legacy surgical
+    /// renderer assumes its previous frame still matches the screen.
+    pub fn resize(&mut self, width: u16, height: u16) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        let width = self.width;
+        let height = self.height;
+        let resize_row = |row: &mut Vec<char>| {
+            row.truncate(width as usize);
+            row.resize(width as usize, ' ');
+        };
+        for row in &mut self.scrollback {
+            resize_row(row);
+        }
+        // Clear-and-repaint: drop any visible reflowed content; the renderer
+        // redraws everything on its next draw.
+        self.screen = vec![vec![' '; width as usize]; height as usize];
+        self.cursor = (0, 0);
     }
 
     fn newline(&mut self) {
@@ -374,6 +462,13 @@ impl VirtualTerminal {
                     {
                         self.newline();
                     }
+                    assert!(
+                        (self.cursor.1 as usize) < self.screen.len(),
+                        "cursor row {} >= screen rows {} (height {}) while writing char {character:?}",
+                        self.cursor.1,
+                        self.screen.len(),
+                        self.height
+                    );
                     self.screen[self.cursor.1 as usize][self.cursor.0 as usize] = character;
                     for offset in 1..character_width {
                         let column = self.cursor.0 + offset;
@@ -391,15 +486,16 @@ impl VirtualTerminal {
     }
 }
 
-#[cfg(test)]
 impl TermSink for VirtualTerminal {
     fn exec(&mut self, op: &TermOp) -> Result<()> {
+        #[cfg(test)]
         self.last_ops.push(op.clone());
         match op {
             TermOp::HideCursor => self.cursor_hidden = true,
             TermOp::ShowCursor => self.cursor_hidden = false,
             TermOp::MoveUp(rows) => self.cursor.1 = self.cursor.1.saturating_sub(*rows),
             TermOp::MoveToColumn(column) => self.cursor.0 = (*column).min(self.width - 1),
+            TermOp::Newline => self.newline(),
             TermOp::ClearFromCursorDown => {
                 for cell in &mut self.screen[self.cursor.1 as usize][self.cursor.0 as usize..] {
                     *cell = ' ';
@@ -423,14 +519,53 @@ impl TermSink for VirtualTerminal {
     }
 }
 
+/// Production `Backend` adapter so the new pipeline's driver can target the
+/// same `VirtualTerminal` model the legacy renderer drives through `TermSink`.
+/// Each semantic `TerminalCommand` translates to the matching `TermOp`; line
+/// content reaches the model as a plain `Write`.
+impl Backend for VirtualTerminal {
+    type Error = std::io::Error;
+
+    fn command(&mut self, command: TerminalCommand) -> std::result::Result<(), Self::Error> {
+        let op = match command {
+            TerminalCommand::HideCursor => TermOp::HideCursor,
+            TerminalCommand::ShowCursor => TermOp::ShowCursor,
+            TerminalCommand::MoveUp(rows) => TermOp::MoveUp(rows),
+            TerminalCommand::MoveToColumn(column) => TermOp::MoveToColumn(column),
+            TerminalCommand::NewLine => TermOp::Newline,
+            TerminalCommand::Clear(ClearMode::FromCursorDown) => TermOp::ClearFromCursorDown,
+            TerminalCommand::Clear(ClearMode::CurrentLine) => TermOp::ClearLine,
+        };
+        self.exec(&op)
+    }
+
+    fn write(&mut self, line: &RenderLine) -> std::result::Result<(), Self::Error> {
+        self.exec(&TermOp::Write(encode_line(line)))
+    }
+
+    fn flush(&mut self) -> std::result::Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{TermOp, TermSink, VirtualTerminal, repaint};
-    use crate::ui::view::{Frame, Line, Region};
+    use crate::ui::render::{Region, RenderLine};
+    use crate::ui::view::Frame;
+
+    /// Test helper: a `RenderLine` with a plain single text span and optional
+    /// cement id (mirrors the legacy `Line::new` the old tests used).
+    fn line(region: Region, text: &str, cement_id: Option<u64>) -> RenderLine {
+        RenderLine {
+            cement_id,
+            ..RenderLine::new(region, text)
+        }
+    }
 
     #[test]
     fn only_unemitted_cement_is_written_once() {
-        let cement = |id: u64, text: &str| Line::new(Region::Cement, text.to_string(), Some(id));
+        let cement = |id: u64, text: &str| line(Region::Cement, text, Some(id));
         let previous = Frame {
             lines: vec![cement(1, "old")],
             live_height: 0,
@@ -457,7 +592,7 @@ mod tests {
     #[test]
     fn repaint_writes_live_region_and_advances_emitted_watermark() {
         let next = Frame {
-            lines: vec![Line::new(Region::Cement, "cemented".to_string(), Some(5))],
+            lines: vec![line(Region::Cement, "cemented", Some(5))],
             live_height: 0,
             ..Frame::default()
         };
@@ -476,11 +611,11 @@ mod tests {
         let caret = crate::ui::view::Caret { rows_up: 2, col: 6 };
         let previous = Frame {
             lines: vec![
-                Line::new(Region::Live, "r".into(), None),
-                Line::new(Region::Live, "inputtop".into(), None),
-                Line::new(Region::InputChrome, "┤".into(), None),
-                Line::new(Region::InputContent, "│ > ".into(), None),
-                Line::new(Region::Status, "s".into(), None),
+                line(Region::Live, "r", None),
+                line(Region::Live, "inputtop", None),
+                line(Region::InputChrome, "┤", None),
+                line(Region::InputContent, "│ > ", None),
+                line(Region::Status, "s", None),
             ],
             live_height: 5,
             caret: Some(caret),
@@ -488,9 +623,9 @@ mod tests {
         };
         let next = Frame {
             lines: vec![
-                Line::new(Region::Status, "s2".into(), None),
-                Line::new(Region::InputChrome, "┤".into(), None),
-                Line::new(Region::InputContent, "│ > a".into(), None),
+                line(Region::Status, "s2", None),
+                line(Region::InputChrome, "┤", None),
+                line(Region::InputContent, "│ > a", None),
             ],
             live_height: 3,
             ..Frame::default()
@@ -523,10 +658,7 @@ mod tests {
         texts: Vec<(&str, Region)>,
     ) -> Frame {
         Frame {
-            lines: texts
-                .into_iter()
-                .map(|(t, r)| Line::new(r, t.to_string(), None))
-                .collect(),
+            lines: texts.into_iter().map(|(t, r)| line(r, t, None)).collect(),
             live_height: live as usize,
             caret: Some(crate::ui::view::Caret {
                 rows_up: caret_rows_up,
@@ -704,5 +836,51 @@ mod tests {
             terminal.visible_lines(),
             vec!["two       ".to_string(), "three     ".to_string()]
         );
+    }
+
+    #[test]
+    fn newline_advances_to_next_line_start() {
+        let mut terminal = VirtualTerminal::new(10, 4);
+        terminal.exec(&TermOp::Write("abc".to_string())).unwrap();
+        terminal.exec(&TermOp::Newline).unwrap();
+        // Column resets to zero and the row advances exactly once.
+        assert_eq!(terminal.cursor(), (0, 1));
+        assert_eq!(terminal.visible_lines()[0], "abc       ");
+    }
+
+    #[test]
+    fn newline_at_bottom_scrolls_into_scrollback() {
+        let mut terminal = VirtualTerminal::new(10, 2);
+        terminal
+            .exec(&TermOp::Write("one\r\ntwo".to_string()))
+            .unwrap();
+        assert_eq!(terminal.cursor(), (3, 1));
+        terminal.exec(&TermOp::Newline).unwrap();
+        // The top row folds into scrollback and the cursor rests on the last
+        // visible row, exactly like a trailing `\r\n` write would.
+        assert_eq!(terminal.scrollback_lines(), vec!["one       ".to_string()]);
+        assert_eq!(terminal.visible_lines()[0], "two       ");
+        assert_eq!(terminal.cursor(), (0, 1));
+    }
+
+    #[test]
+    fn backend_adapter_newline_matches_crlf_write() {
+        use crate::ui::backend::{Backend, TerminalCommand};
+        use crate::ui::render::Region;
+        use crate::ui::render::RenderLine;
+        let mut reference = VirtualTerminal::new(10, 4);
+        let mut driven = VirtualTerminal::new(10, 4);
+
+        // Reference: the legacy CRLF write.
+        reference
+            .exec(&TermOp::Write("l1\r\nl2".to_string()))
+            .unwrap();
+        // Driven: write + NewLine + write through the Backend adapter.
+        driven.write(&RenderLine::new(Region::Live, "l1")).unwrap();
+        driven.command(TerminalCommand::NewLine).unwrap();
+        driven.write(&RenderLine::new(Region::Live, "l2")).unwrap();
+
+        assert_eq!(reference.visible_lines(), driven.visible_lines());
+        assert_eq!(reference.cursor(), driven.cursor());
     }
 }

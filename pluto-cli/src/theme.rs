@@ -1,7 +1,7 @@
 use crate::config::ThemeConfig;
 use crossterm::style::Color;
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
     pub user: Color,
     pub assistant: Color,

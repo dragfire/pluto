@@ -138,51 +138,17 @@ pub(crate) struct CementedItem {
     pub(crate) content: LiveContent,
 }
 
-/// A slash command the palette can offer and execute (docs/UI_SLASH_PALETTE_PLAN.md).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SlashCommand {
-    /// Canonical command text, e.g. `"theme dark"`. The palette matches a
-    /// typed `/prefix` against the leading segment of this name.
-    pub name: &'static str,
-    /// One-line description rendered as the palette row's trailing column.
-    pub summary: &'static str,
-    /// The effect executing this command produces. Stored on the entry so the
-    /// registry is a single source of truth — a command can never be added
-    /// without its effect.
-    pub effect: CommandEffect,
-}
-
-/// The slash-command registry, in display order. v1: theme + layout.
-pub const SLASH_COMMANDS: &[SlashCommand] = &[
-    SlashCommand {
-        name: "theme dark",
-        summary: "switch to the dark theme (kanagawa)",
-        effect: CommandEffect::SetTheme("dark"),
-    },
-    SlashCommand {
-        name: "theme light",
-        summary: "switch to the light theme (lotus)",
-        effect: CommandEffect::SetTheme("light"),
-    },
-    SlashCommand {
-        name: "layout zen",
-        summary: "distraction-free mode",
-        effect: CommandEffect::SetLayout(UiLayout::Zen),
-    },
-    SlashCommand {
-        name: "layout transcript",
-        summary: "full terminal chrome",
-        effect: CommandEffect::SetLayout(UiLayout::Transcript),
-    },
-];
-
-/// The outcome of executing a slash command. `SetTheme("dark")` is resolved to
-/// a `Theme` by `Theme::by_name` in main.rs; `SetLayout` is applied by
-/// `Screen::apply_effect`.
+/// The outcome of executing a slash command. `SetTheme("The Dark")` is resolved
+/// to a `Theme` by `Theme::by_name` in the controller; `SetLayout` is applied by
+/// `Screen::apply_effect`. `Expand(None)` expands the most recent truncated
+/// tool; `Expand(Some(n))` expands the n-th (1-based). `Quit` tells the
+/// controller to leave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandEffect {
     SetTheme(&'static str),
     SetLayout(UiLayout),
+    Expand(Option<usize>),
+    Quit,
 }
 
 /// Cursor state for the open slash-command palette.
@@ -254,6 +220,26 @@ impl Screen {
         self.refresh_palette();
     }
 
+    /// Replace the whole input buffer and reconcile the palette state. Central
+    /// entry point for completing a command or injecting text (paste/controller).
+    pub fn set_input(&mut self, input: impl Into<String>) {
+        self.input = input.into();
+        self.refresh_palette();
+    }
+
+    /// The raw input buffer.
+    pub fn input_chars(&self) -> &str {
+        &self.input
+    }
+
+    /// Clear the input and close any open palette (used after executing or
+    /// completing a slash command). Keeps the "palette open iff input starts
+    /// with `/`" invariant.
+    pub fn clear_input_and_dismiss(&mut self) {
+        self.input.clear();
+        self.palette = None;
+    }
+
     /// Open palette state. Returns `None` when the palette is closed.
     pub fn palette(&self) -> Option<PaletteState> {
         self.palette
@@ -264,12 +250,12 @@ impl Screen {
     /// row). Palette is open iff `input` starts with `/`; the typed prefix is
     /// `input[1..]` with leading whitespace trimmed, matched as a prefix of the
     /// whole candidate name (`/theme d` matches `theme dark`).
-    pub fn palette_candidates(&self) -> Vec<&'static SlashCommand> {
+    pub fn palette_candidates(&self) -> Vec<&'static crate::ui::command::CommandSpec> {
         if !self.input.starts_with('/') {
             return Vec::new();
         }
         let prefix = self.input[1..].trim_start();
-        SLASH_COMMANDS
+        crate::ui::command::COMMAND_REGISTRY
             .iter()
             .filter(|command| command.name.starts_with(prefix))
             .collect()
@@ -308,45 +294,21 @@ impl Screen {
 
     /// The currently selected command, if the palette is open and the selection
     /// indexes a candidate.
-    pub fn palette_selected_command(&self) -> Option<&'static SlashCommand> {
+    pub fn palette_selected_command(&self) -> Option<&'static crate::ui::command::CommandSpec> {
         let palette = self.palette?;
         self.palette_candidates().get(palette.selected).copied()
     }
 
-    /// Resolve what `Enter` should execute: a palette selection wins over a raw
-    /// slash command in the input; otherwise the input is parsed as an exact
-    /// command name. `None` (normal prompt) for non-command input, an open
-    /// palette with no matches, or typed text that never became a `/-prefixed
-    /// command — so a bare "theme dark" question to the LLM is never swallowed.
-    pub fn execute_selected_or_input(&self) -> Option<CommandEffect> {
-        if self.palette.is_some()
-            && let Some(command) = self.palette_selected_command()
-        {
-            return Some(command.effect);
-        }
-        if self.input.starts_with('/') {
-            let name = self.input[1..].trim();
-            if let Some(command) = SLASH_COMMANDS.iter().find(|c| c.name == name) {
-                return Some(command.effect);
-            }
-        }
-        None
-    }
-
-    /// Apply a command effect the screen owns (`SetLayout`). `SetTheme` is not
-    /// applied here — the screen doesn't own the theme. Returns whether the
-    /// layout actually changed.
+    /// Apply a command effect the screen owns (`SetLayout`). `SetTheme`, expand,
+    /// and quit are not owned here — the controller/registry handles them.
+    /// Returns whether the layout actually changed.
     pub fn apply_effect(&mut self, effect: &CommandEffect) -> bool {
         match effect {
-            CommandEffect::SetLayout(layout) => {
-                if self.layout != *layout {
-                    self.layout = *layout;
-                    true
-                } else {
-                    false
-                }
+            CommandEffect::SetLayout(layout) if self.layout != *layout => {
+                self.layout = *layout;
+                true
             }
-            CommandEffect::SetTheme(_) => false,
+            _ => false, // theme, expand, and quit are not owned by the screen
         }
     }
 
@@ -596,9 +558,9 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::{
-        CementedItem, CommandEffect, LiveContent, MAX_TOOL_BODY_LINES, Mode, SLASH_COMMANDS,
-        Screen, UiLayout,
+        CementedItem, CommandEffect, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout,
     };
+    use crate::ui::command::COMMAND_REGISTRY;
     use pluto_engine::agent::{AgentEvent, ToolStatus};
 
     #[test]
@@ -707,7 +669,7 @@ mod tests {
         screen.push_char('/');
         assert!(screen.palette().is_some());
         // Bare `/` lists every registry command (discoverability).
-        assert_eq!(screen.palette_candidates().len(), SLASH_COMMANDS.len());
+        assert_eq!(screen.palette_candidates().len(), COMMAND_REGISTRY.len());
         screen.pop_char();
         assert_eq!(screen.palette(), None);
     }
@@ -783,50 +745,6 @@ mod tests {
         assert!(screen.palette().is_some());
         screen.submit_input();
         assert_eq!(screen.palette(), None);
-    }
-
-    #[test]
-    fn execute_prefers_palette_selection_over_raw_text() {
-        let mut screen = Screen::new();
-        push_all(&mut screen, "/layout ");
-        assert_eq!(screen.palette_candidates().len(), 2);
-        screen.palette_down(); // select "layout transcript"
-        // Raw text "/layout " would not exactly match a command; the selection
-        // decides.
-        assert_eq!(
-            screen.execute_selected_or_input(),
-            Some(CommandEffect::SetLayout(UiLayout::Transcript))
-        );
-    }
-
-    #[test]
-    fn execute_parses_raw_command_when_palette_closed() {
-        let mut screen = Screen::new();
-        // Direct assignment (e.g. after Tab completion) bypasses refresh, so
-        // the palette is closed while the input is still a full command.
-        screen.input = "/layout zen".to_string();
-        assert_eq!(screen.palette(), None);
-        assert_eq!(
-            screen.execute_selected_or_input(),
-            Some(CommandEffect::SetLayout(UiLayout::Zen))
-        );
-    }
-
-    #[test]
-    fn execute_non_command_input_is_none() {
-        let mut screen = Screen::new();
-        screen.input = "ls".to_string();
-        assert_eq!(screen.execute_selected_or_input(), None);
-    }
-
-    #[test]
-    fn execute_does_not_swallow_command_words_without_slash() {
-        let mut screen = Screen::new();
-        // A user asking the LLM about "theme dark" (no `/`) must NOT be
-        // consumed as a command.
-        screen.input = "theme dark".to_string();
-        assert_eq!(screen.palette(), None);
-        assert_eq!(screen.execute_selected_or_input(), None);
     }
 
     #[test]

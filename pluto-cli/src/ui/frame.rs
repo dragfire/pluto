@@ -1,0 +1,219 @@
+//! Pure frame compilation + stateful scrollback planning (UI_FRAMEWORK_PLAN.md,
+//! Phase 9).
+//!
+//! The two concerns are split deliberately:
+//!
+//! ```text
+//! Screen
+//!   │
+//!   ▼
+//! FrameCompiler   pure, deterministic — the complete logical UI frame
+//!   │
+//!   ▼
+//! RenderFrame     carries region/cement info + a relative cursor target
+//!   │
+//!   ▼
+//! ScrollbackPlanner   stateful watermark — which cement rows emit once
+//!   │
+//!   ▼
+//! ScrollbackPlan{ append, live_tail }   → a backend/diff renders it
+//! ```
+//!
+//! Frame compilation carries no state, so it is independently characterizable.
+//! The watermark (append-once cement) lives in exactly one explicit place,
+//! `EmissionState`, and the planner can later be swapped for an alternate-screen
+//! policy without touching the compiler.
+
+use termimad::MadSkin;
+
+use crate::theme::Theme;
+use crate::ui::geometry::Size;
+use crate::ui::model::Screen;
+use crate::ui::render::{CursorTarget, RenderFrame, ScrollbackPlan};
+use crate::ui::view;
+
+/// Turns a `Screen` + terminal `Size` into a complete, structured `RenderFrame`.
+///
+/// Rendering configuration (`MadSkin` for markdown, `Theme` for colors) is an
+/// explicit owned dependency, never implicit/global, which keeps output
+/// deterministic and testable.
+pub struct FrameCompiler {
+    skin: MadSkin,
+    theme: Theme,
+}
+
+impl FrameCompiler {
+    pub fn new(skin: MadSkin, theme: Theme) -> Self {
+        Self { skin, theme }
+    }
+
+    /// Swap the runtime theme (e.g. `UiEffect::SetTheme`) without rebuilding the
+    /// markdown skin. Returns the old theme for callers that track it.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
+    /// Lay out `screen` into a structured `RenderFrame`. Pure: the same inputs
+    /// always yield the same frame; no watermark or cursor state is owned here.
+    ///
+    /// NOTE: framing currently reuses the (single) `view::layout` and carries
+    /// its structured `RenderLine`s directly into the `RenderFrame`. The dual
+    /// harness therefore proves new-terminal-pipeline equivalence on a shared
+    /// layout, not layout independence — but the legacy `term::repaint` and the
+    /// new `FrameCompiler` now consume the exact same structured lines, so
+    /// there is no longer a diverging ANSI-strip in the compile step.
+    pub fn compile(&self, screen: &Screen, size: Size) -> RenderFrame {
+        let frame = view::layout(screen, size.width, size.height, &self.skin, &self.theme);
+        let lines = frame.lines;
+        let cursor = frame.caret.map(|caret| CursorTarget {
+            rows_up: caret.rows_up,
+            column: caret.col,
+        });
+        RenderFrame { lines, cursor }
+    }
+}
+
+/// Watermark tracking which cement rows have been emitted into scrollback.
+/// Monotonic: `emitted_cement` only ever advances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EmissionState {
+    pub emitted_cement: u64,
+}
+
+/// Splits a compiled frame into rows that are appended once into scrollback
+/// (`append`) vs. the redrawn live tail (`live_tail`). Stateful only in the
+/// watermark; never inspects frame <-> frame diffs.
+pub fn plan_scrollback(frame: &RenderFrame, state: &mut EmissionState) -> ScrollbackPlan {
+    let mut plan = ScrollbackPlan::default();
+    let mut new_max = state.emitted_cement;
+    for line in &frame.lines {
+        match line.region {
+            crate::ui::render::Region::Cement => {
+                let id = line.cement_id.unwrap_or(0);
+                new_max = new_max.max(id);
+                // Only unwritten cement appends; already-emitted rows were
+                // printed once into scrollback during an earlier frame and must
+                // not re-append (mirrors legacy `repaint_full`'s skip-if-emitted).
+                if id > state.emitted_cement {
+                    plan.append.push(line.clone());
+                }
+            }
+            _ => plan.live_tail.push(line.clone()),
+        }
+    }
+    state.emitted_cement = new_max;
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EmissionState, FrameCompiler, plan_scrollback};
+    use termimad::MadSkin;
+
+    use crate::theme::Theme;
+    use crate::ui::geometry::Size;
+    use crate::ui::model::{CementedItem, LiveContent, Screen};
+    use crate::ui::render::Region;
+
+    fn compiler() -> FrameCompiler {
+        FrameCompiler::new(MadSkin::default(), Theme::dark())
+    }
+
+    /// A screen with two cemented items and some typed input.
+    fn screen() -> Screen {
+        let mut screen = Screen::new();
+        screen.cemented.push(CementedItem {
+            id: 1,
+            content: LiveContent::Echo("hello".to_string()),
+        });
+        screen.cemented.push(CementedItem {
+            id: 2,
+            content: LiveContent::Echo("world".to_string()),
+        });
+        screen.input = "hi".to_string();
+        screen
+    }
+
+    #[test]
+    fn compiler_preserves_regions_and_cement_ids() {
+        let frame = compiler().compile(&screen(), Size::new(80, 24));
+        // Both cemented echoes survive with their ids, tagged Cement.
+        let cement: Vec<(u64, String)> = frame
+            .lines
+            .iter()
+            .filter(|l| l.region == Region::Cement)
+            .map(|l| (l.cement_id.unwrap_or(0), l.spans[0].text().to_string()))
+            .collect();
+        assert_eq!(cement.len(), 3);
+        assert!(cement.iter().any(|(id, t)| *id == 1 && t.contains("hello")));
+        assert!(cement.iter().any(|(id, t)| *id == 2 && t.contains("world")));
+        // Input content is live, carries the typed text.
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|l| { l.region == Region::InputContent && l.spans[0].text().contains("hi") })
+        );
+    }
+
+    #[test]
+    fn compiler_derives_relative_cursor_target() {
+        let frame = compiler().compile(&screen(), Size::new(80, 24));
+        let caret = frame.cursor.expect("cursor should be present on input");
+        // Column = prompt prefix + typed width; strictly positive and within view.
+        assert!(caret.column > 0);
+        assert!((caret.column as usize) < 80);
+    }
+
+    #[test]
+    fn compiler_recompiles_identically_for_the_same_input() {
+        let screen = screen();
+        let a = compiler().compile(&screen, Size::new(80, 24));
+        let b = compiler().compile(&screen, Size::new(80, 24));
+        assert_eq!(a, b, "compile must be pure");
+    }
+
+    #[test]
+    fn planner_emits_each_cement_once_then_idles() {
+        let mut state = EmissionState::default();
+        // First frame: both items new.
+        let plan1 = plan_scrollback(
+            &compiler().compile(&screen(), Size::new(80, 24)),
+            &mut state,
+        );
+        assert_eq!(plan1.append.len(), 3, "all new cement appends once");
+        assert_eq!(state.emitted_cement, 2, "watermark advances fully");
+        assert!(!plan1.live_tail.is_empty(), "live tail always redrawn");
+
+        // Same screen again: nothing new → nothing appends, but live_tail stays.
+        let plan2 = plan_scrollback(
+            &compiler().compile(&screen(), Size::new(80, 24)),
+            &mut state,
+        );
+        assert!(
+            plan2.append.is_empty(),
+            "already-emitted cement must not re-append"
+        );
+        assert_ne!(plan2.live_tail.len(), 0);
+    }
+
+    #[test]
+    fn planner_watermark_is_monotonic() {
+        let mut state = EmissionState::default();
+        let mut prev_id = 0u64;
+        for i in 0..3u64 {
+            let mut screen = Screen::new();
+            screen.cemented.push(CementedItem {
+                id: i,
+                content: LiveContent::Echo(format!("echo{i}")),
+            });
+            plan_scrollback(&compiler().compile(&screen, Size::new(80, 24)), &mut state);
+            assert!(
+                state.emitted_cement >= prev_id,
+                "watermark must never regress"
+            );
+            assert_eq!(state.emitted_cement, i);
+            prev_id = state.emitted_cement;
+        }
+    }
+}

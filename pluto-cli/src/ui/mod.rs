@@ -1,14 +1,26 @@
+pub mod backend;
+pub mod command;
+pub mod components;
+pub mod contract;
+#[cfg(test)]
+pub mod dual;
+pub mod frame;
+pub mod geometry;
 pub mod model;
+pub mod render;
+pub mod shadow;
+pub mod state;
 pub mod term;
 #[cfg(test)]
 pub mod test_utils;
 pub mod view;
+pub mod widget;
 
 use std::io::Result;
 
-use term::{StdoutSink, TermSink, repaint};
+use term::{TermSink, repaint};
 use termimad::MadSkin;
-use view::{Frame, layout};
+use view::Frame;
 
 use crate::theme::Theme;
 
@@ -19,12 +31,6 @@ pub struct Renderer<S: TermSink> {
     previous: Frame,
     /// Watermark of the last cement row already emitted into scrollback.
     emitted_cement: u64,
-}
-
-impl Renderer<StdoutSink> {
-    pub fn new(theme: Theme) -> Self {
-        Self::with_sink(StdoutSink::new(), theme)
-    }
 }
 
 impl<S: TermSink> Renderer<S> {
@@ -38,19 +44,20 @@ impl<S: TermSink> Renderer<S> {
         }
     }
 
-    #[cfg(test)]
-    pub fn into_sink(self) -> S {
-        self.sink
-    }
-
-    #[cfg(test)]
+    /// The underlying sink. Runtime shadow mode reaches the shadow terminal
+    /// through `TeeSink::shadow`.
     pub fn sink(&self) -> &S {
         &self.sink
     }
 
-    #[cfg(test)]
+    /// Mutable access to the underlying sink (runtime resize of the shadow).
     pub fn sink_mut(&mut self) -> &mut S {
         &mut self.sink
+    }
+
+    #[cfg(test)]
+    pub fn into_sink(self) -> S {
+        self.sink
     }
 
     /// Test-only getter for the cement watermark (Step 2 water-mark
@@ -72,18 +79,28 @@ impl<S: TermSink> Renderer<S> {
         self.theme = theme;
     }
 
-    pub fn draw(
-        &mut self,
-        screen: &mut model::Screen,
-        width: u16,
-        terminal_height: u16,
-    ) -> Result<()> {
-        let mut next = layout(screen, width, terminal_height, &self.skin, &self.theme);
-        if next.cement_live {
-            screen.cement_live();
-            next = layout(screen, width, terminal_height, &self.skin, &self.theme);
-        }
+    /// The active `MadSkin` — layout/normalization style context. Read by the
+    /// controller when `UiState` normalizes the model before emission.
+    pub fn skin(&self) -> &MadSkin {
+        &self.skin
+    }
 
+    /// The active theme — layout/normalization style context.
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// Forget the previous frame so the next draw is a FULL redraw. Used after
+    /// a clear-and-repaint resize (both pipelines reset their previous
+    /// geometry so a reflow cannot desync the legacy surgical renderer).
+    pub fn reset_previous(&mut self) {
+        self.previous = Frame::default();
+    }
+
+    /// Emit a frame produced by `normalize` (or a prior draw) to the sink,
+    /// advancing the cement watermark and previous-frame state. No screen
+    /// mutation happens here — rendering is side-effect-free on the model.
+    pub fn draw_frame(&mut self, next: Frame, terminal_height: u16) -> Result<()> {
         let (ops, emitted_cement) =
             repaint(&self.previous, &next, self.emitted_cement, terminal_height);
         for op in &ops {
@@ -93,6 +110,18 @@ impl<S: TermSink> Renderer<S> {
         self.previous = next;
         self.emitted_cement = emitted_cement;
         Ok(())
+    }
+
+    /// Convenience legacy pipeline for tests: normalize + emit in one call.
+    #[cfg(test)]
+    pub fn draw(
+        &mut self,
+        screen: &mut model::Screen,
+        width: u16,
+        terminal_height: u16,
+    ) -> Result<()> {
+        let next = view::normalize(screen, &self.skin, &self.theme, width, terminal_height);
+        self.draw_frame(next, terminal_height)
     }
 }
 
@@ -272,7 +301,7 @@ mod repaint_proptests {
                 // line CONTENT width — that is where unwrapped-content bugs
                 // live (e.g. the spinner fix in 5d45747).
                 for line in frame.lines.iter() {
-                    let content = view::strip_ansi(&line.text);
+                    let content = line.plain_text();
                     let w = UnicodeWidthStr::width(content.as_str());
                     assert!(
                         w <= width_usize,
@@ -289,7 +318,7 @@ mod repaint_proptests {
                     .lines
                     .iter()
                     .filter(|l| l.region != Region::Cement)
-                    .map(|l| view::strip_ansi(&l.text))
+                    .map(|l| l.plain_text())
                     .map(|s| crate::ui::test_utils::norm(&s))
                     .collect();
                 let visible_norm: Vec<String> = renderer
@@ -315,7 +344,7 @@ mod repaint_proptests {
                         .lines
                         .iter()
                         .rfind(|l| l.region == Region::InputContent)
-                        .map(|l| view::strip_ansi(&l.text))
+                        .map(|l| l.plain_text())
                         .map(|s| crate::ui::test_utils::norm(&s))
                         .unwrap_or_default();
                     let input_visible = !content.is_empty()

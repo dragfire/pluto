@@ -1,0 +1,346 @@
+//! The UI reducer and its encapsulated state (UI_FRAMEWORK_PLAN.md, Phase 2).
+//!
+//! `UiState` owns the mutable UI model with private fields and implements the
+//! `Reducer` contract: it maps `UiEvent`s (keys, agent events, ticks, bridge
+//! commands) onto the model and returns the `UiEffect`s the controller must
+//! perform. State mutations live here and nowhere else; rendering reads the
+//! model, it never mutates it.
+
+use termimad::MadSkin;
+
+use pluto_engine::agent::AgentEvent;
+
+use crate::theme::Theme;
+use crate::ui::components::Behavior;
+use crate::ui::components::input::InputBehavior;
+use crate::ui::components::palette::PaletteBehavior;
+use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent};
+use crate::ui::model::{Screen, UiLayout};
+use crate::ui::view;
+
+/// The owned UI state and reducer.
+pub struct UiState {
+    // Encapsulated: rendering reads via `screen()`, tests via `screen_mut()`,
+    // and the reducer mutates through intent methods.
+    model: Screen,
+    /// Last known terminal size (relayed from UI events for the renderer).
+    size: (u16, u16),
+}
+
+impl UiState {
+    /// A fresh state with the product defaults.
+    pub fn new() -> Self {
+        Self {
+            model: Screen::new(),
+            size: (80, 24),
+        }
+    }
+
+    /// Read access for the renderer / compositor.
+    pub fn screen(&self) -> &Screen {
+        &self.model
+    }
+
+    /// Read-write access for tests. NOT for production: the render path
+    /// normalizes through `render_frame` and config bootstrap routes through
+    /// `apply_config`, so no production caller mutates the model directly.
+    #[cfg(test)]
+    pub fn screen_mut(&mut self) -> &mut Screen {
+        &mut self.model
+    }
+
+    /// Apply persisted mode/layout preferences onto a fresh model, falling back
+    /// to the screen defaults for unknown/blank values. The reducer equivalent
+    /// of config bootstrap: the only production path that writes the mode/layout
+    /// outside a reducer transition.
+    pub fn apply_config(&mut self, mode: Option<crate::ui::model::Mode>, layout: Option<UiLayout>) {
+        if let Some(mode) = mode {
+            self.model.mode = mode;
+        }
+        if let Some(layout) = layout {
+            self.model.layout = layout;
+        }
+    }
+
+    /// Normalize the model into a render-ready frame, applying the
+    /// `cement_live` overflow transition ONCE. The single render-time mutation
+    /// on the model: callers hand the result to the renderer for pure
+    /// emission. Takes the renderer's style context (`skin`/`theme`) so the
+    /// model stays the owner of the mutation.
+    pub fn render_frame(
+        &mut self,
+        skin: &MadSkin,
+        theme: &Theme,
+        width: u16,
+        height: u16,
+    ) -> view::Frame {
+        view::normalize(&mut self.model, skin, theme, width, height)
+    }
+
+    /// The last-reported terminal size.
+    pub fn size(&self) -> (u16, u16) {
+        self.size
+    }
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Reducer for UiState {
+    type Event = UiEvent;
+    type Effect = UiEffect;
+
+    fn reduce(&mut self, event: Self::Event) -> Vec<Self::Effect> {
+        match event {
+            UiEvent::Key(key) => self.reduce_key(key),
+            UiEvent::Paste(text) => self.reduce_paste(text),
+            UiEvent::Resize { width, height } => {
+                self.size = (width, height);
+                Vec::new()
+            }
+            UiEvent::Tick => {
+                if self.model.is_busy() {
+                    self.model.tick();
+                }
+                Vec::new()
+            }
+            UiEvent::Agent(agent) => reduce_agent(&mut self.model, agent),
+            UiEvent::Command(command) => self.reduce_command(command),
+        }
+    }
+}
+
+impl UiState {
+    /// Dispatch a key event. Controller-level shortcuts (ctrl+c/t/l/o) run
+    /// directly; everything else falls through to the region behaviors, which
+    /// perform their own pure transitions over the model. Each behavior returns
+    /// the effects its transition implies; they are concatenated in dispatch
+    /// order (input first, then palette).
+    fn reduce_key(&mut self, key: Key) -> Effects {
+        match key {
+            Key::Ctrl('c') => {
+                if self.model.is_busy() {
+                    self.model.cancel();
+                    vec![UiEffect::CancelAgent]
+                } else {
+                    vec![UiEffect::Quit]
+                }
+            }
+            Key::Ctrl('t') => {
+                self.model.toggle_mode();
+                vec![UiEffect::PersistPreferences]
+            }
+            Key::Ctrl('l') => {
+                self.model.cycle_layout();
+                vec![UiEffect::PersistPreferences]
+            }
+            Key::Ctrl('o') => {
+                self.model.expand_latest_tool();
+                Vec::new()
+            }
+            key => {
+                let mut effects = Vec::new();
+                effects.extend(InputBehavior.handle(key, &mut self.model));
+                effects.extend(PaletteBehavior.handle(key, &mut self.model));
+                effects
+            }
+        }
+    }
+
+    fn reduce_paste(&mut self, text: String) -> Effects {
+        self.model
+            .set_input(format!("{}{text}", self.model.input_chars()));
+        Vec::new()
+    }
+
+    fn reduce_command(&mut self, command: UiCommand) -> Effects {
+        match command {
+            UiCommand::Prompt { text, .. } => {
+                self.model.set_input(text.clone());
+                // Same effects as the direct submit path so the controller can
+                // centralize `runner.prompt` + DB persist; the executor consults
+                // `PromptDispatch` to avoid double-submitting when the driver
+                // (mock) already called `runner.prompt`.
+                match self.model.submit_input() {
+                    Some(_) => vec![UiEffect::SubmitPrompt(text)],
+                    None => Vec::new(),
+                }
+            }
+            UiCommand::Cancel => {
+                // The driver already cancelled the runner (mock pre-cancels);
+                // the UI only reconciles its model — no `CancelAgent` effect, or
+                // the executor would double-cancel.
+                self.model.cancel();
+                Vec::new()
+            }
+            UiCommand::Quit => vec![UiEffect::Quit],
+        }
+    }
+}
+
+fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
+    model.on_event(event);
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UiState;
+    use crate::ui::contract::{Key, PromptDispatch, Reducer, UiCommand, UiEffect, UiEvent};
+    use pluto_engine::agent::{AgentEvent, ToolStatus};
+
+    #[test]
+    fn submit_returns_submit_prompt_effect() {
+        let mut state = UiState::new();
+        state.screen_mut().set_input("hello");
+        let effects = state.reduce(UiEvent::Key(Key::Enter));
+        assert_eq!(effects, vec![UiEffect::SubmitPrompt("hello".to_string())]);
+        assert_eq!(state.screen().input_chars(), ""); // submit clears the buffer
+        assert!(state.screen().is_busy());
+    }
+
+    #[test]
+    fn ctrl_c_cancels_when_busy() {
+        let mut state = UiState::new();
+        state.screen_mut().set_input("x");
+        state.screen_mut().submit_input(); // busy
+        let effects = state.reduce(UiEvent::Key(Key::Ctrl('c')));
+        assert_eq!(effects, vec![UiEffect::CancelAgent]);
+        assert!(!state.screen().is_busy());
+    }
+
+    #[test]
+    fn ctrl_c_quits_when_idle() {
+        let mut state = UiState::new();
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Ctrl('c'))),
+            vec![UiEffect::Quit]
+        );
+    }
+
+    #[test]
+    fn theme_command_emits_set_theme_effect() {
+        let mut state = UiState::new();
+        for c in "/theme light".chars() {
+            state.screen_mut().push_char(c);
+        }
+        let effects = state.reduce(UiEvent::Key(Key::Enter));
+        assert_eq!(effects.len(), 2);
+        assert!(matches!(&effects[0], UiEffect::SetTheme { .. }));
+        assert!(matches!(&effects[1], UiEffect::PersistPreferences));
+    }
+
+    #[test]
+    fn agent_events_drive_the_model() {
+        let mut state = UiState::new();
+        state.reduce(UiEvent::Agent(AgentEvent::ToolStarted {
+            id: "t1".to_string(),
+            name: "bash".to_string(),
+            args: "ls".to_string(),
+        }));
+        state.reduce(UiEvent::Agent(AgentEvent::ToolResult {
+            id: "t1".to_string(),
+            name: "bash".to_string(),
+            output: "x".to_string(),
+            status: ToolStatus::Ok,
+        }));
+        assert!(state.screen().is_busy());
+    }
+
+    #[test]
+    fn resize_relays_size() {
+        let mut state = UiState::new();
+        state.reduce(UiEvent::Resize {
+            width: 100,
+            height: 30,
+        });
+        assert_eq!(state.size(), (100, 30));
+    }
+
+    #[test]
+    fn bridge_quit_returns_effect() {
+        let mut state = UiState::new();
+        assert_eq!(
+            state.reduce(UiEvent::Command(UiCommand::Quit)),
+            vec![UiEffect::Quit]
+        );
+    }
+
+    #[test]
+    fn bridge_prompt_returns_same_effects_as_direct_submit() {
+        let mut direct = UiState::new();
+        direct.screen_mut().set_input("hello");
+        let direct_effects = direct.reduce(UiEvent::Key(Key::Enter));
+
+        let mut bridged = UiState::new();
+        let bridged_effects = bridged.reduce(UiEvent::Command(UiCommand::Prompt {
+            text: "hello".to_string(),
+            dispatch: PromptDispatch::AlreadySubmitted,
+        }));
+
+        assert_eq!(bridged_effects, direct_effects);
+        assert_eq!(
+            bridged_effects,
+            vec![UiEffect::SubmitPrompt("hello".to_string())]
+        );
+        // Both paths leave identical UI state: input cleared, busy.
+        assert_eq!(bridged.screen().input_chars(), "");
+        assert!(bridged.screen().is_busy());
+        assert_eq!(
+            direct.screen().input_chars(),
+            bridged.screen().input_chars()
+        );
+        assert_eq!(direct.screen().is_busy(), bridged.screen().is_busy());
+    }
+
+    #[test]
+    fn bridge_prompt_dispatch_is_transparent_to_the_reducer() {
+        // The reducer returns the same `SubmitPrompt` regardless of dispatch;
+        // the executor consults `PromptDispatch` to avoid double-submitting.
+        for dispatch in [
+            PromptDispatch::SubmitToRunner,
+            PromptDispatch::AlreadySubmitted,
+        ] {
+            let mut state = UiState::new();
+            let effects = state.reduce(UiEvent::Command(UiCommand::Prompt {
+                text: "x".to_string(),
+                dispatch,
+            }));
+            assert_eq!(effects, vec![UiEffect::SubmitPrompt("x".to_string())]);
+            assert!(state.screen().is_busy());
+        }
+    }
+
+    #[test]
+    fn empty_bridge_prompt_emits_no_effect() {
+        // Intentional contract (documented, not a fixture gap): an EMPTY bridge
+        // prompt yields no `SubmitPrompt` effect. Because the executor only
+        // persists the DB message and calls `runner.prompt` in response to that
+        // effect, an empty prompt can never produce an empty DB message or a
+        // runner submission. The legacy bridge handler saved unconditionally;
+        // the reducer contract now guarantees no empty submission.
+        let mut state = UiState::new();
+        let effects = state.reduce(UiEvent::Command(UiCommand::Prompt {
+            text: String::new(),
+            dispatch: PromptDispatch::AlreadySubmitted,
+        }));
+        assert!(effects.is_empty());
+        assert!(!state.screen().is_busy());
+        assert_eq!(state.screen().input_chars(), "");
+    }
+
+    #[test]
+    fn bridge_cancel_mutates_model_without_cancel_effect() {
+        // The driver pre-cancels the runner; the reducer only reconciles the
+        // model, so the executor cannot double-cancel.
+        let mut state = UiState::new();
+        state.screen_mut().set_input("x");
+        state.screen_mut().submit_input();
+        let effects = state.reduce(UiEvent::Command(UiCommand::Cancel));
+        assert!(effects.is_empty());
+        assert!(!state.screen().is_busy());
+    }
+}

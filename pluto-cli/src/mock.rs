@@ -28,6 +28,7 @@ use pluto_engine::store::HistoryStore;
 use std::sync::Arc;
 
 use crate::control::UiCommand;
+use crate::ui::contract::PromptDispatch;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MockMode {
@@ -311,7 +312,14 @@ async fn play_line<H: HistoryStore>(
             if runner.prompt(text.clone()).await.is_err() {
                 return false;
             }
-            send_control(control_tx, UiCommand::Prompt(text.clone())).await
+            send_control(
+                control_tx,
+                UiCommand::Prompt {
+                    text: text.clone(),
+                    dispatch: PromptDispatch::AlreadySubmitted,
+                },
+            )
+            .await
         }
         FixtureAction::Cancel => {
             if runner.cancel().await.is_err() {
