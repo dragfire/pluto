@@ -130,7 +130,7 @@ pub const DEFAULT_CONTEXT_LIMIT: u32 = 200_000;
 /// Longer bodies are truncated at render time (see `view::render_tool`); the
 /// full output is reachable via `/expand` / `ctrl+o`, which cements a new
 /// `ToolExpanded` item. Single source of truth: `view` imports this.
-pub const MAX_TOOL_BODY_LINES: usize = 10;
+pub const MAX_TOOL_BODY_LINES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CementedItem {

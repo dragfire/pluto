@@ -15,6 +15,9 @@ pub enum TermOp {
     MoveUp(u16),
     MoveToColumn(u16),
     ClearFromCursorDown,
+    /// Clear the entire current line (used by the surgical diff repaint to
+    /// erase stale trailing text on an in-place-rewritten row).
+    ClearLine,
     Write(String),
 }
 
@@ -54,6 +57,9 @@ impl TermSink for StdoutSink {
                     terminal::Clear(terminal::ClearType::FromCursorDown)
                 )
             }
+            TermOp::ClearLine => {
+                queue!(self.out, terminal::Clear(terminal::ClearType::CurrentLine))
+            }
             TermOp::Write(text) => write!(self.out, "{text}"),
         }
     }
@@ -83,11 +89,149 @@ impl TermSink for StdoutSink {
 /// tail is redrawn every frame, so the transcript scrolls like Claude/Codex
 /// while the prompt stays pinned at the bottom. Returns the new `emitted_cement`
 /// watermark.
-pub fn repaint(prev: &Frame, next: &Frame, emitted_cement: u64) -> (Vec<TermOp>, u64) {
+pub fn repaint(
+    prev: &Frame,
+    next: &Frame,
+    emitted_cement: u64,
+    terminal_height: u16,
+) -> (Vec<TermOp>, u64) {
     use crate::ui::view::Region;
-    let mut ops = vec![TermOp::HideCursor, TermOp::MoveToColumn(0)];
+    let mut ops = vec![TermOp::HideCursor];
 
-    // Rewind: back to the first live line of the region we're about to redraw.
+    let has_new_cement = next
+        .lines
+        .iter()
+        .any(|line| line.region == Region::Cement && line.cement_id.unwrap_or(0) > emitted_cement);
+
+    // Surgical path (hot path — typing): no new cement, same live height, a
+    // known caret both frames, and the live region fits the terminal → only
+    // rows whose text changed are rewritten in place, in order, advancing
+    // row-by-row. Unchanged rows (status, chrome, palette, live content above
+    // the input) are never cleared or rewritten, which is what makes typing
+    // feel smooth on a real terminal.
+    //
+    // The in-place `\r\n`/rewrite geometry is only valid when the live region
+    // occupies `live_height` terminal rows that don't scroll mid-write; on a
+    // terminal too short to hold the footer the region overflows and every row
+    // shifts, so we fall back to the full clear+rewrite.
+    let prev_live = live_texts(prev);
+    let next_live = live_texts(next);
+    let surgical = !has_new_cement
+        && prev.live_height == next.live_height
+        && prev.live_height <= terminal_height as usize
+        && prev.caret.is_some()
+        && next.caret.is_some();
+
+    if surgical {
+        repaint_surgical(prev, next, &prev_live, &next_live, &mut ops);
+    } else {
+        repaint_full(prev, next, emitted_cement, &mut ops);
+    }
+
+    ops.push(TermOp::ShowCursor);
+
+    let emitted = next
+        .lines
+        .iter()
+        .filter_map(|line| line.cement_id)
+        .max()
+        .unwrap_or(emitted_cement);
+    (ops, emitted)
+}
+
+/// The live (non-Cement) row texts of a frame, in order, for one-to-one diffing
+/// against another frame of equal `live_height`.
+fn live_texts(frame: &Frame) -> Vec<&str> {
+    use crate::ui::view::Region;
+    frame
+        .lines
+        .iter()
+        .filter(|line| line.region != Region::Cement)
+        .map(|line| line.text.as_str())
+        .collect()
+}
+
+/// In-place surgical redraw. Steps from the top of the live region down to the
+/// bottom, rewriting only rows whose text changed (ClearLine erases stale
+/// trailing text first) and advancing with `\r\n` between rows. Rows above the
+/// current one are passed over untouched. Emits nothing when the live region is
+/// unchanged — the previous frame already left it (and the caret) in place.
+fn repaint_surgical(
+    prev: &Frame,
+    next: &Frame,
+    prev_live: &[&str],
+    next_live: &[&str],
+    ops: &mut Vec<TermOp>,
+) {
+    let first_changed = prev_live
+        .iter()
+        .zip(next_live)
+        .position(|(a, b)| a != b)
+        .unwrap_or(next_live.len());
+
+    let rewind = prev
+        .caret
+        .map(|caret| {
+            prev.live_height
+                .saturating_sub(1)
+                .saturating_sub(caret.rows_up as usize) as u16
+        })
+        .unwrap_or(0);
+    if rewind > 0 {
+        ops.push(TermOp::MoveUp(rewind));
+    }
+    ops.push(TermOp::MoveToColumn(0));
+
+    // Advance to the first changed row (unchanged rows above are passed over
+    // with `\r\n`, never rewritten), then clear+rewrite each changed row down
+    // to the bottom, advancing between rows. The total advance is exactly
+    // `len - 1` `\r\n`, so the cursor rests on the LAST live row (never past
+    // it, which would scroll the region).
+    //
+    // We always traverse all the way to the bottom (even when nothing changed)
+    // so the cursor ends on the last live row and the shared `park` below can
+    // move it up by `rows_up`. Note: a row's text can be textually identical
+    // while the caret column moves (space-padded input rows), so we can never
+    // skip the parking step just because no row changed.
+    let advance_to_first = first_changed.min(next_live.len().saturating_sub(1));
+    for _ in 0..advance_to_first {
+        ops.push(TermOp::Write("\r\n".to_string()));
+    }
+    for (index, text) in next_live.iter().enumerate().skip(first_changed) {
+        let changed = prev_live.get(index) != Some(text);
+        if changed {
+            ops.push(TermOp::ClearLine);
+            ops.push(TermOp::Write(text.to_string()));
+        }
+        if index + 1 < next_live.len() {
+            ops.push(TermOp::Write("\r\n".to_string()));
+        }
+    }
+
+    // Park the visible cursor at the input caret: after the in-place rewrite
+    // the terminal cursor rests at the end of the last live row (the bottom of
+    // the body), so moving up by `rows_up` lands it on the caret line.
+    park(next, ops);
+}
+
+/// Park the visible cursor at the input caret as a suffix to a body rewrite.
+fn park(next: &Frame, ops: &mut Vec<TermOp>) {
+    if let Some(caret) = next.caret {
+        if caret.rows_up > 0 {
+            ops.push(TermOp::MoveUp(caret.rows_up));
+        }
+        ops.push(TermOp::MoveToColumn(caret.col));
+    }
+}
+
+/// Full redraw: rewind to the top of the live region, clear everything below,
+/// then write the entire live tail plus any newly-emitted cement. Used on
+/// structural changes (new cement, live-height change, no caret, first frame).
+fn repaint_full(prev: &Frame, next: &Frame, emitted_cement: u64, ops: &mut Vec<TermOp>) {
+    use crate::ui::view::Region;
+    // Back to column 0 BEFORE rewinding, so `ClearFromCursorDown` clears each
+    // live row from its left edge (matches the original full-redraw ordering).
+    ops.push(TermOp::MoveToColumn(0));
     let rewind = match prev.caret {
         Some(caret) => prev
             .live_height
@@ -124,22 +268,9 @@ pub fn repaint(prev: &Frame, next: &Frame, emitted_cement: u64) -> (Vec<TermOp>,
         ops.push(TermOp::Write(body));
     }
 
-    // Park the visible cursor at the input caret.
-    if let Some(caret) = next.caret {
-        if caret.rows_up > 0 {
-            ops.push(TermOp::MoveUp(caret.rows_up));
-        }
-        ops.push(TermOp::MoveToColumn(caret.col));
-    }
-    ops.push(TermOp::ShowCursor);
-
-    let emitted = next
-        .lines
-        .iter()
-        .filter_map(|line| line.cement_id)
-        .max()
-        .unwrap_or(emitted_cement);
-    (ops, emitted)
+    // Park the visible cursor at the input caret (after the body write the
+    // terminal cursor rests on the bottom live line; move up by `rows_up`).
+    park(next, ops);
 }
 
 #[cfg(test)]
@@ -151,6 +282,9 @@ pub struct VirtualTerminal {
     screen: Vec<Vec<char>>,
     scrollback: Vec<Vec<char>>,
     cursor_hidden: bool,
+    /// Ops executed since the last `drain_last()` call — used by the renderer
+    /// profiling/assertion harness to inspect per-draw redraw volume.
+    last_ops: Vec<TermOp>,
 }
 
 /// Readable text of one cell row. Matches real-terminal semantics: a
@@ -182,6 +316,7 @@ impl VirtualTerminal {
             screen: vec![vec![' '; width as usize]; height as usize],
             scrollback: Vec::new(),
             cursor_hidden: false,
+            last_ops: Vec::new(),
         }
     }
 
@@ -196,6 +331,11 @@ impl VirtualTerminal {
     /// (column, row) of the virtual cursor.
     pub fn cursor(&self) -> (u16, u16) {
         self.cursor
+    }
+
+    /// Ops executed since the previous `drain_last()` call, cleared.
+    pub fn drain_last(&mut self) -> Vec<TermOp> {
+        std::mem::take(&mut self.last_ops)
     }
 
     fn newline(&mut self) {
@@ -254,6 +394,7 @@ impl VirtualTerminal {
 #[cfg(test)]
 impl TermSink for VirtualTerminal {
     fn exec(&mut self, op: &TermOp) -> Result<()> {
+        self.last_ops.push(op.clone());
         match op {
             TermOp::HideCursor => self.cursor_hidden = true,
             TermOp::ShowCursor => self.cursor_hidden = false,
@@ -266,6 +407,11 @@ impl TermSink for VirtualTerminal {
                 for row in self.screen.iter_mut().skip(self.cursor.1 as usize + 1) {
                     row.fill(' ');
                 }
+            }
+            TermOp::ClearLine => {
+                // `ClearType::CurrentLine` erases the ENTIRE row (`ESC[2K`),
+                // not just the cells from the cursor right.
+                self.screen[self.cursor.1 as usize].fill(' ');
             }
             TermOp::Write(text) => self.write_text(text),
         }
@@ -295,7 +441,7 @@ mod tests {
             live_height: 0,
             ..Frame::default()
         };
-        let (ops, emitted) = repaint(&previous, &next, 1);
+        let (ops, emitted) = repaint(&previous, &next, 1, 20);
         assert_eq!(emitted, 2);
         // New cement (id 2) is written, existing (id 1) is not re-emitted.
         assert!(
@@ -315,7 +461,7 @@ mod tests {
             live_height: 0,
             ..Frame::default()
         };
-        let (ops, emitted) = repaint(&Frame::default(), &next, 0);
+        let (ops, emitted) = repaint(&Frame::default(), &next, 0, 20);
         assert_eq!(emitted, 5);
         assert!(
             ops.iter()
@@ -349,7 +495,7 @@ mod tests {
             live_height: 3,
             ..Frame::default()
         };
-        let (ops, _) = repaint(&previous, &next, 0);
+        let (ops, _) = repaint(&previous, &next, 0, 20);
         // rewind = 5 - 1 - 2 = 2 → MoveUp(2) must be issued before the write.
         let move_up_idx = ops.iter().position(|op| matches!(op, TermOp::MoveUp(2)));
         let clear_idx = ops
@@ -360,6 +506,174 @@ mod tests {
         assert!(clear_idx.is_some() && write_idx.is_some());
         assert!(move_up_idx.unwrap() < clear_idx.unwrap());
         assert!(clear_idx.unwrap() < write_idx.unwrap());
+    }
+
+    // -----------------------------------------------------------------------
+    // Surgical (in-place) repaint path. The hot path for typing: only rows
+    // whose text changed are rewritten; unchanged status/chrome/palette rows are
+    // left untouched. GEOMETRY is the crux: the surgical `\r\n` traversal plus
+    // the final park must put the cursor on the input caret line exactly as the
+    // full path does.
+    // -----------------------------------------------------------------------
+
+    fn surgical_frame(
+        live: u16,
+        caret_rows_up: u16,
+        caret_col: u16,
+        texts: Vec<(&str, Region)>,
+    ) -> Frame {
+        Frame {
+            lines: texts
+                .into_iter()
+                .map(|(t, r)| Line::new(r, t.to_string(), None))
+                .collect(),
+            live_height: live as usize,
+            caret: Some(crate::ui::view::Caret {
+                rows_up: caret_rows_up,
+                col: caret_col,
+            }),
+            ..Frame::default()
+        }
+    }
+
+    #[test]
+    fn surgical_rewrites_only_changed_row_in_place() {
+        // Two identical-height live regions where only the input content row
+        // (index 2) differs. The status and chrome rows must NOT be rewritten.
+        let prev = surgical_frame(
+            5,
+            2,
+            4,
+            vec![
+                ("chrome-a", Region::InputChrome),
+                ("chrome-top", Region::InputChrome),
+                ("│ ›  ", Region::InputContent),
+                ("chrome-bot", Region::InputChrome),
+                ("status", Region::Status),
+            ],
+        );
+        let next = surgical_frame(
+            5,
+            2,
+            5,
+            vec![
+                ("chrome-a", Region::InputChrome),
+                ("chrome-top", Region::InputChrome),
+                ("│ › a", Region::InputContent),
+                ("chrome-bot", Region::InputChrome),
+                ("status", Region::Status),
+            ],
+        );
+        let (ops, _) = repaint(&prev, &next, 0, 20);
+        // The changed row is rewritten via ClearLine + a Write of its text.
+        let writes: Vec<&TermOp> = ops
+            .iter()
+            .filter(|o| matches!(o, TermOp::Write(_)))
+            .collect();
+        assert!(
+            writes
+                .iter()
+                .any(|o| matches!(o, TermOp::Write(t) if t.contains("│ › a"))),
+            "changed input row not rewritten: {ops:?}"
+        );
+        // Unchanged rows must NOT be re-written (no Write of chrome/status text).
+        for unchanged in ["chrome-a", "chrome-top", "chrome-bot", "status"] {
+            assert!(
+                !ops.iter()
+                    .any(|o| { matches!(o, TermOp::Write(t) if t.contains(unchanged)) }),
+                "unchanged row {unchanged:?} rewritten: {ops:?}"
+            );
+        }
+        // ClearLine must be issued for the in-place erase.
+        assert!(ops.iter().any(|o| matches!(o, TermOp::ClearLine)));
+        // The full-region clear must NOT be used on the surgical path.
+        assert!(!ops.iter().any(|o| matches!(o, TermOp::ClearFromCursorDown)));
+    }
+
+    #[test]
+    fn surgical_parks_cursor_on_input_line() {
+        // Same live height, caret rows_up=1 → after the in-place rewrite the
+        // cursor must rest on the LAST live row before parking.
+        let prev = surgical_frame(
+            3,
+            1,
+            4,
+            vec![
+                ("line", Region::InputContent),
+                ("bot", Region::InputChrome),
+                ("status", Region::Status),
+            ],
+        );
+        let next = surgical_frame(
+            3,
+            1,
+            5,
+            vec![
+                ("line a", Region::InputContent),
+                ("bot", Region::InputChrome),
+                ("status", Region::Status),
+            ],
+        );
+        let (ops, _) = repaint(&prev, &next, 0, 20);
+        // Park: MoveUp(rows_up=1) then MoveToColumn(col=5) must be the tail,
+        // following the body writes.
+        assert!(ops.iter().any(|o| matches!(o, TermOp::MoveUp(1))));
+        let last = ops.last().unwrap();
+        assert!(matches!(last, TermOp::ShowCursor));
+        assert!(
+            ops.iter().any(|o| matches!(o, TermOp::MoveToColumn(5))),
+            "caret col not parked: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn surgical_identical_live_region_only_repositions_caret() {
+        // When the live region is textually identical but the caret column
+        // moves (space-padded input), no row is rewritten, but the caret is
+        // still re-parked. Regression for the [Pop, Push(' ')] proptest seed
+        // where the old no-op early-return left the cursor on the wrong column.
+        let prev = surgical_frame(
+            5,
+            2,
+            4,
+            vec![
+                ("chrome-a", Region::InputChrome),
+                ("chrome-top", Region::InputChrome),
+                ("│ ›      ", Region::InputContent),
+                ("chrome-bot", Region::InputChrome),
+                ("status", Region::Status),
+            ],
+        );
+        let next = surgical_frame(
+            5,
+            2,
+            5,
+            vec![
+                ("chrome-a", Region::InputChrome),
+                ("chrome-top", Region::InputChrome),
+                ("│ ›      ", Region::InputContent),
+                ("chrome-bot", Region::InputChrome),
+                ("status", Region::Status),
+            ],
+        );
+        let (ops, _) = repaint(&prev, &next, 0, 20);
+        // No changed row → no ClearLine (nothing erased/rewritten).
+        assert!(!ops.iter().any(|o| matches!(o, TermOp::ClearLine)));
+        // But the caret must still land on the new column.
+        assert!(ops.iter().any(|o| matches!(o, TermOp::MoveToColumn(5))));
+    }
+
+    #[test]
+    fn surgical_falls_back_to_full_when_live_region_overflows_terminal() {
+        // live_height exceeds terminal_height → the in-place traversal would
+        // scroll; must fall back to the full clear+rewrite path.
+        let prev = surgical_frame(20, 10, 4, vec![("row", Region::InputContent)]);
+        let next = surgical_frame(20, 10, 5, vec![("row a", Region::InputContent)]);
+        let (ops, _) = repaint(&prev, &next, 0, 10);
+        assert!(
+            ops.iter().any(|o| matches!(o, TermOp::ClearFromCursorDown)),
+            "expected full-path clear, got: {ops:?}"
+        );
     }
 
     #[test]

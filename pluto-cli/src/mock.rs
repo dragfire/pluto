@@ -784,6 +784,228 @@ mod tests {
     }
 }
 
+/// Frame-time + redraw-volume profiling harness. `#[ignore]`d because it's a
+/// measurement tool, not a pass/fail assertion: it replays every bundled
+/// fixture through `Renderer::draw` at a given terminal size and reports
+/// per-fixture draw-time aggregates (count, mean, p95, max) plus the volume of
+/// each repaint (ops issued, bytes written) so rendering hot spots can be
+/// compared across changes.
+///
+/// Run with:
+///   cargo test -p pluto-cli -- profiler --ignored --nocapture
+///
+/// A "draw" is one full `Renderer::draw` (view layout + repaint op generation +
+/// sink write). The harness drives the same deterministic event loop as the
+/// jump-regression test, so numbers are repeatable for a given code revision.
+/// Wall-clock timing is inherently noisy; the ops/bytes columns are the more
+/// stable signal — they measure *how much* the renderer rewrites, which is what
+/// drives perceived snappiness. Use both to compare revisions, not as an
+/// absolute benchmark.
+#[cfg(test)]
+mod profiler {
+    use std::io::Result;
+    use std::time::{Duration, Instant};
+
+    use super::{ALL_FIXTURES, FIXTURES_DIR, FixtureAction, load_fixture};
+    use crate::theme::Theme;
+    use crate::ui::Renderer;
+    use crate::ui::model::Screen;
+    use crate::ui::term::{TermOp, TermSink, VirtualTerminal};
+    use std::path::Path;
+
+    /// A `TermSink` that wraps `VirtualTerminal` while counting repaint volume.
+    /// `Renderer` sinks execute exactly the ops `repaint` produced, so the
+    /// counts below are the per-draw redraw cost (ops issued, `Write` bytes).
+    #[derive(Debug)]
+    struct CountingSink {
+        inner: VirtualTerminal,
+        ops: usize,
+        bytes: usize,
+    }
+
+    impl CountingSink {
+        fn new(width: u16, height: u16) -> Self {
+            Self {
+                inner: VirtualTerminal::new(width, height),
+                ops: 0,
+                bytes: 0,
+            }
+        }
+
+        /// Ops + `Write` bytes seen since the last call.
+        fn take(&mut self) -> (usize, usize) {
+            let counts = (self.ops, self.bytes);
+            self.ops = 0;
+            self.bytes = 0;
+            counts
+        }
+    }
+
+    impl TermSink for CountingSink {
+        fn exec(&mut self, op: &TermOp) -> Result<()> {
+            self.ops += 1;
+            if let TermOp::Write(text) = op {
+                self.bytes += text.len();
+            }
+            self.inner.exec(op)
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    /// Per-draw measurement.
+    struct DrawSample {
+        duration: Duration,
+        ops: usize,
+        bytes: usize,
+    }
+
+    /// Per-fixture aggregate over all of its draws.
+    struct DrawStats {
+        fixture: String,
+        draws: usize,
+        mean: Duration,
+        p95: Duration,
+        max: Duration,
+        total_ops: usize,
+        total_bytes: usize,
+    }
+
+    fn percentile(mut samples: Vec<Duration>, p: f64) -> Duration {
+        assert!(!samples.is_empty());
+        samples.sort_unstable();
+        let index = ((samples.len() as f64 - 1.0) * p).round() as usize;
+        samples[index]
+    }
+
+    /// Time every draw across one fixture at `(w, h)`, capturing per-draw
+    /// duration and repaint volume.
+    fn profile_fixture(file: &str, w: u16, h: u16) -> (String, Vec<DrawSample>) {
+        let fixture = load_fixture(&Path::new(FIXTURES_DIR).join(file)).unwrap();
+        let mut renderer = Renderer::with_sink(CountingSink::new(w, h), Theme::dark());
+        let mut screen = Screen::new();
+        let mut samples = Vec::with_capacity(fixture.len());
+
+        for line in &fixture {
+            match &line.action {
+                FixtureAction::Prompt { text } => {
+                    screen.input = text.clone();
+                    screen.submit_input();
+                }
+                other => {
+                    if let Some(event) = other.agent_event() {
+                        screen.on_event(event);
+                    }
+                }
+            }
+            screen.tick();
+            let start = Instant::now();
+            renderer.draw(&mut screen, w, h).unwrap();
+            let duration = start.elapsed();
+            let (ops, bytes) = renderer.sink_mut().take();
+            samples.push(DrawSample {
+                duration,
+                ops,
+                bytes,
+            });
+        }
+
+        (file.to_string(), samples)
+    }
+
+    /// Replay all bundled fixtures through the renderer at a realistic terminal
+    /// size and print a per-fixture table. `#[ignore]` — measurements only.
+    #[test]
+    #[ignore = "manual profiling harness; run with --ignored --nocapture"]
+    fn render_draw_latency() {
+        let (w, h) = (120u16, 40u16);
+        let mut stats: Vec<DrawStats> = Vec::new();
+
+        for file in ALL_FIXTURES {
+            let (name, samples) = profile_fixture(file, w, h);
+            let durations: Vec<Duration> = samples.iter().map(|s| s.duration).collect();
+            stats.push(DrawStats {
+                fixture: name,
+                draws: samples.len(),
+                mean: durations.iter().sum::<Duration>() / durations.len() as u32,
+                p95: percentile(durations.clone(), 0.95),
+                max: durations.iter().copied().max().unwrap_or_default(),
+                total_ops: samples.iter().map(|s| s.ops).sum(),
+                total_bytes: samples.iter().map(|s| s.bytes).sum(),
+            });
+        }
+
+        println!("\nrender draw latency + volume ({w}x{h}):");
+        println!(
+            "{:<28} {:>6} {:>9} {:>9} {:>9} {:>12} {:>12}",
+            "fixture", "draws", "mean", "p95", "max", "ops", "bytes"
+        );
+        for stat in &stats {
+            println!(
+                "{:<28} {:>6} {:>7.1}µs {:>7.1}µs {:>7.1}µs {:>11} {:>11}",
+                stat.fixture,
+                stat.draws,
+                stat.mean.as_secs_f64() * 1e6,
+                stat.p95.as_secs_f64() * 1e6,
+                stat.max.as_secs_f64() * 1e6,
+                stat.total_ops,
+                stat.total_bytes,
+            );
+        }
+
+        // The harness is a tool, not an assertion: never fail on timing.
+        assert!(!stats.is_empty());
+    }
+
+    /// Guard that typing stays on the surgical hot path: after an initial
+    /// frame, each keystroke repaints ONLY the input row in place — never the
+    /// whole live tail (status, chrome, live content above the input). If the
+    /// renderer regresses to a full clear+rewrite per keystroke this fails.
+    ///
+    /// The redraw volume per keystroke is bounded by the input row itself; the
+    /// threshold is generous to allow styling bytes while still catching a
+    /// fallback to a full-region rewrite.
+    #[test]
+    fn keystroke_redraws_only_the_input_row() {
+        use crate::ui::term::{TermOp, VirtualTerminal};
+        let (w, h) = (120u16, 40u16);
+        let mut renderer = Renderer::with_sink(VirtualTerminal::new(w, h), Theme::dark());
+        let mut screen = Screen::new();
+
+        // Establish the frame with an empty input box on screen, and discard
+        // its (full-redraw) ops so the loop below only measures keystrokes.
+        renderer.draw(&mut screen, w, h).unwrap();
+        renderer.sink_mut().drain_last();
+
+        for ch in ['h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd'] {
+            screen.push_char(ch);
+            renderer.draw(&mut screen, w, h).unwrap();
+            let ops = renderer.sink_mut().drain_last();
+            // Surgical path must not clear-from-cursor-down the whole tail.
+            assert!(
+                !ops.iter().any(|o| matches!(o, TermOp::ClearFromCursorDown)),
+                "typing regressed to a full-region clear: {ops:?}"
+            );
+            // Bounded volume: each keystroke writes only the input content row
+            // (the `\r\n` writes are cursor traversal, not content). If the
+            // renderer stopped diffing, bytes would balloon to the full tail.
+            let bytes: usize = ops
+                .iter()
+                .filter_map(|o| match o {
+                    TermOp::Write(t) => Some(t.len()),
+                    _ => None,
+                })
+                .sum();
+            assert!(
+                bytes < 500,
+                "keystroke rewrote {bytes} bytes (expected ~one input row): {ops:?}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod jump_regression {
     //! Regression test for the mid-stream "input box jumps" bug: `on_error`

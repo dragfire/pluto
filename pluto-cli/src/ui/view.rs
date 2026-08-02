@@ -1101,7 +1101,7 @@ mod tests {
 
         let mut record = |screen: &Screen, prev: &mut v::Frame, label: &str| {
             let next = layout(screen, w, h, &skin, &theme);
-            let (ops, _) = repaint(prev, &next, 0);
+            let (ops, _) = repaint(prev, &next, 0, 40);
             recorded.push(format!("--- {label} ---\n{ops:?}"));
             *prev = next;
         };

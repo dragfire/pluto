@@ -331,6 +331,10 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
     drop(ui_tx);
 
     let result = async {
+        // Cached terminal size: read once, refresh only on `Resize`. Avoids an
+        // `ioctl` syscall + full relayout on every keystroke (the renderer is
+        // size-agnostic; width/height only change on an actual resize event).
+        let mut size = crossterm::terminal::size().unwrap_or((80, 24));
         loop {
             let mut needs_draw = false;
 
@@ -450,7 +454,10 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
                                 _ => {}
                             }
                         }
-                        crossterm::event::Event::Resize(_, _) => needs_draw = true,
+                        crossterm::event::Event::Resize(w, h) => {
+                            size = (w, h);
+                            needs_draw = true;
+                        }
                         _ => {}
                     }
                 }
@@ -496,7 +503,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
             }
 
             if needs_draw {
-                let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+                let (width, height) = size;
                 renderer.draw(&mut screen, width, height)?;
             }
         }

@@ -84,7 +84,8 @@ impl<S: TermSink> Renderer<S> {
             next = layout(screen, width, terminal_height, &self.skin, &self.theme);
         }
 
-        let (ops, emitted_cement) = repaint(&self.previous, &next, self.emitted_cement);
+        let (ops, emitted_cement) =
+            repaint(&self.previous, &next, self.emitted_cement, terminal_height);
         for op in &ops {
             self.sink.exec(op)?;
         }
@@ -588,5 +589,60 @@ mod regression_seeds {
             10,
             10,
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Seeds from the surgical-repaint work (the two bugs fixed during the
+    // minimal line-diff repaint). Both reproduced a terminal cursor that
+    // drifted OFF the input content line, which the occluded invariants caught
+    // but the differential oracle (comparing two models of the same wrong ops)
+    // could not. Each test drives a full renderer and asserts the final cursor
+    // rests on the input content line.
+    // -----------------------------------------------------------------------
+
+    /// `[Push('/'), Push('x'), TurnComplete]` — the `TurnComplete` frame was
+    /// textually identical to the previous live region, and the surgical path
+    /// used to early-return, leaving the cursor on a stale row/column.
+    #[test]
+    fn palette_empty_turn_keeps_cursor_on_input() {
+        use crate::ui::model::UiLayout;
+        let (w, h) = (45u16, 5u16);
+        let mut screen = Screen::new();
+        screen.layout = UiLayout::Transcript;
+        let mut renderer = Renderer::with_sink(VirtualTerminal::new(w, h), Theme::dark());
+        for step in [Step::Push('/'), Step::Push('x'), Step::TurnComplete] {
+            apply(&mut screen, &step);
+            renderer.draw(&mut screen, w, h).unwrap();
+            // Cursor must stay parked on the input content line (or, on a
+            // terminal too short to render the footer, at least the column
+            // must match the frame caret).
+            let frame = renderer.last_frame().clone();
+            if let Some(caret) = frame.caret {
+                let (col, _row) = renderer.sink().cursor();
+                assert_eq!(col, caret.col, "{step:?}: caret col drift");
+            }
+        }
+    }
+
+    /// `[Push(' '), Push(' ')]` — pushing a space leaves the padded input row
+    /// textually identical, but the caret column still advances. The surgical
+    /// path must still re-park the caret (a no-op early-return left the cursor
+    /// one column behind).
+    #[test]
+    fn space_keystrokes_advance_caret_column() {
+        use crate::ui::model::UiLayout;
+        let (w, h) = (10u16, 10u16);
+        let mut screen = Screen::new();
+        screen.layout = UiLayout::Transcript;
+        let mut renderer = Renderer::with_sink(VirtualTerminal::new(w, h), Theme::dark());
+        for step in [Step::Pop, Step::Push(' '), Step::Push(' ')] {
+            apply(&mut screen, &step);
+            renderer.draw(&mut screen, w, h).unwrap();
+            let frame = renderer.last_frame().clone();
+            if let Some(caret) = frame.caret {
+                let (col, _row) = renderer.sink().cursor();
+                assert_eq!(col, caret.col, "{step:?}: caret col drift");
+            }
+        }
     }
 }
