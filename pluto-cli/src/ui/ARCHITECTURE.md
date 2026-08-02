@@ -1,10 +1,12 @@
 # ui — Rendering Architecture
 
 This document describes how `pluto-cli/src/ui` turns a `Screen` into terminal
-output. It is kept next to the code it describes (`view.rs`, `render.rs`,
-`term.rs`, `frame.rs`, `shadow.rs`, `mod.rs`) so it can't drift from what's
-actually rendered. The committed goldens (`ui/snapshots/`) and the region-rank
-tests are the executable cross-check for the diagrams below.
+output and how input reaches that model. The relevant layers are the reducer
+and contracts (`state.rs`, `contract.rs`, `command.rs`), component views and
+behaviors (`components/`), layout and render data (`view.rs`, `render.rs`),
+legacy repaint (`term.rs`, `mod.rs`), and the structured shadow path
+(`frame.rs`, `backend.rs`, `shadow.rs`). The committed goldens, UI invariants,
+and differential tests are the executable cross-check for the diagrams below.
 
 ## The frame: an ordered list of region-tagged render lines
 
@@ -42,14 +44,16 @@ is handed off.
 
 - **`Cement`** — submitted/dispatched history. In main-buffer mode these lines
   are pushed into the terminal's own scrollback buffer (real, user-scrollable
-  history). The app wrote them once and never re-renders them.
+  history). They remain in the model and frame, but the emission watermark
+  ensures the terminal receives each cement line only once.
 - **The live tail** — every non-`Cement` line: `Live`, `Palette`,
-  `InputChrome`, `InputContent`, `Status`. This whole slice is obliterated and
-  redrawn each frame; its height is `live_height`.
+  `InputChrome`, `InputContent`, `Status`. Its height is `live_height`. The
+  legacy renderer usually updates it surgically while the new shadow driver
+  currently redraws it as a full frame.
 - **`Region::Palette`** only contributes rows when the palette is open (input
-  starts with `/`); otherwise `render_palette` yields `[]`. It is part of the
-  live tail, so it slots in with no caret arithmetic: `rows_up` (view.rs:142)
-  is derived purely from line positions.
+  starts with `/`); otherwise `PaletteView` emits no rows. It is part of the
+  live tail, so it slots in with no caret arithmetic: `rows_up` is derived
+  structurally from the line positions.
 - **`Region` ordering is pinned by tests**: `golden_region_tags_per_layout_and_width`
   and the `region_rank` ordering assertion in `golden_palette` (view.rs).
 
@@ -79,12 +83,19 @@ pub struct RenderLine {
   into `Style`/`Span`.
 
 Components (in `components/`) emit spans through a `ViewContext` line
-accumulator (components/mod.rs:30): `push` takes spans, `push_plain` takes a
-plain string, and `push_line` takes a fully-constructed `RenderLine` (e.g. a
-palette row carrying a line-level `reverse` attribute). `view::layout`
-(view.rs:59) composes the four region views (transcript, palette, input,
-status) into the flat `RenderLine` list, then derives `live_height` and the
-caret.
+accumulator: `push` takes spans, `push_plain` takes a plain string, and
+`push_line` takes a fully-constructed `RenderLine` (e.g. a palette row carrying
+a line-level `reverse` attribute). `view::layout` composes the four stateless
+views (transcript, palette, input, status) into the flat `RenderLine` list, then
+derives `live_height` and the caret.
+
+Component behavior is separate from rendering. `UiState::reduce` is the single
+dispatcher for `UiEvent`s and delegates transient key handling to behavior
+objects such as `InputBehavior` and `PaletteBehavior`. Behaviors mutate the
+centralized `Screen` through its methods and return `UiEffect`s; `main.rs`
+executes effects that touch the runner, database, preferences, theme, or
+process lifetime. This keeps component extraction from splitting ownership of
+input and palette invariants across multiple state owners.
 
 ## Encoding: from spans to terminal bytes
 
@@ -105,17 +116,16 @@ same structured `RenderLine` list, so they cannot drift on layout.
 
 ```
                     ┌──────────────────────────────────────────┐
-                    │  view::layout ─► Frame (Vec<RenderLine>) │   single source
+                    │  view::layout ─► Frame (Vec<RenderLine>) │   shared layout
                     └───────────────────┬──────────────────────┘
                                         │
             ┌───────────────────────────┴──────────────────────────┐
             ▼                                                     ▼
- legacy   term::repaint (term.rs:135)                    new   FrameCompiler::compile
-            prev/next diff → TermOp stream                (frame.rs:65) ─► framing
-            Renderer::draw (mod.rs)                       plan_scrollback (frame.rs:86)
-            writes line.text via encode_line              ─► NewDriver (shadow.rs:40)
-            ─► TermSink (stdout / VirtualTerminal)        writes via Backend::write
-                                                           ─► VirtualTerminal / Crossterm
+            legacy   term::repaint                              new   FrameCompiler::compile
+            prev/next diff → TermOp stream                       ─► plan_scrollback
+            Renderer::draw → encode_line                        ─► NewDriver
+            ─► TermSink (stdout / VirtualTerminal)               ─► Backend::write
+                                                                  ─► VirtualTerminal / Crossterm
 ```
 
 - **Legacy pipeline** — `Renderer` (mod.rs:27) normalizes the model through
@@ -123,19 +133,26 @@ same structured `RenderLine` list, so they cannot drift on layout.
   against `next` and emits a `TermOp` stream: new `Cement` rows once into
   scrollback, and the live tail redrawn every frame (surgical in-place path for
   typing at term.rs:204, full clear+rewrite otherwise at term.rs:275).
-- **New pipeline** — `FrameCompiler` (frame.rs:40) compiles the same layout,
-  `plan_scrollback` (frame.rs:86) splits it into append-once scrollback vs. the
+- **New pipeline** — `FrameCompiler` compiles the same layout,
+  `plan_scrollback` splits it into append-once scrollback vs. the
   redrawn live tail against a monotonic `EmissionState` watermark, and
   `NewDriver` (shadow.rs:40) renders onto any `Backend` (backend.rs:83). It only
   does a full redraw — functionally simpler than the surgical diff.
 
 The `dual` harness drives a screen sequence through both terminals and asserts
-final-state equivalence after every event; runtime shadow mode
-(`ShadowController`, shadow.rs) logs divergence without touching stdout.
+visible-grid, cursor, visibility, and scrollback equivalence after every event.
+Runtime shadow mode is opt-in via `--shadow-ui` or `PLUTO_UI_SHADOW`. The legacy
+renderer remains authoritative for stdout; its operations are teed into legacy
+shadow terminal A, while the new pipeline renders into terminal B. A divergence
+is logged and counted, but does not terminate the interactive session.
 
-Because both pipelines now emit the same structured lines (and therefore the
-same bytes), there is no longer a diverging ANSI-strip step in the new pipeline
-— the old `compile_line` adapter was deleted.
+Both pipelines consume the same structured line payloads and encoder. Their
+terminal control streams intentionally differ: legacy uses a diff/surgical
+repaint, while the shadow driver uses a full redraw. Equivalence is therefore
+defined by terminal state, not byte-identical output. There is no longer a
+diverging ANSI-strip step in the new pipeline; `RawAnsi` is an explicit
+representation for termimad fragments until markdown styling is decomposed
+into structured spans.
 
 ## Annotated example (transcript layout, dark theme)
 
@@ -176,5 +193,5 @@ same bytes), there is no longer a diverging ANSI-strip step in the new pipeline
   status bar (`Status`). This slice is redrawn in full on every frame.
 
 The echo → turn-spacer → assistant/tool cement ordering, spinner, and chrome are
-produced in `layout()` (view.rs:59); the caret `rows_up`/`col` is computed
-structurally afterward (`derive_caret`, view.rs:142).
+produced by the component views through `layout()`; the caret `rows_up`/`col` is
+computed structurally afterward.
