@@ -59,8 +59,9 @@ pub enum TerminalCommand {
     MoveUp(u16),
     /// Move to an absolute column within the current row.
     MoveToColumn(u16),
-    /// Advance to the start of the next line (CR + LF); at the bottom this
-    /// scrolls the region into scrollback. Emitted between body lines, never
+    /// Advance with a real CRLF; at the bottom this scrolls the region into
+    /// scrollback. A cursor-only CNL sequence is not sufficient for the
+    /// natural-scroll main-buffer contract. Emitted between body lines, never
     /// after the final line.
     NewLine,
     Clear(ClearMode),
@@ -96,18 +97,14 @@ pub trait Backend {
 /// Real production backend onto the current terminal. Encodes semantic
 /// `TerminalCommand`s into ANSI/Crossterm operations on the given writer.
 ///
-/// Not yet constructed by production code: the live path still renders through
-/// the legacy `StdoutSink`; this backend is exercised by the integration tests
-/// (`CrosstermBackend<Vec<u8>>`) and becomes the production target once the
-/// runtime wires the new driver to stdout (phase 10).
-#[allow(dead_code)] // TODO(framework, phase 10): production stdout wiring
+/// Constructed by the normal runtime path and also exercised by integration
+/// tests over an in-memory writer (`CrosstermBackend<Vec<u8>>`).
 pub struct CrosstermBackend<W: Write> {
     out: BufWriter<W>,
 }
 
 impl CrosstermBackend<std::io::Stdout> {
     /// Production: bound to the real terminal.
-    #[allow(dead_code)] // TODO(framework, phase 10): production stdout wiring
     pub fn new() -> Self {
         Self {
             out: BufWriter::new(std::io::stdout()),
@@ -117,7 +114,7 @@ impl CrosstermBackend<std::io::Stdout> {
 
 impl<W: Write> CrosstermBackend<W> {
     /// Backend over an explicit writer (tests, pipes).
-    #[allow(dead_code)] // TODO(framework, phase 10): pipe/embedding targets
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_writer(writer: W) -> Self {
         Self {
             out: BufWriter::new(writer),
@@ -125,7 +122,6 @@ impl<W: Write> CrosstermBackend<W> {
     }
 }
 
-#[allow(dead_code)] // TODO(framework, phase 10): consumed once the production stdout backend wires in
 type BError = std::io::Error;
 
 impl<W: Write> Backend for CrosstermBackend<W> {
@@ -147,7 +143,10 @@ impl<W: Write> Backend for CrosstermBackend<W> {
             TerminalCommand::MoveToColumn(column) => {
                 queue!(self.out, cursor::MoveToColumn(column))?
             }
-            TerminalCommand::NewLine => queue!(self.out, cursor::MoveToNextLine(1))?,
+            // CNL (`CSI 1 E`) only moves the cursor on some terminals; it does
+            // not reliably perform the LF scroll operation needed by the main
+            // buffer. Use the same CRLF vocabulary as the legacy renderer.
+            TerminalCommand::NewLine => write!(self.out, "\r\n")?,
             TerminalCommand::Clear(ClearMode::FromCursorDown) => queue!(
                 self.out,
                 terminal::Clear(terminal::ClearType::FromCursorDown)
@@ -200,9 +199,9 @@ mod encoder_tests {
     }
 
     #[test]
-    fn newline_encodes_to_cursor_next_line() {
+    fn newline_encodes_to_scrolling_crlf() {
         let rendered = encoded(&[TerminalCommand::NewLine], None);
-        assert!(rendered.contains("\x1b[1E"), "newline: {rendered:?}");
+        assert_eq!(rendered, "\r\n");
     }
 
     #[test]
@@ -247,14 +246,41 @@ mod encoder_tests {
         assert!(rendered.contains("alpha"), "body line 1: {rendered:?}");
         assert!(rendered.contains("beta"), "body line 2: {rendered:?}");
         assert!(rendered.contains("gamma"), "body line 3: {rendered:?}");
-        assert_eq!(
-            rendered.matches("\x1b[1E").count(),
-            2,
-            "three lines need exactly two advances: {rendered:?}"
-        );
+        assert_eq!(rendered.matches("\r\n").count(), 2);
         assert!(
             rendered.ends_with("gamma\x1b[?25h"),
             "no advance after the final line: {rendered:?}"
+        );
+    }
+
+    /// Protocol-boundary regression: the bytes emitted by the real backend
+    /// must make an independent terminal emulator scroll rows into scrollback.
+    /// Testing only `Backend<VirtualTerminal>` would miss a cursor-only
+    /// newline encoding that looks like a scrolling newline to the model.
+    #[test]
+    fn new_driver_scrolls_cemented_rows_in_vt100() {
+        use crate::ui::render::{Region, RenderFrame, RenderLine};
+        use crate::ui::shadow::NewDriver;
+
+        let backend = CrosstermBackend::with_writer(Vec::new());
+        let mut driver = NewDriver::new(backend);
+        let frame = RenderFrame {
+            lines: ["cement-1", "cement-2", "cement-3", "live-1", "live-2"]
+                .into_iter()
+                .map(|text| RenderLine::new(Region::Live, text))
+                .collect(),
+            cursor: None,
+        };
+        driver.render(&frame, &RenderFrame::default()).unwrap();
+
+        let bytes = std::mem::take(driver.backend_mut().out.get_mut());
+        let mut parser = vt100::Parser::new(3, 40, 32);
+        parser.process(&bytes);
+
+        parser.screen_mut().set_scrollback(usize::MAX);
+        assert!(
+            parser.screen().scrollback() > 0,
+            "body rows did not enter scrollback; bytes={bytes:?}"
         );
     }
 }

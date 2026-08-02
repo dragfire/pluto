@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use anyhow::Result;
 use dotenvy::dotenv;
 use repomap::RepoMap;
+use termimad::MadSkin;
 use tracing_appender::non_blocking::WorkerGuard;
 
 use tracing_subscriber::fmt::format::FmtSpan;
@@ -29,11 +30,14 @@ use tracing_subscriber::util::SubscriberInitExt;
 use crate::config::CliConfig;
 use crate::theme::Theme;
 use crate::ui::Renderer;
+use crate::ui::backend::CrosstermBackend;
 use crate::ui::contract::{
     Key, PromptDispatch, Reducer, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
 };
+use crate::ui::frame::FrameCompiler;
 use crate::ui::geometry::Size;
 use crate::ui::model::Screen;
+use crate::ui::render::RenderFrame;
 use crate::ui::shadow::ShadowController;
 use crate::ui::state::UiState;
 use crate::ui::term::{StdoutSink, TeeSink, VirtualTerminal};
@@ -65,12 +69,25 @@ fn shadow_mode_enabled(args: &[String]) -> bool {
     flag || env
 }
 
-/// The active render pipeline. `Legacy` draws only to stdout; `Shadow` tees the
-/// legacy renderer into stdout + a shadow `VirtualTerminal` (A) and renders the
-/// new pipeline into a second shadow terminal (B), comparing them every frame.
+/// Whether to retain the pre-framework renderer as an explicit rollback path.
+/// The structured renderer is the default.
+fn legacy_mode_enabled(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--legacy-ui")
+}
+
+/// The active render pipeline. `New` is the production path; `Legacy` is an
+/// explicit rollback. `Shadow` keeps legacy authoritative for stdout while
+/// comparing it with the new pipeline in memory.
 enum ActiveRenderer {
+    New(Box<NewRenderer>),
     Legacy(Box<Renderer<StdoutSink>>),
     Shadow(Box<ShadowRenderer>),
+}
+
+struct NewRenderer {
+    compiler: FrameCompiler,
+    driver: crate::ui::shadow::NewDriver<CrosstermBackend<std::io::Stdout>>,
+    previous: RenderFrame,
 }
 
 struct ShadowRenderer {
@@ -79,20 +96,27 @@ struct ShadowRenderer {
 }
 
 impl ActiveRenderer {
-    fn new(theme: Theme, width: u16, height: u16, shadow: bool) -> Self {
+    fn new(theme: Theme, width: u16, height: u16, legacy: bool, shadow: bool) -> Self {
         if shadow {
             let tee = TeeSink::new(StdoutSink::new(), VirtualTerminal::new(width, height));
             ActiveRenderer::Shadow(Box::new(ShadowRenderer {
                 renderer: Renderer::with_sink(tee, theme.clone()),
                 controller: ShadowController::new(theme, width, height),
             }))
-        } else {
+        } else if legacy {
             ActiveRenderer::Legacy(Box::new(Renderer::with_sink(StdoutSink::new(), theme)))
+        } else {
+            ActiveRenderer::New(Box::new(NewRenderer {
+                compiler: FrameCompiler::new(MadSkin::default(), theme),
+                driver: crate::ui::shadow::NewDriver::new(CrosstermBackend::new()),
+                previous: RenderFrame::default(),
+            }))
         }
     }
 
     fn set_theme(&mut self, theme: Theme) {
         match self {
+            ActiveRenderer::New(renderer) => renderer.compiler.set_theme(theme),
             ActiveRenderer::Legacy(renderer) => renderer.set_theme(theme),
             ActiveRenderer::Shadow(shadow) => {
                 shadow.renderer.set_theme(theme.clone());
@@ -106,6 +130,7 @@ impl ActiveRenderer {
     /// path assumes its previous frame still matches the screen).
     fn on_resize(&mut self, width: u16, height: u16) {
         match self {
+            ActiveRenderer::New(renderer) => renderer.previous = RenderFrame::default(),
             ActiveRenderer::Legacy(renderer) => renderer.reset_previous(),
             ActiveRenderer::Shadow(shadow) => {
                 shadow.renderer.reset_previous();
@@ -119,13 +144,25 @@ impl ActiveRenderer {
         }
     }
 
-    /// Render `state`'s model: normalize/cement ONCE via `UiState::render_frame`,
-    /// then emit the frame. In shadow mode the legacy ops go to stdout + shadow
-    /// A; the new pipeline renders shadow B and any divergence is logged (legacy
-    /// stays authoritative). Emission is side-effect-free on the model — the
-    /// only render-time mutation happened inside `render_frame`.
+    /// Normalize/cement once, then emit through the selected pipeline. Shadow
+    /// mode keeps legacy output authoritative; normal mode uses the new
+    /// structured backend unless the explicit legacy fallback is selected.
     fn render(&mut self, state: &mut UiState, width: u16, height: u16) -> Result<()> {
         let frame = match self {
+            ActiveRenderer::New(renderer) => {
+                state.render_frame(
+                    renderer.compiler.skin(),
+                    renderer.compiler.theme(),
+                    width,
+                    height,
+                );
+                let frame = renderer
+                    .compiler
+                    .compile(state.screen(), Size::new(width, height));
+                renderer.driver.render(&frame, &renderer.previous)?;
+                renderer.previous = frame;
+                return Ok(());
+            }
             ActiveRenderer::Legacy(renderer) => {
                 state.render_frame(renderer.skin(), renderer.theme(), width, height)
             }
@@ -137,6 +174,7 @@ impl ActiveRenderer {
             ),
         };
         match self {
+            ActiveRenderer::New(_) => unreachable!("new renderer returns after rendering"),
             ActiveRenderer::Legacy(renderer) => renderer.draw_frame(frame, height)?,
             ActiveRenderer::Shadow(shadow) => {
                 shadow.renderer.draw_frame(frame, height)?;
@@ -372,6 +410,7 @@ async fn main() -> Result<()> {
         cli_config: &cli_config,
         mock_mode,
         shadow_mode: shadow_mode_enabled(&args),
+        legacy_mode: legacy_mode_enabled(&args),
     })
     .await
 }
@@ -388,6 +427,7 @@ struct RunAppArgs<'a, H: HistoryStore + Send + Sync + 'static> {
     cli_config: &'a CliConfig,
     mock_mode: Option<mock::MockMode>,
     shadow_mode: bool,
+    legacy_mode: bool,
 }
 
 async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H>) -> Result<()> {
@@ -401,6 +441,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
         cli_config,
         mock_mode,
         shadow_mode,
+        legacy_mode,
     } = args;
     let theme = Theme::from(&cli_config.theme);
     let mut state = UiState::new();
@@ -420,7 +461,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
         height: init_height,
     });
     let (width, height) = state.size();
-    let mut renderer = ActiveRenderer::new(theme, width, height, shadow_mode);
+    let mut renderer = ActiveRenderer::new(theme, width, height, legacy_mode, shadow_mode);
     renderer.render(&mut state, width, height)?;
 
     let (ui_tx, mut ui_rx) = mpsc::channel::<UiMsg>(128);

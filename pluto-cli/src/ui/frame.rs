@@ -47,6 +47,16 @@ impl FrameCompiler {
         Self { skin, theme }
     }
 
+    /// Markdown styling context used by the shared normalization/layout step.
+    pub fn skin(&self) -> &MadSkin {
+        &self.skin
+    }
+
+    /// Current theme used by the shared normalization/layout step.
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
     /// Swap the runtime theme (e.g. `UiEffect::SetTheme`) without rebuilding the
     /// markdown skin. Returns the old theme for callers that track it.
     pub fn set_theme(&mut self, theme: Theme) {

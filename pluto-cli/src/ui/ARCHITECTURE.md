@@ -141,18 +141,22 @@ same structured `RenderLine` list, so they cannot drift on layout.
 
 The `dual` harness drives a screen sequence through both terminals and asserts
 visible-grid, cursor, visibility, and scrollback equivalence after every event.
-Runtime shadow mode is opt-in via `--shadow-ui` or `PLUTO_UI_SHADOW`. The legacy
-renderer remains authoritative for stdout; its operations are teed into legacy
-shadow terminal A, while the new pipeline renders into terminal B. A divergence
-is logged and counted, but does not terminate the interactive session.
+Normal runtime rendering now uses `CrosstermBackend<Stdout>` with the new
+pipeline. The legacy renderer remains available through `--legacy-ui` as a
+rollback path. Runtime shadow mode is opt-in via `--shadow-ui` or
+`PLUTO_UI_SHADOW`; in that mode legacy remains authoritative for stdout, its
+operations are teed into legacy shadow terminal A, and the new pipeline renders
+into terminal B. A divergence is logged and counted, but does not terminate the
+interactive session.
 
 Both pipelines consume the same structured line payloads and encoder. Their
 terminal control streams intentionally differ: legacy uses a diff/surgical
-repaint, while the shadow driver uses a full redraw. Equivalence is therefore
+repaint, while the new driver uses a full redraw. Equivalence is therefore
 defined by terminal state, not byte-identical output. There is no longer a
 diverging ANSI-strip step in the new pipeline; `RawAnsi` is an explicit
 representation for termimad fragments until markdown styling is decomposed
-into structured spans.
+into structured spans. The remaining migration work is to validate the new
+path's real-terminal performance and then remove the rollback/oracle code.
 
 ## Annotated example (transcript layout, dark theme)
 
