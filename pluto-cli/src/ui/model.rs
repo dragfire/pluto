@@ -18,6 +18,17 @@ pub enum LiveContent {
         output: String,
         status: ToolStatus,
     },
+    /// A user-requested full re-render of a previously truncated tool's output
+    /// (see `Screen::expand_latest_tool` / `Screen::expand_tool`). Always
+    /// cemented as a NEW item — the truncated `ToolComplete` original is never
+    /// mutated. Its body renders in both layouts (explicit override of zen's
+    /// summary-only rule). No `status`: the `↳` header is neutral; the
+    /// original summary line already carries ✓/✗.
+    ToolExpanded {
+        name: String,
+        args: String,
+        output: String,
+    },
     Error(String),
     Echo(String),
 }
@@ -112,6 +123,12 @@ impl UiLayout {
 
 /// Default context window (tokens) used when no configured limit is supplied.
 pub const DEFAULT_CONTEXT_LIMIT: u32 = 200_000;
+
+/// Maximum number of tool output lines rendered for a `ToolComplete` item.
+/// Longer bodies are truncated at render time (see `view::render_tool`); the
+/// full output is reachable via `/expand` / `ctrl+o`, which cements a new
+/// `ToolExpanded` item. Single source of truth: `view` imports this.
+pub const MAX_TOOL_BODY_LINES: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CementedItem {
@@ -292,6 +309,71 @@ impl Screen {
         self.output_tokens = self.output_tokens.saturating_add(output_tokens);
     }
 
+    /// Expand the most recent truncated `ToolComplete` (output exceeding
+    /// `MAX_TOOL_BODY_LINES`) by cementing a NEW `ToolExpanded` item that
+    /// clones its name/args/full output. Returns `false` (no-op, no cement, no
+    /// status flash) when nothing is truncated — the caller stays silent.
+    pub fn expand_latest_tool(&mut self) -> bool {
+        let truncated = self.truncated_tools();
+        let Some(item) = truncated.last() else {
+            return false;
+        };
+        let LiveContent::ToolComplete {
+            name, args, output, ..
+        } = &item.content
+        else {
+            return false;
+        };
+        self.cement(LiveContent::ToolExpanded {
+            name: name.clone(),
+            args: args.clone(),
+            output: output.clone(),
+        });
+        true
+    }
+
+    /// Expand the n-th (1-based) truncated `ToolComplete` in chronological
+    /// order, for `/expand <n>`. Same contract as `expand_latest_tool`:
+    /// `false` (silent no-op) for `n == 0` or an out-of-range ordinal.
+    pub fn expand_tool(&mut self, n: usize) -> bool {
+        if n == 0 {
+            return false;
+        }
+        let truncated = self.truncated_tools();
+        let Some(item) = truncated.get(n - 1) else {
+            return false;
+        };
+        let LiveContent::ToolComplete {
+            name, args, output, ..
+        } = &item.content
+        else {
+            return false;
+        };
+        self.cement(LiveContent::ToolExpanded {
+            name: name.clone(),
+            args: args.clone(),
+            output: output.clone(),
+        });
+        true
+    }
+
+    /// Truncated `ToolComplete` cemented items in chronological order: those
+    /// whose `output` exceeds `MAX_TOOL_BODY_LINES`. The renderer prefixes each
+    /// with a `#n` ordinal computed from this ordering, keeping `/expand <n>`
+    /// discoverable.
+    fn truncated_tools(&self) -> Vec<&CementedItem> {
+        self.cemented
+            .iter()
+            .filter(|item| {
+                matches!(
+                    &item.content,
+                    LiveContent::ToolComplete { output, .. }
+                        if output.lines().count() > MAX_TOOL_BODY_LINES
+                )
+            })
+            .collect()
+    }
+
     pub fn cement_live(&mut self) {
         let content = std::mem::replace(&mut self.live, LiveContent::Empty);
         if !matches!(content, LiveContent::Empty | LiveContent::Spinner { .. }) {
@@ -310,7 +392,7 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveContent, Mode, Screen, UiLayout};
+    use super::{CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout};
     use pluto_engine::agent::{AgentEvent, ToolStatus};
 
     #[test]
@@ -398,5 +480,99 @@ mod tests {
                 label: "Thinking".to_string()
             }
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Tool expansion (docs/UI_TOOL_EXPAND_PLAN.md): truncation + append-only
+    // expansion. Expansion cements a new ToolExpanded item and never mutates
+    // the truncated ToolComplete original.
+    // -----------------------------------------------------------------------
+
+    /// A tool output exactly one line over the truncation budget.
+    fn long_tool_output(tag: &str) -> String {
+        (0..=MAX_TOOL_BODY_LINES)
+            .map(|i| format!("{tag} {i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn truncated_tool(id: u64, output: &str) -> CementedItem {
+        CementedItem {
+            id,
+            content: LiveContent::ToolComplete {
+                name: "bash".to_string(),
+                args: "long".to_string(),
+                output: output.to_string(),
+                status: ToolStatus::Ok,
+            },
+        }
+    }
+
+    #[test]
+    fn expand_latest_returns_false_when_nothing_truncated() {
+        let mut screen = Screen::new();
+        screen.cemented.push(truncated_tool(1, "short\noutput"));
+        screen.cemented.push(truncated_tool(2, "also short"));
+        assert!(!screen.expand_latest_tool());
+        assert_eq!(screen.cemented.len(), 2, "no-op must not cement");
+    }
+
+    #[test]
+    fn expand_latest_cements_the_most_recent_truncated_tool() {
+        let mut screen = Screen::new();
+        screen
+            .cemented
+            .push(truncated_tool(1, &long_tool_output("first")));
+        screen
+            .cemented
+            .push(truncated_tool(2, &long_tool_output("second")));
+        assert!(screen.expand_latest_tool());
+        assert_eq!(screen.cemented.len(), 3);
+        match &screen.cemented[2].content {
+            LiveContent::ToolExpanded { name, output, .. } => {
+                assert_eq!(name, "bash");
+                assert_eq!(output, &long_tool_output("second"));
+            }
+            other => panic!("expected ToolExpanded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expand_tool_picks_the_nth_truncated_tool() {
+        let mut screen = Screen::new();
+        screen
+            .cemented
+            .push(truncated_tool(1, &long_tool_output("first")));
+        screen.cemented.push(truncated_tool(2, "small"));
+        screen
+            .cemented
+            .push(truncated_tool(3, &long_tool_output("third")));
+
+        // n is 1-based in chronological order: #2 skips the small tool.
+        assert!(screen.expand_tool(2));
+        assert_eq!(screen.cemented.len(), 4);
+        match &screen.cemented[3].content {
+            LiveContent::ToolExpanded { output, .. } => {
+                assert_eq!(output, &long_tool_output("third"));
+            }
+            other => panic!("expected ToolExpanded, got {other:?}"),
+        }
+
+        // n == 0 and out-of-range ordinals are silent no-ops.
+        assert!(!screen.expand_tool(0));
+        assert!(!screen.expand_tool(9));
+        assert_eq!(screen.cemented.len(), 4);
+    }
+
+    #[test]
+    fn expansion_uses_normal_cement_ids() {
+        let mut screen = Screen::new();
+        screen
+            .cemented
+            .push(truncated_tool(1, &long_tool_output("tag")));
+        let base = screen.next_cement_id;
+        assert!(screen.expand_latest_tool());
+        assert_eq!(screen.cemented.last().unwrap().id, base);
+        assert_eq!(screen.next_cement_id, base + 1);
     }
 }

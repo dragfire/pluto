@@ -50,6 +50,47 @@ fn persist_ui_config(screen: &ui::model::Screen) {
     }
 }
 
+/// Intercept UI slash commands in the Enter handler before they can reach the
+/// agent or the history db. Returns `true` when the input was a consumed UI
+/// command (the input is cleared and no prompt is submitted).
+///
+/// Recognized commands: `/expand` (expand the most recent truncated tool) and
+/// `/expand <n>` (expand the n-th truncated tool). A recognized command is
+/// always consumed — even when it is a silent no-op (`expand_*` returned
+/// `false` because nothing was truncated) — so it never leaks to the LLM.
+/// Unknown commands (including `/expand` with a non-numeric argument) fall
+/// through to a normal submit: the interactive prompt must keep working.
+fn handle_slash_command(screen: &mut ui::model::Screen) -> bool {
+    if !screen.input.trim_start().starts_with('/') {
+        return false;
+    }
+    let trimmed = screen.input.trim();
+    let recognized = match trimmed {
+        "/expand" => true,
+        _ => trimmed
+            .strip_prefix("/expand ")
+            .and_then(|rest| rest.trim().parse::<usize>().ok())
+            .is_some(),
+    };
+    if !recognized {
+        return false;
+    }
+    match trimmed {
+        "/expand" => {
+            screen.expand_latest_tool();
+        }
+        _ => {
+            let n = trimmed
+                .strip_prefix("/expand ")
+                .and_then(|rest| rest.trim().parse::<usize>().ok())
+                .expect("recognized means a valid ordinal");
+            screen.expand_tool(n);
+        }
+    }
+    screen.input.clear();
+    true
+}
+
 enum UiMsg {
     Agent(AgentEvent),
     Command(control::UiCommand),
@@ -171,29 +212,43 @@ async fn main() -> Result<()> {
     let cli_config = CliConfig::load("pluto.toml").unwrap_or_default();
     let app = app::App::new();
 
-    run_app(
+    run_app(RunAppArgs {
         app,
         runner,
-        &session_id,
-        &db,
+        session_id: &session_id,
+        db: &db,
         event_rx,
         input_rx,
-        &cli_config,
+        cli_config: &cli_config,
         mock_mode,
-    )
+    })
     .await
 }
 
-async fn run_app<H: HistoryStore + Send + Sync + 'static>(
-    mut app: app::App,
+/// Bundled dependencies for `run_app`, grouped to keep the UI-loop entry
+/// signature narrow (clippy::too-many-arguments). Plain transport struct.
+struct RunAppArgs<'a, H: HistoryStore + Send + Sync + 'static> {
+    app: app::App,
     runner: Arc<AgentRunner<H>>,
-    session_id: &str,
-    db: &Arc<SqliteStore>,
-    mut event_rx: mpsc::Receiver<AgentEvent>,
+    session_id: &'a str,
+    db: &'a Arc<SqliteStore>,
+    event_rx: mpsc::Receiver<AgentEvent>,
     input_rx: mpsc::Receiver<pluto_engine::agent::AgentInput>,
-    cli_config: &CliConfig,
+    cli_config: &'a CliConfig,
     mock_mode: Option<mock::MockMode>,
-) -> Result<()> {
+}
+
+async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H>) -> Result<()> {
+    let RunAppArgs {
+        mut app,
+        runner,
+        session_id,
+        db,
+        mut event_rx,
+        input_rx,
+        cli_config,
+        mock_mode,
+    } = args;
     let theme = Theme::from(&cli_config.theme);
     let mut renderer = ui::Renderer::new(theme);
     let mut screen = ui::model::Screen::new();
@@ -300,8 +355,21 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                                         persist_ui_config(&screen);
                                         needs_draw = true;
                                     }
+                                crossterm::event::KeyCode::Char('o')
+                                    if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+                                        // Expand the most recent truncated tool output by
+                                        // cementing a new block. Silent no-op when nothing
+                                        // is truncated.
+                                        if screen.expand_latest_tool() {
+                                            needs_draw = true;
+                                        }
+                                    }
                                 crossterm::event::KeyCode::Enter => {
-                                    if let Some(input) = screen.submit_input() {
+                                    // UI slash commands (/expand) are consumed locally and
+                                    // never reach the LLM or the history db.
+                                    if handle_slash_command(&mut screen) {
+                                        needs_draw = true;
+                                    } else if let Some(input) = screen.submit_input() {
                                         db.save_message(
                                             session_id,
                                             Message {

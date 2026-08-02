@@ -23,6 +23,8 @@ pub enum Step {
     Usage(u32, u32),
     Error(String),
     Tick,
+    /// Expand the most recent truncated tool output (`expand_latest_tool`).
+    Expand,
 }
 
 pub fn step_strategy() -> impl Strategy<Value = Step> {
@@ -47,6 +49,7 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
             .boxed(),
         Just(Step::Error("boom".to_string())).boxed(),
         Just(Step::Tick).boxed(),
+        Just(Step::Expand).boxed(),
     ]
 }
 
@@ -92,6 +95,9 @@ pub fn apply(screen: &mut Screen, step: &Step) {
         }),
         Step::Error(e) => screen.on_event(AgentEvent::Error(e.clone())),
         Step::Tick => screen.tick(),
+        Step::Expand => {
+            screen.expand_latest_tool();
+        }
     }
 }
 
@@ -283,6 +289,14 @@ pub fn expected_content(screen: &Screen) -> Vec<String> {
                     for line in output.lines() {
                         push_token(&mut tokens, line);
                     }
+                }
+            }
+            // Expanded bodies render in BOTH layouts (explicit override of
+            // zen's summary-only rule), so gate on the variant, not layout.
+            crate::ui::model::LiveContent::ToolExpanded { name, output, .. } => {
+                push_token(&mut tokens, name);
+                for line in output.lines() {
+                    push_token(&mut tokens, line);
                 }
             }
             crate::ui::model::LiveContent::Error(text) => push_token(&mut tokens, text),

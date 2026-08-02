@@ -6,7 +6,7 @@ use termimad::MadSkin;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Theme;
-use crate::ui::model::{CementedItem, LiveContent, Screen, UiLayout};
+use crate::ui::model::{CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, UiLayout};
 use pluto_engine::agent::ToolStatus;
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -84,13 +84,34 @@ pub fn layout(
     let layout = screen.layout;
 
     let mut lines: Vec<Line> = Vec::new();
+    // 1-based ordinal of each truncated tool in this frame, computed here where
+    // the whole cemented list is visible (stable within the frame; also the
+    // numbering `/expand <n>` uses — see render_tool / UI_TOOL_EXPAND_PLAN.md).
+    let mut truncated_seen = 0usize;
     for (index, item) in screen.cemented.iter().enumerate() {
         // Turn spacing: one blank line before each user echo (except the very
         // first transcript item) — the "line height" between turns.
         if index > 0 && matches!(item.content, LiveContent::Echo(_)) {
             lines.push(Line::new(Region::Cement, String::new(), Some(item.id)));
         }
-        for text in render_cemented_item(item, width, screen.tick, skin, theme, layout) {
+        let truncated_ordinal = match &item.content {
+            LiveContent::ToolComplete { output, .. }
+                if output.lines().count() > MAX_TOOL_BODY_LINES =>
+            {
+                truncated_seen += 1;
+                Some(truncated_seen)
+            }
+            _ => None,
+        };
+        for text in render_cemented_item(
+            item,
+            width,
+            screen.tick,
+            skin,
+            theme,
+            layout,
+            truncated_ordinal,
+        ) {
             lines.push(Line::new(Region::Cement, text, Some(item.id)));
         }
     }
@@ -236,21 +257,36 @@ fn render_cemented_item(
     skin: &MadSkin,
     theme: &Theme,
     layout: UiLayout,
+    truncated_ordinal: Option<usize>,
 ) -> Vec<String> {
-    if let LiveContent::ToolComplete { output, .. } = &item.content {
-        return render_tool(item, output, width, theme, layout);
+    match &item.content {
+        LiveContent::ToolComplete { output, .. } => {
+            render_tool(item, output, width, theme, layout, truncated_ordinal)
+        }
+        LiveContent::ToolExpanded { name, args, output } => {
+            render_expanded_tool(name, args, output, width, theme)
+        }
+        _ => render_item(&item.content, width, tick, skin, theme, layout),
     }
-    render_item(&item.content, width, tick, skin, theme, layout)
 }
 
 /// Render a completed tool call as plain text (summary + output body) that
-/// scrolls into the terminal transcript, like Claude/Codex. No expand/collapse.
+/// scrolls into the terminal transcript, like Claude/Codex. Bodies longer than
+/// `MAX_TOOL_BODY_LINES` are truncated at render time with an expand hint; the
+/// rest is reachable via `/expand` / `ctrl+o`, which cements a NEW `ToolExpanded`
+/// item (the truncated original is never mutated).
+///
+/// `truncated_ordinal` is the 1-based ordinal of this tool among all truncated
+/// tools in the frame, computed in `layout()` where the whole cemented list is
+/// visible (never per-item here — that would be unstable). `None` when this
+/// tool is not truncated.
 fn render_tool(
     item: &CementedItem,
     output: &str,
     width: u16,
     theme: &Theme,
     layout: UiLayout,
+    truncated_ordinal: Option<usize>,
 ) -> Vec<String> {
     let (name, args, status) = match &item.content {
         LiveContent::ToolComplete {
@@ -258,12 +294,26 @@ fn render_tool(
         } => (name.as_str(), args.as_str(), *status),
         _ => ("?", "", ToolStatus::Ok),
     };
-    // ok → green ✓, err → red ✗; summary is the tool call, output body is
-    // indented 2 spaces in muted (suppressed entirely in zen).
     let (color, marker) = match status {
         ToolStatus::Ok => (theme.tool_result, "✓"),
         ToolStatus::Err => (theme.error, "✗"),
     };
+    let total_lines = output.lines().count();
+    if total_lines > MAX_TOOL_BODY_LINES {
+        let ordinal = truncated_ordinal.unwrap_or(0);
+        let summary = format!("{marker} #{ordinal} {name}({args})");
+        let mut lines = themed_wrapped(&summary, width, color);
+        if layout.shows_tool_output() {
+            let body_width = width.saturating_sub(2).max(1);
+            for line in wrap_text(&take_lines(output, MAX_TOOL_BODY_LINES), body_width) {
+                lines.push(styled(&format!("  {line}"), theme.muted));
+            }
+            let hidden = total_lines - MAX_TOOL_BODY_LINES;
+            let hint = format!("  … +{hidden} lines · ctrl+o to expand");
+            lines.extend(themed_wrapped(&hint, width, theme.muted));
+        }
+        return lines;
+    }
     let summary = format!("{marker} {name}({args})");
     let mut lines = themed_wrapped(&summary, width, color);
     if layout.shows_tool_output() && !output.is_empty() {
@@ -271,6 +321,30 @@ fn render_tool(
         for line in wrap_text(output, body_width) {
             lines.push(styled(&format!("  {line}"), theme.muted));
         }
+    }
+    lines
+}
+
+/// Render a `ToolExpanded` cemented item: header `↳ {name}({args}) — full
+/// output` in `theme.tool_call`, then the full output body with the usual
+/// 2-space muted indent. Renders in BOTH layouts — the explicit user request
+/// overrides zen's summary-only rule (all width-bound invariants still hold;
+/// everything goes through `themed_wrapped`/`styled`).
+fn render_expanded_tool(
+    name: &str,
+    args: &str,
+    output: &str,
+    width: u16,
+    theme: &Theme,
+) -> Vec<String> {
+    let mut lines = themed_wrapped(
+        &format!("↳ {name}({args}) — full output"),
+        width,
+        theme.tool_call,
+    );
+    let body_width = width.saturating_sub(2).max(1);
+    for line in wrap_text(output, body_width) {
+        lines.push(styled(&format!("  {line}"), theme.muted));
     }
     lines
 }
@@ -313,6 +387,9 @@ pub fn render_item(
             themed_wrapped(&format!("◌ {name}({args})"), width, theme.tool_call)
         }
         LiveContent::ToolComplete { .. } => unreachable!("tools render via render_tool"),
+        LiveContent::ToolExpanded { .. } => {
+            unreachable!("expanded tools render via render_expanded_tool")
+        }
         LiveContent::Error(message) => themed_wrapped(&format!("✗ {message}"), width, theme.error),
         LiveContent::Echo(text) => themed_wrapped(&format!("› {text}"), width, theme.user),
     }
@@ -367,6 +444,13 @@ pub fn wrap_text(text: &str, width: u16) -> Vec<String> {
     lines
 }
 
+/// The first `n` source lines of `text` (newline-split). Used to truncate tool
+/// output on source lines BEFORE wrapping, so a single wrapped body line never
+/// silently pushes past the budget.
+fn take_lines(text: &str, n: usize) -> String {
+    text.split('\n').take(n).collect::<Vec<_>>().join("\n")
+}
+
 pub fn strip_ansi(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -388,7 +472,9 @@ pub fn strip_ansi(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Frame, Region, layout, render_item, render_tool, strip_ansi, wrap_text};
+    use super::{
+        Frame, MAX_TOOL_BODY_LINES, Region, layout, render_item, render_tool, strip_ansi, wrap_text,
+    };
     use crate::theme::Theme;
     use crate::ui::model::{CementedItem, LiveContent, Mode, Screen, UiLayout};
     use termimad::MadSkin;
@@ -525,7 +611,7 @@ mod tests {
                 LiveContent::ToolComplete { output, .. } => output.as_str(),
                 _ => "",
             };
-            render_tool(item, output, 40, &theme, UiLayout::Transcript)
+            render_tool(item, output, 40, &theme, UiLayout::Transcript, None)
         };
         let ok = mk(&tool_item(1, ToolStatus::Ok));
         let err = mk(&tool_item(2, ToolStatus::Err));
@@ -642,6 +728,112 @@ mod tests {
             }
             assert!(joined.contains("bash"), "{joined}");
             assert!(joined.contains("file1"), "{joined}");
+        }
+    }
+
+    /// Tool expansion (docs/UI_TOOL_EXPAND_PLAN.md): a >`MAX_TOOL_BODY_LINES`
+    /// `ToolComplete` renders truncated with a `#n` ordinal + expand hint; a
+    /// `ToolExpanded` item renders the full block in BOTH layouts.
+    #[test]
+    fn golden_truncated_and_expanded_tools() {
+        let skin = MadSkin::default();
+        // `MAX_TOOL_BODY_LINES + 3` source lines: 10 visible, 3 hidden.
+        let long_output = (0..(MAX_TOOL_BODY_LINES + 3))
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let truncated_item = CementedItem {
+            id: 1,
+            content: LiveContent::ToolComplete {
+                name: "bash".to_string(),
+                args: "cargo clippy".to_string(),
+                output: long_output.clone(),
+                status: ToolStatus::Ok,
+            },
+        };
+        let expanded_item = CementedItem {
+            id: 2,
+            content: LiveContent::ToolExpanded {
+                name: "bash".to_string(),
+                args: "cargo clippy".to_string(),
+                output: long_output.clone(),
+            },
+        };
+
+        // Rendered separately so `contains`/`!contains` assertions stay scoped
+        // to one block (the expanded body would re-introduce the hidden lines).
+        for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
+            let mut truncated_screen = Screen::new();
+            truncated_screen.cemented.push(truncated_item.clone());
+            truncated_screen.layout = ui_layout;
+            let frame = layout(&truncated_screen, 40, 40, &skin, &Theme::dark());
+            let joined = frame
+                .lines
+                .iter()
+                .map(|l| strip_ansi(&l.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            // Summary carries the 1-based ordinal in both layouts.
+            assert!(joined.contains("#1"), "{ui_layout:?}:\n{joined}");
+            match ui_layout {
+                UiLayout::Transcript => {
+                    // First MAX lines visible, hidden ones not, hint present.
+                    assert!(joined.contains("line0"), "{ui_layout:?}:\n{joined}");
+                    assert!(
+                        joined.contains(&format!("line{}", MAX_TOOL_BODY_LINES - 1)),
+                        "{ui_layout:?}:\n{joined}"
+                    );
+                    assert!(
+                        !joined.contains(&format!("line{}", MAX_TOOL_BODY_LINES)),
+                        "{ui_layout:?}:\n{joined}"
+                    );
+                    assert!(
+                        joined.contains("ctrl+o to expand"),
+                        "{ui_layout:?}:\n{joined}"
+                    );
+                }
+                UiLayout::Zen => {
+                    // Summary-only: body and hint are hidden.
+                    assert!(!joined.contains("line0"), "{ui_layout:?}:\n{joined}");
+                    assert!(!joined.contains("ctrl+o"), "{ui_layout:?}:\n{joined}");
+                }
+            }
+
+            let mut expanded_screen = Screen::new();
+            expanded_screen.cemented.push(expanded_item.clone());
+            expanded_screen.layout = ui_layout;
+            let frame = layout(&expanded_screen, 40, 40, &skin, &Theme::dark());
+            let joined = frame
+                .lines
+                .iter()
+                .map(|l| strip_ansi(&l.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            // Full body renders in BOTH layouts (explicit zen override).
+            assert!(
+                joined.contains("bash(cargo clippy)"),
+                "{ui_layout:?}:\n{joined}"
+            );
+            assert!(joined.contains("line0"), "{ui_layout:?}:\n{joined}");
+            assert!(
+                joined.contains(&format!("line{}", MAX_TOOL_BODY_LINES)),
+                "{ui_layout:?}:\n{joined}"
+            );
+        }
+
+        // Combined screen, snapshot per layout/width like golden_ansi_stripped_frames.
+        for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
+            for width in [20u16, 40u16, 80u16] {
+                let mut screen = Screen::new();
+                screen.cemented.push(truncated_item.clone());
+                screen.cemented.push(expanded_item.clone());
+                screen.layout = ui_layout;
+                let frame = layout(&screen, width, 40, &skin, &Theme::dark());
+                let text: Vec<String> = frame.lines.iter().map(|l| strip_ansi(&l.text)).collect();
+                let name = format!("expand-{ui_layout:?}-{width}");
+                insta::assert_snapshot!(name, text.join("\n"));
+            }
         }
     }
 

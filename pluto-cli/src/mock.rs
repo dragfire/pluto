@@ -73,10 +73,10 @@ pub fn parse_mode(args: &[String]) -> Result<Option<MockMode>> {
             _ => None,
         };
 
-        if let Some(parsed) = parsed {
-            if mode.replace(parsed).is_some() {
-                bail!("only one mock mode may be specified")
-            }
+        if let Some(parsed) = parsed
+            && mode.replace(parsed).is_some()
+        {
+            bail!("only one mock mode may be specified")
         }
         index += 1;
     }
@@ -253,10 +253,10 @@ fn parse_fixture(content: &str, source: String) -> Result<Vec<FixtureLine>> {
         }
         let entry: FixtureLine = serde_json::from_str(line)
             .with_context(|| format!("invalid fixture entry at {source}:{line_number}"))?;
-        if let Some(previous) = previous_at_ms {
-            if entry.at_ms < previous {
-                bail!("fixture timestamps must be nondecreasing at {source}:{line_number}");
-            }
+        if let Some(previous) = previous_at_ms
+            && entry.at_ms < previous
+        {
+            bail!("fixture timestamps must be nondecreasing at {source}:{line_number}");
         }
         previous_at_ms = Some(entry.at_ms);
         fixture.push(entry);
@@ -580,9 +580,9 @@ pub async fn mock_engine<H: HistoryStore>(
 
         let script = MockScript::ALL[script_index % MockScript::ALL.len()];
         script_index += 1;
-        let mut events = events_for(script).into_iter();
+        let events = events_for(script).into_iter();
 
-        while let Some(event) = events.next() {
+        for event in events {
             let should_emit = tokio::select! {
                 incoming = input_rx.recv() => {
                     match incoming {

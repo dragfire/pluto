@@ -112,41 +112,41 @@ impl SseStreamParser for OpenAiParser {
         }
 
         // 2. Check for tool_calls completion
-        if let Some(reason) = &choice.finish_reason {
-            if reason == "tool_calls" {
-                let completed: Vec<ToolCall> = self.tc_assembler.assemble();
-                if !completed.is_empty() {
-                    tracing::debug!(assembled_tool_calls = ?completed, "Assembled tool calls");
-                    events.push(StreamEvent::ToolCalls(completed));
-                }
+        if let Some(reason) = &choice.finish_reason
+            && reason == "tool_calls"
+        {
+            let completed: Vec<ToolCall> = self.tc_assembler.assemble();
+            if !completed.is_empty() {
+                tracing::debug!(assembled_tool_calls = ?completed, "Assembled tool calls");
+                events.push(StreamEvent::ToolCalls(completed));
             }
         }
 
         // 3. Process reasoning chunk
-        if let Some(reasoning) = choice.delta.reasoning.as_ref() {
-            if !reasoning.is_empty() {
-                tracing::debug!(reasoning = %reasoning, "ReasoningChunk");
-                events.push(StreamEvent::ReasoningChunk(reasoning.to_string()));
-            }
+        if let Some(reasoning) = choice.delta.reasoning.as_ref()
+            && !reasoning.is_empty()
+        {
+            tracing::debug!(reasoning = %reasoning, "ReasoningChunk");
+            events.push(StreamEvent::ReasoningChunk(reasoning.to_string()));
         }
 
         // 4. Finally, process text chunk
-        if let Some(content) = choice.delta.content.as_ref() {
-            if !content.is_empty() {
-                tracing::debug!(content = %content, "TextChunk");
-                events.push(StreamEvent::TextChunk(content.to_string()));
-            }
+        if let Some(content) = choice.delta.content.as_ref()
+            && !content.is_empty()
+        {
+            tracing::debug!(content = %content, "TextChunk");
+            events.push(StreamEvent::TextChunk(content.to_string()));
         }
 
         // 5. If finished with "stop", emit Done LAST (after yielding any final text/tool_calls)
-        if let Some(reason) = &choice.finish_reason {
-            if reason == "stop" {
-                tracing::debug!("Stream finished: finish_reason=stop");
-                events.push(StreamEvent::Done {
-                    stop_reason: StopReason::EndTurn,
-                    usage: self.last_usage.take(),
-                });
-            }
+        if let Some(reason) = &choice.finish_reason
+            && reason == "stop"
+        {
+            tracing::debug!("Stream finished: finish_reason=stop");
+            events.push(StreamEvent::Done {
+                stop_reason: StopReason::EndTurn,
+                usage: self.last_usage.take(),
+            });
         }
 
         Ok(events)

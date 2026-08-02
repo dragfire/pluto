@@ -58,8 +58,8 @@
 </head>
 <body data-theme="dark" data-mode="normal">
 
-<h1>Pluto TUI — five candidate designs</h1>
-<p class="sub">Same session (<code>pluto-cli/fixtures/stress-mix.jsonl</code>) rendered five ways.
+<h1>Pluto TUI — eight candidate designs</h1>
+<p class="sub">Same session (<code>pluto-cli/fixtures/stress-mix.jsonl</code>) rendered eight ways.
 Everything below uses only what a real terminal can do: box-drawing glyphs, 256-color ANSI, indentation.
 Dark theme is kanagawa (default); light is kanagawa lotus. Each design has a zen mode.</p>
 
@@ -262,6 +262,119 @@ reasoning, tool output bodies, status, and box chrome.</p>
 │ › <span class="c">▊</span>
 └───────────────────────────────────────────────────────────────────────┘
 <span class="m">build · transcript · ctx 349/200000 · +349 in · +140 out</span></span><span class="zen-only">› <span class="c">▊</span></span></pre>
+</section>
+
+<!-- =================================================================== -->
+<section class="design">
+<h2>F — Collapsible tools <span class="m">(A with foldable output bodies)</span></h2>
+<p class="desc">A's one-line tool summaries, but the output body hides behind a <code>▸</code> fold
+and expands in place on a keybind (the first tool here is shown expanded as <code>▾</code>). Folds
+make long command output non-threatening while keeping the scrollback shape of A. Zen is identical
+to A's: reasoning, tool bodies, status, and box chrome drop away.</p>
+<pre class="term"><span class="u">› Run the full check pipeline in one go: fmt, clippy, test, then a release build.</span>
+<span class="r no-zen">∴ Four sequential tool calls with no prose between them. This is the tool-barrage path.</span>
+<span class="ok">✓</span> <span class="t">bash(cargo fmt --check)</span><span class="c no-zen">  ▾</span>
+<span class="m no-zen">  fmt: all files formatted</span>
+<span class="ok">✓</span> <span class="t">bash(cargo clippy --all-targets -- -D warnings)</span><span class="c no-zen">  ▸</span>
+<span class="ok">✓</span> <span class="t">bash(cargo test --workspace --quiet)</span><span class="c no-zen">  ▸</span>
+<span class="ok">✓</span> <span class="t">bash(cargo build --release)</span><span class="c no-zen">  ▸</span>
+Pipeline complete. One clippy warning on the unused `sig` binding in signer.rs to clean up.
+
+<span class="u">› The release build is slow. Trace where build time is going and suggest one concrete fix.</span>
+<span class="r no-zen">∴ Need build timing. I'll run cargo build --timings to see crate-level duration.</span>
+<span class="ok">✓</span> <span class="t">bash(cargo build --release --timings)</span><span class="c no-zen">  ▾</span>
+<span class="m no-zen">  Time: 65.4s total — pluto-engine 28.1s, syn 15.0s, serde_derive 9.2s, pluto-cli 8.4s</span>
+<span class="r no-zen">∴ pluto-engine dominates at 28s. Likely a heavy serde/syn derive graph every build.</span>
+One concrete fix: enable incremental caching for the `syn`/`serde_derive` proc-macro crates,
+or move the big enum derives behind a shared crate so they compile once.
+
+<span class="u">› Throw some degenerate output at the renderer: whitespace chunks, interrupted answer.</span>
+A real answer starts here, and then the stream is interrupted before finishing. This tail los
+<span class="err">✗ mock provider disconnected mid-stream</span>
+
+<span class="u">› Okay, wrap it up with the final summary.</span>
+<span class="c">⠇ Thinking…</span>
+
+<span class="no-zen">╭──────────────────────────────────────────────────────────────────────╮
+│ › <span class="c">▊</span>                                                                  │
+╰──────────────────────────────────────────────────────────────────────╯
+<span class="m">[build] transcript   ctx 349/200000   in 349   out 140</span></span><span class="zen-only"><span class="m">› </span><span class="c">▊</span></span></pre>
+</section>
+
+<!-- =================================================================== -->
+<section class="design">
+<h2>G — Barrage folding <span class="m">(A that groups the tool barrage)</span></h2>
+<p class="desc">Consecutive tool calls with no prose between them — the exact pattern this fixture
+stresses — collapse into a single <code>✓ bash × 4</code> row; expanding reveals per-tool one-liners.
+A lone tool call renders exactly as in A. Zen keeps just the group header row.</p>
+<pre class="term"><span class="u">› Run the full check pipeline in one go: fmt, clippy, test, then a release build.</span>
+<span class="r no-zen">∴ Four sequential calls, no prose between. Detected as one barrage unit.</span>
+<span class="ok">✓</span> <span class="t">bash × 4</span> <span class="m">· fmt --check, clippy, test, build --release</span><span class="c no-zen">  ▸</span>
+<span class="m no-zen">    <span class="ok">✓</span> <span class="t">fmt --check</span> — all files formatted</span>
+<span class="m no-zen">    <span class="ok">✓</span> <span class="t">clippy -D warnings</span> — 1 warning (unused `sig`, signer.rs:22)</span>
+<span class="m no-zen">    <span class="ok">✓</span> <span class="t">test --workspace</span> — ok. 211 passed; 1 ignored</span>
+<span class="m no-zen">    <span class="ok">✓</span> <span class="t">build --release</span> — Finished [optimized]</span>
+Pipeline complete. One clippy warning on the unused `sig` binding in signer.rs to clean up.
+
+<span class="u">› The release build is slow. Trace where build time is going and suggest one concrete fix.</span>
+<span class="r no-zen">∴ Need build timing. I'll run cargo build --timings to see crate-level duration.</span>
+<span class="ok">✓</span> <span class="t">bash(cargo build --release --timings)</span>
+<span class="m no-zen">  Time: 65.4s total — pluto-engine 28.1s, syn 15.0s, serde_derive 9.2s, pluto-cli 8.4s</span>
+<span class="r no-zen">∴ pluto-engine dominates at 28s. Likely a heavy serde/syn derive graph every build.</span>
+One concrete fix: enable incremental caching for the `syn`/`serde_derive` proc-macro crates,
+or move the big enum derives behind a shared crate so they compile once.
+
+<span class="u">› Throw some degenerate output at the renderer: whitespace chunks, interrupted answer.</span>
+A real answer starts here, and then the stream is interrupted before finishing. This tail los
+<span class="err">✗ mock provider disconnected mid-stream</span>
+
+<span class="u">› Okay, wrap it up with the final summary.</span>
+<span class="c">⠇ Thinking…</span>
+
+<span class="no-zen">╭──────────────────────────────────────────────────────────────────────╮
+│ › <span class="c">▊</span>                                                                  │
+╰──────────────────────────────────────────────────────────────────────╯
+<span class="m">[build] transcript   ctx 349/200000   in 349   out 140</span></span><span class="zen-only"><span class="m">› </span><span class="c">▊</span></span></pre>
+</section>
+
+<!-- =================================================================== -->
+<section class="design">
+<h2>H — Reasoning on demand <span class="m">(A with reasoning folded by default)</span></h2>
+<p class="desc">Reasoning is hidden by default: a single dim purple line summarizes each thought with
+an <code>[↗ N lines]</code> expand hint in place of the full text. Tool calls and answers read like
+plain A. Zen drops the reasoning summaries entirely.</p>
+<pre class="term"><span class="u">› Run the full check pipeline in one go: fmt, clippy, test, then a release build.</span>
+<span class="r no-zen">∴ tool-barrage · 4 calls, no prose between<span class="c">        [↗ 2 lines]</span></span>
+<span class="ok">✓</span> <span class="t">bash(cargo fmt --check)</span>
+<span class="m no-zen">  fmt: all files formatted</span>
+<span class="ok">✓</span> <span class="t">bash(cargo clippy --all-targets -- -D warnings)</span>
+<span class="m no-zen">  warning: unused variable `sig` in src/signer.rs:22</span>
+<span class="m no-zen">  warning: `pluto-engine` generated 1 warning</span>
+<span class="ok">✓</span> <span class="t">bash(cargo test --workspace --quiet)</span>
+<span class="m no-zen">  test result: ok. 211 passed; 1 ignored; 0 failed</span>
+<span class="ok">✓</span> <span class="t">bash(cargo build --release)</span>
+<span class="m no-zen">  Finished release profile [optimized]</span>
+Pipeline complete. One clippy warning on the unused `sig` binding in signer.rs to clean up.
+
+<span class="u">› The release build is slow. Trace where build time is going and suggest one concrete fix.</span>
+<span class="r no-zen">∴ plan: cargo build --timings for crate-level durations<span class="c">   [↗ 1 line]</span></span>
+<span class="ok">✓</span> <span class="t">bash(cargo build --release --timings)</span>
+<span class="m no-zen">  Time: 65.4s total — pluto-engine 28.1s, syn 15.0s, serde_derive 9.2s, pluto-cli 8.4s</span>
+<span class="r no-zen">∴ engine dominates · serde/syn derive graph recompiles each build<span class="c">   [↗ 1 line]</span></span>
+One concrete fix: enable incremental caching for the `syn`/`serde_derive` proc-macro crates,
+or move the big enum derives behind a shared crate so they compile once.
+
+<span class="u">› Throw some degenerate output at the renderer: whitespace chunks, interrupted answer.</span>
+A real answer starts here, and then the stream is interrupted before finishing. This tail los
+<span class="err">✗ mock provider disconnected mid-stream</span>
+
+<span class="u">› Okay, wrap it up with the final summary.</span>
+<span class="c">⠇ Thinking…</span>
+
+<span class="no-zen">╭──────────────────────────────────────────────────────────────────────╮
+│ › <span class="c">▊</span>                                                                  │
+╰──────────────────────────────────────────────────────────────────────╯
+<span class="m">[build] transcript   ctx 349/200000   in 349   out 140</span></span><span class="zen-only"><span class="m">› </span><span class="c">▊</span></span></pre>
 </section>
 
 <script>
