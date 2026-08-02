@@ -308,10 +308,12 @@ fn render_tool(
             for line in wrap_text(&take_lines(output, MAX_TOOL_BODY_LINES), body_width) {
                 lines.push(styled(&format!("  {line}"), theme.muted));
             }
-            let hidden = total_lines - MAX_TOOL_BODY_LINES;
-            let hint = format!("  … +{hidden} lines · ctrl+o to expand");
-            lines.extend(themed_wrapped(&hint, width, theme.muted));
         }
+        // The hint renders in BOTH layouts: zen hides the body but still needs
+        // to signal that output exists and how to reach it. One muted line.
+        let hidden = total_lines - MAX_TOOL_BODY_LINES;
+        let hint = format!("  … +{hidden} lines · ctrl+o to expand");
+        lines.extend(themed_wrapped(&hint, width, theme.muted));
         return lines;
     }
     let summary = format!("{marker} {name}({args})");
@@ -794,9 +796,13 @@ mod tests {
                     );
                 }
                 UiLayout::Zen => {
-                    // Summary-only: body and hint are hidden.
+                    // Summary + hint render (truncation must stay discoverable),
+                    // but the body itself is hidden.
                     assert!(!joined.contains("line0"), "{ui_layout:?}:\n{joined}");
-                    assert!(!joined.contains("ctrl+o"), "{ui_layout:?}:\n{joined}");
+                    assert!(
+                        joined.contains("ctrl+o to expand"),
+                        "{ui_layout:?}:\n{joined}"
+                    );
                 }
             }
 

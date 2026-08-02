@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use pluto_engine::agent::{AgentEvent, ToolStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +150,14 @@ pub struct Screen {
     pub context_limit: u32,
     pub tick: usize,
     busy: bool,
+    /// Cement ids of truncated `ToolComplete` items that already have a
+    /// `ToolExpanded` companion (created via `ctrl+o` or `/expand`). Repeated
+    /// `ctrl+o` picks the most recent truncated tool NOT in this set, so it
+    /// cycles to progressively older tools instead of duplicating the newest
+    /// expansion. Explicit `/expand <n>` ignores the set for selection
+    /// (explicit is explicit) but still records its target, keeping the
+    /// "one companion per tool" rule consistent across both entry points.
+    expanded_tools: HashSet<u64>,
     next_cement_id: u64,
 }
 
@@ -170,6 +180,7 @@ impl Screen {
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
             busy: false,
+            expanded_tools: HashSet::new(),
             next_cement_id: 1,
         }
     }
@@ -309,15 +320,22 @@ impl Screen {
         self.output_tokens = self.output_tokens.saturating_add(output_tokens);
     }
 
-    /// Expand the most recent truncated `ToolComplete` (output exceeding
-    /// `MAX_TOOL_BODY_LINES`) by cementing a NEW `ToolExpanded` item that
-    /// clones its name/args/full output. Returns `false` (no-op, no cement, no
-    /// status flash) when nothing is truncated — the caller stays silent.
+    /// Expand the most recent truncated `ToolComplete` that does NOT already
+    /// have an expansion companion (output exceeding `MAX_TOOL_BODY_LINES`) by
+    /// cementing a NEW `ToolExpanded` item that clones its name/args/full
+    /// output. Repeated calls cycle to progressively older truncated tools.
+    /// Returns `false` (no-op, no cement, no status flash) when nothing
+    /// truncated is left unexpanded — the caller stays silent.
     pub fn expand_latest_tool(&mut self) -> bool {
-        let truncated = self.truncated_tools();
-        let Some(item) = truncated.last() else {
+        let item = self
+            .truncated_tools()
+            .into_iter()
+            .rev()
+            .find(|item| !self.expanded_tools.contains(&item.id));
+        let Some(item) = item else {
             return false;
         };
+        let id = item.id;
         let LiveContent::ToolComplete {
             name, args, output, ..
         } = &item.content
@@ -329,12 +347,15 @@ impl Screen {
             args: args.clone(),
             output: output.clone(),
         });
+        self.expanded_tools.insert(id);
         true
     }
 
     /// Expand the n-th (1-based) truncated `ToolComplete` in chronological
-    /// order, for `/expand <n>`. Same contract as `expand_latest_tool`:
-    /// `false` (silent no-op) for `n == 0` or an out-of-range ordinal.
+    /// order, for `/expand <n>`. Unconditional selection: `/expand 1` twice
+    /// appends a second companion (explicit is explicit). The target id is
+    /// still recorded so a later `ctrl+o` won't re-pick it. Returns `false`
+    /// (silent no-op) for `n == 0` or an out-of-range ordinal.
     pub fn expand_tool(&mut self, n: usize) -> bool {
         if n == 0 {
             return false;
@@ -343,6 +364,7 @@ impl Screen {
         let Some(item) = truncated.get(n - 1) else {
             return false;
         };
+        let id = item.id;
         let LiveContent::ToolComplete {
             name, args, output, ..
         } = &item.content
@@ -354,6 +376,7 @@ impl Screen {
             args: args.clone(),
             output: output.clone(),
         });
+        self.expanded_tools.insert(id);
         true
     }
 
@@ -574,5 +597,79 @@ mod tests {
         assert!(screen.expand_latest_tool());
         assert_eq!(screen.cemented.last().unwrap().id, base);
         assert_eq!(screen.next_cement_id, base + 1);
+    }
+
+    #[test]
+    fn expand_latest_cycles_to_older_tools_on_repeat() {
+        let mut screen = Screen::new();
+        screen
+            .cemented
+            .push(truncated_tool(1, &long_tool_output("first")));
+        screen
+            .cemented
+            .push(truncated_tool(2, &long_tool_output("second")));
+        screen
+            .cemented
+            .push(truncated_tool(3, &long_tool_output("third")));
+
+        // Repeated ctrl+o expands newest → older → oldest, never duplicating.
+        assert!(screen.expand_latest_tool());
+        assert!(matches!(
+            &screen.cemented[3].content,
+            LiveContent::ToolExpanded { output, .. }
+                if output == &long_tool_output("third")
+        ));
+        assert!(screen.expand_latest_tool());
+        assert!(matches!(
+            &screen.cemented[4].content,
+            LiveContent::ToolExpanded { output, .. }
+                if output == &long_tool_output("second")
+        ));
+        assert!(screen.expand_latest_tool());
+        assert!(matches!(
+            &screen.cemented[5].content,
+            LiveContent::ToolExpanded { output, .. }
+                if output == &long_tool_output("first")
+        ));
+
+        // All three expanded: further ctrl+o is a silent no-op.
+        assert!(!screen.expand_latest_tool());
+        assert_eq!(screen.cemented.len(), 6);
+    }
+
+    #[test]
+    fn explicit_expand_is_unconditional_but_records_the_id() {
+        let mut screen = Screen::new();
+        screen
+            .cemented
+            .push(truncated_tool(1, &long_tool_output("first")));
+        screen
+            .cemented
+            .push(truncated_tool(2, &long_tool_output("second")));
+
+        // Explicit /expand 1 twice appends twice — explicit is explicit.
+        assert!(screen.expand_tool(1));
+        assert!(screen.expand_tool(1));
+        assert_eq!(screen.cemented.len(), 4);
+        assert!(matches!(
+            &screen.cemented[2].content,
+            LiveContent::ToolExpanded { output, .. }
+                if output == &long_tool_output("first")
+        ));
+        assert!(matches!(
+            &screen.cemented[3].content,
+            LiveContent::ToolExpanded { output, .. }
+                if output == &long_tool_output("first")
+        ));
+
+        // The recorded ids make ctrl+o pick the never-expanded tool.
+        assert!(screen.expand_latest_tool());
+        assert!(matches!(
+            &screen.cemented[4].content,
+            LiveContent::ToolExpanded { output, .. }
+                if output == &long_tool_output("second")
+        ));
+        assert!(!screen.expand_latest_tool());
+        assert_eq!(screen.cemented.len(), 5);
     }
 }
