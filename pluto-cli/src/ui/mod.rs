@@ -65,6 +65,13 @@ impl<S: TermSink> Renderer<S> {
         &self.previous
     }
 
+    /// Replace the active theme. The next `draw` re-renders the live region in
+    /// the new colors; cemented scrollback keeps its old colors (immutable
+    /// history — intended).
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
     pub fn draw(
         &mut self,
         screen: &mut model::Screen,

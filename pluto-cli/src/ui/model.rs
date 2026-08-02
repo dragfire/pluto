@@ -138,6 +138,60 @@ pub(crate) struct CementedItem {
     pub(crate) content: LiveContent,
 }
 
+/// A slash command the palette can offer and execute (docs/UI_SLASH_PALETTE_PLAN.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlashCommand {
+    /// Canonical command text, e.g. `"theme dark"`. The palette matches a
+    /// typed `/prefix` against the leading segment of this name.
+    pub name: &'static str,
+    /// One-line description rendered as the palette row's trailing column.
+    pub summary: &'static str,
+    /// The effect executing this command produces. Stored on the entry so the
+    /// registry is a single source of truth — a command can never be added
+    /// without its effect.
+    pub effect: CommandEffect,
+}
+
+/// The slash-command registry, in display order. v1: theme + layout.
+pub const SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand {
+        name: "theme dark",
+        summary: "switch to the dark theme (kanagawa)",
+        effect: CommandEffect::SetTheme("dark"),
+    },
+    SlashCommand {
+        name: "theme light",
+        summary: "switch to the light theme (lotus)",
+        effect: CommandEffect::SetTheme("light"),
+    },
+    SlashCommand {
+        name: "layout zen",
+        summary: "distraction-free mode",
+        effect: CommandEffect::SetLayout(UiLayout::Zen),
+    },
+    SlashCommand {
+        name: "layout transcript",
+        summary: "full terminal chrome",
+        effect: CommandEffect::SetLayout(UiLayout::Transcript),
+    },
+];
+
+/// The outcome of executing a slash command. `SetTheme("dark")` is resolved to
+/// a `Theme` by `Theme::by_name` in main.rs; `SetLayout` is applied by
+/// `Screen::apply_effect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandEffect {
+    SetTheme(&'static str),
+    SetLayout(UiLayout),
+}
+
+/// Cursor state for the open slash-command palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaletteState {
+    /// Index into the *current* filtered candidate list.
+    pub selected: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Screen {
     pub live: LiveContent,
@@ -150,6 +204,10 @@ pub struct Screen {
     pub context_limit: u32,
     pub tick: usize,
     busy: bool,
+    /// Open slash-command palette. The invariant "open iff input starts with
+    /// `/`" is maintained centrally by `refresh_palette` (called from
+    /// `push_char`/`pop_char`) plus explicit dismissal in `submit_input`.
+    palette: Option<PaletteState>,
     /// Cement ids of truncated `ToolComplete` items that already have a
     /// `ToolExpanded` companion (created via `ctrl+o` or `/expand`). Repeated
     /// `ctrl+o` picks the most recent truncated tool NOT in this set, so it
@@ -180,6 +238,7 @@ impl Screen {
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
             busy: false,
+            palette: None,
             expanded_tools: HashSet::new(),
             next_cement_id: 1,
         }
@@ -187,10 +246,130 @@ impl Screen {
 
     pub fn push_char(&mut self, c: char) {
         self.input.push(c);
+        self.refresh_palette();
     }
 
     pub fn pop_char(&mut self) {
         self.input.pop();
+        self.refresh_palette();
+    }
+
+    /// Open palette state. Returns `None` when the palette is closed.
+    pub fn palette(&self) -> Option<PaletteState> {
+        self.palette
+    }
+
+    /// The currently matching registry entries, or `[]` when the palette would
+    /// open but nothing matches (the renderer shows a "no matching command"
+    /// row). Palette is open iff `input` starts with `/`; the typed prefix is
+    /// `input[1..]` with leading whitespace trimmed, matched as a prefix of the
+    /// whole candidate name (`/theme d` matches `theme dark`).
+    pub fn palette_candidates(&self) -> Vec<&'static SlashCommand> {
+        if !self.input.starts_with('/') {
+            return Vec::new();
+        }
+        let prefix = self.input[1..].trim_start();
+        SLASH_COMMANDS
+            .iter()
+            .filter(|command| command.name.starts_with(prefix))
+            .collect()
+    }
+
+    /// Move the palette selection up (wrap-around). No-op when closed.
+    pub fn palette_up(&mut self) {
+        if self.palette.is_none() {
+            return;
+        }
+        let count = self.palette_candidates().len();
+        if count == 0 {
+            return;
+        }
+        let palette = self.palette.as_mut().expect("guarded above");
+        palette.selected = (palette.selected + count - 1) % count;
+    }
+
+    /// Move the palette selection down (wrap-around). No-op when closed.
+    pub fn palette_down(&mut self) {
+        if self.palette.is_none() {
+            return;
+        }
+        let count = self.palette_candidates().len();
+        if count == 0 {
+            return;
+        }
+        let palette = self.palette.as_mut().expect("guarded above");
+        palette.selected = (palette.selected + 1) % count;
+    }
+
+    /// Close the palette. No-op when already closed.
+    pub fn palette_dismiss(&mut self) {
+        self.palette = None;
+    }
+
+    /// The currently selected command, if the palette is open and the selection
+    /// indexes a candidate.
+    pub fn palette_selected_command(&self) -> Option<&'static SlashCommand> {
+        let palette = self.palette?;
+        self.palette_candidates().get(palette.selected).copied()
+    }
+
+    /// Resolve what `Enter` should execute: a palette selection wins over a raw
+    /// slash command in the input; otherwise the input is parsed as an exact
+    /// command name. `None` (normal prompt) for non-command input, an open
+    /// palette with no matches, or typed text that never became a `/-prefixed
+    /// command — so a bare "theme dark" question to the LLM is never swallowed.
+    pub fn execute_selected_or_input(&self) -> Option<CommandEffect> {
+        if self.palette.is_some()
+            && let Some(command) = self.palette_selected_command()
+        {
+            return Some(command.effect);
+        }
+        if self.input.starts_with('/') {
+            let name = self.input[1..].trim();
+            if let Some(command) = SLASH_COMMANDS.iter().find(|c| c.name == name) {
+                return Some(command.effect);
+            }
+        }
+        None
+    }
+
+    /// Apply a command effect the screen owns (`SetLayout`). `SetTheme` is not
+    /// applied here — the screen doesn't own the theme. Returns whether the
+    /// layout actually changed.
+    pub fn apply_effect(&mut self, effect: &CommandEffect) -> bool {
+        match effect {
+            CommandEffect::SetLayout(layout) => {
+                if self.layout != *layout {
+                    self.layout = *layout;
+                    true
+                } else {
+                    false
+                }
+            }
+            CommandEffect::SetTheme(_) => false,
+        }
+    }
+
+    /// Reconcile `palette` with the current input so state can't drift. Called
+    /// from every input mutation. All `selected` clamping lives here, never in
+    /// key handlers.
+    fn refresh_palette(&mut self) {
+        if !self.input.starts_with('/') {
+            self.palette = None;
+            return;
+        }
+        let count = self.palette_candidates().len();
+        let should_open = self.palette.is_none();
+        if should_open {
+            self.palette = Some(PaletteState { selected: 0 });
+            return;
+        }
+        let palette = self.palette.as_mut().expect("palette opened above");
+        palette.selected = if count == 0 {
+            0
+        } else {
+            palette.selected.min(count - 1)
+        };
     }
 
     pub fn submit_input(&mut self) -> Option<String> {
@@ -199,6 +378,7 @@ impl Screen {
         }
 
         let input = std::mem::take(&mut self.input);
+        self.palette = None;
         self.cement(LiveContent::Echo(input.clone()));
         self.live = LiveContent::Spinner {
             label: "Thinking".to_string(),
@@ -415,7 +595,10 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
-    use super::{CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout};
+    use super::{
+        CementedItem, CommandEffect, LiveContent, MAX_TOOL_BODY_LINES, Mode, SLASH_COMMANDS,
+        Screen, UiLayout,
+    };
     use pluto_engine::agent::{AgentEvent, ToolStatus};
 
     #[test]
@@ -503,6 +686,164 @@ mod tests {
                 label: "Thinking".to_string()
             }
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Slash-command palette (docs/UI_SLASH_PALETTE_PLAN.md). Registry,
+    // open/close on `/`, prefix filtering, selection wrap, clamping, and the
+    // `Enter` effect precedence.
+    // -----------------------------------------------------------------------
+
+    fn push_all(screen: &mut Screen, text: &str) {
+        for character in text.chars() {
+            screen.push_char(character);
+        }
+    }
+
+    #[test]
+    fn palette_opens_on_slash_and_closes_on_backspace() {
+        let mut screen = Screen::new();
+        assert_eq!(screen.palette(), None);
+        screen.push_char('/');
+        assert!(screen.palette().is_some());
+        // Bare `/` lists every registry command (discoverability).
+        assert_eq!(screen.palette_candidates().len(), SLASH_COMMANDS.len());
+        screen.pop_char();
+        assert_eq!(screen.palette(), None);
+    }
+
+    #[test]
+    fn palette_filters_by_prefix() {
+        let mut screen = Screen::new();
+        push_all(&mut screen, "/theme d");
+        let candidates: Vec<&str> = screen
+            .palette_candidates()
+            .iter()
+            .map(|command| command.name)
+            .collect();
+        assert_eq!(candidates, vec!["theme dark"]);
+    }
+
+    #[test]
+    fn palette_up_down_wraps_around() {
+        let mut screen = Screen::new();
+        screen.push_char('/');
+        let count = screen.palette_candidates().len();
+        assert_eq!(screen.palette().unwrap().selected, 0);
+        screen.palette_down();
+        assert_eq!(screen.palette().unwrap().selected, 1);
+        screen.palette_up();
+        assert_eq!(screen.palette().unwrap().selected, 0);
+        // Down past the last row wraps to the first.
+        for _ in 0..count {
+            screen.palette_down();
+        }
+        assert_eq!(screen.palette().unwrap().selected, 0);
+        // Up from the first row wraps to the last.
+        screen.palette_up();
+        assert_eq!(screen.palette().unwrap().selected, count - 1);
+    }
+
+    #[test]
+    fn palette_clamps_selection_when_filter_shrinks() {
+        let mut screen = Screen::new();
+        screen.push_char('/');
+        screen.palette_down();
+        screen.palette_down();
+        assert_eq!(screen.palette().unwrap().selected, 2);
+        // Narrowing the filter to a single candidate clamps the selection to it.
+        push_all(&mut screen, "theme d");
+        assert_eq!(screen.palette_candidates().len(), 1);
+        assert_eq!(screen.palette().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn palette_reducers_are_noops_when_closed() {
+        let mut screen = Screen::new();
+        screen.palette_up();
+        screen.palette_down();
+        screen.palette_dismiss();
+        assert_eq!(screen.palette(), None);
+        assert_eq!(screen.palette_selected_command(), None);
+    }
+
+    #[test]
+    fn palette_dismiss_closes() {
+        let mut screen = Screen::new();
+        screen.push_char('/');
+        assert!(screen.palette().is_some());
+        screen.palette_dismiss();
+        assert_eq!(screen.palette(), None);
+    }
+
+    #[test]
+    fn submitting_input_clears_an_open_palette() {
+        let mut screen = Screen::new();
+        screen.push_char('/');
+        assert!(screen.palette().is_some());
+        screen.submit_input();
+        assert_eq!(screen.palette(), None);
+    }
+
+    #[test]
+    fn execute_prefers_palette_selection_over_raw_text() {
+        let mut screen = Screen::new();
+        push_all(&mut screen, "/layout ");
+        assert_eq!(screen.palette_candidates().len(), 2);
+        screen.palette_down(); // select "layout transcript"
+        // Raw text "/layout " would not exactly match a command; the selection
+        // decides.
+        assert_eq!(
+            screen.execute_selected_or_input(),
+            Some(CommandEffect::SetLayout(UiLayout::Transcript))
+        );
+    }
+
+    #[test]
+    fn execute_parses_raw_command_when_palette_closed() {
+        let mut screen = Screen::new();
+        // Direct assignment (e.g. after Tab completion) bypasses refresh, so
+        // the palette is closed while the input is still a full command.
+        screen.input = "/layout zen".to_string();
+        assert_eq!(screen.palette(), None);
+        assert_eq!(
+            screen.execute_selected_or_input(),
+            Some(CommandEffect::SetLayout(UiLayout::Zen))
+        );
+    }
+
+    #[test]
+    fn execute_non_command_input_is_none() {
+        let mut screen = Screen::new();
+        screen.input = "ls".to_string();
+        assert_eq!(screen.execute_selected_or_input(), None);
+    }
+
+    #[test]
+    fn execute_does_not_swallow_command_words_without_slash() {
+        let mut screen = Screen::new();
+        // A user asking the LLM about "theme dark" (no `/`) must NOT be
+        // consumed as a command.
+        screen.input = "theme dark".to_string();
+        assert_eq!(screen.palette(), None);
+        assert_eq!(screen.execute_selected_or_input(), None);
+    }
+
+    #[test]
+    fn apply_layout_effect_changes_layout() {
+        let mut screen = Screen::new();
+        let zen = CommandEffect::SetLayout(UiLayout::Zen);
+        assert!(screen.apply_effect(&zen));
+        assert_eq!(screen.layout, UiLayout::Zen);
+        // Applying the same layout reports no change.
+        assert!(!screen.apply_effect(&zen));
+    }
+
+    #[test]
+    fn apply_theme_effect_is_not_applied_by_screen() {
+        let mut screen = Screen::new();
+        let theme = CommandEffect::SetTheme("light");
+        assert!(!screen.apply_effect(&theme));
     }
 
     // -----------------------------------------------------------------------

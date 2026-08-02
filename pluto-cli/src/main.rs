@@ -40,12 +40,16 @@ fn apply_ui_config(screen: &mut ui::model::Screen, config: &CliConfig) {
     }
 }
 
-/// Write the current screen mode/layout back to pluto.toml (best-effort:
-/// persistence failures are logged, not fatal — the toggle still applied).
-fn persist_ui_config(screen: &ui::model::Screen) {
-    if let Err(error) =
-        CliConfig::persist_ui("pluto.toml", screen.mode.label(), screen.layout.label())
-    {
+/// Write the current screen mode/layout and theme back to pluto.toml
+/// (best-effort: persistence failures are logged, not fatal — the toggle still
+/// applied).
+fn persist_ui_config(screen: &ui::model::Screen, theme_name: &str) {
+    if let Err(error) = CliConfig::persist_ui(
+        "pluto.toml",
+        screen.mode.label(),
+        screen.layout.label(),
+        theme_name,
+    ) {
         tracing::warn!(%error, "failed to persist UI config");
     }
 }
@@ -88,6 +92,10 @@ fn handle_slash_command(screen: &mut ui::model::Screen) -> bool {
         }
     }
     screen.input.clear();
+    // The input no longer starts with `/`; stay consistent with the
+    // "palette open iff input starts with `/`" invariant (a stale palette
+    // would render "no matching command" above the empty input).
+    screen.palette_dismiss();
     true
 }
 
@@ -253,6 +261,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
     let mut renderer = ui::Renderer::new(theme);
     let mut screen = ui::model::Screen::new();
     apply_ui_config(&mut screen, cli_config);
+    let mut theme_name = cli_config.theme.name.clone();
 
     crossterm::terminal::enable_raw_mode()?;
     let mut crossterm_events = crossterm::event::EventStream::new();
@@ -346,13 +355,13 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
                                 crossterm::event::KeyCode::Char('t')
                                     if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
                                         screen.toggle_mode();
-                                        persist_ui_config(&screen);
+                                        persist_ui_config(&screen, &theme_name);
                                         needs_draw = true;
                                     }
                                 crossterm::event::KeyCode::Char('l')
                                     if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
                                         screen.cycle_layout();
-                                        persist_ui_config(&screen);
+                                        persist_ui_config(&screen, &theme_name);
                                         needs_draw = true;
                                     }
                                 crossterm::event::KeyCode::Char('o')
@@ -364,10 +373,58 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
                                             needs_draw = true;
                                         }
                                     }
+                                crossterm::event::KeyCode::Up => {
+                                    if screen.palette().is_some() {
+                                        screen.palette_up();
+                                        needs_draw = true;
+                                    }
+                                }
+                                crossterm::event::KeyCode::Down => {
+                                    if screen.palette().is_some() {
+                                        screen.palette_down();
+                                        needs_draw = true;
+                                    }
+                                }
+                                crossterm::event::KeyCode::Esc => {
+                                    if screen.palette().is_some() {
+                                        screen.palette_dismiss();
+                                        needs_draw = true;
+                                    }
+                                }
+                                crossterm::event::KeyCode::Tab => {
+                                    // Complete the selected command into the
+                                    // input (`/name `), closing the palette so
+                                    // a later Enter parses the full command.
+                                    if screen.palette().is_some()
+                                        && let Some(command) =
+                                            screen.palette_selected_command()
+                                    {
+                                        screen.input = format!("/{} ", command.name);
+                                        screen.palette_dismiss();
+                                        needs_draw = true;
+                                    }
+                                }
                                 crossterm::event::KeyCode::Enter => {
-                                    // UI slash commands (/expand) are consumed locally and
-                                    // never reach the LLM or the history db.
-                                    if handle_slash_command(&mut screen) {
+                                    // Slash-command palette: resolve a selection
+                                    // or a raw command. Consumed locally — never
+                                    // reaches the LLM or the history db.
+                                    if let Some(effect) = screen.execute_selected_or_input() {
+                                        screen.input.clear();
+                                        screen.palette_dismiss();
+                                        match effect {
+                                            ui::model::CommandEffect::SetLayout(_) => {
+                                                if screen.apply_effect(&effect) {
+                                                    persist_ui_config(&screen, &theme_name);
+                                                }
+                                            }
+                                            ui::model::CommandEffect::SetTheme(name) => {
+                                                renderer.set_theme(Theme::by_name(name));
+                                                theme_name = name.to_string();
+                                                persist_ui_config(&screen, &theme_name);
+                                            }
+                                        }
+                                        needs_draw = true;
+                                    } else if handle_slash_command(&mut screen) {
                                         needs_draw = true;
                                     } else if let Some(input) = screen.submit_input() {
                                         db.save_message(

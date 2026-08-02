@@ -6,7 +6,9 @@ use termimad::MadSkin;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::Theme;
-use crate::ui::model::{CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, UiLayout};
+use crate::ui::model::{
+    CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, SlashCommand, UiLayout,
+};
 use pluto_engine::agent::ToolStatus;
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -20,6 +22,10 @@ pub enum Region {
     Cement,
     /// Uncommitted live content (markdown, spinner, tool running, ...).
     Live,
+    /// Slash-command dropdown candidate rows. Part of the live region: part of
+    /// `live_height`, redrawn every frame, never cemented — the flat line list
+    /// is the single source of truth, so the caret math needs no special cases.
+    Palette,
     /// Input box chrome (top/bottom border).
     InputChrome,
     /// The line(s) of the input box that carry the typed text. The caret
@@ -118,6 +124,13 @@ pub fn layout(
 
     for text in render_item(&screen.live, width, screen.tick, skin, theme, layout) {
         lines.push(Line::new(Region::Live, text, None));
+    }
+
+    // Slash-command dropdown: slice of the live region inserted before the
+    // input. One candidate per row (single terminal line by definition), so
+    // caret math (`derive_caret`) picks it up unchanged via line positions.
+    for text in render_palette(screen, width, theme) {
+        lines.push(Line::new(Region::Palette, text, None));
     }
 
     // Breathing room above the input box (chrome, so it never affects the
@@ -248,6 +261,123 @@ fn render_status(screen: &Screen, width: u16, theme: &Theme) -> Vec<String> {
         screen.output_tokens,
     );
     themed_wrapped(&text, width, theme.status)
+}
+
+/// Render the open slash-command palette, one candidate per row, or `[]` when
+/// the palette is closed. The selected row is reversed-video; its marker `▸ `
+/// and name are `theme.user`, the summary `theme.muted`. Zero matches renders a
+/// single muted "no matching command" row. Rows truncate (never wrap) to
+/// `width` — a dropdown row is one terminal line, wrapping would desync the
+/// selection from what's visible.
+fn render_palette(screen: &Screen, width: u16, theme: &Theme) -> Vec<String> {
+    let Some(palette) = screen.palette() else {
+        return Vec::new();
+    };
+    let max_width = width as usize;
+    let candidates = screen.palette_candidates();
+
+    if candidates.is_empty() {
+        let row = truncate_plain("  no matching command", max_width);
+        return vec![styled(&row, theme.muted)];
+    }
+
+    // Widest candidate name, so summaries start at a common column.
+    let name_width = candidates
+        .iter()
+        .map(|command| UnicodeWidthStr::width(command.name))
+        .max()
+        .unwrap_or(0);
+
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(index, command)| {
+            palette_row(
+                index == palette.selected,
+                command,
+                name_width,
+                max_width,
+                theme,
+            )
+        })
+        .collect()
+}
+
+/// Render one palette candidate row. Colors the marker+name `theme.user` and
+/// the summary `theme.muted`, truncating the composed plain text to `width`
+/// (with a trailing `…`) so the row is exactly one terminal line wide.
+fn palette_row(
+    selected: bool,
+    command: &SlashCommand,
+    name_width: usize,
+    width: usize,
+    theme: &Theme,
+) -> String {
+    let marker = if selected { "▸ " } else { "  " };
+    let name = format!("{}{:<name_width$}", marker, command.name);
+    let name_segment = format!("{name}  ");
+    let name_seg_width = UnicodeWidthStr::width(name_segment.as_str());
+
+    let plain = format!("{name_segment}{}", command.summary);
+    let truncated = truncate_plain(&plain, width);
+
+    let mut row = String::new();
+    if UnicodeWidthStr::width(truncated.as_str()) <= name_seg_width {
+        // Truncation cut into the name itself: everything left is name-colored.
+        row.push_str(&styled(&truncated, theme.user));
+    } else {
+        let (name_part, summary_part) = split_at_width(&truncated, name_seg_width);
+        row.push_str(&styled(&name_part, theme.user));
+        if !summary_part.is_empty() {
+            row.push_str(&styled(&summary_part, theme.muted));
+        }
+    }
+
+    if selected {
+        format!("{}", row.reverse())
+    } else {
+        row
+    }
+}
+
+/// Truncate `text` to at most `max_width` display columns, appending `…` when
+/// it would overflow. Never wraps. The result is at most `max_width` wide.
+fn truncate_plain(text: &str, max_width: usize) -> String {
+    if UnicodeWidthStr::width(text) <= max_width {
+        return text.to_string();
+    }
+    let budget = max_width.saturating_sub(1); // room for the trailing `…`
+    let mut prefix = String::new();
+    let mut prefix_width = 0usize;
+    for character in text.chars() {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if prefix_width + character_width > budget {
+            break;
+        }
+        prefix.push(character);
+        prefix_width += character_width;
+    }
+    format!("{prefix}…")
+}
+
+/// Split `text` at the `width`-th display column, on a character boundary.
+/// Returns the prefix (width `<= width`) and the remainder.
+fn split_at_width(text: &str, width: usize) -> (String, String) {
+    let mut prefix = String::new();
+    let mut prefix_width = 0usize;
+    for character in text.chars() {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if prefix_width + character_width > width {
+            break;
+        }
+        prefix.push(character);
+        prefix_width += character_width;
+        if prefix_width == width {
+            break;
+        }
+    }
+    let suffix = text[prefix.len()..].to_string();
+    (prefix, suffix)
 }
 
 fn render_cemented_item(
@@ -700,9 +830,10 @@ mod tests {
         match region {
             Region::Cement => 0,
             Region::Live => 1,
-            // Input chrome + content interleave within the box: both rank 2.
-            Region::InputChrome | Region::InputContent => 2,
-            Region::Status => 3,
+            Region::Palette => 2,
+            // Input chrome + content interleave within the box: both rank 3.
+            Region::InputChrome | Region::InputContent => 3,
+            Region::Status => 4,
         }
     }
 
@@ -848,6 +979,70 @@ mod tests {
     // Review/update with `cargo insta review`; the committed `.snap` files are
     // the byte-level contract for glyphs, padding, wrapping, and styling.
     // -----------------------------------------------------------------------
+
+    /// Slash-command palette (docs/UI_SLASH_PALETTE_PLAN.md): bare `/` lists
+    /// all commands with the first row selected, a typed filter narrows to one
+    /// candidate, and an unmatched prefix shows the "no matching command" row.
+    /// Width 20 exercises truncation; palette rows must stay one line wide.
+    #[test]
+    fn golden_palette() {
+        let skin = MadSkin::default();
+        for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
+            for width in [20u16, 80u16] {
+                let mut screen = Screen::new();
+                screen.layout = ui_layout;
+                screen.push_char('/');
+                let frame = layout(&screen, width, 40, &skin, &Theme::dark());
+                let regions: Vec<Region> = frame.lines.iter().map(|l| l.region).collect();
+                assert!(
+                    regions
+                        .windows(2)
+                        .all(|w| region_rank(w[0]) <= region_rank(w[1])),
+                    "{ui_layout:?} {width}: {regions:?}"
+                );
+                let text: Vec<String> = frame.lines.iter().map(|l| strip_ansi(&l.text)).collect();
+                insta::assert_snapshot!(
+                    format!("palette-open-{ui_layout:?}-{width}"),
+                    text.join("\n")
+                );
+            }
+        }
+
+        for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
+            let mut screen = Screen::new();
+            screen.layout = ui_layout;
+            for character in "/theme d".chars() {
+                screen.push_char(character);
+            }
+            let frame = layout(&screen, 80, 40, &skin, &Theme::dark());
+            let text: Vec<String> = frame.lines.iter().map(|l| strip_ansi(&l.text)).collect();
+            insta::assert_snapshot!(format!("palette-filter-{ui_layout:?}"), text.join("\n"));
+        }
+
+        for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
+            let mut screen = Screen::new();
+            screen.layout = ui_layout;
+            for character in "/expand".chars() {
+                screen.push_char(character);
+            }
+            let frame = layout(&screen, 80, 40, &skin, &Theme::dark());
+            let text: Vec<String> = frame.lines.iter().map(|l| strip_ansi(&l.text)).collect();
+            insta::assert_snapshot!(format!("palette-no-match-{ui_layout:?}"), text.join("\n"));
+        }
+    }
+
+    /// Pin that the selected palette row is actually reversed-video (the ANSI
+    /// `\x1b[7m` attribute must be present, not just the `▸` marker).
+    #[test]
+    fn golden_palette_styled_reverse_row() {
+        crossterm::style::force_color_output(true);
+        let skin = MadSkin::default();
+        let mut screen = Screen::new();
+        screen.push_char('/');
+        let frame = layout(&screen, 80, 40, &skin, &Theme::dark());
+        let text: Vec<String> = frame.lines.iter().map(|l| l.text.clone()).collect();
+        insta::assert_snapshot!(text.join("\n"));
+    }
 
     #[test]
     fn golden_ansi_stripped_frames() {

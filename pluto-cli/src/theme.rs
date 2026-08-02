@@ -23,6 +23,20 @@ const fn rgb(hex: u32) -> Color {
 }
 
 impl Theme {
+    /// Resolve a theme by name. `by_name` is the only place that parses theme
+    /// names; unknown names fall back to dark and the fallback is logged, not
+    /// silent.
+    pub fn by_name(name: &str) -> Theme {
+        match name {
+            "dark" => Theme::dark(),
+            "light" => Theme::light(),
+            other => {
+                tracing::warn!(name = other, "unknown theme name, falling back to dark");
+                Theme::dark()
+            }
+        }
+    }
+
     /// Kanagawa wave (default dark theme).
     pub fn dark() -> Self {
         Self {
@@ -54,9 +68,6 @@ impl Theme {
 
 impl From<&ThemeConfig> for Theme {
     fn from(config: &ThemeConfig) -> Self {
-        match config.name.as_str() {
-            "light" => Theme::light(),
-            _ => Theme::dark(),
-        }
+        Theme::by_name(&config.name)
     }
 }

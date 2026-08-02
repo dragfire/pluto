@@ -1,0 +1,10 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+▸ theme dark  switch to the dark theme (kanagawa)
+
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ › /theme d                                                                   │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build] transcript  ctx 0/200000  in 0  out 0

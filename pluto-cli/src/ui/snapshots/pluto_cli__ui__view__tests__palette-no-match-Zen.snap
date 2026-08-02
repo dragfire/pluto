@@ -1,0 +1,6 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+  no matching command
+› /expand

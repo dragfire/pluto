@@ -67,26 +67,36 @@ impl CliConfig {
         Ok(config)
     }
 
-    /// Persist the `[ui]` mode and layout back to `path`, preserving every
-    /// other key in the file (the same pluto.toml is shared with engine
-    /// config). Missing `[ui]` section is created; a missing file fails.
-    pub fn persist_ui(path: &str, mode: &str, layout: &str) -> Result<()> {
+    /// Persist the `[ui]` mode/layout and the `[theme]` name back to `path`,
+    /// preserving every other key in the file (the same pluto.toml is shared
+    /// with engine config). Missing sections are created; a missing file fails.
+    pub fn persist_ui(path: &str, mode: &str, layout: &str, theme: &str) -> Result<()> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file at {path}"))?;
         let mut doc: toml::Value = toml::from_str(&content)
             .with_context(|| format!("Failed to parse config file at {path}"))?;
 
-        let ui = doc
-            .as_table_mut()
-            .context("config root must be a table")?
+        let table = doc.as_table_mut().context("config root must be a table")?;
+
+        let ui = table
             .entry("ui")
             .or_insert_with(|| toml::Value::Table(Default::default()));
-        let table = ui.as_table_mut().context("[ui] must be a table")?;
-        table.insert("mode".to_string(), toml::Value::String(mode.to_string()));
-        table.insert(
+        let ui_table = ui.as_table_mut().context("[ui] must be a table")?;
+        ui_table.insert("mode".to_string(), toml::Value::String(mode.to_string()));
+        ui_table.insert(
             "layout".to_string(),
             toml::Value::String(layout.to_string()),
         );
+
+        // Reuse the existing `[theme]` table (also how `ThemeConfig` reads it)
+        // rather than inventing a parallel key.
+        let theme_entry = table
+            .entry("theme")
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+        let theme_table = theme_entry
+            .as_table_mut()
+            .context("[theme] must be a table")?;
+        theme_table.insert("name".to_string(), toml::Value::String(theme.to_string()));
 
         let out = toml::to_string(&doc).context("Failed to serialize config")?;
         fs::write(path, out).with_context(|| format!("Failed to write config file at {path}"))
@@ -109,7 +119,7 @@ mod tests {
         )
         .unwrap();
 
-        CliConfig::persist_ui(path.to_str().unwrap(), "plan", "zen").unwrap();
+        CliConfig::persist_ui(path.to_str().unwrap(), "plan", "zen", "light").unwrap();
 
         let content = fs::read_to_string(&path).unwrap();
         assert!(
@@ -124,10 +134,15 @@ mod tests {
             content.contains("layout = \"zen\""),
             "layout missing:\n{content}"
         );
+        assert!(
+            content.contains("name = \"light\""),
+            "theme name missing:\n{content}"
+        );
 
         let parsed: CliConfig = toml::from_str(&content).unwrap();
         assert_eq!(parsed.ui.mode, "plan");
         assert_eq!(parsed.ui.layout, "zen");
+        assert_eq!(parsed.theme.name, "light");
 
         fs::remove_dir_all(&dir).ok();
     }

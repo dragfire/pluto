@@ -1,0 +1,13 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+[7m[38;2;126;156;216m▸ theme dark         [39m[38;2;114;113;105mswitch to the dark theme (kanagawa)[39m[0m
+[38;2;126;156;216m  theme light        [39m[38;2;114;113;105mswitch to the light theme (lotus)[39m
+[38;2;126;156;216m  layout zen         [39m[38;2;114;113;105mdistraction-free mode[39m
+[38;2;126;156;216m  layout transcript  [39m[38;2;114;113;105mfull terminal chrome[39m
+
+[38;2;126;156;216m╭──────────────────────────────────────────────────────────────────────────────╮[39m
+[38;2;126;156;216m│ › /                                                                          │[39m
+[38;2;126;156;216m╰──────────────────────────────────────────────────────────────────────────────╯[39m
+[38;2;114;113;105m[build] transcript  ctx 0/200000  in 0  out 0[39m

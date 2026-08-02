@@ -25,10 +25,23 @@ pub enum Step {
     Tick,
     /// Expand the most recent truncated tool output (`expand_latest_tool`).
     Expand,
+    /// Move the slash-command palette selection up/down (no-op when closed).
+    PaletteUp,
+    PaletteDown,
 }
 
 pub fn step_strategy() -> impl Strategy<Value = Step> {
-    let wide = prop_oneof![Just('界'), Just('a'), Just('汉'), Just(' '), Just('x')];
+    // `/` is in the pushable set so `Push('/')` opens the palette naturally and
+    // the existing live-region invariants (b)/(d) eat it — no dedicated
+    // palette-open step is needed (docs/UI_SLASH_PALETTE_PLAN.md).
+    let wide = prop_oneof![
+        Just('界'),
+        Just('a'),
+        Just('汉'),
+        Just(' '),
+        Just('x'),
+        Just('/')
+    ];
     prop_oneof![
         wide.prop_map(Step::Push).boxed(),
         Just(Step::Pop).boxed(),
@@ -50,6 +63,8 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
         Just(Step::Error("boom".to_string())).boxed(),
         Just(Step::Tick).boxed(),
         Just(Step::Expand).boxed(),
+        Just(Step::PaletteUp).boxed(),
+        Just(Step::PaletteDown).boxed(),
     ]
 }
 
@@ -98,6 +113,8 @@ pub fn apply(screen: &mut Screen, step: &Step) {
         Step::Expand => {
             screen.expand_latest_tool();
         }
+        Step::PaletteUp => screen.palette_up(),
+        Step::PaletteDown => screen.palette_down(),
     }
 }
 
