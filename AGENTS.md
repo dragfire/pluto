@@ -34,5 +34,22 @@
   `cargo test -p pluto-cli`
 - Full proptest sweep (CI-equivalent, no CI configured): `PROPTEST_CASES=1024 cargo test -p pluto-cli`
 - Goldens: review/update with `cargo insta review` (committed `.snap` files under `pluto-cli/src/ui/snapshots/`).
+- All targets, including profiling and benchmark targets, must compile:
+  `cargo check -p pluto-cli --all-targets`
 - `cargo clippy -p pluto-cli --all-targets -- -D warnings` and `cargo fmt --check` should be clean.
 - New failing proptest cases that shrink to a named scenario should get a named unit test in `ui::regression_seeds` documenting the bug, not just a `cc ...` regression seed.
+
+## Profiling and benchmark gate
+- For every change affecting UI state transitions, rendering, input handling, command parsing, registries, palette behavior, or another interactive hot path, inspect:
+  - `pluto-cli/src/ui/profile.rs`
+  - `pluto-cli/src/ui/bench.rs`
+  - `pluto-cli/benches/`
+- Determine whether the change:
+  - adds or removes a user interaction or render state;
+  - changes a production API used by profilers;
+  - introduces allocations or registry traversal on a hot path;
+  - changes expected terminal repaint volume;
+  - invalidates an existing benchmark workload or comparison.
+- If affected, update or add a production-equivalent profiling workload. Profilers must use the same injected dependencies and public execution paths as production; do not use test-only compatibility helpers.
+- If no profiler change is needed, explicitly state why in the handoff.
+- Changes are incomplete if profiling or benchmark targets no longer compile, or if a new recurring hot path has no representative workload.
