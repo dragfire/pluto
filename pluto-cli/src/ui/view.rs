@@ -713,6 +713,19 @@ mod tests {
             insta::assert_snapshot!(format!("palette-filter-{ui_layout:?}"), text.join("\n"));
         }
 
+        for (group, name) in [("theme", "palette-theme"), ("layout", "palette-layout")] {
+            let mut screen = Screen::new();
+            screen.push_char('/');
+            if group == "layout" {
+                screen.palette_down();
+            }
+            assert!(screen.palette_enter());
+            let frame = layout(&screen, 20, 40, &skin, &Theme::dark());
+            let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
+            insta::assert_snapshot!(name, text.join("\n"));
+            assert_eq!(screen.input_chars(), &format!("/{group} "));
+        }
+
         for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
             let mut screen = Screen::new();
             screen.layout = ui_layout;

@@ -68,6 +68,8 @@ pub enum Key {
     Tab,
     Up,
     Down,
+    Left,
+    Right,
     Ctrl(char),
     Noop,
 }

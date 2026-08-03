@@ -267,6 +267,8 @@ fn translate_key(key: crossterm::event::KeyEvent) -> Key {
         KeyCode::Tab => Key::Tab,
         KeyCode::Up => Key::Up,
         KeyCode::Down => Key::Down,
+        KeyCode::Left => Key::Left,
+        KeyCode::Right => Key::Right,
         _ => Key::Noop,
     }
 }

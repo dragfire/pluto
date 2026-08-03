@@ -234,6 +234,37 @@ mod tests {
     }
 
     #[test]
+    fn palette_keys_navigate_without_unrelated_effects() {
+        let mut state = UiState::new();
+        state.screen_mut().set_input("/");
+        assert!(state.screen().palette().is_some());
+        assert!(state.reduce(UiEvent::Key(Key::Right)).is_empty());
+        assert_eq!(state.screen().input_chars(), "/theme ");
+        assert!(state.reduce(UiEvent::Key(Key::Left)).is_empty());
+        assert_eq!(state.screen().input_chars(), "/");
+        assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
+        assert_eq!(state.screen().input_chars(), "/");
+        assert!(
+            state
+                .screen()
+                .palette()
+                .is_some_and(|palette| palette.dismissed)
+        );
+    }
+
+    #[test]
+    fn palette_enter_executes_leaf_but_group_enter_only_drills_down() {
+        let mut state = UiState::new();
+        state.screen_mut().set_input("/");
+        assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
+        assert_eq!(state.screen().input_chars(), "/theme ");
+        state.screen_mut().set_input("/theme ");
+        let effects = state.reduce(UiEvent::Key(Key::Enter));
+        assert_eq!(effects.len(), 2);
+        assert_eq!(state.screen().input_chars(), "");
+    }
+
+    #[test]
     fn agent_events_drive_the_model() {
         let mut state = UiState::new();
         state.reduce(UiEvent::Agent(AgentEvent::ToolStarted {
