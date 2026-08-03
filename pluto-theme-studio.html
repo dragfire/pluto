@@ -1,0 +1,1212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pluto Theme Studio</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --app: #14151a;
+      --surface: #1c1e25;
+      --raised: #242731;
+      --border: #343844;
+      --text: #e7e9ee;
+      --muted-ui: #9298a7;
+      --accent: #7aa2f7;
+      --danger: #f7768e;
+      --ok: #9ece6a;
+      --focus: #bb9af7;
+      --shadow: 0 14px 40px rgb(0 0 0 / .24);
+      --radius: 9px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { min-height: 100%; }
+    body {
+      margin: 0;
+      color: var(--text);
+      background: var(--app);
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    button, input, select { font: inherit; }
+    button, input, select {
+      color: var(--text);
+      background: var(--raised);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    button {
+      min-height: 32px;
+      padding: 5px 10px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
+    button:active { transform: translateY(1px); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #101218; font-weight: 700; }
+    button.danger { color: var(--danger); }
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    input, select { min-height: 32px; padding: 5px 8px; }
+    input[type="checkbox"] { min-height: auto; width: 15px; height: 15px; accent-color: var(--accent); }
+    input[type="color"] { width: 35px; height: 30px; padding: 2px; cursor: pointer; }
+    input[aria-invalid="true"] { border-color: var(--danger); }
+    .app-header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-height: 54px;
+      padding: 9px 14px;
+      background: color-mix(in srgb, var(--surface) 94%, transparent);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+    }
+    .brand { font-size: 15px; font-weight: 750; letter-spacing: -.01em; white-space: nowrap; }
+    .theme-name { width: min(210px, 18vw); }
+    .header-actions { display: flex; gap: 6px; margin-left: auto; padding: 2px; }
+    .overflow-menu { position: relative; border: 0; }
+    .overflow-menu > summary {
+      display: grid;
+      place-items: center;
+      width: 36px;
+      min-height: 32px;
+      padding: 0;
+      list-style: none;
+      color: var(--text);
+      background: var(--raised);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: pointer;
+      letter-spacing: .1em;
+    }
+    .overflow-menu > summary::-webkit-details-marker { display: none; }
+    .overflow-popover {
+      position: fixed;
+      top: 49px;
+      right: 14px;
+      z-index: 30;
+      display: grid;
+      gap: 4px;
+      width: 210px;
+      padding: 7px;
+      background: var(--raised);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: var(--shadow);
+    }
+    .overflow-popover button { width: 100%; text-align: left; background: transparent; border-color: transparent; }
+    main {
+      display: grid;
+      grid-template-columns: minmax(335px, 410px) minmax(0, 1fr);
+      gap: 12px;
+      padding: 12px;
+      min-height: calc(100vh - 54px);
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+    }
+    .controls {
+      overflow: auto;
+      max-height: calc(100vh - 78px);
+      scrollbar-width: thin;
+    }
+    details { border-bottom: 1px solid var(--border); }
+    details:last-child { border-bottom: 0; }
+    summary {
+      padding: 11px 13px;
+      cursor: pointer;
+      font-weight: 700;
+      user-select: none;
+    }
+    .section-body { padding: 0 12px 13px; }
+    .field { display: grid; gap: 5px; margin-bottom: 10px; }
+    .field > label, .sub-label { color: var(--muted-ui); font-size: 11px; font-weight: 700; letter-spacing: .045em; text-transform: uppercase; }
+    .row { display: flex; align-items: center; gap: 7px; }
+    .row.wrap { flex-wrap: wrap; }
+    .grow { flex: 1; min-width: 0; }
+    .hint { color: var(--muted-ui); font-size: 11px; }
+    .inline-error { min-height: 16px; color: var(--danger); font-size: 11px; }
+    .segmented {
+      display: inline-flex;
+      gap: 2px;
+      padding: 2px;
+      background: var(--app);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+    }
+    .segmented button { min-height: 27px; padding: 3px 9px; border: 0; background: transparent; }
+    .segmented button[aria-pressed="true"] { background: var(--raised); box-shadow: 0 0 0 1px var(--border); }
+    .color-list { display: grid; gap: 7px; }
+    .color-row {
+      display: grid;
+      grid-template-columns: minmax(100px, 1fr) 35px 82px;
+      align-items: center;
+      gap: 6px;
+      padding: 7px;
+      background: color-mix(in srgb, var(--raised) 56%, transparent);
+      border: 1px solid transparent;
+      border-radius: 7px;
+    }
+    .color-row.failure { border-color: color-mix(in srgb, var(--danger) 50%, transparent); }
+    .color-row.hidden-by-filter { display: none; }
+    .color-label { min-width: 0; font-weight: 650; }
+    .color-meta { grid-column: 1 / -1; display: flex; justify-content: space-between; gap: 8px; color: var(--muted-ui); font: 11px/1.25 ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .badge { font-family: inherit; font-weight: 750; }
+    .badge.pass { color: var(--ok); }
+    .badge.fail { color: var(--danger); }
+    .style-list { display: grid; gap: 8px; }
+    .style-card { padding: 0; background: color-mix(in srgb, var(--raised) 56%, transparent); border: 0; border-radius: 7px; }
+    .style-card > summary { padding: 8px; font-weight: 650; }
+    .style-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 7px; }
+    .style-head strong { font-size: 12px; }
+    .style-options { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 0 8px 8px; }
+    .check { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; }
+    .preview-only { color: var(--muted-ui); border-bottom: 1px dotted currentColor; }
+    .bg-control { display: inline-flex; align-items: center; gap: 4px; }
+    .bg-control input[type="color"]:disabled { opacity: .35; cursor: not-allowed; }
+    .mini { min-height: 25px; padding: 2px 7px; font-size: 11px; }
+    .workspace { min-width: 0; display: grid; grid-template-rows: auto minmax(380px, 1fr) minmax(220px, .58fr); gap: 10px; }
+    .preview-toolbar, .code-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 11px; }
+    .toolbar-group { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .preview-shell { min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+    .terminal-grid { flex: 1; display: grid; min-height: 0; border-top: 1px solid var(--border); }
+    .terminal-grid.side { grid-template-columns: 1fr 1fr; }
+    .terminal {
+      min-width: 0;
+      overflow: auto;
+      padding: 16px;
+      background: #16161d;
+      color: #dcd7ba;
+      scrollbar-width: thin;
+    }
+    .terminal + .terminal { border-left: 1px solid var(--border); }
+    .terminal-title { margin-bottom: 10px; color: var(--muted-ui); font: 700 10px/1 ui-sans-serif, system-ui; letter-spacing: .08em; text-transform: uppercase; }
+    .screen {
+      width: max-content;
+      max-width: 100%;
+      font: 13px/1.38 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      white-space: pre-wrap;
+      overflow-wrap: normal;
+    }
+    .term-line { display: block; min-height: 1.38em; white-space: pre; }
+    .role { display: block; }
+    .input-box .term-line { white-space: pre; }
+    .palette { margin-bottom: 0; }
+    .palette-row { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .palette-empty { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .status-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .code-panel { min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+    pre {
+      flex: 1;
+      min-height: 0;
+      margin: 0;
+      padding: 14px;
+      overflow: auto;
+      color: #cdd6f4;
+      background: #111318;
+      border-top: 1px solid var(--border);
+      font: 12px/1.48 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      tab-size: 4;
+    }
+    .toast-region { position: fixed; right: 16px; bottom: 16px; z-index: 50; display: grid; gap: 7px; pointer-events: none; }
+    .toast { max-width: 360px; padding: 9px 12px; color: var(--text); background: var(--raised); border: 1px solid var(--border); border-radius: 7px; box-shadow: var(--shadow); animation: toast-in .18s ease-out; }
+    .toast.error { border-color: var(--danger); }
+    @keyframes toast-in { from { opacity: 0; transform: translateY(5px); } }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+    @media (max-width: 980px) {
+      .app-header { flex-wrap: wrap; }
+      .header-actions { width: 100%; margin-left: 0; }
+      .theme-name { flex: 1; width: auto; }
+      main { grid-template-columns: 1fr; }
+      .controls { max-height: none; }
+      .workspace { grid-template-rows: auto minmax(520px, auto) minmax(300px, 480px); }
+    }
+    @media (max-width: 650px) {
+      .terminal-grid.side { grid-template-columns: 1fr; }
+      .terminal + .terminal { border-left: 0; border-top: 1px solid var(--border); }
+      .preview-toolbar, .code-toolbar { align-items: flex-start; flex-direction: column; }
+      .brand { width: 100%; }
+      main { padding: 7px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">Pluto Theme Studio</div>
+    <label class="sr-only" for="theme-name">Theme name</label>
+    <input id="theme-name" class="theme-name" type="text" maxlength="80" value="Kanagawa Wave" aria-label="Theme name">
+    <label class="sr-only" for="appearance">Editor appearance</label>
+    <select id="appearance" aria-label="Editor appearance">
+      <option value="dark">Dark</option>
+      <option value="light">Light</option>
+    </select>
+    <label class="sr-only" for="preset">Pluto color palette</label>
+    <select id="preset" aria-label="Pluto color palette"></select>
+    <div class="header-actions">
+      <button id="apply-theme" class="primary" type="button">Apply</button>
+      <details class="overflow-menu">
+        <summary aria-label="More theme actions" title="More actions">•••</summary>
+        <div class="overflow-popover" role="group" aria-label="Theme actions">
+          <button id="reset-preset" type="button">Reset palette</button>
+          <button id="import-json" type="button">Import JSON</button>
+          <button id="export-json" type="button">Export JSON</button>
+          <button id="copy-json" type="button">Copy editor JSON</button>
+          <button id="download-json" type="button">Download editor JSON</button>
+          <button id="copy-compatible" type="button">Copy compatible Rust</button>
+          <button id="copy-full" type="button">Copy full Rust + styles</button>
+          <button id="copy-rust" type="button">Copy Rust</button>
+          <button id="download-rust" type="button">Download Rust</button>
+          <button id="reset-all" class="danger" type="button">Reset everything</button>
+        </div>
+      </details>
+    </div>
+    <input id="import-file" class="sr-only" type="file" accept="application/json,.json">
+  </header>
+
+  <main>
+    <aside class="panel controls" aria-label="Theme controls">
+      <details open>
+        <summary>Palette and state</summary>
+        <div class="section-body">
+          <p class="hint">Built-in palettes set only Pluto’s eight semantic colors. Preview backgrounds and editor chrome remain independent.</p>
+          <div id="import-error" class="inline-error" role="status" aria-live="polite"></div>
+          <p id="apply-status" class="hint">Apply writes a runtime JSON file. For double-click/file mode, run <code>cargo run -p pluto-cli --bin pluto-theme-watch -- --theme-downloads ~/Downloads</code> to restart mock playback from new downloads.</p>
+        </div>
+      </details>
+
+      <details open>
+        <summary>Semantic colors</summary>
+        <div class="section-body">
+          <label class="row" style="margin-bottom:9px">
+            <input id="failure-filter" type="checkbox">
+            Show only contrast failures
+          </label>
+          <div id="color-list" class="color-list"></div>
+        </div>
+      </details>
+
+      <details>
+        <summary>Text styles</summary>
+        <div class="section-body">
+          <p class="hint">Italic and underline are preview only; unsupported by current Pluto Attributes.</p>
+          <div id="style-list" class="style-list"></div>
+        </div>
+      </details>
+
+      <details open>
+        <summary>Slash-command preview</summary>
+        <div class="section-body">
+          <div class="field">
+            <span class="sub-label">Palette state</span>
+            <div id="slash-state" class="segmented" role="group" aria-label="Slash-command preview state">
+              <button type="button" data-value="hidden" aria-pressed="false">Hidden</button>
+              <button type="button" data-value="results" aria-pressed="true">Open with results</button>
+              <button type="button" data-value="empty" aria-pressed="false">No matches</button>
+            </div>
+          </div>
+          <label class="row" style="margin-bottom:9px">
+            <input id="selection-reverse" type="checkbox" checked>
+            Reverse video for selection
+          </label>
+          <div class="row">
+            <label for="selection-bg">Selected-row background</label>
+            <input id="selection-bg" type="color" value="#7e9cd8">
+            <input id="selection-bg-hex" type="text" value="#7E9CD8" maxlength="7" size="8" aria-label="Selected row background hex">
+          </div>
+          <div id="selection-bg-error" class="inline-error" role="status"></div>
+        </div>
+      </details>
+    </aside>
+
+    <section class="workspace" aria-label="Preview and Rust output">
+      <div class="panel preview-shell">
+        <div class="preview-toolbar">
+          <div class="toolbar-group">
+            <strong>Live preview</strong>
+            <div id="preview-layout" class="segmented" role="group" aria-label="Preview layout">
+              <button type="button" data-value="transcript" aria-pressed="true">Transcript</button>
+              <button type="button" data-value="zen" aria-pressed="false">Zen</button>
+              <button type="button" data-value="side" aria-pressed="false">Side by side</button>
+            </div>
+          </div>
+          <div class="toolbar-group">
+            <label for="terminal-width">Terminal width</label>
+            <select id="terminal-width">
+              <option value="20">20 columns</option>
+              <option value="40">40 columns</option>
+              <option value="80" selected>80 columns</option>
+              <option value="120">120 columns</option>
+            </select>
+          </div>
+        </div>
+        <div id="terminal-grid" class="terminal-grid"></div>
+      </div>
+
+      <div class="panel code-panel">
+        <div class="code-toolbar">
+          <strong>Generated Rust</strong>
+        </div>
+        <pre id="rust-preview" tabindex="0" aria-label="Generated Rust source"></pre>
+      </div>
+    </section>
+  </main>
+  <div id="toasts" class="toast-region" role="status" aria-live="polite"></div>
+
+  <script>
+    "use strict";
+
+    const STORAGE_KEY = "pluto-theme-studio-state-v1";
+    const SEMANTIC_ROLES = ["user", "assistant", "reasoning", "tool_call", "tool_result", "error", "status", "muted"];
+    const COLOR_DEFS = [
+      ["app", "App background", false],
+      ["terminal", "Terminal background", false],
+      ["surface", "Raised surface", false],
+      ["border", "Subtle border", false],
+      ["user", "User", true],
+      ["assistant", "Assistant", true],
+      ["reasoning", "Reasoning", true],
+      ["tool_call", "Tool call", true],
+      ["tool_result", "Tool result", true],
+      ["error", "Error", true],
+      ["status", "Status", true],
+      ["muted", "Muted", true]
+    ];
+    const STYLE_DEFS = [
+      ["user_echo", "User echo", "user"],
+      ["assistant_answer", "Assistant answer", "assistant"],
+      ["reasoning", "Reasoning", "reasoning"],
+      ["tool_call", "Tool call", "tool_call"],
+      ["tool_result_header", "Tool result header", "tool_result"],
+      ["tool_result_body", "Tool result body", "muted"],
+      ["error", "Error", "error"],
+      ["input_prompt", "Input prompt", "user"],
+      ["input_border", "Input box border", "muted"],
+      ["status", "Status line", "status"],
+      ["command_name", "Slash-command marker and name", "user"],
+      ["command_description", "Slash-command description", "muted"],
+      ["command_selected", "Slash-command selected row", "user"]
+    ];
+    const PREVIEW_COLORS = {
+      app: "#16161D",
+      terminal: "#1F1F28",
+      surface: "#2A2A37",
+      border: "#54546D"
+    };
+    const PALETTES = {
+      "Kanagawa Wave": themePalette("Kanagawa Wave", {
+        user: "#7E9CD8", assistant: "#DCD7BA", reasoning: "#A6936A", tool_call: "#957FB8",
+        tool_result: "#98BB6C", error: "#E82424", status: "#7FB4CA", muted: "#727169"
+      }),
+      "Kanagawa Lotus": themePalette("Kanagawa Lotus", {
+        user: "#4D699B", assistant: "#545464", reasoning: "#8A7B63", tool_call: "#624C83",
+        tool_result: "#6F894E", error: "#C84053", status: "#597B75", muted: "#8A8980"
+      }),
+      "Catppuccin Mocha": themePalette("Catppuccin Mocha", {
+        user: "#89B4FA", assistant: "#CDD6F4", reasoning: "#9399B2", tool_call: "#CBA6F7",
+        tool_result: "#A6E3A1", error: "#F38BA8", status: "#94E2D5", muted: "#6C7086"
+      }),
+      "Catppuccin Latte": themePalette("Catppuccin Latte", {
+        user: "#1E66F5", assistant: "#4C4F69", reasoning: "#7C7F93", tool_call: "#8839EF",
+        tool_result: "#40A02B", error: "#D20F39", status: "#179299", muted: "#8C8FA1"
+      }),
+      "Tokyo Night": themePalette("Tokyo Night", {
+        user: "#7AA2F7", assistant: "#C0CAF5", reasoning: "#737AA2", tool_call: "#BB9AF7",
+        tool_result: "#9ECE6A", error: "#F7768E", status: "#7DCFFF", muted: "#565F89"
+      }),
+      "Nord": themePalette("Nord", {
+        user: "#88C0D0", assistant: "#ECEFF4", reasoning: "#8F9AAF", tool_call: "#B48EAD",
+        tool_result: "#A3BE8C", error: "#BF616A", status: "#81A1C1", muted: "#7B88A1"
+      }),
+      "Gruvbox Dark": themePalette("Gruvbox Dark", {
+        user: "#83A598", assistant: "#EBDBB2", reasoning: "#A89984", tool_call: "#D3869B",
+        tool_result: "#B8BB26", error: "#FB4934", status: "#8EC07C", muted: "#928374"
+      }),
+      "Rosé Pine": themePalette("Rosé Pine", {
+        user: "#C4A7E7", assistant: "#E0DEF4", reasoning: "#908CAA", tool_call: "#EBBCBA",
+        tool_result: "#9CCFD8", error: "#EB6F92", status: "#31748F", muted: "#6E6A86"
+      }),
+      "Solarized Dark": themePalette("Solarized Dark", {
+        user: "#268BD2", assistant: "#EEE8D5", reasoning: "#839496", tool_call: "#6C71C4",
+        tool_result: "#859900", error: "#DC322F", status: "#2AA198", muted: "#657B83"
+      }),
+      "One Dark": themePalette("One Dark", {
+        user: "#61AFEF", assistant: "#ABB2BF", reasoning: "#7F848E", tool_call: "#C678DD",
+        tool_result: "#98C379", error: "#E06C75", status: "#56B6C2", muted: "#5C6370"
+      }),
+      "Dracula": themePalette("Dracula", {
+        user: "#8BE9FD", assistant: "#F8F8F2", reasoning: "#7A86B8", tool_call: "#BD93F9",
+        tool_result: "#50FA7B", error: "#FF5555", status: "#FFB86C", muted: "#6272A4"
+      }),
+      "Everforest": themePalette("Everforest", {
+        user: "#7FBBB3", assistant: "#D3C6AA", reasoning: "#859289", tool_call: "#D699B6",
+        tool_result: "#A7C080", error: "#E67E80", status: "#DBBC7F", muted: "#7A8478"
+      }),
+      "Ayu Mirage": themePalette("Ayu Mirage", {
+        user: "#73D0FF", assistant: "#CCCAC2", reasoning: "#707A8C", tool_call: "#D2A6FF",
+        tool_result: "#AAD94C", error: "#F28779", status: "#FFCC66", muted: "#6C7A8B"
+      })
+    };
+
+    const $ = (selector, root = document) => root.querySelector(selector);
+    const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+    const titleCase = value => value.replaceAll("_", " ").replace(/\b\w/g, char => char.toUpperCase());
+    const defaultStyle = () => ({ bold: false, dim: false, italic: false, underline: false, reverse: false, background: null });
+
+    function themePalette(name, colors) {
+      return { version: 1, name, colors };
+    }
+
+    function paletteColors(name) {
+      const palette = PALETTES[name] || PALETTES["Kanagawa Wave"];
+      return { ...PREVIEW_COLORS, ...palette.colors };
+    }
+
+    function defaultStyles(colors = paletteColors("Kanagawa Wave")) {
+      const styles = Object.fromEntries(STYLE_DEFS.map(([key]) => [key, defaultStyle()]));
+      styles.user_echo.bold = true;
+      styles.tool_result_header.bold = true;
+      styles.error.bold = true;
+      styles.input_prompt.bold = true;
+      styles.command_selected.reverse = true;
+      styles.command_selected.background = colors.terminal;
+      return styles;
+    }
+
+    function initialState() {
+      return {
+        version: 3,
+        name: "Kanagawa Wave",
+        preset: "Kanagawa Wave",
+        colors: paletteColors("Kanagawa Wave"),
+        styles: defaultStyles(paletteColors("Kanagawa Wave")),
+        appearance: "dark",
+        previewLayout: "transcript",
+        terminalWidth: 80,
+        slashState: "results",
+        failureFilter: false
+      };
+    }
+
+    let state = initialState();
+    let runtimeThemeHandle = null;
+
+    function normalizeHex(value) {
+      const text = String(value ?? "").trim();
+      const match = text.match(/^#?([0-9a-fA-F]{6})$/);
+      return match ? `#${match[1].toUpperCase()}` : null;
+    }
+
+    function hexToRgb(hex) {
+      const normalized = normalizeHex(hex);
+      return normalized ? [
+        parseInt(normalized.slice(1, 3), 16),
+        parseInt(normalized.slice(3, 5), 16),
+        parseInt(normalized.slice(5, 7), 16)
+      ] : [0, 0, 0];
+    }
+
+    function luminance(hex) {
+      const channels = hexToRgb(hex).map(value => {
+        const channel = value / 255;
+        return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4;
+      });
+      return .2126 * channels[0] + .7152 * channels[1] + .0722 * channels[2];
+    }
+
+    function contrastRatio(foreground, background) {
+      const a = luminance(foreground);
+      const b = luminance(background);
+      return (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
+    }
+
+    function escapeHtml(value) {
+      return String(value).replace(/[&<>"']/g, char => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;"
+      })[char]);
+    }
+
+    function validateState(candidate) {
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) throw new Error("JSON must contain an editor state object.");
+      const clean = initialState();
+      if (typeof candidate.name === "string" && candidate.name.trim()) clean.name = candidate.name.slice(0, 80);
+      const incomingPreset = candidate.preset === "Rose Pine" ? "Rosé Pine" : candidate.preset;
+      if (incomingPreset === "Custom" || Object.hasOwn(PALETTES, incomingPreset)) clean.preset = incomingPreset;
+      if (candidate.colors && typeof candidate.colors === "object") {
+        if (candidate.preset === undefined) clean.preset = "Custom";
+        for (const [key, , semantic] of COLOR_DEFS) {
+          if (candidate.colors[key] === undefined && !semantic) continue;
+          const value = normalizeHex(candidate.colors[key]);
+          if (!value) throw new Error(`Invalid color for “${titleCase(key)}”. Use a six-digit hex value.`);
+          clean.colors[key] = value;
+        }
+      }
+      if (Number(candidate.version || 1) < 3 && candidate.preset !== undefined && clean.preset !== "Custom") {
+        Object.assign(clean.colors, PALETTES[clean.preset].colors);
+      }
+      if (candidate.styles && typeof candidate.styles === "object") {
+        for (const [key] of STYLE_DEFS) {
+          const incoming = candidate.styles[key];
+          if (!incoming || typeof incoming !== "object") continue;
+          for (const property of ["bold", "dim", "italic", "underline", "reverse"]) {
+            if (typeof incoming[property] === "boolean") clean.styles[key][property] = incoming[property];
+          }
+          if (incoming.background === null) clean.styles[key].background = null;
+          else if (incoming.background !== undefined) {
+            const background = normalizeHex(incoming.background);
+            if (!background) throw new Error(`Invalid background for style “${titleCase(key)}”.`);
+            clean.styles[key].background = background;
+          }
+        }
+      }
+      if (["dark", "light"].includes(candidate.appearance)) clean.appearance = candidate.appearance;
+      if (["transcript", "zen", "side"].includes(candidate.previewLayout)) clean.previewLayout = candidate.previewLayout;
+      if ([20, 40, 80, 120].includes(Number(candidate.terminalWidth))) clean.terminalWidth = Number(candidate.terminalWidth);
+      if (["hidden", "results", "empty"].includes(candidate.slashState)) clean.slashState = candidate.slashState;
+      if (typeof candidate.failureFilter === "boolean") clean.failureFilter = candidate.failureFilter;
+      if (typeof candidate.selectionReverse === "boolean") clean.styles.command_selected.reverse = candidate.selectionReverse;
+      const legacySelectionBackground = normalizeHex(candidate.selectionBackground);
+      if (legacySelectionBackground) clean.styles.command_selected.background = legacySelectionBackground;
+      return clean;
+    }
+
+    function saveState() {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+      catch { /* File URLs can have storage disabled; the editor remains fully usable. */ }
+    }
+
+    function loadState() {
+      try {
+        const stored = localStorage.getItem(STORAGE_KEY);
+        if (stored) state = validateState(JSON.parse(stored));
+      } catch {
+        state = initialState();
+        toast("Saved state was invalid; defaults restored.", true);
+      }
+    }
+
+    function setCustom() {
+      state.preset = "Custom";
+      $("#preset").value = "Custom";
+    }
+
+    function renderPresetOptions() {
+      const groups = {
+        "Balanced": ["Kanagawa Wave", "Kanagawa Lotus", "Tokyo Night", "Nord", "One Dark"],
+        "Soft": ["Catppuccin Mocha", "Catppuccin Latte", "Rosé Pine", "Everforest"],
+        "High contrast": ["Dracula", "Ayu Mirage"],
+        "Warm": ["Gruvbox Dark", "Solarized Dark"]
+      };
+      $("#preset").innerHTML = Object.entries(groups).map(([label, names]) =>
+        `<optgroup label="${escapeHtml(label)}">${names.map(name =>
+          `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`
+        ).join("")}</optgroup>`
+      ).join("") + '<option value="Custom">Custom</option>';
+    }
+
+    function renderColorControls() {
+      const terminal = state.colors.terminal;
+      $("#color-list").innerHTML = COLOR_DEFS.map(([key, label, semantic]) => {
+        const value = state.colors[key];
+        const ratio = contrastRatio(value, terminal);
+        const passes = ratio >= 4.5;
+        const rgb = hexToRgb(value).join(", ");
+        const hide = state.failureFilter && (!semantic || passes);
+        return `<div class="color-row ${semantic && !passes ? "failure" : ""} ${hide ? "hidden-by-filter" : ""}" data-color-row="${key}">
+          <label class="color-label" for="color-${key}">${escapeHtml(label)}</label>
+          <input id="color-${key}" type="color" value="${value}" data-color-picker="${key}" aria-label="${escapeHtml(label)} color picker">
+          <input type="text" value="${value}" maxlength="7" data-color-hex="${key}" aria-label="${escapeHtml(label)} hexadecimal color">
+          <div class="color-meta">
+            <span>rgb(${rgb})</span>
+            ${semantic ? `<span>${ratio.toFixed(2)}:1 · <span class="badge ${passes ? "pass" : "fail"}">${passes ? "AA pass" : "AA fail"}</span></span>` : `<span>preview metadata</span>`}
+          </div>
+          <div class="inline-error" data-color-error="${key}"></div>
+        </div>`;
+      }).join("");
+    }
+
+    // Keep native color pickers mounted while dragging; replacing one mid-input
+    // interrupts continuous updates in some browsers.
+    function refreshColorRows() {
+      const terminal = state.colors.terminal;
+      for (const [key, , semantic] of COLOR_DEFS) {
+        const row = $(`[data-color-row="${key}"]`);
+        if (!row) continue;
+        const value = state.colors[key];
+        const ratio = contrastRatio(value, terminal);
+        const passes = ratio >= 4.5;
+        const picker = $(`[data-color-picker="${key}"]`, row);
+        const hexInput = $(`[data-color-hex="${key}"]`, row);
+        const meta = $(".color-meta", row);
+        if (picker && picker !== document.activeElement) picker.value = value;
+        if (hexInput && hexInput !== document.activeElement) hexInput.value = value;
+        row.classList.toggle("failure", semantic && !passes);
+        row.classList.toggle("hidden-by-filter", state.failureFilter && (!semantic || passes));
+        meta.innerHTML = semantic
+          ? `<span>rgb(${hexToRgb(value).join(", ")})</span><span>${ratio.toFixed(2)}:1 · <span class="badge ${passes ? "pass" : "fail"}">${passes ? "AA pass" : "AA fail"}</span></span>`
+          : `<span>rgb(${hexToRgb(value).join(", ")})</span><span>preview metadata</span>`;
+      }
+    }
+
+    function renderStyleControls() {
+      $("#style-list").innerHTML = STYLE_DEFS.map(([key, label]) => {
+        const style = state.styles[key];
+        const background = style.background || state.colors.terminal;
+        return `<details class="style-card" data-style="${key}">
+          <summary>${escapeHtml(label)}</summary>
+          <div class="style-options">
+            ${styleCheckbox(key, "bold", "Bold", style.bold)}
+            ${styleCheckbox(key, "dim", "Dim", style.dim)}
+            ${styleCheckbox(key, "italic", "Italic", style.italic, true)}
+            ${styleCheckbox(key, "underline", "Underline", style.underline, true)}
+            ${styleCheckbox(key, "reverse", "Reverse", style.reverse)}
+            <span class="bg-control">
+              <label class="check"><input type="checkbox" data-style-bg-enable="${key}" ${style.background ? "checked" : ""}> Background</label>
+              <input type="color" value="${background}" data-style-bg="${key}" ${style.background ? "" : "disabled"} aria-label="${escapeHtml(label)} background">
+            </span>
+            <button class="mini" type="button" data-reset-style="${key}">Reset role</button>
+          </div>
+        </details>`;
+      }).join("");
+    }
+
+    function styleCheckbox(key, property, label, checked, previewOnly = false) {
+      return `<label class="check ${previewOnly ? "preview-only" : ""}" ${previewOnly ? 'title="Preview only; unsupported by current Pluto Attributes"' : ""}>
+        <input type="checkbox" data-style-property="${key}:${property}" ${checked ? "checked" : ""}> ${label}${previewOnly ? "*" : ""}
+      </label>`;
+    }
+
+    function syncTopControls() {
+      $("#theme-name").value = state.name;
+      $("#appearance").value = state.appearance;
+      $("#preset").value = state.preset;
+      $("#terminal-width").value = String(state.terminalWidth);
+      $("#failure-filter").checked = state.failureFilter;
+      $("#selection-reverse").checked = state.styles.command_selected.reverse;
+      $("#selection-bg").value = state.styles.command_selected.background || state.colors.terminal;
+      $("#selection-bg-hex").value = state.styles.command_selected.background || state.colors.terminal;
+      syncSegmented("#preview-layout", state.previewLayout);
+      syncSegmented("#slash-state", state.slashState);
+    }
+
+    function syncSegmented(selector, value) {
+      $$("button", $(selector)).forEach(button => button.setAttribute("aria-pressed", String(button.dataset.value === value)));
+    }
+
+    function applyAppearance() {
+      const light = state.appearance === "light";
+      document.documentElement.style.colorScheme = light ? "light" : "dark";
+      document.documentElement.style.setProperty("--app", light ? "#ECEEF2" : "#14151A");
+      document.documentElement.style.setProperty("--surface", light ? "#F8F9FB" : "#1C1E25");
+      document.documentElement.style.setProperty("--raised", light ? "#FFFFFF" : "#242731");
+      document.documentElement.style.setProperty("--border", light ? "#C9CDD6" : "#343844");
+      document.documentElement.style.setProperty("--text", light ? "#20232A" : "#E7E9EE");
+      document.documentElement.style.setProperty("--muted-ui", light ? "#646B78" : "#9298A7");
+    }
+
+    function renderAll() {
+      syncTopControls();
+      applyAppearance();
+      renderColorControls();
+      renderStyleControls();
+      renderPreview();
+      renderRust();
+      saveState();
+    }
+
+    function cssForRole(styleKey, colorKey) {
+      const style = state.styles[styleKey];
+      const foreground = state.colors[colorKey];
+      const background = style.background;
+      const effectiveForeground = style.reverse ? (background || state.colors.terminal) : foreground;
+      const effectiveBackground = style.reverse ? foreground : background;
+      return [
+        `color:${effectiveForeground}`,
+        effectiveBackground ? `background-color:${effectiveBackground}` : "",
+        `font-weight:${style.bold ? "700" : "400"}`,
+        `opacity:${style.dim ? ".66" : "1"}`,
+        `font-style:${style.italic ? "italic" : "normal"}`,
+        `text-decoration:${style.underline ? "underline" : "none"}`
+      ].filter(Boolean).join(";");
+    }
+
+    function wrapText(text, width, prefix = "", continuation = "") {
+      const limit = Math.max(4, width - prefix.length);
+      const words = text.split(/\s+/);
+      const lines = [];
+      let current = "";
+      for (const word of words) {
+        if (!current) {
+          if (word.length <= limit) current = word;
+          else {
+            for (let index = 0; index < word.length; index += limit) lines.push(word.slice(index, index + limit));
+          }
+        } else if (`${current} ${word}`.length <= limit) current += ` ${word}`;
+        else {
+          lines.push(current);
+          current = word;
+        }
+      }
+      if (current || !lines.length) lines.push(current);
+      return lines.map((line, index) => `${index === 0 ? prefix : continuation}${line}`);
+    }
+
+    function line(text = "", className = "") {
+      return `<span class="term-line ${className}">${escapeHtml(text)}</span>`;
+    }
+
+    function roleBlock(styleKey, colorKey, lines) {
+      return `<span class="role" style="${cssForRole(styleKey, colorKey)}">${lines.map(value => line(value)).join("")}</span>`;
+    }
+
+    function paletteMarkup(width) {
+      if (state.slashState === "hidden") return "";
+      if (state.slashState === "empty") {
+        return `<span class="palette role" style="${cssForRole("command_description", "muted")}">${line("No matching commands", "palette-empty")}</span>`;
+      }
+      const commands = [
+        ["", "theme dark", "Switch color theme"],
+        ["▸ ", "layout zen", "Use minimal layout"],
+        ["", "expand", "Show full tool output"],
+        ["", "quit", "Exit Pluto"]
+      ];
+      const rows = commands.map(([marker, name, description], index) => {
+        const selected = index === 1;
+        const available = Math.max(1, width - marker.length - name.length - 3);
+        const clipped = description.length > available ? `${description.slice(0, Math.max(0, available - 1))}…` : description;
+        const selectionStyle = selected ? state.styles.command_selected : null;
+        const reverse = selected && selectionStyle.reverse;
+        const rowBackground = selected ? selectionStyle.background : null;
+        const foreground = reverse ? (rowBackground || state.colors.terminal) : state.colors.user;
+        const background = reverse ? state.colors.user : rowBackground;
+        const rowCss = selected ? `color:${foreground};background:${background || "transparent"};font-weight:${selectionStyle.bold ? "700" : "400"};opacity:${selectionStyle.dim ? ".66" : "1"};` : "";
+        const nameCss = selected ? "color:inherit" : cssForRole("command_name", "user");
+        const descriptionColor = reverse ? foreground : state.colors.muted;
+        const full = `${marker}${name}   ${clipped}`;
+        return `<span class="palette-row" style="${rowCss}" title="${escapeHtml(full)}"><span style="${nameCss}">${escapeHtml(marker + name)}</span><span style="color:${descriptionColor}">${escapeHtml(`   ${clipped}`)}</span></span>`;
+      }).join("");
+      return `<span class="palette">${rows}</span>`;
+    }
+
+    function terminalContent(mode) {
+      const width = state.terminalWidth;
+      const usable = Math.max(8, width);
+      const blocks = [];
+      blocks.push(roleBlock("user_echo", "user", wrapText("Explain why the renderer duplicated scrollback.", usable, "› ", "  ")));
+      if (mode === "transcript") {
+        blocks.push(roleBlock("reasoning", "reasoning", wrapText("I need to compare cement watermarks and live redraw geometry.", usable, "∴ ", "  ")));
+      }
+      blocks.push(roleBlock("assistant_answer", "assistant", [
+        ...wrapText("The renderer was appending committed rows during a full redraw. The fix tracks emitted rows and uses an in-place redraw when geometry is stable.", usable)
+      ]));
+      if (mode === "transcript") {
+        blocks.push(roleBlock("tool_call", "tool_call", wrapText("$ cargo test -p pluto-cli", usable)));
+        blocks.push(roleBlock("tool_result_header", "tool_result", wrapText("✓ cargo test -p pluto-cli", usable)));
+        blocks.push(roleBlock("tool_result_body", "muted", wrapText("146 passed; 0 failed; 1 ignored", usable, "  ", "  ")));
+        blocks.push(roleBlock("error", "error", wrapText("✗ cargo clippy", usable)));
+        blocks.push(roleBlock("tool_result_body", "muted", wrapText("warning treated as error: unused import", usable, "  ", "  ")));
+      } else {
+        blocks.push(roleBlock("tool_result_header", "tool_result", wrapText("✓ Tests passed (146 passed; 1 ignored)", usable)));
+        blocks.push(roleBlock("error", "error", wrapText("✗ Clippy failed: unused import", usable)));
+      }
+      const cemented = blocks.join(line());
+      const live = buildLiveRegion(mode, usable);
+      return `${cemented}${line()}${live}`;
+    }
+
+    function buildLiveRegion(mode, width) {
+      const palette = paletteMarkup(width);
+      const inputText = "explain the redraw invariant";
+      let input;
+      if (mode === "transcript") {
+        const innerWidth = Math.max(4, width - 2);
+        const top = `╭${"─".repeat(innerWidth)}╮`;
+        const bottom = `╰${"─".repeat(innerWidth)}╯`;
+        const content = `› ${inputText}`.slice(0, Math.max(0, innerWidth - 2)).padEnd(Math.max(0, innerWidth - 2));
+        input = `<span class="input-box role" style="${cssForRole("input_border", "muted")}">${line(top)}<span class="term-line">${escapeHtml("│ ")}<span style="${cssForRole("input_prompt", "user")}">${escapeHtml(content)}</span>${escapeHtml(" │")}</span>${line(bottom)}</span>`;
+      } else {
+        input = roleBlock("input_prompt", "user", wrapText(inputText, width, "› ", "  "));
+      }
+      const status = mode === "transcript"
+        ? `<span class="role status-line" style="${cssForRole("status", "status")}">${escapeHtml("[build] transcript  ctx 642/200000  in 642  out 318")}</span>`
+        : "";
+      return `${palette}${input}${status}`;
+    }
+
+    function terminalPane(mode) {
+      return `<section class="terminal" style="background:${state.colors.terminal}" aria-label="${titleCase(mode)} preview">
+        <div class="terminal-title">${titleCase(mode)} · ${state.terminalWidth} columns</div>
+        <div class="screen" style="width:${state.terminalWidth}ch;max-width:none">${terminalContent(mode)}</div>
+      </section>`;
+    }
+
+    function renderPreview() {
+      const grid = $("#terminal-grid");
+      grid.classList.toggle("side", state.previewLayout === "side");
+      grid.innerHTML = state.previewLayout === "side"
+        ? terminalPane("transcript") + terminalPane("zen")
+        : terminalPane(state.previewLayout);
+    }
+
+    function rustName(name) {
+      let value = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9]+/g, "_");
+      value = value.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/^_+|_+$/g, "").toLowerCase();
+      if (!value) value = "custom_theme";
+      if (/^\d/.test(value)) value = `theme_${value}`;
+      const keywords = new Set(["as","break","const","continue","crate","else","enum","extern","false","fn","for","if","impl","in","let","loop","match","mod","move","mut","pub","ref","return","self","Self","static","struct","super","trait","true","type","unsafe","use","where","while","async","await","dyn"]);
+      if (keywords.has(value)) value += "_theme";
+      return value;
+    }
+
+    function rustHex(value) { return normalizeHex(value).slice(1); }
+    function rustBool(value) { return value ? "true" : "false"; }
+
+    function compatibleRust() {
+      return `use crossterm::style::Color;
+
+// Theme is the existing Pluto color type.
+// Terminal background belongs to the terminal/application preview and is not currently stored in Theme.
+const fn rgb(hex: u32) -> Color {
+    Color::Rgb {
+        r: (hex >> 16) as u8,
+        g: (hex >> 8) as u8,
+        b: hex as u8,
+    }
+}
+
+pub fn ${rustName(state.name)}() -> Theme {
+    Theme {
+${SEMANTIC_ROLES.map(key => `        ${key}: rgb(0x${rustHex(state.colors[key])}),`).join("\n")}
+    }
+}`;
+    }
+
+    function styleRust(key, colorKey) {
+      const style = state.styles[key];
+      return `    Style {
+        foreground: Some(rgb(0x${rustHex(state.colors[colorKey])})),
+        background: ${style.background ? `Some(rgb(0x${rustHex(style.background)}))` : "None"},
+        attributes: Attributes {
+            reverse: ${rustBool(style.reverse)},
+            bold: ${rustBool(style.bold)},
+            dim: ${rustBool(style.dim)},
+        },
+    }`;
+    }
+
+    function optionalRust() {
+      return `// Integration required: Pluto's current Theme stores colors only.
+// These Style values must be wired into the relevant render components.
+// Italic and underline preview settings are omitted because the current
+// Attributes type does not support them.
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlutoTextStyles {
+${STYLE_DEFS.map(([key]) => `    pub ${key}: Style,`).join("\n")}
+}
+
+pub fn ${rustName(state.name)}_text_styles() -> PlutoTextStyles {
+    PlutoTextStyles {
+${STYLE_DEFS.map(([key, , colorKey]) => `        ${key}: ${styleRust(key, colorKey).trimStart().replaceAll("\n", "\n        ")},`).join("\n")}
+    }
+}`;
+    }
+
+    function fullRust() {
+      return `${compatibleRust()}
+
+// -----------------------------------------------------------------------------
+// OPTIONAL STYLE INTEGRATION SPEC
+// -----------------------------------------------------------------------------
+
+${optionalRust()}
+`;
+    }
+
+    function renderRust() { $("#rust-preview").textContent = fullRust(); }
+
+    function toast(message, isError = false) {
+      const element = document.createElement("div");
+      element.className = `toast${isError ? " error" : ""}`;
+      element.textContent = message;
+      $("#toasts").append(element);
+      setTimeout(() => element.remove(), 3200);
+    }
+
+    async function copyText(text, successMessage) {
+      try {
+        if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
+        else {
+          const textarea = document.createElement("textarea");
+          textarea.value = text;
+          textarea.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+          document.body.append(textarea);
+          textarea.select();
+          if (!document.execCommand("copy")) throw new Error("Copy command was rejected");
+          textarea.remove();
+        }
+        toast(successMessage);
+      } catch {
+        toast("Copy failed. Select the code panel and copy manually.", true);
+      }
+    }
+
+    function downloadText(text, filename, type) {
+      const url = URL.createObjectURL(new Blob([text], { type }));
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast(`Downloaded ${filename}`);
+    }
+
+    function exportState() {
+      return JSON.stringify(state, null, 2) + "\n";
+    }
+
+    function runtimeThemeJson() {
+      return JSON.stringify({
+        version: 1,
+        name: state.name.trim() || "Custom Theme",
+        colors: Object.fromEntries(SEMANTIC_ROLES.map(key => [key, state.colors[key]]))
+      }, null, 2) + "\n";
+    }
+
+    async function applyRuntimeTheme() {
+      const filename = `pluto-runtime-theme-${sanitizedFileName()}.json`;
+      if (!("showSaveFilePicker" in window)) {
+        downloadText(runtimeThemeJson(), filename, "application/json");
+        $("#apply-status").textContent = "Runtime JSON downloaded. A watcher using --theme-downloads will apply it automatically.";
+        return;
+      }
+      try {
+        if (!runtimeThemeHandle) {
+          runtimeThemeHandle = await window.showSaveFilePicker({
+            suggestedName: filename,
+            types: [{
+              description: "Pluto runtime theme",
+              accept: { "application/json": [".json"] }
+            }]
+          });
+        }
+        const writable = await runtimeThemeHandle.createWritable();
+        await writable.write(runtimeThemeJson());
+        await writable.close();
+        $("#apply-status").textContent = `Applied to ${runtimeThemeHandle.name}. The watcher will restart mock playback.`;
+        toast(`Theme applied to ${runtimeThemeHandle.name}`);
+      } catch (error) {
+        if (error?.name === "AbortError") {
+          toast("Apply canceled");
+          return;
+        }
+        runtimeThemeHandle = null;
+        $("#apply-status").textContent = `Apply failed: ${error?.message || "file access was denied"}`;
+        toast("Theme apply failed", true);
+      }
+    }
+
+    function sanitizedFileName() {
+      return rustName(state.name).replaceAll("_", "-");
+    }
+
+    function resetPreset() {
+      if (state.preset === "Custom") {
+        toast("Custom has no built-in values to restore.", true);
+        return;
+      }
+      Object.assign(state.colors, PALETTES[state.preset].colors);
+          state.styles = defaultStyles(state.colors);
+      renderAll();
+      toast(`Reset to ${state.preset}`);
+    }
+
+    function bindEvents() {
+      $("#theme-name").addEventListener("input", event => {
+        state.name = event.target.value;
+        renderRust();
+        saveState();
+      });
+      $("#appearance").addEventListener("change", event => {
+        state.appearance = event.target.value;
+        applyAppearance();
+        saveState();
+      });
+      $("#preset").addEventListener("change", event => {
+        const name = event.target.value;
+        state.preset = name;
+        if (name !== "Custom") {
+          state.name = name;
+          Object.assign(state.colors, PALETTES[name].colors);
+          state.styles.command_selected.background = state.colors.terminal;
+        }
+        renderAll();
+      });
+      $("#color-list").addEventListener("input", event => {
+        const key = event.target.dataset.colorPicker;
+        if (!key) return;
+        state.colors[key] = normalizeHex(event.target.value);
+        setCustom();
+        const hexInput = $(`[data-color-hex="${key}"]`);
+        if (hexInput) hexInput.value = state.colors[key];
+        refreshColorRows();
+        renderPreview();
+        renderRust();
+        saveState();
+      });
+      $("#color-list").addEventListener("change", event => {
+        const key = event.target.dataset.colorHex;
+        if (!key) return;
+        const normalized = normalizeHex(event.target.value);
+        if (!normalized) {
+          event.target.setAttribute("aria-invalid", "true");
+          const error = $(`[data-color-error="${key}"]`);
+          if (error) error.textContent = "Use #RRGGBB.";
+          return;
+        }
+        state.colors[key] = normalized;
+        setCustom();
+        renderColorControls();
+        renderPreview();
+        renderRust();
+        saveState();
+      });
+      $("#style-list").addEventListener("change", event => {
+        const propertySpec = event.target.dataset.styleProperty;
+        if (propertySpec) {
+          const [key, property] = propertySpec.split(":");
+          state.styles[key][property] = event.target.checked;
+        }
+        const enableKey = event.target.dataset.styleBgEnable;
+        if (enableKey) state.styles[enableKey].background = event.target.checked ? state.colors.terminal : null;
+        const backgroundKey = event.target.dataset.styleBg;
+        if (backgroundKey) state.styles[backgroundKey].background = normalizeHex(event.target.value);
+        renderStyleControls();
+        if (propertySpec?.startsWith("command_selected:") || enableKey === "command_selected" || backgroundKey === "command_selected") syncTopControls();
+        renderPreview();
+        renderRust();
+        saveState();
+      });
+      $("#style-list").addEventListener("click", event => {
+        const key = event.target.dataset.resetStyle;
+        if (!key) return;
+        state.styles[key] = defaultStyle();
+        if (key === "command_selected") {
+          state.styles[key].reverse = true;
+          state.styles[key].background = state.colors.terminal;
+          syncTopControls();
+        }
+        renderStyleControls();
+        renderPreview();
+        renderRust();
+        saveState();
+        toast(`${titleCase(key)} style reset`);
+      });
+      $("#preview-layout").addEventListener("click", event => {
+        const value = event.target.dataset.value;
+        if (!value) return;
+        state.previewLayout = value;
+        syncSegmented("#preview-layout", value);
+        renderPreview();
+        saveState();
+      });
+      $("#slash-state").addEventListener("click", event => {
+        const value = event.target.dataset.value;
+        if (!value) return;
+        state.slashState = value;
+        syncSegmented("#slash-state", value);
+        renderPreview();
+        saveState();
+      });
+      $("#terminal-width").addEventListener("change", event => {
+        state.terminalWidth = Number(event.target.value);
+        renderPreview();
+        saveState();
+      });
+      $("#failure-filter").addEventListener("change", event => {
+        state.failureFilter = event.target.checked;
+        renderColorControls();
+        saveState();
+      });
+      $("#selection-reverse").addEventListener("change", event => {
+        state.styles.command_selected.reverse = event.target.checked;
+        renderStyleControls();
+        renderPreview();
+        renderRust();
+        saveState();
+      });
+      $("#selection-bg").addEventListener("input", event => {
+        state.styles.command_selected.background = normalizeHex(event.target.value);
+        $("#selection-bg-hex").value = state.styles.command_selected.background;
+        renderStyleControls();
+        renderPreview();
+        renderRust();
+        saveState();
+      });
+      $("#selection-bg-hex").addEventListener("change", event => {
+        const value = normalizeHex(event.target.value);
+        if (!value) {
+          event.target.setAttribute("aria-invalid", "true");
+          $("#selection-bg-error").textContent = "Use #RRGGBB.";
+          return;
+        }
+        event.target.removeAttribute("aria-invalid");
+        $("#selection-bg-error").textContent = "";
+        state.styles.command_selected.background = value;
+        $("#selection-bg").value = value;
+        event.target.value = value;
+        renderStyleControls();
+        renderPreview();
+        renderRust();
+        saveState();
+      });
+      $("#reset-preset").addEventListener("click", resetPreset);
+      $(".overflow-popover").addEventListener("click", event => {
+        if (event.target.closest("button")) $(".overflow-menu").removeAttribute("open");
+      });
+      $("#reset-all").addEventListener("click", () => {
+        state = initialState();
+        renderAll();
+        toast("Everything reset");
+      });
+      $("#copy-json").addEventListener("click", () => copyText(exportState(), "JSON copied"));
+      $("#export-json").addEventListener("click", () => downloadText(exportState(), `pluto-theme-${sanitizedFileName()}.json`, "application/json"));
+      $("#apply-theme").addEventListener("click", applyRuntimeTheme);
+      $("#download-json").addEventListener("click", () => downloadText(exportState(), `pluto-theme-${sanitizedFileName()}.json`, "application/json"));
+      $("#copy-rust").addEventListener("click", () => copyText(fullRust(), "Rust copied"));
+      $("#copy-full").addEventListener("click", () => copyText(fullRust(), "Full Theme and styles copied"));
+      $("#copy-compatible").addEventListener("click", () => copyText(compatibleRust() + "\n", "Compatible Theme copied"));
+      $("#download-rust").addEventListener("click", () => downloadText(fullRust(), `pluto-theme-${sanitizedFileName()}.rs`, "text/rust"));
+      $("#import-json").addEventListener("click", () => $("#import-file").click());
+      $("#import-file").addEventListener("change", async event => {
+        const file = event.target.files[0];
+        event.target.value = "";
+        if (!file) return;
+        try {
+          const candidate = JSON.parse(await file.text());
+          state = validateState(candidate);
+          $("#import-error").textContent = "";
+          renderAll();
+          toast("JSON imported");
+        } catch (error) {
+          $("#import-error").textContent = `Import failed: ${error.message}`;
+          toast("JSON import failed", true);
+        }
+      });
+    }
+
+    renderPresetOptions();
+    loadState();
+    bindEvents();
+    renderAll();
+  </script>
+</body>
+</html>

@@ -22,7 +22,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use pluto_cli::{app, control, mock, ui};
 
 use pluto_cli::config::CliConfig;
-use pluto_cli::theme::Theme;
+use pluto_cli::theme::{Theme, theme_file_arg};
 use pluto_cli::ui::Renderer;
 use pluto_cli::ui::backend::CrosstermBackend;
 use pluto_cli::ui::contract::{
@@ -384,6 +384,16 @@ async fn main() -> Result<()> {
     let session_id = uuid::Uuid::new_v4().to_string();
 
     let cli_config = CliConfig::load("pluto.toml").unwrap_or_default();
+    let (initial_theme, initial_theme_name) = match theme_file_arg(&args)? {
+        Some(path) => {
+            let loaded = Theme::load_file(&path)?;
+            (loaded.theme, loaded.name)
+        }
+        None => (
+            Theme::from(&cli_config.theme),
+            cli_config.theme.name.clone(),
+        ),
+    };
     let app = app::App::new();
 
     run_app(RunAppArgs {
@@ -394,6 +404,8 @@ async fn main() -> Result<()> {
         event_rx,
         input_rx,
         cli_config: &cli_config,
+        initial_theme,
+        initial_theme_name,
         mock_mode,
         shadow_mode: shadow_mode_enabled(&args),
         legacy_mode: legacy_mode_enabled(&args),
@@ -411,6 +423,8 @@ struct RunAppArgs<'a, H: HistoryStore + Send + Sync + 'static> {
     event_rx: mpsc::Receiver<AgentEvent>,
     input_rx: mpsc::Receiver<pluto_engine::agent::AgentInput>,
     cli_config: &'a CliConfig,
+    initial_theme: Theme,
+    initial_theme_name: String,
     mock_mode: Option<mock::MockMode>,
     shadow_mode: bool,
     legacy_mode: bool,
@@ -425,17 +439,18 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
         mut event_rx,
         input_rx,
         cli_config,
+        initial_theme,
+        initial_theme_name,
         mock_mode,
         shadow_mode,
         legacy_mode,
     } = args;
-    let theme = Theme::from(&cli_config.theme);
     let mut state = UiState::new();
     state.apply_config(
         ui::model::Mode::from_label(&cli_config.ui.mode),
         ui::model::UiLayout::from_label(&cli_config.ui.layout),
     );
-    let mut theme_name = cli_config.theme.name.clone();
+    let mut theme_name = initial_theme_name;
 
     crossterm::terminal::enable_raw_mode()?;
     let mut crossterm_events = crossterm::event::EventStream::new();
@@ -447,7 +462,7 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
         height: init_height,
     });
     let (width, height) = state.size();
-    let mut renderer = ActiveRenderer::new(theme, width, height, legacy_mode, shadow_mode);
+    let mut renderer = ActiveRenderer::new(initial_theme, width, height, legacy_mode, shadow_mode);
     renderer.render(&mut state, width, height)?;
 
     let (ui_tx, mut ui_rx) = mpsc::channel::<UiMsg>(128);

@@ -1,5 +1,8 @@
 use crate::config::ThemeConfig;
+use anyhow::{Context, Result, bail};
 use crossterm::style::Color;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
@@ -12,6 +15,33 @@ pub struct Theme {
     pub status: Color,
     /// Dimmed secondary text: tool output bodies, separators.
     pub muted: Color,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedTheme {
+    pub name: String,
+    pub theme: Theme,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThemeFile {
+    version: u32,
+    name: String,
+    colors: ThemeFileColors,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThemeFileColors {
+    user: String,
+    assistant: String,
+    reasoning: String,
+    tool_call: String,
+    tool_result: String,
+    error: String,
+    status: String,
+    muted: String,
 }
 
 const fn rgb(hex: u32) -> Color {
@@ -64,10 +94,176 @@ impl Theme {
             muted: rgb(0x8A8980),
         }
     }
+
+    /// Load the stable Theme Studio interchange format. Preview-only colors and
+    /// text styles intentionally do not cross this boundary.
+    pub fn load_file(path: impl AsRef<Path>) -> Result<LoadedTheme> {
+        let path = path.as_ref();
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read theme file {}", path.display()))?;
+        let file: ThemeFile = serde_json::from_str(&content)
+            .with_context(|| format!("failed to parse theme file {}", path.display()))?;
+        if file.version != 1 {
+            bail!(
+                "unsupported theme file version {} in {}; expected 1",
+                file.version,
+                path.display()
+            );
+        }
+        let name = file.name.trim();
+        if name.is_empty() {
+            bail!("theme name in {} must not be empty", path.display());
+        }
+        let colors = file.colors;
+        Ok(LoadedTheme {
+            name: name.to_string(),
+            theme: Theme {
+                user: parse_hex("user", &colors.user)?,
+                assistant: parse_hex("assistant", &colors.assistant)?,
+                reasoning: parse_hex("reasoning", &colors.reasoning)?,
+                tool_call: parse_hex("tool_call", &colors.tool_call)?,
+                tool_result: parse_hex("tool_result", &colors.tool_result)?,
+                error: parse_hex("error", &colors.error)?,
+                status: parse_hex("status", &colors.status)?,
+                muted: parse_hex("muted", &colors.muted)?,
+            },
+        })
+    }
+}
+
+/// Parse `--theme-file PATH` and `--theme-file=PATH` without imposing a
+/// framework on the CLI's existing argument handling.
+pub fn theme_file_arg(args: &[String]) -> Result<Option<PathBuf>> {
+    let mut path = None;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = &args[index];
+        let parsed = if argument == "--theme-file" {
+            index += 1;
+            Some(
+                args.get(index)
+                    .context("--theme-file requires a JSON path")?
+                    .into(),
+            )
+        } else {
+            argument
+                .strip_prefix("--theme-file=")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        if let Some(parsed) = parsed
+            && path.replace(parsed).is_some()
+        {
+            bail!("--theme-file may only be specified once");
+        }
+        index += 1;
+    }
+    Ok(path)
+}
+
+fn parse_hex(role: &str, value: &str) -> Result<Color> {
+    let digits = value
+        .strip_prefix('#')
+        .filter(|digits| digits.len() == 6)
+        .with_context(|| format!("{role} must be a six-digit #RRGGBB color"))?;
+    let value = u32::from_str_radix(digits, 16)
+        .with_context(|| format!("{role} must be a six-digit #RRGGBB color"))?;
+    Ok(rgb(value))
 }
 
 impl From<&ThemeConfig> for Theme {
     fn from(config: &ThemeConfig) -> Self {
         Theme::by_name(&config.name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Theme, theme_file_arg};
+    use crossterm::style::Color;
+    use std::fs;
+
+    fn temp_theme_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "pluto-theme-{label}-{}-{}.json",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ))
+    }
+
+    #[test]
+    fn loads_theme_studio_file() {
+        let path = temp_theme_path("valid");
+        fs::write(
+            &path,
+            r##"{
+                "version": 1,
+                "name": "Studio Theme",
+                "colors": {
+                    "user": "#010203",
+                    "assistant": "#111213",
+                    "reasoning": "#212223",
+                    "tool_call": "#313233",
+                    "tool_result": "#414243",
+                    "error": "#515253",
+                    "status": "#616263",
+                    "muted": "#717273"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let loaded = Theme::load_file(&path).unwrap();
+
+        assert_eq!(loaded.name, "Studio Theme");
+        assert_eq!(
+            loaded.theme.user,
+            Color::Rgb {
+                r: 0x01,
+                g: 0x02,
+                b: 0x03
+            }
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_color_without_partial_fallback() {
+        let path = temp_theme_path("invalid");
+        fs::write(
+            &path,
+            r##"{
+                "version": 1,
+                "name": "Broken",
+                "colors": {
+                    "user": "red",
+                    "assistant": "#111213",
+                    "reasoning": "#212223",
+                    "tool_call": "#313233",
+                    "tool_result": "#414243",
+                    "error": "#515253",
+                    "status": "#616263",
+                    "muted": "#717273"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let error = Theme::load_file(&path).unwrap_err().to_string();
+
+        assert!(error.contains("user must be a six-digit #RRGGBB color"));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn parses_theme_file_argument_forms() {
+        assert_eq!(
+            theme_file_arg(&["--theme-file".into(), "theme.json".into()]).unwrap(),
+            Some("theme.json".into())
+        );
+        assert_eq!(
+            theme_file_arg(&["--theme-file=other.json".into()]).unwrap(),
+            Some("other.json".into())
+        );
     }
 }
