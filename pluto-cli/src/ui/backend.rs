@@ -172,7 +172,8 @@ impl<W: Write> Backend for CrosstermBackend<W> {
 #[cfg(test)]
 mod encoder_tests {
     use super::{Backend, ClearMode, CrosstermBackend, TerminalCommand};
-    use crate::ui::render::{Region, RenderLine};
+    use crate::ui::render::{Region, RenderFrame, RenderLine};
+    use crate::ui::shadow::NewDriver;
 
     fn encoded(ops: &[TerminalCommand], line: Option<&RenderLine>) -> String {
         let mut backend = CrosstermBackend::with_writer(Vec::new());
@@ -230,9 +231,6 @@ mod encoder_tests {
     /// semantic sequence (hide → clear → write/NewLine/write → show).
     #[test]
     fn new_driver_renders_structured_lines_through_crossterm_backend() {
-        use crate::ui::render::{Region, RenderFrame, RenderLine};
-        use crate::ui::shadow::NewDriver;
-
         let backend = CrosstermBackend::with_writer(Vec::new());
         let mut driver = NewDriver::new(backend);
         let frame = RenderFrame {
@@ -266,9 +264,6 @@ mod encoder_tests {
     /// newline encoding that looks like a scrolling newline to the model.
     #[test]
     fn new_driver_scrolls_cemented_rows_in_vt100() {
-        use crate::ui::render::{Region, RenderFrame, RenderLine};
-        use crate::ui::shadow::NewDriver;
-
         let backend = CrosstermBackend::with_writer(Vec::new());
         let mut driver = NewDriver::new(backend);
         let frame = RenderFrame {
@@ -297,7 +292,7 @@ mod encoder_tests {
 /// UI tests that must not touch a real terminal.
 #[cfg(test)]
 pub mod test {
-    use super::{Backend, TerminalCommand};
+    use super::{Backend, ScreenMode, TerminalCommand};
     use crate::ui::render::Region;
     use crate::ui::render::{RenderLine, encode_line};
 
@@ -344,7 +339,6 @@ pub mod test {
 
     #[test]
     fn backend_is_mode_explicit() {
-        use super::ScreenMode;
         assert_ne!(
             ScreenMode::MainBufferScrollback,
             ScreenMode::AlternateScreen

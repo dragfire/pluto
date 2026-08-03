@@ -8,6 +8,7 @@ use termimad::MadSkin;
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
+use crate::ui::command::CommandRegistry;
 use crate::ui::components::input::InputView;
 use crate::ui::components::palette::PaletteView;
 use crate::ui::components::status::StatusView;
@@ -56,6 +57,7 @@ pub struct Caret {
     pub col: u16,
 }
 
+#[cfg(test)]
 pub fn layout(
     screen: &Screen,
     width: u16,
@@ -63,8 +65,20 @@ pub fn layout(
     skin: &MadSkin,
     theme: &Theme,
 ) -> Frame {
+    let registry = crate::ui::command::test_registry();
+    layout_with_registry(screen, width, term_height, skin, theme, &registry)
+}
+
+pub fn layout_with_registry(
+    screen: &Screen,
+    width: u16,
+    term_height: u16,
+    skin: &MadSkin,
+    theme: &Theme,
+    registry: &CommandRegistry,
+) -> Frame {
     let width = width.max(1);
-    let mut ctx = ViewContext::new(screen, width, skin, theme);
+    let mut ctx = ViewContext::new(screen, registry, width, skin, theme);
 
     TranscriptView.render(&mut ctx);
 
@@ -120,6 +134,7 @@ pub fn layout(
 /// components lay out and emit from the result without further mutation. The
 /// controller must call this before rendering BOTH pipelines so they operate
 /// on the same normalized model.
+#[cfg(test)]
 pub fn normalize(
     screen: &mut Screen,
     skin: &MadSkin,
@@ -127,10 +142,22 @@ pub fn normalize(
     width: u16,
     term_height: u16,
 ) -> Frame {
-    let mut next = layout(screen, width, term_height, skin, theme);
+    let registry = crate::ui::command::test_registry();
+    normalize_with_registry(screen, skin, theme, width, term_height, &registry)
+}
+
+pub fn normalize_with_registry(
+    screen: &mut Screen,
+    skin: &MadSkin,
+    theme: &Theme,
+    width: u16,
+    term_height: u16,
+    registry: &CommandRegistry,
+) -> Frame {
+    let mut next = layout_with_registry(screen, width, term_height, skin, theme, registry);
     if next.cement_live {
         screen.cement_live();
-        next = layout(screen, width, term_height, skin, theme);
+        next = layout_with_registry(screen, width, term_height, skin, theme, registry);
     }
     next
 }
@@ -172,9 +199,11 @@ mod tests {
         CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout,
     };
     use crate::ui::render::encode_line;
+    use crate::ui::term::repaint;
+    use crate::ui::view as v;
     use termimad::MadSkin;
     use unicode_width::UnicodeWidthStr;
-    use pluto_engine::agent::ToolStatus;
+    use pluto_engine::agent::{AgentEvent, ToolStatus};
 
     fn lines_in(frame: &Frame, region: Region) -> Vec<String> {
         frame
@@ -795,9 +824,6 @@ mod tests {
     fn golden_raw_op_stream() {
         // crossterm 0.29 honors NO_COLOR; snapshots must be hermetic.
         crossterm::style::force_color_output(true);
-        use crate::ui::term::repaint;
-        use crate::ui::view as v;
-        use pluto_engine::agent::{AgentEvent, ToolStatus};
 
         let (w, h) = (40u16, 12u16);
         let skin = MadSkin::default();

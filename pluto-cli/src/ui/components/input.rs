@@ -1,24 +1,19 @@
-//! Input region: the prompt line(s) plus the keystroke behavior that edits
-//! `Screen::input` and submits the command. Enter handling is the local
-//! reducer: it either submits the typed text to the controller or applies a
-//! resolved slash command as a pure state transition and returns the resulting
-//! effects.
+//! Prompt input rendering and slash-command dispatch.
 
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
-use crate::ui::command::{self, CommandResolution};
+use crate::ui::command::{
+    self, CommandId, CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem,
+    EXPAND_COMMAND, LAYOUT_COMMAND, ParsedArgument, QUIT_COMMAND, THEME_SELECT_COMMAND,
+};
 use crate::ui::components::text::{styled, wrap_text};
 use crate::ui::components::{Behavior, View, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
-use crate::ui::model::{CommandEffect, Screen, UiLayout};
+use crate::ui::model::{Screen, UiLayout};
 use crate::ui::render::Span;
 use crate::ui::view::Region;
 
-/// Renders the prompt input. Transcript layout: inside a rounded-corner border
-/// box (`╭─╮│╰─╯`). Zen: bare `› {input}` lines with no chrome. Emits the
-/// prompt-prefix display width into the context so the caret column can be
-/// derived structurally.
 pub struct InputView;
 
 impl View for InputView {
@@ -28,10 +23,6 @@ impl View for InputView {
             render_input_box(&ctx.screen.input, ctx.width, ctx.theme, layout);
         let input_len = input_lines.len();
         for (index, span) in input_lines.into_iter().enumerate() {
-            // In the boxed layout the top/bottom borders are chrome and
-            // everything between is content; in zen there is no chrome at all —
-            // every line is content (the caret belongs to the last one either
-            // way).
             let boxed = layout.shows_input_chrome();
             let region = if boxed && (index == 0 || index == input_len - 1) {
                 Region::InputChrome
@@ -53,20 +44,19 @@ fn render_input_box(
     let prompt = format!("› {input}");
     if !layout.shows_input_chrome() {
         let prefix_width = UnicodeWidthStr::width("› ");
-        let lines = wrap_text(&prompt, width)
-            .into_iter()
-            .map(|line| styled(&line, theme.user))
-            .collect();
-        return (lines, prefix_width);
+        return (
+            wrap_text(&prompt, width)
+                .into_iter()
+                .map(|line| styled(&line, theme.user))
+                .collect(),
+            prefix_width,
+        );
     }
-
     let width = width.max(4) as usize;
-    let inner = width.saturating_sub(4); // room for "│ " + " │"
+    let inner = width.saturating_sub(4);
     let content = wrap_text(&prompt, inner as u16);
     let rule = "─".repeat(inner + 2);
-
-    let mut lines = Vec::new();
-    lines.push(styled(&format!("╭{rule}╮"), theme.user));
+    let mut lines = vec![styled(&format!("╭{rule}╮"), theme.user)];
     for line in content {
         let pad = inner.saturating_sub(UnicodeWidthStr::width(line.as_str()));
         lines.push(styled(
@@ -75,72 +65,409 @@ fn render_input_box(
         ));
     }
     lines.push(styled(&format!("╰{rule}╯"), theme.user));
-    // Prefix width = "│ " + "› " before the typed text.
-    let prefix_width = UnicodeWidthStr::width("│ › ");
-    (lines, prefix_width)
+    (lines, UnicodeWidthStr::width("│ › "))
 }
 
-/// Edits `Screen::input` on character/backspace and performs the local Enter
-/// reducer.
 pub struct InputBehavior;
 
 impl Behavior for InputBehavior {
-    fn handle(&mut self, key: Key, screen: &mut Screen) -> Vec<UiEffect> {
+    fn handle(
+        &mut self,
+        key: Key,
+        screen: &mut Screen,
+        registry: &CommandRegistry,
+    ) -> Vec<UiEffect> {
         match key {
             Key::Char(character) => {
-                screen.push_char(character);
+                screen.push_char_with_registry(character, registry);
                 Vec::new()
             }
             Key::Backspace => {
-                screen.pop_char();
+                screen.pop_char_with_registry(registry);
                 Vec::new()
             }
-            Key::Enter => reduce_enter(screen),
+            Key::Enter => reduce_enter(screen, registry),
             _ => Vec::new(),
         }
     }
 }
 
-/// The Enter reducer for the input region: resolves the typed command and
-/// either hands the submitted text to the controller or applies a command
-/// effect as a pure transition, returning the effects to perform.
-fn reduce_enter(screen: &mut Screen) -> Vec<UiEffect> {
-    match command::resolve_enter(screen) {
-        CommandResolution::OpenGroup => {
-            screen.palette_enter();
-            Vec::new()
-        }
-        CommandResolution::Prompt => match screen.submit_input() {
-            Some(input) => vec![UiEffect::SubmitPrompt(input)],
-            None => Vec::new(),
-        },
-        CommandResolution::Effect(effect) => {
-            screen.clear_input_and_dismiss();
-            match effect {
-                CommandEffect::SetLayout(layout) => {
-                    let changed = screen.apply_effect(&effect);
-                    if changed {
-                        vec![UiEffect::SetLayout(layout), UiEffect::PersistPreferences]
-                    } else {
-                        Vec::new()
-                    }
+fn reduce_enter(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiEffect> {
+    if let Some(item) = screen.palette_selected_item(registry) {
+        match item {
+            CompletionItem::Group(_) => {
+                screen.palette_enter_with_registry(registry);
+                return Vec::new();
+            }
+            CompletionItem::Command(command) => {
+                if screen.palette_enter_with_registry(registry) {
+                    return Vec::new();
                 }
-                CommandEffect::SetTheme(name) => vec![
-                    UiEffect::SetTheme {
-                        slug: name.to_string(),
-                    },
-                    UiEffect::PersistPreferences,
-                ],
-                CommandEffect::Expand(None) => {
-                    screen.expand_latest_tool();
+                return dispatch(
+                    registry,
+                    screen,
+                    CommandInvocation::new(command, Vec::new()),
+                )
+                .unwrap_or_else(|error| {
+                    screen.set_command_error(command::CommandParseError::InvalidArgument(
+                        error.to_string(),
+                    ));
                     Vec::new()
-                }
-                CommandEffect::Expand(Some(n)) => {
-                    screen.expand_tool(n);
-                    Vec::new()
-                }
-                CommandEffect::Quit => vec![UiEffect::Quit],
+                });
+            }
+            CompletionItem::ArgumentValue { command, value } => {
+                let descriptor = registry
+                    .command(&command)
+                    .expect("completion command exists");
+                screen.set_input_with_registry(
+                    format!("{} {}", descriptor.path().display(), value),
+                    registry,
+                );
             }
         }
+    }
+
+    if !screen.input.starts_with('/') {
+        return screen
+            .submit_input()
+            .map_or_else(Vec::new, |input| vec![UiEffect::SubmitPrompt(input)]);
+    }
+    match command::parse(registry, screen.input_chars()) {
+        Ok(invocation) => dispatch(registry, screen, invocation).unwrap_or_else(|error| {
+            screen.set_command_error(command::CommandParseError::InvalidArgument(
+                error.to_string(),
+            ));
+            Vec::new()
+        }),
+        Err(error) => {
+            screen.set_command_error(error);
+            Vec::new()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchError {
+    UnknownCommand(CommandId),
+    UnsupportedOrigin(CommandOrigin),
+    InvalidInvocation(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltInCommand {
+    Layout,
+    Theme,
+    Expand,
+    Quit,
+}
+
+enum DispatchPlan {
+    Layout(UiLayout),
+    Theme(String),
+    Expand(Option<usize>),
+    Quit,
+}
+
+impl std::fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for DispatchError {}
+
+pub fn dispatch(
+    registry: &CommandRegistry,
+    screen: &mut Screen,
+    invocation: CommandInvocation,
+) -> Result<Vec<UiEffect>, DispatchError> {
+    let descriptor = registry
+        .command(invocation.command())
+        .ok_or_else(|| DispatchError::UnknownCommand(invocation.command().clone()))?;
+    if !matches!(descriptor.origin(), CommandOrigin::BuiltIn) {
+        return Err(DispatchError::UnsupportedOrigin(
+            descriptor.origin().clone(),
+        ));
+    }
+    let kind = match invocation.command().as_str() {
+        LAYOUT_COMMAND => BuiltInCommand::Layout,
+        THEME_SELECT_COMMAND => BuiltInCommand::Theme,
+        EXPAND_COMMAND => BuiltInCommand::Expand,
+        QUIT_COMMAND => BuiltInCommand::Quit,
+        _ => return Err(DispatchError::UnknownCommand(invocation.command().clone())),
+    };
+    let plan = match kind {
+        BuiltInCommand::Layout => {
+            let [ParsedArgument::Enum(value)] = invocation.arguments() else {
+                return Err(DispatchError::InvalidInvocation(
+                    "layout requires one value".into(),
+                ));
+            };
+            let Some(layout) = UiLayout::from_label(value) else {
+                return Err(DispatchError::InvalidInvocation(value.to_string()));
+            };
+            DispatchPlan::Layout(layout)
+        }
+        BuiltInCommand::Theme => {
+            let [ParsedArgument::Enum(value)] = invocation.arguments() else {
+                return Err(DispatchError::InvalidInvocation(
+                    "theme requires one value".into(),
+                ));
+            };
+            DispatchPlan::Theme(value.to_string())
+        }
+        BuiltInCommand::Expand => match invocation.arguments() {
+            [] => DispatchPlan::Expand(None),
+            [ParsedArgument::Unsigned(value)] => {
+                DispatchPlan::Expand(Some(usize::try_from(*value).map_err(|_| {
+                    DispatchError::InvalidInvocation("expand ordinal overflows usize".into())
+                })?))
+            }
+            _ => {
+                return Err(DispatchError::InvalidInvocation(
+                    "expand accepts at most one integer".into(),
+                ));
+            }
+        },
+        BuiltInCommand::Quit => {
+            if !invocation.arguments().is_empty() {
+                return Err(DispatchError::InvalidInvocation(
+                    "quit accepts no arguments".into(),
+                ));
+            }
+            DispatchPlan::Quit
+        }
+    };
+
+    let effects = match plan {
+        DispatchPlan::Layout(layout) => {
+            screen.clear_input_and_dismiss();
+            if screen.set_layout(layout) {
+                vec![UiEffect::SetLayout(layout), UiEffect::PersistPreferences]
+            } else {
+                Vec::new()
+            }
+        }
+        DispatchPlan::Theme(slug) => {
+            screen.clear_input_and_dismiss();
+            vec![UiEffect::SetTheme { slug }, UiEffect::PersistPreferences]
+        }
+        DispatchPlan::Expand(ordinal) => {
+            screen.clear_input_and_dismiss();
+            match ordinal {
+                Some(value) => {
+                    screen.expand_tool(value);
+                }
+                None => {
+                    screen.expand_latest_tool();
+                }
+            }
+            Vec::new()
+        }
+        DispatchPlan::Quit => {
+            screen.clear_input_and_dismiss();
+            vec![UiEffect::Quit]
+        }
+    };
+    Ok(effects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DispatchError, dispatch};
+    use crate::theme::{Theme, ThemeCatalog};
+    use crate::ui::command::{
+        ArgumentSchema, CommandDescriptor, CommandId, CommandInvocation, CommandOrigin,
+        CommandPath, CommandRegistryBuilder, GroupDescriptor, GroupId, PluginId, builtin_registry,
+        test_registry,
+    };
+    use crate::ui::contract::{Key, Reducer, UiEffect, UiEvent};
+    use crate::ui::model::Screen;
+    use crate::ui::state::UiState;
+    use crate::ui::view::Region;
+    use std::sync::Arc;
+    use termimad::MadSkin;
+
+    #[test]
+    fn selected_no_argument_commands_precede_raw_parse() {
+        let registry = test_registry();
+        let mut state = UiState::new(Arc::clone(&registry));
+        for key in [Key::Char('/'), Key::Char('q'), Key::Enter] {
+            let effects = state.reduce(UiEvent::Key(key));
+            if key == Key::Enter {
+                assert_eq!(effects, vec![UiEffect::Quit]);
+            }
+        }
+        assert!(state.screen().input_chars().is_empty());
+
+        let mut state = UiState::new(registry);
+        for key in [Key::Char('/'), Key::Char('e'), Key::Char('x'), Key::Enter] {
+            let effects = state.reduce(UiEvent::Key(key));
+            assert!(!effects.contains(&UiEffect::SubmitPrompt(String::new())));
+        }
+        assert!(state.screen().input_chars().is_empty());
+    }
+
+    #[test]
+    fn enum_tab_completion_dismisses_and_selected_value_enters() {
+        let registry = test_registry();
+        let mut state = UiState::new(registry);
+        for key in [Key::Char('/'), Key::Char('t'), Key::Tab] {
+            state.reduce(UiEvent::Key(key));
+        }
+        assert_eq!(state.screen().input_chars(), "/theme ");
+        assert!(
+            state
+                .screen()
+                .palette()
+                .is_some_and(|palette| palette.dismissed)
+        );
+    }
+
+    #[test]
+    fn command_errors_are_preserved_dismissed_and_cleared_by_editing() {
+        let registry = test_registry();
+        let mut state = UiState::new(registry);
+        for key in [Key::Char('/'), Key::Char('n'), Key::Char('o'), Key::Enter] {
+            state.reduce(UiEvent::Key(key));
+        }
+        assert_eq!(state.screen().input_chars(), "/no");
+        assert!(state.screen().command_error().is_some());
+        state.reduce(UiEvent::Key(Key::Esc));
+        assert!(
+            state
+                .screen()
+                .palette()
+                .is_some_and(|palette| palette.dismissed)
+        );
+        state.reduce(UiEvent::Key(Key::Char('w')));
+        assert!(state.screen().command_error().is_none());
+        assert!(
+            state
+                .screen()
+                .palette()
+                .is_some_and(|palette| !palette.dismissed)
+        );
+    }
+
+    #[test]
+    fn command_error_renders_above_palette_footer() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.set_input_with_registry("/unknown", &registry);
+        screen.set_command_error(crate::ui::command::CommandParseError::UnknownCommand(
+            "unknown".into(),
+        ));
+        let frame = crate::ui::view::layout_with_registry(
+            &screen,
+            80,
+            24,
+            &MadSkin::default(),
+            &Theme::dark(),
+            &registry,
+        );
+        let palette = frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Palette)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>();
+        let error = palette
+            .iter()
+            .position(|line| line.starts_with("  error:"))
+            .unwrap();
+        let footer = palette
+            .iter()
+            .position(|line| line.starts_with("↑↓ move"))
+            .unwrap();
+        assert!(error < footer);
+    }
+
+    #[test]
+    fn nested_paths_round_trip_through_palette_and_parser() {
+        let root_group = GroupDescriptor::new(
+            GroupId::new("pluto.test.plugin").unwrap(),
+            CommandPath::new(["plugin"]).unwrap(),
+            "plugin commands",
+            CommandOrigin::BuiltIn,
+        )
+        .unwrap();
+        let group = GroupDescriptor::new(
+            GroupId::new("pluto.test.git").unwrap(),
+            CommandPath::new(["plugin", "git"]).unwrap(),
+            "git commands",
+            CommandOrigin::BuiltIn,
+        )
+        .unwrap();
+        let command = CommandDescriptor::new(
+            CommandId::new("pluto.test.commit").unwrap(),
+            CommandPath::new(["plugin", "git", "commit"]).unwrap(),
+            "commit changes",
+            ArgumentSchema::None,
+            CommandOrigin::BuiltIn,
+        )
+        .unwrap();
+        let registry = CommandRegistryBuilder::new()
+            .group(root_group)
+            .group(group)
+            .command(command)
+            .build()
+            .unwrap();
+        let mut screen = Screen::new();
+        screen.push_char_with_registry('/', &registry);
+        assert!(screen.palette_enter_with_registry(&registry));
+        assert!(screen.palette_enter_with_registry(&registry));
+        assert_eq!(screen.input_chars(), "/plugin git ");
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 1);
+        assert!(screen.input_chars().split_whitespace().count() < 3);
+        let parsed = crate::ui::command::parse(&registry, "/plugin git commit").unwrap();
+        assert_eq!(parsed.command().as_str(), "pluto.test.commit");
+    }
+
+    #[test]
+    fn unsupported_and_invalid_dispatches_are_atomic() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.input = "/layout".into();
+        let layout = CommandId::new(super::LAYOUT_COMMAND).unwrap();
+        let invalid = CommandInvocation::new(layout, Vec::new());
+        assert!(matches!(
+            dispatch(&registry, &mut screen, invalid),
+            Err(DispatchError::InvalidInvocation(_))
+        ));
+        assert_eq!(screen.input_chars(), "/layout");
+
+        let plugin = PluginId::new("acme").unwrap();
+        let descriptor = CommandDescriptor::new(
+            CommandId::new("plugin.acme.run").unwrap(),
+            CommandPath::new(["run"]).unwrap(),
+            "plugin command",
+            ArgumentSchema::None,
+            CommandOrigin::Plugin(plugin),
+        )
+        .unwrap();
+        let plugin_registry = CommandRegistryBuilder::new()
+            .command(descriptor)
+            .build()
+            .unwrap();
+        let invocation = CommandInvocation::new(CommandId::new("plugin.acme.run").unwrap(), vec![]);
+        screen.input = "/run".into();
+        assert!(matches!(
+            dispatch(&plugin_registry, &mut screen, invocation),
+            Err(DispatchError::UnsupportedOrigin(_))
+        ));
+        assert_eq!(screen.input_chars(), "/run");
+    }
+
+    #[test]
+    fn empty_catalog_keeps_startup_registry_valid_without_theme_command() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("missing-theme-root");
+        let catalog = ThemeCatalog::load(root);
+        let registry = builtin_registry(&catalog).unwrap();
+        assert!(
+            registry
+                .command_by_str(super::THEME_SELECT_COMMAND)
+                .is_none()
+        );
+        assert!(registry.command_by_str(super::QUIT_COMMAND).is_some());
     }
 }

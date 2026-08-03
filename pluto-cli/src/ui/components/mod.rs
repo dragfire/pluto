@@ -19,6 +19,7 @@ pub mod text;
 pub mod transcript;
 
 use crate::theme::Theme;
+use crate::ui::command::CommandRegistry;
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model::Screen;
 use crate::ui::render::{Attributes, Region, RenderLine, Span};
@@ -29,6 +30,7 @@ use termimad::MadSkin;
 /// `Screen`.
 pub struct ViewContext<'a> {
     pub screen: &'a Screen,
+    pub registry: &'a CommandRegistry,
     pub width: u16,
     pub skin: &'a MadSkin,
     pub theme: &'a Theme,
@@ -45,9 +47,16 @@ pub struct ViewContext<'a> {
 }
 
 impl<'a> ViewContext<'a> {
-    pub fn new(screen: &'a Screen, width: u16, skin: &'a MadSkin, theme: &'a Theme) -> Self {
+    pub fn new(
+        screen: &'a Screen,
+        registry: &'a CommandRegistry,
+        width: u16,
+        skin: &'a MadSkin,
+        theme: &'a Theme,
+    ) -> Self {
         Self {
             screen,
+            registry,
             width,
             skin,
             theme,
@@ -95,5 +104,10 @@ pub trait View {
 /// centralized state: `screen` is mutated only through `Screen`'s own methods,
 /// and the returned effects are performed by the controller.
 pub trait Behavior {
-    fn handle(&mut self, key: Key, screen: &mut Screen) -> Vec<UiEffect>;
+    fn handle(
+        &mut self,
+        key: Key,
+        screen: &mut Screen,
+        registry: &CommandRegistry,
+    ) -> Vec<UiEffect>;
 }

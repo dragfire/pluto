@@ -1,12 +1,19 @@
 use dhat::{HeapStats, Profiler};
-use pluto_cli::ui::bench::{RenderCase, Workload, legacy_end_to_end, new_end_to_end};
+use std::sync::Arc;
+use pluto_cli::theme::Theme;
+use pluto_cli::ui::bench::{
+    RenderCase, Workload, benchmark_registry, legacy_end_to_end, new_end_to_end,
+};
+use pluto_cli::ui::contract::{Key, Reducer, UiEvent};
 use pluto_cli::ui::geometry::Size;
 use pluto_cli::ui::model::UiLayout;
+use pluto_cli::ui::state::UiState;
 
 #[global_allocator]
 static ALLOCATOR: dhat::Alloc = dhat::Alloc;
 
 fn main() {
+    let registry = benchmark_registry();
     for (workload, name) in [
         (Workload::Keystroke, "keystroke"),
         (Workload::StreamingMarkdown, "markdown"),
@@ -16,18 +23,51 @@ fn main() {
     ] {
         let legacy_label = format!("legacy/{name}/standard");
         let new_label = format!("new/{name}/standard");
-        measure_case(&legacy_label, workload, legacy_end_to_end);
-        measure_case(&new_label, workload, new_end_to_end);
+        measure_case(
+            &legacy_label,
+            workload,
+            legacy_end_to_end,
+            Arc::clone(&registry),
+        );
+        measure_case(&new_label, workload, new_end_to_end, Arc::clone(&registry));
     }
+    measure_palette_filtering();
 }
 
-fn measure_case(label: &str, workload: Workload, render: fn(RenderCase) -> usize) {
-    let case = RenderCase::new(workload, UiLayout::Transcript, Size::new(120, 40));
+fn measure_case(
+    label: &str,
+    workload: Workload,
+    render: fn(RenderCase) -> usize,
+    registry: Arc<pluto_cli::ui::command::CommandRegistry>,
+) {
+    let case = RenderCase::new(workload, UiLayout::Transcript, Size::new(120, 40), registry);
     let profiler = Profiler::builder().testing().build();
     let _rows = render(case);
     let stats = HeapStats::get();
     println!(
         "{label}: allocations={} bytes={} peak-blocks={} peak-bytes={} live-blocks={} live-bytes={}",
+        stats.total_blocks,
+        stats.total_bytes,
+        stats.max_blocks,
+        stats.max_bytes,
+        stats.curr_blocks,
+        stats.curr_bytes,
+    );
+    drop(profiler);
+}
+
+fn measure_palette_filtering() {
+    let registry = benchmark_registry();
+    let profiler = Profiler::builder().testing().build();
+    let mut state = UiState::new(registry);
+    for key in ['/', 't', 'h', 'e', 'm', 'e', ' ', 'd'].map(Key::Char) {
+        let _ = state.reduce(UiEvent::Key(key));
+        let frame = state.render_frame(&termimad::MadSkin::default(), &Theme::dark(), 120, 40);
+        std::hint::black_box(frame);
+    }
+    let stats = HeapStats::get();
+    println!(
+        "palette/filter: allocations={} bytes={} peak-blocks={} peak-bytes={} live-blocks={} live-bytes={}",
         stats.total_blocks,
         stats.total_bytes,
         stats.max_blocks,

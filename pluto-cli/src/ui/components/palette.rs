@@ -1,11 +1,9 @@
-//! Hierarchical slash-command palette region: dropdown rows plus the behavior
-//! that navigates and selects from it. Stateless view over
-//! `Screen::palette()`; all mutation goes through `Screen`'s palette methods.
+//! Hierarchical slash-command palette.
 
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
-use crate::ui::command::CommandNode;
+use crate::ui::command::{ArgumentSchema, CommandRegistry, CompletionItem};
 use crate::ui::components::text::{split_at_width, styled, truncate_plain};
 use crate::ui::components::{Behavior, View, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
@@ -13,22 +11,22 @@ use crate::ui::model::Screen;
 use crate::ui::render::{Attributes, RenderLine};
 use crate::ui::view::Region;
 
-/// Renders the open slash-command palette, one candidate per row, or `[]` when
-/// the palette is closed. The selected row is reversed-video; its marker `▸ `
-/// and name are `theme.user`, the summary `theme.muted`. Zero matches renders a
-/// single muted "no matching command" row. Every visible palette also ends in
-/// a non-selectable navigation footer.
 pub struct PaletteView;
 
 impl View for PaletteView {
     fn render(&self, ctx: &mut ViewContext) {
-        for row in render_palette(ctx.screen, ctx.width, ctx.theme) {
+        for row in render_palette(ctx.screen, ctx.registry, ctx.width, ctx.theme) {
             ctx.push_line(row);
         }
     }
 }
 
-fn render_palette(screen: &Screen, width: u16, theme: &Theme) -> Vec<RenderLine> {
+fn render_palette(
+    screen: &Screen,
+    registry: &CommandRegistry,
+    width: u16,
+    theme: &Theme,
+) -> Vec<RenderLine> {
     let Some(palette) = screen.palette() else {
         return Vec::new();
     };
@@ -36,42 +34,44 @@ fn render_palette(screen: &Screen, width: u16, theme: &Theme) -> Vec<RenderLine>
         return Vec::new();
     }
     let max_width = width as usize;
-    let candidates = screen.palette_candidates();
-
+    let candidates = screen.palette_candidates_with_registry(registry);
+    let mut lines = Vec::new();
+    if let Some(error) = screen.command_error() {
+        let row = truncate_plain(&format!("  error: {error}"), max_width);
+        lines.push(RenderLine {
+            region: Region::Palette,
+            spans: vec![styled(&row, theme.error)],
+            cement_id: None,
+            attributes: Attributes::default(),
+        });
+    }
     if candidates.is_empty() {
         let row = truncate_plain("  no matching command", max_width);
-        return vec![
-            RenderLine {
-                region: Region::Palette,
-                spans: vec![styled(&row, theme.muted)],
-                cement_id: None,
-                attributes: Attributes::default(),
-            },
-            palette_footer(max_width, theme),
-        ];
-    }
-
-    // Widest candidate name, so summaries start at a common column.
-    let name_width = candidates
-        .iter()
-        .map(|command| UnicodeWidthStr::width(command.name()))
-        .max()
-        .unwrap_or(0);
-
-    candidates
-        .iter()
-        .enumerate()
-        .map(|(index, command)| {
+        lines.push(RenderLine {
+            region: Region::Palette,
+            spans: vec![styled(&row, theme.muted)],
+            cement_id: None,
+            attributes: Attributes::default(),
+        });
+    } else {
+        let name_width = candidates
+            .iter()
+            .map(|item| UnicodeWidthStr::width(item_name(registry, item).as_str()))
+            .max()
+            .unwrap_or(0);
+        lines.extend(candidates.iter().enumerate().map(|(index, item)| {
             palette_row(
                 index == palette.selected,
-                command,
+                registry,
+                item,
                 name_width,
                 max_width,
                 theme,
             )
-        })
-        .chain(std::iter::once(palette_footer(max_width, theme)))
-        .collect()
+        }));
+    }
+    lines.push(palette_footer(max_width, theme));
+    lines
 }
 
 fn palette_footer(width: usize, theme: &Theme) -> RenderLine {
@@ -87,28 +87,21 @@ fn palette_footer(width: usize, theme: &Theme) -> RenderLine {
     }
 }
 
-/// Render one palette candidate row. Colors the marker+name `theme.user` and
-/// the summary `theme.muted`, truncating the composed plain text to `width`
-/// (with a trailing `…`) so the row is exactly one terminal line wide. The
-/// selected row carries a line-level reverse attribute (handled by the
-/// encoder), not per-span attributes.
 fn palette_row(
     selected: bool,
-    command: &CommandNode,
+    registry: &CommandRegistry,
+    item: &CompletionItem,
     name_width: usize,
     width: usize,
     theme: &Theme,
 ) -> RenderLine {
     let marker = if selected { "▸ " } else { "  " };
-    let name = format!("{}{:<name_width$}", marker, command.name());
+    let name = format!("{}{:<name_width$}", marker, item_name(registry, item));
     let name_segment = format!("{name}  ");
     let name_seg_width = UnicodeWidthStr::width(name_segment.as_str());
-
-    let plain = format!("{name_segment}{}", command.summary());
+    let plain = format!("{name_segment}{}", item_summary(registry, item));
     let truncated = truncate_plain(&plain, width);
-
     let spans = if UnicodeWidthStr::width(truncated.as_str()) <= name_seg_width {
-        // Truncation cut into the name itself: everything left is name-colored.
         vec![styled(&truncated, theme.user)]
     } else {
         let (name_part, summary_part) = split_at_width(&truncated, name_seg_width);
@@ -118,12 +111,10 @@ fn palette_row(
         }
         spans
     };
-
     RenderLine {
         region: Region::Palette,
         spans,
         cement_id: None,
-        // Selected rows are reversed; the encoder wraps the whole line.
         attributes: if selected {
             Attributes {
                 reverse: true,
@@ -135,48 +126,91 @@ fn palette_row(
     }
 }
 
-/// Navigates and selects within the hierarchical palette. Enter/Right opens a
-/// group; Left returns to the root; Tab completes leaves only.
 pub struct PaletteBehavior;
 
 impl Behavior for PaletteBehavior {
-    fn handle(&mut self, key: Key, screen: &mut Screen) -> Vec<UiEffect> {
+    fn handle(
+        &mut self,
+        key: Key,
+        screen: &mut Screen,
+        registry: &CommandRegistry,
+    ) -> Vec<UiEffect> {
         match key {
-            Key::Up => {
-                screen.palette_up();
-                Vec::new()
-            }
-            Key::Down => {
-                screen.palette_down();
-                Vec::new()
-            }
-            Key::Esc => {
-                screen.palette_dismiss();
-                Vec::new()
-            }
+            Key::Up => screen.palette_up_with_registry(registry),
+            Key::Down => screen.palette_down_with_registry(registry),
+            Key::Esc => screen.palette_dismiss(),
             Key::Left => {
-                screen.palette_left();
-                Vec::new()
+                screen.palette_left_with_registry(registry);
             }
             Key::Right => {
-                screen.palette_enter();
-                Vec::new()
+                screen.palette_enter_with_registry(registry);
             }
-            Key::Tab => {
-                if let Some(command) = screen.palette_selected_command()
-                    && !command.is_group()
-                {
-                    let prefix = screen
-                        .palette()
-                        .and_then(|palette| palette.path.first().copied())
-                        .map(|group| format!("{group} "))
-                        .unwrap_or_default();
-                    screen.set_input(format!("/{prefix}{} ", command.name()));
-                    screen.palette_dismiss();
-                }
-                Vec::new()
-            }
-            _ => Vec::new(),
+            Key::Tab => complete(screen, registry),
+            _ => {}
         }
+        Vec::new()
+    }
+}
+
+fn complete(screen: &mut Screen, registry: &CommandRegistry) {
+    match screen.palette_selected_item(registry) {
+        Some(CompletionItem::Command(command)) => {
+            let descriptor = registry
+                .command(&command)
+                .expect("completion command exists");
+            screen.set_input_with_registry(format!("{} ", descriptor.path().display()), registry);
+            screen.palette_dismiss();
+        }
+        Some(CompletionItem::ArgumentValue { command, value }) => {
+            let descriptor = registry
+                .command(&command)
+                .expect("completion command exists");
+            screen.set_input_with_registry(
+                format!("{} {}", descriptor.path().display(), value),
+                registry,
+            );
+            screen.palette_dismiss();
+        }
+        Some(CompletionItem::Group(_)) | None => {}
+    }
+}
+
+fn item_name(registry: &CommandRegistry, item: &CompletionItem) -> String {
+    match item {
+        CompletionItem::Group(id) => registry
+            .group(id)
+            .and_then(|group| group.path().segments().last())
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        CompletionItem::Command(id) => registry
+            .command(id)
+            .and_then(|command| command.path().segments().last())
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        CompletionItem::ArgumentValue { value, .. } => value.to_string(),
+    }
+}
+
+fn item_summary(registry: &CommandRegistry, item: &CompletionItem) -> String {
+    match item {
+        CompletionItem::Group(id) => registry
+            .group(id)
+            .map(|group| group.summary().to_string())
+            .unwrap_or_default(),
+        CompletionItem::Command(id) => registry
+            .command(id)
+            .map(|command| command.summary().to_string())
+            .unwrap_or_default(),
+        CompletionItem::ArgumentValue { command, value } => registry
+            .command(command)
+            .and_then(|descriptor| match descriptor.schema() {
+                ArgumentSchema::Enum(schema) => schema
+                    .values()
+                    .iter()
+                    .find(|entry| entry.canonical() == value.as_ref())
+                    .map(|entry| entry.display().to_string()),
+                _ => None,
+            })
+            .unwrap_or_default(),
     }
 }

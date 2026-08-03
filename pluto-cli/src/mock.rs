@@ -812,14 +812,17 @@ mod tests {
 #[cfg(test)]
 mod profiler {
     use std::io::Result;
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     use super::{ALL_FIXTURES, FIXTURES_DIR, FixtureAction, load_fixture};
     use crate::theme::Theme;
     use crate::ui::Renderer;
+    use crate::ui::contract::{Key, Reducer, UiEvent};
     use crate::ui::model::Screen;
+    use crate::ui::state::UiState;
     use crate::ui::term::{TermOp, TermSink, VirtualTerminal};
-    use std::path::Path;
+    use crate::ui::view::Region;
 
     /// A `TermSink` that wraps `VirtualTerminal` while counting repaint volume.
     /// `Renderer` sinks execute exactly the ops `repaint` produced, so the
@@ -977,7 +980,6 @@ mod profiler {
     /// fallback to a full-region rewrite.
     #[test]
     fn keystroke_redraws_only_the_input_row() {
-        use crate::ui::term::{TermOp, VirtualTerminal};
         let (w, h) = (120u16, 40u16);
         let mut renderer = Renderer::with_sink(VirtualTerminal::new(w, h), Theme::dark());
         let mut screen = Screen::new();
@@ -1012,6 +1014,47 @@ mod profiler {
             );
         }
     }
+
+    /// Palette filtering is a different repaint class from ordinary typing:
+    /// changing the candidate list may rewrite several palette rows. Keep a
+    /// separate volume bound so that this legitimate multi-row repaint is
+    /// measured without weakening the one-row invariant above.
+    #[test]
+    fn palette_filtering_has_a_bounded_repaint_volume() {
+        let registry = crate::ui::command::test_registry();
+        let (w, h) = (120u16, 40u16);
+        let mut state = UiState::new(registry);
+        let mut renderer = Renderer::with_sink(VirtualTerminal::new(w, h), Theme::dark());
+
+        for character in "/theme ".chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
+            let frame = state.render_frame(renderer.skin(), renderer.theme(), w, h);
+            renderer.draw_frame(frame, h).unwrap();
+        }
+        renderer.sink_mut().drain_last();
+
+        state.reduce(UiEvent::Key(Key::Char('d')));
+        let frame = state.render_frame(renderer.skin(), renderer.theme(), w, h);
+        let palette_rows = frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Palette)
+            .count();
+        renderer.draw_frame(frame, h).unwrap();
+        let ops = renderer.sink_mut().drain_last();
+        let bytes: usize = ops
+            .iter()
+            .filter_map(|op| match op {
+                TermOp::Write(text) => Some(text.len()),
+                _ => None,
+            })
+            .sum();
+        let bound = (palette_rows + 8) * w as usize * 8;
+        assert!(
+            bytes <= bound,
+            "palette filtering rewrote {bytes} bytes (bound {bound}, {palette_rows} palette rows): {ops:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1027,6 +1070,7 @@ mod jump_regression {
     use crate::ui::model::Screen;
     use crate::ui::term::VirtualTerminal;
     use std::path::Path;
+    use pluto_engine::agent::AgentEvent;
 
     /// Across every bundled fixture, the input box must never move UP while a
     /// turn is streaming: the live region only grows (or its content is
@@ -1091,7 +1135,6 @@ mod jump_regression {
     /// cemented into the transcript before the error replaces the live region.
     #[test]
     fn error_mid_stream_preserves_partial_answer() {
-        use pluto_engine::agent::AgentEvent;
         let (w, h) = (80u16, 24u16);
         let mut renderer = Renderer::with_sink(VirtualTerminal::new(w, h), Theme::dark());
         let mut screen = Screen::new();

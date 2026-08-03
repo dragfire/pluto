@@ -7,20 +7,24 @@
 use std::collections::BTreeMap;
 use std::io::Result as IoResult;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use termimad::MadSkin;
 
 use crate::mock::{ALL_FIXTURES, FIXTURES_DIR, FixtureAction, FixtureLine, load_fixture};
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemeCatalog};
 use crate::ui::Renderer;
 use crate::ui::backend::{Backend, TerminalCommand};
+use crate::ui::command::{CommandRegistry, builtin_registry};
+use crate::ui::contract::{Key, Reducer, UiEvent};
 use crate::ui::frame::FrameCompiler;
 use crate::ui::geometry::Size;
 use crate::ui::model::{Screen, UiLayout};
 use crate::ui::render::{RenderFrame, RenderLine, encode_line};
 use crate::ui::shadow::{NewDriver, TerminalState};
+use crate::ui::state::UiState;
 use crate::ui::term::{TermOp, TermSink, VirtualTerminal};
 use crate::ui::view;
 
@@ -242,6 +246,7 @@ fn profile_once(
     height: u16,
     measured: bool,
     output: &mut ProfileAccumulator<'_>,
+    registry: &CommandRegistry,
 ) -> Result<()> {
     let mut legacy_screen = Screen::new();
     legacy_screen.layout = layout;
@@ -254,12 +259,13 @@ fn profile_once(
 
         let total_started = Instant::now();
         let started = Instant::now();
-        let legacy_frame = view::normalize(
+        let legacy_frame = view::normalize_with_registry(
             &mut legacy_screen,
             legacy.skin(),
             legacy.theme(),
             width,
             height,
+            registry,
         );
         let legacy_normalize = started.elapsed();
         let started = Instant::now();
@@ -277,12 +283,13 @@ fn profile_once(
 
         let total_started = Instant::now();
         let started = Instant::now();
-        let normalized = view::normalize(
+        let normalized = view::normalize_with_registry(
             &mut new.screen,
             new.compiler.skin(),
             new.compiler.theme(),
             width,
             height,
+            registry,
         );
         let new_normalize = started.elapsed();
         let started = Instant::now();
@@ -415,6 +422,7 @@ fn run_profile(
     warmups: usize,
     iterations: usize,
     print: bool,
+    registry: &CommandRegistry,
 ) -> Result<ProfileResult> {
     let fixtures = ALL_FIXTURES
         .iter()
@@ -461,7 +469,7 @@ fn run_profile(
                             events: &mut events,
                             divergence_examples: &mut divergence_examples,
                         };
-                        profile_once(fixture, layout, width, height, false, &mut output)?;
+                        profile_once(fixture, layout, width, height, false, &mut output, registry)?;
                     }
                     for _ in 0..iterations {
                         let mut output = ProfileAccumulator {
@@ -469,7 +477,7 @@ fn run_profile(
                             events: &mut events,
                             divergence_examples: &mut divergence_examples,
                         };
-                        profile_once(fixture, layout, width, height, true, &mut output)?;
+                        profile_once(fixture, layout, width, height, true, &mut output, registry)?;
                     }
                 }
                 if print {
@@ -536,6 +544,52 @@ fn run_profile(
     })
 }
 
+/// Exercise the production reducer's slash-palette path through both
+/// renderers. The fixture profiler intentionally remains prompt/agent-only;
+/// this scenario is the focused palette companion and shares one registry
+/// snapshot between the two states.
+fn profile_palette_scenario(registry: &CommandRegistry) -> Result<()> {
+    let registry = Arc::new(registry.clone());
+    let mut legacy_state = UiState::new(Arc::clone(&registry));
+    let mut new_state = UiState::new(registry);
+    let width = 80;
+    let height = 24;
+    let mut legacy = Renderer::with_sink(CountingSink::new(width, height), Theme::dark());
+    let compiler = FrameCompiler::new(MadSkin::default(), Theme::dark());
+    let mut driver = NewDriver::new(CountingBackend::new(width, height));
+    let mut previous = RenderFrame::default();
+    let keys = ['/', 't', 'h', 'e', 'm', 'e', ' ', 'd']
+        .into_iter()
+        .map(Key::Char)
+        .chain([Key::Down, Key::Up])
+        .collect::<Vec<_>>();
+
+    for key in keys {
+        legacy_state.reduce(UiEvent::Key(key));
+        new_state.reduce(UiEvent::Key(key));
+
+        let legacy_frame =
+            legacy_state.render_frame(compiler.skin(), compiler.theme(), width, height);
+        legacy
+            .draw_frame(legacy_frame, height)
+            .context("legacy palette profile render failed")?;
+
+        let normalized = new_state.render_frame(compiler.skin(), compiler.theme(), width, height);
+        let frame = compiler.compile_layout(normalized, Size::new(width, height));
+        driver
+            .render(&frame, &previous)
+            .context("new palette profile render failed")?;
+        previous = frame;
+
+        let old_terminal = TerminalState::sample(&legacy.sink().terminal);
+        let new_terminal = TerminalState::sample(&driver.backend().terminal);
+        if old_terminal != new_terminal {
+            bail!("palette renderer divergence after key {key:?}");
+        }
+    }
+    Ok(())
+}
+
 /// Profile both renderers over the exhaustive built-in matrix and print a
 /// side-by-side report. Intended for `pluto --profile-renderers`.
 pub fn run_renderer_comparison() -> Result<()> {
@@ -544,6 +598,8 @@ pub fn run_renderer_comparison() -> Result<()> {
             "warning: debug build timings are diagnostic only; use `cargo run --release -p pluto-cli -- --profile-renderers` for comparisons"
         );
     }
+    let catalog = ThemeCatalog::load(std::env::current_dir()?);
+    let registry = builtin_registry(&catalog)?;
     let result = run_profile(
         &PROFILE_WIDTHS,
         &PROFILE_HEIGHTS,
@@ -551,7 +607,10 @@ pub fn run_renderer_comparison() -> Result<()> {
         WARMUP_RUNS,
         MEASURED_RUNS,
         true,
+        &registry,
     )?;
+    profile_palette_scenario(&registry)?;
+    println!("palette scenario: reducer/filter/navigation render parity OK");
     if !result.divergence_examples.is_empty() {
         bail!("renderer comparison found correctness divergences; see the examples above");
     }
@@ -560,12 +619,23 @@ pub fn run_renderer_comparison() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::run_profile;
+    use super::{profile_palette_scenario, run_profile};
+    use crate::ui::command::test_registry;
     use crate::ui::model::UiLayout;
 
     #[test]
     fn comparison_smoke_test_covers_both_renderers_and_event_categories() {
-        let result = run_profile(&[40], &[12], &[UiLayout::Transcript], 0, 1, false).unwrap();
+        let registry = test_registry();
+        let result = run_profile(
+            &[40],
+            &[12],
+            &[UiLayout::Transcript],
+            0,
+            1,
+            false,
+            &registry,
+        )
+        .unwrap();
         assert!(result.events.contains_key("prompt"));
         assert!(result.events.contains_key("text"));
         assert!(result.events.contains_key("tool-result"));
@@ -578,13 +648,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn palette_scenario_keeps_both_renderers_in_sync() {
+        profile_palette_scenario(&test_registry()).unwrap();
+    }
+
     /// Named regression for the terminal-edge full-redraw bug found by the
     /// exhaustive profiler. Repeated redraws at these geometries used to add
     /// eleven duplicate scrollback rows while leaving the viewport identical.
     #[test]
     fn terminal_edge_redraw_does_not_duplicate_scrollback() {
         for (width, height, layout) in [(20, 24, UiLayout::Transcript), (20, 40, UiLayout::Zen)] {
-            let result = run_profile(&[width], &[height], &[layout], 0, 1, false).unwrap();
+            let registry = test_registry();
+            let result =
+                run_profile(&[width], &[height], &[layout], 0, 1, false, &registry).unwrap();
             assert!(
                 result.divergence_examples.is_empty(),
                 "{layout:?} {width}x{height}: {:?}",

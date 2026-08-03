@@ -6,11 +6,13 @@
 //! perform. State mutations live here and nowhere else; rendering reads the
 //! model, it never mutates it.
 
+use std::sync::Arc;
 use termimad::MadSkin;
 
 use pluto_engine::agent::AgentEvent;
 
 use crate::theme::Theme;
+use crate::ui::command::CommandRegistry;
 use crate::ui::components::Behavior;
 use crate::ui::components::input::InputBehavior;
 use crate::ui::components::palette::PaletteBehavior;
@@ -20,6 +22,7 @@ use crate::ui::view;
 
 /// The owned UI state and reducer.
 pub struct UiState {
+    registry: Arc<CommandRegistry>,
     // Encapsulated: rendering reads via `screen()`, tests via `screen_mut()`,
     // and the reducer mutates through intent methods.
     model: Screen,
@@ -29,8 +32,9 @@ pub struct UiState {
 
 impl UiState {
     /// A fresh state with the product defaults.
-    pub fn new() -> Self {
+    pub fn new(registry: Arc<CommandRegistry>) -> Self {
         Self {
+            registry,
             model: Screen::new(),
             size: (80, 24),
         }
@@ -39,6 +43,10 @@ impl UiState {
     /// Read access for the renderer / compositor.
     pub fn screen(&self) -> &Screen {
         &self.model
+    }
+
+    pub fn registry(&self) -> &CommandRegistry {
+        &self.registry
     }
 
     /// Read-write access for tests. NOT for production: the render path
@@ -74,18 +82,12 @@ impl UiState {
         width: u16,
         height: u16,
     ) -> view::Frame {
-        view::normalize(&mut self.model, skin, theme, width, height)
+        view::normalize_with_registry(&mut self.model, skin, theme, width, height, &self.registry)
     }
 
     /// The last-reported terminal size.
     pub fn size(&self) -> (u16, u16) {
         self.size
-    }
-}
-
-impl Default for UiState {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -143,23 +145,26 @@ impl UiState {
             }
             key => {
                 let mut effects = Vec::new();
-                effects.extend(InputBehavior.handle(key, &mut self.model));
-                effects.extend(PaletteBehavior.handle(key, &mut self.model));
+                effects.extend(InputBehavior.handle(key, &mut self.model, &self.registry));
+                effects.extend(PaletteBehavior.handle(key, &mut self.model, &self.registry));
                 effects
             }
         }
     }
 
     fn reduce_paste(&mut self, text: String) -> Effects {
-        self.model
-            .set_input(format!("{}{text}", self.model.input_chars()));
+        self.model.set_input_with_registry(
+            format!("{}{text}", self.model.input_chars()),
+            &self.registry,
+        );
         Vec::new()
     }
 
     fn reduce_command(&mut self, command: UiCommand) -> Effects {
         match command {
             UiCommand::Prompt { text, .. } => {
-                self.model.set_input(text.clone());
+                self.model
+                    .set_input_with_registry(text.clone(), &self.registry);
                 // Same effects as the direct submit path so the controller can
                 // centralize `runner.prompt` + DB persist; the executor consults
                 // `PromptDispatch` to avoid double-submitting when the driver
@@ -194,7 +199,7 @@ mod tests {
 
     #[test]
     fn submit_returns_submit_prompt_effect() {
-        let mut state = UiState::new();
+        let mut state = UiState::new(crate::ui::command::test_registry());
         state.screen_mut().set_input("hello");
         let effects = state.reduce(UiEvent::Key(Key::Enter));
         assert_eq!(effects, vec![UiEffect::SubmitPrompt("hello".to_string())]);
@@ -204,7 +209,7 @@ mod tests {
 
     #[test]
     fn ctrl_c_cancels_when_busy() {
-        let mut state = UiState::new();
+        let mut state = UiState::new(crate::ui::command::test_registry());
         state.screen_mut().set_input("x");
         state.screen_mut().submit_input(); // busy
         let effects = state.reduce(UiEvent::Key(Key::Ctrl('c')));
@@ -214,7 +219,7 @@ mod tests {
 
     #[test]
     fn ctrl_c_quits_when_idle() {
-        let mut state = UiState::new();
+        let mut state = UiState::new(crate::ui::command::test_registry());
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Ctrl('c'))),
             vec![UiEffect::Quit]
@@ -223,7 +228,7 @@ mod tests {
 
     #[test]
     fn theme_command_emits_set_theme_effect() {
-        let mut state = UiState::new();
+        let mut state = UiState::new(crate::ui::command::test_registry());
         for c in "/theme light".chars() {
             state.screen_mut().push_char(c);
         }
@@ -235,7 +240,7 @@ mod tests {
 
     #[test]
     fn palette_keys_navigate_without_unrelated_effects() {
-        let mut state = UiState::new();
+        let mut state = UiState::new(crate::ui::command::test_registry());
         state.screen_mut().set_input("/");
         assert!(state.screen().palette().is_some());
         assert!(state.reduce(UiEvent::Key(Key::Right)).is_empty());
@@ -254,7 +259,7 @@ mod tests {
 
     #[test]
     fn palette_enter_executes_leaf_but_group_enter_only_drills_down() {
-        let mut state = UiState::new();
+        let mut state = UiState::new(crate::ui::command::test_registry());
         state.screen_mut().set_input("/");
         assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
         assert_eq!(state.screen().input_chars(), "/theme ");
@@ -266,7 +271,7 @@ mod tests {
 
     #[test]
     fn agent_events_drive_the_model() {
-        let mut state = UiState::new();
+        let mut state = UiState::new(crate::ui::command::test_registry());
         state.reduce(UiEvent::Agent(AgentEvent::ToolStarted {
             id: "t1".to_string(),
             name: "bash".to_string(),
@@ -283,7 +288,7 @@ mod tests {
 
     #[test]
     fn resize_relays_size() {
-        let mut state = UiState::new();
+        let mut state = UiState::new(crate::ui::command::test_registry());
         state.reduce(UiEvent::Resize {
             width: 100,
             height: 30,
@@ -293,7 +298,7 @@ mod tests {
 
     #[test]
     fn bridge_quit_returns_effect() {
-        let mut state = UiState::new();
+        let mut state = UiState::new(crate::ui::command::test_registry());
         assert_eq!(
             state.reduce(UiEvent::Command(UiCommand::Quit)),
             vec![UiEffect::Quit]
@@ -302,11 +307,11 @@ mod tests {
 
     #[test]
     fn bridge_prompt_returns_same_effects_as_direct_submit() {
-        let mut direct = UiState::new();
+        let mut direct = UiState::new(crate::ui::command::test_registry());
         direct.screen_mut().set_input("hello");
         let direct_effects = direct.reduce(UiEvent::Key(Key::Enter));
 
-        let mut bridged = UiState::new();
+        let mut bridged = UiState::new(crate::ui::command::test_registry());
         let bridged_effects = bridged.reduce(UiEvent::Command(UiCommand::Prompt {
             text: "hello".to_string(),
             dispatch: PromptDispatch::AlreadySubmitted,
@@ -335,7 +340,7 @@ mod tests {
             PromptDispatch::SubmitToRunner,
             PromptDispatch::AlreadySubmitted,
         ] {
-            let mut state = UiState::new();
+            let mut state = UiState::new(crate::ui::command::test_registry());
             let effects = state.reduce(UiEvent::Command(UiCommand::Prompt {
                 text: "x".to_string(),
                 dispatch,
@@ -353,7 +358,7 @@ mod tests {
         // effect, an empty prompt can never produce an empty DB message or a
         // runner submission. The legacy bridge handler saved unconditionally;
         // the reducer contract now guarantees no empty submission.
-        let mut state = UiState::new();
+        let mut state = UiState::new(crate::ui::command::test_registry());
         let effects = state.reduce(UiEvent::Command(UiCommand::Prompt {
             text: String::new(),
             dispatch: PromptDispatch::AlreadySubmitted,
@@ -367,7 +372,7 @@ mod tests {
     fn bridge_cancel_mutates_model_without_cancel_effect() {
         // The driver pre-cancels the runner; the reducer only reconciles the
         // model, so the executor cannot double-cancel.
-        let mut state = UiState::new();
+        let mut state = UiState::new(crate::ui::command::test_registry());
         state.screen_mut().set_input("x");
         state.screen_mut().submit_input();
         let effects = state.reduce(UiEvent::Command(UiCommand::Cancel));

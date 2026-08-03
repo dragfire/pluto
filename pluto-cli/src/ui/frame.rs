@@ -27,6 +27,7 @@
 use termimad::MadSkin;
 
 use crate::theme::Theme;
+use crate::ui::command::CommandRegistry;
 use crate::ui::geometry::Size;
 use crate::ui::model::Screen;
 use crate::ui::render::{CursorTarget, RenderFrame, ScrollbackPlan};
@@ -72,8 +73,26 @@ impl FrameCompiler {
     /// layout, not layout independence — but the legacy `term::repaint` and the
     /// new `FrameCompiler` now consume the exact same structured lines, so
     /// there is no longer a diverging ANSI-strip in the compile step.
+    #[cfg(test)]
     pub fn compile(&self, screen: &Screen, size: Size) -> RenderFrame {
-        let frame = view::layout(screen, size.width, size.height, &self.skin, &self.theme);
+        let registry = crate::ui::command::test_registry();
+        self.compile_with_registry(screen, size, &registry)
+    }
+
+    pub fn compile_with_registry(
+        &self,
+        screen: &Screen,
+        size: Size,
+        registry: &CommandRegistry,
+    ) -> RenderFrame {
+        let frame = view::layout_with_registry(
+            screen,
+            size.width,
+            size.height,
+            &self.skin,
+            &self.theme,
+            registry,
+        );
         self.compile_layout(frame, size)
     }
 

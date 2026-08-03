@@ -1,10 +1,11 @@
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use pluto_cli::ui::bench::{
-    RenderCase, Workload, compile, legacy_end_to_end, new_end_to_end, normalize, normalized_layout,
-    plan,
+    RenderCase, Workload, benchmark_registry, compile, legacy_end_to_end, new_end_to_end,
+    normalize, normalized_layout, plan,
 };
 use pluto_cli::ui::geometry::Size;
 use pluto_cli::ui::model::UiLayout;
@@ -24,6 +25,7 @@ const SIZES: [(Size, &str); 4] = [
 ];
 
 fn end_to_end(c: &mut Criterion) {
+    let registry = benchmark_registry();
     let mut group = c.benchmark_group("renderer/end-to-end");
     group
         .sample_size(40)
@@ -34,7 +36,7 @@ fn end_to_end(c: &mut Criterion) {
         for (size, size_name) in SIZES {
             for layout in [UiLayout::Transcript, UiLayout::Zen] {
                 let parameter = format!("{workload_name}/{size_name}/{layout:?}");
-                let case = RenderCase::new(workload, layout, size);
+                let case = RenderCase::new(workload, layout, size, Arc::clone(&registry));
                 group.bench_with_input(
                     BenchmarkId::new("legacy", &parameter),
                     &case,
@@ -64,6 +66,7 @@ fn end_to_end(c: &mut Criterion) {
 }
 
 fn stages(c: &mut Criterion) {
+    let registry = benchmark_registry();
     let mut group = c.benchmark_group("renderer/stages");
     group
         .sample_size(60)
@@ -71,7 +74,12 @@ fn stages(c: &mut Criterion) {
         .measurement_time(Duration::from_secs(5))
         .noise_threshold(0.03);
     for (workload, name) in CASES {
-        let case = RenderCase::new(workload, UiLayout::Transcript, Size::new(120, 40));
+        let case = RenderCase::new(
+            workload,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        );
         group.bench_with_input(
             BenchmarkId::new("normalize", name),
             &case,

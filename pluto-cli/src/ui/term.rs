@@ -585,6 +585,7 @@ impl Backend for VirtualTerminal {
 #[cfg(test)]
 mod tests {
     use super::{TermOp, TermSink, VirtualTerminal, repaint};
+    use crate::ui::backend::{Backend, TerminalCommand};
     use crate::ui::frame::EmissionState;
     use crate::ui::render::{Region, RenderLine};
     use crate::ui::view::Frame;
@@ -941,9 +942,6 @@ mod tests {
 
     #[test]
     fn backend_adapter_newline_matches_crlf_write() {
-        use crate::ui::backend::{Backend, TerminalCommand};
-        use crate::ui::render::Region;
-        use crate::ui::render::RenderLine;
         let mut reference = VirtualTerminal::new(10, 4);
         let mut driven = VirtualTerminal::new(10, 4);
 

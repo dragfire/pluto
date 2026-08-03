@@ -116,13 +116,32 @@ impl<S: TermSink> Renderer<S> {
 
     /// Convenience legacy pipeline used by tests and benchmark tooling:
     /// normalize + emit in one call.
+    #[cfg(test)]
     pub fn draw(
         &mut self,
         screen: &mut model::Screen,
         width: u16,
         terminal_height: u16,
     ) -> Result<()> {
-        let next = view::normalize(screen, &self.skin, &self.theme, width, terminal_height);
+        let registry = crate::ui::command::test_registry();
+        self.draw_with_registry(screen, width, terminal_height, &registry)
+    }
+
+    pub fn draw_with_registry(
+        &mut self,
+        screen: &mut model::Screen,
+        width: u16,
+        terminal_height: u16,
+        registry: &crate::ui::command::CommandRegistry,
+    ) -> Result<()> {
+        let next = view::normalize_with_registry(
+            screen,
+            &self.skin,
+            &self.theme,
+            width,
+            terminal_height,
+            registry,
+        );
         self.draw_frame(next, terminal_height)
     }
 }
@@ -246,7 +265,7 @@ mod repaint_proptests {
     use crate::ui::model::{Screen, UiLayout};
     use crate::ui::term::VirtualTerminal;
     use crate::ui::test_utils::{apply, expected_content, step_strategy};
-    use crate::ui::view;
+    use crate::ui::view::{self, Region};
     use proptest::prelude::*;
     use unicode_width::UnicodeWidthStr;
 
@@ -261,7 +280,6 @@ mod repaint_proptests {
                 Just(UiLayout::Zen),
             ],
         ) {
-            use crate::ui::view::Region;
             let mut screen = Screen::new();
             screen.layout = layout;
             let width_usize = width as usize;
@@ -522,7 +540,7 @@ mod differential_proptests {
 mod regression_seeds {
     use super::Renderer;
     use crate::theme::Theme;
-    use crate::ui::model::Screen;
+    use crate::ui::model::{Screen, UiLayout};
     use crate::ui::term::VirtualTerminal;
     use crate::ui::test_utils::{Step, apply, expected_content};
     use crate::ui::view;
@@ -636,7 +654,6 @@ mod regression_seeds {
     /// used to early-return, leaving the cursor on a stale row/column.
     #[test]
     fn palette_empty_turn_keeps_cursor_on_input() {
-        use crate::ui::model::UiLayout;
         let (w, h) = (45u16, 5u16);
         let mut screen = Screen::new();
         screen.layout = UiLayout::Transcript;
@@ -661,7 +678,6 @@ mod regression_seeds {
     /// one column behind).
     #[test]
     fn space_keystrokes_advance_caret_column() {
-        use crate::ui::model::UiLayout;
         let (w, h) = (10u16, 10u16);
         let mut screen = Screen::new();
         screen.layout = UiLayout::Transcript;

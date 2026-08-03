@@ -27,6 +27,7 @@ use pluto_cli::theme::{
 };
 use pluto_cli::ui::Renderer;
 use pluto_cli::ui::backend::CrosstermBackend;
+use pluto_cli::ui::command::builtin_registry;
 use pluto_cli::ui::contract::{
     Key, PromptDispatch, Reducer, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
 };
@@ -181,6 +182,7 @@ impl ActiveRenderer {
                     state.screen(),
                     Size::new(width, height),
                     shadow.renderer.sink().shadow(),
+                    state.registry(),
                 );
             }
         }
@@ -486,7 +488,9 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
         shadow_mode,
         legacy_mode,
     } = args;
-    let mut state = UiState::new();
+    let mut state = UiState::new(Arc::new(
+        builtin_registry(&catalog).map_err(|error| anyhow::anyhow!(error))?,
+    ));
     state.apply_config(
         ui::model::Mode::from_label(&cli_config.ui.mode),
         ui::model::UiLayout::from_label(&cli_config.ui.layout),

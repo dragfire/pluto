@@ -1,323 +1,938 @@
-//! Slash-command tree and resolution (UI_FRAMEWORK_PLAN.md, Phase 3).
+//! The immutable runtime command domain.
 //!
-//! All slash-command parsing—palette selection, raw input resolution, and the
-//! `expand` no-op semantics—lives here, never in `main.rs`. Raw parsing keeps
-//! one canonical recursive tree; compatibility aliases are kept separately.
+//! The registry is deliberately data-only.  Parsing and completion borrow the
+//! same process-lifetime snapshot, while execution remains a separate
+//! built-in dispatch concern.
 
-use crate::ui::model::{CommandEffect, Screen, UiLayout};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::Arc;
 
-/// One node in the canonical command tree. Groups only describe navigation;
-/// executable effects exist only on leaves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandNode {
-    Group {
-        name: &'static str,
-        summary: &'static str,
-        children: &'static [CommandNode],
-    },
-    Leaf {
-        name: &'static str,
-        summary: &'static str,
-        effect: CommandEffect,
-    },
-}
+use crate::theme::ThemeCatalog;
 
-impl CommandNode {
-    pub const fn group(
-        name: &'static str,
-        summary: &'static str,
-        children: &'static [CommandNode],
-    ) -> Self {
-        Self::Group {
-            name,
-            summary,
-            children,
-        }
-    }
+pub const QUIT_COMMAND: &str = "pluto.ui.quit";
+pub const EXPAND_COMMAND: &str = "pluto.ui.expand";
+pub const LAYOUT_COMMAND: &str = "pluto.ui.layout";
+pub const THEME_SELECT_COMMAND: &str = "pluto.theme.select";
 
-    pub const fn leaf(name: &'static str, summary: &'static str, effect: CommandEffect) -> Self {
-        Self::Leaf {
-            name,
-            summary,
-            effect,
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PluginId(Arc<str>);
 
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Group { name, .. } | Self::Leaf { name, .. } => name,
-        }
-    }
-
-    pub const fn summary(self) -> &'static str {
-        match self {
-            Self::Group { summary, .. } | Self::Leaf { summary, .. } => summary,
-        }
-    }
-
-    pub const fn children(self) -> &'static [CommandNode] {
-        match self {
-            Self::Group { children, .. } => children,
-            Self::Leaf { .. } => &[],
-        }
-    }
-
-    pub const fn is_group(self) -> bool {
-        matches!(self, Self::Group { .. })
-    }
-
-    pub const fn effect(self) -> Option<CommandEffect> {
-        match self {
-            Self::Leaf { effect, .. } => Some(effect),
-            Self::Group { .. } => None,
-        }
-    }
-}
-
-/// The single source of truth for palette entries and canonical raw commands.
-pub static COMMAND_TREE: &[CommandNode] = &[
-    CommandNode::group(
-        "theme",
-        "choose a theme",
-        &[
-            CommandNode::leaf(
-                "kanagawa-wave",
-                "Kanagawa Wave",
-                CommandEffect::SetTheme("kanagawa-wave"),
-            ),
-            CommandNode::leaf(
-                "kanagawa-lotus",
-                "Kanagawa Lotus",
-                CommandEffect::SetTheme("kanagawa-lotus"),
-            ),
-            CommandNode::leaf(
-                "catppuccin-mocha",
-                "Catppuccin Mocha",
-                CommandEffect::SetTheme("catppuccin-mocha"),
-            ),
-            CommandNode::leaf(
-                "catppuccin-latte",
-                "Catppuccin Latte",
-                CommandEffect::SetTheme("catppuccin-latte"),
-            ),
-            CommandNode::leaf(
-                "tokyo-night",
-                "Tokyo Night",
-                CommandEffect::SetTheme("tokyo-night"),
-            ),
-            CommandNode::leaf("nord", "Nord", CommandEffect::SetTheme("nord")),
-            CommandNode::leaf(
-                "gruvbox-dark",
-                "Gruvbox Dark",
-                CommandEffect::SetTheme("gruvbox-dark"),
-            ),
-            CommandNode::leaf(
-                "rose-pine",
-                "Rosé Pine",
-                CommandEffect::SetTheme("rose-pine"),
-            ),
-            CommandNode::leaf(
-                "solarized-dark",
-                "Solarized Dark",
-                CommandEffect::SetTheme("solarized-dark"),
-            ),
-            CommandNode::leaf("one-dark", "One Dark", CommandEffect::SetTheme("one-dark")),
-            CommandNode::leaf("dracula", "Dracula", CommandEffect::SetTheme("dracula")),
-            CommandNode::leaf(
-                "everforest",
-                "Everforest",
-                CommandEffect::SetTheme("everforest"),
-            ),
-            CommandNode::leaf(
-                "ayu-mirage",
-                "Ayu Mirage",
-                CommandEffect::SetTheme("ayu-mirage"),
-            ),
-        ],
-    ),
-    CommandNode::group(
-        "layout",
-        "choose a layout",
-        &[
-            CommandNode::leaf(
-                "zen",
-                "distraction-free mode",
-                CommandEffect::SetLayout(UiLayout::Zen),
-            ),
-            CommandNode::leaf(
-                "transcript",
-                "full terminal chrome",
-                CommandEffect::SetLayout(UiLayout::Transcript),
-            ),
-        ],
-    ),
-    CommandNode::leaf("expand", "expand tool output", CommandEffect::Expand(None)),
-    CommandNode::leaf("quit", "exit pluto", CommandEffect::Quit),
-];
-
-pub fn node_at_path(path: &[&str]) -> Option<&'static CommandNode> {
-    let mut children = COMMAND_TREE;
-    let mut current = None;
-    for segment in path {
-        let node = children.iter().find(|node| node.name() == *segment)?;
-        current = Some(node);
-        children = node.children();
-    }
-    current
-}
-
-pub fn canonical_command(path: &[&str]) -> Option<CommandEffect> {
-    node_at_path(path).and_then(|node| node.effect())
-}
-
-/// The resolution of an Enter with the current screen: either a normal prompt
-/// submission, or a command to apply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandResolution {
-    /// Input is not a recognized command — submit it to the agent normally.
-    Prompt,
-    /// Apply `effect` and clear the input.
-    Effect(CommandEffect),
-    OpenGroup,
-}
-
-/// Resolve what Enter should do, using identical logic for a palette selection
-/// and a raw typed command:
-///
-/// 1. An open palette with a matched selection wins over raw text.
-/// 2. A raw input that is an exact registry command (`/theme dark`) executes.
-/// 3. `/expand` (no-op or with a numeric ordinal) executes; it always clears
-///    the input, even when nothing is expandable.
-/// 4. `/quit` requests shutdown.
-/// 5. Anything else (including unknown `/...`, and non-`/` input) is `Prompt`.
-pub fn resolve_enter(screen: &Screen) -> CommandResolution {
-    if let Some(command) = screen.palette_selected_command() {
-        if command.is_group() {
-            return CommandResolution::OpenGroup;
-        }
-        return CommandResolution::Effect(command.effect().expect("leaf has an effect"));
-    }
-    if !screen.input.trim_start().starts_with('/') {
-        return CommandResolution::Prompt;
-    }
-    let trimmed = screen.input.trim();
-    let name = trimmed.strip_prefix('/').map(str::trim);
-    if let Some(parts) = name.map(|command| command.split_whitespace().collect::<Vec<_>>())
-        && let Some(effect) = canonical_command(&parts)
-    {
-        return CommandResolution::Effect(effect);
-    }
-    if matches!(name, Some("theme dark" | "theme light")) {
-        return CommandResolution::Effect(CommandEffect::SetTheme(if name == Some("theme dark") {
-            "kanagawa-wave"
+impl PluginId {
+    pub fn new(value: impl AsRef<str>) -> Result<Self, RegistryError> {
+        let value = value.as_ref();
+        if valid_segment(value) {
+            Ok(Self(Arc::from(value)))
         } else {
-            "kanagawa-lotus"
-        }));
+            Err(RegistryError::InvalidPluginId(Arc::from(value)))
+        }
     }
-    if trimmed == "/expand" {
-        return CommandResolution::Effect(CommandEffect::Expand(None));
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
-    if let Some(ordinal) = trimmed
-        .strip_prefix("/expand ")
-        .and_then(|rest| rest.trim().parse::<usize>().ok())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CommandId(Arc<str>);
+
+impl CommandId {
+    pub fn new(value: impl AsRef<str>) -> Result<Self, RegistryError> {
+        let value = value.as_ref();
+        if valid_dotted_identifier(value) {
+            Ok(Self(Arc::from(value)))
+        } else {
+            Err(RegistryError::InvalidCommandId(Arc::from(value)))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GroupId(Arc<str>);
+
+impl GroupId {
+    pub fn new(value: impl AsRef<str>) -> Result<Self, RegistryError> {
+        let value = value.as_ref();
+        if valid_dotted_identifier(value) {
+            Ok(Self(Arc::from(value)))
+        } else {
+            Err(RegistryError::InvalidGroupId(Arc::from(value)))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct CommandPath(Vec<Arc<str>>);
+
+impl CommandPath {
+    pub fn new<I, S>(segments: I) -> Result<Self, RegistryError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
     {
-        return CommandResolution::Effect(CommandEffect::Expand(Some(ordinal)));
+        let segments = segments
+            .into_iter()
+            .map(|segment| {
+                let segment = segment.as_ref();
+                if valid_segment(segment) {
+                    Ok(Arc::<str>::from(segment))
+                } else {
+                    Err(RegistryError::InvalidPathSegment(Arc::from(segment)))
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if segments.is_empty() {
+            return Err(RegistryError::EmptyPath);
+        }
+        Ok(Self(segments))
     }
-    if trimmed == "/quit" {
-        return CommandResolution::Effect(CommandEffect::Quit);
+
+    pub fn root() -> Self {
+        Self::default()
     }
-    CommandResolution::Prompt
+
+    pub fn segments(&self) -> &[Arc<str>] {
+        &self.0
+    }
+
+    pub fn as_strings(&self) -> Vec<String> {
+        self.0.iter().map(|segment| segment.to_string()).collect()
+    }
+
+    pub fn display(&self) -> String {
+        format!(
+            "/{}",
+            self.0
+                .iter()
+                .map(|s| s.as_ref())
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    }
+
+    pub(crate) fn starts_with(&self, prefix: &[&str]) -> bool {
+        self.0.len() >= prefix.len()
+            && self
+                .0
+                .iter()
+                .zip(prefix)
+                .all(|(left, right)| left.as_ref() == *right)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumValue {
+    canonical: Arc<str>,
+    display: Arc<str>,
+    aliases: Vec<Arc<str>>,
+}
+
+impl EnumValue {
+    pub fn new(
+        canonical: impl AsRef<str>,
+        display: impl AsRef<str>,
+        aliases: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Self, RegistryError> {
+        let canonical = canonical.as_ref();
+        if !valid_segment(canonical) {
+            return Err(RegistryError::InvalidEnumValue(Arc::from(canonical)));
+        }
+        let display = display.as_ref();
+        if display.trim().is_empty() {
+            return Err(RegistryError::InvalidEnumDisplay(Arc::from(display)));
+        }
+        let mut seen = HashSet::new();
+        let aliases = aliases
+            .into_iter()
+            .map(|alias| {
+                let alias = alias.as_ref();
+                if !valid_segment(alias) {
+                    return Err(RegistryError::InvalidAlias(Arc::from(alias)));
+                }
+                if alias == canonical || !seen.insert(alias.to_string()) {
+                    return Err(RegistryError::AliasCollision(Arc::from(alias)));
+                }
+                Ok(Arc::<str>::from(alias))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            canonical: Arc::from(canonical),
+            display: Arc::from(display),
+            aliases,
+        })
+    }
+
+    pub fn canonical(&self) -> &str {
+        &self.canonical
+    }
+    pub fn display(&self) -> &str {
+        &self.display
+    }
+    pub fn aliases(&self) -> &[Arc<str>] {
+        &self.aliases
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumSchema {
+    values: Vec<EnumValue>,
+}
+
+impl EnumSchema {
+    pub fn new(values: impl IntoIterator<Item = EnumValue>) -> Result<Self, RegistryError> {
+        let values = values.into_iter().collect::<Vec<_>>();
+        if values.is_empty() {
+            return Err(RegistryError::EmptyEnum);
+        }
+        let mut names = HashSet::new();
+        for value in &values {
+            for name in
+                std::iter::once(value.canonical()).chain(value.aliases().iter().map(AsRef::as_ref))
+            {
+                if !names.insert(name.to_string()) {
+                    return Err(RegistryError::EnumValueCollision(Arc::from(name)));
+                }
+            }
+        }
+        Ok(Self { values })
+    }
+
+    pub fn values(&self) -> &[EnumValue] {
+        &self.values
+    }
+
+    fn resolve(&self, value: &str) -> Option<&EnumValue> {
+        self.values.iter().find(|entry| {
+            entry.canonical() == value
+                || entry.aliases().iter().any(|alias| alias.as_ref() == value)
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArgumentSchema {
+    None,
+    Enum(EnumSchema),
+    OptionalUnsigned { min: u64, max: Option<u64> },
+}
+
+impl ArgumentSchema {
+    pub fn optional_unsigned(min: u64, max: Option<u64>) -> Result<Self, RegistryError> {
+        if max.is_some_and(|max| max < min) {
+            return Err(RegistryError::InvalidIntegerRange { min, max });
+        }
+        Ok(Self::OptionalUnsigned { min, max })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandOrigin {
+    BuiltIn,
+    Plugin(PluginId),
+    User,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandDescriptor {
+    id: CommandId,
+    path: CommandPath,
+    summary: Arc<str>,
+    schema: ArgumentSchema,
+    origin: CommandOrigin,
+}
+
+impl CommandDescriptor {
+    pub fn new(
+        id: CommandId,
+        path: CommandPath,
+        summary: impl AsRef<str>,
+        schema: ArgumentSchema,
+        origin: CommandOrigin,
+    ) -> Result<Self, RegistryError> {
+        if summary.as_ref().trim().is_empty() {
+            return Err(RegistryError::EmptySummary);
+        }
+        validate_origin(&id, &origin)?;
+        Ok(Self {
+            id,
+            path,
+            summary: Arc::from(summary.as_ref()),
+            schema,
+            origin,
+        })
+    }
+
+    pub fn id(&self) -> &CommandId {
+        &self.id
+    }
+    pub fn path(&self) -> &CommandPath {
+        &self.path
+    }
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+    pub fn schema(&self) -> &ArgumentSchema {
+        &self.schema
+    }
+    pub fn origin(&self) -> &CommandOrigin {
+        &self.origin
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupDescriptor {
+    id: GroupId,
+    path: CommandPath,
+    summary: Arc<str>,
+    origin: CommandOrigin,
+}
+
+impl GroupDescriptor {
+    pub fn new(
+        id: GroupId,
+        path: CommandPath,
+        summary: impl AsRef<str>,
+        origin: CommandOrigin,
+    ) -> Result<Self, RegistryError> {
+        if summary.as_ref().trim().is_empty() {
+            return Err(RegistryError::EmptySummary);
+        }
+        validate_group_origin(&id, &origin)?;
+        Ok(Self {
+            id,
+            path,
+            summary: Arc::from(summary.as_ref()),
+            origin,
+        })
+    }
+
+    pub fn id(&self) -> &GroupId {
+        &self.id
+    }
+    pub fn path(&self) -> &CommandPath {
+        &self.path
+    }
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+    pub fn origin(&self) -> &CommandOrigin {
+        &self.origin
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedArgument {
+    Enum(Arc<str>),
+    Unsigned(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandInvocation {
+    command: CommandId,
+    arguments: Vec<ParsedArgument>,
+}
+
+impl CommandInvocation {
+    pub fn new(command: CommandId, arguments: Vec<ParsedArgument>) -> Self {
+        Self { command, arguments }
+    }
+    pub fn command(&self) -> &CommandId {
+        &self.command
+    }
+    pub fn arguments(&self) -> &[ParsedArgument] {
+        &self.arguments
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionItem {
+    Group(GroupId),
+    Command(CommandId),
+    ArgumentValue { command: CommandId, value: Arc<str> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryError {
+    InvalidCommandId(Arc<str>),
+    InvalidGroupId(Arc<str>),
+    InvalidPluginId(Arc<str>),
+    InvalidPathSegment(Arc<str>),
+    EmptyPath,
+    EmptySummary,
+    InvalidEnumValue(Arc<str>),
+    InvalidEnumDisplay(Arc<str>),
+    InvalidAlias(Arc<str>),
+    AliasCollision(Arc<str>),
+    EnumValueCollision(Arc<str>),
+    EmptyEnum,
+    InvalidIntegerRange { min: u64, max: Option<u64> },
+    DuplicateCommandId(CommandId),
+    DuplicateGroupId(GroupId),
+    DuplicatePath(CommandPath),
+    PathCollision(CommandPath),
+    InvalidOriginNamespace(Arc<str>),
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid command registry: {self:?}")
+    }
+}
+impl std::error::Error for RegistryError {}
+
+#[derive(Debug, Clone)]
+pub struct CommandRegistry {
+    commands: Vec<CommandDescriptor>,
+    groups: Vec<GroupDescriptor>,
+    by_id: HashMap<CommandId, usize>,
+    by_group_id: HashMap<GroupId, usize>,
+    by_path: HashMap<CommandPath, usize>,
+}
+
+#[derive(Debug, Default)]
+pub struct CommandRegistryBuilder {
+    commands: Vec<CommandDescriptor>,
+    groups: Vec<GroupDescriptor>,
+}
+
+impl CommandRegistryBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn command(mut self, command: CommandDescriptor) -> Self {
+        self.commands.push(command);
+        self
+    }
+
+    pub fn register_command(&mut self, command: CommandDescriptor) {
+        self.commands.push(command);
+    }
+
+    pub fn group(mut self, group: GroupDescriptor) -> Self {
+        self.groups.push(group);
+        self
+    }
+
+    pub fn register_group(&mut self, group: GroupDescriptor) {
+        self.groups.push(group);
+    }
+
+    pub fn build(self) -> Result<CommandRegistry, RegistryError> {
+        let mut registry = CommandRegistry {
+            commands: self.commands,
+            groups: self.groups,
+            by_id: HashMap::new(),
+            by_group_id: HashMap::new(),
+            by_path: HashMap::new(),
+        };
+        for (index, command) in registry.commands.iter().enumerate() {
+            if registry.by_id.insert(command.id.clone(), index).is_some() {
+                return Err(RegistryError::DuplicateCommandId(command.id.clone()));
+            }
+            if registry
+                .by_path
+                .insert(command.path.clone(), index)
+                .is_some()
+            {
+                return Err(RegistryError::DuplicatePath(command.path.clone()));
+            }
+        }
+        for (index, group) in registry.groups.iter().enumerate() {
+            if registry
+                .by_group_id
+                .insert(group.id.clone(), index)
+                .is_some()
+            {
+                return Err(RegistryError::DuplicateGroupId(group.id.clone()));
+            }
+            if registry.by_path.contains_key(group.path()) {
+                return Err(RegistryError::PathCollision(group.path().clone()));
+            }
+            // A command is allowed to be a prefix of another command path, but
+            // a real group may not share a command's exact path.
+            if registry.groups[..index]
+                .iter()
+                .any(|other| other.path() == group.path())
+            {
+                return Err(RegistryError::DuplicatePath(group.path().clone()));
+            }
+            registry
+                .by_path
+                .insert(group.path.clone(), usize::MAX - index);
+        }
+        Ok(registry)
+    }
+}
+
+impl CommandRegistry {
+    pub fn command(&self, id: &CommandId) -> Option<&CommandDescriptor> {
+        self.by_id.get(id).map(|i| &self.commands[*i])
+    }
+    pub fn command_by_str(&self, id: &str) -> Option<&CommandDescriptor> {
+        CommandId::new(id).ok().and_then(|id| self.command(&id))
+    }
+    pub fn group(&self, id: &GroupId) -> Option<&GroupDescriptor> {
+        self.by_group_id.get(id).map(|i| &self.groups[*i])
+    }
+    pub fn commands(&self) -> &[CommandDescriptor] {
+        &self.commands
+    }
+    pub fn groups(&self) -> &[GroupDescriptor] {
+        &self.groups
+    }
+
+    pub fn command_at_path(&self, path: &[&str]) -> Option<&CommandDescriptor> {
+        self.commands
+            .iter()
+            .find(|command| command.path.starts_with(path))
+    }
+
+    pub fn command_exact_at_path(&self, path: &[&str]) -> Option<&CommandDescriptor> {
+        self.commands.iter().find(|command| {
+            command.path().segments().len() == path.len() && command.path.starts_with(path)
+        })
+    }
+
+    pub fn group_at_path(&self, path: &[&str]) -> Option<&GroupDescriptor> {
+        self.groups
+            .iter()
+            .find(|group| group.path.starts_with(path))
+    }
+
+    pub fn completion(&self, path: &[&str], prefix: &str) -> Vec<CompletionItem> {
+        let mut items = Vec::new();
+        for group in &self.groups {
+            if group.path().segments().len() == path.len() + 1
+                && group.path().starts_with(path)
+                && group.path().segments()[path.len()].starts_with(prefix)
+            {
+                items.push(CompletionItem::Group(group.id().clone()));
+            }
+        }
+        for command in &self.commands {
+            if command.path().segments().len() == path.len() + 1
+                && command.path().starts_with(path)
+                && command.path().segments()[path.len()].starts_with(prefix)
+            {
+                items.push(CompletionItem::Command(command.id().clone()));
+            }
+        }
+        items
+    }
+
+    pub fn argument_values(&self, command: &CommandId, prefix: &str) -> Vec<CompletionItem> {
+        let Some(descriptor) = self.command(command) else {
+            return Vec::new();
+        };
+        let ArgumentSchema::Enum(schema) = descriptor.schema() else {
+            return Vec::new();
+        };
+        schema
+            .values()
+            .iter()
+            .filter(|value| value.canonical().starts_with(prefix))
+            .map(|value| CompletionItem::ArgumentValue {
+                command: command.clone(),
+                value: Arc::from(value.canonical()),
+            })
+            .collect()
+    }
+}
+
+pub fn builtin_registry(catalog: &ThemeCatalog) -> Result<CommandRegistry, RegistryError> {
+    let theme_values = catalog
+        .entries()
+        .map(|entry| {
+            let aliases = match entry.slug() {
+                "kanagawa-wave" => vec!["dark"],
+                "kanagawa-lotus" => vec!["light"],
+                _ => Vec::new(),
+            };
+            EnumValue::new(entry.slug(), entry.display_name(), aliases)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let enum_values = |values: &[(&str, &str)]| {
+        values
+            .iter()
+            .map(|(canonical, display)| EnumValue::new(*canonical, *display, Vec::<&str>::new()))
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(EnumSchema::new)
+    };
+    let command = |id, path, summary, schema| {
+        CommandDescriptor::new(
+            CommandId::new(id)?,
+            CommandPath::new(path)?,
+            summary,
+            schema,
+            CommandOrigin::BuiltIn,
+        )
+    };
+    let mut builder = CommandRegistryBuilder::new();
+    if !theme_values.is_empty() {
+        builder.register_command(command(
+            THEME_SELECT_COMMAND,
+            ["theme"],
+            "choose a theme",
+            ArgumentSchema::Enum(EnumSchema::new(theme_values)?),
+        )?);
+    }
+    builder
+        .command(command(
+            LAYOUT_COMMAND,
+            ["layout"],
+            "choose a layout",
+            ArgumentSchema::Enum(enum_values(&[
+                ("zen", "distraction-free mode"),
+                ("transcript", "full terminal chrome"),
+            ])?),
+        )?)
+        .command(command(
+            EXPAND_COMMAND,
+            ["expand"],
+            "expand tool output",
+            ArgumentSchema::optional_unsigned(1, None)?,
+        )?)
+        .command(command(
+            QUIT_COMMAND,
+            ["quit"],
+            "exit pluto",
+            ArgumentSchema::None,
+        )?)
+        .build()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandParseError {
+    EmptyCommand,
+    MalformedPath,
+    UnknownCommand(String),
+    MissingArgument(CommandId),
+    InvalidArgument(String),
+    ExtraArguments,
+    IntegerOverflow,
+}
+impl fmt::Display for CommandParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for CommandParseError {}
+
+pub fn parse(
+    registry: &CommandRegistry,
+    input: &str,
+) -> Result<CommandInvocation, CommandParseError> {
+    if !input.starts_with('/') {
+        return Err(CommandParseError::MalformedPath);
+    }
+    let tokens = input[1..].split_whitespace().collect::<Vec<_>>();
+    if tokens.is_empty() {
+        return Err(CommandParseError::EmptyCommand);
+    }
+    if tokens.iter().any(|token| token.contains('/')) {
+        return Err(CommandParseError::MalformedPath);
+    }
+    let mut selected = None;
+    for length in (1..=tokens.len()).rev() {
+        let path = &tokens[..length];
+        if let Some(command) = registry.command_exact_at_path(path) {
+            selected = Some((command, length));
+            break;
+        }
+    }
+    let Some((command, consumed)) = selected else {
+        return Err(CommandParseError::UnknownCommand(tokens.join(" ")));
+    };
+    let args = &tokens[consumed..];
+    let arguments = match command.schema() {
+        ArgumentSchema::None => {
+            if args.is_empty() {
+                Vec::new()
+            } else {
+                return Err(CommandParseError::ExtraArguments);
+            }
+        }
+        ArgumentSchema::Enum(schema) => {
+            let Some(value) = args.first() else {
+                return Err(CommandParseError::MissingArgument(command.id().clone()));
+            };
+            if args.len() > 1 {
+                return Err(CommandParseError::ExtraArguments);
+            }
+            let Some(value) = schema.resolve(value) else {
+                return Err(CommandParseError::InvalidArgument((*value).to_string()));
+            };
+            vec![ParsedArgument::Enum(Arc::from(value.canonical()))]
+        }
+        ArgumentSchema::OptionalUnsigned { min, max } => {
+            if args.is_empty() {
+                Vec::new()
+            } else {
+                if args.len() > 1 {
+                    return Err(CommandParseError::ExtraArguments);
+                }
+                let value = args[0].parse::<u64>().map_err(|error| {
+                    if error.kind() == &std::num::IntErrorKind::PosOverflow {
+                        CommandParseError::IntegerOverflow
+                    } else {
+                        CommandParseError::InvalidArgument(args[0].to_string())
+                    }
+                })?;
+                if value < *min || max.is_some_and(|max| value > max) {
+                    return Err(CommandParseError::InvalidArgument(value.to_string()));
+                }
+                vec![ParsedArgument::Unsigned(value)]
+            }
+        }
+    };
+    Ok(CommandInvocation::new(command.id().clone(), arguments))
+}
+
+fn valid_segment(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|c| c != '/' && !c.is_whitespace())
+}
+fn valid_dotted_identifier(value: &str) -> bool {
+    value.split('.').count() >= 2 && value.split('.').all(valid_identifier_segment)
+}
+fn valid_identifier_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+fn validate_origin(id: &CommandId, origin: &CommandOrigin) -> Result<(), RegistryError> {
+    let valid = match origin {
+        CommandOrigin::BuiltIn => id.as_str().starts_with("pluto."),
+        CommandOrigin::Plugin(plugin) => id
+            .as_str()
+            .starts_with(&format!("plugin.{}.", plugin.as_str())),
+        CommandOrigin::User => id.as_str().starts_with("user."),
+    };
+    valid
+        .then_some(())
+        .ok_or_else(|| RegistryError::InvalidOriginNamespace(Arc::from(id.as_str())))
+}
+fn validate_group_origin(id: &GroupId, origin: &CommandOrigin) -> Result<(), RegistryError> {
+    let valid = match origin {
+        CommandOrigin::BuiltIn => id.as_str().starts_with("pluto."),
+        CommandOrigin::Plugin(plugin) => id
+            .as_str()
+            .starts_with(&format!("plugin.{}.", plugin.as_str())),
+        CommandOrigin::User => id.as_str().starts_with("user."),
+    };
+    valid
+        .then_some(())
+        .ok_or_else(|| RegistryError::InvalidOriginNamespace(Arc::from(id.as_str())))
+}
+
+#[cfg(test)]
+pub fn test_registry() -> Arc<CommandRegistry> {
+    Arc::new(
+        builtin_registry(&ThemeCatalog::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("workspace root"),
+        ))
+        .expect("test registry"),
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{COMMAND_TREE, CommandEffect, CommandResolution, canonical_command, resolve_enter};
-    use crate::ui::model::{Screen, UiLayout};
+    use super::*;
 
-    fn fill(screen: &mut Screen, text: &str) {
-        for c in text.chars() {
-            screen.push_char(c);
-        }
+    fn descriptor(id: &str, path: &[&str], schema: ArgumentSchema) -> CommandDescriptor {
+        CommandDescriptor::new(
+            CommandId::new(id).unwrap(),
+            CommandPath::new(path.iter().copied()).unwrap(),
+            "test command",
+            schema,
+            CommandOrigin::BuiltIn,
+        )
+        .unwrap()
     }
 
     #[test]
-    fn tree_contains_root_and_recursive_commands() {
-        assert_eq!(COMMAND_TREE.len(), 4);
-        assert_eq!(
-            canonical_command(&["theme", "kanagawa-wave"]),
-            Some(CommandEffect::SetTheme("kanagawa-wave"))
+    fn builtins_are_catalog_backed_and_deterministic() {
+        let registry = test_registry();
+        assert_eq!(registry.commands().len(), 4);
+        assert_eq!(registry.commands()[0].path().display(), "/theme");
+        let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
+        let ArgumentSchema::Enum(values) = theme.schema() else {
+            panic!("theme schema")
+        };
+        assert!(
+            values
+                .values()
+                .iter()
+                .any(|value| value.canonical() == "kanagawa-wave")
         );
         assert_eq!(
-            canonical_command(&["layout", "transcript"]),
-            Some(CommandEffect::SetLayout(UiLayout::Transcript))
+            values
+                .values()
+                .iter()
+                .filter(|value| value.canonical() == "kanagawa-wave")
+                .count(),
+            1
         );
-        assert_eq!(canonical_command(&["theme"]), None);
-    }
-
-    #[test]
-    fn non_command_input_is_prompt() {
-        let mut screen = Screen::new();
-        assert_eq!(resolve_enter(&screen), CommandResolution::Prompt);
-        fill(&mut screen, "theme dark"); // no `/` — never a command
-        assert_eq!(resolve_enter(&screen), CommandResolution::Prompt);
-    }
-
-    #[test]
-    fn raw_theme_command_resolves() {
-        let mut screen = Screen::new();
-        fill(&mut screen, "/theme dark");
         assert_eq!(
-            resolve_enter(&screen),
-            CommandResolution::Effect(CommandEffect::SetTheme("kanagawa-wave"))
-        );
-    }
-
-    #[test]
-    fn raw_layout_command_resolves() {
-        let mut screen = Screen::new();
-        fill(&mut screen, "/layout zen");
-        assert_eq!(
-            resolve_enter(&screen),
-            CommandResolution::Effect(CommandEffect::SetLayout(UiLayout::Zen))
+            values
+                .values()
+                .iter()
+                .find(|value| value.canonical() == "kanagawa-wave")
+                .unwrap()
+                .aliases()[0]
+                .as_ref(),
+            "dark"
         );
     }
 
     #[test]
-    fn expand_resolves_in_both_forms() {
-        let mut screen = Screen::new();
-        fill(&mut screen, "/expand");
-        assert_eq!(
-            resolve_enter(&screen),
-            CommandResolution::Effect(CommandEffect::Expand(None))
+    fn validates_identifiers_paths_ranges_and_values() {
+        assert!(CommandId::new("pluto").is_err());
+        assert!(CommandId::new("Pluto.ui").is_err());
+        assert!(CommandPath::new(["two words"]).is_err());
+        assert!(CommandPath::new(["a/b"]).is_err());
+        assert!(ArgumentSchema::optional_unsigned(4, Some(3)).is_err());
+        assert!(EnumValue::new("bad/value", "Bad", Vec::<&str>::new()).is_err());
+        assert!(EnumValue::new("ok", "", Vec::<&str>::new()).is_err());
+        let duplicate = EnumSchema::new([
+            EnumValue::new("one", "One", ["alias"]).unwrap(),
+            EnumValue::new("two", "Two", ["alias"]).unwrap(),
+        ]);
+        assert!(duplicate.is_err());
+    }
+
+    #[test]
+    fn validates_duplicates_collisions_and_namespaces() {
+        let command = descriptor("pluto.test.one", &["one"], ArgumentSchema::None);
+        let duplicate_id = descriptor("pluto.test.one", &["two"], ArgumentSchema::None);
+        assert!(matches!(
+            CommandRegistryBuilder::new()
+                .command(command.clone())
+                .command(duplicate_id)
+                .build(),
+            Err(RegistryError::DuplicateCommandId(_))
+        ));
+        let duplicate_path = descriptor("pluto.test.two", &["one"], ArgumentSchema::None);
+        assert!(matches!(
+            CommandRegistryBuilder::new()
+                .command(command.clone())
+                .command(duplicate_path)
+                .build(),
+            Err(RegistryError::DuplicatePath(_))
+        ));
+        let group = GroupDescriptor::new(
+            GroupId::new("pluto.test.group").unwrap(),
+            CommandPath::new(["one"]).unwrap(),
+            "group",
+            CommandOrigin::BuiltIn,
+        )
+        .unwrap();
+        assert!(matches!(
+            CommandRegistryBuilder::new()
+                .command(command)
+                .group(group)
+                .build(),
+            Err(RegistryError::PathCollision(_))
+        ));
+        assert!(
+            CommandDescriptor::new(
+                CommandId::new("user.command").unwrap(),
+                CommandPath::new(["user"]).unwrap(),
+                "bad",
+                ArgumentSchema::None,
+                CommandOrigin::BuiltIn
+            )
+            .is_err()
         );
-        let mut screen = Screen::new();
-        fill(&mut screen, "/expand 2");
-        assert_eq!(
-            resolve_enter(&screen),
-            CommandResolution::Effect(CommandEffect::Expand(Some(2)))
+        let plugin = PluginId::new("acme").unwrap();
+        assert!(
+            CommandDescriptor::new(
+                CommandId::new("plugin.other.command").unwrap(),
+                CommandPath::new(["other"]).unwrap(),
+                "bad",
+                ArgumentSchema::None,
+                CommandOrigin::Plugin(plugin)
+            )
+            .is_err()
         );
     }
 
     #[test]
-    fn unknown_slash_falls_through_to_prompt() {
-        let mut screen = Screen::new();
-        fill(&mut screen, "/abcdef");
-        assert_eq!(resolve_enter(&screen), CommandResolution::Prompt);
-        // Non-numeric /expand arg falls through, matching the old behaviour.
-        let mut screen = Screen::new();
-        fill(&mut screen, "/expand many");
-        assert_eq!(resolve_enter(&screen), CommandResolution::Prompt);
+    fn parser_uses_longest_path_and_canonicalizes_aliases() {
+        let registry = CommandRegistryBuilder::new()
+            .command(descriptor(
+                "pluto.test.short",
+                &["foo"],
+                ArgumentSchema::None,
+            ))
+            .command(descriptor(
+                "pluto.test.long",
+                &["foo", "bar"],
+                ArgumentSchema::None,
+            ))
+            .build()
+            .unwrap();
+        let invocation = parse(&registry, "/foo bar").unwrap();
+        assert_eq!(invocation.command().as_str(), "pluto.test.long");
+
+        let registry = test_registry();
+        let invocation = parse(&registry, "/theme\tdark").unwrap();
+        assert_eq!(
+            invocation.arguments(),
+            &[ParsedArgument::Enum(Arc::from("kanagawa-wave"))]
+        );
+        assert!(matches!(
+            parse(&registry, " /quit"),
+            Err(CommandParseError::MalformedPath)
+        ));
     }
 
     #[test]
-    fn palette_selection_wins_over_raw_text() {
-        let mut screen = Screen::new();
-        fill(&mut screen, "/layout ");
-        assert_eq!(screen.palette_candidates().len(), 2);
-        screen.palette_down(); // layout transcript
-        assert_eq!(
-            resolve_enter(&screen),
-            CommandResolution::Effect(CommandEffect::SetLayout(UiLayout::Transcript))
-        );
+    fn parser_reports_schema_errors_without_prompt_fallback() {
+        let registry = test_registry();
+        assert!(matches!(
+            parse(&registry, "/"),
+            Err(CommandParseError::EmptyCommand)
+        ));
+        assert!(matches!(
+            parse(&registry, "/missing"),
+            Err(CommandParseError::UnknownCommand(_))
+        ));
+        assert!(matches!(
+            parse(&registry, "/theme"),
+            Err(CommandParseError::MissingArgument(_))
+        ));
+        assert!(matches!(
+            parse(&registry, "/theme unknown"),
+            Err(CommandParseError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse(&registry, "/quit extra"),
+            Err(CommandParseError::ExtraArguments)
+        ));
+        assert!(matches!(
+            parse(&registry, "/expand 0"),
+            Err(CommandParseError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse(&registry, "/expand 18446744073709551616"),
+            Err(CommandParseError::IntegerOverflow)
+        ));
+        assert!(matches!(
+            parse(&registry, "/expand 9"),
+            Ok(CommandInvocation { .. })
+        ));
     }
 }

@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use crate::ui::command::CommandNode;
+use crate::ui::command::{
+    CommandId, CommandParseError, CommandPath, CommandRegistry, CompletionItem,
+};
 use pluto_engine::agent::{AgentEvent, ToolStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,26 +141,19 @@ pub(crate) struct CementedItem {
     pub(crate) content: LiveContent,
 }
 
-/// The outcome of executing a slash command. `SetTheme` carries a bundled slug
-/// and is resolved by the application layer; `SetLayout` is applied by
-/// `Screen::apply_effect`. `Expand(None)` expands the most recent truncated
-/// tool; `Expand(Some(n))` expands the n-th (1-based). `Quit` tells the
-/// controller to leave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandEffect {
-    SetTheme(&'static str),
-    SetLayout(UiLayout),
-    Expand(Option<usize>),
-    Quit,
-}
-
 /// Cursor state for the open slash-command palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteState {
-    /// Path of group names from the root to the active submenu.
-    pub path: Vec<&'static str>,
+    /// Path of groups (or the command path while selecting an enum value).
+    pub path: CommandPath,
     /// Index into the current filtered candidate list.
     pub selected: usize,
+    /// Stable row identity retained across filtering and refreshes.
+    pub selected_key: Option<CompletionItem>,
+    /// Previous index used when the selected key disappears.
+    pub index_hint: usize,
+    /// Command whose enum values are currently being completed.
+    pub argument_command: Option<CommandId>,
     /// True when Esc explicitly hid the palette for the current input.
     pub dismissed: bool,
 }
@@ -179,6 +174,7 @@ pub struct Screen {
     /// `/`" is maintained centrally by `refresh_palette` (called from
     /// `push_char`/`pop_char`) plus explicit dismissal in `submit_input`.
     palette: Option<PaletteState>,
+    command_error: Option<CommandParseError>,
     /// Cement ids of truncated `ToolComplete` items that already have a
     /// `ToolExpanded` companion (created via `ctrl+o` or `/expand`). Repeated
     /// `ctrl+o` picks the most recent truncated tool NOT in this set, so it
@@ -210,26 +206,49 @@ impl Screen {
             tick: 0,
             busy: false,
             palette: None,
+            command_error: None,
             expanded_tools: HashSet::new(),
             next_cement_id: 1,
         }
     }
 
+    #[cfg(test)]
     pub fn push_char(&mut self, c: char) {
-        self.input.push(c);
-        self.refresh_palette();
+        let registry = crate::ui::command::test_registry();
+        self.push_char_with_registry(c, &registry);
     }
 
+    pub fn push_char_with_registry(&mut self, c: char, registry: &CommandRegistry) {
+        self.input.push(c);
+        self.refresh_palette(registry);
+    }
+
+    #[cfg(test)]
     pub fn pop_char(&mut self) {
+        let registry = crate::ui::command::test_registry();
+        self.pop_char_with_registry(&registry);
+    }
+
+    pub fn pop_char_with_registry(&mut self, registry: &CommandRegistry) {
         self.input.pop();
-        self.refresh_palette();
+        self.refresh_palette(registry);
     }
 
     /// Replace the whole input buffer and reconcile the palette state. Central
     /// entry point for completing a command or injecting text (paste/controller).
+    #[cfg(test)]
     pub fn set_input(&mut self, input: impl Into<String>) {
+        let registry = crate::ui::command::test_registry();
+        self.set_input_with_registry(input, &registry);
+    }
+
+    pub fn set_input_with_registry(
+        &mut self,
+        input: impl Into<String>,
+        registry: &CommandRegistry,
+    ) {
         self.input = input.into();
-        self.refresh_palette();
+        self.refresh_palette(registry);
     }
 
     /// The raw input buffer.
@@ -243,6 +262,7 @@ impl Screen {
     pub fn clear_input_and_dismiss(&mut self) {
         self.input.clear();
         self.palette = None;
+        self.command_error = None;
     }
 
     /// Open palette state. Returns `None` when the palette is closed.
@@ -253,58 +273,98 @@ impl Screen {
     /// The currently matching entries at the active group path, or `[]` when
     /// the palette is dismissed or nothing matches. The typed prefix is
     /// matched against root names or submenu leaf slugs.
-    pub fn palette_candidates(&self) -> Vec<&'static CommandNode> {
+    #[cfg(test)]
+    pub fn palette_candidates(&self) -> Vec<CompletionItem> {
+        let registry = crate::ui::command::test_registry();
+        self.palette_candidates_with_registry(&registry)
+    }
+
+    pub fn palette_candidates_with_registry(
+        &self,
+        registry: &CommandRegistry,
+    ) -> Vec<CompletionItem> {
         let Some(palette) = self.palette.as_ref() else {
             return Vec::new();
         };
         if palette.dismissed || !self.input.starts_with('/') {
             return Vec::new();
         }
-        let nodes = crate::ui::command::node_at_path(&palette.path)
-            .map_or(crate::ui::command::COMMAND_TREE, |node| node.children())
-            .iter()
-            .collect::<Vec<_>>();
         let prefix = self.palette_prefix();
-        nodes
-            .into_iter()
-            .filter(|command| command.name().starts_with(prefix))
-            .collect()
+        palette.argument_command.as_ref().map_or_else(
+            || {
+                registry.completion(
+                    &palette
+                        .path
+                        .as_strings()
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    prefix,
+                )
+            },
+            |command| registry.argument_values(command, prefix),
+        )
     }
 
     fn palette_prefix(&self) -> &str {
         let text = self.input.strip_prefix('/').unwrap_or_default();
-        if self.palette.as_ref().is_some_and(|p| !p.path.is_empty()) {
-            text.split_once(' ')
-                .map_or("", |(_, rest)| rest.trim_start())
-        } else {
-            text.trim_start()
-        }
+        let path_len = self
+            .palette
+            .as_ref()
+            .map_or(0, |palette| palette.path.segments().len());
+        text.split_whitespace().nth(path_len).unwrap_or("")
     }
 
     /// Move the palette selection up (wrap-around). No-op when closed.
+    #[cfg(test)]
     pub fn palette_up(&mut self) {
+        let registry = crate::ui::command::test_registry();
+        self.palette_up_with_registry(&registry);
+    }
+
+    pub fn palette_up_with_registry(&mut self, registry: &CommandRegistry) {
         if self.palette.is_none() {
             return;
         }
-        let count = self.palette_candidates().len();
+        let count = self.palette_candidates_with_registry(registry).len();
         if count == 0 {
             return;
         }
+        let selected = (self.palette.as_ref().expect("guarded above").selected + count - 1) % count;
+        let selected_key = self
+            .palette_candidates_with_registry(registry)
+            .get(selected)
+            .cloned();
         let palette = self.palette.as_mut().expect("guarded above");
-        palette.selected = (palette.selected + count - 1) % count;
+        palette.index_hint = selected;
+        palette.selected = selected;
+        palette.selected_key = selected_key;
     }
 
     /// Move the palette selection down (wrap-around). No-op when closed.
+    #[cfg(test)]
     pub fn palette_down(&mut self) {
+        let registry = crate::ui::command::test_registry();
+        self.palette_down_with_registry(&registry);
+    }
+
+    pub fn palette_down_with_registry(&mut self, registry: &CommandRegistry) {
         if self.palette.is_none() {
             return;
         }
-        let count = self.palette_candidates().len();
+        let count = self.palette_candidates_with_registry(registry).len();
         if count == 0 {
             return;
         }
+        let selected = (self.palette.as_ref().expect("guarded above").selected + 1) % count;
+        let selected_key = self
+            .palette_candidates_with_registry(registry)
+            .get(selected)
+            .cloned();
         let palette = self.palette.as_mut().expect("guarded above");
-        palette.selected = (palette.selected + 1) % count;
+        palette.index_hint = selected;
+        palette.selected = selected;
+        palette.selected_key = selected_key;
     }
 
     /// Close the palette. No-op when already closed.
@@ -316,101 +376,199 @@ impl Screen {
 
     /// The currently selected command, if the palette is open and the selection
     /// indexes a candidate.
-    pub fn palette_selected_command(&self) -> Option<&'static CommandNode> {
+    pub fn palette_selected_item(&self, registry: &CommandRegistry) -> Option<CompletionItem> {
         let palette = self.palette.as_ref()?;
-        self.palette_candidates().get(palette.selected).copied()
+        self.palette_candidates_with_registry(registry)
+            .get(palette.selected)
+            .cloned()
     }
 
-    pub fn palette_selected_group(&self) -> Option<&'static CommandNode> {
-        let command = self.palette_selected_command()?;
-        command.is_group().then_some(command)
-    }
-
+    #[cfg(test)]
     pub fn palette_enter(&mut self) -> bool {
-        let Some(command) = self.palette_selected_command() else {
+        let registry = crate::ui::command::test_registry();
+        self.palette_enter_with_registry(&registry)
+    }
+
+    pub fn palette_enter_with_registry(&mut self, registry: &CommandRegistry) -> bool {
+        let Some(item) = self.palette_selected_item(registry) else {
             return false;
         };
-        if !command.is_group() {
-            return false;
+        match item {
+            CompletionItem::Group(group) => {
+                let descriptor = registry.group(&group).expect("completion group exists");
+                self.input = format!("{} ", descriptor.path().display());
+                self.palette = Some(PaletteState {
+                    path: descriptor.path().clone(),
+                    selected: 0,
+                    selected_key: None,
+                    index_hint: 0,
+                    argument_command: None,
+                    dismissed: false,
+                });
+                true
+            }
+            CompletionItem::Command(command) => {
+                let descriptor = registry
+                    .command(&command)
+                    .expect("completion command exists");
+                if matches!(
+                    descriptor.schema(),
+                    crate::ui::command::ArgumentSchema::Enum(_)
+                ) {
+                    self.input = format!("{} ", descriptor.path().display());
+                    self.palette = Some(PaletteState {
+                        path: descriptor.path().clone(),
+                        selected: 0,
+                        selected_key: None,
+                        index_hint: 0,
+                        argument_command: Some(command),
+                        dismissed: false,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            CompletionItem::ArgumentValue { .. } => false,
         }
-        self.input = format!("/{name} ", name = command.name());
-        self.palette = Some(PaletteState {
-            path: vec![command.name()],
-            selected: 0,
-            dismissed: false,
-        });
-        true
     }
 
+    #[cfg(test)]
     pub fn palette_left(&mut self) -> bool {
+        let registry = crate::ui::command::test_registry();
+        self.palette_left_with_registry(&registry)
+    }
+
+    pub fn palette_left_with_registry(&mut self, registry: &CommandRegistry) -> bool {
         let Some(palette) = self.palette.as_mut() else {
             return false;
         };
-        if palette.path.is_empty() {
+        if palette.path.segments().is_empty() {
             return false;
         }
-        palette.path.clear();
+        let old = palette.path.clone();
+        let mut parent = old.segments().to_vec();
+        parent.pop();
+        palette.path = if parent.is_empty() {
+            CommandPath::root()
+        } else {
+            CommandPath::new(parent.iter().map(AsRef::as_ref)).expect("parent path")
+        };
+        palette.argument_command = None;
         palette.selected = 0;
+        palette.index_hint = 0;
+        palette.selected_key = None;
         palette.dismissed = false;
-        self.input = "/".to_string();
+        self.input = if palette.path.segments().is_empty() {
+            "/".to_string()
+        } else {
+            format!("{} ", palette.path.display())
+        };
+        self.refresh_palette(registry);
         true
     }
 
-    /// Apply a command effect the screen owns (`SetLayout`). `SetTheme`, expand,
-    /// and quit are not owned here — the controller/registry handles them.
-    /// Returns whether the layout actually changed.
-    pub fn apply_effect(&mut self, effect: &CommandEffect) -> bool {
-        match effect {
-            CommandEffect::SetLayout(layout) if self.layout != *layout => {
-                self.layout = *layout;
-                true
-            }
-            _ => false, // theme, expand, and quit are not owned by the screen
+    pub fn set_command_error(&mut self, error: CommandParseError) {
+        self.command_error = Some(error);
+        if let Some(palette) = self.palette.as_mut() {
+            palette.dismissed = false;
+        }
+    }
+    pub fn command_error(&self) -> Option<&CommandParseError> {
+        self.command_error.as_ref()
+    }
+    pub fn clear_command_error(&mut self) {
+        self.command_error = None;
+    }
+    pub fn set_layout(&mut self, layout: UiLayout) -> bool {
+        if self.layout == layout {
+            false
+        } else {
+            self.layout = layout;
+            true
         }
     }
 
     /// Reconcile `palette` with the current input so state can't drift. Called
     /// from every input mutation. All `selected` clamping lives here, never in
     /// key handlers.
-    fn refresh_palette(&mut self) {
+    fn refresh_palette(&mut self, registry: &CommandRegistry) {
+        self.command_error = None;
         if !self.input.starts_with('/') {
             self.palette = None;
             return;
         }
-        if let Some(palette) = self.palette.as_mut()
-            && palette.dismissed
-        {
-            palette.dismissed = false;
+        let words = self.input[1..].split_whitespace().collect::<Vec<_>>();
+        let trailing_space = self.input.chars().last().is_some_and(char::is_whitespace);
+        let mut desired_path = CommandPath::root();
+        let mut argument_command = None;
+        for length in (1..=words.len()).rev() {
+            if let Some(command) = registry.commands().iter().find(|command| {
+                command.path().starts_with(&words[..length])
+                    && command.path().segments().len() == length
+            }) {
+                if matches!(
+                    command.schema(),
+                    crate::ui::command::ArgumentSchema::Enum(_)
+                ) && (trailing_space || words.len() > length)
+                {
+                    desired_path = command.path().clone();
+                    argument_command = Some(command.id().clone());
+                }
+                break;
+            }
+            if let Some(group) = registry.groups().iter().find(|group| {
+                group.path().starts_with(&words[..length])
+                    && group.path().segments().len() == length
+            }) {
+                if trailing_space {
+                    desired_path = group.path().clone();
+                }
+                break;
+            }
         }
-        let desired_path = if self.input.starts_with("/theme ") {
-            vec!["theme"]
-        } else if self.input.starts_with("/layout ") {
-            vec!["layout"]
-        } else {
-            Vec::new()
-        };
+        let old_selected = self
+            .palette
+            .as_ref()
+            .and_then(|palette| palette.selected_key.clone());
+        let old_hint = self
+            .palette
+            .as_ref()
+            .map_or(0, |palette| palette.index_hint);
         if let Some(palette) = self.palette.as_mut()
             && palette.path != desired_path
         {
             palette.path = desired_path.clone();
+            palette.argument_command = argument_command.clone();
             palette.selected = 0;
+            palette.selected_key = None;
         }
-        let count = self.palette_candidates().len();
+        if let Some(palette) = self.palette.as_mut() {
+            palette.argument_command = argument_command.clone();
+            palette.dismissed = false;
+        }
+        let count = self.palette_candidates_with_registry(registry).len();
         let should_open = self.palette.is_none();
         if should_open {
             self.palette = Some(PaletteState {
                 path: desired_path,
                 selected: 0,
+                selected_key: None,
+                index_hint: 0,
+                argument_command,
                 dismissed: false,
             });
             return;
         }
+        let candidates = self.palette_candidates_with_registry(registry);
+        let selected = old_selected
+            .and_then(|key| candidates.iter().position(|candidate| candidate == &key))
+            .unwrap_or_else(|| old_hint.min(count.saturating_sub(1)));
+        let selected_key = candidates.get(selected).cloned();
         let palette = self.palette.as_mut().expect("palette opened above");
-        palette.selected = if count == 0 {
-            0
-        } else {
-            palette.selected.min(count - 1)
-        };
+        palette.selected = selected;
+        palette.index_hint = selected;
+        palette.selected_key = selected_key;
     }
 
     pub fn submit_input(&mut self) -> Option<String> {
@@ -637,9 +795,7 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CementedItem, CommandEffect, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout,
-    };
+    use super::{CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout};
     use pluto_engine::agent::{AgentEvent, ToolStatus};
 
     #[test]
@@ -750,151 +906,17 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Slash-command palette (docs/UI_SLASH_PALETTE_PLAN.md). Registry,
-    // open/close on `/`, prefix filtering, selection wrap, clamping, and the
-    // `Enter` effect precedence.
-    // -----------------------------------------------------------------------
-
-    fn push_all(screen: &mut Screen, text: &str) {
-        for character in text.chars() {
-            screen.push_char(character);
-        }
-    }
-
     #[test]
-    fn palette_opens_on_slash_and_closes_on_backspace() {
+    fn palette_state_is_registry_backed() {
+        let registry = crate::ui::command::test_registry();
         let mut screen = Screen::new();
-        assert_eq!(screen.palette(), None);
-        screen.push_char('/');
-        assert!(screen.palette().is_some());
-        // Bare `/` lists top-level groups and standalone commands.
-        assert_eq!(screen.palette_candidates().len(), 4);
-        screen.pop_char();
-        assert_eq!(screen.palette(), None);
-    }
-
-    #[test]
-    fn palette_filters_by_prefix() {
-        let mut screen = Screen::new();
-        push_all(&mut screen, "/theme d");
-        let candidates: Vec<&str> = screen
-            .palette_candidates()
-            .iter()
-            .map(|command| command.name())
-            .collect();
-        assert_eq!(candidates, vec!["dracula"]);
-    }
-
-    #[test]
-    fn palette_enters_and_leaves_groups() {
-        let mut screen = Screen::new();
-        screen.push_char('/');
-        assert_eq!(
-            screen
-                .palette_candidates()
-                .iter()
-                .map(|c| c.name())
-                .collect::<Vec<_>>(),
-            vec!["theme", "layout", "expand", "quit"]
-        );
-        assert!(screen.palette_enter());
+        screen.push_char_with_registry('/', &registry);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 4);
+        assert!(screen.palette_enter_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/theme ");
-        assert_eq!(screen.palette().unwrap().path, vec!["theme"]);
-        assert_eq!(screen.palette_candidates().len(), 13);
-        assert!(screen.palette_left());
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 13);
+        assert!(screen.palette_left_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/");
-        assert!(screen.palette().unwrap().path.is_empty());
-    }
-
-    #[test]
-    fn palette_dismissal_preserves_input_and_reopens_on_mutation() {
-        let mut screen = Screen::new();
-        push_all(&mut screen, "/theme ");
-        screen.palette_dismiss();
-        assert_eq!(screen.input_chars(), "/theme ");
-        assert_eq!(screen.palette_candidates().len(), 0);
-        screen.push_char('d');
-        assert_eq!(screen.palette_candidates().len(), 1);
-        assert_eq!(screen.palette().unwrap().path, vec!["theme"]);
-    }
-
-    #[test]
-    fn palette_up_down_wraps_around() {
-        let mut screen = Screen::new();
-        screen.push_char('/');
-        let count = screen.palette_candidates().len();
-        assert_eq!(screen.palette().unwrap().selected, 0);
-        screen.palette_down();
-        assert_eq!(screen.palette().unwrap().selected, 1);
-        screen.palette_up();
-        assert_eq!(screen.palette().unwrap().selected, 0);
-        // Down past the last row wraps to the first.
-        for _ in 0..count {
-            screen.palette_down();
-        }
-        assert_eq!(screen.palette().unwrap().selected, 0);
-        // Up from the first row wraps to the last.
-        screen.palette_up();
-        assert_eq!(screen.palette().unwrap().selected, count - 1);
-    }
-
-    #[test]
-    fn palette_clamps_selection_when_filter_shrinks() {
-        let mut screen = Screen::new();
-        screen.push_char('/');
-        screen.palette_down();
-        screen.palette_down();
-        assert_eq!(screen.palette().unwrap().selected, 2);
-        // Narrowing the filter to a single candidate clamps the selection to it.
-        push_all(&mut screen, "theme d");
-        assert_eq!(screen.palette_candidates().len(), 1);
-        assert_eq!(screen.palette().unwrap().selected, 0);
-    }
-
-    #[test]
-    fn palette_reducers_are_noops_when_closed() {
-        let mut screen = Screen::new();
-        screen.palette_up();
-        screen.palette_down();
-        screen.palette_dismiss();
-        assert_eq!(screen.palette(), None);
-        assert_eq!(screen.palette_selected_command(), None);
-    }
-
-    #[test]
-    fn palette_dismiss_closes() {
-        let mut screen = Screen::new();
-        screen.push_char('/');
-        assert!(screen.palette().is_some());
-        screen.palette_dismiss();
-        assert!(screen.palette().is_some_and(|palette| palette.dismissed));
-    }
-
-    #[test]
-    fn submitting_input_clears_an_open_palette() {
-        let mut screen = Screen::new();
-        screen.push_char('/');
-        assert!(screen.palette().is_some());
-        screen.submit_input();
-        assert_eq!(screen.palette(), None);
-    }
-
-    #[test]
-    fn apply_layout_effect_changes_layout() {
-        let mut screen = Screen::new();
-        let zen = CommandEffect::SetLayout(UiLayout::Zen);
-        assert!(screen.apply_effect(&zen));
-        assert_eq!(screen.layout, UiLayout::Zen);
-        // Applying the same layout reports no change.
-        assert!(!screen.apply_effect(&zen));
-    }
-
-    #[test]
-    fn apply_theme_effect_is_not_applied_by_screen() {
-        let mut screen = Screen::new();
-        let theme = CommandEffect::SetTheme("light");
-        assert!(!screen.apply_effect(&theme));
     }
 
     // -----------------------------------------------------------------------

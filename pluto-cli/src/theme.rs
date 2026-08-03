@@ -175,8 +175,36 @@ impl ThemeCatalog {
     pub fn contains(&self, slug: &str) -> bool {
         self.themes.contains_key(slug)
     }
+
+    /// Entries in deterministic slug order. Command construction and theme
+    /// rendering use this iterator so catalog-backed values cannot drift from
+    /// the themes that actually loaded successfully.
+    pub fn entries(&self) -> impl Iterator<Item = ThemeCatalogEntry<'_>> {
+        self.themes
+            .iter()
+            .map(|(slug, loaded)| ThemeCatalogEntry { slug, loaded })
+    }
+
     pub fn slugs(&self) -> impl Iterator<Item = &str> {
         self.themes.keys().map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeCatalogEntry<'a> {
+    slug: &'a str,
+    loaded: &'a LoadedTheme,
+}
+
+impl ThemeCatalogEntry<'_> {
+    pub fn slug(&self) -> &str {
+        self.slug
+    }
+    pub fn display_name(&self) -> &str {
+        &self.loaded.name
+    }
+    pub fn theme(&self) -> &Theme {
+        &self.loaded.theme
     }
 }
 

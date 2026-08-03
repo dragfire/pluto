@@ -20,6 +20,7 @@ use termimad::MadSkin;
 
 use crate::theme::Theme;
 use crate::ui::backend::{Backend, ClearMode, TerminalCommand};
+use crate::ui::command::CommandRegistry;
 use crate::ui::frame::{EmissionState, FrameCompiler, plan_scrollback};
 use crate::ui::geometry::Size;
 use crate::ui::model::Screen;
@@ -298,8 +299,14 @@ impl ShadowController {
     /// new pipeline into shadow B, then compare with the legacy shadow A. A
     /// render failure is logged and the comparison is skipped — shadow mode
     /// must never terminate the run.
-    pub fn observe(&mut self, screen: &Screen, size: Size, legacy: &VirtualTerminal) {
-        let frame = self.compiler.compile(screen, size);
+    pub fn observe(
+        &mut self,
+        screen: &Screen,
+        size: Size,
+        legacy: &VirtualTerminal,
+        registry: &CommandRegistry,
+    ) {
+        let frame = self.compiler.compile_with_registry(screen, size, registry);
         if let Err(error) = self.driver.render(&frame, &self.prev_b) {
             tracing::error!(
                 error = %error,
@@ -348,8 +355,10 @@ mod tests {
     use super::{NewDriver, ShadowController};
     use crate::theme::Theme;
     use crate::ui::Renderer;
+    use crate::ui::backend::{TerminalCommand, test::TestBackend};
     use crate::ui::geometry::Size;
     use crate::ui::model::Screen;
+    use crate::ui::render::{Region, RenderFrame, RenderLine};
     use crate::ui::term::VirtualTerminal;
 
     /// Render `screen` through the legacy pipeline into a shadow terminal (the
@@ -373,7 +382,13 @@ mod tests {
             screen.push_char(c);
         }
         let renderer = draw_legacy(&mut screen, width, height);
-        controller.observe(&screen, Size::new(width, height), renderer.sink());
+        let registry = crate::ui::command::test_registry();
+        controller.observe(
+            &screen,
+            Size::new(width, height),
+            renderer.sink(),
+            &registry,
+        );
         assert_eq!(controller.diagnostics().divergences, 0);
     }
 
@@ -392,7 +407,8 @@ mod tests {
         screen.submit_input();
 
         let mut renderer = draw_legacy(&mut screen, w1, h1);
-        controller.observe(&screen, Size::new(w1, h1), renderer.sink());
+        let registry = crate::ui::command::test_registry();
+        controller.observe(&screen, Size::new(w1, h1), renderer.sink(), &registry);
         assert_eq!(controller.diagnostics().divergences, 0);
 
         // Clear-and-repaint on both sides (legacy renderer + shadow A via the
@@ -401,7 +417,7 @@ mod tests {
         renderer.reset_previous();
         controller.on_resize(w2, h2);
         renderer.draw(&mut screen, w2, h2).unwrap();
-        controller.observe(&screen, Size::new(w2, h2), renderer.sink());
+        controller.observe(&screen, Size::new(w2, h2), renderer.sink(), &registry);
         assert_eq!(controller.diagnostics().divergences, 0);
     }
 
@@ -411,9 +427,6 @@ mod tests {
     /// `RenderLine` per row, in order.
     #[test]
     fn driver_advances_between_body_lines_only() {
-        use crate::ui::backend::{TerminalCommand, test::TestBackend};
-        use crate::ui::render::{Region, RenderFrame, RenderLine};
-
         let frame = RenderFrame {
             lines: vec![
                 RenderLine::new(Region::Live, "alpha"),

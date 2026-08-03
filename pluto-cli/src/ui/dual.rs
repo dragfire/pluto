@@ -33,12 +33,14 @@
 use termimad::MadSkin;
 
 use crate::theme::Theme;
+use crate::ui::Renderer;
 use crate::ui::frame::FrameCompiler;
 use crate::ui::geometry::Size;
 use crate::ui::model::Screen;
 use crate::ui::render::RenderFrame;
 use crate::ui::shadow::{NewDriver, TerminalState, live_count};
 use crate::ui::term::{TermSink, VirtualTerminal};
+use crate::ui::test_utils::apply;
 use crate::ui::view::Frame as LegacyFrame;
 
 /// Run a screen sequence through both pipelines, asserting the terminal state
@@ -92,10 +94,6 @@ fn assert_equivalent_steps(
     layout: crate::ui::model::UiLayout,
     theme: Theme,
 ) {
-    use crate::ui::Renderer;
-    use crate::ui::term::VirtualTerminal;
-    use crate::ui::test_utils::apply;
-
     let size = Size::new(width, height);
     let mut screen = Screen::new();
     screen.layout = layout;
@@ -130,8 +128,14 @@ fn assert_equivalent_steps(
 mod tests {
     use super::assert_equivalent;
     use crate::theme::Theme;
+    use crate::ui::frame::FrameCompiler;
     use crate::ui::geometry::Size;
     use crate::ui::model::Screen;
+    use crate::ui::term::TermSink;
+    use crate::ui::term::VirtualTerminal;
+    use crate::ui::test_utils::{Step, apply};
+    use crate::ui::view::Frame as LegacyFrame;
+    use termimad::MadSkin;
     use pluto_engine::agent::{AgentEvent, ToolStatus};
 
     /// The canonical agent session used by the golden raw-op-stream test,
@@ -220,11 +224,6 @@ mod tests {
     /// dimensions mid-session and the pipelines must agree at every step.
     #[test]
     fn resize_matches_between_pipelines() {
-        use crate::ui::frame::FrameCompiler;
-        use crate::ui::term::TermSink;
-        use crate::ui::view::Frame as LegacyFrame;
-        use termimad::MadSkin;
-
         let skin = MadSkin::default();
         let theme = Theme::dark();
         let compiler = FrameCompiler::new(MadSkin::default(), theme.clone());
@@ -322,10 +321,6 @@ mod tests {
                 proptest::prelude::Just(crate::ui::model::UiLayout::Zen),
             ],
         ) {
-            use crate::ui::term::{TermSink, VirtualTerminal};
-            use crate::ui::test_utils::apply;
-            use crate::ui::view::Frame as LegacyFrame;
-
             let theme = Theme::dark();
             let skin = termimad::MadSkin::default();
             let mut screen = Screen::new();
@@ -396,7 +391,6 @@ mod tests {
     /// legacy renderer, so they must not diverge across pipelines either.
     #[test]
     fn committed_regression_seeds_match_between_pipelines() {
-        use crate::ui::test_utils::Step;
         let theme = Theme::dark();
         let cases: &[(&str, Vec<Step>, u16, u16)] = &[
             ("tool_tiny", vec![Step::ToolOk], 10, 4),
