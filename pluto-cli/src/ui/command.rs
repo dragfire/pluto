@@ -1,101 +1,174 @@
-//! Slash-command registry and resolution (UI_FRAMEWORK_PLAN.md, Phase 3).
+//! Slash-command tree and resolution (UI_FRAMEWORK_PLAN.md, Phase 3).
 //!
 //! All slash-command parsing—palette selection, raw input resolution, and the
-//! `expand` no-op semantics—lives here, never in `main.rs`. The palette
-//! candidates (for display) and the parser share this single registry, so a
-//! command can never be added without its effect and both entry points resolve
-//! identically.
+//! `expand` no-op semantics—lives here, never in `main.rs`. Raw parsing keeps
+//! one canonical recursive tree; compatibility aliases are kept separately.
 
 use crate::ui::model::{CommandEffect, Screen, UiLayout};
 
-/// A command the palette offers and the Enter handler executes. Display-first:
-/// `name` is the leading-segment exact match, `summary` is one line of help.
+/// One node in the canonical command tree. Groups only describe navigation;
+/// executable effects exist only on leaves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommandSpec {
-    pub name: &'static str,
-    pub summary: &'static str,
-    pub effect: CommandEffect,
+pub enum CommandNode {
+    Group {
+        name: &'static str,
+        summary: &'static str,
+        children: &'static [CommandNode],
+    },
+    Leaf {
+        name: &'static str,
+        summary: &'static str,
+        effect: CommandEffect,
+    },
 }
 
-/// The palette-visible command registry (theme + layout). `expand`/`quit` are
-/// recognized as slash commands but are not palette rows.
-pub const COMMAND_REGISTRY: &[CommandSpec] = &[
-    CommandSpec {
-        name: "theme kanagawa-wave",
-        summary: "Kanagawa Wave",
-        effect: CommandEffect::SetTheme("kanagawa-wave"),
-    },
-    CommandSpec {
-        name: "theme kanagawa-lotus",
-        summary: "Kanagawa Lotus",
-        effect: CommandEffect::SetTheme("kanagawa-lotus"),
-    },
-    CommandSpec {
-        name: "theme catppuccin-mocha",
-        summary: "Catppuccin Mocha",
-        effect: CommandEffect::SetTheme("catppuccin-mocha"),
-    },
-    CommandSpec {
-        name: "theme catppuccin-latte",
-        summary: "Catppuccin Latte",
-        effect: CommandEffect::SetTheme("catppuccin-latte"),
-    },
-    CommandSpec {
-        name: "theme tokyo-night",
-        summary: "Tokyo Night",
-        effect: CommandEffect::SetTheme("tokyo-night"),
-    },
-    CommandSpec {
-        name: "theme nord",
-        summary: "Nord",
-        effect: CommandEffect::SetTheme("nord"),
-    },
-    CommandSpec {
-        name: "theme gruvbox-dark",
-        summary: "Gruvbox Dark",
-        effect: CommandEffect::SetTheme("gruvbox-dark"),
-    },
-    CommandSpec {
-        name: "theme rose-pine",
-        summary: "Rosé Pine",
-        effect: CommandEffect::SetTheme("rose-pine"),
-    },
-    CommandSpec {
-        name: "theme solarized-dark",
-        summary: "Solarized Dark",
-        effect: CommandEffect::SetTheme("solarized-dark"),
-    },
-    CommandSpec {
-        name: "theme one-dark",
-        summary: "One Dark",
-        effect: CommandEffect::SetTheme("one-dark"),
-    },
-    CommandSpec {
-        name: "theme dracula",
-        summary: "Dracula",
-        effect: CommandEffect::SetTheme("dracula"),
-    },
-    CommandSpec {
-        name: "theme everforest",
-        summary: "Everforest",
-        effect: CommandEffect::SetTheme("everforest"),
-    },
-    CommandSpec {
-        name: "theme ayu-mirage",
-        summary: "Ayu Mirage",
-        effect: CommandEffect::SetTheme("ayu-mirage"),
-    },
-    CommandSpec {
-        name: "layout zen",
-        summary: "distraction-free mode",
-        effect: CommandEffect::SetLayout(UiLayout::Zen),
-    },
-    CommandSpec {
-        name: "layout transcript",
-        summary: "full terminal chrome",
-        effect: CommandEffect::SetLayout(UiLayout::Transcript),
-    },
+impl CommandNode {
+    pub const fn group(
+        name: &'static str,
+        summary: &'static str,
+        children: &'static [CommandNode],
+    ) -> Self {
+        Self::Group {
+            name,
+            summary,
+            children,
+        }
+    }
+
+    pub const fn leaf(name: &'static str, summary: &'static str, effect: CommandEffect) -> Self {
+        Self::Leaf {
+            name,
+            summary,
+            effect,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Group { name, .. } | Self::Leaf { name, .. } => name,
+        }
+    }
+
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Group { summary, .. } | Self::Leaf { summary, .. } => summary,
+        }
+    }
+
+    pub const fn children(self) -> &'static [CommandNode] {
+        match self {
+            Self::Group { children, .. } => children,
+            Self::Leaf { .. } => &[],
+        }
+    }
+
+    pub const fn is_group(self) -> bool {
+        matches!(self, Self::Group { .. })
+    }
+
+    pub const fn effect(self) -> Option<CommandEffect> {
+        match self {
+            Self::Leaf { effect, .. } => Some(effect),
+            Self::Group { .. } => None,
+        }
+    }
+}
+
+/// The single source of truth for palette entries and canonical raw commands.
+pub static COMMAND_TREE: &[CommandNode] = &[
+    CommandNode::group(
+        "theme",
+        "choose a theme",
+        &[
+            CommandNode::leaf(
+                "kanagawa-wave",
+                "Kanagawa Wave",
+                CommandEffect::SetTheme("kanagawa-wave"),
+            ),
+            CommandNode::leaf(
+                "kanagawa-lotus",
+                "Kanagawa Lotus",
+                CommandEffect::SetTheme("kanagawa-lotus"),
+            ),
+            CommandNode::leaf(
+                "catppuccin-mocha",
+                "Catppuccin Mocha",
+                CommandEffect::SetTheme("catppuccin-mocha"),
+            ),
+            CommandNode::leaf(
+                "catppuccin-latte",
+                "Catppuccin Latte",
+                CommandEffect::SetTheme("catppuccin-latte"),
+            ),
+            CommandNode::leaf(
+                "tokyo-night",
+                "Tokyo Night",
+                CommandEffect::SetTheme("tokyo-night"),
+            ),
+            CommandNode::leaf("nord", "Nord", CommandEffect::SetTheme("nord")),
+            CommandNode::leaf(
+                "gruvbox-dark",
+                "Gruvbox Dark",
+                CommandEffect::SetTheme("gruvbox-dark"),
+            ),
+            CommandNode::leaf(
+                "rose-pine",
+                "Rosé Pine",
+                CommandEffect::SetTheme("rose-pine"),
+            ),
+            CommandNode::leaf(
+                "solarized-dark",
+                "Solarized Dark",
+                CommandEffect::SetTheme("solarized-dark"),
+            ),
+            CommandNode::leaf("one-dark", "One Dark", CommandEffect::SetTheme("one-dark")),
+            CommandNode::leaf("dracula", "Dracula", CommandEffect::SetTheme("dracula")),
+            CommandNode::leaf(
+                "everforest",
+                "Everforest",
+                CommandEffect::SetTheme("everforest"),
+            ),
+            CommandNode::leaf(
+                "ayu-mirage",
+                "Ayu Mirage",
+                CommandEffect::SetTheme("ayu-mirage"),
+            ),
+        ],
+    ),
+    CommandNode::group(
+        "layout",
+        "choose a layout",
+        &[
+            CommandNode::leaf(
+                "zen",
+                "distraction-free mode",
+                CommandEffect::SetLayout(UiLayout::Zen),
+            ),
+            CommandNode::leaf(
+                "transcript",
+                "full terminal chrome",
+                CommandEffect::SetLayout(UiLayout::Transcript),
+            ),
+        ],
+    ),
+    CommandNode::leaf("expand", "expand tool output", CommandEffect::Expand(None)),
+    CommandNode::leaf("quit", "exit pluto", CommandEffect::Quit),
 ];
+
+pub fn node_at_path(path: &[&str]) -> Option<&'static CommandNode> {
+    let mut children = COMMAND_TREE;
+    let mut current = None;
+    for segment in path {
+        let node = children.iter().find(|node| node.name() == *segment)?;
+        current = Some(node);
+        children = node.children();
+    }
+    current
+}
+
+pub fn canonical_command(path: &[&str]) -> Option<CommandEffect> {
+    node_at_path(path).and_then(|node| node.effect())
+}
 
 /// The resolution of an Enter with the current screen: either a normal prompt
 /// submission, or a command to apply.
@@ -105,6 +178,7 @@ pub enum CommandResolution {
     Prompt,
     /// Apply `effect` and clear the input.
     Effect(CommandEffect),
+    OpenGroup,
 }
 
 /// Resolve what Enter should do, using identical logic for a palette selection
@@ -118,15 +192,20 @@ pub enum CommandResolution {
 /// 5. Anything else (including unknown `/...`, and non-`/` input) is `Prompt`.
 pub fn resolve_enter(screen: &Screen) -> CommandResolution {
     if let Some(command) = screen.palette_selected_command() {
-        return CommandResolution::Effect(command.effect);
+        if command.is_group() {
+            return CommandResolution::OpenGroup;
+        }
+        return CommandResolution::Effect(command.effect().expect("leaf has an effect"));
     }
     if !screen.input.trim_start().starts_with('/') {
         return CommandResolution::Prompt;
     }
     let trimmed = screen.input.trim();
     let name = trimmed.strip_prefix('/').map(str::trim);
-    if let Some(spec) = COMMAND_REGISTRY.iter().find(|spec| name == Some(spec.name)) {
-        return CommandResolution::Effect(spec.effect);
+    if let Some(parts) = name.map(|command| command.split_whitespace().collect::<Vec<_>>())
+        && let Some(effect) = canonical_command(&parts)
+    {
+        return CommandResolution::Effect(effect);
     }
     if matches!(name, Some("theme dark" | "theme light")) {
         return CommandResolution::Effect(CommandEffect::SetTheme(if name == Some("theme dark") {
@@ -152,7 +231,7 @@ pub fn resolve_enter(screen: &Screen) -> CommandResolution {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMMAND_REGISTRY, CommandEffect, CommandResolution, resolve_enter};
+    use super::{COMMAND_TREE, CommandEffect, CommandResolution, canonical_command, resolve_enter};
     use crate::ui::model::{Screen, UiLayout};
 
     fn fill(screen: &mut Screen, text: &str) {
@@ -162,13 +241,17 @@ mod tests {
     }
 
     #[test]
-    fn registry_is_exhaustive_for_palette() {
-        assert_eq!(COMMAND_REGISTRY.len(), 15);
-        assert!(
-            COMMAND_REGISTRY
-                .iter()
-                .all(|spec| spec.name.starts_with("theme") || spec.name.starts_with("layout"))
+    fn tree_contains_root_and_recursive_commands() {
+        assert_eq!(COMMAND_TREE.len(), 4);
+        assert_eq!(
+            canonical_command(&["theme", "kanagawa-wave"]),
+            Some(CommandEffect::SetTheme("kanagawa-wave"))
         );
+        assert_eq!(
+            canonical_command(&["layout", "transcript"]),
+            Some(CommandEffect::SetLayout(UiLayout::Transcript))
+        );
+        assert_eq!(canonical_command(&["theme"]), None);
     }
 
     #[test]

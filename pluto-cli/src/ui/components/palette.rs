@@ -1,11 +1,11 @@
-//! Slash-command palette region: the dropdown candidate rows plus the behavior
+//! Hierarchical slash-command palette region: dropdown rows plus the behavior
 //! that navigates and selects from it. Stateless view over
 //! `Screen::palette()`; all mutation goes through `Screen`'s palette methods.
 
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
-use crate::ui::command::CommandSpec;
+use crate::ui::command::CommandNode;
 use crate::ui::components::text::{split_at_width, styled, truncate_plain};
 use crate::ui::components::{Behavior, View, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
@@ -16,9 +16,8 @@ use crate::ui::view::Region;
 /// Renders the open slash-command palette, one candidate per row, or `[]` when
 /// the palette is closed. The selected row is reversed-video; its marker `▸ `
 /// and name are `theme.user`, the summary `theme.muted`. Zero matches renders a
-/// single muted "no matching command" row. Rows truncate (never wrap) to
-/// `width` — a dropdown row is one terminal line, wrapping would desync the
-/// selection from what's visible.
+/// single muted "no matching command" row. Every visible palette also ends in
+/// a non-selectable navigation footer.
 pub struct PaletteView;
 
 impl View for PaletteView {
@@ -33,23 +32,29 @@ fn render_palette(screen: &Screen, width: u16, theme: &Theme) -> Vec<RenderLine>
     let Some(palette) = screen.palette() else {
         return Vec::new();
     };
+    if palette.dismissed {
+        return Vec::new();
+    }
     let max_width = width as usize;
     let candidates = screen.palette_candidates();
 
     if candidates.is_empty() {
         let row = truncate_plain("  no matching command", max_width);
-        return vec![RenderLine {
-            region: Region::Palette,
-            spans: vec![styled(&row, theme.muted)],
-            cement_id: None,
-            attributes: Attributes::default(),
-        }];
+        return vec![
+            RenderLine {
+                region: Region::Palette,
+                spans: vec![styled(&row, theme.muted)],
+                cement_id: None,
+                attributes: Attributes::default(),
+            },
+            palette_footer(max_width, theme),
+        ];
     }
 
     // Widest candidate name, so summaries start at a common column.
     let name_width = candidates
         .iter()
-        .map(|command| UnicodeWidthStr::width(command.name))
+        .map(|command| UnicodeWidthStr::width(command.name()))
         .max()
         .unwrap_or(0);
 
@@ -65,7 +70,21 @@ fn render_palette(screen: &Screen, width: u16, theme: &Theme) -> Vec<RenderLine>
                 theme,
             )
         })
+        .chain(std::iter::once(palette_footer(max_width, theme)))
         .collect()
+}
+
+fn palette_footer(width: usize, theme: &Theme) -> RenderLine {
+    let text = truncate_plain(
+        "↑↓ move  →/Enter open  ← back  Tab complete  Esc close",
+        width,
+    );
+    RenderLine {
+        region: Region::Palette,
+        spans: vec![styled(&text, theme.muted)],
+        cement_id: None,
+        attributes: Attributes::default(),
+    }
 }
 
 /// Render one palette candidate row. Colors the marker+name `theme.user` and
@@ -75,17 +94,17 @@ fn render_palette(screen: &Screen, width: u16, theme: &Theme) -> Vec<RenderLine>
 /// encoder), not per-span attributes.
 fn palette_row(
     selected: bool,
-    command: &CommandSpec,
+    command: &CommandNode,
     name_width: usize,
     width: usize,
     theme: &Theme,
 ) -> RenderLine {
     let marker = if selected { "▸ " } else { "  " };
-    let name = format!("{}{:<name_width$}", marker, command.name);
+    let name = format!("{}{:<name_width$}", marker, command.name());
     let name_segment = format!("{name}  ");
     let name_seg_width = UnicodeWidthStr::width(name_segment.as_str());
 
-    let plain = format!("{name_segment}{}", command.summary);
+    let plain = format!("{name_segment}{}", command.summary());
     let truncated = truncate_plain(&plain, width);
 
     let spans = if UnicodeWidthStr::width(truncated.as_str()) <= name_seg_width {
@@ -116,8 +135,8 @@ fn palette_row(
     }
 }
 
-/// Navigates and selects within the palette. Navigation (`Up`/`Down`/`Esc`),
-/// and `Tab` completes the selected candidate into the input and dismisses.
+/// Navigates and selects within the hierarchical palette. Enter/Right opens a
+/// group; Left returns to the root; Tab completes leaves only.
 pub struct PaletteBehavior;
 
 impl Behavior for PaletteBehavior {
@@ -135,9 +154,24 @@ impl Behavior for PaletteBehavior {
                 screen.palette_dismiss();
                 Vec::new()
             }
+            Key::Left => {
+                screen.palette_left();
+                Vec::new()
+            }
+            Key::Right => {
+                screen.palette_enter();
+                Vec::new()
+            }
             Key::Tab => {
-                if let Some(command) = screen.palette_selected_command() {
-                    screen.set_input(format!("/{} ", command.name));
+                if let Some(command) = screen.palette_selected_command()
+                    && !command.is_group()
+                {
+                    let prefix = screen
+                        .palette()
+                        .and_then(|palette| palette.path.first().copied())
+                        .map(|group| format!("{group} "))
+                        .unwrap_or_default();
+                    screen.set_input(format!("/{prefix}{} ", command.name()));
                     screen.palette_dismiss();
                 }
                 Vec::new()

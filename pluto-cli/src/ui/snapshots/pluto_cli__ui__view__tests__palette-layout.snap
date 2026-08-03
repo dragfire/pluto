@@ -1,0 +1,14 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+▸ zen         distr…
+  transcript  full …
+↑↓ move  →/Enter op…
+
+╭──────────────────╮
+│ › /layout        │
+╰──────────────────╯
+[build] transcript  
+ctx 0/200000  in 0  
+out 0

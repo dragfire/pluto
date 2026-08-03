@@ -106,6 +106,10 @@ impl Behavior for InputBehavior {
 /// effect as a pure transition, returning the effects to perform.
 fn reduce_enter(screen: &mut Screen) -> Vec<UiEffect> {
     match command::resolve_enter(screen) {
+        CommandResolution::OpenGroup => {
+            screen.palette_enter();
+            Vec::new()
+        }
         CommandResolution::Prompt => match screen.submit_input() {
             Some(input) => vec![UiEffect::SubmitPrompt(input)],
             None => Vec::new(),

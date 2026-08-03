@@ -2,21 +2,11 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
-[7m[38;2;126;156;216m▸ theme kanagawa-wave     [39m[38;2;114;113;105mKanagawa Wave[39m[0m
-[38;2;126;156;216m  theme kanagawa-lotus    [39m[38;2;114;113;105mKanagawa Lotus[39m
-[38;2;126;156;216m  theme catppuccin-mocha  [39m[38;2;114;113;105mCatppuccin Mocha[39m
-[38;2;126;156;216m  theme catppuccin-latte  [39m[38;2;114;113;105mCatppuccin Latte[39m
-[38;2;126;156;216m  theme tokyo-night       [39m[38;2;114;113;105mTokyo Night[39m
-[38;2;126;156;216m  theme nord              [39m[38;2;114;113;105mNord[39m
-[38;2;126;156;216m  theme gruvbox-dark      [39m[38;2;114;113;105mGruvbox Dark[39m
-[38;2;126;156;216m  theme rose-pine         [39m[38;2;114;113;105mRosé Pine[39m
-[38;2;126;156;216m  theme solarized-dark    [39m[38;2;114;113;105mSolarized Dark[39m
-[38;2;126;156;216m  theme one-dark          [39m[38;2;114;113;105mOne Dark[39m
-[38;2;126;156;216m  theme dracula           [39m[38;2;114;113;105mDracula[39m
-[38;2;126;156;216m  theme everforest        [39m[38;2;114;113;105mEverforest[39m
-[38;2;126;156;216m  theme ayu-mirage        [39m[38;2;114;113;105mAyu Mirage[39m
-[38;2;126;156;216m  layout zen              [39m[38;2;114;113;105mdistraction-free mode[39m
-[38;2;126;156;216m  layout transcript       [39m[38;2;114;113;105mfull terminal chrome[39m
+[7m[38;2;126;156;216m▸ theme   [39m[38;2;114;113;105mchoose a theme[39m[0m
+[38;2;126;156;216m  layout  [39m[38;2;114;113;105mchoose a layout[39m
+[38;2;126;156;216m  expand  [39m[38;2;114;113;105mexpand tool output[39m
+[38;2;126;156;216m  quit    [39m[38;2;114;113;105mexit pluto[39m
+[38;2;114;113;105m↑↓ move  →/Enter open  ← back  Tab complete  Esc close[39m
 
 [38;2;126;156;216m╭──────────────────────────────────────────────────────────────────────────────╮[39m
 [38;2;126;156;216m│ › /                                                                          │[39m

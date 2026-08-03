@@ -2,19 +2,9 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
-▸ theme kanagawa-wave     Kanagawa Wave
-  theme kanagawa-lotus    Kanagawa Lotus
-  theme catppuccin-mocha  Catppuccin Mocha
-  theme catppuccin-latte  Catppuccin Latte
-  theme tokyo-night       Tokyo Night
-  theme nord              Nord
-  theme gruvbox-dark      Gruvbox Dark
-  theme rose-pine         Rosé Pine
-  theme solarized-dark    Solarized Dark
-  theme one-dark          One Dark
-  theme dracula           Dracula
-  theme everforest        Everforest
-  theme ayu-mirage        Ayu Mirage
-  layout zen              distraction-free mode
-  layout transcript       full terminal chrome
+▸ theme   choose a theme
+  layout  choose a layout
+  expand  expand tool output
+  quit    exit pluto
+↑↓ move  →/Enter open  ← back  Tab complete  Esc close
 › /

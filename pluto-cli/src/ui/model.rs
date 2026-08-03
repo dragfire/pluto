@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use crate::ui::command::CommandNode;
 use pluto_engine::agent::{AgentEvent, ToolStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,10 +153,14 @@ pub enum CommandEffect {
 }
 
 /// Cursor state for the open slash-command palette.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteState {
-    /// Index into the *current* filtered candidate list.
+    /// Path of group names from the root to the active submenu.
+    pub path: Vec<&'static str>,
+    /// Index into the current filtered candidate list.
     pub selected: usize,
+    /// True when Esc explicitly hid the palette for the current input.
+    pub dismissed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,23 +247,38 @@ impl Screen {
 
     /// Open palette state. Returns `None` when the palette is closed.
     pub fn palette(&self) -> Option<PaletteState> {
-        self.palette
+        self.palette.clone()
     }
 
-    /// The currently matching registry entries, or `[]` when the palette would
-    /// open but nothing matches (the renderer shows a "no matching command"
-    /// row). Palette is open iff `input` starts with `/`; the typed prefix is
-    /// `input[1..]` with leading whitespace trimmed, matched as a prefix of the
-    /// whole candidate name (`/theme d` matches `theme dark`).
-    pub fn palette_candidates(&self) -> Vec<&'static crate::ui::command::CommandSpec> {
-        if !self.input.starts_with('/') {
+    /// The currently matching entries at the active group path, or `[]` when
+    /// the palette is dismissed or nothing matches. The typed prefix is
+    /// matched against root names or submenu leaf slugs.
+    pub fn palette_candidates(&self) -> Vec<&'static CommandNode> {
+        let Some(palette) = self.palette.as_ref() else {
+            return Vec::new();
+        };
+        if palette.dismissed || !self.input.starts_with('/') {
             return Vec::new();
         }
-        let prefix = self.input[1..].trim_start();
-        crate::ui::command::COMMAND_REGISTRY
+        let nodes = crate::ui::command::node_at_path(&palette.path)
+            .map_or(crate::ui::command::COMMAND_TREE, |node| node.children())
             .iter()
-            .filter(|command| command.name.starts_with(prefix))
+            .collect::<Vec<_>>();
+        let prefix = self.palette_prefix();
+        nodes
+            .into_iter()
+            .filter(|command| command.name().starts_with(prefix))
             .collect()
+    }
+
+    fn palette_prefix(&self) -> &str {
+        let text = self.input.strip_prefix('/').unwrap_or_default();
+        if self.palette.as_ref().is_some_and(|p| !p.path.is_empty()) {
+            text.split_once(' ')
+                .map_or("", |(_, rest)| rest.trim_start())
+        } else {
+            text.trim_start()
+        }
     }
 
     /// Move the palette selection up (wrap-around). No-op when closed.
@@ -289,14 +309,51 @@ impl Screen {
 
     /// Close the palette. No-op when already closed.
     pub fn palette_dismiss(&mut self) {
-        self.palette = None;
+        if let Some(palette) = self.palette.as_mut() {
+            palette.dismissed = true;
+        }
     }
 
     /// The currently selected command, if the palette is open and the selection
     /// indexes a candidate.
-    pub fn palette_selected_command(&self) -> Option<&'static crate::ui::command::CommandSpec> {
-        let palette = self.palette?;
+    pub fn palette_selected_command(&self) -> Option<&'static CommandNode> {
+        let palette = self.palette.as_ref()?;
         self.palette_candidates().get(palette.selected).copied()
+    }
+
+    pub fn palette_selected_group(&self) -> Option<&'static CommandNode> {
+        let command = self.palette_selected_command()?;
+        command.is_group().then_some(command)
+    }
+
+    pub fn palette_enter(&mut self) -> bool {
+        let Some(command) = self.palette_selected_command() else {
+            return false;
+        };
+        if !command.is_group() {
+            return false;
+        }
+        self.input = format!("/{name} ", name = command.name());
+        self.palette = Some(PaletteState {
+            path: vec![command.name()],
+            selected: 0,
+            dismissed: false,
+        });
+        true
+    }
+
+    pub fn palette_left(&mut self) -> bool {
+        let Some(palette) = self.palette.as_mut() else {
+            return false;
+        };
+        if palette.path.is_empty() {
+            return false;
+        }
+        palette.path.clear();
+        palette.selected = 0;
+        palette.dismissed = false;
+        self.input = "/".to_string();
+        true
     }
 
     /// Apply a command effect the screen owns (`SetLayout`). `SetTheme`, expand,
@@ -320,10 +377,32 @@ impl Screen {
             self.palette = None;
             return;
         }
+        if let Some(palette) = self.palette.as_mut()
+            && palette.dismissed
+        {
+            palette.dismissed = false;
+        }
+        let desired_path = if self.input.starts_with("/theme ") {
+            vec!["theme"]
+        } else if self.input.starts_with("/layout ") {
+            vec!["layout"]
+        } else {
+            Vec::new()
+        };
+        if let Some(palette) = self.palette.as_mut()
+            && palette.path != desired_path
+        {
+            palette.path = desired_path.clone();
+            palette.selected = 0;
+        }
         let count = self.palette_candidates().len();
         let should_open = self.palette.is_none();
         if should_open {
-            self.palette = Some(PaletteState { selected: 0 });
+            self.palette = Some(PaletteState {
+                path: desired_path,
+                selected: 0,
+                dismissed: false,
+            });
             return;
         }
         let palette = self.palette.as_mut().expect("palette opened above");
@@ -561,7 +640,6 @@ mod tests {
     use super::{
         CementedItem, CommandEffect, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout,
     };
-    use crate::ui::command::COMMAND_REGISTRY;
     use pluto_engine::agent::{AgentEvent, ToolStatus};
 
     #[test]
@@ -690,8 +768,8 @@ mod tests {
         assert_eq!(screen.palette(), None);
         screen.push_char('/');
         assert!(screen.palette().is_some());
-        // Bare `/` lists every registry command (discoverability).
-        assert_eq!(screen.palette_candidates().len(), COMMAND_REGISTRY.len());
+        // Bare `/` lists top-level groups and standalone commands.
+        assert_eq!(screen.palette_candidates().len(), 4);
         screen.pop_char();
         assert_eq!(screen.palette(), None);
     }
@@ -703,9 +781,42 @@ mod tests {
         let candidates: Vec<&str> = screen
             .palette_candidates()
             .iter()
-            .map(|command| command.name)
+            .map(|command| command.name())
             .collect();
-        assert_eq!(candidates, vec!["theme dracula"]);
+        assert_eq!(candidates, vec!["dracula"]);
+    }
+
+    #[test]
+    fn palette_enters_and_leaves_groups() {
+        let mut screen = Screen::new();
+        screen.push_char('/');
+        assert_eq!(
+            screen
+                .palette_candidates()
+                .iter()
+                .map(|c| c.name())
+                .collect::<Vec<_>>(),
+            vec!["theme", "layout", "expand", "quit"]
+        );
+        assert!(screen.palette_enter());
+        assert_eq!(screen.input_chars(), "/theme ");
+        assert_eq!(screen.palette().unwrap().path, vec!["theme"]);
+        assert_eq!(screen.palette_candidates().len(), 13);
+        assert!(screen.palette_left());
+        assert_eq!(screen.input_chars(), "/");
+        assert!(screen.palette().unwrap().path.is_empty());
+    }
+
+    #[test]
+    fn palette_dismissal_preserves_input_and_reopens_on_mutation() {
+        let mut screen = Screen::new();
+        push_all(&mut screen, "/theme ");
+        screen.palette_dismiss();
+        assert_eq!(screen.input_chars(), "/theme ");
+        assert_eq!(screen.palette_candidates().len(), 0);
+        screen.push_char('d');
+        assert_eq!(screen.palette_candidates().len(), 1);
+        assert_eq!(screen.palette().unwrap().path, vec!["theme"]);
     }
 
     #[test]
@@ -757,7 +868,7 @@ mod tests {
         screen.push_char('/');
         assert!(screen.palette().is_some());
         screen.palette_dismiss();
-        assert_eq!(screen.palette(), None);
+        assert!(screen.palette().is_some_and(|palette| palette.dismissed));
     }
 
     #[test]
