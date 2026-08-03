@@ -23,7 +23,7 @@ use crate::ui::backend::{Backend, ClearMode, TerminalCommand};
 use crate::ui::frame::{EmissionState, FrameCompiler, plan_scrollback};
 use crate::ui::geometry::Size;
 use crate::ui::model::Screen;
-use crate::ui::render::{Region, RenderFrame, RenderLine};
+use crate::ui::render::{Region, RenderFrame, RenderLine, encode_line};
 use crate::ui::term::VirtualTerminal;
 
 /// Renders a compiled frame onto any `Backend` through the new pipeline. This
@@ -65,6 +65,31 @@ impl<B: Backend> NewDriver<B> {
 
         self.backend.command(TerminalCommand::HideCursor)?;
 
+        let prev_live = live_lines(prev);
+        let next_live = live_lines(frame);
+        let surgical = plan.append.is_empty()
+            && prev_live.len() == next_live.len()
+            && next_live.len() <= frame.viewport.height as usize
+            && prev.cursor.is_some()
+            && frame.cursor.is_some();
+
+        if surgical {
+            self.render_surgical(frame, prev, prev_live, next_live)?;
+        } else {
+            self.render_full(frame, prev, &plan)?;
+        }
+
+        self.backend.command(TerminalCommand::ShowCursor)?;
+        self.backend.flush()?;
+        Ok(())
+    }
+
+    fn render_full(
+        &mut self,
+        frame: &RenderFrame,
+        prev: &RenderFrame,
+        plan: &crate::ui::render::ScrollbackPlan,
+    ) -> Result<(), B::Error> {
         // 1. Rewind to the top of the live body (distance derived from `prev`'s
         //    caret, mirroring legacy repaint_full).
         let prev_live = live_count(prev);
@@ -74,11 +99,11 @@ impl<B: Backend> NewDriver<B> {
                 .saturating_sub(c.rows_up as usize),
             None => prev_live.saturating_sub(1),
         };
+        self.backend.command(TerminalCommand::MoveToColumn(0))?;
         if rewind > 0 {
             self.backend
                 .command(TerminalCommand::MoveUp(rewind as u16))?;
         }
-        self.backend.command(TerminalCommand::MoveToColumn(0))?;
         self.backend
             .command(TerminalCommand::Clear(ClearMode::FromCursorDown))?;
 
@@ -93,7 +118,56 @@ impl<B: Backend> NewDriver<B> {
             self.backend.write(line)?;
         }
 
-        // 3. Park at the caret, then show.
+        self.park(frame)?;
+        Ok(())
+    }
+
+    fn render_surgical(
+        &mut self,
+        frame: &RenderFrame,
+        prev: &RenderFrame,
+        prev_live: &[RenderLine],
+        next_live: &[RenderLine],
+    ) -> Result<(), B::Error> {
+        let first_changed = prev_live
+            .iter()
+            .zip(next_live)
+            .position(|(left, right)| encode_line(left) != encode_line(right))
+            .unwrap_or(next_live.len());
+        let rewind = prev
+            .cursor
+            .map(|cursor| {
+                prev_live
+                    .len()
+                    .saturating_sub(1)
+                    .saturating_sub(cursor.rows_up as usize)
+            })
+            .unwrap_or(0);
+        if rewind > 0 {
+            self.backend
+                .command(TerminalCommand::MoveUp(rewind as u16))?;
+        }
+        self.backend.command(TerminalCommand::MoveToColumn(0))?;
+
+        let advance_to_first = first_changed.min(next_live.len().saturating_sub(1));
+        for _ in 0..advance_to_first {
+            self.backend.command(TerminalCommand::NewLine)?;
+        }
+        for (index, line) in next_live.iter().enumerate().skip(first_changed) {
+            if prev_live.get(index) != Some(line) {
+                self.backend
+                    .command(TerminalCommand::Clear(ClearMode::CurrentLine))?;
+                self.backend.write(line)?;
+            }
+            if index + 1 < next_live.len() {
+                self.backend.command(TerminalCommand::NewLine)?;
+            }
+        }
+        self.park(frame)?;
+        Ok(())
+    }
+
+    fn park(&mut self, frame: &RenderFrame) -> Result<(), B::Error> {
         if let Some(c) = frame.cursor {
             if c.rows_up > 0 {
                 self.backend.command(TerminalCommand::MoveUp(c.rows_up))?;
@@ -101,12 +175,19 @@ impl<B: Backend> NewDriver<B> {
             self.backend
                 .command(TerminalCommand::MoveToColumn(c.column))?;
         }
-        self.backend.command(TerminalCommand::ShowCursor)?;
-        // 4. Commit buffered output (no-op for in-memory backends; real
-        //    terminals get their bytes pushed at the frame boundary).
-        self.backend.flush()?;
         Ok(())
     }
+}
+
+fn live_lines(frame: &RenderFrame) -> &[RenderLine] {
+    let first_live = frame
+        .lines
+        .iter()
+        .position(|line| line.region != Region::Cement)
+        .unwrap_or(frame.lines.len());
+    let live = &frame.lines[first_live..];
+    debug_assert!(live.iter().all(|line| line.region != Region::Cement));
+    live
 }
 
 /// Count of non-cemented (live) lines in a frame.
@@ -340,6 +421,7 @@ mod tests {
                 RenderLine::new(Region::Live, "gamma"),
             ],
             cursor: None,
+            viewport: crate::ui::geometry::Size::new(80, 24),
         };
         let mut driver = NewDriver::new(TestBackend::new());
         driver.render(&frame, &RenderFrame::default()).unwrap();

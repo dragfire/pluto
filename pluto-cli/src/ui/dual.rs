@@ -49,7 +49,7 @@ fn assert_equivalent(screens: &[Screen], size: Size, theme: Theme) {
     // Legacy oracle terminal A.
     let mut a = VirtualTerminal::new(size.width, size.height);
     let mut prev_a = LegacyFrame::default();
-    let mut cement_a = 0u64;
+    let mut cement_a = crate::ui::frame::EmissionState::default();
 
     // New pipeline terminal B.
     let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
@@ -245,7 +245,7 @@ mod tests {
         let sizes = [Size::new(30, 8), Size::new(60, 12), Size::new(20, 5)];
 
         let mut a = super::VirtualTerminal::new(sizes[0].width, sizes[0].height);
-        let mut cement_a = 0u64;
+        let mut cement_a = crate::ui::frame::EmissionState::default();
 
         let mut driver =
             super::NewDriver::new(super::VirtualTerminal::new(sizes[0].width, sizes[0].height));
@@ -334,7 +334,7 @@ mod tests {
             // reset to force a full redraw across a resize).
             let mut a = VirtualTerminal::new(widths[0], heights[0]);
             let mut prev_a = LegacyFrame::default();
-            let mut cement_a = 0u64;
+            let mut cement_a = crate::ui::frame::EmissionState::default();
             let mut driver = super::NewDriver::new(VirtualTerminal::new(
                 widths[0],
                 heights[0],

@@ -13,7 +13,7 @@ pub struct Size {
 }
 
 impl Size {
-    pub fn new(width: u16, height: u16) -> Self {
+    pub const fn new(width: u16, height: u16) -> Self {
         Self { width, height }
     }
 }

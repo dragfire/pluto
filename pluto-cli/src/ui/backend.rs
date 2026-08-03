@@ -112,6 +112,12 @@ impl CrosstermBackend<std::io::Stdout> {
     }
 }
 
+impl Default for CrosstermBackend<std::io::Stdout> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<W: Write> CrosstermBackend<W> {
     /// Backend over an explicit writer (tests, pipes).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -236,6 +242,7 @@ mod encoder_tests {
                 RenderLine::new(Region::Live, "gamma"),
             ],
             cursor: None,
+            viewport: crate::ui::geometry::Size::new(40, 3),
         };
         driver.render(&frame, &RenderFrame::default()).unwrap();
 
@@ -270,6 +277,7 @@ mod encoder_tests {
                 .map(|text| RenderLine::new(Region::Live, text))
                 .collect(),
             cursor: None,
+            viewport: crate::ui::geometry::Size::new(40, 3),
         };
         driver.render(&frame, &RenderFrame::default()).unwrap();
 
@@ -294,7 +302,7 @@ pub mod test {
     use crate::ui::render::{RenderLine, encode_line};
 
     /// Records the exact lines + display widths it received.
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     pub struct TestBackend {
         pub lines: Vec<RenderLine>,
         pub commands: Vec<TerminalCommand>,
@@ -302,10 +310,7 @@ pub mod test {
 
     impl TestBackend {
         pub fn new() -> Self {
-            Self {
-                lines: Vec::new(),
-                commands: Vec::new(),
-            }
+            Self::default()
         }
     }
 

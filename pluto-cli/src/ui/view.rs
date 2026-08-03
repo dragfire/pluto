@@ -75,7 +75,7 @@ pub fn layout(
 
     // Breathing room above the input box (chrome, so it never affects the
     // caret). Zen stays lean: no spacer, no box.
-    if screen.layout.shows_input_chrome() {
+    if screen.layout.shows_input_chrome() && !ctx.cement_live_separator {
         ctx.push_plain(Region::InputChrome, "", None);
     }
     InputView.render(&mut ctx);
@@ -229,6 +229,137 @@ mod tests {
         });
         let frame = layout(&screen, 40, 20, &MadSkin::default(), &Theme::dark());
         assert!(frame.lines.iter().any(|l| l.cement_id == Some(7)));
+    }
+
+    #[test]
+    fn cemented_blocks_have_one_owned_separator_between_them() {
+        let mut screen = Screen::new();
+        let contents = [
+            LiveContent::Echo("question".to_string()),
+            LiveContent::Reasoning("thought".to_string()),
+            LiveContent::Markdown("answer".to_string()),
+            tool_content(ToolStatus::Ok),
+            LiveContent::ToolExpanded {
+                name: "bash".to_string(),
+                args: "ls".to_string(),
+                output: "expanded".to_string(),
+            },
+            LiveContent::Error("failure".to_string()),
+        ];
+        for (index, content) in contents.into_iter().enumerate() {
+            screen.cemented.push(CementedItem {
+                id: index as u64 + 1,
+                content,
+            });
+        }
+
+        let frame = layout(&screen, 80, 40, &MadSkin::default(), &Theme::dark());
+        let cement: Vec<_> = frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Cement)
+            .collect();
+        let blank_ids: Vec<_> = cement
+            .iter()
+            .filter(|line| line.plain_text().is_empty())
+            .map(|line| line.cement_id)
+            .collect();
+
+        assert_eq!(blank_ids, vec![Some(1), Some(2), Some(3), Some(4), Some(5)]);
+        assert!(!cement.last().unwrap().plain_text().is_empty());
+    }
+
+    #[test]
+    fn wrapped_and_multiline_blocks_have_no_internal_spacers() {
+        let mut screen = Screen::new();
+        screen.cemented.push(CementedItem {
+            id: 1,
+            content: LiveContent::Markdown("one two three four five six".to_string()),
+        });
+        screen.cemented.push(CementedItem {
+            id: 2,
+            content: tool_content(ToolStatus::Ok),
+        });
+
+        let frame = layout(&screen, 10, 40, &MadSkin::default(), &Theme::dark());
+        let cement: Vec<_> = frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Cement)
+            .collect();
+        let blanks: Vec<_> = cement
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.plain_text().is_empty())
+            .collect();
+
+        assert_eq!(blanks.len(), 1);
+        assert_eq!(blanks[0].1.cement_id, Some(1));
+        assert!(blanks[0].0 > 0 && blanks[0].0 + 1 < cement.len());
+    }
+
+    #[test]
+    fn live_content_has_one_cement_owned_boundary_without_input_duplicate() {
+        let mut screen = Screen::new();
+        screen.cemented.push(CementedItem {
+            id: 7,
+            content: LiveContent::Echo("question".to_string()),
+        });
+        screen.live = LiveContent::Markdown("answer".to_string());
+
+        let frame = layout(&screen, 80, 40, &MadSkin::default(), &Theme::dark());
+        let boundary = frame
+            .lines
+            .windows(2)
+            .find(|rows| rows[1].region == Region::Live)
+            .expect("live content should follow a boundary");
+        assert_eq!(boundary[0].region, Region::Cement);
+        assert_eq!(boundary[0].cement_id, Some(7));
+        assert!(boundary[0].plain_text().is_empty());
+        assert!(
+            !frame
+                .lines
+                .iter()
+                .any(|line| line.region == Region::InputChrome && line.plain_text().is_empty())
+        );
+    }
+
+    #[test]
+    fn empty_transcript_preserves_input_spacer() {
+        let frame = layout(&Screen::new(), 80, 40, &MadSkin::default(), &Theme::dark());
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.region == Region::InputChrome && line.plain_text().is_empty())
+        );
+    }
+
+    #[test]
+    fn hidden_zen_reasoning_does_not_create_a_spacer() {
+        let mut screen = Screen::new();
+        screen.layout = UiLayout::Zen;
+        screen.cemented.push(CementedItem {
+            id: 1,
+            content: LiveContent::Echo("question".to_string()),
+        });
+        screen.cemented.push(CementedItem {
+            id: 2,
+            content: LiveContent::Reasoning("hidden".to_string()),
+        });
+        screen.cemented.push(CementedItem {
+            id: 3,
+            content: LiveContent::Markdown("answer".to_string()),
+        });
+
+        let frame = layout(&screen, 80, 40, &MadSkin::default(), &Theme::dark());
+        let blank_ids: Vec<_> = frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Cement && line.plain_text().is_empty())
+            .map(|line| line.cement_id)
+            .collect();
+        assert_eq!(blank_ids, vec![Some(1)]);
     }
 
     #[test]
@@ -664,7 +795,7 @@ mod tests {
 
         let mut record = |screen: &Screen, prev: &mut v::Frame, label: &str| {
             let next = layout(screen, w, h, &skin, &theme);
-            let (ops, _) = repaint(prev, &next, 0, 40);
+            let (ops, _) = repaint(prev, &next, Default::default(), 40);
             recorded.push(format!("--- {label} ---\n{ops:?}"));
             *prev = next;
         };

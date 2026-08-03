@@ -1,10 +1,3 @@
-pub(crate) mod app;
-pub(crate) mod config;
-pub(crate) mod control;
-pub(crate) mod mock;
-pub(crate) mod theme;
-pub(crate) mod ui;
-
 use futures::StreamExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -26,21 +19,22 @@ use pluto_engine::tools::{self, ExecutionContext};
 
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+use pluto_cli::{app, control, mock, ui};
 
-use crate::config::CliConfig;
-use crate::theme::Theme;
-use crate::ui::Renderer;
-use crate::ui::backend::CrosstermBackend;
-use crate::ui::contract::{
+use pluto_cli::config::CliConfig;
+use pluto_cli::theme::Theme;
+use pluto_cli::ui::Renderer;
+use pluto_cli::ui::backend::CrosstermBackend;
+use pluto_cli::ui::contract::{
     Key, PromptDispatch, Reducer, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
 };
-use crate::ui::frame::FrameCompiler;
-use crate::ui::geometry::Size;
-use crate::ui::model::Screen;
-use crate::ui::render::RenderFrame;
-use crate::ui::shadow::ShadowController;
-use crate::ui::state::UiState;
-use crate::ui::term::{StdoutSink, TeeSink, VirtualTerminal};
+use pluto_cli::ui::frame::FrameCompiler;
+use pluto_cli::ui::geometry::Size;
+use pluto_cli::ui::model::Screen;
+use pluto_cli::ui::render::RenderFrame;
+use pluto_cli::ui::shadow::ShadowController;
+use pluto_cli::ui::state::UiState;
+use pluto_cli::ui::term::{StdoutSink, TeeSink, VirtualTerminal};
 
 /// Write the current screen mode/layout and theme back to pluto.toml
 /// (best-effort: persistence failures are logged, not fatal — the toggle still
@@ -150,7 +144,7 @@ impl ActiveRenderer {
     fn render(&mut self, state: &mut UiState, width: u16, height: u16) -> Result<()> {
         let frame = match self {
             ActiveRenderer::New(renderer) => {
-                state.render_frame(
+                let normalized = state.render_frame(
                     renderer.compiler.skin(),
                     renderer.compiler.theme(),
                     width,
@@ -158,7 +152,7 @@ impl ActiveRenderer {
                 );
                 let frame = renderer
                     .compiler
-                    .compile(state.screen(), Size::new(width, height));
+                    .compile_layout(normalized, Size::new(width, height));
                 renderer.driver.render(&frame, &renderer.previous)?;
                 renderer.previous = frame;
                 return Ok(());
@@ -267,18 +261,6 @@ fn translate_key(key: crossterm::event::KeyEvent) -> Key {
     }
 }
 
-impl From<control::UiCommand> for ui::contract::UiCommand {
-    fn from(command: control::UiCommand) -> Self {
-        match command {
-            control::UiCommand::Prompt { text, dispatch } => {
-                ui::contract::UiCommand::Prompt { text, dispatch }
-            }
-            control::UiCommand::Cancel => ui::contract::UiCommand::Cancel,
-            control::UiCommand::Quit => ui::contract::UiCommand::Quit,
-        }
-    }
-}
-
 enum UiMsg {
     Agent(AgentEvent),
     Command(control::UiCommand),
@@ -342,6 +324,10 @@ async fn _add_repomap(db: Arc<dyn HistoryStore>, session_id: &str) -> Result<()>
 async fn main() -> Result<()> {
     dotenv().ok();
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.iter().any(|arg| arg == "--profile-renderers") {
+        ui::profile::run_renderer_comparison()?;
+        return Ok(());
+    }
     let enable_console = args.iter().any(|arg| arg == "--verbose");
     // `--mock`: skip providers and the on-disk DB, and drive the UI from a
     // scripted mock engine (see mock.rs) instead of the real FSM run_loop.

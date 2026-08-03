@@ -175,6 +175,9 @@ pub struct ScrollbackPlan {
 pub struct RenderFrame {
     pub lines: Vec<RenderLine>,
     pub cursor: Option<CursorTarget>,
+    /// Viewport used to compile this frame. Emission needs the height to decide
+    /// whether an in-place redraw is safe without querying the backend.
+    pub viewport: geometry::Size,
 }
 
 /// Strip ANSI SGR/CSI sequences from `text`, leaving plain display text.

@@ -74,20 +74,33 @@ impl FrameCompiler {
     /// there is no longer a diverging ANSI-strip in the compile step.
     pub fn compile(&self, screen: &Screen, size: Size) -> RenderFrame {
         let frame = view::layout(screen, size.width, size.height, &self.skin, &self.theme);
+        self.compile_layout(frame, size)
+    }
+
+    /// Convert an already-normalized layout into the new pipeline's frame.
+    /// This is the production hot path: normalization performs layout once,
+    /// and compilation only changes representation.
+    pub fn compile_layout(&self, frame: view::Frame, size: Size) -> RenderFrame {
         let lines = frame.lines;
         let cursor = frame.caret.map(|caret| CursorTarget {
             rows_up: caret.rows_up,
             column: caret.col,
         });
-        RenderFrame { lines, cursor }
+        RenderFrame {
+            lines,
+            cursor,
+            viewport: size,
+        }
     }
 }
 
 /// Watermark tracking which cement rows have been emitted into scrollback.
-/// Monotonic: `emitted_cement` only ever advances.
+/// The row count is required because layout may append a separator to the
+/// current cement id after that block's content rows were already emitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EmissionState {
     pub emitted_cement: u64,
+    pub emitted_rows: usize,
 }
 
 /// Splits a compiled frame into rows that are appended once into scrollback
@@ -95,23 +108,36 @@ pub struct EmissionState {
 /// watermark; never inspects frame <-> frame diffs.
 pub fn plan_scrollback(frame: &RenderFrame, state: &mut EmissionState) -> ScrollbackPlan {
     let mut plan = ScrollbackPlan::default();
-    let mut new_max = state.emitted_cement;
+    let mut current_id = None;
+    let mut row_within_id = 0usize;
+    let mut final_state = *state;
     for line in &frame.lines {
         match line.region {
             crate::ui::render::Region::Cement => {
                 let id = line.cement_id.unwrap_or(0);
-                new_max = new_max.max(id);
-                // Only unwritten cement appends; already-emitted rows were
-                // printed once into scrollback during an earlier frame and must
-                // not re-append (mirrors legacy `repaint_full`'s skip-if-emitted).
-                if id > state.emitted_cement {
+                if current_id != Some(id) {
+                    current_id = Some(id);
+                    row_within_id = 0;
+                }
+                if id > state.emitted_cement
+                    || (id == state.emitted_cement && row_within_id >= state.emitted_rows)
+                {
                     plan.append.push(line.clone());
+                }
+                row_within_id += 1;
+                if id > final_state.emitted_cement {
+                    final_state = EmissionState {
+                        emitted_cement: id,
+                        emitted_rows: row_within_id,
+                    };
+                } else if id == final_state.emitted_cement {
+                    final_state.emitted_rows = final_state.emitted_rows.max(row_within_id);
                 }
             }
             _ => plan.live_tail.push(line.clone()),
         }
     }
-    state.emitted_cement = new_max;
+    *state = final_state;
     plan
 }
 
@@ -205,6 +231,48 @@ mod tests {
             "already-emitted cement must not re-append"
         );
         assert_ne!(plan2.live_tail.len(), 0);
+    }
+
+    #[test]
+    fn planner_emits_separator_added_to_the_latest_cement_id_once() {
+        let mut state = EmissionState::default();
+        let mut screen = Screen::new();
+        screen.cemented.push(CementedItem {
+            id: 1,
+            content: LiveContent::Markdown("answer".to_string()),
+        });
+
+        let first = compiler().compile(&screen, Size::new(80, 24));
+        let plan1 = plan_scrollback(&first, &mut state);
+        assert_eq!(
+            plan1
+                .append
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>(),
+            vec!["answer"]
+        );
+
+        screen.cemented.push(CementedItem {
+            id: 2,
+            content: LiveContent::Echo("next prompt".to_string()),
+        });
+        let second = compiler().compile(&screen, Size::new(80, 24));
+        let plan2 = plan_scrollback(&second, &mut state);
+        assert_eq!(
+            plan2
+                .append
+                .iter()
+                .map(|line| (line.cement_id, line.plain_text()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some(1), String::new()),
+                (Some(2), "› next prompt".to_string())
+            ]
+        );
+
+        let plan3 = plan_scrollback(&second, &mut state);
+        assert!(plan3.append.is_empty());
     }
 
     #[test]

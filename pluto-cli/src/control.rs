@@ -9,7 +9,7 @@ use crate::ui::contract::PromptDispatch;
 
 /// An intent a driver sends into the UI loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum UiCommand {
+pub enum UiCommand {
     /// Submit a prompt. `dispatch` declares whether the driver already sent it
     /// to the agent runner (mock engines pre-submit) or delegates submission to
     /// the UI effect executor.
@@ -19,4 +19,14 @@ pub(crate) enum UiCommand {
     },
     Cancel,
     Quit,
+}
+
+impl From<UiCommand> for crate::ui::contract::UiCommand {
+    fn from(command: UiCommand) -> Self {
+        match command {
+            UiCommand::Prompt { text, dispatch } => Self::Prompt { text, dispatch },
+            UiCommand::Cancel => Self::Cancel,
+            UiCommand::Quit => Self::Quit,
+        }
+    }
 }

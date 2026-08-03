@@ -127,24 +127,21 @@ impl TermSink for TeeSink {
 /// caret) — the determinism comes from the single source of truth plus the
 /// invariant property tests, not from trying to avoid the round-trip.
 ///
-/// Cemented rows are emitted once (their `cement_id` > `emitted_cement`) and
-/// scroll naturally into the terminal's scrollback. The live (non-Cement)
-/// tail is redrawn every frame, so the transcript scrolls like Claude/Codex
-/// while the prompt stays pinned at the bottom. Returns the new `emitted_cement`
-/// watermark.
+/// Cemented rows are emitted once using an `(id, row count)` watermark and
+/// scroll naturally into the terminal's scrollback. The row count permits a
+/// separator to be appended to the latest id after its content was emitted.
+/// The live (non-Cement) tail is redrawn every frame, so the transcript scrolls
+/// like Claude/Codex while the prompt stays pinned at the bottom.
 pub fn repaint(
     prev: &Frame,
     next: &Frame,
-    emitted_cement: u64,
+    emission: crate::ui::frame::EmissionState,
     terminal_height: u16,
-) -> (Vec<TermOp>, u64) {
-    use crate::ui::view::Region;
+) -> (Vec<TermOp>, crate::ui::frame::EmissionState) {
     let mut ops = vec![TermOp::HideCursor];
 
-    let has_new_cement = next
-        .lines
-        .iter()
-        .any(|line| line.region == Region::Cement && line.cement_id.unwrap_or(0) > emitted_cement);
+    let (new_cement, next_emission) = unemitted_cement(&next.lines, emission);
+    let has_new_cement = !new_cement.is_empty();
 
     // Surgical path (hot path — typing): no new cement, same live height, a
     // known caret both frames, and the live region fits the terminal → only
@@ -168,18 +165,49 @@ pub fn repaint(
     if surgical {
         repaint_surgical(prev, next, &prev_live, &next_live, &mut ops);
     } else {
-        repaint_full(prev, next, emitted_cement, &mut ops);
+        repaint_full(prev, next, &new_cement, &mut ops);
     }
 
     ops.push(TermOp::ShowCursor);
 
-    let emitted = next
-        .lines
-        .iter()
-        .filter_map(|line| line.cement_id)
-        .max()
-        .unwrap_or(emitted_cement);
-    (ops, emitted)
+    (ops, next_emission)
+}
+
+fn unemitted_cement(
+    lines: &[crate::ui::render::RenderLine],
+    emission: crate::ui::frame::EmissionState,
+) -> (
+    Vec<&crate::ui::render::RenderLine>,
+    crate::ui::frame::EmissionState,
+) {
+    use crate::ui::render::Region;
+
+    let mut append = Vec::new();
+    let mut current_id = None;
+    let mut row_within_id = 0usize;
+    let mut final_state = emission;
+    for line in lines.iter().filter(|line| line.region == Region::Cement) {
+        let id = line.cement_id.unwrap_or(0);
+        if current_id != Some(id) {
+            current_id = Some(id);
+            row_within_id = 0;
+        }
+        if id > emission.emitted_cement
+            || (id == emission.emitted_cement && row_within_id >= emission.emitted_rows)
+        {
+            append.push(line);
+        }
+        row_within_id += 1;
+        if id > final_state.emitted_cement {
+            final_state = crate::ui::frame::EmissionState {
+                emitted_cement: id,
+                emitted_rows: row_within_id,
+            };
+        } else if id == final_state.emitted_cement {
+            final_state.emitted_rows = final_state.emitted_rows.max(row_within_id);
+        }
+    }
+    (append, final_state)
 }
 
 /// The live (non-Cement) rows of a frame, in order, encoded to their terminal
@@ -272,7 +300,12 @@ fn park(next: &Frame, ops: &mut Vec<TermOp>) {
 /// Full redraw: rewind to the top of the live region, clear everything below,
 /// then write the entire live tail plus any newly-emitted cement. Used on
 /// structural changes (new cement, live-height change, no caret, first frame).
-fn repaint_full(prev: &Frame, next: &Frame, emitted_cement: u64, ops: &mut Vec<TermOp>) {
+fn repaint_full(
+    prev: &Frame,
+    next: &Frame,
+    new_cement: &[&crate::ui::render::RenderLine],
+    ops: &mut Vec<TermOp>,
+) {
     use crate::ui::view::Region;
     // Back to column 0 BEFORE rewinding, so `ClearFromCursorDown` clears each
     // live row from its left edge (matches the original full-redraw ordering).
@@ -292,13 +325,14 @@ fn repaint_full(prev: &Frame, next: &Frame, emitted_cement: u64, ops: &mut Vec<T
 
     let mut body = String::new();
     let mut wrote_line = false;
+    let mut cement_index = 0usize;
     for line in &next.lines {
         let text = match line.region {
             Region::Cement => {
-                let id = line.cement_id.unwrap_or(0);
-                if id <= emitted_cement {
+                if new_cement.get(cement_index).copied() != Some(line) {
                     continue;
                 }
+                cement_index += 1;
                 encode_line(line)
             }
             _ => encode_line(line),
@@ -551,6 +585,7 @@ impl Backend for VirtualTerminal {
 #[cfg(test)]
 mod tests {
     use super::{TermOp, TermSink, VirtualTerminal, repaint};
+    use crate::ui::frame::EmissionState;
     use crate::ui::render::{Region, RenderLine};
     use crate::ui::view::Frame;
 
@@ -576,8 +611,16 @@ mod tests {
             live_height: 0,
             ..Frame::default()
         };
-        let (ops, emitted) = repaint(&previous, &next, 1, 20);
-        assert_eq!(emitted, 2);
+        let (ops, emitted) = repaint(
+            &previous,
+            &next,
+            EmissionState {
+                emitted_cement: 1,
+                emitted_rows: 1,
+            },
+            20,
+        );
+        assert_eq!(emitted.emitted_cement, 2);
         // New cement (id 2) is written, existing (id 1) is not re-emitted.
         assert!(
             ops.iter()
@@ -590,14 +633,47 @@ mod tests {
     }
 
     #[test]
+    fn separator_added_to_an_emitted_cement_id_is_written_once() {
+        let cement = |id: u64, text: &str| line(Region::Cement, text, Some(id));
+        let previous = Frame {
+            lines: vec![cement(1, "answer")],
+            live_height: 0,
+            ..Frame::default()
+        };
+        let next = Frame {
+            lines: vec![
+                cement(1, "answer"),
+                cement(1, ""),
+                cement(2, "› next prompt"),
+            ],
+            live_height: 0,
+            ..Frame::default()
+        };
+        let initial = EmissionState {
+            emitted_cement: 1,
+            emitted_rows: 1,
+        };
+
+        let (ops, emitted) = repaint(&previous, &next, initial, 20);
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, TermOp::Write(body) if body == "\r\n› next prompt"))
+        );
+
+        let (repeat_ops, repeat_emitted) = repaint(&next, &next, emitted, 20);
+        assert_eq!(repeat_emitted, emitted);
+        assert!(!repeat_ops.iter().any(|op| matches!(op, TermOp::Write(_))));
+    }
+
+    #[test]
     fn repaint_writes_live_region_and_advances_emitted_watermark() {
         let next = Frame {
             lines: vec![line(Region::Cement, "cemented", Some(5))],
             live_height: 0,
             ..Frame::default()
         };
-        let (ops, emitted) = repaint(&Frame::default(), &next, 0, 20);
-        assert_eq!(emitted, 5);
+        let (ops, emitted) = repaint(&Frame::default(), &next, EmissionState::default(), 20);
+        assert_eq!(emitted.emitted_cement, 5);
         assert!(
             ops.iter()
                 .any(|op| matches!(op, TermOp::Write(w) if w.contains("cemented")))
@@ -630,7 +706,7 @@ mod tests {
             live_height: 3,
             ..Frame::default()
         };
-        let (ops, _) = repaint(&previous, &next, 0, 20);
+        let (ops, _) = repaint(&previous, &next, EmissionState::default(), 20);
         // rewind = 5 - 1 - 2 = 2 → MoveUp(2) must be issued before the write.
         let move_up_idx = ops.iter().position(|op| matches!(op, TermOp::MoveUp(2)));
         let clear_idx = ops
@@ -696,7 +772,7 @@ mod tests {
                 ("status", Region::Status),
             ],
         );
-        let (ops, _) = repaint(&prev, &next, 0, 20);
+        let (ops, _) = repaint(&prev, &next, EmissionState::default(), 20);
         // The changed row is rewritten via ClearLine + a Write of its text.
         let writes: Vec<&TermOp> = ops
             .iter()
@@ -746,7 +822,7 @@ mod tests {
                 ("status", Region::Status),
             ],
         );
-        let (ops, _) = repaint(&prev, &next, 0, 20);
+        let (ops, _) = repaint(&prev, &next, EmissionState::default(), 20);
         // Park: MoveUp(rows_up=1) then MoveToColumn(col=5) must be the tail,
         // following the body writes.
         assert!(ops.iter().any(|o| matches!(o, TermOp::MoveUp(1))));
@@ -788,7 +864,7 @@ mod tests {
                 ("status", Region::Status),
             ],
         );
-        let (ops, _) = repaint(&prev, &next, 0, 20);
+        let (ops, _) = repaint(&prev, &next, EmissionState::default(), 20);
         // No changed row → no ClearLine (nothing erased/rewritten).
         assert!(!ops.iter().any(|o| matches!(o, TermOp::ClearLine)));
         // But the caret must still land on the new column.
@@ -801,7 +877,7 @@ mod tests {
         // scroll; must fall back to the full clear+rewrite path.
         let prev = surgical_frame(20, 10, 4, vec![("row", Region::InputContent)]);
         let next = surgical_frame(20, 10, 5, vec![("row a", Region::InputContent)]);
-        let (ops, _) = repaint(&prev, &next, 0, 10);
+        let (ops, _) = repaint(&prev, &next, EmissionState::default(), 10);
         assert!(
             ops.iter().any(|o| matches!(o, TermOp::ClearFromCursorDown)),
             "expected full-path clear, got: {ops:?}"

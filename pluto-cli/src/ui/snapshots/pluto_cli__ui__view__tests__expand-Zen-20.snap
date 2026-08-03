@@ -6,6 +6,7 @@ expression: "text.join(\"\\n\")"
 clippy)
   … +3 lines · 
 ctrl+o to expand
+
 ↳ bash(cargo 
 clippy) — full 
 output

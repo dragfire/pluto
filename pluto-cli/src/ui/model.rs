@@ -393,6 +393,7 @@ impl Screen {
     pub fn on_text_chunk(&mut self, chunk: String) {
         match &mut self.live {
             LiveContent::Markdown(text) => text.push_str(&chunk),
+            _ if chunk.trim().is_empty() => {}
             _ => {
                 self.cement_live();
                 self.live = LiveContent::Markdown(chunk);
@@ -600,6 +601,27 @@ mod tests {
         assert_eq!(
             screen.cemented[0].content,
             LiveContent::Markdown("answer".to_string())
+        );
+    }
+
+    #[test]
+    fn leading_whitespace_only_text_does_not_split_reasoning_from_the_answer() {
+        let mut screen = Screen::new();
+        screen.on_reasoning_chunk("reasoning".to_string());
+        screen.on_text_chunk("    \n\t\n  \n".to_string());
+
+        assert!(screen.cemented.is_empty());
+        assert_eq!(screen.live, LiveContent::Reasoning("reasoning".to_string()));
+
+        screen.on_text_chunk("A real answer starts here.".to_string());
+        assert_eq!(screen.cemented.len(), 1);
+        assert_eq!(
+            screen.cemented[0].content,
+            LiveContent::Reasoning("reasoning".to_string())
+        );
+        assert_eq!(
+            screen.live,
+            LiveContent::Markdown("A real answer starts here.".to_string())
         );
     }
 

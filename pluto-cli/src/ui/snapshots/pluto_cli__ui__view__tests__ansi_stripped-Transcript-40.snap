@@ -3,8 +3,11 @@ source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
 › summarize
+
 bold and code table
+
 ∴ reasoning text
+
 ✓ bash(ls)
   file1
   file2

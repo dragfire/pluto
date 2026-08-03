@@ -38,6 +38,10 @@ pub struct ViewContext<'a> {
     /// before the typed text, consumed by `view::layout` for structural caret
     /// derivation. Unused by every other view.
     pub input_prefix_width: usize,
+    /// Whether the transcript emitted a cement-owned separator before live
+    /// content. Transcript layout uses this to avoid adding a second spacer
+    /// above the input box.
+    pub cement_live_separator: bool,
 }
 
 impl<'a> ViewContext<'a> {
@@ -49,6 +53,7 @@ impl<'a> ViewContext<'a> {
             theme,
             lines: Vec::new(),
             input_prefix_width: 0,
+            cement_live_separator: false,
         }
     }
 

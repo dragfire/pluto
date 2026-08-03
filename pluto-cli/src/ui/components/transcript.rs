@@ -13,8 +13,9 @@ use pluto_engine::agent::ToolStatus;
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// Lays out the transcript: every cemented item (with turn-spacing blank lines
-/// before echoes, and expand hints for truncated tools) then the live tail.
+/// Lays out the transcript: every rendered cemented item is a semantic block,
+/// separated from the next rendered block (or live content) by one cement-owned
+/// blank row.
 pub struct TranscriptView;
 
 impl View for TranscriptView {
@@ -23,12 +24,8 @@ impl View for TranscriptView {
         // where the whole cemented list is visible (stable within the frame;
         // also the numbering `/expand <n>` uses — see render_tool).
         let mut truncated_seen = 0usize;
-        for (index, item) in ctx.screen.cemented.iter().enumerate() {
-            // Turn spacing: one blank line before each user echo (except the
-            // very first transcript item) — the "line height" between turns.
-            if index > 0 && matches!(item.content, LiveContent::Echo(_)) {
-                ctx.push_plain(Region::Cement, "", Some(item.id));
-            }
+        let mut preceding_block_id = None;
+        for item in &ctx.screen.cemented {
             let truncated_ordinal = match &item.content {
                 LiveContent::ToolComplete { output, .. }
                     if output.lines().count() > MAX_TOOL_BODY_LINES =>
@@ -38,7 +35,7 @@ impl View for TranscriptView {
                 }
                 _ => None,
             };
-            for span in render_cemented_item(
+            let spans = render_cemented_item(
                 item,
                 ctx.width,
                 ctx.screen.tick,
@@ -46,19 +43,34 @@ impl View for TranscriptView {
                 ctx.theme,
                 ctx.screen.layout,
                 truncated_ordinal,
-            ) {
+            );
+            if spans.is_empty() {
+                continue;
+            }
+            if let Some(cement_id) = preceding_block_id {
+                ctx.push_plain(Region::Cement, "", Some(cement_id));
+            }
+            for span in spans {
                 ctx.push(Region::Cement, vec![span], Some(item.id));
             }
+            preceding_block_id = Some(item.id);
         }
 
-        for span in render_item(
+        let live_spans = render_item(
             &ctx.screen.live,
             ctx.width,
             ctx.screen.tick,
             ctx.skin,
             ctx.theme,
             ctx.screen.layout,
-        ) {
+        );
+        if !live_spans.is_empty()
+            && let Some(cement_id) = preceding_block_id
+        {
+            ctx.push_plain(Region::Cement, "", Some(cement_id));
+            ctx.cement_live_separator = true;
+        }
+        for span in live_spans {
             ctx.push(Region::Live, vec![span], None);
         }
     }

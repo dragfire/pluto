@@ -147,7 +147,7 @@ pub enum FixtureAction {
 }
 
 impl FixtureAction {
-    fn agent_event(&self) -> Option<AgentEvent> {
+    pub(crate) fn agent_event(&self) -> Option<AgentEvent> {
         match self {
             Self::TextChunk { text } => Some(AgentEvent::TextChunk(text.clone())),
             Self::ReasoningChunk { text } => Some(AgentEvent::ReasoningChunk(text.clone())),
@@ -196,7 +196,7 @@ pub fn load_fixture(path: &Path) -> Result<Vec<FixtureLine>> {
 /// Absolute directory containing the bundled fixtures, resolved from the
 /// crate manifest at compile time so `--mock-playback-all` works regardless
 /// of the process working directory.
-const FIXTURES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures");
+pub(crate) const FIXTURES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures");
 
 /// Bundled fixture file names, in run order, shared by `--mock-playback-all`
 /// and the `all_bundled_fixtures_parse` test so the list can't drift.

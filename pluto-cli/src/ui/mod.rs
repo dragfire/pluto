@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod bench;
 pub mod command;
 pub mod components;
 pub mod contract;
@@ -7,6 +8,7 @@ pub mod dual;
 pub mod frame;
 pub mod geometry;
 pub mod model;
+pub mod profile;
 pub mod render;
 pub mod shadow;
 pub mod state;
@@ -23,14 +25,15 @@ use termimad::MadSkin;
 use view::Frame;
 
 use crate::theme::Theme;
+use crate::ui::frame::EmissionState;
 
 pub struct Renderer<S: TermSink> {
     sink: S,
     theme: Theme,
     skin: MadSkin,
     previous: Frame,
-    /// Watermark of the last cement row already emitted into scrollback.
-    emitted_cement: u64,
+    /// Watermark of cement rows already emitted into scrollback.
+    emission: EmissionState,
 }
 
 impl<S: TermSink> Renderer<S> {
@@ -40,7 +43,7 @@ impl<S: TermSink> Renderer<S> {
             theme,
             skin: MadSkin::default(),
             previous: Frame::default(),
-            emitted_cement: 0,
+            emission: EmissionState::default(),
         }
     }
 
@@ -64,7 +67,7 @@ impl<S: TermSink> Renderer<S> {
     /// monotonicity invariant).
     #[cfg(test)]
     pub fn emitted_cement(&self) -> u64 {
-        self.emitted_cement
+        self.emission.emitted_cement
     }
 
     #[cfg(test)]
@@ -101,19 +104,18 @@ impl<S: TermSink> Renderer<S> {
     /// advancing the cement watermark and previous-frame state. No screen
     /// mutation happens here — rendering is side-effect-free on the model.
     pub fn draw_frame(&mut self, next: Frame, terminal_height: u16) -> Result<()> {
-        let (ops, emitted_cement) =
-            repaint(&self.previous, &next, self.emitted_cement, terminal_height);
+        let (ops, emission) = repaint(&self.previous, &next, self.emission, terminal_height);
         for op in &ops {
             self.sink.exec(op)?;
         }
         self.sink.flush()?;
         self.previous = next;
-        self.emitted_cement = emitted_cement;
+        self.emission = emission;
         Ok(())
     }
 
-    /// Convenience legacy pipeline for tests: normalize + emit in one call.
-    #[cfg(test)]
+    /// Convenience legacy pipeline used by tests and benchmark tooling:
+    /// normalize + emit in one call.
     pub fn draw(
         &mut self,
         screen: &mut model::Screen,

@@ -26,3 +26,18 @@ unicode-width = "0.2"
 proptest = "1"
 insta = "1"
 vt100 = "0.16"
+criterion = "0.8.2"
+iai-callgrind = "0.16.1"
+dhat = "0.3.3"
+
+[[bench]]
+name = "renderers"
+harness = false
+
+[[bench]]
+name = "instructions"
+harness = false
+
+[[bench]]
+name = "allocations"
+harness = false

@@ -3,6 +3,8 @@ source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
 › summarize
+
 bold and code table
+
 ✓ bash(ls)
 › 界cmd

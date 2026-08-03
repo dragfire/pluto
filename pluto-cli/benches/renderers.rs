@@ -1,0 +1,107 @@
+use std::hint::black_box;
+use std::time::Duration;
+
+use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
+use pluto_cli::ui::bench::{
+    RenderCase, Workload, compile, legacy_end_to_end, new_end_to_end, normalize, normalized_layout,
+    plan,
+};
+use pluto_cli::ui::geometry::Size;
+use pluto_cli::ui::model::UiLayout;
+
+const CASES: [(Workload, &str); 5] = [
+    (Workload::Keystroke, "keystroke"),
+    (Workload::StreamingMarkdown, "markdown"),
+    (Workload::ToolOutput, "tool"),
+    (Workload::Overflow, "overflow"),
+    (Workload::Resize, "resize"),
+];
+const SIZES: [(Size, &str); 4] = [
+    (Size::new(20, 8), "tiny"),
+    (Size::new(40, 24), "narrow"),
+    (Size::new(120, 40), "standard"),
+    (Size::new(240, 40), "wide"),
+];
+
+fn end_to_end(c: &mut Criterion) {
+    let mut group = c.benchmark_group("renderer/end-to-end");
+    group
+        .sample_size(40)
+        .warm_up_time(Duration::from_secs(2))
+        .measurement_time(Duration::from_secs(5))
+        .noise_threshold(0.03);
+    for (workload, workload_name) in CASES {
+        for (size, size_name) in SIZES {
+            for layout in [UiLayout::Transcript, UiLayout::Zen] {
+                let parameter = format!("{workload_name}/{size_name}/{layout:?}");
+                let case = RenderCase::new(workload, layout, size);
+                group.bench_with_input(
+                    BenchmarkId::new("legacy", &parameter),
+                    &case,
+                    |bencher, input| {
+                        bencher.iter_batched(
+                            || input.clone(),
+                            |case| black_box(legacy_end_to_end(case)),
+                            BatchSize::SmallInput,
+                        );
+                    },
+                );
+                group.bench_with_input(
+                    BenchmarkId::new("new", parameter),
+                    &case,
+                    |bencher, input| {
+                        bencher.iter_batched(
+                            || input.clone(),
+                            |case| black_box(new_end_to_end(case)),
+                            BatchSize::SmallInput,
+                        );
+                    },
+                );
+            }
+        }
+    }
+    group.finish();
+}
+
+fn stages(c: &mut Criterion) {
+    let mut group = c.benchmark_group("renderer/stages");
+    group
+        .sample_size(60)
+        .warm_up_time(Duration::from_secs(2))
+        .measurement_time(Duration::from_secs(5))
+        .noise_threshold(0.03);
+    for (workload, name) in CASES {
+        let case = RenderCase::new(workload, UiLayout::Transcript, Size::new(120, 40));
+        group.bench_with_input(
+            BenchmarkId::new("normalize", name),
+            &case,
+            |bencher, input| {
+                bencher.iter_batched(
+                    || input.clone(),
+                    |mut case| black_box(normalize(&mut case)),
+                    BatchSize::SmallInput,
+                );
+            },
+        );
+        let layout = normalized_layout(&case);
+        group.bench_with_input(
+            BenchmarkId::new("compile", name),
+            &(layout.clone(), case.size),
+            |bencher, input| {
+                bencher.iter_batched(
+                    || input.clone(),
+                    |(layout, size)| black_box(compile(layout, size)),
+                    BatchSize::SmallInput,
+                );
+            },
+        );
+        let frame = compile(layout, case.size);
+        group.bench_with_input(BenchmarkId::new("plan", name), &frame, |bencher, input| {
+            bencher.iter(|| black_box(plan(black_box(input))));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, end_to_end, stages);
+criterion_main!(benches);

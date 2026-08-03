@@ -1,0 +1,595 @@
+//! Deterministic legacy/new renderer profiling over bundled UI fixtures.
+//!
+//! This is intentionally an opt-in diagnostic, not a timing assertion. It
+//! measures production-equivalent end-to-end draws, counts terminal work, and
+//! verifies both pipelines leave identical terminal state after every event.
+
+use std::collections::BTreeMap;
+use std::io::Result as IoResult;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use termimad::MadSkin;
+
+use crate::mock::{ALL_FIXTURES, FIXTURES_DIR, FixtureAction, FixtureLine, load_fixture};
+use crate::theme::Theme;
+use crate::ui::Renderer;
+use crate::ui::backend::{Backend, TerminalCommand};
+use crate::ui::frame::FrameCompiler;
+use crate::ui::geometry::Size;
+use crate::ui::model::{Screen, UiLayout};
+use crate::ui::render::{RenderFrame, RenderLine, encode_line};
+use crate::ui::shadow::{NewDriver, TerminalState};
+use crate::ui::term::{TermOp, TermSink, VirtualTerminal};
+use crate::ui::view;
+
+const PROFILE_WIDTHS: [u16; 5] = [20, 40, 80, 120, 240];
+const PROFILE_HEIGHTS: [u16; 4] = [8, 12, 24, 40];
+const PROFILE_LAYOUTS: [UiLayout; 2] = [UiLayout::Transcript, UiLayout::Zen];
+const WARMUP_RUNS: usize = 1;
+const MEASURED_RUNS: usize = 5;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Work {
+    operations: usize,
+    payload_bytes: usize,
+    line_writes: usize,
+}
+
+#[derive(Debug, Default)]
+struct Samples {
+    durations: Vec<Duration>,
+    normalize: Vec<Duration>,
+    compile: Vec<Duration>,
+    emit: Vec<Duration>,
+    work: Work,
+}
+
+impl Samples {
+    fn record(&mut self, timing: DrawTiming, work: Work) {
+        self.durations.push(timing.total);
+        self.normalize.push(timing.normalize);
+        self.compile.push(timing.compile);
+        self.emit.push(timing.emit);
+        self.work.operations += work.operations;
+        self.work.payload_bytes += work.payload_bytes;
+        self.work.line_writes += work.line_writes;
+    }
+
+    fn summary(&self) -> Summary {
+        Summary {
+            samples: self.durations.len(),
+            median: percentile(&self.durations, 0.50),
+            p95: percentile(&self.durations, 0.95),
+            p99: percentile(&self.durations, 0.99),
+            max: self.durations.iter().copied().max().unwrap_or_default(),
+            work: self.work,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DrawTiming {
+    total: Duration,
+    normalize: Duration,
+    compile: Duration,
+    emit: Duration,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Summary {
+    samples: usize,
+    median: Duration,
+    p95: Duration,
+    p99: Duration,
+    max: Duration,
+    work: Work,
+}
+
+#[derive(Debug, Default)]
+struct PairSamples {
+    legacy: Samples,
+    new: Samples,
+    divergences: usize,
+}
+
+#[derive(Debug, Default)]
+struct ProfileResult {
+    #[cfg_attr(not(test), allow(dead_code))]
+    events: BTreeMap<&'static str, PairSamples>,
+    divergence_examples: Vec<String>,
+}
+
+struct ProfileAccumulator<'a> {
+    total: &'a mut PairSamples,
+    events: &'a mut BTreeMap<&'static str, PairSamples>,
+    divergence_examples: &'a mut Vec<String>,
+}
+
+#[derive(Debug)]
+struct CountingSink {
+    terminal: VirtualTerminal,
+    work: Work,
+}
+
+impl CountingSink {
+    fn new(width: u16, height: u16) -> Self {
+        Self {
+            terminal: VirtualTerminal::new(width, height),
+            work: Work::default(),
+        }
+    }
+
+    fn take_work(&mut self) -> Work {
+        std::mem::take(&mut self.work)
+    }
+}
+
+impl TermSink for CountingSink {
+    fn exec(&mut self, op: &TermOp) -> IoResult<()> {
+        self.work.operations += 1;
+        if let TermOp::Write(text) = op {
+            self.work.payload_bytes += text.len();
+            self.work.line_writes += text.split("\r\n").count();
+        }
+        self.terminal.exec(op)
+    }
+
+    fn flush(&mut self) -> IoResult<()> {
+        TermSink::flush(&mut self.terminal)
+    }
+}
+
+#[derive(Debug)]
+struct CountingBackend {
+    terminal: VirtualTerminal,
+    work: Work,
+}
+
+impl CountingBackend {
+    fn new(width: u16, height: u16) -> Self {
+        Self {
+            terminal: VirtualTerminal::new(width, height),
+            work: Work::default(),
+        }
+    }
+
+    fn take_work(&mut self) -> Work {
+        std::mem::take(&mut self.work)
+    }
+}
+
+impl Backend for CountingBackend {
+    type Error = std::io::Error;
+
+    fn command(&mut self, command: TerminalCommand) -> std::result::Result<(), Self::Error> {
+        self.work.operations += 1;
+        if matches!(command, TerminalCommand::NewLine) {
+            self.work.payload_bytes += 2;
+        }
+        self.terminal.command(command)
+    }
+
+    fn write(&mut self, line: &RenderLine) -> std::result::Result<(), Self::Error> {
+        self.work.operations += 1;
+        self.work.line_writes += 1;
+        self.work.payload_bytes += encode_line(line).len();
+        self.terminal.write(line)
+    }
+
+    fn flush(&mut self) -> std::result::Result<(), Self::Error> {
+        Backend::flush(&mut self.terminal)
+    }
+}
+
+struct NewProfileRenderer {
+    screen: Screen,
+    compiler: FrameCompiler,
+    driver: NewDriver<CountingBackend>,
+    previous: RenderFrame,
+}
+
+impl NewProfileRenderer {
+    fn new(layout: UiLayout, width: u16, height: u16) -> Self {
+        let mut screen = Screen::new();
+        screen.layout = layout;
+        Self {
+            screen,
+            compiler: FrameCompiler::new(MadSkin::default(), Theme::dark()),
+            driver: NewDriver::new(CountingBackend::new(width, height)),
+            previous: RenderFrame::default(),
+        }
+    }
+}
+
+fn apply(screen: &mut Screen, line: &FixtureLine) {
+    match &line.action {
+        FixtureAction::Prompt { text } => {
+            screen.input = text.clone();
+            screen.submit_input();
+        }
+        FixtureAction::Cancel => screen.cancel(),
+        FixtureAction::Quit => {}
+        action => {
+            if let Some(event) = action.agent_event() {
+                screen.on_event(event);
+            }
+        }
+    }
+    screen.tick();
+}
+
+fn event_label(action: &FixtureAction) -> &'static str {
+    match action {
+        FixtureAction::Prompt { .. } => "prompt",
+        FixtureAction::TextChunk { .. } => "text",
+        FixtureAction::ReasoningChunk { .. } => "reasoning",
+        FixtureAction::ToolStarted { .. } => "tool-start",
+        FixtureAction::ToolResult { .. } => "tool-result",
+        FixtureAction::StreamUsage { .. } => "usage",
+        FixtureAction::TurnComplete => "turn-complete",
+        FixtureAction::Error { .. } => "error",
+        FixtureAction::Cancel => "cancel",
+        FixtureAction::Quit => "quit",
+    }
+}
+
+fn profile_once(
+    fixture: &[FixtureLine],
+    layout: UiLayout,
+    width: u16,
+    height: u16,
+    measured: bool,
+    output: &mut ProfileAccumulator<'_>,
+) -> Result<()> {
+    let mut legacy_screen = Screen::new();
+    legacy_screen.layout = layout;
+    let mut legacy = Renderer::with_sink(CountingSink::new(width, height), Theme::dark());
+    let mut new = NewProfileRenderer::new(layout, width, height);
+
+    for line in fixture {
+        apply(&mut legacy_screen, line);
+        apply(&mut new.screen, line);
+
+        let total_started = Instant::now();
+        let started = Instant::now();
+        let legacy_frame = view::normalize(
+            &mut legacy_screen,
+            legacy.skin(),
+            legacy.theme(),
+            width,
+            height,
+        );
+        let legacy_normalize = started.elapsed();
+        let started = Instant::now();
+        legacy
+            .draw_frame(legacy_frame, height)
+            .context("legacy renderer failed during profiling")?;
+        let legacy_emit = started.elapsed();
+        let legacy_timing = DrawTiming {
+            total: total_started.elapsed(),
+            normalize: legacy_normalize,
+            compile: Duration::default(),
+            emit: legacy_emit,
+        };
+        let legacy_work = legacy.sink_mut().take_work();
+
+        let total_started = Instant::now();
+        let started = Instant::now();
+        let normalized = view::normalize(
+            &mut new.screen,
+            new.compiler.skin(),
+            new.compiler.theme(),
+            width,
+            height,
+        );
+        let new_normalize = started.elapsed();
+        let started = Instant::now();
+        let frame = new
+            .compiler
+            .compile_layout(normalized, Size::new(width, height));
+        let new_compile = started.elapsed();
+        let started = Instant::now();
+        new.driver
+            .render(&frame, &new.previous)
+            .context("new renderer failed during profiling")?;
+        let new_emit = started.elapsed();
+        new.previous = frame;
+        let new_timing = DrawTiming {
+            total: total_started.elapsed(),
+            normalize: new_normalize,
+            compile: new_compile,
+            emit: new_emit,
+        };
+        let new_work = new.driver.backend_mut().take_work();
+
+        let legacy_terminal = TerminalState::sample(&legacy.sink().terminal);
+        let new_terminal = TerminalState::sample(&new.driver.backend().terminal);
+        let diverged = legacy_terminal != new_terminal;
+
+        if measured {
+            output.total.legacy.record(legacy_timing, legacy_work);
+            output.total.new.record(new_timing, new_work);
+            let event = output.events.entry(event_label(&line.action)).or_default();
+            event.legacy.record(legacy_timing, legacy_work);
+            event.new.record(new_timing, new_work);
+            if diverged {
+                output.total.divergences += 1;
+                event.divergences += 1;
+                if output.divergence_examples.len() < 10 {
+                    output.divergence_examples.push(format!(
+                        "{}x{} {:?} at {} after {:?}: visible={} cursor={} scrollback-row-delta={}",
+                        width,
+                        height,
+                        layout,
+                        line.at_ms,
+                        line.action,
+                        legacy_terminal.visible != new_terminal.visible,
+                        legacy_terminal.cursor != new_terminal.cursor,
+                        legacy_terminal
+                            .scrollback
+                            .len()
+                            .abs_diff(new_terminal.scrollback.len()),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn percentile(samples: &[Duration], percentile: f64) -> Duration {
+    if samples.is_empty() {
+        return Duration::default();
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let index = ((sorted.len() - 1) as f64 * percentile).round() as usize;
+    sorted[index]
+}
+
+fn ratio(new: Duration, legacy: Duration) -> f64 {
+    let legacy = legacy.as_secs_f64();
+    if legacy == 0.0 {
+        0.0
+    } else {
+        new.as_secs_f64() / legacy
+    }
+}
+
+fn print_pair(label: &str, pair: &PairSamples) {
+    let legacy = pair.legacy.summary();
+    let new = pair.new.summary();
+    println!(
+        "{label:<28} {:>7} {:>9.1} {:>9.1} {:>7.2}x {:>11} {:>11} {:>9} {:>9} {:>6}",
+        legacy.samples,
+        legacy.p95.as_secs_f64() * 1e6,
+        new.p95.as_secs_f64() * 1e6,
+        ratio(new.p95, legacy.p95),
+        legacy.work.payload_bytes,
+        new.work.payload_bytes,
+        legacy.work.line_writes,
+        new.work.line_writes,
+        pair.divergences,
+    );
+}
+
+fn print_detail(label: &str, pair: &PairSamples) {
+    let legacy = pair.legacy.summary();
+    let new = pair.new.summary();
+    println!("\n{label}");
+    println!(
+        "  legacy median={:.1}µs p95={:.1}µs p99={:.1}µs max={:.1}µs ops={}",
+        legacy.median.as_secs_f64() * 1e6,
+        legacy.p95.as_secs_f64() * 1e6,
+        legacy.p99.as_secs_f64() * 1e6,
+        legacy.max.as_secs_f64() * 1e6,
+        legacy.work.operations,
+    );
+    println!(
+        "  new    median={:.1}µs p95={:.1}µs p99={:.1}µs max={:.1}µs ops={}",
+        new.median.as_secs_f64() * 1e6,
+        new.p95.as_secs_f64() * 1e6,
+        new.p99.as_secs_f64() * 1e6,
+        new.max.as_secs_f64() * 1e6,
+        new.work.operations,
+    );
+    println!(
+        "  legacy stage p95: normalize={:.1}µs emit={:.1}µs",
+        percentile(&pair.legacy.normalize, 0.95).as_secs_f64() * 1e6,
+        percentile(&pair.legacy.emit, 0.95).as_secs_f64() * 1e6,
+    );
+    println!(
+        "  new stage p95:    normalize={:.1}µs compile={:.1}µs emit={:.1}µs",
+        percentile(&pair.new.normalize, 0.95).as_secs_f64() * 1e6,
+        percentile(&pair.new.compile, 0.95).as_secs_f64() * 1e6,
+        percentile(&pair.new.emit, 0.95).as_secs_f64() * 1e6,
+    );
+}
+
+fn run_profile(
+    widths: &[u16],
+    heights: &[u16],
+    layouts: &[UiLayout],
+    warmups: usize,
+    iterations: usize,
+    print: bool,
+) -> Result<ProfileResult> {
+    let fixtures = ALL_FIXTURES
+        .iter()
+        .map(|name| {
+            load_fixture(&Path::new(FIXTURES_DIR).join(name))
+                .with_context(|| format!("failed to load profiling fixture {name}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut events = BTreeMap::new();
+    let mut divergence_examples = Vec::new();
+
+    if print {
+        println!(
+            "renderer comparison: {} fixtures, {} layouts, {} sizes, {} warmup + {} measured runs",
+            fixtures.len(),
+            layouts.len(),
+            widths.len() * heights.len(),
+            warmups,
+            iterations,
+        );
+        println!(
+            "{:<28} {:>7} {:>9} {:>9} {:>8} {:>11} {:>11} {:>9} {:>9} {:>6}",
+            "layout/size",
+            "samples",
+            "old p95",
+            "new p95",
+            "ratio",
+            "old bytes",
+            "new bytes",
+            "old rows",
+            "new rows",
+            "div",
+        );
+    }
+
+    for &layout in layouts {
+        for &width in widths {
+            for &height in heights {
+                let mut pair = PairSamples::default();
+                for fixture in &fixtures {
+                    for _ in 0..warmups {
+                        let mut output = ProfileAccumulator {
+                            total: &mut pair,
+                            events: &mut events,
+                            divergence_examples: &mut divergence_examples,
+                        };
+                        profile_once(fixture, layout, width, height, false, &mut output)?;
+                    }
+                    for _ in 0..iterations {
+                        let mut output = ProfileAccumulator {
+                            total: &mut pair,
+                            events: &mut events,
+                            divergence_examples: &mut divergence_examples,
+                        };
+                        profile_once(fixture, layout, width, height, true, &mut output)?;
+                    }
+                }
+                if print {
+                    print_pair(&format!("{layout:?} {width}x{height}"), &pair);
+                }
+            }
+        }
+    }
+
+    if print {
+        println!("\nby event type:");
+        println!(
+            "{:<28} {:>7} {:>9} {:>9} {:>8} {:>11} {:>11} {:>9} {:>9} {:>6}",
+            "event",
+            "samples",
+            "old p95",
+            "new p95",
+            "ratio",
+            "old bytes",
+            "new bytes",
+            "old rows",
+            "new rows",
+            "div",
+        );
+        for (event, pair) in &events {
+            print_pair(event, pair);
+        }
+        let aggregate = events
+            .values()
+            .fold(PairSamples::default(), |mut all, pair| {
+                all.legacy
+                    .durations
+                    .extend(pair.legacy.durations.iter().copied());
+                all.legacy
+                    .normalize
+                    .extend(pair.legacy.normalize.iter().copied());
+                all.legacy
+                    .compile
+                    .extend(pair.legacy.compile.iter().copied());
+                all.legacy.emit.extend(pair.legacy.emit.iter().copied());
+                all.new.durations.extend(pair.new.durations.iter().copied());
+                all.new.normalize.extend(pair.new.normalize.iter().copied());
+                all.new.compile.extend(pair.new.compile.iter().copied());
+                all.new.emit.extend(pair.new.emit.iter().copied());
+                all.legacy.work.operations += pair.legacy.work.operations;
+                all.legacy.work.payload_bytes += pair.legacy.work.payload_bytes;
+                all.legacy.work.line_writes += pair.legacy.work.line_writes;
+                all.new.work.operations += pair.new.work.operations;
+                all.new.work.payload_bytes += pair.new.work.payload_bytes;
+                all.new.work.line_writes += pair.new.work.line_writes;
+                all.divergences += pair.divergences;
+                all
+            });
+        print_detail("aggregate detail:", &aggregate);
+        println!("\ndivergences: {}", aggregate.divergences);
+        for example in &divergence_examples {
+            println!("  {example}");
+        }
+    }
+
+    Ok(ProfileResult {
+        events,
+        divergence_examples,
+    })
+}
+
+/// Profile both renderers over the exhaustive built-in matrix and print a
+/// side-by-side report. Intended for `pluto --profile-renderers`.
+pub fn run_renderer_comparison() -> Result<()> {
+    if cfg!(debug_assertions) {
+        eprintln!(
+            "warning: debug build timings are diagnostic only; use `cargo run --release -p pluto-cli -- --profile-renderers` for comparisons"
+        );
+    }
+    let result = run_profile(
+        &PROFILE_WIDTHS,
+        &PROFILE_HEIGHTS,
+        &PROFILE_LAYOUTS,
+        WARMUP_RUNS,
+        MEASURED_RUNS,
+        true,
+    )?;
+    if !result.divergence_examples.is_empty() {
+        bail!("renderer comparison found correctness divergences; see the examples above");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_profile;
+    use crate::ui::model::UiLayout;
+
+    #[test]
+    fn comparison_smoke_test_covers_both_renderers_and_event_categories() {
+        let result = run_profile(&[40], &[12], &[UiLayout::Transcript], 0, 1, false).unwrap();
+        assert!(result.events.contains_key("prompt"));
+        assert!(result.events.contains_key("text"));
+        assert!(result.events.contains_key("tool-result"));
+        assert!(result.divergence_examples.is_empty());
+        assert!(
+            result
+                .events
+                .values()
+                .all(|pair| !pair.legacy.durations.is_empty() && !pair.new.durations.is_empty())
+        );
+    }
+
+    /// Named regression for the terminal-edge full-redraw bug found by the
+    /// exhaustive profiler. Repeated redraws at these geometries used to add
+    /// eleven duplicate scrollback rows while leaving the viewport identical.
+    #[test]
+    fn terminal_edge_redraw_does_not_duplicate_scrollback() {
+        for (width, height, layout) in [(20, 24, UiLayout::Transcript), (20, 40, UiLayout::Zen)] {
+            let result = run_profile(&[width], &[height], &[layout], 0, 1, false).unwrap();
+            assert!(
+                result.divergence_examples.is_empty(),
+                "{layout:?} {width}x{height}: {:?}",
+                result.divergence_examples
+            );
+        }
+    }
+}

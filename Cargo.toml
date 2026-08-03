@@ -5,3 +5,6 @@ members = [
 	"pluto-engine",
 	"pluto-cli"
 ]
+
+[profile.release]
+debug = 1
