@@ -138,8 +138,8 @@ pub(crate) struct CementedItem {
     pub(crate) content: LiveContent,
 }
 
-/// The outcome of executing a slash command. `SetTheme("The Dark")` is resolved
-/// to a `Theme` by `Theme::by_name` in the controller; `SetLayout` is applied by
+/// The outcome of executing a slash command. `SetTheme` carries a bundled slug
+/// and is resolved by the application layer; `SetLayout` is applied by
 /// `Screen::apply_effect`. `Expand(None)` expands the most recent truncated
 /// tool; `Expand(Some(n))` expands the n-th (1-based). `Quit` tells the
 /// controller to leave.
@@ -705,7 +705,7 @@ mod tests {
             .iter()
             .map(|command| command.name)
             .collect();
-        assert_eq!(candidates, vec!["theme dark"]);
+        assert_eq!(candidates, vec!["theme dracula"]);
     }
 
     #[test]

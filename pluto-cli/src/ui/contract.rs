@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use pluto_engine::agent::AgentEvent;
 
-use crate::theme::Theme;
 use crate::ui::model::UiLayout;
 
 /// A UI-directed command from the bridge (the driver / mock engine).
@@ -105,11 +104,9 @@ pub enum UiIntent {
 pub enum UiEffect {
     SubmitPrompt(String),
     CancelAgent,
-    /// Apply a theme. Carries the resolved `Theme` plus its `name` so the
-    /// controller updates the persisted theme name without re-resolving it.
+    /// Apply a bundled theme slug; the application layer resolves it.
     SetTheme {
-        name: String,
-        theme: Theme,
+        slug: String,
     },
     SetLayout(UiLayout),
     PersistPreferences,

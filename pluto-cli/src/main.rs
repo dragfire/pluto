@@ -22,7 +22,9 @@ use tracing_subscriber::util::SubscriberInitExt;
 use pluto_cli::{app, control, mock, ui};
 
 use pluto_cli::config::CliConfig;
-use pluto_cli::theme::{Theme, theme_file_arg};
+use pluto_cli::theme::{
+    Theme, ThemeCatalog, ThemeSelection, selection_from_config, theme_file_arg,
+};
 use pluto_cli::ui::Renderer;
 use pluto_cli::ui::backend::CrosstermBackend;
 use pluto_cli::ui::contract::{
@@ -39,7 +41,10 @@ use pluto_cli::ui::term::{StdoutSink, TeeSink, VirtualTerminal};
 /// Write the current screen mode/layout and theme back to pluto.toml
 /// (best-effort: persistence failures are logged, not fatal — the toggle still
 /// applied).
-fn persist_ui_config(screen: &ui::model::Screen, theme_name: &str) {
+fn persist_ui_config(screen: &ui::model::Screen, selection: &ThemeSelection) {
+    let ThemeSelection::Bundled(theme_name) = selection else {
+        return;
+    };
     if let Err(error) = CliConfig::persist_ui(
         "pluto.toml",
         screen.mode.label(),
@@ -192,7 +197,8 @@ struct ExecuteCtx<'a, H: HistoryStore + Send + Sync + 'static> {
     db: &'a Arc<SqliteStore>,
     session_id: &'a str,
     renderer: &'a mut ActiveRenderer,
-    theme_name: &'a mut String,
+    active_theme: &'a mut ThemeSelection,
+    catalog: &'a ThemeCatalog,
 }
 
 /// Execute one `UiEffect` returned by the reducer. External side effects live
@@ -224,15 +230,19 @@ async fn execute_effect<H: HistoryStore + Send + Sync + 'static>(
         UiEffect::CancelAgent => {
             ctx.runner.cancel().await?;
         }
-        UiEffect::SetTheme { name, theme } => {
-            ctx.renderer.set_theme(theme);
-            *ctx.theme_name = name;
+        UiEffect::SetTheme { slug } => {
+            if let Ok(loaded) = ctx.catalog.resolve(ThemeSelection::Bundled(slug.clone())) {
+                ctx.renderer.set_theme(loaded.theme);
+                *ctx.active_theme = ThemeSelection::Bundled(slug);
+            } else {
+                tracing::warn!("theme switch rejected");
+            }
         }
         UiEffect::SetLayout(_) => {
             // Model already mutated by the reducer; nothing external to do.
         }
         UiEffect::PersistPreferences => {
-            persist_ui_config(screen, ctx.theme_name);
+            persist_ui_config(screen, ctx.active_theme);
         }
         UiEffect::Quit => {
             ctx.app.should_quit = true;
@@ -383,16 +393,42 @@ async fn main() -> Result<()> {
 
     let session_id = uuid::Uuid::new_v4().to_string();
 
-    let cli_config = CliConfig::load("pluto.toml").unwrap_or_default();
-    let (initial_theme, initial_theme_name) = match theme_file_arg(&args)? {
+    let catalog = ThemeCatalog::load(env::current_dir()?);
+    let cli_config = match CliConfig::load("pluto.toml") {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(%error, "unable to load pluto.toml; using default theme");
+            CliConfig::default()
+        }
+    };
+    let (initial_theme, initial_selection) = match theme_file_arg(&args)? {
         Some(path) => {
             let loaded = Theme::load_file(&path)?;
-            (loaded.theme, loaded.name)
+            (loaded.theme, ThemeSelection::File(path))
         }
-        None => (
-            Theme::from(&cli_config.theme),
-            cli_config.theme.name.clone(),
-        ),
+        None => {
+            let selection = selection_from_config(&cli_config.theme, "pluto.toml");
+            let resolution = (catalog.resolve(selection.clone()), selection);
+            match resolution {
+                (Ok(loaded), selection) => (loaded.theme, selection),
+                (Err(error), _) => {
+                    tracing::warn!(%error, "configured theme unavailable; falling back to kanagawa-wave");
+                    match catalog.resolve(ThemeSelection::Bundled("kanagawa-wave".into())) {
+                        Ok(loaded) => (
+                            loaded.theme,
+                            ThemeSelection::Bundled("kanagawa-wave".into()),
+                        ),
+                        Err(error) => {
+                            tracing::warn!(%error, "bundled fallback unavailable; using hard-coded dark theme");
+                            (
+                                Theme::dark(),
+                                ThemeSelection::Bundled("kanagawa-wave".into()),
+                            )
+                        }
+                    }
+                }
+            }
+        }
     };
     let app = app::App::new();
 
@@ -405,7 +441,8 @@ async fn main() -> Result<()> {
         input_rx,
         cli_config: &cli_config,
         initial_theme,
-        initial_theme_name,
+        initial_selection,
+        catalog,
         mock_mode,
         shadow_mode: shadow_mode_enabled(&args),
         legacy_mode: legacy_mode_enabled(&args),
@@ -424,7 +461,8 @@ struct RunAppArgs<'a, H: HistoryStore + Send + Sync + 'static> {
     input_rx: mpsc::Receiver<pluto_engine::agent::AgentInput>,
     cli_config: &'a CliConfig,
     initial_theme: Theme,
-    initial_theme_name: String,
+    initial_selection: ThemeSelection,
+    catalog: ThemeCatalog,
     mock_mode: Option<mock::MockMode>,
     shadow_mode: bool,
     legacy_mode: bool,
@@ -440,7 +478,8 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
         input_rx,
         cli_config,
         initial_theme,
-        initial_theme_name,
+        initial_selection,
+        catalog,
         mock_mode,
         shadow_mode,
         legacy_mode,
@@ -450,7 +489,8 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
         ui::model::Mode::from_label(&cli_config.ui.mode),
         ui::model::UiLayout::from_label(&cli_config.ui.layout),
     );
-    let mut theme_name = initial_theme_name;
+    let mut active_theme = initial_selection;
+    let catalog = &catalog;
 
     crossterm::terminal::enable_raw_mode()?;
     let mut crossterm_events = crossterm::event::EventStream::new();
@@ -549,7 +589,8 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
                                 db,
                                 session_id,
                                 renderer: &mut renderer,
-                                theme_name: &mut theme_name,
+                                active_theme: &mut active_theme,
+                                catalog,
                             };
                             for effect in effects {
                                 execute_effect(
@@ -588,7 +629,8 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
                                     db,
                                     session_id,
                                     renderer: &mut renderer,
-                                    theme_name: &mut theme_name,
+                                    active_theme: &mut active_theme,
+                                    catalog,
                                 };
                                 for effect in effects {
                                     execute_effect(
@@ -619,7 +661,8 @@ async fn run_app<H: HistoryStore + Send + Sync + 'static>(args: RunAppArgs<'_, H
                                 db,
                                 session_id,
                                 renderer: &mut renderer,
-                                theme_name: &mut theme_name,
+                                active_theme: &mut active_theme,
+                                catalog,
                             };
                             for effect in effects {
                                 execute_effect(effect, dispatch, &mut ctx, state.screen())

@@ -123,8 +123,7 @@ fn reduce_enter(screen: &mut Screen) -> Vec<UiEffect> {
                 }
                 CommandEffect::SetTheme(name) => vec![
                     UiEffect::SetTheme {
-                        name: name.to_string(),
-                        theme: Theme::by_name(name),
+                        slug: name.to_string(),
                     },
                     UiEffect::PersistPreferences,
                 ],

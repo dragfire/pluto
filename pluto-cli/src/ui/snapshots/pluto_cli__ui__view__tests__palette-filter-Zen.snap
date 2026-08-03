@@ -2,5 +2,5 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
-▸ theme dark  switch to the dark theme (kanagawa)
+▸ theme dracula  Dracula
 › /theme d

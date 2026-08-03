@@ -21,14 +21,69 @@ pub struct CommandSpec {
 /// recognized as slash commands but are not palette rows.
 pub const COMMAND_REGISTRY: &[CommandSpec] = &[
     CommandSpec {
-        name: "theme dark",
-        summary: "switch to the dark theme (kanagawa)",
-        effect: CommandEffect::SetTheme("dark"),
+        name: "theme kanagawa-wave",
+        summary: "Kanagawa Wave",
+        effect: CommandEffect::SetTheme("kanagawa-wave"),
     },
     CommandSpec {
-        name: "theme light",
-        summary: "switch to the light theme (lotus)",
-        effect: CommandEffect::SetTheme("light"),
+        name: "theme kanagawa-lotus",
+        summary: "Kanagawa Lotus",
+        effect: CommandEffect::SetTheme("kanagawa-lotus"),
+    },
+    CommandSpec {
+        name: "theme catppuccin-mocha",
+        summary: "Catppuccin Mocha",
+        effect: CommandEffect::SetTheme("catppuccin-mocha"),
+    },
+    CommandSpec {
+        name: "theme catppuccin-latte",
+        summary: "Catppuccin Latte",
+        effect: CommandEffect::SetTheme("catppuccin-latte"),
+    },
+    CommandSpec {
+        name: "theme tokyo-night",
+        summary: "Tokyo Night",
+        effect: CommandEffect::SetTheme("tokyo-night"),
+    },
+    CommandSpec {
+        name: "theme nord",
+        summary: "Nord",
+        effect: CommandEffect::SetTheme("nord"),
+    },
+    CommandSpec {
+        name: "theme gruvbox-dark",
+        summary: "Gruvbox Dark",
+        effect: CommandEffect::SetTheme("gruvbox-dark"),
+    },
+    CommandSpec {
+        name: "theme rose-pine",
+        summary: "Rosé Pine",
+        effect: CommandEffect::SetTheme("rose-pine"),
+    },
+    CommandSpec {
+        name: "theme solarized-dark",
+        summary: "Solarized Dark",
+        effect: CommandEffect::SetTheme("solarized-dark"),
+    },
+    CommandSpec {
+        name: "theme one-dark",
+        summary: "One Dark",
+        effect: CommandEffect::SetTheme("one-dark"),
+    },
+    CommandSpec {
+        name: "theme dracula",
+        summary: "Dracula",
+        effect: CommandEffect::SetTheme("dracula"),
+    },
+    CommandSpec {
+        name: "theme everforest",
+        summary: "Everforest",
+        effect: CommandEffect::SetTheme("everforest"),
+    },
+    CommandSpec {
+        name: "theme ayu-mirage",
+        summary: "Ayu Mirage",
+        effect: CommandEffect::SetTheme("ayu-mirage"),
     },
     CommandSpec {
         name: "layout zen",
@@ -73,6 +128,13 @@ pub fn resolve_enter(screen: &Screen) -> CommandResolution {
     if let Some(spec) = COMMAND_REGISTRY.iter().find(|spec| name == Some(spec.name)) {
         return CommandResolution::Effect(spec.effect);
     }
+    if matches!(name, Some("theme dark" | "theme light")) {
+        return CommandResolution::Effect(CommandEffect::SetTheme(if name == Some("theme dark") {
+            "kanagawa-wave"
+        } else {
+            "kanagawa-lotus"
+        }));
+    }
     if trimmed == "/expand" {
         return CommandResolution::Effect(CommandEffect::Expand(None));
     }
@@ -101,7 +163,7 @@ mod tests {
 
     #[test]
     fn registry_is_exhaustive_for_palette() {
-        assert_eq!(COMMAND_REGISTRY.len(), 4);
+        assert_eq!(COMMAND_REGISTRY.len(), 15);
         assert!(
             COMMAND_REGISTRY
                 .iter()
@@ -123,7 +185,7 @@ mod tests {
         fill(&mut screen, "/theme dark");
         assert_eq!(
             resolve_enter(&screen),
-            CommandResolution::Effect(CommandEffect::SetTheme("dark"))
+            CommandResolution::Effect(CommandEffect::SetTheme("kanagawa-wave"))
         );
     }
 

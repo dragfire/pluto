@@ -41,14 +41,17 @@ impl UiConfig {
 
 #[derive(Debug, Deserialize)]
 pub struct ThemeConfig {
-    #[serde(default = "ThemeConfig::default_name")]
-    pub name: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
 }
 
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
-            name: Self::default_name(),
+            name: Some(Self::default_name()),
+            file: None,
         }
     }
 }
@@ -97,6 +100,7 @@ impl CliConfig {
             .as_table_mut()
             .context("[theme] must be a table")?;
         theme_table.insert("name".to_string(), toml::Value::String(theme.to_string()));
+        theme_table.remove("file");
 
         let out = toml::to_string(&doc).context("Failed to serialize config")?;
         fs::write(path, out).with_context(|| format!("Failed to write config file at {path}"))
@@ -138,11 +142,15 @@ mod tests {
             content.contains("name = \"light\""),
             "theme name missing:\n{content}"
         );
+        assert!(
+            !content.contains("file ="),
+            "theme.file was not removed:\n{content}"
+        );
 
         let parsed: CliConfig = toml::from_str(&content).unwrap();
         assert_eq!(parsed.ui.mode, "plan");
         assert_eq!(parsed.ui.layout, "zen");
-        assert_eq!(parsed.theme.name, "light");
+        assert_eq!(parsed.theme.name.as_deref(), Some("light"));
 
         fs::remove_dir_all(&dir).ok();
     }

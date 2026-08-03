@@ -399,7 +399,24 @@
       surface: "#2A2A37",
       border: "#54546D"
     };
-    const PALETTES = {
+    const PALETTE_JSON = String.raw`[
+      {"version":1,"name":"Kanagawa Wave","colors":{"user":"#7E9CD8","assistant":"#DCD7BA","reasoning":"#A6936A","tool_call":"#957FB8","tool_result":"#98BB6C","error":"#E82424","status":"#7FB4CA","muted":"#727169"}},
+      {"version":1,"name":"Kanagawa Lotus","colors":{"user":"#4D699B","assistant":"#545464","reasoning":"#8A7B63","tool_call":"#624C83","tool_result":"#6F894E","error":"#C84053","status":"#597B75","muted":"#8A8980"}},
+      {"version":1,"name":"Catppuccin Mocha","colors":{"user":"#89B4FA","assistant":"#CDD6F4","reasoning":"#9399B2","tool_call":"#CBA6F7","tool_result":"#A6E3A1","error":"#F38BA8","status":"#94E2D5","muted":"#6C7086"}},
+      {"version":1,"name":"Catppuccin Latte","colors":{"user":"#1E66F5","assistant":"#4C4F69","reasoning":"#7C7F93","tool_call":"#8839EF","tool_result":"#40A02B","error":"#D20F39","status":"#179299","muted":"#8C8FA1"}},
+      {"version":1,"name":"Tokyo Night","colors":{"user":"#7AA2F7","assistant":"#C0CAF5","reasoning":"#737AA2","tool_call":"#BB9AF7","tool_result":"#9ECE6A","error":"#F7768E","status":"#7DCFFF","muted":"#565F89"}},
+      {"version":1,"name":"Nord","colors":{"user":"#88C0D0","assistant":"#ECEFF4","reasoning":"#8F9AAF","tool_call":"#B48EAD","tool_result":"#A3BE8C","error":"#BF616A","status":"#81A1C1","muted":"#7B88A1"}},
+      {"version":1,"name":"Gruvbox Dark","colors":{"user":"#83A598","assistant":"#EBDBB2","reasoning":"#A89984","tool_call":"#D3869B","tool_result":"#B8BB26","error":"#FB4934","status":"#8EC07C","muted":"#928374"}},
+      {"version":1,"name":"Rosé Pine","colors":{"user":"#C4A7E7","assistant":"#E0DEF4","reasoning":"#908CAA","tool_call":"#EBBCBA","tool_result":"#9CCFD8","error":"#EB6F92","status":"#31748F","muted":"#6E6A86"}},
+      {"version":1,"name":"Solarized Dark","colors":{"user":"#268BD2","assistant":"#EEE8D5","reasoning":"#839496","tool_call":"#6C71C4","tool_result":"#859900","error":"#DC322F","status":"#2AA198","muted":"#657B83"}},
+      {"version":1,"name":"One Dark","colors":{"user":"#61AFEF","assistant":"#ABB2BF","reasoning":"#7F848E","tool_call":"#C678DD","tool_result":"#98C379","error":"#E06C75","status":"#56B6C2","muted":"#5C6370"}},
+      {"version":1,"name":"Dracula","colors":{"user":"#8BE9FD","assistant":"#F8F8F2","reasoning":"#7A86B8","tool_call":"#BD93F9","tool_result":"#50FA7B","error":"#FF5555","status":"#FFB86C","muted":"#6272A4"}},
+      {"version":1,"name":"Everforest","colors":{"user":"#7FBBB3","assistant":"#D3C6AA","reasoning":"#859289","tool_call":"#D699B6","tool_result":"#A7C080","error":"#E67E80","status":"#DBBC7F","muted":"#7A8478"}},
+      {"version":1,"name":"Ayu Mirage","colors":{"user":"#73D0FF","assistant":"#CCCAC2","reasoning":"#707A8C","tool_call":"#D2A6FF","tool_result":"#AAD94C","error":"#F28779","status":"#FFCC66","muted":"#6C7A8B"}}
+    ]`;
+    const PALETTES = Object.fromEntries(JSON.parse(PALETTE_JSON).map(palette => [palette.name, palette]));
+    /*
+    const LEGACY_PALETTES = {
       "Kanagawa Wave": themePalette("Kanagawa Wave", {
         user: "#7E9CD8", assistant: "#DCD7BA", reasoning: "#A6936A", tool_call: "#957FB8",
         tool_result: "#98BB6C", error: "#E82424", status: "#7FB4CA", muted: "#727169"
@@ -453,6 +470,7 @@
         tool_result: "#AAD94C", error: "#F28779", status: "#FFCC66", muted: "#6C7A8B"
       })
     };
+    */
 
     const $ = (selector, root = document) => root.querySelector(selector);
     const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];

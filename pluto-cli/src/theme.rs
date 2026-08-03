@@ -2,6 +2,7 @@ use crate::config::ThemeConfig;
 use anyhow::{Context, Result, bail};
 use crossterm::style::Color;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -21,6 +22,17 @@ pub struct Theme {
 pub struct LoadedTheme {
     pub name: String,
     pub theme: Theme,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeSelection {
+    Bundled(String),
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct ThemeCatalog {
+    themes: BTreeMap<String, LoadedTheme>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,8 +70,8 @@ impl Theme {
     /// silent.
     pub fn by_name(name: &str) -> Theme {
         match name {
-            "dark" => Theme::dark(),
-            "light" => Theme::light(),
+            "dark" | "kanagawa-wave" => Theme::dark(),
+            "light" | "kanagawa-lotus" => Theme::light(),
             other => {
                 tracing::warn!(name = other, "unknown theme name, falling back to dark");
                 Theme::dark()
@@ -131,6 +143,90 @@ impl Theme {
     }
 }
 
+impl ThemeCatalog {
+    pub fn load(root: impl AsRef<Path>) -> Self {
+        let directory = root.as_ref().join("themes");
+        let mut themes = BTreeMap::new();
+        for slug in BUNDLED_THEME_SLUGS {
+            let path = directory.join(format!("{slug}.json"));
+            match Theme::load_file(&path) {
+                Ok(theme) => {
+                    themes.insert((*slug).to_string(), theme);
+                }
+                Err(error) => {
+                    tracing::warn!(theme = slug, %error, "invalid bundled theme excluded")
+                }
+            }
+        }
+        Self { themes }
+    }
+
+    pub fn resolve(&self, selection: ThemeSelection) -> Result<LoadedTheme> {
+        match selection {
+            ThemeSelection::File(path) => Theme::load_file(path),
+            ThemeSelection::Bundled(slug) => self
+                .themes
+                .get(&canonical_slug(&slug))
+                .cloned()
+                .with_context(|| format!("unknown bundled theme {slug}")),
+        }
+    }
+
+    pub fn contains(&self, slug: &str) -> bool {
+        self.themes.contains_key(slug)
+    }
+    pub fn slugs(&self) -> impl Iterator<Item = &str> {
+        self.themes.keys().map(String::as_str)
+    }
+}
+
+pub const BUNDLED_THEME_SLUGS: &[&str] = &[
+    "kanagawa-wave",
+    "kanagawa-lotus",
+    "catppuccin-mocha",
+    "catppuccin-latte",
+    "tokyo-night",
+    "nord",
+    "gruvbox-dark",
+    "rose-pine",
+    "solarized-dark",
+    "one-dark",
+    "dracula",
+    "everforest",
+    "ayu-mirage",
+];
+
+fn canonical_slug(slug: &str) -> String {
+    match slug {
+        "dark" => "kanagawa-wave".into(),
+        "light" => "kanagawa-lotus".into(),
+        value => value.into(),
+    }
+}
+
+pub fn selection_from_config(
+    config: &ThemeConfig,
+    config_path: impl AsRef<Path>,
+) -> ThemeSelection {
+    let base = config_path
+        .as_ref()
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    if let Some(file) = &config.file {
+        if config.name.is_some() {
+            tracing::warn!("[theme] contains both name and file; file wins");
+        }
+        return ThemeSelection::File(base.join(file));
+    }
+    ThemeSelection::Bundled(
+        config
+            .name
+            .as_deref()
+            .unwrap_or("kanagawa-wave")
+            .to_string(),
+    )
+}
+
 /// Parse `--theme-file PATH` and `--theme-file=PATH` without imposing a
 /// framework on the CLI's existing argument handling.
 pub fn theme_file_arg(args: &[String]) -> Result<Option<PathBuf>> {
@@ -173,13 +269,17 @@ fn parse_hex(role: &str, value: &str) -> Result<Color> {
 
 impl From<&ThemeConfig> for Theme {
     fn from(config: &ThemeConfig) -> Self {
-        Theme::by_name(&config.name)
+        Theme::by_name(config.name.as_deref().unwrap_or("kanagawa-wave"))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Theme, theme_file_arg};
+    use super::{
+        BUNDLED_THEME_SLUGS, Theme, ThemeCatalog, ThemeSelection, selection_from_config,
+        theme_file_arg,
+    };
+    use crate::config::ThemeConfig;
     use crossterm::style::Color;
     use std::fs;
 
@@ -264,6 +364,68 @@ mod tests {
         assert_eq!(
             theme_file_arg(&["--theme-file=other.json".into()]).unwrap(),
             Some("other.json".into())
+        );
+    }
+
+    #[test]
+    fn all_bundled_assets_are_valid_and_catalogued() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let catalog = ThemeCatalog::load(root);
+        assert_eq!(catalog.slugs().count(), BUNDLED_THEME_SLUGS.len());
+        for slug in BUNDLED_THEME_SLUGS {
+            let value: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(root.join("themes").join(format!("{slug}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(value["version"], 1);
+            assert_eq!(value["colors"].as_object().unwrap().len(), 8);
+            assert!(catalog.contains(slug));
+        }
+    }
+
+    #[test]
+    fn studio_embedded_palettes_match_shipped_assets() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let studio = fs::read_to_string(root.join("pluto-theme-studio.html")).unwrap();
+        let start = studio.find("const PALETTE_JSON = String.raw`").unwrap()
+            + "const PALETTE_JSON = String.raw`".len();
+        let json = &studio[start..start + studio[start..].find('`').unwrap()];
+        let embedded: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
+        assert_eq!(embedded.len(), BUNDLED_THEME_SLUGS.len());
+        for palette in embedded {
+            let name = palette["name"].as_str().unwrap();
+            let slug = BUNDLED_THEME_SLUGS
+                .iter()
+                .find(|slug| {
+                    let asset: serde_json::Value = serde_json::from_str(
+                        &fs::read_to_string(root.join("themes").join(format!("{slug}.json")))
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    asset["name"] == name
+                })
+                .unwrap();
+            let asset: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(root.join("themes").join(format!("{slug}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(palette, asset);
+        }
+    }
+
+    #[test]
+    fn config_file_selection_is_relative_and_wins_over_name() {
+        let config = ThemeConfig {
+            name: Some("nord".into()),
+            file: Some("themes/custom.json".into()),
+        };
+        assert_eq!(
+            selection_from_config(&config, "/tmp/project/pluto.toml"),
+            ThemeSelection::File("/tmp/project/themes/custom.json".into())
         );
     }
 }
