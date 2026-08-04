@@ -36,9 +36,8 @@ const MEASURED_RUNS: usize = 5;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Work {
-    operations: usize,
     payload_bytes: usize,
-    line_writes: usize,
+    line_breaks: usize,
 }
 
 #[derive(Debug, Default)]
@@ -56,9 +55,8 @@ impl Samples {
         self.normalize.push(timing.normalize);
         self.compile.push(timing.compile);
         self.emit.push(timing.emit);
-        self.work.operations += work.operations;
         self.work.payload_bytes += work.payload_bytes;
-        self.work.line_writes += work.line_writes;
+        self.work.line_breaks += work.line_breaks;
     }
 
     fn summary(&self) -> Summary {
@@ -111,6 +109,15 @@ struct ProfileAccumulator<'a> {
     divergence_examples: &'a mut Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ProfileCase {
+    layout: UiLayout,
+    width: u16,
+    height: u16,
+    measured: bool,
+    order_offset: usize,
+}
+
 #[derive(Debug)]
 struct CountingSink {
     terminal: VirtualTerminal,
@@ -132,10 +139,9 @@ impl CountingSink {
 
 impl TermSink for CountingSink {
     fn exec(&mut self, op: &TermOp) -> IoResult<()> {
-        self.work.operations += 1;
         if let TermOp::Write(text) = op {
             self.work.payload_bytes += text.len();
-            self.work.line_writes += text.split("\r\n").count();
+            self.work.line_breaks += text.matches("\r\n").count();
         }
         self.terminal.exec(op)
     }
@@ -168,16 +174,14 @@ impl Backend for CountingBackend {
     type Error = std::io::Error;
 
     fn command(&mut self, command: TerminalCommand) -> std::result::Result<(), Self::Error> {
-        self.work.operations += 1;
         if matches!(command, TerminalCommand::NewLine) {
             self.work.payload_bytes += 2;
+            self.work.line_breaks += 1;
         }
         self.terminal.command(command)
     }
 
     fn write(&mut self, line: &RenderLine) -> std::result::Result<(), Self::Error> {
-        self.work.operations += 1;
-        self.work.line_writes += 1;
         self.work.payload_bytes += encode_line(line).len();
         self.terminal.write(line)
     }
@@ -241,74 +245,38 @@ fn event_label(action: &FixtureAction) -> &'static str {
 
 fn profile_once(
     fixture: &[FixtureLine],
-    layout: UiLayout,
-    width: u16,
-    height: u16,
-    measured: bool,
+    case: ProfileCase,
     output: &mut ProfileAccumulator<'_>,
     registry: &CommandRegistry,
 ) -> Result<()> {
+    let ProfileCase {
+        layout,
+        width,
+        height,
+        measured,
+        order_offset,
+    } = case;
     let mut legacy_screen = Screen::new();
     legacy_screen.layout = layout;
     let mut legacy = Renderer::with_sink(CountingSink::new(width, height), Theme::dark());
     let mut new = NewProfileRenderer::new(layout, width, height);
 
-    for line in fixture {
+    for (event_index, line) in fixture.iter().enumerate() {
         apply(&mut legacy_screen, line);
         apply(&mut new.screen, line);
 
-        let total_started = Instant::now();
-        let started = Instant::now();
-        let legacy_frame = view::normalize_with_registry(
-            &mut legacy_screen,
-            legacy.skin(),
-            legacy.theme(),
-            width,
-            height,
-            registry,
-        );
-        let legacy_normalize = started.elapsed();
-        let started = Instant::now();
-        legacy
-            .draw_frame(legacy_frame, height)
-            .context("legacy renderer failed during profiling")?;
-        let legacy_emit = started.elapsed();
-        let legacy_timing = DrawTiming {
-            total: total_started.elapsed(),
-            normalize: legacy_normalize,
-            compile: Duration::default(),
-            emit: legacy_emit,
+        let (legacy_timing, new_timing) = if (event_index + order_offset).is_multiple_of(2) {
+            let legacy_timing =
+                draw_legacy(&mut legacy_screen, &mut legacy, width, height, registry)?;
+            let new_timing = draw_new(&mut new, width, height, registry)?;
+            (legacy_timing, new_timing)
+        } else {
+            let new_timing = draw_new(&mut new, width, height, registry)?;
+            let legacy_timing =
+                draw_legacy(&mut legacy_screen, &mut legacy, width, height, registry)?;
+            (legacy_timing, new_timing)
         };
         let legacy_work = legacy.sink_mut().take_work();
-
-        let total_started = Instant::now();
-        let started = Instant::now();
-        let normalized = view::normalize_with_registry(
-            &mut new.screen,
-            new.compiler.skin(),
-            new.compiler.theme(),
-            width,
-            height,
-            registry,
-        );
-        let new_normalize = started.elapsed();
-        let started = Instant::now();
-        let frame = new
-            .compiler
-            .compile_layout(normalized, Size::new(width, height));
-        let new_compile = started.elapsed();
-        let started = Instant::now();
-        new.driver
-            .render(&frame, &new.previous)
-            .context("new renderer failed during profiling")?;
-        let new_emit = started.elapsed();
-        new.previous = frame;
-        let new_timing = DrawTiming {
-            total: total_started.elapsed(),
-            normalize: new_normalize,
-            compile: new_compile,
-            emit: new_emit,
-        };
         let new_work = new.driver.backend_mut().take_work();
 
         let legacy_terminal = TerminalState::sample(&legacy.sink().terminal);
@@ -346,6 +314,73 @@ fn profile_once(
     Ok(())
 }
 
+fn draw_legacy(
+    screen: &mut Screen,
+    renderer: &mut Renderer<CountingSink>,
+    width: u16,
+    height: u16,
+    registry: &CommandRegistry,
+) -> Result<DrawTiming> {
+    let total_started = Instant::now();
+    let started = Instant::now();
+    let frame = view::normalize_with_registry(
+        screen,
+        renderer.skin(),
+        renderer.theme(),
+        width,
+        height,
+        registry,
+    );
+    let normalize = started.elapsed();
+    let started = Instant::now();
+    renderer
+        .draw_frame(frame, height)
+        .context("legacy renderer failed during profiling")?;
+    Ok(DrawTiming {
+        total: total_started.elapsed(),
+        normalize,
+        compile: Duration::default(),
+        emit: started.elapsed(),
+    })
+}
+
+fn draw_new(
+    renderer: &mut NewProfileRenderer,
+    width: u16,
+    height: u16,
+    registry: &CommandRegistry,
+) -> Result<DrawTiming> {
+    let total_started = Instant::now();
+    let started = Instant::now();
+    let normalized = view::normalize_with_registry(
+        &mut renderer.screen,
+        renderer.compiler.skin(),
+        renderer.compiler.theme(),
+        width,
+        height,
+        registry,
+    );
+    let normalize = started.elapsed();
+    let started = Instant::now();
+    let frame = renderer
+        .compiler
+        .compile_layout(normalized, Size::new(width, height));
+    let compile = started.elapsed();
+    let started = Instant::now();
+    renderer
+        .driver
+        .render(&frame, &renderer.previous)
+        .context("new renderer failed during profiling")?;
+    let emit = started.elapsed();
+    renderer.previous = frame;
+    Ok(DrawTiming {
+        total: total_started.elapsed(),
+        normalize,
+        compile,
+        emit,
+    })
+}
+
 fn percentile(samples: &[Duration], percentile: f64) -> Duration {
     if samples.is_empty() {
         return Duration::default();
@@ -376,8 +411,8 @@ fn print_pair(label: &str, pair: &PairSamples) {
         ratio(new.p95, legacy.p95),
         legacy.work.payload_bytes,
         new.work.payload_bytes,
-        legacy.work.line_writes,
-        new.work.line_writes,
+        legacy.work.line_breaks,
+        new.work.line_breaks,
         pair.divergences,
     );
 }
@@ -387,20 +422,18 @@ fn print_detail(label: &str, pair: &PairSamples) {
     let new = pair.new.summary();
     println!("\n{label}");
     println!(
-        "  legacy median={:.1}µs p95={:.1}µs p99={:.1}µs max={:.1}µs ops={}",
+        "  legacy median={:.1}µs p95={:.1}µs p99={:.1}µs max={:.1}µs",
         legacy.median.as_secs_f64() * 1e6,
         legacy.p95.as_secs_f64() * 1e6,
         legacy.p99.as_secs_f64() * 1e6,
         legacy.max.as_secs_f64() * 1e6,
-        legacy.work.operations,
     );
     println!(
-        "  new    median={:.1}µs p95={:.1}µs p99={:.1}µs max={:.1}µs ops={}",
+        "  new    median={:.1}µs p95={:.1}µs p99={:.1}µs max={:.1}µs",
         new.median.as_secs_f64() * 1e6,
         new.p95.as_secs_f64() * 1e6,
         new.p99.as_secs_f64() * 1e6,
         new.max.as_secs_f64() * 1e6,
-        new.work.operations,
     );
     println!(
         "  legacy stage p95: normalize={:.1}µs emit={:.1}µs",
@@ -452,8 +485,8 @@ fn run_profile(
             "ratio",
             "old bytes",
             "new bytes",
-            "old rows",
-            "new rows",
+            "old breaks",
+            "new breaks",
             "div",
         );
     }
@@ -463,21 +496,43 @@ fn run_profile(
             for &height in heights {
                 let mut pair = PairSamples::default();
                 for fixture in &fixtures {
-                    for _ in 0..warmups {
+                    for iteration in 0..warmups {
                         let mut output = ProfileAccumulator {
                             total: &mut pair,
                             events: &mut events,
                             divergence_examples: &mut divergence_examples,
                         };
-                        profile_once(fixture, layout, width, height, false, &mut output, registry)?;
+                        profile_once(
+                            fixture,
+                            ProfileCase {
+                                layout,
+                                width,
+                                height,
+                                measured: false,
+                                order_offset: iteration,
+                            },
+                            &mut output,
+                            registry,
+                        )?;
                     }
-                    for _ in 0..iterations {
+                    for iteration in 0..iterations {
                         let mut output = ProfileAccumulator {
                             total: &mut pair,
                             events: &mut events,
                             divergence_examples: &mut divergence_examples,
                         };
-                        profile_once(fixture, layout, width, height, true, &mut output, registry)?;
+                        profile_once(
+                            fixture,
+                            ProfileCase {
+                                layout,
+                                width,
+                                height,
+                                measured: true,
+                                order_offset: iteration,
+                            },
+                            &mut output,
+                            registry,
+                        )?;
                     }
                 }
                 if print {
@@ -498,8 +553,8 @@ fn run_profile(
             "ratio",
             "old bytes",
             "new bytes",
-            "old rows",
-            "new rows",
+            "old breaks",
+            "new breaks",
             "div",
         );
         for (event, pair) in &events {
@@ -522,12 +577,10 @@ fn run_profile(
                 all.new.normalize.extend(pair.new.normalize.iter().copied());
                 all.new.compile.extend(pair.new.compile.iter().copied());
                 all.new.emit.extend(pair.new.emit.iter().copied());
-                all.legacy.work.operations += pair.legacy.work.operations;
                 all.legacy.work.payload_bytes += pair.legacy.work.payload_bytes;
-                all.legacy.work.line_writes += pair.legacy.work.line_writes;
-                all.new.work.operations += pair.new.work.operations;
+                all.legacy.work.line_breaks += pair.legacy.work.line_breaks;
                 all.new.work.payload_bytes += pair.new.work.payload_bytes;
-                all.new.work.line_writes += pair.new.work.line_writes;
+                all.new.work.line_breaks += pair.new.work.line_breaks;
                 all.divergences += pair.divergences;
                 all
             });
@@ -646,6 +699,16 @@ mod tests {
                 .values()
                 .all(|pair| !pair.legacy.durations.is_empty() && !pair.new.durations.is_empty())
         );
+        for (event, pair) in &result.events {
+            assert_eq!(
+                pair.legacy.work.payload_bytes, pair.new.work.payload_bytes,
+                "{event} payload bytes"
+            );
+            assert_eq!(
+                pair.legacy.work.line_breaks, pair.new.work.line_breaks,
+                "{event} line breaks"
+            );
+        }
     }
 
     #[test]
