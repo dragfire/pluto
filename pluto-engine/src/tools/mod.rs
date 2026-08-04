@@ -12,7 +12,7 @@ use crate::config::ToolsConfig;
 use crate::providers::ToolCall;
 use crate::registry::{Named, Registry};
 
-pub use context::ExecutionContext;
+pub use context::{ExecutionContext, ExecutionPolicy};
 
 /// Errors produced by the tool registry during `execute_call`.
 ///

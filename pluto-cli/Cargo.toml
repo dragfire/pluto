@@ -9,7 +9,7 @@ anyhow = "1.0.102"
 dotenvy = "0.15.7"
 pluto-engine = { version = "0.1.0", path = "../pluto-engine" }
 repomap = { version = "0.1.0", path = "../repomap" }
-tokio = { version = "1.40", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.40", features = ["macros", "rt-multi-thread", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2.5"
@@ -22,6 +22,8 @@ toml = "0.8"
 termimad = "0.34.1"
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 unicode-width = "0.2"
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.13", features = ["json", "stream"] }
 
 [dev-dependencies]
 proptest = "1"
@@ -30,6 +32,8 @@ vt100 = "0.16"
 criterion = "0.8.2"
 iai-callgrind = "0.16.1"
 dhat = "0.3.3"
+tempfile = "3"
+wiremock = "0.6"
 
 [[bench]]
 name = "renderers"

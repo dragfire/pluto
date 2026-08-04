@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pluto.dev/schemas/pluto.events.v1.schema.json",
+  "title": "Pluto event stream record",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "sequence",
+    "timestamp",
+    "session_id",
+    "pluto_version",
+    "provider_id",
+    "model_id",
+    "kind"
+  ],
+  "properties": {
+    "schema_version": { "const": "pluto.events/v1" },
+    "sequence": { "type": "integer", "minimum": 1 },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "session_id": { "type": "string", "minLength": 1 },
+    "pluto_version": { "type": "string", "minLength": 1 },
+    "provider_id": { "type": "string", "minLength": 1 },
+    "model_id": { "type": "string", "minLength": 1 },
+    "kind": {
+      "enum": [
+        "session_started",
+        "user_prompt",
+        "assistant_delta",
+        "tool_started",
+        "tool_result",
+        "usage",
+        "error",
+        "terminal"
+      ]
+    }
+  },
+  "additionalProperties": true
+}

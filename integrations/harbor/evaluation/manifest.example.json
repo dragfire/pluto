@@ -1,0 +1,49 @@
+{
+  "schema_version": "pluto.evaluation/v1",
+  "pluto_release": {
+    "version": "0.1.0",
+    "sha256": "REPLACE_WITH_RELEASE_SHA256",
+    "url": "REPLACE_WITH_IMMUTABLE_RELEASE_URL",
+    "source_commit": "REPLACE_WITH_SOURCE_COMMIT"
+  },
+  "harbor_commit": "97e65926410ba6b9cef15cd5d9bf9a0c700cef26",
+  "dataset": "terminal-bench/terminal-bench-2-1",
+  "dataset_digest": "sha256:160982fccbabbab12edc149f290097e1cad82b9b8c902633d62c1f80be7b69a3",
+  "model": "REPLACE_WITH_EXACT_PROVIDER_MODEL_ID",
+  "base_url": "https://api.openai.com/v1/chat/completions",
+  "api_key_env": "OPENAI_API_KEY",
+  "agent_import_path": "harbor_pluto.agent:PlutoAgent",
+  "prompt_sha256": "REPLACE_WITH_PROMPT_SHA256",
+  "concurrency": 4,
+  "transient_retries": 3,
+  "smoke_tasks": [
+    "regex-log",
+    "git-multibranch",
+    "openssl-selfsigned-cert",
+    "large-scale-text-editing",
+    "cancel-async-tasks"
+  ],
+  "stratified_tasks": [
+    "build-cython-ext",
+    "build-pmars",
+    "configure-git-webserver",
+    "db-wal-recovery",
+    "dna-insert",
+    "extract-elf",
+    "filter-js-from-html",
+    "fix-code-vulnerability",
+    "git-leak-recovery",
+    "headless-terminal",
+    "kv-store-grpc",
+    "log-summary-date-ranges",
+    "multi-source-data-merger",
+    "nginx-request-logging",
+    "portfolio-optimization",
+    "pypi-server",
+    "sanitize-git-repo",
+    "sqlite-db-truncate",
+    "vulnerable-secret",
+    "write-compressor"
+  ],
+  "non_secret_environment_names": ["OPENAI_API_KEY"]
+}

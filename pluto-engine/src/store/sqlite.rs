@@ -8,7 +8,7 @@ use sqlx::{
 
 use crate::{
     agent::AgentState,
-    store::{HistoryStore, Message},
+    store::{HistoryStore, Message, Role},
 };
 
 pub struct SqliteStore {
@@ -17,12 +17,13 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     /// Current schema version. Bump on any breaking change to persisted shapes.
-    /// v1: introduces `AgentState { Idle, AwaitingLlm, ExecutingTools, Faulted }`,
+    /// v1: introduces `AgentState { Idle, AwaitingLlm, ExecutingTools, Faulted }`.
+    /// v2: persists assistant tool calls alongside messages.
     /// replacing the old `AwaitingUser`/`Finished` enum. Older rows cannot be
     /// deserialized into the new enum, so the `agent_states` table is wiped
     /// once on the first connect at v1.
     #[allow(dead_code)]
-    const SCHEMA_VERSION: i64 = 1;
+    const SCHEMA_VERSION: i64 = 2;
 
     pub async fn connect(path: &str) -> Result<Self> {
         let options = SqliteConnectOptions::new()
@@ -57,7 +58,8 @@ impl SqliteStore {
                    session_id TEXT NOT NULL,
                    role TEXT NOT NULL,
                    content TEXT NOT NULL,
-                   tool_call_id TEXT
+                   tool_call_id TEXT,
+                   tool_calls_json TEXT
             )",
         )
         .execute(&pool)
@@ -115,6 +117,25 @@ impl SqliteStore {
             tracing::info!(from = current, to = 1, "schema migration applied");
         }
 
+        if current < 2 {
+            let has_column: bool =
+                sqlx::query_scalar("SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'tool_calls_json'")
+                    .fetch_one(pool)
+                    .await?;
+            if !has_column {
+                sqlx::query("ALTER TABLE messages ADD COLUMN tool_calls_json TEXT")
+                    .execute(pool)
+                    .await?;
+            }
+            sqlx::query(
+                "INSERT INTO schema_meta (key, value) VALUES ('version', '2')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .execute(pool)
+            .await?;
+            tracing::info!(from = current.max(1), to = 2, "schema migration applied");
+        }
+
         Ok(())
     }
 }
@@ -122,22 +143,45 @@ impl SqliteStore {
 #[async_trait]
 impl HistoryStore for SqliteStore {
     async fn load_history(&self, session_id: &str) -> Result<Vec<Message>> {
-        let messages: Vec<Message> = sqlx::query_as("SELECT * FROM messages WHERE session_id = ?")
-            .bind(session_id)
-            .fetch_all(&self.pool)
-            .await?;
+        let rows: Vec<(Role, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT role, content, tool_call_id, tool_calls_json
+             FROM messages WHERE session_id = ? ORDER BY id",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
 
-        Ok(messages)
+        rows.into_iter()
+            .map(|(role, content, tool_call_id, tool_calls_json)| {
+                let tool_calls = tool_calls_json
+                    .map(|json| serde_json::from_str(&json))
+                    .transpose()?
+                    .unwrap_or_default();
+                Ok(Message {
+                    role,
+                    content,
+                    tool_call_id,
+                    tool_calls,
+                })
+            })
+            .collect()
     }
 
     async fn save_message(&self, session_id: &str, msg: Message) -> Result<()> {
         sqlx::query(
-            "INSERT INTO messages (role, session_id, tool_call_id, content) VALUES (?, ?, ?, ?)",
+            "INSERT INTO messages
+             (role, session_id, tool_call_id, content, tool_calls_json)
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(&msg.role)
         .bind(session_id)
         .bind(&msg.tool_call_id)
         .bind(&msg.content)
+        .bind(if msg.tool_calls.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&msg.tool_calls)?)
+        })
         .execute(&self.pool)
         .await?;
         Ok(())

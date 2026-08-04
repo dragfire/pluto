@@ -1,6 +1,4 @@
-use anyhow::Result;
-
 #[tokio::main]
-async fn main() -> Result<()> {
-    pluto_cli::runtime::run().await
+async fn main() {
+    std::process::exit(pluto_cli::runtime::run().await);
 }

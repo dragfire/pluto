@@ -36,6 +36,7 @@ pub enum Workload {
     Keystroke,
     StreamingMarkdown,
     ToolOutput,
+    LargeToolCancellation,
     Overflow,
     Resize,
 }
@@ -84,6 +85,28 @@ impl RenderCase {
                         .join("\n"),
                     status: ToolStatus::Ok,
                 });
+            }
+            Workload::LargeToolCancellation => {
+                screen.on_event(AgentEvent::ToolStarted {
+                    id: "large-result".into(),
+                    name: "bash".into(),
+                    args: "produce bounded diagnostics".into(),
+                });
+                screen.on_event(AgentEvent::ToolResult {
+                    id: "large-result".into(),
+                    name: "bash".into(),
+                    output: (0..2_000)
+                        .map(|line| format!("bounded diagnostic line {line}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    status: ToolStatus::Ok,
+                });
+                screen.on_event(AgentEvent::ToolStarted {
+                    id: "cancelled-tool".into(),
+                    name: "bash".into(),
+                    args: "long-running operation".into(),
+                });
+                screen.on_event(AgentEvent::TurnCancelled);
             }
             Workload::Overflow => {
                 screen.on_text_chunk(

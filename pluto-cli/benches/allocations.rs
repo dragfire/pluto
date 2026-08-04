@@ -18,6 +18,7 @@ fn main() {
         (Workload::Keystroke, "keystroke"),
         (Workload::StreamingMarkdown, "markdown"),
         (Workload::ToolOutput, "tool"),
+        (Workload::LargeToolCancellation, "large-tool-cancellation"),
         (Workload::Overflow, "overflow"),
         (Workload::Resize, "resize"),
     ] {

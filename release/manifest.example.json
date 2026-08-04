@@ -1,0 +1,9 @@
+{
+  "schema_version": "pluto.release/v1",
+  "pluto_version": "0.1.0",
+  "source_commit": "REPLACE_WITH_RELEASE_COMMIT",
+  "target": "x86_64-unknown-linux-musl",
+  "artifact_url": "REPLACE_WITH_IMMUTABLE_HTTPS_RELEASE_URL",
+  "artifact_sha256": "REPLACE_WITH_SHA256",
+  "build_workflow": ".github/workflows/release.yml"
+}

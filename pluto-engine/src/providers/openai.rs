@@ -173,6 +173,23 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 if let Some(id) = &msg.tool_call_id {
                     json["tool_call_id"] = serde_json::json!(id);
                 }
+                if !msg.tool_calls.is_empty() {
+                    json["tool_calls"] = serde_json::Value::Array(
+                        msg.tool_calls
+                            .iter()
+                            .map(|call| {
+                                serde_json::json!({
+                                    "id": call.id.as_str(),
+                                    "type": "function",
+                                    "function": {
+                                        "name": call.name,
+                                        "arguments": call.args,
+                                    }
+                                })
+                            })
+                            .collect(),
+                    );
+                }
                 json
             })
             .collect();

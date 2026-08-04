@@ -1,12 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::mem::discriminant;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
-use crate::providers::{LlmProviderRegistry, ToolCall, ToolCallId};
-use crate::store::HistoryStore;
+use crate::providers::{LlmProviderRegistry, StreamEvent, ToolCall, ToolCallId};
+use crate::store::{HistoryStore, Message, Role};
 use crate::tools::{ExecutionContext, ToolRegistry};
 
 // ---------------------------------------------------------------------------
@@ -178,13 +181,69 @@ impl Agent for AgentSpec {
 impl AgentSpec {
     /// Built-in "build" agent — general-purpose coding agent with all tools.
     pub fn build() -> Self {
-        todo!("define build agent's system prompt + tool filter")
+        Self {
+            name: "build".to_string(),
+            provider: "openrouter".to_string(),
+            system_prompt: "You are an expert software engineer. Inspect the workspace, use the available tools when needed, and make precise, production-grade changes.".to_string(),
+            tools: ToolFilter::All,
+            max_turns: default_max_turns(),
+        }
     }
 
     /// Built-in "plan" agent — planning-only, no tool execution.
     pub fn plan() -> Self {
-        todo!("define plan agent's system prompt + no tools")
+        Self {
+            name: "plan".to_string(),
+            provider: "openrouter".to_string(),
+            system_prompt: "You are a software architecture planner. Analyze the request and produce a concrete implementation plan without modifying the workspace.".to_string(),
+            tools: ToolFilter::None,
+            max_turns: default_max_turns(),
+        }
     }
+}
+
+/// Resolves the active built-in or configured agent and rejects ambiguous
+/// custom definitions before the runner starts.
+pub fn resolve_agent(
+    active_name: &str,
+    built_in_provider: &str,
+    configured: &[AgentSpec],
+) -> Result<AgentSpec> {
+    anyhow::ensure!(!active_name.is_empty(), "active agent name cannot be empty");
+    if RESERVED_AGENTS.contains(&active_name) {
+        anyhow::ensure!(
+            !built_in_provider.is_empty(),
+            "active provider cannot be empty"
+        );
+    }
+
+    let mut names = HashSet::with_capacity(configured.len());
+    for spec in configured {
+        anyhow::ensure!(
+            !RESERVED_AGENTS.contains(&spec.name.as_str()),
+            "agent name '{}' is reserved",
+            spec.name
+        );
+        anyhow::ensure!(
+            names.insert(spec.name.as_str()),
+            "duplicate agent name '{}'",
+            spec.name
+        );
+    }
+
+    let mut spec = match active_name {
+        "build" => AgentSpec::build(),
+        "plan" => AgentSpec::plan(),
+        name => configured
+            .iter()
+            .find(|spec| spec.name == name)
+            .cloned()
+            .with_context(|| format!("unknown agent: {name}"))?,
+    };
+    if RESERVED_AGENTS.contains(&active_name) {
+        spec.provider = built_in_provider.to_string();
+    }
+    Ok(spec)
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +387,7 @@ pub enum AgentEvent {
         output_tokens: u32,
     },
     TurnComplete,
+    TurnCancelled,
     Error(String),
 }
 
@@ -399,6 +459,62 @@ impl<H: HistoryStore> AgentRunner<H> {
         Ok(())
     }
 
+    /// Returns the persisted FSM state for diagnostics and orchestration.
+    pub async fn state(&self, session_id: &str) -> Result<AgentState> {
+        self.history_store.get_state(session_id).await
+    }
+
+    /// Returns the persisted conversation history for diagnostics and export.
+    pub async fn history(&self, session_id: &str) -> Result<Vec<Message>> {
+        self.history_store.load_history(session_id).await
+    }
+
+    fn validate_configuration(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.spec.max_turns() > 0,
+            "agent '{}' must allow at least one turn",
+            self.spec.name()
+        );
+        anyhow::ensure!(
+            self.llm_providers.get(self.spec.provider_id()).is_some(),
+            "unknown provider: {}",
+            self.spec.provider_id()
+        );
+        if let ToolFilter::Subset(names) = self.spec.allowed_tools() {
+            for name in names {
+                anyhow::ensure!(
+                    self.tools.get(&name).is_some(),
+                    "agent '{}' allows unregistered tool '{}'",
+                    self.spec.name(),
+                    name
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_model_tool_calls(&self, calls: &[ToolCall]) -> Result<()> {
+        let mut ids = HashSet::with_capacity(calls.len());
+        for call in calls {
+            anyhow::ensure!(
+                !call.id.as_str().is_empty(),
+                "provider returned a tool call with an empty id"
+            );
+            anyhow::ensure!(
+                ids.insert(call.id.clone()),
+                "provider returned duplicate tool call id '{}'",
+                call.id.as_str()
+            );
+            anyhow::ensure!(
+                self.spec.allowed_tools().is_allowed(&call.name),
+                "agent '{}' cannot use tool '{}'",
+                self.spec.name(),
+                call.name
+            );
+        }
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // Pure state transition (free function — see below)
     // -----------------------------------------------------------------------
@@ -446,40 +562,171 @@ impl<H: HistoryStore> AgentRunner<H> {
         self: Arc<Self>,
         session_id: &str,
         mut input_rx: mpsc::Receiver<AgentInput>,
-    ) -> Result<()> {
+    ) -> Result<()>
+    where
+        H: 'static,
+    {
         tracing::info!(
             "--- BOOTING THE AGENT ACTOR LOOP ({}) ---",
             self.spec.name()
         );
+        self.validate_configuration()?;
 
         let max_turns = self.spec.max_turns();
-        let turns = 0usize;
+        let mut turns = 0usize;
         // The live FSM state, bootstrapped from the store.
-        let state = self.history_store.get_state(session_id).await?;
+        let persisted_state = self.history_store.get_state(session_id).await?;
+        let mut state = match persisted_state {
+            AgentState::AwaitingLlm { .. } | AgentState::ExecutingTools { .. } => {
+                let recovered = AgentState::Faulted(
+                    "recovered interrupted operation from a previous process".to_string(),
+                );
+                self.history_store
+                    .update_state(session_id, recovered.clone())
+                    .await?;
+                self.emit(AgentEvent::Error(
+                    "recovered interrupted operation from a previous process".to_string(),
+                ))
+                .await?;
+                recovered
+            }
+            state => state,
+        };
         // Mirror of ExecutingTools.pending -> JoinHandles, for hard-abort.
-        // let mut tool_handles: HashMap<ToolCallId, tokio::task::JoinHandle<Result<()>>> = HashMap::new();
+        let mut tool_handles: HashMap<ToolCallId, tokio::task::JoinHandle<Result<()>>> =
+            HashMap::new();
         // CancellationToken for the live LLM task, if any.
-        // let mut llm_cancel: Option<tokio_util::sync::CancellationToken> = None;
+        let mut llm_cancel: Option<CancellationToken> = None;
+        let mut llm_handle: Option<tokio::task::JoinHandle<Result<()>>> = None;
 
-        while let Some(input) = input_rx.recv().await {
-            tracing::warn!(
-                ?input,
-                ?state,
-                "run_loop scaffold: input received, not yet processed"
-            );
-            // TODO(Phase 4):
-            //   let next = transition(state.clone(), &input);
-            //   self.history_store.update_state(session_id, next.clone()).await?;
-            //   dispatch side-effects: spawn_llm_task / spawn_tool_task
-            //   tool filtering: on LlmCompleted{calls}, filter via
-            //     self.spec.allowed_tools().is_allowed(name); disallowed
-            //     → Faulted, never spawn_tool_task
-            //   update tool_handles / llm_cancel
-            //   enforce max_turns
-            //   handle CancelRequested (fire CancellationToken / abort handles)
-            //   state = next;
+        while let Some(mut input) = input_rx.recv().await {
+            let previous = state.clone();
+
+            if let AgentInput::Prompt(text) = &input
+                && matches!(state, AgentState::Idle | AgentState::Faulted(_))
+            {
+                self.history_store
+                    .save_message(
+                        session_id,
+                        Message {
+                            role: Role::User,
+                            content: text.clone(),
+                            tool_call_id: None,
+                            tool_calls: Vec::new(),
+                        },
+                    )
+                    .await?;
+            }
+
+            if let AgentInput::LlmCompleted { calls } = &input
+                && let Some(call) = calls
+                    .iter()
+                    .find(|call| !self.spec.allowed_tools().is_allowed(&call.name))
+            {
+                let message = format!(
+                    "agent '{}' cannot use tool '{}'",
+                    self.spec.name(),
+                    call.name
+                );
+                self.emit(AgentEvent::Error(message.clone())).await?;
+                input = AgentInput::LlmFailed(message);
+            }
+
+            match (&state, &input) {
+                (AgentState::AwaitingLlm { .. }, AgentInput::CancelRequested) => {
+                    if let Some(token) = &llm_cancel {
+                        token.cancel();
+                    }
+                }
+                (AgentState::ExecutingTools { .. }, AgentInput::CancelRequested) => {
+                    for (_, handle) in tool_handles.drain() {
+                        handle.abort();
+                    }
+                }
+                _ => {}
+            }
+
+            let mut next = transition(state.clone(), &input);
+
+            let entering_llm = !matches!(previous, AgentState::AwaitingLlm { .. })
+                && matches!(next, AgentState::AwaitingLlm { .. });
+            if entering_llm {
+                if turns >= max_turns {
+                    let message = format!("maximum turn limit ({max_turns}) exhausted");
+                    next = AgentState::Faulted(message.clone());
+                    self.emit(AgentEvent::Error(message)).await?;
+                } else {
+                    turns += 1;
+                }
+            }
+
+            if discriminant(&state) != discriminant(&next) {
+                self.history_store
+                    .update_state(session_id, next.clone())
+                    .await?;
+            }
+            if let AgentInput::LlmFailed(message) = &input {
+                self.emit(AgentEvent::Error(message.clone())).await?;
+            }
+
+            match &input {
+                AgentInput::ToolCompleted { id, .. } | AgentInput::ToolFailed { id, .. } => {
+                    tool_handles.remove(id);
+                }
+                AgentInput::LlmCompleted { .. }
+                | AgentInput::LlmFailed(_)
+                | AgentInput::LlmCancelled => {
+                    llm_cancel = None;
+                    llm_handle = None;
+                }
+                _ => {}
+            }
+
+            match (&previous, &next, &input) {
+                (
+                    _,
+                    AgentState::AwaitingLlm { .. },
+                    AgentInput::Prompt(_)
+                    | AgentInput::ToolCompleted { .. }
+                    | AgentInput::ToolFailed { .. },
+                ) if entering_llm => {
+                    let token = CancellationToken::new();
+                    llm_handle =
+                        Some(self.spawn_llm_task(session_id, self.input_tx(), token.clone()));
+                    llm_cancel = Some(token);
+                }
+                (
+                    AgentState::AwaitingLlm { .. },
+                    AgentState::ExecutingTools { .. },
+                    AgentInput::LlmCompleted { calls },
+                ) => {
+                    for call in calls {
+                        let handle =
+                            self.spawn_tool_task(session_id, call.clone(), self.input_tx());
+                        tool_handles.insert(call.id.clone(), handle);
+                    }
+                }
+                (_, AgentState::Idle, AgentInput::LlmCompleted { calls }) if calls.is_empty() => {
+                    self.emit(AgentEvent::TurnComplete).await?;
+                }
+                (_, AgentState::Idle, AgentInput::LlmCancelled | AgentInput::CancelRequested) => {
+                    self.emit(AgentEvent::TurnCancelled).await?;
+                }
+                _ => {}
+            }
+
+            state = next;
         }
 
+        if let Some(token) = llm_cancel {
+            token.cancel();
+        }
+        if let Some(handle) = llm_handle {
+            handle.abort();
+        }
+        for (_, handle) in tool_handles {
+            handle.abort();
+        }
         tracing::info!(
             "--- AGENT ACTOR LOOP SHUT DOWN (turns: {}/{}) ---",
             turns,
@@ -522,19 +769,144 @@ impl<H: HistoryStore> AgentRunner<H> {
     ///
     /// The returned `JoinHandle` is stored by `run_loop` so the task can be
     /// awaited or detached as needed.
-    #[allow(dead_code, unused_variables)]
     fn spawn_llm_task(
         self: &Arc<Self>,
         session_id: &str,
         input_tx: mpsc::Sender<AgentInput>,
         cancel_token: tokio_util::sync::CancellationToken,
-    ) -> tokio::task::JoinHandle<Result<()>> {
+    ) -> tokio::task::JoinHandle<Result<()>>
+    where
+        H: 'static,
+    {
         let this = Arc::clone(self);
         let session_id = session_id.to_string();
         tokio::spawn(async move {
-            todo!(
-                "Phase 3: stream from provider, accumulate text, emit AgentEvents, save assistant message, send LlmCompleted/LlmFailed/LlmCancelled on input_tx"
-            )
+            let outcome = async {
+                let provider = this
+                    .llm_providers
+                    .get(this.spec.provider_id())
+                    .with_context(|| format!("unknown provider: {}", this.spec.provider_id()))?;
+                let mut history = this.history_store.load_history(&session_id).await?;
+                history.insert(
+                    0,
+                    Message {
+                        role: Role::System,
+                        content: this.spec.system_prompt().to_string(),
+                        tool_call_id: None,
+                        tool_calls: Vec::new(),
+                    },
+                );
+                let schemas = this.tools.schemas();
+                let mut stream = provider.stream(&history, &schemas).await?;
+                let mut assistant_text = String::new();
+                let mut _reasoning_text = String::new();
+                let mut calls = Vec::new();
+                let mut phase = LlmPhase::Connecting;
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => {
+                            save_assistant_turn(
+                                &*this.history_store,
+                                &session_id,
+                                assistant_text,
+                                Vec::new(),
+                            )
+                            .await?;
+                            input_tx.send(AgentInput::LlmCancelled).await?;
+                            return Ok::<(), anyhow::Error>(());
+                        }
+                        event = stream.next() => {
+                            let Some(event) = event else {
+                                if let Err(error) = this.validate_model_tool_calls(&calls) {
+                                    save_assistant_turn(
+                                        &*this.history_store,
+                                        &session_id,
+                                        assistant_text,
+                                        Vec::new(),
+                                    )
+                                    .await?;
+                                    return Err(error);
+                                }
+                                save_assistant_turn(&*this.history_store, &session_id, assistant_text, calls.clone()).await?;
+                                input_tx.send(AgentInput::LlmCompleted { calls }).await?;
+                                return Ok(());
+                            };
+                            let event = match event {
+                                Ok(event) => event,
+                                Err(error) => {
+                                    save_assistant_turn(
+                                        &*this.history_store,
+                                        &session_id,
+                                        assistant_text,
+                                        Vec::new(),
+                                    )
+                                    .await?;
+                                    return Err(error);
+                                }
+                            };
+                            match event {
+                                StreamEvent::TextChunk(chunk) => {
+                                    if phase != LlmPhase::Streaming {
+                                        input_tx.send(AgentInput::StreamingStarted).await?;
+                                        phase = LlmPhase::Streaming;
+                                    }
+                                    assistant_text.push_str(&chunk);
+                                    this.emit(AgentEvent::TextChunk(chunk)).await?;
+                                }
+                                StreamEvent::ReasoningChunk(chunk) => {
+                                    if phase != LlmPhase::Reasoning {
+                                        input_tx.send(AgentInput::ReasoningStarted).await?;
+                                        phase = LlmPhase::Reasoning;
+                                    }
+                                    _reasoning_text.push_str(&chunk);
+                                    this.emit(AgentEvent::ReasoningChunk(chunk)).await?;
+                                }
+                                StreamEvent::ToolCalls(mut stream_calls) => calls.append(&mut stream_calls),
+                                StreamEvent::Done { usage, .. } => {
+                                    if let Some(usage) = usage {
+                                        this.emit(AgentEvent::StreamUsage {
+                                            input_tokens: usage.input_tokens,
+                                            output_tokens: usage.output_tokens,
+                                        }).await?;
+                                    }
+                                    if let Err(error) = this.validate_model_tool_calls(&calls) {
+                                        save_assistant_turn(
+                                            &*this.history_store,
+                                            &session_id,
+                                            assistant_text,
+                                            Vec::new(),
+                                        )
+                                        .await?;
+                                        return Err(error);
+                                    }
+                                    save_assistant_turn(&*this.history_store, &session_id, assistant_text, calls.clone()).await?;
+                                    input_tx.send(AgentInput::LlmCompleted { calls }).await?;
+                                    return Ok(());
+                                }
+                                StreamEvent::Error(message) => {
+                                    save_assistant_turn(
+                                        &*this.history_store,
+                                        &session_id,
+                                        assistant_text,
+                                        Vec::new(),
+                                    )
+                                    .await?;
+                                    anyhow::bail!(message);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .await;
+
+            if let Err(error) = outcome {
+                let message = error.to_string();
+                let _ = input_tx.send(AgentInput::LlmFailed(message)).await;
+            }
+            Ok(())
         })
     }
 
@@ -557,19 +929,72 @@ impl<H: HistoryStore> AgentRunner<H> {
     /// Multiple `spawn_tool_task` calls run concurrently — the whole point of
     /// the refactor. `run_loop` stores each `JoinHandle` in a
     /// `HashMap<String, JoinHandle>` keyed by `call.id` for hard-abort.
-    #[allow(dead_code, unused_variables)]
     fn spawn_tool_task(
         self: &Arc<Self>,
         session_id: &str,
         call: ToolCall,
         input_tx: mpsc::Sender<AgentInput>,
-    ) -> tokio::task::JoinHandle<Result<()>> {
+    ) -> tokio::task::JoinHandle<Result<()>>
+    where
+        H: 'static,
+    {
         let this = Arc::clone(self);
         let session_id = session_id.to_string();
         tokio::spawn(async move {
-            todo!(
-                "Phase 3: emit ToolStarted, execute_call, emit ToolResult, save tool message, send ToolCompleted/ToolFailed on input_tx"
-            )
+            let id = call.id.clone();
+            let name = call.name.clone();
+            this.emit(AgentEvent::ToolStarted {
+                id: id.as_str().to_string(),
+                name: name.clone(),
+                args: call.args.clone(),
+            })
+            .await?;
+
+            let result = this
+                .tools
+                .execute_call(&call, &this.execution_context)
+                .await;
+            let (output, status, input) = match result {
+                Ok(output) => (
+                    output.clone(),
+                    ToolStatus::Ok,
+                    AgentInput::ToolCompleted {
+                        id: id.clone(),
+                        result: output,
+                    },
+                ),
+                Err(error) => {
+                    let error = error.to_string();
+                    (
+                        error.clone(),
+                        ToolStatus::Err,
+                        AgentInput::ToolFailed {
+                            id: id.clone(),
+                            error,
+                        },
+                    )
+                }
+            };
+            this.emit(AgentEvent::ToolResult {
+                id: id.as_str().to_string(),
+                name,
+                output: output.clone(),
+                status,
+            })
+            .await?;
+            this.history_store
+                .save_message(
+                    &session_id,
+                    Message {
+                        role: Role::Tool,
+                        content: output,
+                        tool_call_id: Some(id.as_str().to_string()),
+                        tool_calls: Vec::new(),
+                    },
+                )
+                .await?;
+            input_tx.send(input).await?;
+            Ok(())
         })
     }
 }
@@ -593,7 +1018,9 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
         // ---- Idle -------------------------------------------------------
         // Only Prompt starts a turn; everything else is a spurious event.
         AgentState::Idle => match input {
-            AgentInput::Prompt(_) => todo!(),
+            AgentInput::Prompt(_) => AgentState::AwaitingLlm {
+                phase: LlmPhase::Connecting,
+            },
             _ => AgentState::Idle,
         },
 
@@ -608,11 +1035,18 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
         // because run_loop fires the CancellationToken first; the real
         // transition happens when LlmCancelled arrives.
         AgentState::AwaitingLlm { phase } => match input {
-            AgentInput::StreamingStarted => todo!(),
-            AgentInput::ReasoningStarted => todo!(),
-            AgentInput::LlmCompleted { calls: _ } => todo!(),
-            AgentInput::LlmFailed(_) => todo!(),
-            AgentInput::LlmCancelled => todo!(),
+            AgentInput::StreamingStarted => AgentState::AwaitingLlm {
+                phase: LlmPhase::Streaming,
+            },
+            AgentInput::ReasoningStarted => AgentState::AwaitingLlm {
+                phase: LlmPhase::Reasoning,
+            },
+            AgentInput::LlmCompleted { calls } if calls.is_empty() => AgentState::Idle,
+            AgentInput::LlmCompleted { calls } => AgentState::ExecutingTools {
+                pending: calls.iter().map(|call| call.id.clone()).collect(),
+            },
+            AgentInput::LlmFailed(message) => AgentState::Faulted(message.clone()),
+            AgentInput::LlmCancelled => AgentState::Idle,
             _ => AgentState::AwaitingLlm { phase },
         },
 
@@ -624,9 +1058,20 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
         // (self-verifying membership — `run_loop` mirrors pending with a
         // JoinHandle map).
         AgentState::ExecutingTools { pending } => match input {
-            AgentInput::ToolCompleted { id: _, result: _ } => todo!(),
-            AgentInput::ToolFailed { id: _, error: _ } => todo!(),
-            AgentInput::CancelRequested => todo!(),
+            AgentInput::ToolCompleted { id, .. } | AgentInput::ToolFailed { id, .. }
+                if pending.contains(id) =>
+            {
+                let mut pending = pending;
+                pending.remove(id);
+                if pending.is_empty() {
+                    AgentState::AwaitingLlm {
+                        phase: LlmPhase::Connecting,
+                    }
+                } else {
+                    AgentState::ExecutingTools { pending }
+                }
+            }
+            AgentInput::CancelRequested => AgentState::Idle,
             _ => AgentState::ExecutingTools { pending },
         },
 
@@ -635,8 +1080,32 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
         // dropped — the first error is the root cause and is kept. All
         // other events are dropped.
         AgentState::Faulted(msg) => match input {
-            AgentInput::Prompt(_) => todo!(),
+            AgentInput::Prompt(_) => AgentState::AwaitingLlm {
+                phase: LlmPhase::Connecting,
+            },
             _ => AgentState::Faulted(msg),
         },
     }
+}
+
+async fn save_assistant_turn<H: HistoryStore + ?Sized>(
+    history_store: &H,
+    session_id: &str,
+    content: String,
+    tool_calls: Vec<ToolCall>,
+) -> Result<()> {
+    if content.is_empty() && tool_calls.is_empty() {
+        return Ok(());
+    }
+    history_store
+        .save_message(
+            session_id,
+            Message {
+                role: Role::Assistant,
+                content,
+                tool_call_id: None,
+                tool_calls,
+            },
+        )
+        .await
 }

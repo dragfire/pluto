@@ -8,13 +8,14 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use pluto_engine::agent::{Agent, AgentEvent, AgentRunner, AgentSpec, ToolFilter};
+use pluto_engine::agent::{Agent, resolve_agent};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::providers;
 use pluto_engine::store::SqliteStore;
 use pluto_engine::tools::{self, ExecutionContext};
 
 use super::event_loop::{RunAppArgs, run_app};
+use super::session;
 use crate::config::CliConfig;
 use crate::mock;
 use crate::theme::{Theme, ThemeCatalog, ThemeSelection, selection_from_config, theme_file_arg};
@@ -53,26 +54,18 @@ pub async fn run() -> Result<()> {
         providers::build_registry(&config.providers).await?
     };
     let tools = tools::build_registry(&config.tools);
-    let (event_tx, event_rx) = tokio::sync::mpsc::channel::<AgentEvent>(1024);
-    let (input_tx, input_rx) = tokio::sync::mpsc::channel(256);
-
-    // TODO: support selecting from config.agents by name (config.agent.active).
-    let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
-        name: "build".to_string(),
-        provider: config.agent.active_provider.clone(),
-        system_prompt: "You are an expert software engineer.".to_string(),
-        tools: ToolFilter::All,
-        max_turns: 80,
-    });
-    let runner = Arc::new(AgentRunner::new(
+    let spec: Arc<dyn Agent> = Arc::new(resolve_agent(
+        &config.agent.active,
+        &config.agent.active_provider,
+        &config.agents,
+    )?);
+    let runtime_session = session::assemble(
         Arc::clone(&db),
         llm_providers,
         tools,
         ExecutionContext::new(env::current_dir()?),
-        event_tx,
-        input_tx,
         spec,
-    ));
+    );
 
     let session_id = uuid::Uuid::new_v4().to_string();
     let catalog = ThemeCatalog::load(env::current_dir()?);
@@ -80,11 +73,11 @@ pub async fn run() -> Result<()> {
     let (initial_theme, initial_selection) = resolve_initial_theme(&args, &cli_config, &catalog)?;
 
     run_app(RunAppArgs {
-        runner,
+        runner: runtime_session.runner,
         session_id: &session_id,
         db: &db,
-        event_rx,
-        input_rx,
+        event_rx: runtime_session.event_rx,
+        input_rx: runtime_session.input_rx,
         cli_config: &cli_config,
         initial_theme,
         initial_selection,

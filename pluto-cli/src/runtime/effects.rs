@@ -47,18 +47,20 @@ impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
     ) -> Result<ExecutionOutcome> {
         let outcome = match effect {
             UiEffect::SubmitPrompt(text) => {
-                self.db
-                    .save_message(
-                        self.session_id,
-                        Message {
-                            role: Role::User,
-                            content: text.clone(),
-                            tool_call_id: None,
-                        },
-                    )
-                    .await?;
                 if dispatch == PromptDispatch::SubmitToRunner {
                     self.runner.prompt(text).await?;
+                } else {
+                    self.db
+                        .save_message(
+                            self.session_id,
+                            Message {
+                                role: Role::User,
+                                content: text,
+                                tool_call_id: None,
+                                tool_calls: Vec::new(),
+                            },
+                        )
+                        .await?;
                 }
                 ExecutionOutcome::Continue
             }

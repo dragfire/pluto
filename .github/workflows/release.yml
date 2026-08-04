@@ -1,0 +1,57 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install static toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build reproducible release
+        env:
+          SOURCE_DATE_EPOCH: "0"
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/workspace -C link-arg=-Wl,--build-id=none"
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl -p pluto-cli --bin pluto-cli
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -Dm0555 target/x86_64-unknown-linux-musl/release/pluto-cli dist/pluto
+          sha256sum dist/pluto > dist/pluto-linux-x86_64.sha256
+          {
+            printf 'pluto_version=%s\n' "${GITHUB_REF_NAME#v}"
+            printf 'source_commit=%s\n' "$GITHUB_SHA"
+            printf 'target=x86_64-unknown-linux-musl\n'
+            rustc --version
+            cargo --version
+          } > dist/build-metadata.txt
+          tar --sort=name --mtime='UTC 1970-01-01' \
+            --owner=0 --group=0 --numeric-owner \
+            -C dist -czf dist/pluto-linux-x86_64.tar.gz \
+            pluto pluto-linux-x86_64.sha256 build-metadata.txt
+          sha256sum dist/pluto-linux-x86_64.tar.gz \
+            > dist/pluto-linux-x86_64.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pluto-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: dist/*

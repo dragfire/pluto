@@ -623,6 +623,7 @@ impl Screen {
                 output_tokens,
             } => self.on_usage(input_tokens, output_tokens),
             AgentEvent::TurnComplete => self.on_turn_complete(),
+            AgentEvent::TurnCancelled => self.on_turn_complete(),
             AgentEvent::Error(message) => self.on_error(message),
         }
     }

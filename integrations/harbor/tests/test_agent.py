@@ -1,0 +1,160 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from harbor.models.agent.context import AgentContext
+
+from harbor_pluto.agent import PlutoAgent, sha256_file, trajectory_from_events
+
+
+def write_events(path: Path) -> None:
+    common: dict[str, Any] = {
+        "schema_version": "pluto.events/v1",
+        "session_id": "session-1",
+        "pluto_version": "0.1.0",
+        "provider_id": "openai-compatible",
+        "model_id": "provider/model",
+    }
+    events: list[dict[str, Any]] = [
+        {"kind": "session_started"},
+        {"kind": "user_prompt", "content": "fix it"},
+        {"kind": "assistant_delta", "content": "Inspecting."},
+        {
+            "kind": "tool_started",
+            "id": "c1",
+            "name": "bash",
+            "args": '{"command":"ls"}',
+        },
+        {
+            "kind": "tool_result",
+            "id": "c1",
+            "name": "bash",
+            "output": "ok",
+            "status": "ok",
+        },
+        {"kind": "usage", "input_tokens": 10, "output_tokens": 4},
+        {"kind": "assistant_delta", "content": "Done."},
+        {"kind": "usage", "input_tokens": 20, "output_tokens": 3},
+        {"kind": "terminal", "status": "completed"},
+    ]
+    records = []
+    for sequence, event in enumerate(events, start=1):
+        records.append(
+            {
+                **common,
+                "sequence": sequence,
+                "timestamp": f"2026-08-03T00:00:0{min(sequence, 9)}Z",
+                **event,
+            }
+        )
+    path.write_text("\n".join(json.dumps(record) for record in records) + "\n")
+
+
+def test_event_conversion_is_atif_17_and_totals_usage(tmp_path: Path) -> None:
+    path = tmp_path / "pluto-events.jsonl"
+    write_events(path)
+    trajectory = trajectory_from_events(
+        path,
+        instruction=None,
+        agent_version="0.1.0",
+        model_name="provider/model",
+    )
+    assert trajectory.schema_version == "ATIF-v1.7"
+    assert trajectory.final_metrics
+    assert trajectory.final_metrics.total_prompt_tokens == 30
+    assert trajectory.final_metrics.total_completion_tokens == 7
+    assert trajectory.steps[1].tool_calls
+    assert trajectory.steps[1].observation
+    assert trajectory.steps[1].reasoning_content is None
+
+
+def test_event_conversion_rejects_sequence_gap(tmp_path: Path) -> None:
+    path = tmp_path / "pluto-events.jsonl"
+    write_events(path)
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    records[2]["sequence"] = 99
+    path.write_text("\n".join(json.dumps(record) for record in records))
+    with pytest.raises(ValueError, match="contiguous"):
+        trajectory_from_events(
+            path,
+            instruction=None,
+            agent_version="0.1.0",
+            model_name="model",
+        )
+
+
+def test_populate_context_writes_trajectory(tmp_path: Path) -> None:
+    write_events(tmp_path / "pluto-events.jsonl")
+    agent = PlutoAgent(
+        logs_dir=tmp_path,
+        model_name="provider/model",
+        version="0.1.0",
+        release_url="https://example.test/pluto",
+        release_sha256="a" * 64,
+    )
+    agent._instruction = "fix it"
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+    assert context.n_input_tokens == 30
+    assert context.n_output_tokens == 7
+    assert context.metadata
+    assert context.metadata["atif_schema"] == "ATIF-v1.7"
+    assert (tmp_path / "trajectory.json").exists()
+
+
+def test_sha256_file(tmp_path: Path) -> None:
+    path = tmp_path / "artifact"
+    path.write_bytes(b"pluto")
+    assert (
+        sha256_file(path)
+        == "57c63d512fec5524bea0059b9c8a51256d02886bdb3fab649621e7142283fc81"
+    )
+
+
+class FakeEnvironment:
+    def __init__(self) -> None:
+        self.commands: list[dict[str, Any]] = []
+        self.default_user = None
+        self.task_env_config = SimpleNamespace(workdir="/workspace")
+
+    async def exec(self, **kwargs: Any) -> SimpleNamespace:
+        self.commands.append(kwargs)
+        return SimpleNamespace(return_code=0, stdout="", stderr="")
+
+    async def upload_file(self, source: Path, target: str) -> None:
+        self.commands.append({"upload": target, "content": source.read_text()})
+
+
+@pytest.mark.asyncio
+async def test_install_requires_pinned_artifact(tmp_path: Path) -> None:
+    agent = PlutoAgent(logs_dir=tmp_path, model_name="model")
+    with pytest.raises(ValueError, match="PLUTO_RELEASE_URL"):
+        await agent.install(FakeEnvironment())
+
+
+@pytest.mark.asyncio
+async def test_run_uploads_instruction_and_constructs_headless_command(
+    tmp_path: Path,
+) -> None:
+    agent = PlutoAgent(
+        logs_dir=tmp_path,
+        model_name="provider/model",
+        release_url="https://example.test/pluto",
+        release_sha256="a" * 64,
+        base_url="https://api.example.test/v1/chat/completions",
+    )
+    environment = FakeEnvironment()
+    await agent.run("do work", environment, AgentContext())
+    assert any(
+        command.get("upload") == "/logs/agent/instruction.md"
+        for command in environment.commands
+    )
+    execution = next(
+        command for command in environment.commands if "command" in command
+    )
+    assert "pluto run" in execution["command"]
+    assert "--workspace /workspace" in execution["command"]
+    assert "provider/model" in execution["command"]
+    assert "a" * 64 not in execution["command"]

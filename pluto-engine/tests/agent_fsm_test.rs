@@ -1,11 +1,5 @@
 //! Tests for the event-driven agent FSM.
 //!
-//! These tests are `#[ignore]` by default because they depend on the
-//! `todo!()` bodies in `agent.rs` (`transition`, `run_loop`,
-//! `spawn_llm_task`, `spawn_tool_task`). Once those are implemented, remove
-//! `#[ignore]` and run `cargo test -- --ignored` (or remove the attribute) to
-//! verify.
-//!
 //! See `docs/FSM_REFACTOR_PLAN.md` §4 for the transition table these tests
 //! encode.
 
@@ -21,7 +15,7 @@ use tokio::sync::mpsc;
 
 use pluto_engine::agent::{
     Agent, AgentEvent, AgentInput, AgentRunner, AgentSpec, AgentState, LlmPhase, ToolFilter,
-    transition,
+    resolve_agent, transition,
 };
 use pluto_engine::providers::{LlmProvider, StreamEvent, TokenUsage, ToolCall, ToolCallId};
 use pluto_engine::registry::Named;
@@ -36,6 +30,7 @@ use pluto_engine::tools::{ExecutionContext, Tool, ToolRegistry};
 struct MockProvider {
     name: &'static str,
     events: Mutex<Vec<StreamEvent>>,
+    hold_open: bool,
 }
 
 impl MockProvider {
@@ -43,6 +38,15 @@ impl MockProvider {
         Self {
             name,
             events: Mutex::new(events),
+            hold_open: false,
+        }
+    }
+
+    fn blocking(name: &'static str, events: Vec<StreamEvent>) -> Self {
+        Self {
+            name,
+            events: Mutex::new(events),
+            hold_open: true,
         }
     }
 }
@@ -61,9 +65,13 @@ impl LlmProvider for MockProvider {
         _tools: &[serde_json::Value],
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
         let events = std::mem::take(&mut *self.events.lock().unwrap());
+        let hold_open = self.hold_open;
         let s = stream! {
             for event in events {
                 yield Ok(event);
+            }
+            if hold_open {
+                std::future::pending::<()>().await;
             }
         };
         Ok(Box::pin(s))
@@ -131,6 +139,7 @@ impl Tool for MockTool {
 struct MockStore {
     messages: Mutex<Vec<Message>>,
     state: Mutex<AgentState>,
+    updates: std::sync::atomic::AtomicUsize,
 }
 
 impl MockStore {
@@ -138,6 +147,7 @@ impl MockStore {
         Self {
             messages: Mutex::new(vec![]),
             state: Mutex::new(AgentState::Idle),
+            updates: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -159,6 +169,8 @@ impl HistoryStore for MockStore {
 
     async fn update_state(&self, _session_id: &str, state: AgentState) -> Result<()> {
         *self.state.lock().unwrap() = state;
+        self.updates
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }
@@ -167,11 +179,57 @@ impl HistoryStore for MockStore {
 // transition() unit tests — one per state, covering all inputs
 // ---------------------------------------------------------------------------
 
+#[test]
+fn resolves_built_in_and_custom_agents() {
+    let build = resolve_agent("build", "configured-provider", &[]).unwrap();
+    assert_eq!(build.provider, "configured-provider");
+    assert_eq!(build.tools, ToolFilter::All);
+
+    let custom = AgentSpec {
+        name: "review".to_string(),
+        provider: "review-provider".to_string(),
+        system_prompt: "review".to_string(),
+        tools: ToolFilter::None,
+        max_turns: 4,
+    };
+    assert_eq!(
+        resolve_agent(
+            "review",
+            "configured-provider",
+            std::slice::from_ref(&custom)
+        )
+        .unwrap()
+        .provider,
+        "review-provider"
+    );
+    assert!(resolve_agent("missing", "configured-provider", &[custom]).is_err());
+}
+
+#[test]
+fn rejects_reserved_or_duplicate_custom_agent_names() {
+    let reserved = AgentSpec {
+        name: "build".to_string(),
+        provider: "provider".to_string(),
+        system_prompt: "test".to_string(),
+        tools: ToolFilter::All,
+        max_turns: 4,
+    };
+    assert!(resolve_agent("build", "provider", &[reserved]).is_err());
+
+    let custom = AgentSpec {
+        name: "review".to_string(),
+        provider: "provider".to_string(),
+        system_prompt: "test".to_string(),
+        tools: ToolFilter::All,
+        max_turns: 4,
+    };
+    assert!(resolve_agent("review", "provider", &[custom.clone(), custom]).is_err());
+}
+
 mod transition_idle {
     use super::*;
 
     #[test]
-    #[ignore]
     fn prompt_starts_turn() {
         let next = transition(AgentState::Idle, &AgentInput::Prompt("hi".into()));
         assert_eq!(
@@ -183,7 +241,6 @@ mod transition_idle {
     }
 
     #[test]
-    #[ignore]
     fn unexpected_events_are_dropped() {
         for input in [
             AgentInput::LlmCompleted { calls: vec![] },
@@ -219,7 +276,6 @@ mod transition_awaiting_llm {
     }
 
     #[test]
-    #[ignore]
     fn streaming_started_sets_streaming_phase_from_any_phase() {
         // Includes the reason→assistant switch and the idempotent case.
         for phase in [
@@ -233,7 +289,6 @@ mod transition_awaiting_llm {
     }
 
     #[test]
-    #[ignore]
     fn reasoning_started_sets_reasoning_phase_from_any_phase() {
         // Includes the assistant→reason interleave models sometimes produce.
         for phase in [
@@ -247,7 +302,6 @@ mod transition_awaiting_llm {
     }
 
     #[test]
-    #[ignore]
     fn llm_completed_with_no_calls_ends_turn() {
         let next = transition(
             awaiting(LlmPhase::Connecting),
@@ -257,7 +311,6 @@ mod transition_awaiting_llm {
     }
 
     #[test]
-    #[ignore]
     fn llm_completed_with_calls_starts_executing() {
         let calls = vec![ToolCall {
             id: ToolCallId::from("a"),
@@ -278,7 +331,6 @@ mod transition_awaiting_llm {
     }
 
     #[test]
-    #[ignore]
     fn llm_failed_enters_faulted() {
         let next = transition(
             awaiting(LlmPhase::Connecting),
@@ -288,7 +340,6 @@ mod transition_awaiting_llm {
     }
 
     #[test]
-    #[ignore]
     fn llm_cancelled_returns_idle() {
         let next = transition(awaiting(LlmPhase::Reasoning), &AgentInput::LlmCancelled);
         assert_eq!(next, AgentState::Idle);
@@ -297,7 +348,6 @@ mod transition_awaiting_llm {
     }
 
     #[test]
-    #[ignore]
     fn orphan_tool_events_are_dropped_preserving_phase() {
         let state = awaiting(LlmPhase::Streaming);
         for input in [
@@ -316,7 +366,6 @@ mod transition_awaiting_llm {
     }
 
     #[test]
-    #[ignore]
     fn cancel_requested_is_noop() {
         // run_loop fires the CancellationToken first; the real transition
         // happens when LlmCancelled arrives.
@@ -326,7 +375,6 @@ mod transition_awaiting_llm {
     }
 
     #[test]
-    #[ignore]
     fn prompt_is_dropped() {
         let state = awaiting(LlmPhase::Streaming);
         let next = transition(state.clone(), &AgentInput::Prompt("extra".into()));
@@ -342,7 +390,6 @@ mod transition_executing_tools {
     }
 
     #[test]
-    #[ignore]
     fn tool_completed_last_one_transitions_to_awaiting_llm() {
         let state = AgentState::ExecutingTools {
             pending: pending(&["a"]),
@@ -363,7 +410,6 @@ mod transition_executing_tools {
     }
 
     #[test]
-    #[ignore]
     fn tool_completed_not_last_stays_executing() {
         let state = AgentState::ExecutingTools {
             pending: pending(&["a", "b"]),
@@ -382,7 +428,6 @@ mod transition_executing_tools {
     }
 
     #[test]
-    #[ignore]
     fn tool_failed_last_one_transitions_to_awaiting_llm() {
         let state = AgentState::ExecutingTools {
             pending: pending(&["a"]),
@@ -403,7 +448,6 @@ mod transition_executing_tools {
     }
 
     #[test]
-    #[ignore]
     fn tool_failed_not_last_stays_executing() {
         let state = AgentState::ExecutingTools {
             pending: pending(&["a", "b"]),
@@ -422,7 +466,6 @@ mod transition_executing_tools {
     }
 
     #[test]
-    #[ignore]
     fn unknown_tool_id_is_dropped() {
         let state = AgentState::ExecutingTools {
             pending: pending(&["a"]),
@@ -438,7 +481,6 @@ mod transition_executing_tools {
     }
 
     #[test]
-    #[ignore]
     fn cancel_requested_clears_pending_and_returns_idle() {
         let state = AgentState::ExecutingTools {
             pending: pending(&["a", "b"]),
@@ -448,7 +490,6 @@ mod transition_executing_tools {
     }
 
     #[test]
-    #[ignore]
     fn prompt_is_dropped() {
         let state = AgentState::ExecutingTools {
             pending: pending(&["a"]),
@@ -458,7 +499,6 @@ mod transition_executing_tools {
     }
 
     #[test]
-    #[ignore]
     fn llm_events_are_dropped() {
         let state = AgentState::ExecutingTools {
             pending: pending(&["a"]),
@@ -483,7 +523,6 @@ mod transition_faulted {
     use super::*;
 
     #[test]
-    #[ignore]
     fn prompt_recovers_to_awaiting_llm() {
         let next = transition(
             AgentState::Faulted("old error".into()),
@@ -498,7 +537,6 @@ mod transition_faulted {
     }
 
     #[test]
-    #[ignore]
     fn late_llm_failed_keeps_first_error() {
         // A late LlmFailed is dropped — the original Faulted message is the
         // root cause and must not be overwritten.
@@ -510,7 +548,6 @@ mod transition_faulted {
     }
 
     #[test]
-    #[ignore]
     fn unexpected_events_are_dropped() {
         let state = AgentState::Faulted("err".into());
         for input in [
@@ -541,8 +578,69 @@ mod transition_faulted {
 
 mod run_loop_integration {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
     use pluto_engine::providers::LlmProviderRegistry;
     use pluto_engine::registry::Registry;
+
+    struct LoopingProvider {
+        call_number: AtomicUsize,
+    }
+
+    impl Named for LoopingProvider {
+        fn name(&self) -> &'static str {
+            "looping"
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for LoopingProvider {
+        async fn stream(
+            &self,
+            _history: &[Message],
+            _tools: &[serde_json::Value],
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
+            let number = self.call_number.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::pin(stream! {
+                yield Ok(StreamEvent::ToolCalls(vec![ToolCall {
+                    id: format!("call-{number}").into(),
+                    name: "repeat".to_string(),
+                    args: "{}".to_string(),
+                }]));
+                yield Ok(StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                });
+            }))
+        }
+    }
+
+    struct DelayedTool {
+        name: &'static str,
+        delay: Duration,
+    }
+
+    impl Named for DelayedTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+    }
+
+    #[async_trait]
+    impl Tool for DelayedTool {
+        fn description(&self) -> &'static str {
+            "delayed test tool"
+        }
+
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        async fn execute(&self, _raw_args: &str, _ctx: &ExecutionContext) -> Result<String> {
+            tokio::time::sleep(self.delay).await;
+            Ok(self.name.to_string())
+        }
+    }
 
     /// Builds an `AgentRunner` backed by mocks, returns it plus the channel ends.
     fn build_mock_runner(
@@ -670,7 +768,6 @@ tools = "maybe"
     /// Full turn: Prompt → AwaitingLlm(Connecting) → StreamingStarted →
     /// AwaitingLlm(Streaming) → LlmCompleted (no calls) → Idle.
     #[tokio::test]
-    #[ignore]
     async fn full_turn_no_tools() {
         let provider = MockProvider::new(
             "mock",
@@ -710,15 +807,24 @@ tools = "maybe"
 
         assert!(events.iter().any(|e| matches!(e, AgentEvent::TextChunk(_))));
         assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnComplete)));
+        assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
+        let history = runner.history(&session_id).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(matches!(history[0].role, pluto_engine::store::Role::User));
+        assert_eq!(history[0].content, "hi");
+        assert!(matches!(
+            history[1].role,
+            pluto_engine::store::Role::Assistant
+        ));
+        assert_eq!(history[1].content, "hello");
 
         loop_handle.abort();
     }
 
     /// Cancel during AwaitingLlm saves partial text and returns to Idle.
     #[tokio::test]
-    #[ignore]
     async fn cancel_during_awaiting_llm() {
-        let provider = MockProvider::new(
+        let provider = MockProvider::blocking(
             "mock",
             vec![
                 StreamEvent::TextChunk("partial".into()),
@@ -746,15 +852,20 @@ tools = "maybe"
             events.push(event);
         }
 
-        // TODO: assert partial text was saved and state is Idle.
-        // Requires run_loop + spawn_llm_task to be implemented.
+        assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
+        let history = runner.history(&session_id).await.unwrap();
+        assert!(history.iter().any(|message| message.content == "partial"));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TurnCancelled))
+        );
 
         loop_handle.abort();
     }
 
     /// Faulted recovery: a Prompt after Faulted returns to AwaitingLlm.
     #[tokio::test]
-    #[ignore]
     async fn faulted_recovery() {
         let provider = MockProvider::new("mock", vec![StreamEvent::Error("network blip".into())]);
         let (runner, input_tx, input_rx, _event_rx) = build_mock_runner(provider, vec![]);
@@ -777,15 +888,14 @@ tools = "maybe"
             .await
             .unwrap();
 
-        // TODO: assert state transitions to AwaitingLlm then Idle.
-        // Requires run_loop to be implemented.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
 
         loop_handle.abort();
     }
 
     /// Unknown ToolCompleted ID is dropped (state unchanged).
     #[tokio::test]
-    #[ignore]
     async fn unknown_tool_id_dropped() {
         let (runner, input_tx, input_rx, _event_rx) =
             build_mock_runner(MockProvider::new("mock", vec![]), vec![]);
@@ -806,26 +916,297 @@ tools = "maybe"
 
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-        // TODO: assert state is still Idle (unchanged).
+        assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
 
         loop_handle.abort();
     }
 
     /// Max-turns overflow → Faulted.
     #[tokio::test]
-    #[ignore]
     async fn max_turns_overflow() {
-        // TODO: configure a MockProvider that always returns tool calls,
-        // drive 80+ turns, assert the agent enters Faulted with "max turns".
-        // This test requires a provider that loops (returns tool calls every
-        // turn) and a run_loop that counts turns.
+        let store = Arc::new(MockStore::new());
+        let mut providers: LlmProviderRegistry = Registry::new();
+        providers.add(Arc::new(LoopingProvider {
+            call_number: AtomicUsize::new(0),
+        }));
+        let mut tools: ToolRegistry = Registry::new();
+        tools.add(Arc::new(DelayedTool {
+            name: "repeat",
+            delay: Duration::ZERO,
+        }));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (input_tx, input_rx) = mpsc::channel(256);
+        let runner = Arc::new(AgentRunner::new(
+            store,
+            providers,
+            tools,
+            ExecutionContext::new(std::env::current_dir().unwrap()),
+            event_tx,
+            input_tx.clone(),
+            Arc::new(AgentSpec {
+                name: "limited".to_string(),
+                provider: "looping".to_string(),
+                system_prompt: "test".to_string(),
+                tools: ToolFilter::All,
+                max_turns: 2,
+            }),
+        ));
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("max-turns", input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("loop".to_string()))
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let AgentEvent::Error(message) = event_rx.recv().await.unwrap() {
+                    break message;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(error.contains("maximum turn limit"));
+        assert!(matches!(
+            runner.state("max-turns").await.unwrap(),
+            AgentState::Faulted(message) if message.contains("maximum turn limit")
+        ));
+        loop_handle.abort();
     }
 
     /// Concurrent tool completion (two ToolCompleted in a row).
     #[tokio::test]
-    #[ignore]
     async fn concurrent_tool_completion() {
-        // TODO: spawn two tools, complete both, assert transition to AwaitingLlm
-        // only after the second one.
+        let provider = MockProvider::new(
+            "mock",
+            vec![
+                StreamEvent::ToolCalls(vec![
+                    ToolCall {
+                        id: "a".into(),
+                        name: "slow-a".to_string(),
+                        args: "{}".to_string(),
+                    },
+                    ToolCall {
+                        id: "b".into(),
+                        name: "slow-b".to_string(),
+                        args: "{}".to_string(),
+                    },
+                ]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+        );
+        let tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(DelayedTool {
+                name: "slow-a",
+                delay: Duration::from_millis(100),
+            }),
+            Arc::new(DelayedTool {
+                name: "slow-b",
+                delay: Duration::from_millis(100),
+            }),
+        ];
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, tools);
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("concurrent", input_rx).await });
+        let started_at = Instant::now();
+        input_tx
+            .send(AgentInput::Prompt("run both".to_string()))
+            .await
+            .unwrap();
+
+        let mut events = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let event = event_rx.recv().await.unwrap();
+                let complete = matches!(event, AgentEvent::TurnComplete);
+                events.push(event);
+                if complete {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let first_result = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::ToolResult { .. }))
+            .unwrap();
+        assert_eq!(
+            events[..first_result]
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::ToolStarted { .. }))
+                .count(),
+            2
+        );
+        assert!(started_at.elapsed() < Duration::from_millis(190));
+        assert_eq!(runner.state("concurrent").await.unwrap(), AgentState::Idle);
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_during_tool_execution_aborts_tools() {
+        let provider = MockProvider::new(
+            "mock",
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "slow".into(),
+                    name: "slow".to_string(),
+                    args: "{}".to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+        );
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(DelayedTool {
+            name: "slow",
+            delay: Duration::from_secs(10),
+        })];
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, tools);
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("tool-cancel", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("run".to_string()))
+            .await
+            .unwrap();
+
+        loop {
+            if matches!(
+                event_rx.recv().await.unwrap(),
+                AgentEvent::ToolStarted { .. }
+            ) {
+                break;
+            }
+        }
+        input_tx.send(AgentInput::CancelRequested).await.unwrap();
+        let terminal = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(terminal, AgentEvent::TurnCancelled);
+        assert_eq!(runner.state("tool-cancel").await.unwrap(), AgentState::Idle);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), event_rx.recv())
+                .await
+                .is_err()
+        );
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn disallowed_tool_faults_without_execution() {
+        let store = Arc::new(MockStore::new());
+        let mut providers: LlmProviderRegistry = Registry::new();
+        providers.add(Arc::new(MockProvider::new(
+            "mock",
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "forbidden".into(),
+                    name: "bash".to_string(),
+                    args: "{}".to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+        )));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (input_tx, input_rx) = mpsc::channel(256);
+        let runner = Arc::new(AgentRunner::new(
+            Arc::clone(&store),
+            providers,
+            Registry::new(),
+            ExecutionContext::new(std::env::current_dir().unwrap()),
+            event_tx,
+            input_tx.clone(),
+            Arc::new(AgentSpec {
+                name: "no-tools".to_string(),
+                provider: "mock".to_string(),
+                system_prompt: "test".to_string(),
+                tools: ToolFilter::None,
+                max_turns: 2,
+            }),
+        ));
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("disallowed", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("try".to_string()))
+            .await
+            .unwrap();
+
+        let error = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::Error(message) => break message,
+                    AgentEvent::ToolStarted { .. } => panic!("disallowed tool was started"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(error.contains("cannot use tool 'bash'"));
+        assert!(matches!(
+            runner.state("disallowed").await.unwrap(),
+            AgentState::Faulted(message) if message.contains("cannot use tool 'bash'")
+        ));
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_reconciles_stale_active_state() {
+        let store = Arc::new(MockStore::new());
+        *store.state.lock().unwrap() = AgentState::AwaitingLlm {
+            phase: LlmPhase::Streaming,
+        };
+        let mut providers: LlmProviderRegistry = Registry::new();
+        providers.add(Arc::new(MockProvider::new("mock", vec![])));
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let (input_tx, input_rx) = mpsc::channel(16);
+        let runner = Arc::new(AgentRunner::new(
+            Arc::clone(&store),
+            providers,
+            Registry::new(),
+            ExecutionContext::new(std::env::current_dir().unwrap()),
+            event_tx,
+            input_tx,
+            Arc::new(AgentSpec {
+                name: "recovery".to_string(),
+                provider: "mock".to_string(),
+                system_prompt: "test".to_string(),
+                tools: ToolFilter::None,
+                max_turns: 2,
+            }),
+        ));
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("recovery", input_rx).await });
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            AgentEvent::Error(message) if message.contains("recovered interrupted operation")
+        ));
+        assert!(matches!(
+            runner.state("recovery").await.unwrap(),
+            AgentState::Faulted(message) if message.contains("recovered interrupted operation")
+        ));
+        assert_eq!(store.updates.load(Ordering::Relaxed), 1);
+        loop_handle.abort();
     }
 }

@@ -1,12 +1,11 @@
 pub mod sqlite;
-pub use sqlite::SqliteStore;
-use sqlx::prelude::FromRow;
-
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+pub use sqlite::SqliteStore;
 
 use crate::agent::AgentState;
+use crate::providers::ToolCall;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(type_name = "TEXT", rename_all = "lowercase")]
@@ -18,11 +17,13 @@ pub enum Role {
     Tool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub content: String,
     pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCall>,
 }
 
 #[async_trait]

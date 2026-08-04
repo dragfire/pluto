@@ -1,0 +1,481 @@
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use chrono::{SecondsFormat, Utc};
+use serde::Serialize;
+use pluto_engine::agent::{Agent, AgentEvent, AgentSpec, ToolFilter, ToolStatus};
+use pluto_engine::config::{EngineConfig, OpenAiRuntimeConfig, ToolsConfig};
+use pluto_engine::providers::{LlmProviderRegistry, openai::OpenAiCompatibleProvider};
+use pluto_engine::registry::Registry;
+use pluto_engine::store::SqliteStore;
+use pluto_engine::tools::{ExecutionContext, ExecutionPolicy};
+
+use super::session;
+
+const EVENT_SCHEMA: &str = "pluto.events/v1";
+
+#[derive(Debug, Default)]
+struct RunArgs {
+    prompt_file: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    events: Option<PathBuf>,
+    model: Option<String>,
+    base_url: Option<String>,
+    api_key_env: Option<String>,
+    provider_id: Option<String>,
+    max_turns: Option<usize>,
+    command_timeout_secs: Option<u64>,
+    max_output_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedRuntime {
+    provider_id: String,
+    model: String,
+    base_url: String,
+    api_key_env: String,
+    max_turns: usize,
+    command_timeout_secs: u64,
+    max_output_bytes: usize,
+}
+
+#[derive(Serialize)]
+struct EventRecord<'a> {
+    schema_version: &'static str,
+    sequence: u64,
+    timestamp: String,
+    session_id: &'a str,
+    pluto_version: &'static str,
+    provider_id: &'a str,
+    model_id: &'a str,
+    #[serde(flatten)]
+    event: EventData,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum EventData {
+    SessionStarted,
+    UserPrompt {
+        content: String,
+    },
+    AssistantDelta {
+        content: String,
+    },
+    ToolStarted {
+        id: String,
+        name: String,
+        args: String,
+    },
+    ToolResult {
+        id: String,
+        name: String,
+        output: String,
+        status: &'static str,
+    },
+    Usage {
+        input_tokens: u32,
+        output_tokens: u32,
+    },
+    Error {
+        message: String,
+    },
+    Terminal {
+        status: &'static str,
+    },
+}
+
+struct Recorder {
+    writer: BufWriter<File>,
+    sequence: u64,
+    session_id: String,
+    runtime: ResolvedRuntime,
+}
+
+impl Recorder {
+    fn create(path: &Path, session_id: String, runtime: ResolvedRuntime) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(Self {
+            writer: BufWriter::new(
+                File::create(path)
+                    .with_context(|| format!("unable to create event file {}", path.display()))?,
+            ),
+            sequence: 0,
+            session_id,
+            runtime,
+        })
+    }
+
+    fn record(&mut self, event: EventData) -> Result<()> {
+        self.sequence += 1;
+        serde_json::to_writer(
+            &mut self.writer,
+            &EventRecord {
+                schema_version: EVENT_SCHEMA,
+                sequence: self.sequence,
+                timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                session_id: &self.session_id,
+                pluto_version: env!("CARGO_PKG_VERSION"),
+                provider_id: &self.runtime.provider_id,
+                model_id: &self.runtime.model,
+                event,
+            },
+        )?;
+        self.writer.write_all(b"\n")?;
+        self.writer.flush()?;
+        Ok(())
+    }
+}
+
+pub async fn run(raw_args: &[String]) -> i32 {
+    match run_inner(raw_args).await {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("pluto run: {error:#}");
+            1
+        }
+    }
+}
+
+async fn run_inner(raw_args: &[String]) -> Result<i32> {
+    let args = parse_args(raw_args)?;
+    let config = load_optional_config()?;
+    let runtime = resolve_runtime(&args, config.runtime)?;
+    let prompt_file = required_path(args.prompt_file, "--prompt-file")?;
+    let workspace = required_path(args.workspace, "--workspace")?;
+    let state_dir = required_path(args.state_dir, "--state-dir")?;
+    let events_path = required_path(args.events, "--events")?;
+    let workspace = fs::canonicalize(&workspace)
+        .with_context(|| format!("invalid workspace {}", workspace.display()))?;
+    ensure_external_path(&workspace, &state_dir, "state directory")?;
+    ensure_external_path(&workspace, &events_path, "event file")?;
+    fs::create_dir_all(&state_dir)?;
+
+    let api_key = std::env::var(&runtime.api_key_env)
+        .with_context(|| format!("missing provider credential {}", runtime.api_key_env))?;
+    let prompt = fs::read_to_string(&prompt_file)
+        .with_context(|| format!("unable to read prompt file {}", prompt_file.display()))?;
+    if prompt.trim().is_empty() {
+        bail!("prompt file is empty");
+    }
+
+    let db_path = state_dir.join("pluto.db");
+    let store = Arc::new(SqliteStore::connect(&db_path.to_string_lossy()).await?);
+    let mut providers: LlmProviderRegistry = Registry::new();
+    providers.register(
+        runtime.provider_id.clone(),
+        Arc::new(OpenAiCompatibleProvider::new(
+            reqwest::Client::new(),
+            runtime.base_url.clone(),
+            runtime.model.clone(),
+            api_key,
+            "openai-compatible",
+        )),
+    );
+    let tools = pluto_engine::tools::build_registry(&ToolsConfig {
+        enabled: vec![
+            "read_file".to_string(),
+            "write_file".to_string(),
+            "bash".to_string(),
+            "list_dir".to_string(),
+        ],
+    });
+    let policy = ExecutionPolicy::new(
+        Duration::from_secs(runtime.command_timeout_secs),
+        runtime.max_output_bytes,
+        vec![runtime.api_key_env.clone()],
+    )?;
+    let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
+        name: "build".to_string(),
+        provider: runtime.provider_id.clone(),
+        system_prompt: "You are an expert software engineer operating non-interactively. Complete the requested task in the workspace, verify your work, and use tools as needed.".to_string(),
+        tools: ToolFilter::All,
+        max_turns: runtime.max_turns,
+    });
+    let runtime_session = session::assemble(
+        store,
+        providers,
+        tools,
+        ExecutionContext::with_policy(workspace, policy),
+        spec,
+    );
+    let runner = runtime_session.runner;
+    let mut event_rx = runtime_session.event_rx;
+    let input_rx = runtime_session.input_rx;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let mut recorder = Recorder::create(&events_path, session_id.clone(), runtime)?;
+    recorder.record(EventData::SessionStarted)?;
+    recorder.record(EventData::UserPrompt {
+        content: prompt.clone(),
+    })?;
+
+    let loop_runner = Arc::clone(&runner);
+    let loop_session = session_id.clone();
+    let mut loop_handle =
+        tokio::spawn(async move { loop_runner.run_loop(&loop_session, input_rx).await });
+    runner.prompt(prompt).await?;
+    let mut final_text = String::new();
+
+    loop {
+        tokio::select! {
+            result = &mut loop_handle => {
+                let message = match result {
+                    Ok(Ok(())) => "agent loop stopped before a terminal event".to_string(),
+                    Ok(Err(error)) => format!("agent loop failed: {error:#}"),
+                    Err(error) => format!("agent loop task failed: {error}"),
+                };
+                eprintln!("pluto infrastructure: {message}");
+                recorder.record(EventData::Error { message })?;
+                recorder.record(EventData::Terminal { status: "infrastructure_failure" })?;
+                return Ok(1);
+            }
+            signal = tokio::signal::ctrl_c() => {
+                signal.context("unable to install cancellation handler")?;
+                runner.cancel().await?;
+            }
+            event = event_rx.recv() => {
+                let Some(event) = event else {
+                    bail!("agent event channel closed before a terminal event");
+                };
+                match event {
+                    AgentEvent::TextChunk(content) => {
+                        final_text.push_str(&content);
+                        recorder.record(EventData::AssistantDelta { content })?;
+                    }
+                    AgentEvent::ReasoningChunk(_) => {}
+                    AgentEvent::ToolStarted { id, name, args } => {
+                        recorder.record(EventData::ToolStarted { id, name, args })?;
+                    }
+                    AgentEvent::ToolResult { id, name, output, status } => {
+                        recorder.record(EventData::ToolResult {
+                            id,
+                            name,
+                            output,
+                            status: match status {
+                                ToolStatus::Ok => "ok",
+                                ToolStatus::Err => "error",
+                            },
+                        })?;
+                    }
+                    AgentEvent::StreamUsage { input_tokens, output_tokens } => {
+                        recorder.record(EventData::Usage { input_tokens, output_tokens })?;
+                    }
+                    AgentEvent::TurnComplete => {
+                        recorder.record(EventData::Terminal { status: "completed" })?;
+                        loop_handle.abort();
+                        let mut stdout = std::io::stdout().lock();
+                        stdout.write_all(final_text.as_bytes())?;
+                        stdout.flush()?;
+                        return Ok(0);
+                    }
+                    AgentEvent::TurnCancelled => {
+                        recorder.record(EventData::Terminal { status: "cancelled" })?;
+                        loop_handle.abort();
+                        return Ok(130);
+                    }
+                    AgentEvent::Error(message) => {
+                        eprintln!("pluto agent: {message}");
+                        recorder.record(EventData::Error { message })?;
+                        recorder.record(EventData::Terminal { status: "faulted" })?;
+                        loop_handle.abort();
+                        return Ok(2);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_args(args: &[String]) -> Result<RunArgs> {
+    let mut parsed = RunArgs::default();
+    let mut index = 0;
+    while index < args.len() {
+        let flag = &args[index];
+        let value = args
+            .get(index + 1)
+            .with_context(|| format!("missing value for {flag}"))?;
+        match flag.as_str() {
+            "--prompt-file" => parsed.prompt_file = Some(value.into()),
+            "--workspace" => parsed.workspace = Some(value.into()),
+            "--state-dir" => parsed.state_dir = Some(value.into()),
+            "--events" => parsed.events = Some(value.into()),
+            "--model" => parsed.model = Some(value.clone()),
+            "--base-url" => parsed.base_url = Some(value.clone()),
+            "--api-key-env" => parsed.api_key_env = Some(value.clone()),
+            "--provider-id" => parsed.provider_id = Some(value.clone()),
+            "--max-turns" => parsed.max_turns = Some(value.parse().context("invalid --max-turns")?),
+            "--command-timeout-secs" => {
+                parsed.command_timeout_secs =
+                    Some(value.parse().context("invalid --command-timeout-secs")?)
+            }
+            "--max-output-bytes" => {
+                parsed.max_output_bytes = Some(value.parse().context("invalid --max-output-bytes")?)
+            }
+            _ => bail!("unknown pluto run argument: {flag}"),
+        }
+        index += 2;
+    }
+    Ok(parsed)
+}
+
+fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Result<ResolvedRuntime> {
+    let defaults = OpenAiRuntimeConfig {
+        provider_id: "openai-compatible".to_string(),
+        model: String::new(),
+        base_url: "https://api.openai.com/v1/chat/completions".to_string(),
+        api_key_env: "OPENAI_API_KEY".to_string(),
+        max_turns: 80,
+        command_timeout_secs: 120,
+        max_output_bytes: 64 * 1024,
+    };
+    let config = config.unwrap_or(defaults);
+    let resolved = ResolvedRuntime {
+        provider_id: args.provider_id.clone().unwrap_or(config.provider_id),
+        model: args.model.clone().unwrap_or(config.model),
+        base_url: args.base_url.clone().unwrap_or(config.base_url),
+        api_key_env: args.api_key_env.clone().unwrap_or(config.api_key_env),
+        max_turns: args.max_turns.unwrap_or(config.max_turns),
+        command_timeout_secs: args
+            .command_timeout_secs
+            .unwrap_or(config.command_timeout_secs),
+        max_output_bytes: args.max_output_bytes.unwrap_or(config.max_output_bytes),
+    };
+    if resolved.model.is_empty() {
+        bail!("model is required via --model or [runtime].model");
+    }
+    if resolved.provider_id.is_empty() || resolved.api_key_env.is_empty() {
+        bail!("provider id and API-key environment-variable name cannot be empty");
+    }
+    Ok(resolved)
+}
+
+fn load_optional_config() -> Result<EngineConfig> {
+    if Path::new("pluto.toml").exists() {
+        EngineConfig::load("pluto.toml")
+    } else {
+        Ok(EngineConfig::default())
+    }
+}
+
+fn required_path(path: Option<PathBuf>, flag: &str) -> Result<PathBuf> {
+    path.with_context(|| format!("{flag} is required"))
+}
+
+fn ensure_external_path(workspace: &Path, path: &Path, label: &str) -> Result<()> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let parent = absolute.parent().context("path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let parent = fs::canonicalize(parent)?;
+    let candidate = parent.join(absolute.file_name().context("path has no file name")?);
+    if candidate.starts_with(workspace) {
+        bail!("{label} must be outside the task workspace");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn cli_values_override_runtime_configuration() {
+        let args = RunArgs {
+            model: Some("cli-model".to_string()),
+            base_url: Some("https://cli.example/v1".to_string()),
+            api_key_env: Some("CLI_KEY".to_string()),
+            max_turns: Some(7),
+            ..RunArgs::default()
+        };
+        let runtime = resolve_runtime(
+            &args,
+            Some(OpenAiRuntimeConfig {
+                provider_id: "config-provider".to_string(),
+                model: "config-model".to_string(),
+                base_url: "https://config.example/v1".to_string(),
+                api_key_env: "CONFIG_KEY".to_string(),
+                max_turns: 40,
+                command_timeout_secs: 60,
+                max_output_bytes: 8_192,
+            }),
+        )
+        .unwrap();
+        assert_eq!(runtime.model, "cli-model");
+        assert_eq!(runtime.base_url, "https://cli.example/v1");
+        assert_eq!(runtime.api_key_env, "CLI_KEY");
+        assert_eq!(runtime.max_turns, 7);
+        assert_eq!(runtime.provider_id, "config-provider");
+    }
+
+    #[tokio::test]
+    async fn headless_run_writes_public_events_without_secret_or_reasoning() {
+        let server = MockServer::start().await;
+        let body = concat!(
+            "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"test-model\",",
+            "\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"private\"}}]}\n\n",
+            "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"test-model\",",
+            "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],",
+            "\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body),
+            )
+            .mount(&server)
+            .await;
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let logs = root.path().join("logs");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        let prompt = root.path().join("prompt.md");
+        fs::write(&prompt, "finish").unwrap();
+        let events = logs.join("events.jsonl");
+        let secret_name = "PLUTO_HEADLESS_TEST_KEY";
+        let secret = "must-not-be-persisted";
+        // SAFETY: this test uses a unique variable name and no other test reads it.
+        unsafe { std::env::set_var(secret_name, secret) };
+        let args = vec![
+            "--prompt-file".to_string(),
+            prompt.display().to_string(),
+            "--workspace".to_string(),
+            workspace.display().to_string(),
+            "--state-dir".to_string(),
+            logs.join("state").display().to_string(),
+            "--events".to_string(),
+            events.display().to_string(),
+            "--model".to_string(),
+            "test-model".to_string(),
+            "--base-url".to_string(),
+            format!("{}/v1/chat/completions", server.uri()),
+            "--api-key-env".to_string(),
+            secret_name.to_string(),
+        ];
+
+        assert_eq!(run_inner(&args).await.unwrap(), 0);
+        let recorded = fs::read_to_string(events).unwrap();
+        assert!(recorded.contains("\"schema_version\":\"pluto.events/v1\""));
+        assert!(recorded.contains("\"status\":\"completed\""));
+        assert!(recorded.contains("\"content\":\"done\""));
+        assert!(!recorded.contains("private"));
+        assert!(!recorded.contains(secret));
+        unsafe { std::env::remove_var(secret_name) };
+    }
+}

@@ -2,6 +2,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::process::Stdio;
 
 use crate::registry::Named;
 use crate::tools::{ExecutionContext, Tool};
@@ -44,37 +45,129 @@ impl Tool for BashTool {
             }
         }
 
-        // Layer 2: Confinement & Env Stripping
-        let output_future = tokio::process::Command::new("sh")
+        let mut command = tokio::process::Command::new("sh");
+        command
             .arg("-c")
             .arg(&args.command)
             .current_dir(&ctx.workspace_root)
-            .env_clear()
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env("HOME", std::env::var("HOME").unwrap_or_default())
-            .output();
-
-        // Layer 3: Execution Timeout
-        let output = tokio::time::timeout(std::time::Duration::from_secs(15), output_future)
-            .await
-            .context("Security Error: Process timed out after 15 seconds and was killed")?
-            .context("Failed to spawn bash process")?;
-        let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        const MAX_OUTPUT: usize = 4096;
-        if stdout.len() > MAX_OUTPUT {
-            let mut end = MAX_OUTPUT;
-            while !stdout.is_char_boundary(end) && end > 0 {
-                end -= 1;
-            }
-            stdout.truncate(end);
-            stdout.push_str("\n...[OUTPUT TRUNCATED]...");
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for name in ctx.policy().excluded_environment() {
+            command.env_remove(name);
         }
+        #[cfg(unix)]
+        command.process_group(0);
 
+        let child = command.spawn().context("Failed to spawn bash process")?;
+        #[cfg(unix)]
+        let process_group = ProcessGroupGuard(child.id());
+        let timeout = ctx.policy().command_timeout();
+        let output = tokio::time::timeout(timeout, child.wait_with_output())
+            .await
+            .with_context(|| {
+                format!(
+                    "Security Error: Process timed out after {} seconds and was killed",
+                    timeout.as_secs_f64()
+                )
+            })?
+            .context("Failed to wait for bash process")?;
+        #[cfg(unix)]
+        process_group.disarm();
+
+        let stream_limit = ctx.policy().max_output_bytes() / 2;
+        let stdout = bounded_head_tail(&output.stdout, stream_limit);
+        let stderr = bounded_head_tail(&output.stderr, stream_limit);
+        let report = format!(
+            "exit_status: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status, stdout, stderr
+        );
         if output.status.success() {
-            Ok(stdout)
+            Ok(report)
         } else {
-            Err(anyhow!("Exit status {}:\n{}", output.status, stderr))
+            Err(anyhow!(report))
+        }
+    }
+}
+
+fn bounded_head_tail(bytes: &[u8], limit: usize) -> String {
+    if bytes.len() <= limit {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let half = limit / 2;
+    let head = String::from_utf8_lossy(&bytes[..half]);
+    let tail = String::from_utf8_lossy(&bytes[bytes.len() - half..]);
+    format!(
+        "{head}\n...[OUTPUT TRUNCATED: {} BYTES OMITTED]...\n{tail}",
+        bytes.len() - limit
+    )
+}
+
+#[cfg(unix)]
+struct ProcessGroupGuard(Option<u32>);
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: negative PID targets only the process group created for
+            // this command. Failure means the group has already exited.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::ExecutionPolicy;
+    use std::time::Duration;
+
+    #[test]
+    fn bounded_output_keeps_head_and_tail() {
+        let output = bounded_head_tail(b"abcdefghij", 6);
+        assert!(output.starts_with("abc"));
+        assert!(output.ends_with("hij"));
+        assert!(output.contains("4 BYTES OMITTED"));
+    }
+
+    #[tokio::test]
+    async fn command_inherits_task_environment_except_provider_secret() {
+        let workspace = tempfile::tempdir().unwrap();
+        let visible_name = "PLUTO_BASH_VISIBLE_TEST";
+        let secret_name = "PLUTO_BASH_SECRET_TEST";
+        // SAFETY: unique test-only names avoid interference with other tests.
+        unsafe {
+            std::env::set_var(visible_name, "visible");
+            std::env::set_var(secret_name, "secret");
+        }
+        let context = ExecutionContext::with_policy(
+            workspace.path().to_path_buf(),
+            ExecutionPolicy::new(Duration::from_secs(2), 4_096, vec![secret_name.to_string()])
+                .unwrap(),
+        );
+        let command = format!("printf '%s:%s' \"${visible_name}\" \"${{{secret_name}-unset}}\"");
+        let output = BashTool
+            .execute(
+                &serde_json::json!({"command": command}).to_string(),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(output.contains("visible:"));
+        assert!(!output.contains("secret"));
+        unsafe {
+            std::env::remove_var(visible_name);
+            std::env::remove_var(secret_name);
         }
     }
 }

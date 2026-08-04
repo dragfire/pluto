@@ -11,6 +11,49 @@ pub struct EngineConfig {
     #[serde(default)]
     pub agents: Vec<crate::agent::AgentSpec>,
     pub log_level: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<OpenAiRuntimeConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenAiRuntimeConfig {
+    #[serde(default = "default_runtime_provider")]
+    pub provider_id: String,
+    pub model: String,
+    #[serde(default = "default_runtime_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_runtime_api_key_env")]
+    pub api_key_env: String,
+    #[serde(default = "default_runtime_max_turns")]
+    pub max_turns: usize,
+    #[serde(default = "default_runtime_command_timeout")]
+    pub command_timeout_secs: u64,
+    #[serde(default = "default_runtime_output_bytes")]
+    pub max_output_bytes: usize,
+}
+
+fn default_runtime_provider() -> String {
+    "openai-compatible".to_string()
+}
+
+fn default_runtime_base_url() -> String {
+    "https://api.openai.com/v1/chat/completions".to_string()
+}
+
+fn default_runtime_api_key_env() -> String {
+    "OPENAI_API_KEY".to_string()
+}
+
+fn default_runtime_max_turns() -> usize {
+    80
+}
+
+fn default_runtime_command_timeout() -> u64 {
+    120
+}
+
+fn default_runtime_output_bytes() -> usize {
+    64 * 1024
 }
 
 #[derive(Debug, Deserialize, Default)]

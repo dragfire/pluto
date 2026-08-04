@@ -1,16 +1,80 @@
 use anyhow::Result;
 use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct ExecutionPolicy {
+    command_timeout: Duration,
+    max_output_bytes: usize,
+    excluded_environment: Vec<String>,
+}
+
+impl ExecutionPolicy {
+    pub fn new(
+        command_timeout: Duration,
+        max_output_bytes: usize,
+        excluded_environment: Vec<String>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            !command_timeout.is_zero(),
+            "command timeout must be positive"
+        );
+        anyhow::ensure!(
+            max_output_bytes >= 256,
+            "maximum output must be at least 256 bytes"
+        );
+        Ok(Self {
+            command_timeout,
+            max_output_bytes,
+            excluded_environment,
+        })
+    }
+
+    pub fn command_timeout(&self) -> Duration {
+        self.command_timeout
+    }
+
+    pub fn max_output_bytes(&self) -> usize {
+        self.max_output_bytes
+    }
+
+    pub fn excluded_environment(&self) -> &[String] {
+        &self.excluded_environment
+    }
+}
+
+impl Default for ExecutionPolicy {
+    fn default() -> Self {
+        Self {
+            command_timeout: Duration::from_secs(15),
+            max_output_bytes: 4_096,
+            excluded_environment: Vec::new(),
+        }
+    }
+}
 
 pub struct ExecutionContext {
     pub workspace_root: PathBuf,
+    policy: ExecutionPolicy,
 }
 
 impl ExecutionContext {
     pub fn new(workspace_root: PathBuf) -> Self {
+        Self::with_policy(workspace_root, ExecutionPolicy::default())
+    }
+
+    pub fn with_policy(workspace_root: PathBuf, policy: ExecutionPolicy) -> Self {
         // Canonicalize eagerly so the root itself is a clean absolute path.
         // If the path doesn't exist yet, fall back to the original.
         let workspace_root = std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
-        Self { workspace_root }
+        Self {
+            workspace_root,
+            policy,
+        }
+    }
+
+    pub fn policy(&self) -> &ExecutionPolicy {
+        &self.policy
     }
 
     pub fn resolve_sandboxed(&self, raw: &str) -> Result<PathBuf> {
