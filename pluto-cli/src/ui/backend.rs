@@ -45,16 +45,20 @@ impl Default for TerminalCapabilities {
 /// `Backend::write` as structured `RenderLine`s (span + style), never as
 /// opaque pre-styled strings and never in a command.
 ///
-/// Cursor movement is relative (`MoveUp` / `MoveToColumn` / `NewLine`), never
-/// absolute-row, because on a natural-scroll main buffer the frame compiler
-/// only knows the caret's distance up from the last live row (see
-/// `render::CursorTarget`); the absolute row would shift as lines scroll. This
-/// mirrors the language the legacy `TermOp` renderer already proved under
-/// proptest.
+/// Ordinary surgical updates retain relative movement. Resize previews and
+/// reconstruction use absolute movement plus an explicit scroll region so
+/// finalized history cannot push the live viewport through the main buffer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TerminalCommand {
+    BeginSynchronizedUpdate,
+    EndSynchronizedUpdate,
     HideCursor,
     ShowCursor,
+    /// Move to a zero-based absolute cell.
+    MoveTo {
+        column: u16,
+        row: u16,
+    },
     /// Move up `rows` lines from the current cursor row.
     MoveUp(u16),
     /// Move to an absolute column within the current row.
@@ -64,6 +68,14 @@ pub enum TerminalCommand {
     /// natural-scroll main-buffer contract. Emitted between body lines, never
     /// after the final line.
     NewLine,
+    /// Set DECSTBM margins. `bottom` is the zero-based exclusive row bound.
+    SetScrollRegion {
+        top: u16,
+        bottom: u16,
+    },
+    ResetScrollRegion,
+    ClearVisible,
+    ClearVisibleAndScrollback,
     Clear(ClearMode),
 }
 
@@ -143,8 +155,17 @@ impl<W: Write> Backend for CrosstermBackend<W> {
     fn command(&mut self, command: TerminalCommand) -> Result<(), Self::Error> {
         use crossterm::{cursor, queue, terminal};
         match command {
+            TerminalCommand::BeginSynchronizedUpdate => {
+                queue!(self.out, terminal::BeginSynchronizedUpdate)?
+            }
+            TerminalCommand::EndSynchronizedUpdate => {
+                queue!(self.out, terminal::EndSynchronizedUpdate)?
+            }
             TerminalCommand::HideCursor => queue!(self.out, cursor::Hide)?,
             TerminalCommand::ShowCursor => queue!(self.out, cursor::Show)?,
+            TerminalCommand::MoveTo { column, row } => {
+                queue!(self.out, cursor::MoveTo(column, row))?
+            }
             TerminalCommand::MoveUp(rows) => queue!(self.out, cursor::MoveUp(rows))?,
             TerminalCommand::MoveToColumn(column) => {
                 queue!(self.out, cursor::MoveToColumn(column))?
@@ -153,6 +174,26 @@ impl<W: Write> Backend for CrosstermBackend<W> {
             // not reliably perform the LF scroll operation needed by the main
             // buffer. Use the same CRLF vocabulary as the legacy renderer.
             TerminalCommand::NewLine => write!(self.out, "\r\n")?,
+            TerminalCommand::SetScrollRegion { top, bottom } => {
+                write!(self.out, "\x1b[{};{}r", top.saturating_add(1), bottom)?
+            }
+            TerminalCommand::ResetScrollRegion => write!(self.out, "\x1b[r")?,
+            TerminalCommand::ClearVisible => queue!(
+                self.out,
+                cursor::MoveTo(0, 0),
+                terminal::Clear(terminal::ClearType::All),
+                cursor::MoveTo(0, 0)
+            )?,
+            TerminalCommand::ClearVisibleAndScrollback => {
+                write!(self.out, "\x1b[r\x1b[0m")?;
+                queue!(
+                    self.out,
+                    cursor::MoveTo(0, 0),
+                    terminal::Clear(terminal::ClearType::All),
+                    terminal::Clear(terminal::ClearType::Purge),
+                    cursor::MoveTo(0, 0)
+                )?
+            }
             TerminalCommand::Clear(ClearMode::FromCursorDown) => queue!(
                 self.out,
                 terminal::Clear(terminal::ClearType::FromCursorDown)
@@ -253,7 +294,7 @@ mod encoder_tests {
         assert!(rendered.contains("gamma"), "body line 3: {rendered:?}");
         assert_eq!(rendered.matches("\r\n").count(), 2);
         assert!(
-            rendered.ends_with("gamma\x1b[?25h"),
+            rendered.contains("gamma\x1b[?25h\x1b[?2026l"),
             "no advance after the final line: {rendered:?}"
         );
     }
@@ -284,6 +325,74 @@ mod encoder_tests {
         assert!(
             parser.screen().scrollback() > 0,
             "body rows did not enter scrollback; bytes={bytes:?}"
+        );
+    }
+
+    #[test]
+    fn inline_frame_never_sets_vt100_soft_wrap_or_enters_alternate_screen() {
+        let width = 20;
+        let height = 12;
+        let compiler = crate::ui::frame::FrameCompiler::new(
+            termimad::MadSkin::default(),
+            crate::theme::Theme::dark(),
+        );
+        let mut screen = crate::ui::model::Screen::new();
+        screen.input = "wide live input".to_string();
+        let frame = compiler.compile(&screen, crate::ui::geometry::Size::new(width, height));
+        assert!(
+            frame.lines.iter().all(|line| line.display_width() < width),
+            "inline frame reached the terminal's final column: {:?}",
+            frame.lines
+        );
+
+        let backend = CrosstermBackend::with_writer(Vec::new());
+        let mut driver = NewDriver::new(backend);
+        driver.render(&frame, &RenderFrame::default()).unwrap();
+        let bytes = std::mem::take(driver.backend_mut().out.get_mut());
+        assert!(
+            !bytes
+                .windows(b"\x1b[?1049h".len())
+                .any(|window| window == b"\x1b[?1049h"),
+            "inline renderer entered the alternate screen: {bytes:?}"
+        );
+
+        let mut parser = vt100::Parser::new(height, width, 32);
+        parser.process(&bytes);
+        for row in 0..height {
+            assert!(
+                !parser.screen().row_wrapped(row),
+                "row {row} was marked soft-wrapped; bytes={bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_resize_protocol_has_exact_ansi_encoding() {
+        let bytes = encoded(
+            &[
+                TerminalCommand::BeginSynchronizedUpdate,
+                TerminalCommand::HideCursor,
+                TerminalCommand::MoveTo { column: 4, row: 2 },
+                TerminalCommand::SetScrollRegion { top: 0, bottom: 7 },
+                TerminalCommand::ResetScrollRegion,
+                TerminalCommand::ClearVisibleAndScrollback,
+                TerminalCommand::ShowCursor,
+                TerminalCommand::EndSynchronizedUpdate,
+            ],
+            None,
+        );
+        assert_eq!(
+            bytes,
+            concat!(
+                "\u{1b}[?2026h",
+                "\u{1b}[?25l",
+                "\u{1b}[3;5H",
+                "\u{1b}[1;7r",
+                "\u{1b}[r",
+                "\u{1b}[r\u{1b}[0m\u{1b}[1;1H\u{1b}[2J\u{1b}[3J\u{1b}[1;1H",
+                "\u{1b}[?25h",
+                "\u{1b}[?2026l",
+            )
         );
     }
 }

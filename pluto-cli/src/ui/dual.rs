@@ -39,46 +39,36 @@ use crate::ui::geometry::Size;
 use crate::ui::model::Screen;
 use crate::ui::render::RenderFrame;
 use crate::ui::shadow::{NewDriver, TerminalState, live_count};
-use crate::ui::term::{TermSink, VirtualTerminal};
+use crate::ui::term::VirtualTerminal;
 use crate::ui::test_utils::apply;
-use crate::ui::view::Frame as LegacyFrame;
 
 /// Run a screen sequence through both pipelines, asserting the terminal state
 /// is equivalent after every event.
 fn assert_equivalent(screens: &[Screen], size: Size, theme: Theme) {
-    let skin = MadSkin::default();
-
-    // Legacy oracle terminal A.
-    let mut a = VirtualTerminal::new(size.width, size.height);
-    let mut prev_a = LegacyFrame::default();
-    let mut cement_a = crate::ui::frame::EmissionState::default();
+    let mut renderer =
+        Renderer::with_sink(VirtualTerminal::new(size.width, size.height), theme.clone());
 
     // New pipeline terminal B.
     let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
     let mut prev_b = RenderFrame::default();
     let compiler = FrameCompiler::new(MadSkin::default(), theme.clone());
-
     for screen in screens {
-        // Legacy.
-        let next_a = crate::ui::view::layout(screen, size.width, size.height, &skin, &theme);
-        let (ops, emitted) = crate::ui::term::repaint(&prev_a, &next_a, cement_a, size.height);
-        for op in &ops {
-            a.exec(op).unwrap();
-        }
-        cement_a = emitted;
-        prev_a = next_a;
+        let mut normalized = screen.clone();
+        renderer
+            .draw(&mut normalized, size.width, size.height)
+            .unwrap();
 
         // New.
-        let next_b = compiler.compile(screen, size);
+        let next_b = compiler.compile(&normalized, size);
         driver.render(&next_b, &prev_b).unwrap();
         prev_b = next_b;
 
         // Assert-final-state equivalence.
         assert_eq!(
-            TerminalState::sample(&a),
+            TerminalState::sample(renderer.sink()),
             TerminalState::sample(driver.backend()),
             "terminals diverged after {:#?}",
-            screen
+            normalized
         );
     }
 }
@@ -128,13 +118,12 @@ fn assert_equivalent_steps(
 mod tests {
     use super::assert_equivalent;
     use crate::theme::Theme;
+    use crate::ui::Renderer;
     use crate::ui::frame::FrameCompiler;
     use crate::ui::geometry::Size;
     use crate::ui::model::Screen;
-    use crate::ui::term::TermSink;
     use crate::ui::term::VirtualTerminal;
     use crate::ui::test_utils::{Step, apply};
-    use crate::ui::view::Frame as LegacyFrame;
     use termimad::MadSkin;
     use pluto_engine::agent::{AgentEvent, ToolStatus};
 
@@ -224,7 +213,6 @@ mod tests {
     /// dimensions mid-session and the pipelines must agree at every step.
     #[test]
     fn resize_matches_between_pipelines() {
-        let skin = MadSkin::default();
         let theme = Theme::dark();
         let compiler = FrameCompiler::new(MadSkin::default(), theme.clone());
 
@@ -243,39 +231,33 @@ mod tests {
 
         let sizes = [Size::new(30, 8), Size::new(60, 12), Size::new(20, 5)];
 
-        let mut a = super::VirtualTerminal::new(sizes[0].width, sizes[0].height);
-        let mut cement_a = crate::ui::frame::EmissionState::default();
+        let mut legacy = Renderer::with_sink(
+            super::VirtualTerminal::new(sizes[0].width, sizes[0].height),
+            theme,
+        );
 
         let mut driver =
             super::NewDriver::new(super::VirtualTerminal::new(sizes[0].width, sizes[0].height));
+        let mut prev_b: crate::ui::render::RenderFrame = Default::default();
 
         // Step through, resizing both terminals between every event to exercise
         // the model's reflow path identically on both sides.
         for step in 0..steps.len() {
             let size = sizes[step % sizes.len()];
-            a.resize(size.width, size.height);
+            legacy.sink_mut().resize(size.width, size.height);
+            legacy.on_resize();
             driver.backend_mut().resize(size.width, size.height);
-            // Clear-and-repaint: forget previous geometry so both sides do a
-            // full redraw after the resize.
-            let mut prev_a = LegacyFrame::default();
-            let mut prev_b: crate::ui::render::RenderFrame = Default::default();
+            driver.on_resize();
 
-            let screen = &steps[step];
+            let mut screen = steps[step].clone();
+            legacy.draw(&mut screen, size.width, size.height).unwrap();
 
-            let next_a = crate::ui::view::layout(screen, size.width, size.height, &skin, &theme);
-            let (ops, emitted) = crate::ui::term::repaint(&prev_a, &next_a, cement_a, size.height);
-            for op in &ops {
-                a.exec(op).unwrap();
-            }
-            cement_a = emitted;
-            prev_a = next_a;
-
-            let next_b = compiler.compile(screen, size);
+            let next_b = compiler.compile(&screen, size);
             driver.render(&next_b, &prev_b).unwrap();
             prev_b = next_b;
 
             assert_eq!(
-                super::TerminalState::sample(&a),
+                super::TerminalState::sample(legacy.sink()),
                 super::TerminalState::sample(driver.backend()),
                 "diverged after resize to {size:?} step {step}"
             );
@@ -322,49 +304,36 @@ mod tests {
             ],
         ) {
             let theme = Theme::dark();
-            let skin = termimad::MadSkin::default();
             let mut screen = Screen::new();
             screen.layout = layout;
-            // Legacy oracle (direct layout+repaint so the previous frame can be
-            // reset to force a full redraw across a resize).
-            let mut a = VirtualTerminal::new(widths[0], heights[0]);
-            let mut prev_a = LegacyFrame::default();
-            let mut cement_a = crate::ui::frame::EmissionState::default();
+            let mut legacy = Renderer::with_sink(
+                VirtualTerminal::new(widths[0], heights[0]),
+                theme.clone(),
+            );
             let mut driver = super::NewDriver::new(VirtualTerminal::new(
                 widths[0],
                 heights[0],
             ));
             let mut prev_b: crate::ui::render::RenderFrame = Default::default();
-            let compiler = super::FrameCompiler::new(skin.clone(), theme.clone());
+            let compiler =
+                super::FrameCompiler::new(termimad::MadSkin::default(), theme.clone());
 
             for (index, step) in steps.iter().enumerate() {
                 let w = widths[index % widths.len()];
                 let h = heights[index % heights.len()];
-                let resized = w != a.dimensions().0 || h != a.dimensions().1;
+                let resized =
+                    w != legacy.sink().dimensions().0 || h != legacy.sink().dimensions().1;
                 if resized {
-                    a.resize(w, h);
+                    legacy.sink_mut().resize(w, h);
+                    legacy.on_resize();
                     driver.backend_mut().resize(w, h);
-                    // Clear-and-repaint policy: on resize both sides forget
-                    // their previous geometry so the next draw is a FULL
-                    // redraw (the legacy surgical path assumes its previous
-                    // frame still matches the screen, which a reflow breaks).
-                    prev_a = LegacyFrame::default();
-                    prev_b = crate::ui::render::RenderFrame::default();
+                    driver.on_resize();
                 }
                 let size = Size::new(w, h);
 
                 apply(&mut screen, step);
 
-                // Apply the single render-time normalization rule ONCE
-                // (mirrors Renderer::draw); both pipelines then operate on the
-                // same normalized model.
-                let next_a = crate::ui::view::normalize(&mut screen, &skin, &theme, w, h);
-                let (ops, emitted) = crate::ui::term::repaint(&prev_a, &next_a, cement_a, h);
-                for op in &ops {
-                    a.exec(op).unwrap();
-                }
-                cement_a = emitted;
-                prev_a = next_a;
+                legacy.draw(&mut screen, w, h).unwrap();
 
                 // New pipeline: compile the already-normalized screen.
                 let frame = compiler.compile(&screen, size);
@@ -377,7 +346,7 @@ mod tests {
                 // (`ui::repaint_proptests` guards the SAME degenerate window).
                 if fits {
                     assert_eq!(
-                        super::TerminalState::sample(&a),
+                        super::TerminalState::sample(legacy.sink()),
                         super::TerminalState::sample(driver.backend()),
                         "resize-corpus diverged after {step:?} at ({w}x{h}) {layout:?}"
                     );

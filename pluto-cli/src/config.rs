@@ -18,6 +18,10 @@ pub struct UiConfig {
     pub mode: String,
     #[serde(default = "UiConfig::default_layout")]
     pub layout: String,
+    /// Maximum number of reflowed transcript rows replayed into native
+    /// scrollback after a resize. Zero means unlimited replay.
+    #[serde(default = "UiConfig::default_resize_reflow_max_rows")]
+    pub resize_reflow_max_rows: usize,
 }
 
 impl Default for UiConfig {
@@ -25,6 +29,7 @@ impl Default for UiConfig {
         Self {
             mode: Self::default_mode(),
             layout: Self::default_layout(),
+            resize_reflow_max_rows: Self::default_resize_reflow_max_rows(),
         }
     }
 }
@@ -36,6 +41,14 @@ impl UiConfig {
 
     fn default_layout() -> String {
         "transcript".to_string()
+    }
+
+    fn default_resize_reflow_max_rows() -> usize {
+        10_000
+    }
+
+    pub(crate) fn resize_reflow_row_limit(&self) -> Option<usize> {
+        (self.resize_reflow_max_rows != 0).then_some(self.resize_reflow_max_rows)
     }
 }
 
@@ -119,7 +132,7 @@ mod tests {
         let path = dir.join("pluto.toml");
         fs::write(
             &path,
-            "[theme]\nname = \"dark\"\n\n[engine]\nmax_turns = 80\n",
+            "[theme]\nname = \"dark\"\n\n[ui]\nresize_reflow_max_rows = 321\n\n[engine]\nmax_turns = 80\n",
         )
         .unwrap();
 
@@ -139,6 +152,10 @@ mod tests {
             "layout missing:\n{content}"
         );
         assert!(
+            content.contains("resize_reflow_max_rows = 321"),
+            "resize replay cap was not preserved:\n{content}"
+        );
+        assert!(
             content.contains("name = \"light\""),
             "theme name missing:\n{content}"
         );
@@ -150,6 +167,7 @@ mod tests {
         let parsed: CliConfig = toml::from_str(&content).unwrap();
         assert_eq!(parsed.ui.mode, "plan");
         assert_eq!(parsed.ui.layout, "zen");
+        assert_eq!(parsed.ui.resize_reflow_max_rows, 321);
         assert_eq!(parsed.theme.name.as_deref(), Some("light"));
 
         fs::remove_dir_all(&dir).ok();
@@ -165,7 +183,14 @@ mod tests {
         let parsed: CliConfig = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed.ui.mode, "build");
         assert_eq!(parsed.ui.layout, "transcript");
+        assert_eq!(parsed.ui.resize_reflow_max_rows, 10_000);
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn zero_resize_reflow_cap_resolves_to_unlimited() {
+        let parsed: CliConfig = toml::from_str("[ui]\nresize_reflow_max_rows = 0\n").unwrap();
+        assert_eq!(parsed.ui.resize_reflow_row_limit(), None);
     }
 }

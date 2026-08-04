@@ -30,7 +30,7 @@ use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
 use crate::ui::geometry::Size;
 use crate::ui::model::Screen;
-use crate::ui::render::{CursorTarget, RenderFrame, ScrollbackPlan};
+use crate::ui::render::{CursorTarget, Region, RenderFrame, RenderLine, ScrollbackPlan};
 use crate::ui::view;
 
 /// Turns a `Screen` + terminal `Size` into a complete, structured `RenderFrame`.
@@ -85,9 +85,15 @@ impl FrameCompiler {
         size: Size,
         registry: &CommandRegistry,
     ) -> RenderFrame {
+        let Some(content_width) = crate::ui::geometry::inline_content_width(size.width) else {
+            return RenderFrame {
+                viewport: size,
+                ..RenderFrame::default()
+            };
+        };
         let frame = view::layout_with_registry(
             screen,
-            size.width,
+            content_width,
             size.height,
             &self.skin,
             &self.theme,
@@ -158,6 +164,35 @@ pub fn plan_scrollback(frame: &RenderFrame, state: &mut EmissionState) -> Scroll
     }
     *state = final_state;
     plan
+}
+
+/// Emission watermark representing the complete logical cement layout.
+///
+/// Resize replay may emit only a capped suffix, but the ordinary append path
+/// must still regard every omitted older item as already reconciled.
+pub fn complete_emission_state(frame: &RenderFrame) -> EmissionState {
+    complete_emission_for_lines(&frame.lines)
+}
+
+pub fn complete_emission_for_lines(lines: &[RenderLine]) -> EmissionState {
+    let mut state = EmissionState::default();
+    let mut current_id = None;
+    let mut rows_for_id = 0usize;
+    for line in lines.iter().filter(|line| line.region == Region::Cement) {
+        let id = line.cement_id.unwrap_or_default();
+        if current_id != Some(id) {
+            current_id = Some(id);
+            rows_for_id = 0;
+        }
+        rows_for_id += 1;
+        if id >= state.emitted_cement {
+            state = EmissionState {
+                emitted_cement: id,
+                emitted_rows: rows_for_id,
+            };
+        }
+    }
+    state
 }
 
 #[cfg(test)]

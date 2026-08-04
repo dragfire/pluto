@@ -24,6 +24,15 @@ use crossterm::style::Color;
 
 use crate::ui::geometry;
 
+/// Why a frame is being emitted. Resize preview is deliberately read-only and
+/// live-only; resize reflow replaces native history from the canonical model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderIntent {
+    Update,
+    ResizePreview,
+    ResizeReflow,
+}
+
 /// Text attributes (independent of color).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Attributes {
@@ -147,10 +156,10 @@ impl RenderLine {
     }
 }
 
-/// A semantic cursor anchor derived once from the layout. On a natural-scroll
-/// main buffer only relative movement is reliable, so the anchor stores the
-/// caret's distance up from the last live row plus its column — the frame
-/// compiler resolves this to terminal movement, consumers never see raw rows.
+/// A semantic cursor anchor derived once from the layout. It stores the
+/// caret's distance up from the last live row plus its column. Ordinary draws
+/// translate it to relative movement; explicit viewport draws resolve it to
+/// an absolute screen position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorTarget {
     pub rows_up: u16,

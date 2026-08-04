@@ -11,10 +11,23 @@ use crate::ui::view::Frame;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermOp {
+    BeginSynchronizedUpdate,
+    EndSynchronizedUpdate,
     HideCursor,
     ShowCursor,
+    MoveTo {
+        column: u16,
+        row: u16,
+    },
     MoveUp(u16),
     MoveToColumn(u16),
+    SetScrollRegion {
+        top: u16,
+        bottom: u16,
+    },
+    ResetScrollRegion,
+    ClearVisible,
+    ClearVisibleAndScrollback,
     ClearFromCursorDown,
     /// Clear the entire current line (used by the surgical diff repaint to
     /// erase stale trailing text on an in-place-rewritten row).
@@ -52,11 +65,40 @@ impl Default for StdoutSink {
 impl TermSink for StdoutSink {
     fn exec(&mut self, op: &TermOp) -> Result<()> {
         match op {
+            TermOp::BeginSynchronizedUpdate => {
+                queue!(self.out, terminal::BeginSynchronizedUpdate)
+            }
+            TermOp::EndSynchronizedUpdate => {
+                queue!(self.out, terminal::EndSynchronizedUpdate)
+            }
             TermOp::HideCursor => queue!(self.out, cursor::Hide),
             TermOp::ShowCursor => queue!(self.out, cursor::Show),
+            TermOp::MoveTo { column, row } => queue!(self.out, cursor::MoveTo(*column, *row)),
             TermOp::MoveUp(rows) => queue!(self.out, cursor::MoveUp(*rows)),
             TermOp::MoveToColumn(column) => queue!(self.out, cursor::MoveToColumn(*column)),
-            TermOp::Newline => queue!(self.out, cursor::MoveToNextLine(1)),
+            TermOp::SetScrollRegion { top, bottom } => {
+                write!(self.out, "\x1b[{};{}r", top.saturating_add(1), bottom)
+            }
+            TermOp::ResetScrollRegion => write!(self.out, "\x1b[r"),
+            TermOp::ClearVisible => {
+                queue!(
+                    self.out,
+                    cursor::MoveTo(0, 0),
+                    terminal::Clear(terminal::ClearType::All),
+                    cursor::MoveTo(0, 0)
+                )
+            }
+            TermOp::ClearVisibleAndScrollback => {
+                write!(self.out, "\x1b[r\x1b[0m")?;
+                queue!(
+                    self.out,
+                    cursor::MoveTo(0, 0),
+                    terminal::Clear(terminal::ClearType::All),
+                    terminal::Clear(terminal::ClearType::Purge),
+                    cursor::MoveTo(0, 0)
+                )
+            }
+            TermOp::Newline => write!(self.out, "\r\n"),
             TermOp::ClearFromCursorDown => {
                 queue!(
                     self.out,
@@ -95,7 +137,7 @@ impl TeeSink {
         &self.shadow
     }
 
-    /// Mutable access for runtime resize (clear-and-repaint policy).
+    /// Mutable access for runtime resize.
     pub fn shadow_mut(&mut self) -> &mut VirtualTerminal {
         &mut self.shadow
     }
@@ -310,14 +352,7 @@ fn repaint_full(
     // Back to column 0 BEFORE rewinding, so `ClearFromCursorDown` clears each
     // live row from its left edge (matches the original full-redraw ordering).
     ops.push(TermOp::MoveToColumn(0));
-    let rewind = match prev.caret {
-        Some(caret) => prev
-            .live_height
-            .saturating_sub(1)
-            .saturating_sub(caret.rows_up as usize) as u16,
-        // Defensive: no caret (first frame) → rewind to the body start.
-        None => prev.live_height.saturating_sub(1) as u16,
-    };
+    let rewind = live_top_to_caret(prev);
     if rewind > 0 {
         ops.push(TermOp::MoveUp(rewind));
     }
@@ -352,6 +387,18 @@ fn repaint_full(
     park(next, ops);
 }
 
+pub(crate) fn live_top_to_caret(frame: &Frame) -> u16 {
+    frame
+        .caret
+        .map(|caret| {
+            frame
+                .live_height
+                .saturating_sub(1)
+                .saturating_sub(caret.rows_up as usize) as u16
+        })
+        .unwrap_or_else(|| frame.live_height.saturating_sub(1) as u16)
+}
+
 /// An in-memory terminal emulator. Production role: the shadow terminal that
 /// captures the exact op stream a renderer sends to stdout (runtime dual-path
 /// shadow mode) and the oracle for the differential test harness. Mirrors
@@ -365,6 +412,7 @@ pub struct VirtualTerminal {
     screen: Vec<Vec<char>>,
     scrollback: Vec<Vec<char>>,
     cursor_hidden: bool,
+    scroll_region: (u16, u16),
     /// Ops executed since the last `drain_last()` call — used by the renderer
     /// profiling/assertion harness to inspect per-draw redraw volume.
     #[cfg(test)]
@@ -398,6 +446,7 @@ impl VirtualTerminal {
             screen: vec![vec![' '; width as usize]; height as usize],
             scrollback: Vec::new(),
             cursor_hidden: false,
+            scroll_region: (0, height),
             #[cfg(test)]
             last_ops: Vec::new(),
         }
@@ -433,15 +482,8 @@ impl VirtualTerminal {
         (self.width, self.height)
     }
 
-    /// Resize the terminal model. Modeled as a **clear-and-repaint**: a resize
-    /// (SIGWINCH) blanks the visible screen and resets the cursor to the home
-    /// cell, leaving the chronological scrollback intact with each row resized
-    /// independently (overflow truncated, short rows padded with blanks). This
-    /// is approximate preservation, NOT a reflow: text that wrapped at the old
-    /// width is not re-wrapped at the new one. The renderer's next draw then
-    /// repaints from a clean slate — this is the only resize policy both
-    /// pipelines can reproduce deterministically, since the legacy surgical
-    /// renderer assumes its previous frame still matches the screen.
+    /// Resize using deterministic clip/pad semantics: cells are preserved and
+    /// the cursor is clamped to the new viewport.
     pub fn resize(&mut self, width: u16, height: u16) {
         self.width = width.max(1);
         self.height = height.max(1);
@@ -454,20 +496,36 @@ impl VirtualTerminal {
         for row in &mut self.scrollback {
             resize_row(row);
         }
-        // Clear-and-repaint: drop any visible reflowed content; the renderer
-        // redraws everything on its next draw.
-        self.screen = vec![vec![' '; width as usize]; height as usize];
-        self.cursor = (0, 0);
+        for row in &mut self.screen {
+            resize_row(row);
+        }
+        self.screen.truncate(height as usize);
+        self.screen
+            .resize_with(height as usize, || vec![' '; width as usize]);
+        self.cursor.0 = self.cursor.0.min(width - 1);
+        self.cursor.1 = self.cursor.1.min(height - 1);
+        self.scroll_region = (0, height);
     }
 
     fn newline(&mut self) {
         self.cursor.0 = 0;
-        self.cursor.1 = self.cursor.1.saturating_add(1);
-        if self.cursor.1 >= self.height {
-            let first = self.screen.remove(0);
-            self.scrollback.push(first);
-            self.screen.push(vec![' '; self.width as usize]);
-            self.cursor.1 = self.height - 1;
+        let (top, bottom) = self.scroll_region;
+        if self.cursor.1 >= top && self.cursor.1 < bottom {
+            if self.cursor.1.saturating_add(1) < bottom {
+                self.cursor.1 += 1;
+                return;
+            }
+            let removed = self.screen.remove(top as usize);
+            self.screen.insert(
+                bottom.saturating_sub(1) as usize,
+                vec![' '; self.width as usize],
+            );
+            if top == 0 {
+                self.scrollback.push(removed);
+            }
+            self.cursor.1 = bottom.saturating_sub(1);
+        } else {
+            self.cursor.1 = self.cursor.1.saturating_add(1).min(self.height - 1);
         }
     }
 
@@ -525,10 +583,38 @@ impl TermSink for VirtualTerminal {
         #[cfg(test)]
         self.last_ops.push(op.clone());
         match op {
+            TermOp::BeginSynchronizedUpdate | TermOp::EndSynchronizedUpdate => {}
             TermOp::HideCursor => self.cursor_hidden = true,
             TermOp::ShowCursor => self.cursor_hidden = false,
+            TermOp::MoveTo { column, row } => {
+                self.cursor = ((*column).min(self.width - 1), (*row).min(self.height - 1));
+            }
             TermOp::MoveUp(rows) => self.cursor.1 = self.cursor.1.saturating_sub(*rows),
             TermOp::MoveToColumn(column) => self.cursor.0 = (*column).min(self.width - 1),
+            TermOp::SetScrollRegion { top, bottom } => {
+                if *top < *bottom && *bottom <= self.height {
+                    self.scroll_region = (*top, *bottom);
+                    self.cursor = (0, 0);
+                }
+            }
+            TermOp::ResetScrollRegion => {
+                self.scroll_region = (0, self.height);
+                self.cursor = (0, 0);
+            }
+            TermOp::ClearVisible => {
+                for row in &mut self.screen {
+                    row.fill(' ');
+                }
+                self.cursor = (0, 0);
+            }
+            TermOp::ClearVisibleAndScrollback => {
+                for row in &mut self.screen {
+                    row.fill(' ');
+                }
+                self.scrollback.clear();
+                self.cursor = (0, 0);
+                self.scroll_region = (0, self.height);
+            }
             TermOp::Newline => self.newline(),
             TermOp::ClearFromCursorDown => {
                 for cell in &mut self.screen[self.cursor.1 as usize][self.cursor.0 as usize..] {
@@ -562,11 +648,20 @@ impl Backend for VirtualTerminal {
 
     fn command(&mut self, command: TerminalCommand) -> std::result::Result<(), Self::Error> {
         let op = match command {
+            TerminalCommand::BeginSynchronizedUpdate => TermOp::BeginSynchronizedUpdate,
+            TerminalCommand::EndSynchronizedUpdate => TermOp::EndSynchronizedUpdate,
             TerminalCommand::HideCursor => TermOp::HideCursor,
             TerminalCommand::ShowCursor => TermOp::ShowCursor,
+            TerminalCommand::MoveTo { column, row } => TermOp::MoveTo { column, row },
             TerminalCommand::MoveUp(rows) => TermOp::MoveUp(rows),
             TerminalCommand::MoveToColumn(column) => TermOp::MoveToColumn(column),
             TerminalCommand::NewLine => TermOp::Newline,
+            TerminalCommand::SetScrollRegion { top, bottom } => {
+                TermOp::SetScrollRegion { top, bottom }
+            }
+            TerminalCommand::ResetScrollRegion => TermOp::ResetScrollRegion,
+            TerminalCommand::ClearVisible => TermOp::ClearVisible,
+            TerminalCommand::ClearVisibleAndScrollback => TermOp::ClearVisibleAndScrollback,
             TerminalCommand::Clear(ClearMode::FromCursorDown) => TermOp::ClearFromCursorDown,
             TerminalCommand::Clear(ClearMode::CurrentLine) => TermOp::ClearLine,
         };

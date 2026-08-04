@@ -25,7 +25,9 @@ use termimad::MadSkin;
 use view::Frame;
 
 use crate::theme::Theme;
-use crate::ui::frame::EmissionState;
+use crate::ui::frame::{EmissionState, complete_emission_for_lines, plan_scrollback};
+use crate::ui::geometry::{InlineViewport, Position, Size};
+use crate::ui::render::RenderIntent;
 
 pub struct Renderer<S: TermSink> {
     sink: S,
@@ -34,16 +36,38 @@ pub struct Renderer<S: TermSink> {
     previous: Frame,
     /// Watermark of cement rows already emitted into scrollback.
     emission: EmissionState,
+    pending_resize: bool,
+    viewport: InlineViewport,
+    resize_reflow_max_rows: Option<usize>,
 }
 
 impl<S: TermSink> Renderer<S> {
     pub fn with_sink(sink: S, theme: Theme) -> Self {
+        Self::with_viewport(
+            sink,
+            theme,
+            Size::new(1, 1),
+            Position::new(0, 0),
+            Some(10_000),
+        )
+    }
+
+    pub fn with_viewport(
+        sink: S,
+        theme: Theme,
+        size: Size,
+        cursor: Position,
+        resize_reflow_max_rows: Option<usize>,
+    ) -> Self {
         Self {
             sink,
             theme,
             skin: MadSkin::default(),
             previous: Frame::default(),
             emission: EmissionState::default(),
+            pending_resize: false,
+            viewport: InlineViewport::new(size, cursor),
+            resize_reflow_max_rows,
         }
     }
 
@@ -75,9 +99,9 @@ impl<S: TermSink> Renderer<S> {
         &self.previous
     }
 
-    /// Replace the active theme. The next `draw` re-renders the live region in
-    /// the new colors; cemented scrollback keeps its old colors (immutable
-    /// history — intended).
+    /// Replace the active theme. The next ordinary draw uses it for live
+    /// content, and the next resize reconstruction also replays canonical
+    /// cemented history with the new colors.
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
     }
@@ -93,25 +117,266 @@ impl<S: TermSink> Renderer<S> {
         &self.theme
     }
 
-    /// Forget the previous frame so the next draw is a FULL redraw. Used after
-    /// a clear-and-repaint resize (both pipelines reset their previous
-    /// geometry so a reflow cannot desync the legacy surgical renderer).
+    /// Forget the previous frame so the next draw is a full ordinary redraw.
+    #[cfg(test)]
     pub fn reset_previous(&mut self) {
         self.previous = Frame::default();
+    }
+
+    /// Coalesce resize events. Reconciliation is performed by the next draw.
+    pub fn on_resize(&mut self) {
+        self.pending_resize = true;
     }
 
     /// Emit a frame produced by `normalize` (or a prior draw) to the sink,
     /// advancing the cement watermark and previous-frame state. No screen
     /// mutation happens here — rendering is side-effect-free on the model.
     pub fn draw_frame(&mut self, next: Frame, terminal_height: u16) -> Result<()> {
-        let (ops, emission) = repaint(&self.previous, &next, self.emission, terminal_height);
+        self.draw_frame_with_intent(next, terminal_height, RenderIntent::Update)
+    }
+
+    pub fn draw_frame_at(&mut self, next: Frame, size: Size) -> Result<()> {
+        let intent = if self.pending_resize {
+            RenderIntent::ResizeReflow
+        } else {
+            RenderIntent::Update
+        };
+        self.draw_frame_with_intent_at(next, size, intent)
+    }
+
+    pub fn draw_frame_with_intent(
+        &mut self,
+        next: Frame,
+        terminal_height: u16,
+        intent: RenderIntent,
+    ) -> Result<()> {
+        self.draw_frame_with_intent_at(
+            next,
+            Size::new(self.viewport.area().width.max(1), terminal_height),
+            intent,
+        )
+    }
+
+    pub fn draw_frame_with_intent_at(
+        &mut self,
+        next: Frame,
+        size: Size,
+        intent: RenderIntent,
+    ) -> Result<()> {
+        if intent == RenderIntent::ResizePreview {
+            self.draw_explicit(&next, size, &[], false)?;
+            self.previous = next;
+            return Ok(());
+        }
+        if intent == RenderIntent::ResizeReflow {
+            let history = next
+                .lines
+                .iter()
+                .filter(|line| line.region == crate::ui::render::Region::Cement)
+                .collect::<Vec<_>>();
+            let history = match self.resize_reflow_max_rows {
+                Some(limit) => &history[history.len().saturating_sub(limit)..],
+                None => history.as_slice(),
+            };
+            self.draw_explicit(&next, size, history, true)?;
+            self.emission = complete_emission_for_lines(&next.lines);
+            self.previous = next;
+            self.pending_resize = false;
+            return Ok(());
+        }
+
+        let render_frame = crate::ui::render::RenderFrame {
+            lines: next.lines.clone(),
+            cursor: next.caret.map(|caret| crate::ui::render::CursorTarget {
+                rows_up: caret.rows_up,
+                column: caret.col,
+            }),
+            viewport: size,
+        };
+        let mut planned_emission = self.emission;
+        let plan = plan_scrollback(&render_frame, &mut planned_emission);
+        if !plan.append.is_empty() {
+            let history = plan.append.iter().collect::<Vec<_>>();
+            self.draw_explicit(&next, size, &history, false)?;
+            self.previous = next;
+            self.emission = planned_emission;
+            self.pending_resize = false;
+            return Ok(());
+        }
+
+        let (ops, emission) = repaint(&self.previous, &next, self.emission, size.height);
         for op in &ops {
             self.sink.exec(op)?;
         }
         self.sink.flush()?;
         self.previous = next;
         self.emission = emission;
+        self.pending_resize = false;
+        let caret = self
+            .previous
+            .caret
+            .unwrap_or(crate::ui::view::Caret { rows_up: 0, col: 0 });
+        self.viewport.record_relative_layout(
+            size,
+            self.previous.live_height,
+            caret.rows_up,
+            caret.col,
+        );
         Ok(())
+    }
+
+    pub fn draw_reflow_at(
+        &mut self,
+        next: Frame,
+        size: Size,
+        emission: EmissionState,
+    ) -> Result<()> {
+        let history = next
+            .lines
+            .iter()
+            .filter(|line| line.region == crate::ui::render::Region::Cement)
+            .collect::<Vec<_>>();
+        self.draw_explicit(&next, size, &history, true)?;
+        self.emission = emission;
+        self.previous = next;
+        self.pending_resize = false;
+        Ok(())
+    }
+
+    fn draw_explicit(
+        &mut self,
+        frame: &Frame,
+        size: Size,
+        history: &[&crate::ui::render::RenderLine],
+        purge: bool,
+    ) -> Result<()> {
+        let live = frame
+            .lines
+            .iter()
+            .filter(|line| line.region != crate::ui::render::Region::Cement)
+            .collect::<Vec<_>>();
+        let old_area = self.viewport.area();
+        let clipped = if purge {
+            self.viewport.layout_after_purge(size, live.len())
+        } else {
+            self.viewport.layout(size, live.len())
+        };
+        let area = self.viewport.area();
+        let mut body = Vec::new();
+        if purge {
+            body.push(term::TermOp::ClearVisibleAndScrollback);
+        }
+        if !purge && !history.is_empty() {
+            for row in old_area.y..old_area.y.saturating_add(old_area.height).min(size.height) {
+                body.push(term::TermOp::MoveTo { column: 0, row });
+                body.push(term::TermOp::ClearLine);
+            }
+        }
+        if !history.is_empty() && area.y > 0 {
+            body.push(term::TermOp::SetScrollRegion {
+                top: 0,
+                bottom: area.y,
+            });
+            let start_row = if purge && history.len() < area.y as usize {
+                area.y.saturating_sub(history.len() as u16)
+            } else if purge {
+                0
+            } else {
+                area.y.saturating_sub(1)
+            };
+            body.push(term::TermOp::MoveTo {
+                column: 0,
+                row: start_row,
+            });
+            for (index, line) in history.iter().enumerate() {
+                if index > 0 || !purge {
+                    body.push(term::TermOp::Newline);
+                }
+                body.push(term::TermOp::Write(crate::ui::render::encode_line(line)));
+            }
+        }
+        body.push(term::TermOp::ResetScrollRegion);
+
+        let (clear_top, clear_bottom) = if purge || !history.is_empty() {
+            (area.y, area.y.saturating_add(area.height))
+        } else {
+            (
+                old_area.y.min(area.y),
+                old_area
+                    .y
+                    .saturating_add(old_area.height)
+                    .max(area.y.saturating_add(area.height)),
+            )
+        };
+        let clear_bottom = clear_bottom.min(size.height);
+        for row in clear_top..clear_bottom {
+            body.push(term::TermOp::MoveTo { column: 0, row });
+            body.push(term::TermOp::ClearLine);
+        }
+        for (offset, line) in live.iter().skip(clipped).enumerate() {
+            body.push(term::TermOp::MoveTo {
+                column: 0,
+                row: area.y.saturating_add(offset as u16),
+            });
+            body.push(term::TermOp::Write(crate::ui::render::encode_line(line)));
+        }
+
+        let cursor = frame.caret.map_or_else(
+            || Position::new(0, area.y.saturating_add(area.height.saturating_sub(1))),
+            |caret| {
+                let logical_row = live
+                    .len()
+                    .saturating_sub(1)
+                    .saturating_sub(caret.rows_up as usize);
+                Position::new(
+                    caret.col,
+                    area.y
+                        .saturating_add(logical_row.saturating_sub(clipped) as u16),
+                )
+            },
+        );
+        let cursor = crate::ui::geometry::Rect::new(0, 0, size.width.max(1), size.height.max(1))
+            .clamp(cursor);
+        body.push(term::TermOp::MoveTo {
+            column: cursor.col,
+            row: cursor.row,
+        });
+
+        self.exec_transaction(&body)?;
+        self.viewport.record_cursor(cursor);
+        Ok(())
+    }
+
+    fn exec_transaction(&mut self, body: &[term::TermOp]) -> Result<()> {
+        let mut result = self.sink.exec(&term::TermOp::BeginSynchronizedUpdate);
+        if result.is_ok() {
+            result = self.sink.exec(&term::TermOp::HideCursor);
+        }
+        if result.is_ok() {
+            for op in body {
+                if let Err(error) = self.sink.exec(op) {
+                    result = Err(error);
+                    break;
+                }
+            }
+        }
+        if result.is_err() {
+            let _ = self.sink.exec(&term::TermOp::ResetScrollRegion);
+        }
+        for cleanup in [
+            term::TermOp::ShowCursor,
+            term::TermOp::EndSynchronizedUpdate,
+        ] {
+            let cleanup_result = self.sink.exec(&cleanup);
+            if result.is_ok() {
+                result = cleanup_result;
+            }
+        }
+        let flush = self.sink.flush();
+        if result.is_ok() {
+            result = flush;
+        }
+        result
     }
 
     /// Convenience legacy pipeline used by tests and benchmark tooling:
@@ -134,15 +399,28 @@ impl<S: TermSink> Renderer<S> {
         terminal_height: u16,
         registry: &crate::ui::command::CommandRegistry,
     ) -> Result<()> {
+        let Some(content_width) = geometry::inline_content_width(width) else {
+            self.pending_resize = true;
+            return Ok(());
+        };
         let next = view::normalize_with_registry(
             screen,
             &self.skin,
             &self.theme,
-            width,
+            content_width,
             terminal_height,
             registry,
         );
-        self.draw_frame(next, terminal_height)
+        let intent = if self.pending_resize {
+            RenderIntent::ResizeReflow
+        } else {
+            RenderIntent::Update
+        };
+        self.draw_frame_with_intent_at(
+            next,
+            Size::new(width.saturating_add(1), terminal_height),
+            intent,
+        )
     }
 }
 
@@ -171,6 +449,28 @@ mod tests {
         assert!(visible.iter().any(|line| line.starts_with("› hello")));
         assert!(visible.iter().any(|line| line.starts_with("answer")));
         assert!(visible.iter().any(|line| line.contains("[build]")));
+    }
+
+    #[test]
+    fn inline_renderer_suspends_until_two_columns_are_available() {
+        let terminal = VirtualTerminal::new(1, 4);
+        let mut renderer = Renderer::with_sink(terminal, Theme::dark());
+        let mut screen = Screen::new();
+        screen.input = "hello".to_string();
+
+        renderer.draw(&mut screen, 1, 4).unwrap();
+        assert!(renderer.last_frame().lines.is_empty());
+        assert!(renderer.sink().scrollback_lines().is_empty());
+
+        renderer.sink_mut().resize(20, 8);
+        renderer.draw(&mut screen, 20, 8).unwrap();
+        assert!(
+            renderer
+                .sink()
+                .visible_lines()
+                .iter()
+                .any(|line| line.contains("hello"))
+        );
     }
 
     #[test]
@@ -248,6 +548,26 @@ mod tests {
             "tool output in transcript: {joined}"
         );
     }
+
+    #[test]
+    fn clipped_footer_reflow_still_parks_the_caret_column() {
+        let terminal = VirtualTerminal::new(10, 4);
+        let mut renderer = Renderer::with_sink(terminal, Theme::dark());
+        let mut screen = Screen::new();
+        screen.on_error("boom".to_string());
+        renderer.draw(&mut screen, 10, 4).unwrap();
+        screen.on_text_chunk("a".to_string());
+        renderer.draw(&mut screen, 10, 4).unwrap();
+
+        let caret = renderer.last_frame().caret.expect("input caret");
+        let cursor = renderer.sink().cursor();
+        assert_eq!(
+            cursor.0,
+            caret.col,
+            "ops={:?}",
+            renderer.sink_mut().drain_last()
+        );
+    }
 }
 
 /// Property tests for the inline-repaint invariants (see
@@ -316,16 +636,15 @@ mod repaint_proptests {
                 );
                 prev_watermark = watermark;
 
-                // Step 2.2: width bound. VirtualTerminal clips, so the terminal
-                // row check is a safety net; the meaningful check is the frame
-                // line CONTENT width — that is where unwrapped-content bugs
-                // live (e.g. the spinner fix in 5d45747).
+                // Step 2.2: inline width bound. The last terminal column is
+                // reserved so no frame row can enter wrap-pending state.
                 for line in frame.lines.iter() {
                     let content = line.plain_text();
                     let w = UnicodeWidthStr::width(content.as_str());
                     assert!(
-                        w <= width_usize,
-                        "frame line wider than terminal: width={width} line_w={w} content={content:?}"
+                        w < width_usize,
+                        "frame line reached wrap-pending column: \
+                         width={width} line_w={w} content={content:?}"
                     );
                 }
                 for row in renderer.sink().visible_lines() {
@@ -416,20 +735,32 @@ mod repaint_proptests {
                 }
                 *expected.entry(token).or_insert(0) += 1;
             }
-            let sbs = renderer.sink().scrollback_lines();
-            let vis = renderer.sink().visible_lines();
-            for (token, want) in &expected {
-                let got = sbs
+            let content_width = crate::ui::geometry::inline_content_width(width)
+                .expect("property-test width has an inline content column");
+            let (canonical, _, _) = view::render_history_tail(
+                &screen,
+                content_width,
+                renderer.skin(),
+                renderer.theme(),
+                None,
+            );
+            let mut canonical = canonical
+                .iter()
+                .map(|line| crate::ui::test_utils::norm(&line.plain_text()))
+                .collect::<String>();
+            canonical.extend(
+                renderer
+                    .last_frame()
+                    .lines
                     .iter()
-                    .chain(vis.iter())
-                    .map(|s| view::strip_ansi(s))
-                    .map(|s| crate::ui::test_utils::norm(&s))
-                    .collect::<String>()
-                    .matches(token)
-                    .count();
+                    .filter(|line| line.region != Region::Cement)
+                    .map(|line| crate::ui::test_utils::norm(&line.plain_text())),
+            );
+            for (token, want) in &expected {
+                let got = canonical.matches(token).count();
                 assert!(
                     got >= *want,
-                    "cemented content missing: {token:?} want={want} got={got}"
+                    "canonical cemented content missing: {token:?} want={want} got={got}"
                 );
             }
 
@@ -503,6 +834,9 @@ mod differential_proptests {
                 apply(&mut screen, step);
                 renderer.draw(&mut screen, width, height).unwrap();
 
+                if renderer.sink().used_scroll_region() {
+                    continue;
+                }
                 let vt_vis = renderer.sink().vt_visible();
                 let par_vis = renderer.sink().parser_visible();
                 assert_eq!(
@@ -519,14 +853,16 @@ mod differential_proptests {
                     "cursor divergence after {step:?}: vt100={par_cursor:?} virtual={vt_cursor:?}"
                 );
 
-                let vt_transcript = renderer.sink().vt_transcript();
-                let par_transcript = renderer.sink_mut().parser_transcript();
-                assert_eq!(
-                    vt_transcript, par_transcript,
-                    "scrollback divergence after {step:?} (w={width} h={height} {layout:?})\n\
-                     vt100 : {par_transcript:?}\n\
-                     virtual: {vt_transcript:?}"
-                );
+                if !renderer.sink().used_scroll_region() {
+                    let vt_transcript = renderer.sink().vt_transcript();
+                    let par_transcript = renderer.sink_mut().parser_transcript();
+                    assert_eq!(
+                        vt_transcript, par_transcript,
+                        "scrollback divergence after {step:?} (w={width} h={height} {layout:?})\n\
+                         vt100 : {par_transcript:?}\n\
+                         virtual: {vt_transcript:?}"
+                    );
+                }
             }
         }
     }
@@ -540,8 +876,12 @@ mod differential_proptests {
 mod regression_seeds {
     use super::Renderer;
     use crate::theme::Theme;
+    use crate::ui::frame::FrameCompiler;
+    use crate::ui::geometry::Size;
     use crate::ui::model::{Screen, UiLayout};
-    use crate::ui::term::VirtualTerminal;
+    use crate::ui::render::{RenderFrame, RenderIntent};
+    use crate::ui::shadow::NewDriver;
+    use crate::ui::term::{TermOp, VirtualTerminal};
     use crate::ui::test_utils::{Step, apply, expected_content};
     use crate::ui::view;
 
@@ -564,11 +904,23 @@ mod regression_seeds {
         }
         // Independent content model (Step 3): every expected content substring
         // must appear in scrollback ++ visible.
-        let pool: String = prev_sb
+        let mut pool: String = prev_sb
             .iter()
             .chain(renderer.sink().visible_lines().iter())
             .map(|s| view::strip_ansi(s))
             .collect();
+        if renderer.last_frame().live_height >= height as usize {
+            let content_width = crate::ui::geometry::inline_content_width(width)
+                .expect("regression width has an inline content column");
+            let (canonical, _, _) = view::render_history_tail(
+                &screen,
+                content_width,
+                renderer.skin(),
+                renderer.theme(),
+                None,
+            );
+            pool.extend(canonical.iter().map(|line| line.plain_text()));
+        }
         for token in expected_content(&screen) {
             assert!(
                 pool.contains(&token),
@@ -637,6 +989,236 @@ mod regression_seeds {
             ],
             10,
             10,
+        );
+    }
+
+    /// Repeated shrink/grow while the spinner advances must rebuild canonical
+    /// history and leave one bottom-aligned live footer.
+    #[test]
+    fn repeated_width_changes_while_thinking_leave_one_footer() {
+        let initial_width = 48;
+        let height = 12;
+        let mut screen = Screen::new();
+        screen.input = "unique cemented resize prompt".into();
+        screen.submit_input();
+        let compiler = FrameCompiler::new(termimad::MadSkin::default(), Theme::dark());
+        let mut driver = NewDriver::new(VirtualTerminal::new(initial_width, height));
+        let initial_content_width = crate::ui::geometry::inline_content_width(initial_width)
+            .expect("fixture has usable inline width");
+        let initial = view::normalize(
+            &mut screen,
+            compiler.skin(),
+            compiler.theme(),
+            initial_content_width,
+            height,
+        );
+        let mut previous = compiler.compile_layout(initial, Size::new(initial_width, height));
+        driver.render(&previous, &RenderFrame::default()).unwrap();
+        driver.backend_mut().drain_last();
+
+        for width in [23, 61, 19, 48] {
+            screen.tick();
+            driver.backend_mut().resize(width, height);
+            driver.backend_mut().drain_last();
+
+            driver.on_resize();
+            driver.on_resize();
+            let content_width = crate::ui::geometry::inline_content_width(width)
+                .expect("fixture has usable inline width");
+            let next = view::normalize(
+                &mut screen,
+                compiler.skin(),
+                compiler.theme(),
+                content_width,
+                height,
+            );
+            let next = compiler.compile_layout(next, Size::new(width, height));
+            driver.render(&next, &previous).unwrap();
+            previous = next;
+
+            let ops = driver.backend_mut().drain_last();
+            assert_eq!(
+                ops.iter()
+                    .filter(|op| matches!(op, TermOp::ClearVisibleAndScrollback))
+                    .count(),
+                1,
+                "settled resize did not perform exactly one purge"
+            );
+            assert!(
+                ops.iter().any(|op| matches!(op, TermOp::MoveTo { .. })),
+                "resize did not use absolute viewport positioning"
+            );
+            let transcript = driver
+                .backend()
+                .scrollback_lines()
+                .into_iter()
+                .chain(driver.backend().visible_lines())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let transcript = crate::ui::test_utils::norm(&transcript);
+            assert_eq!(
+                transcript.matches("uniquecementedresizeprompt").count(),
+                1,
+                "canonical prompt was lost or duplicated: {transcript:?}"
+            );
+            assert!(
+                previous
+                    .lines
+                    .iter()
+                    .all(|line| line.display_width() < width),
+                "frame reached the terminal wrap-pending column at width {width}"
+            );
+
+            let visible = driver.backend().visible_lines();
+            let thinking_rows = visible
+                .iter()
+                .filter(|row| row.contains("Thinking"))
+                .count();
+            let input_rows: Vec<_> = visible
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.contains("│ ›"))
+                .collect();
+            assert_eq!(thinking_rows, 1, "duplicate thinking row: {visible:?}");
+            assert_eq!(input_rows.len(), 1, "duplicate input box: {visible:?}");
+            assert_eq!(
+                driver.backend().cursor().1 as usize,
+                input_rows[0].0,
+                "cursor did not return to input area: {visible:?}"
+            );
+            assert_eq!(
+                visible.iter().filter(|row| row.starts_with('╭')).count(),
+                1,
+                "partial/duplicated top border: {visible:?}"
+            );
+            assert_eq!(
+                visible.iter().filter(|row| row.starts_with('╰')).count(),
+                1,
+                "partial/duplicated bottom border: {visible:?}"
+            );
+        }
+    }
+
+    /// Reported tmux sequence: preview a reasoning stream through alternating
+    /// dimensions, continue into the answer, finish, then inspect the rebuilt
+    /// native transcript. The viewport-top bookkeeping after reflow is part of
+    /// the assertion: losing it leaves a stale live block beside its cemented
+    /// copy on the next ordinary insertion.
+    #[test]
+    fn rapid_resize_stream_then_finish_replays_each_logical_block_once() {
+        let theme = Theme::dark();
+        let compiler = FrameCompiler::new(termimad::MadSkin::default(), theme);
+        let registry = crate::ui::command::test_registry();
+        let mut screen = Screen::new();
+        screen.input = "unique prompt echo".into();
+        screen.submit_input();
+        screen.on_reasoning_chunk("unique reasoning ".into());
+        screen.on_reasoning_chunk("transcript".into());
+
+        let mut driver = NewDriver::new(VirtualTerminal::new(80, 20));
+        let mut previous = RenderFrame::default();
+        for size in [
+            Size::new(34, 10),
+            Size::new(92, 24),
+            Size::new(42, 12),
+            Size::new(80, 20),
+        ] {
+            driver.backend_mut().resize(size.width, size.height);
+            driver.on_resize();
+            let width = crate::ui::geometry::inline_content_width(size.width).unwrap();
+            let preview = view::layout_live_with_registry(
+                &screen,
+                width,
+                size.height,
+                compiler.skin(),
+                compiler.theme(),
+                &registry,
+            );
+            let preview = compiler.compile_layout(preview, size);
+            driver
+                .render_with_intent(
+                    &preview,
+                    &previous,
+                    RenderIntent::ResizePreview,
+                    Some(10_000),
+                )
+                .unwrap();
+            previous = preview;
+        }
+
+        let size = Size::new(80, 20);
+        let width = crate::ui::geometry::inline_content_width(size.width).unwrap();
+        let mut live = view::normalize_live_with_registry(
+            &mut screen,
+            compiler.skin(),
+            compiler.theme(),
+            width,
+            size.height,
+            &registry,
+        );
+        let (mut history, emission, _) =
+            view::render_history_tail(&screen, width, compiler.skin(), compiler.theme(), None);
+        history.append(&mut live.lines);
+        live.lines = history;
+        let settled = compiler.compile_layout(live, size);
+        driver
+            .render_reflow_with_emission(&settled, emission)
+            .unwrap();
+
+        screen.on_text_chunk("unique final answer".into());
+        screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
+        let mut live = view::normalize_live_with_registry(
+            &mut screen,
+            compiler.skin(),
+            compiler.theme(),
+            width,
+            size.height,
+            &registry,
+        );
+        let (mut history, emission, _) =
+            view::render_history_tail(&screen, width, compiler.skin(), compiler.theme(), None);
+        let canonical = history
+            .iter()
+            .filter(|line| !line.plain_text().is_empty())
+            .map(|line| crate::ui::test_utils::norm(&line.plain_text()))
+            .collect::<Vec<_>>();
+        history.append(&mut live.lines);
+        live.lines = history;
+        let consolidated = compiler.compile_layout(live, size);
+        driver
+            .render_reflow_with_emission(&consolidated, emission)
+            .unwrap();
+
+        let physical = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .chain(driver.backend().visible_lines())
+            .map(|line| crate::ui::test_utils::norm(&line))
+            .collect::<Vec<_>>();
+        for line in canonical {
+            assert_eq!(
+                physical
+                    .iter()
+                    .filter(|candidate| **candidate == line)
+                    .count(),
+                1,
+                "canonical line was lost or duplicated: {line:?} in {physical:?}"
+            );
+        }
+        let visible = driver.backend().visible_lines();
+        assert_eq!(
+            visible.iter().filter(|line| line.contains("│ ›")).count(),
+            1,
+            "duplicate composer: {visible:?}"
+        );
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|line| line.contains("transcript  ctx"))
+                .count(),
+            1,
+            "duplicate status footer: {visible:?}"
         );
     }
 

@@ -21,10 +21,10 @@ use termimad::MadSkin;
 use crate::theme::Theme;
 use crate::ui::backend::{Backend, ClearMode, TerminalCommand};
 use crate::ui::command::CommandRegistry;
-use crate::ui::frame::{EmissionState, FrameCompiler, plan_scrollback};
-use crate::ui::geometry::Size;
+use crate::ui::frame::{EmissionState, FrameCompiler, complete_emission_state, plan_scrollback};
+use crate::ui::geometry::{InlineViewport, Position, Size};
 use crate::ui::model::Screen;
-use crate::ui::render::{Region, RenderFrame, RenderLine, encode_line};
+use crate::ui::render::{Region, RenderFrame, RenderIntent, RenderLine, encode_line};
 use crate::ui::term::VirtualTerminal;
 
 /// Renders a compiled frame onto any `Backend` through the new pipeline. This
@@ -41,13 +41,28 @@ use crate::ui::term::VirtualTerminal;
 pub struct NewDriver<B> {
     backend: B,
     emission: EmissionState,
+    pending_resize: bool,
+    viewport: InlineViewport,
+    resize_reflow_max_rows: Option<usize>,
 }
 
 impl<B: Backend> NewDriver<B> {
     pub fn new(backend: B) -> Self {
+        Self::with_viewport(backend, Size::new(1, 1), Position::new(0, 0), Some(10_000))
+    }
+
+    pub fn with_viewport(
+        backend: B,
+        size: Size,
+        cursor: Position,
+        resize_reflow_max_rows: Option<usize>,
+    ) -> Self {
         Self {
             backend,
             emission: EmissionState::default(),
+            pending_resize: false,
+            viewport: InlineViewport::new(size, cursor),
+            resize_reflow_max_rows,
         }
     }
 
@@ -56,15 +71,65 @@ impl<B: Backend> NewDriver<B> {
         &self.backend
     }
 
-    /// Mutable backend access (runtime clear-and-repaint resize).
+    /// Mutable backend access for runtime resize.
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
     }
 
-    pub fn render(&mut self, frame: &RenderFrame, prev: &RenderFrame) -> Result<(), B::Error> {
-        let plan = plan_scrollback(frame, &mut self.emission);
+    /// Coalesce resize events. Reconciliation is performed by the next render.
+    pub fn on_resize(&mut self) {
+        self.pending_resize = true;
+    }
 
-        self.backend.command(TerminalCommand::HideCursor)?;
+    pub fn render(&mut self, frame: &RenderFrame, prev: &RenderFrame) -> Result<(), B::Error> {
+        self.render_with_intent(
+            frame,
+            prev,
+            if self.pending_resize {
+                RenderIntent::ResizeReflow
+            } else {
+                RenderIntent::Update
+            },
+            self.resize_reflow_max_rows,
+        )
+    }
+
+    pub fn render_with_intent(
+        &mut self,
+        frame: &RenderFrame,
+        prev: &RenderFrame,
+        intent: RenderIntent,
+        resize_reflow_max_rows: Option<usize>,
+    ) -> Result<(), B::Error> {
+        self.resize_reflow_max_rows = resize_reflow_max_rows;
+        let intent = if self.pending_resize && intent == RenderIntent::Update {
+            RenderIntent::ResizeReflow
+        } else {
+            intent
+        };
+        if intent == RenderIntent::ResizePreview {
+            return self.render_explicit(frame, &[], false);
+        }
+        if intent == RenderIntent::ResizeReflow {
+            let history = frame
+                .lines
+                .iter()
+                .filter(|line| line.region == Region::Cement)
+                .collect::<Vec<_>>();
+            let history = match self.resize_reflow_max_rows {
+                Some(limit) => &history[history.len().saturating_sub(limit)..],
+                None => history.as_slice(),
+            };
+            let result = self.render_explicit(frame, history, true);
+            if result.is_ok() {
+                self.emission = complete_emission_state(frame);
+                self.pending_resize = false;
+            }
+            return result;
+        }
+
+        let mut next_emission = self.emission;
+        let plan = plan_scrollback(frame, &mut next_emission);
 
         let prev_live = live_lines(prev);
         let next_live = live_lines(frame);
@@ -75,13 +140,200 @@ impl<B: Backend> NewDriver<B> {
             && frame.cursor.is_some();
 
         if surgical {
-            self.render_surgical(frame, prev, prev_live, next_live)?;
+            self.transaction(|this| this.render_surgical(frame, prev, prev_live, next_live))?;
+        } else if plan.append.is_empty() {
+            self.transaction(|this| this.render_full(frame, prev, &plan))?;
         } else {
-            self.render_full(frame, prev, &plan)?;
+            self.render_explicit(frame, &plan.append.iter().collect::<Vec<_>>(), false)?;
         }
 
-        self.backend.command(TerminalCommand::ShowCursor)?;
-        self.backend.flush()?;
+        self.emission = next_emission;
+        self.pending_resize = false;
+        if plan.append.is_empty() {
+            let cursor = frame.cursor.unwrap_or(crate::ui::render::CursorTarget {
+                rows_up: 0,
+                column: 0,
+            });
+            self.viewport.record_relative_layout(
+                frame.viewport,
+                next_live.len(),
+                cursor.rows_up,
+                cursor.column,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn render_reflow_with_emission(
+        &mut self,
+        frame: &RenderFrame,
+        emission: EmissionState,
+    ) -> Result<(), B::Error> {
+        let history = frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Cement)
+            .collect::<Vec<_>>();
+        let result = self.render_explicit(frame, &history, true);
+        if result.is_ok() {
+            self.emission = emission;
+            self.pending_resize = false;
+        }
+        result
+    }
+
+    fn render_explicit(
+        &mut self,
+        frame: &RenderFrame,
+        history: &[&RenderLine],
+        purge: bool,
+    ) -> Result<(), B::Error> {
+        let live = live_lines(frame);
+        let old_area = self.viewport.area();
+        let clipped = if purge {
+            self.viewport.layout_after_purge(frame.viewport, live.len())
+        } else {
+            self.viewport.layout(frame.viewport, live.len())
+        };
+        let area = self.viewport.area();
+
+        self.transaction(|this| {
+            if purge {
+                this.backend
+                    .command(TerminalCommand::ClearVisibleAndScrollback)?;
+            }
+
+            if !purge && !history.is_empty() {
+                for row in old_area.y
+                    ..old_area
+                        .y
+                        .saturating_add(old_area.height)
+                        .min(frame.viewport.height)
+                {
+                    this.backend
+                        .command(TerminalCommand::MoveTo { column: 0, row })?;
+                    this.backend
+                        .command(TerminalCommand::Clear(ClearMode::CurrentLine))?;
+                }
+            }
+
+            if !history.is_empty() && area.y > 0 {
+                this.backend.command(TerminalCommand::SetScrollRegion {
+                    top: 0,
+                    bottom: area.y,
+                })?;
+                let start_row = if purge && history.len() < area.y as usize {
+                    area.y.saturating_sub(history.len() as u16)
+                } else if purge {
+                    0
+                } else {
+                    area.y.saturating_sub(1)
+                };
+                this.backend.command(TerminalCommand::MoveTo {
+                    column: 0,
+                    row: start_row,
+                })?;
+                for (index, line) in history.iter().enumerate() {
+                    if index > 0 || !purge {
+                        this.backend.command(TerminalCommand::NewLine)?;
+                    }
+                    this.backend.write(line)?;
+                }
+            }
+            this.backend.command(TerminalCommand::ResetScrollRegion)?;
+
+            let (clear_top, clear_bottom) = if purge || !history.is_empty() {
+                (area.y, area.y.saturating_add(area.height))
+            } else {
+                (
+                    old_area.y.min(area.y),
+                    old_area
+                        .y
+                        .saturating_add(old_area.height)
+                        .max(area.y.saturating_add(area.height)),
+                )
+            };
+            let clear_bottom = clear_bottom.min(frame.viewport.height);
+            for row in clear_top..clear_bottom {
+                this.backend
+                    .command(TerminalCommand::MoveTo { column: 0, row })?;
+                this.backend
+                    .command(TerminalCommand::Clear(ClearMode::CurrentLine))?;
+            }
+
+            for (row_offset, line) in live.iter().skip(clipped).enumerate() {
+                this.backend.command(TerminalCommand::MoveTo {
+                    column: 0,
+                    row: area.y.saturating_add(row_offset as u16),
+                })?;
+                this.backend.write(line)?;
+            }
+            this.park_absolute(frame, live.len(), clipped)
+        })
+    }
+
+    fn transaction(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> Result<(), B::Error>,
+    ) -> Result<(), B::Error> {
+        let mut result = self
+            .backend
+            .command(TerminalCommand::BeginSynchronizedUpdate);
+        if result.is_ok() {
+            result = self.backend.command(TerminalCommand::HideCursor);
+        }
+        if result.is_ok() {
+            result = action(self);
+        }
+
+        if result.is_err() {
+            let _ = self.backend.command(TerminalCommand::ResetScrollRegion);
+        }
+        for command in [
+            TerminalCommand::ShowCursor,
+            TerminalCommand::EndSynchronizedUpdate,
+        ] {
+            let cleanup = self.backend.command(command);
+            if result.is_ok() {
+                result = cleanup;
+            }
+        }
+        let flush = self.backend.flush();
+        if result.is_ok() {
+            result = flush;
+        }
+        result
+    }
+
+    fn park_absolute(
+        &mut self,
+        frame: &RenderFrame,
+        live_rows: usize,
+        clipped: usize,
+    ) -> Result<(), B::Error> {
+        let area = self.viewport.area();
+        let position = frame.cursor.map_or_else(
+            || Position::new(0, area.y.saturating_add(area.height.saturating_sub(1))),
+            |cursor| {
+                let logical_row = live_rows
+                    .saturating_sub(1)
+                    .saturating_sub(cursor.rows_up as usize);
+                let visible_row = logical_row.saturating_sub(clipped);
+                Position::new(cursor.column, area.y.saturating_add(visible_row as u16))
+            },
+        );
+        let position = crate::ui::geometry::Rect::new(
+            0,
+            0,
+            frame.viewport.width.max(1),
+            frame.viewport.height.max(1),
+        )
+        .clamp(position);
+        self.backend.command(TerminalCommand::MoveTo {
+            column: position.col,
+            row: position.row,
+        })?;
+        self.viewport.record_cursor(position);
         Ok(())
     }
 
@@ -93,17 +345,10 @@ impl<B: Backend> NewDriver<B> {
     ) -> Result<(), B::Error> {
         // 1. Rewind to the top of the live body (distance derived from `prev`'s
         //    caret, mirroring legacy repaint_full).
-        let prev_live = live_count(prev);
-        let rewind = match prev.cursor {
-            Some(c) => prev_live
-                .saturating_sub(1)
-                .saturating_sub(c.rows_up as usize),
-            None => prev_live.saturating_sub(1),
-        };
+        let rewind = live_top_to_caret(prev);
         self.backend.command(TerminalCommand::MoveToColumn(0))?;
         if rewind > 0 {
-            self.backend
-                .command(TerminalCommand::MoveUp(rewind as u16))?;
+            self.backend.command(TerminalCommand::MoveUp(rewind))?;
         }
         self.backend
             .command(TerminalCommand::Clear(ClearMode::FromCursorDown))?;
@@ -200,6 +445,17 @@ pub fn live_count(frame: &RenderFrame) -> usize {
         .count()
 }
 
+fn live_top_to_caret(frame: &RenderFrame) -> u16 {
+    frame
+        .cursor
+        .map(|cursor| {
+            live_count(frame)
+                .saturating_sub(1)
+                .saturating_sub(cursor.rows_up as usize) as u16
+        })
+        .unwrap_or_else(|| live_count(frame).saturating_sub(1) as u16)
+}
+
 /// Final terminal state snapshot used for shadow comparison: terminal
 /// dimensions, visible rows, cursor, cursor visibility, and scrollback.
 #[derive(Debug, PartialEq, Eq)]
@@ -276,12 +532,10 @@ impl ShadowController {
         self.compiler.set_theme(theme);
     }
 
-    /// Handle a clear-and-repaint resize: resize shadow B and forget previous
-    /// geometry so the next render is a full redraw. `legacy` shadow A must be
-    /// resized by the caller through `TeeSink::shadow_mut` beforehand.
+    /// Resize shadow B and mark its next render for reconciliation.
     pub fn on_resize(&mut self, width: u16, height: u16) {
         self.driver.backend_mut().resize(width, height);
-        self.prev_b = RenderFrame::default();
+        self.driver.on_resize();
     }
 
     /// Divergence counters since creation. Diagnostic only — never shown in the
@@ -306,14 +560,27 @@ impl ShadowController {
         legacy: &VirtualTerminal,
         registry: &CommandRegistry,
     ) {
+        self.observe_with_intent(screen, size, legacy, registry, RenderIntent::Update);
+    }
+
+    pub fn observe_with_intent(
+        &mut self,
+        screen: &Screen,
+        size: Size,
+        legacy: &VirtualTerminal,
+        registry: &CommandRegistry,
+        intent: RenderIntent,
+    ) {
         let frame = self.compiler.compile_with_registry(screen, size, registry);
-        if let Err(error) = self.driver.render(&frame, &self.prev_b) {
+        if let Err(error) =
+            self.driver
+                .render_with_intent(&frame, &self.prev_b, intent, Some(10_000))
+        {
             tracing::error!(
                 error = %error,
                 event = self.frames,
                 "new pipeline failed to render shadow B; skipping comparison",
             );
-            self.prev_b = RenderFrame::default();
             self.frames += 1;
             return;
         }
@@ -348,6 +615,40 @@ impl ShadowController {
         }
         self.frames += 1;
     }
+
+    pub fn observe_reflow_layout(
+        &mut self,
+        frame: crate::ui::view::Frame,
+        emission: EmissionState,
+        size: Size,
+        legacy: &VirtualTerminal,
+    ) {
+        let frame = self.compiler.compile_layout(frame, size);
+        if let Err(error) = self.driver.render_reflow_with_emission(&frame, emission) {
+            tracing::error!(error = %error, event = self.frames, "shadow reflow failed");
+            self.frames += 1;
+            return;
+        }
+        self.prev_b = frame;
+        self.compare(legacy, size);
+    }
+
+    fn compare(&mut self, legacy: &VirtualTerminal, size: Size) {
+        let a = TerminalState::sample(legacy);
+        let b = TerminalState::sample(self.driver.backend());
+        if a != b {
+            self.divergences += 1;
+            tracing::error!(
+                event = self.frames,
+                width = size.width,
+                height = size.height,
+                legacy = ?a,
+                new = ?b,
+                "shadow divergence after resize reflow",
+            );
+        }
+        self.frames += 1;
+    }
 }
 
 #[cfg(test)]
@@ -355,7 +656,7 @@ mod tests {
     use super::{NewDriver, ShadowController};
     use crate::theme::Theme;
     use crate::ui::Renderer;
-    use crate::ui::backend::{TerminalCommand, test::TestBackend};
+    use crate::ui::backend::{Backend, TerminalCommand, test::TestBackend};
     use crate::ui::geometry::Size;
     use crate::ui::model::Screen;
     use crate::ui::render::{Region, RenderFrame, RenderLine};
@@ -392,9 +693,8 @@ mod tests {
         assert_eq!(controller.diagnostics().divergences, 0);
     }
 
-    /// A clear-and-repaint resize must not diverge: both shadow terminals are
-    /// resized to the same dimensions and the next frame is a full redraw on
-    /// both pipelines; the comparison includes terminal dimensions.
+    /// A pending-resize reconciliation must not diverge; the comparison
+    /// includes terminal dimensions.
     #[test]
     fn resize_does_not_diverge() {
         let (w1, h1) = (40, 12);
@@ -411,10 +711,9 @@ mod tests {
         controller.observe(&screen, Size::new(w1, h1), renderer.sink(), &registry);
         assert_eq!(controller.diagnostics().divergences, 0);
 
-        // Clear-and-repaint on both sides (legacy renderer + shadow A via the
-        // TeeSink path, shadow B via the controller), then re-render.
+        // Resize both terminal models, mark both renderers, then re-render.
         renderer.sink_mut().resize(w2, h2);
-        renderer.reset_previous();
+        renderer.on_resize();
         controller.on_resize(w2, h2);
         renderer.draw(&mut screen, w2, h2).unwrap();
         controller.observe(&screen, Size::new(w2, h2), renderer.sink(), &registry);
@@ -454,6 +753,201 @@ mod tests {
         assert_eq!(newlines, 2, "one advance per line boundary");
         // The rewind/clear prefix is followed by the writes; the park+show
         // suffix trails the last write, so nothing advances past it.
-        assert_eq!(backend.commands.last(), Some(&TerminalCommand::ShowCursor));
+        assert_eq!(
+            backend.commands.last(),
+            Some(&TerminalCommand::EndSynchronizedUpdate)
+        );
+    }
+
+    /// Resize emits new cement IDs once but never replays cement that was
+    /// already emitted before SIGWINCH.
+    #[test]
+    fn resize_reconciliation_emits_new_cement_without_replaying_context() {
+        fn line(region: Region, text: &str, cement_id: Option<u64>) -> RenderLine {
+            RenderLine {
+                cement_id,
+                ..RenderLine::new(region, text)
+            }
+        }
+
+        let size = crate::ui::geometry::Size::new(40, 3);
+        let initial = RenderFrame {
+            lines: vec![
+                line(Region::Cement, "old-visible", Some(1)),
+                line(Region::Live, "live-1", None),
+                line(Region::Live, "live-2", None),
+            ],
+            cursor: Some(crate::ui::render::CursorTarget {
+                rows_up: 0,
+                column: 0,
+            }),
+            viewport: size,
+        };
+        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+        driver.render(&initial, &RenderFrame::default()).unwrap();
+
+        let resized = RenderFrame {
+            lines: vec![
+                line(Region::Cement, "old-visible", Some(1)),
+                line(Region::Cement, "new-1", Some(2)),
+                line(Region::Cement, "new-2", Some(3)),
+                line(Region::Cement, "new-3", Some(4)),
+                line(Region::Live, "live-1", None),
+                line(Region::Live, "live-2", None),
+            ],
+            cursor: Some(crate::ui::render::CursorTarget {
+                rows_up: 0,
+                column: 0,
+            }),
+            viewport: size,
+        };
+        driver.on_resize();
+        driver.render(&resized, &initial).unwrap();
+        driver.render(&resized, &resized).unwrap();
+
+        let rows = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .chain(driver.backend().visible_lines())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("old-visible"))
+                .count(),
+            1,
+            "old visible context was replayed: {rows:?}"
+        );
+        for expected in ["new-1", "new-2", "new-3"] {
+            assert_eq!(
+                rows.iter().filter(|row| row.contains(expected)).count(),
+                1,
+                "{expected} was lost or duplicated: {rows:?}"
+            );
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Boundary {
+        Command(TerminalCommand),
+        Write,
+        Flush,
+    }
+
+    #[derive(Default)]
+    struct FailingBackend {
+        boundaries: Vec<Boundary>,
+        fail_at: Option<usize>,
+        failed: bool,
+    }
+
+    impl FailingBackend {
+        fn failing_at(fail_at: usize) -> Self {
+            Self {
+                fail_at: Some(fail_at),
+                ..Self::default()
+            }
+        }
+
+        fn visit(&mut self, boundary: Boundary) -> std::io::Result<()> {
+            let index = self.boundaries.len();
+            self.boundaries.push(boundary);
+            if self.fail_at == Some(index) && !self.failed {
+                self.failed = true;
+                return Err(std::io::Error::other(format!("injected-{index}")));
+            }
+            Ok(())
+        }
+    }
+
+    impl Backend for FailingBackend {
+        type Error = std::io::Error;
+
+        fn command(&mut self, command: TerminalCommand) -> Result<(), Self::Error> {
+            self.visit(Boundary::Command(command))
+        }
+
+        fn write(&mut self, _line: &RenderLine) -> Result<(), Self::Error> {
+            self.visit(Boundary::Write)
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.visit(Boundary::Flush)
+        }
+    }
+
+    fn cleanup_reflow_frame() -> RenderFrame {
+        RenderFrame {
+            lines: vec![
+                RenderLine {
+                    cement_id: Some(1),
+                    ..RenderLine::new(Region::Cement, "history")
+                },
+                RenderLine::new(Region::Live, "composer"),
+                RenderLine::new(Region::Status, "status"),
+            ],
+            cursor: Some(crate::ui::render::CursorTarget {
+                rows_up: 1,
+                column: 2,
+            }),
+            viewport: Size::new(40, 8),
+        }
+    }
+
+    #[test]
+    fn every_reflow_backend_failure_attempts_terminal_cleanup() {
+        let frame = cleanup_reflow_frame();
+        let mut successful = NewDriver::with_viewport(
+            FailingBackend::default(),
+            frame.viewport,
+            crate::ui::geometry::Position::new(0, 0),
+            Some(10_000),
+        );
+        successful
+            .render_reflow_with_emission(&frame, crate::ui::frame::complete_emission_state(&frame))
+            .unwrap();
+        let boundary_count = successful.backend().boundaries.len();
+
+        for fail_at in 0..boundary_count {
+            let mut driver = NewDriver::with_viewport(
+                FailingBackend::failing_at(fail_at),
+                frame.viewport,
+                crate::ui::geometry::Position::new(0, 0),
+                Some(10_000),
+            );
+            let error = driver
+                .render_reflow_with_emission(
+                    &frame,
+                    crate::ui::frame::complete_emission_state(&frame),
+                )
+                .unwrap_err();
+            assert_eq!(error.to_string(), format!("injected-{fail_at}"));
+
+            let boundaries = &driver.backend().boundaries;
+            assert!(
+                boundaries.iter().any(|boundary| {
+                    matches!(
+                        boundary,
+                        Boundary::Command(TerminalCommand::ResetScrollRegion)
+                    )
+                }),
+                "failure {fail_at} never attempted margin cleanup: {boundaries:?}"
+            );
+            assert!(
+                boundaries.iter().any(|boundary| {
+                    matches!(boundary, Boundary::Command(TerminalCommand::ShowCursor))
+                }),
+                "failure {fail_at} never attempted cursor cleanup: {boundaries:?}"
+            );
+            assert!(
+                boundaries.iter().any(|boundary| {
+                    matches!(
+                        boundary,
+                        Boundary::Command(TerminalCommand::EndSynchronizedUpdate)
+                    )
+                }),
+                "failure {fail_at} never attempted synchronized-update cleanup: {boundaries:?}"
+            );
+        }
     }
 }

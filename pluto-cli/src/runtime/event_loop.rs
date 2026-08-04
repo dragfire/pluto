@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use futures::StreamExt;
@@ -39,6 +40,17 @@ enum UiMessage {
     Tick,
 }
 
+const RESIZE_PREVIEW_INTERVAL: Duration = Duration::from_millis(16);
+const RESIZE_FOLLOWUP_DELAY: Duration = Duration::from_millis(75);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopTimer {
+    None,
+    Preview,
+    Reflow,
+    FollowupRecheck,
+}
+
 pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     args: RunAppArgs<'_, H>,
 ) -> Result<()> {
@@ -67,15 +79,34 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     let mut active_theme = initial_selection;
 
     crossterm::terminal::enable_raw_mode()?;
-    let mut terminal_events = crossterm::event::EventStream::new();
     let (initial_width, initial_height) = crossterm::terminal::size().unwrap_or((80, 24));
+    // Cursor position queries consume a terminal response. Perform this before
+    // EventStream exists so the event reader cannot race that response.
+    let (initial_cursor_col, initial_cursor_row) = crossterm::cursor::position().unwrap_or((0, 0));
+    let mut terminal_events = crossterm::event::EventStream::new();
     let _ = state.reduce(UiEvent::Resize {
         width: initial_width,
         height: initial_height,
     });
     let (width, height) = state.size();
-    let mut renderer = ActiveRenderer::new(initial_theme, width, height, legacy_mode, shadow_mode);
-    renderer.render(&mut state, width, height)?;
+    let mut renderer = ActiveRenderer::new(
+        initial_theme,
+        width,
+        height,
+        crate::ui::geometry::Position::new(initial_cursor_col, initial_cursor_row),
+        cli_config.ui.resize_reflow_row_limit(),
+        legacy_mode,
+        shadow_mode,
+    );
+    if let Err(error) = renderer.render(
+        &mut state,
+        width,
+        height,
+        crate::ui::render::RenderIntent::Update,
+    ) {
+        let _ = crossterm::terminal::disable_raw_mode();
+        return Err(error);
+    }
 
     let (ui_tx, mut ui_rx) = mpsc::channel::<UiMessage>(128);
     let (control_tx, control_rx) = mpsc::channel::<control::UiCommand>(16);
@@ -91,10 +122,21 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     drop(ui_tx);
 
     let result = async {
+        let mut resize_frames = tokio::time::interval_at(
+            tokio::time::Instant::now() + RESIZE_PREVIEW_INTERVAL,
+            RESIZE_PREVIEW_INTERVAL,
+        );
+        resize_frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut followup_recheck_at = None;
+
         loop {
-            let (needs_draw, outcome) = tokio::select! {
+            let resize_deadline = renderer
+                .resize_deadline()
+                .map(tokio::time::Instant::from_std);
+            let was_busy = state.screen().is_busy();
+            let (needs_draw, outcome, timer) = tokio::select! {
                 Some(Ok(event)) = terminal_events.next() => {
-                    handle_terminal_event(
+                    let (needs_draw, outcome) = handle_terminal_event(
                         event,
                         &mut state,
                         &runner,
@@ -103,10 +145,11 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                         &mut renderer,
                         &mut active_theme,
                         &catalog,
-                    ).await?
+                    ).await?;
+                    (needs_draw, outcome, LoopTimer::None)
                 }
                 Some(message) = ui_rx.recv() => {
-                    handle_ui_message(
+                    let (needs_draw, outcome) = handle_ui_message(
                         message,
                         &mut state,
                         &runner,
@@ -115,7 +158,27 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                         &mut renderer,
                         &mut active_theme,
                         &catalog,
-                    ).await?
+                    ).await?;
+                    (needs_draw, outcome, LoopTimer::None)
+                }
+                _ = resize_frames.tick(), if renderer.resize_pending() => {
+                    (false, ExecutionOutcome::Continue, LoopTimer::Preview)
+                }
+                _ = async {
+                    match resize_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    (false, ExecutionOutcome::Continue, LoopTimer::Reflow)
+                }
+                _ = async {
+                    match followup_recheck_at {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    (false, ExecutionOutcome::Continue, LoopTimer::FollowupRecheck)
                 }
                 else => break,
             };
@@ -123,17 +186,94 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
             if outcome == ExecutionOutcome::Quit {
                 break;
             }
-            if needs_draw {
-                let (width, height) = state.size();
-                renderer.render(&mut state, width, height)?;
+
+            if was_busy && !state.screen().is_busy() {
+                renderer.on_stream_finished();
+            }
+            if needs_draw && renderer.resize_pending() {
+                renderer.mark_preview_dirty();
+            }
+
+            match timer {
+                LoopTimer::Preview if renderer.preview_due(std::time::Instant::now()) => {
+                    let (width, height) = state.size();
+                    renderer.render(
+                        &mut state,
+                        width,
+                        height,
+                        crate::ui::render::RenderIntent::ResizePreview,
+                    )?;
+                    renderer.mark_previewed();
+                }
+                LoopTimer::Reflow if renderer.reflow_due(std::time::Instant::now()) => {
+                    let reported = crossterm::terminal::size().unwrap_or_else(|_| state.size());
+                    if reported != state.size() {
+                        let _ = state.reduce(UiEvent::Resize {
+                            width: reported.0,
+                            height: reported.1,
+                        });
+                        renderer.observe_resize(
+                            reported.0,
+                            reported.1,
+                            state.screen().is_busy(),
+                            std::time::Instant::now(),
+                        );
+                        continue;
+                    }
+                    if crate::ui::geometry::inline_content_width(reported.0).is_none() {
+                        renderer.postpone_reflow(std::time::Instant::now());
+                        continue;
+                    }
+                    renderer.render(
+                        &mut state,
+                        reported.0,
+                        reported.1,
+                        crate::ui::render::RenderIntent::ResizeReflow,
+                    )?;
+                    renderer.mark_reflowed(crate::ui::geometry::Size::new(reported.0, reported.1));
+                    if renderer.take_followup_recheck() {
+                        followup_recheck_at =
+                            Some(tokio::time::Instant::now() + RESIZE_FOLLOWUP_DELAY);
+                    }
+                }
+                LoopTimer::FollowupRecheck => {
+                    followup_recheck_at = None;
+                    let reported = crossterm::terminal::size().unwrap_or_else(|_| state.size());
+                    if renderer.last_reflowed_size()
+                        != Some(crate::ui::geometry::Size::new(reported.0, reported.1))
+                    {
+                        let _ = state.reduce(UiEvent::Resize {
+                            width: reported.0,
+                            height: reported.1,
+                        });
+                        renderer.observe_resize(
+                            reported.0,
+                            reported.1,
+                            state.screen().is_busy(),
+                            std::time::Instant::now(),
+                        );
+                    }
+                }
+                LoopTimer::None if needs_draw && !renderer.resize_pending() => {
+                    let (width, height) = state.size();
+                    renderer.render(
+                        &mut state,
+                        width,
+                        height,
+                        crate::ui::render::RenderIntent::Update,
+                    )?;
+                }
+                LoopTimer::None | LoopTimer::Preview | LoopTimer::Reflow => {}
             }
         }
         Ok::<(), anyhow::Error>(())
     }
     .await;
 
-    crossterm::terminal::disable_raw_mode()?;
-    result
+    let raw_mode_result = crossterm::terminal::disable_raw_mode();
+    result?;
+    raw_mode_result?;
+    Ok(())
 }
 
 fn spawn_agent_loop<H: HistoryStore + Send + Sync + 'static>(
@@ -230,7 +370,12 @@ async fn handle_terminal_event<H: HistoryStore + Send + Sync + 'static>(
         }
         crossterm::event::Event::Resize(width, height) => {
             let _ = state.reduce(UiEvent::Resize { width, height });
-            renderer.on_resize(width, height);
+            renderer.observe_resize(
+                width,
+                height,
+                state.screen().is_busy(),
+                std::time::Instant::now(),
+            );
             Ok((true, ExecutionOutcome::Continue))
         }
         _ => Ok((false, ExecutionOutcome::Continue)),
@@ -326,5 +471,17 @@ fn translate_key(key: crossterm::event::KeyEvent) -> Key {
         KeyCode::Left => Key::Left,
         KeyCode::Right => Key::Right,
         _ => Key::Noop,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RESIZE_FOLLOWUP_DELAY, RESIZE_PREVIEW_INTERVAL};
+    use std::time::Duration;
+
+    #[test]
+    fn resize_timing_matches_the_inline_reflow_protocol() {
+        assert_eq!(RESIZE_PREVIEW_INTERVAL, Duration::from_millis(16));
+        assert_eq!(RESIZE_FOLLOWUP_DELAY, Duration::from_millis(75));
     }
 }

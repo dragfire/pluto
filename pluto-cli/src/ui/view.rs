@@ -77,10 +77,37 @@ pub fn layout_with_registry(
     theme: &Theme,
     registry: &CommandRegistry,
 ) -> Frame {
+    layout_impl(screen, width, term_height, skin, theme, registry, true)
+}
+
+pub fn layout_live_with_registry(
+    screen: &Screen,
+    width: u16,
+    term_height: u16,
+    skin: &MadSkin,
+    theme: &Theme,
+    registry: &CommandRegistry,
+) -> Frame {
+    layout_impl(screen, width, term_height, skin, theme, registry, false)
+}
+
+fn layout_impl(
+    screen: &Screen,
+    width: u16,
+    term_height: u16,
+    skin: &MadSkin,
+    theme: &Theme,
+    registry: &CommandRegistry,
+    include_history: bool,
+) -> Frame {
     let width = width.max(1);
     let mut ctx = ViewContext::new(screen, registry, width, skin, theme);
 
-    TranscriptView.render(&mut ctx);
+    if include_history {
+        TranscriptView.render(&mut ctx);
+    } else {
+        TranscriptView::render_live_only(&mut ctx);
+    }
 
     // Slash-command dropdown: slice of the live region inserted before the
     // input. One candidate per row (single terminal line by definition), so
@@ -128,6 +155,108 @@ pub fn layout_with_registry(
     }
 }
 
+/// Render the newest canonical cement rows needed for resize replay.
+///
+/// Items are formatted newest-to-oldest, then restored to chronological
+/// order. The cap trims only emitted rows; `Screen` remains untouched.
+pub fn render_history_tail(
+    screen: &Screen,
+    width: u16,
+    skin: &MadSkin,
+    theme: &Theme,
+    max_rows: Option<usize>,
+) -> (Vec<RenderLine>, crate::ui::frame::EmissionState, usize) {
+    use crate::ui::components::transcript::{render_cemented_item, render_item};
+    use crate::ui::model::{LiveContent, MAX_TOOL_BODY_LINES};
+    use crate::ui::render::{Attributes, Span};
+
+    let truncated_total = screen
+        .cemented
+        .iter()
+        .filter(|item| {
+            matches!(
+                &item.content,
+                LiveContent::ToolComplete { output, .. }
+                    if output.lines().count() > MAX_TOOL_BODY_LINES
+            )
+        })
+        .count();
+    let live_visible =
+        !render_item(&screen.live, width, screen.tick, skin, theme, screen.layout).is_empty();
+    let mut truncated_ordinal = truncated_total;
+    let mut blocks = Vec::new();
+    let mut rows = 0usize;
+    let mut formatted_items = 0usize;
+    let mut newer_visible = live_visible;
+    let mut latest_rows = 0usize;
+    let latest_id = screen.cemented.last().map(|item| item.id);
+
+    for item in screen.cemented.iter().rev() {
+        let ordinal = match &item.content {
+            LiveContent::ToolComplete { output, .. }
+                if output.lines().count() > MAX_TOOL_BODY_LINES =>
+            {
+                let ordinal = truncated_ordinal;
+                truncated_ordinal = truncated_ordinal.saturating_sub(1);
+                Some(ordinal)
+            }
+            _ => None,
+        };
+        let spans = render_cemented_item(
+            item,
+            width,
+            screen.tick,
+            skin,
+            theme,
+            screen.layout,
+            ordinal,
+        );
+        formatted_items += 1;
+        let mut block = spans
+            .into_iter()
+            .map(|span| RenderLine {
+                region: Region::Cement,
+                spans: vec![span],
+                cement_id: Some(item.id),
+                attributes: Attributes::default(),
+            })
+            .collect::<Vec<_>>();
+        if !block.is_empty() && newer_visible {
+            block.push(RenderLine {
+                region: Region::Cement,
+                spans: vec![Span::plain("")],
+                cement_id: Some(item.id),
+                attributes: Attributes::default(),
+            });
+        }
+        if latest_id == Some(item.id) {
+            latest_rows = block.len();
+        }
+        if block.is_empty() {
+            continue;
+        }
+        newer_visible = true;
+        rows += block.len();
+        blocks.push(block);
+        if max_rows.is_some_and(|limit| rows >= limit) {
+            break;
+        }
+    }
+
+    blocks.reverse();
+    let mut lines = blocks.into_iter().flatten().collect::<Vec<_>>();
+    if let Some(limit) = max_rows
+        && lines.len() > limit
+    {
+        lines.drain(..lines.len() - limit);
+    }
+    let emission = latest_id.map_or_else(Default::default, |id| crate::ui::frame::EmissionState {
+        emitted_cement: id,
+        emitted_rows: latest_rows,
+    });
+    (lines, emission, formatted_items)
+}
+
 /// Normalize `screen` into a render-ready frame: lay it out, and when the live
 /// region overflows the terminal apply the `cement_live` transition ONCE, then
 /// re-lay-out. This is the single render-time mutation point on the model —
@@ -158,6 +287,22 @@ pub fn normalize_with_registry(
     if next.cement_live {
         screen.cement_live();
         next = layout_with_registry(screen, width, term_height, skin, theme, registry);
+    }
+    next
+}
+
+pub fn normalize_live_with_registry(
+    screen: &mut Screen,
+    skin: &MadSkin,
+    theme: &Theme,
+    width: u16,
+    term_height: u16,
+    registry: &CommandRegistry,
+) -> Frame {
+    let mut next = layout_live_with_registry(screen, width, term_height, skin, theme, registry);
+    if next.cement_live {
+        screen.cement_live();
+        next = layout_live_with_registry(screen, width, term_height, skin, theme, registry);
     }
     next
 }
@@ -193,7 +338,9 @@ fn derive_caret(
 
 #[cfg(test)]
 mod tests {
-    use super::{Frame, Region, layout, render_item, render_tool, strip_ansi, wrap_text};
+    use super::{
+        Frame, Region, layout, render_history_tail, render_item, render_tool, strip_ansi, wrap_text,
+    };
     use crate::theme::Theme;
     use crate::ui::model::{
         CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout,
@@ -224,6 +371,30 @@ mod tests {
                 status,
             },
         }
+    }
+
+    #[test]
+    fn history_tail_keeps_exact_newest_rows_and_separator_ownership() {
+        let mut screen = Screen::new();
+        for (id, text) in [(1, "old"), (2, "middle"), (3, "new界")] {
+            screen.cemented.push(CementedItem {
+                id,
+                content: LiveContent::Echo(text.to_string()),
+            });
+        }
+        let (lines, emission, formatted) =
+            render_history_tail(&screen, 40, &MadSkin::default(), &Theme::dark(), Some(3));
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>(),
+            ["› middle", "", "› new界"]
+        );
+        assert_eq!(lines[1].cement_id, Some(2));
+        assert_eq!(emission.emitted_cement, 3);
+        assert_eq!(formatted, 2);
+        assert!(lines.iter().all(|line| line.display_width() <= 40));
     }
 
     #[test]

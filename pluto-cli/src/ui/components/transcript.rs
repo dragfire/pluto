@@ -56,6 +56,23 @@ impl View for TranscriptView {
             preceding_block_id = Some(item.id);
         }
 
+        Self::render_live(ctx, preceding_block_id, true);
+    }
+}
+
+impl TranscriptView {
+    /// Render only volatile transcript content. Resize previews use this path
+    /// so their cost and model access are independent of transcript length.
+    pub(crate) fn render_live_only(ctx: &mut ViewContext) {
+        let preceding = ctx.screen.cemented.last().map(|item| item.id);
+        Self::render_live(ctx, preceding, false);
+    }
+
+    fn render_live(
+        ctx: &mut ViewContext,
+        preceding_block_id: Option<u64>,
+        emit_history_separator: bool,
+    ) {
         let live_spans = render_item(
             &ctx.screen.live,
             ctx.width,
@@ -67,7 +84,9 @@ impl View for TranscriptView {
         if !live_spans.is_empty()
             && let Some(cement_id) = preceding_block_id
         {
-            ctx.push_plain(Region::Cement, "", Some(cement_id));
+            if emit_history_separator {
+                ctx.push_plain(Region::Cement, "", Some(cement_id));
+            }
             ctx.cement_live_separator = true;
         }
         for span in live_spans {
@@ -76,7 +95,7 @@ impl View for TranscriptView {
     }
 }
 
-fn render_cemented_item(
+pub(crate) fn render_cemented_item(
     item: &CementedItem,
     width: u16,
     tick: usize,

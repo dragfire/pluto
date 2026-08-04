@@ -82,7 +82,68 @@ impl UiState {
         width: u16,
         height: u16,
     ) -> view::Frame {
-        view::normalize_with_registry(&mut self.model, skin, theme, width, height, &self.registry)
+        let Some(content_width) = crate::ui::geometry::inline_content_width(width) else {
+            return view::Frame::default();
+        };
+        view::normalize_with_registry(
+            &mut self.model,
+            skin,
+            theme,
+            content_width,
+            height,
+            &self.registry,
+        )
+    }
+
+    /// Read-only layout used while terminal geometry is still changing.
+    /// Unlike `render_frame`, this must never trigger the overflow-to-cement
+    /// model transition.
+    pub fn preview_frame(
+        &self,
+        skin: &MadSkin,
+        theme: &Theme,
+        width: u16,
+        height: u16,
+    ) -> view::Frame {
+        let Some(content_width) = crate::ui::geometry::inline_content_width(width) else {
+            return view::Frame::default();
+        };
+        view::layout_live_with_registry(
+            &self.model,
+            content_width,
+            height,
+            skin,
+            theme,
+            &self.registry,
+        )
+    }
+
+    /// Normalize live overflow once, then render only the capped canonical
+    /// history suffix needed by a settled resize reconstruction.
+    pub fn reflow_frame(
+        &mut self,
+        skin: &MadSkin,
+        theme: &Theme,
+        width: u16,
+        height: u16,
+        max_rows: Option<usize>,
+    ) -> (view::Frame, crate::ui::frame::EmissionState, usize) {
+        let Some(content_width) = crate::ui::geometry::inline_content_width(width) else {
+            return (view::Frame::default(), Default::default(), 0);
+        };
+        let mut live = view::normalize_live_with_registry(
+            &mut self.model,
+            skin,
+            theme,
+            content_width,
+            height,
+            &self.registry,
+        );
+        let (mut history, emission, formatted_items) =
+            view::render_history_tail(&self.model, content_width, skin, theme, max_rows);
+        history.append(&mut live.lines);
+        live.lines = history;
+        (live, emission, formatted_items)
     }
 
     /// The last-reported terminal size.
@@ -294,6 +355,26 @@ mod tests {
             height: 30,
         });
         assert_eq!(state.size(), (100, 30));
+    }
+
+    #[test]
+    fn resize_preview_does_not_cement_overflowing_live_content() {
+        let mut state = UiState::new(crate::ui::command::test_registry());
+        state
+            .screen_mut()
+            .on_text_chunk("preview remains live".repeat(20));
+        let before = state.screen().cemented.len();
+        let _ = state.preview_frame(
+            &termimad::MadSkin::default(),
+            &crate::theme::Theme::dark(),
+            12,
+            2,
+        );
+        assert_eq!(state.screen().cemented.len(), before);
+        assert!(matches!(
+            state.screen().live,
+            crate::ui::model::LiveContent::Markdown(_)
+        ));
     }
 
     #[test]

@@ -137,15 +137,28 @@ pub fn ops_to_ansi(ops: &[TermOp]) -> Vec<u8> {
     let mut out = Vec::new();
     for op in ops {
         match op {
+            TermOp::BeginSynchronizedUpdate => out.extend_from_slice(b"\x1b[?2026h"),
+            TermOp::EndSynchronizedUpdate => out.extend_from_slice(b"\x1b[?2026l"),
             TermOp::HideCursor => out.extend_from_slice(b"\x1b[?25l"),
             TermOp::ShowCursor => out.extend_from_slice(b"\x1b[?25h"),
+            TermOp::MoveTo { column, row } => {
+                out.extend_from_slice(format!("\x1b[{};{}H", row + 1, column + 1).as_bytes())
+            }
             TermOp::MoveUp(rows) => out.extend_from_slice(format!("\x1b[{rows}A").as_bytes()),
             TermOp::MoveToColumn(col) => {
                 out.extend_from_slice(format!("\x1b[{}G", col + 1).as_bytes())
             }
             TermOp::ClearFromCursorDown => out.extend_from_slice(b"\x1b[J"),
             TermOp::ClearLine => out.extend_from_slice(b"\x1b[2K"),
-            TermOp::Newline => out.extend_from_slice(b"\x1b[1E"),
+            TermOp::SetScrollRegion { top, bottom } => {
+                out.extend_from_slice(format!("\x1b[{};{}r", top + 1, bottom).as_bytes())
+            }
+            TermOp::ResetScrollRegion => out.extend_from_slice(b"\x1b[r"),
+            TermOp::ClearVisible => out.extend_from_slice(b"\x1b[1;1H\x1b[2J\x1b[1;1H"),
+            TermOp::ClearVisibleAndScrollback => {
+                out.extend_from_slice(b"\x1b[r\x1b[0m\x1b[1;1H\x1b[2J\x1b[3J\x1b[1;1H")
+            }
+            TermOp::Newline => out.extend_from_slice(b"\r\n"),
             TermOp::Write(text) => out.extend_from_slice(text.as_bytes()),
         }
     }
@@ -165,6 +178,7 @@ pub struct DifferentialSink {
     parser: vt100::Parser,
     width: u16,
     height: u16,
+    used_scroll_region: bool,
 }
 
 impl DifferentialSink {
@@ -174,6 +188,7 @@ impl DifferentialSink {
             parser: vt100::Parser::new(height, width, SCROLLBACK_LEN),
             width,
             height,
+            used_scroll_region: false,
         }
     }
 
@@ -206,6 +221,10 @@ impl DifferentialSink {
     pub fn parser_cursor(&self) -> (u16, u16) {
         let (row, col) = self.parser.screen().cursor_position();
         (col, row)
+    }
+
+    pub fn used_scroll_region(&self) -> bool {
+        self.used_scroll_region
     }
 
     /// Full transcript (`scrollback ++ visible`) from `vt100`, in
@@ -258,6 +277,9 @@ impl DifferentialSink {
 
 impl TermSink for DifferentialSink {
     fn exec(&mut self, op: &TermOp) -> Result<()> {
+        if matches!(op, TermOp::SetScrollRegion { .. }) {
+            self.used_scroll_region = true;
+        }
         let bytes = ops_to_ansi(std::slice::from_ref(op));
         self.parser.process(&bytes);
         self.vt.exec(op)
