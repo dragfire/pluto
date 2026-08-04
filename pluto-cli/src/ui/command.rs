@@ -99,12 +99,30 @@ impl CommandPath {
         Self::default()
     }
 
-    pub fn segments(&self) -> &[Arc<str>] {
-        &self.0
+    pub fn segments(&self) -> impl DoubleEndedIterator<Item = &str> + ExactSizeIterator + '_ {
+        self.0.iter().map(AsRef::as_ref)
     }
 
-    pub fn as_strings(&self) -> Vec<String> {
-        self.0.iter().map(|segment| segment.to_string()).collect()
+    pub fn segment_count(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn segment(&self, index: usize) -> Option<&str> {
+        self.0.get(index).map(AsRef::as_ref)
+    }
+
+    pub fn last_segment(&self) -> Option<&str> {
+        self.0.last().map(AsRef::as_ref)
+    }
+
+    pub fn parent(&self) -> Option<CommandPath> {
+        self.0
+            .split_last()
+            .map(|(_, parent)| CommandPath(parent.to_vec()))
     }
 
     pub fn display(&self) -> String {
@@ -125,6 +143,10 @@ impl CommandPath {
                 .iter()
                 .zip(prefix)
                 .all(|(left, right)| left.as_ref() == *right)
+    }
+
+    fn starts_with_path(&self, prefix: &CommandPath) -> bool {
+        self.0.starts_with(&prefix.0)
     }
 }
 
@@ -498,7 +520,7 @@ impl CommandRegistry {
 
     pub fn command_exact_at_path(&self, path: &[&str]) -> Option<&CommandDescriptor> {
         self.commands.iter().find(|command| {
-            command.path().segments().len() == path.len() && command.path.starts_with(path)
+            command.path().segment_count() == path.len() && command.path.starts_with(path)
         })
     }
 
@@ -508,20 +530,26 @@ impl CommandRegistry {
             .find(|group| group.path.starts_with(path))
     }
 
-    pub fn completion(&self, path: &[&str], prefix: &str) -> Vec<CompletionItem> {
+    pub fn completion(&self, path: &CommandPath, prefix: &str) -> Vec<CompletionItem> {
         let mut items = Vec::new();
         for group in &self.groups {
-            if group.path().segments().len() == path.len() + 1
-                && group.path().starts_with(path)
-                && group.path().segments()[path.len()].starts_with(prefix)
+            if group.path().segment_count() == path.segment_count() + 1
+                && group.path().starts_with_path(path)
+                && group
+                    .path()
+                    .segment(path.segment_count())
+                    .is_some_and(|segment| segment.starts_with(prefix))
             {
                 items.push(CompletionItem::Group(group.id().clone()));
             }
         }
         for command in &self.commands {
-            if command.path().segments().len() == path.len() + 1
-                && command.path().starts_with(path)
-                && command.path().segments()[path.len()].starts_with(prefix)
+            if command.path().segment_count() == path.segment_count() + 1
+                && command.path().starts_with_path(path)
+                && command
+                    .path()
+                    .segment(path.segment_count())
+                    .is_some_and(|segment| segment.starts_with(prefix))
             {
                 items.push(CompletionItem::Command(command.id().clone()));
             }
@@ -760,6 +788,128 @@ mod tests {
             CommandOrigin::BuiltIn,
         )
         .unwrap()
+    }
+
+    fn group(id: &str, path: &[&str]) -> GroupDescriptor {
+        GroupDescriptor::new(
+            GroupId::new(id).unwrap(),
+            CommandPath::new(path.iter().copied()).unwrap(),
+            "test group",
+            CommandOrigin::BuiltIn,
+        )
+        .unwrap()
+    }
+
+    fn completion_registry() -> CommandRegistry {
+        CommandRegistryBuilder::new()
+            .group(group("pluto.test.group.alpha", &["alpha"]))
+            .group(group("pluto.test.group.admin", &["admin"]))
+            .group(group("pluto.test.group.tools", &["admin", "tools"]))
+            .group(group(
+                "pluto.test.group.internal",
+                &["admin", "tools", "internal"],
+            ))
+            .command(descriptor(
+                "pluto.test.command.beta",
+                &["beta"],
+                ArgumentSchema::None,
+            ))
+            .command(descriptor(
+                "pluto.test.command.add",
+                &["admin", "add"],
+                ArgumentSchema::None,
+            ))
+            .command(descriptor(
+                "pluto.test.command.deep",
+                &["admin", "tools", "deep"],
+                ArgumentSchema::None,
+            ))
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn command_path_iterates_in_order_with_exact_length() {
+        let path = CommandPath::new(["one", "two", "three"]).unwrap();
+        let segments = path.segments();
+
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments.collect::<Vec<_>>(), ["one", "two", "three"]);
+    }
+
+    #[test]
+    fn root_path_has_no_segments() {
+        let root = CommandPath::root();
+
+        assert!(root.is_root());
+        assert_eq!(root.segment_count(), 0);
+        assert_eq!(root.segments().len(), 0);
+        assert_eq!(root.segments().next(), None);
+    }
+
+    #[test]
+    fn command_path_supports_indexed_and_last_segment_access() {
+        let path = CommandPath::new(["one", "two", "three"]).unwrap();
+
+        assert_eq!(path.segment(0), Some("one"));
+        assert_eq!(path.segment(1), Some("two"));
+        assert_eq!(path.segment(2), Some("three"));
+        assert_eq!(path.segment(3), None);
+        assert_eq!(path.last_segment(), Some("three"));
+        assert_eq!(CommandPath::root().last_segment(), None);
+    }
+
+    #[test]
+    fn command_path_parent_handles_root_single_and_multiple_segments() {
+        assert_eq!(CommandPath::root().parent(), None);
+        assert_eq!(
+            CommandPath::new(["one"]).unwrap().parent(),
+            Some(CommandPath::root())
+        );
+
+        let original = CommandPath::new(["one", "two", "three"]).unwrap();
+        assert_eq!(
+            original.parent(),
+            Some(CommandPath::new(["one", "two"]).unwrap())
+        );
+        assert_eq!(
+            original.segments().collect::<Vec<_>>(),
+            ["one", "two", "three"]
+        );
+    }
+
+    #[test]
+    fn completion_filters_immediate_children_and_preserves_order() {
+        let registry = completion_registry();
+
+        assert_eq!(
+            registry.completion(&CommandPath::root(), ""),
+            vec![
+                CompletionItem::Group(GroupId::new("pluto.test.group.alpha").unwrap()),
+                CompletionItem::Group(GroupId::new("pluto.test.group.admin").unwrap()),
+                CompletionItem::Command(CommandId::new("pluto.test.command.beta").unwrap()),
+            ]
+        );
+        assert_eq!(
+            registry.completion(&CommandPath::new(["admin"]).unwrap(), ""),
+            vec![
+                CompletionItem::Group(GroupId::new("pluto.test.group.tools").unwrap()),
+                CompletionItem::Command(CommandId::new("pluto.test.command.add").unwrap()),
+            ]
+        );
+        assert_eq!(
+            registry.completion(&CommandPath::root(), "al"),
+            vec![CompletionItem::Group(
+                GroupId::new("pluto.test.group.alpha").unwrap()
+            )]
+        );
+        assert_eq!(
+            registry.completion(&CommandPath::new(["admin", "tools"]).unwrap(), ""),
+            vec![
+                CompletionItem::Group(GroupId::new("pluto.test.group.internal").unwrap()),
+                CompletionItem::Command(CommandId::new("pluto.test.command.deep").unwrap()),
+            ]
+        );
     }
 
     #[test]

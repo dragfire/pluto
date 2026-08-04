@@ -291,17 +291,7 @@ impl Screen {
         }
         let prefix = self.palette_prefix();
         palette.argument_command.as_ref().map_or_else(
-            || {
-                registry.completion(
-                    &palette
-                        .path
-                        .as_strings()
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>(),
-                    prefix,
-                )
-            },
+            || registry.completion(&palette.path, prefix),
             |command| registry.argument_values(command, prefix),
         )
     }
@@ -311,7 +301,7 @@ impl Screen {
         let path_len = self
             .palette
             .as_ref()
-            .map_or(0, |palette| palette.path.segments().len());
+            .map_or(0, |palette| palette.path.segment_count());
         text.split_whitespace().nth(path_len).unwrap_or("")
     }
 
@@ -443,23 +433,20 @@ impl Screen {
         let Some(palette) = self.palette.as_mut() else {
             return false;
         };
-        if palette.path.segments().is_empty() {
+        if palette.path.is_root() {
             return false;
         }
         let old = palette.path.clone();
-        let mut parent = old.segments().to_vec();
-        parent.pop();
-        palette.path = if parent.is_empty() {
-            CommandPath::root()
-        } else {
-            CommandPath::new(parent.iter().map(AsRef::as_ref)).expect("parent path")
+        let Some(parent) = old.parent() else {
+            return false;
         };
+        palette.path = parent;
         palette.argument_command = None;
         palette.selected = 0;
         palette.index_hint = 0;
         palette.selected_key = None;
         palette.dismissed = false;
-        self.input = if palette.path.segments().is_empty() {
+        self.input = if palette.path.is_root() {
             "/".to_string()
         } else {
             format!("{} ", palette.path.display())
@@ -505,7 +492,7 @@ impl Screen {
         for length in (1..=words.len()).rev() {
             if let Some(command) = registry.commands().iter().find(|command| {
                 command.path().starts_with(&words[..length])
-                    && command.path().segments().len() == length
+                    && command.path().segment_count() == length
             }) {
                 if matches!(
                     command.schema(),
@@ -518,8 +505,7 @@ impl Screen {
                 break;
             }
             if let Some(group) = registry.groups().iter().find(|group| {
-                group.path().starts_with(&words[..length])
-                    && group.path().segments().len() == length
+                group.path().starts_with(&words[..length]) && group.path().segment_count() == length
             }) {
                 if trailing_space {
                     desired_path = group.path().clone();

@@ -179,12 +179,12 @@ fn item_name(registry: &CommandRegistry, item: &CompletionItem) -> String {
     match item {
         CompletionItem::Group(id) => registry
             .group(id)
-            .and_then(|group| group.path().segments().last())
+            .and_then(|group| group.path().last_segment())
             .map(ToString::to_string)
             .unwrap_or_default(),
         CompletionItem::Command(id) => registry
             .command(id)
-            .and_then(|command| command.path().segments().last())
+            .and_then(|command| command.path().last_segment())
             .map(ToString::to_string)
             .unwrap_or_default(),
         CompletionItem::ArgumentValue { value, .. } => value.to_string(),

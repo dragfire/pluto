@@ -138,6 +138,7 @@ fn synthetic_registry(command_count: usize) -> CommandRegistry {
 fn completion_scaling(c: &mut Criterion) {
     let mut group = c.benchmark_group("command/completion-scaling");
     group.measurement_time(Duration::from_secs(3));
+    let root = CommandPath::root();
     for count in [10usize, 100, 1_000] {
         group.bench_function(BenchmarkId::new("registry-build", count), |bencher| {
             bencher.iter(|| black_box(synthetic_registry(count)))
@@ -146,7 +147,9 @@ fn completion_scaling(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("completion", count),
             &registry,
-            |bencher, registry| bencher.iter(|| black_box(registry.completion(&[], "command"))),
+            |bencher, registry| {
+                bencher.iter(|| black_box(registry.completion(black_box(&root), "command")))
+            },
         );
         let path = [format!("command{}", count - 1)];
         group.bench_with_input(
