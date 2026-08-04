@@ -1,9 +1,7 @@
 use dhat::{HeapStats, Profiler};
 use std::sync::Arc;
 use pluto_cli::theme::Theme;
-use pluto_cli::ui::bench::{
-    RenderCase, Workload, benchmark_registry, legacy_end_to_end, new_end_to_end,
-};
+use pluto_cli::ui::bench::{RenderCase, Workload, benchmark_registry, new_end_to_end};
 use pluto_cli::ui::contract::{Key, Reducer, UiEvent};
 use pluto_cli::ui::geometry::Size;
 use pluto_cli::ui::model::UiLayout;
@@ -22,14 +20,7 @@ fn main() {
         (Workload::Overflow, "overflow"),
         (Workload::Resize, "resize"),
     ] {
-        let legacy_label = format!("legacy/{name}/standard");
         let new_label = format!("new/{name}/standard");
-        measure_case(
-            &legacy_label,
-            workload,
-            legacy_end_to_end,
-            Arc::clone(&registry),
-        );
         measure_case(&new_label, workload, new_end_to_end, Arc::clone(&registry));
     }
     measure_palette_filtering();

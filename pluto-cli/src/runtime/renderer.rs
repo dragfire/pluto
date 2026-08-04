@@ -4,26 +4,19 @@ use anyhow::Result;
 use termimad::MadSkin;
 
 use crate::theme::Theme;
-use crate::ui::Renderer;
 use crate::ui::backend::CrosstermBackend;
 use crate::ui::frame::FrameCompiler;
 use crate::ui::geometry::Size;
 use crate::ui::render::{RenderFrame, RenderIntent};
-use crate::ui::shadow::{NewDriver, ShadowController};
+use crate::ui::shadow::NewDriver;
 use crate::ui::state::UiState;
-use crate::ui::term::{StdoutSink, TeeSink, VirtualTerminal};
 
-/// The active render pipeline. `New` is the production path; `Legacy` is an
-/// explicit rollback. `Shadow` keeps legacy authoritative for stdout while
-/// comparing it with the new pipeline in memory.
-enum RendererPipeline {
-    New(Box<NewRenderer>),
-    Legacy(Box<Renderer<StdoutSink>>),
-    Shadow(Box<ShadowRenderer>),
-}
-
+/// The active render pipeline. Built from the new `FrameCompiler` +
+/// `NewDriver` path only.
 pub(super) struct ActiveRenderer {
-    pipeline: RendererPipeline,
+    compiler: FrameCompiler,
+    driver: NewDriver<CrosstermBackend<std::io::Stdout>>,
+    previous: RenderFrame,
     reflow: TranscriptReflowState,
     resize_reflow_max_rows: Option<usize>,
 }
@@ -112,17 +105,6 @@ impl TranscriptReflowState {
     }
 }
 
-pub(super) struct NewRenderer {
-    compiler: FrameCompiler,
-    driver: NewDriver<CrosstermBackend<std::io::Stdout>>,
-    previous: RenderFrame,
-}
-
-pub(super) struct ShadowRenderer {
-    renderer: Renderer<TeeSink>,
-    controller: ShadowController,
-}
-
 impl ActiveRenderer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -131,58 +113,24 @@ impl ActiveRenderer {
         height: u16,
         initial_cursor: crate::ui::geometry::Position,
         resize_reflow_max_rows: Option<usize>,
-        legacy: bool,
-        shadow: bool,
     ) -> Self {
         let size = Size::new(width, height);
-        let pipeline = if shadow {
-            let tee = TeeSink::new(StdoutSink::new(), VirtualTerminal::new(width, height));
-            RendererPipeline::Shadow(Box::new(ShadowRenderer {
-                renderer: Renderer::with_viewport(
-                    tee,
-                    theme.clone(),
-                    size,
-                    initial_cursor,
-                    resize_reflow_max_rows,
-                ),
-                controller: ShadowController::new(theme, width, height),
-            }))
-        } else if legacy {
-            RendererPipeline::Legacy(Box::new(Renderer::with_viewport(
-                StdoutSink::new(),
-                theme,
+        Self {
+            compiler: FrameCompiler::new(MadSkin::default(), theme),
+            driver: NewDriver::with_viewport(
+                CrosstermBackend::new(),
                 size,
                 initial_cursor,
                 resize_reflow_max_rows,
-            )))
-        } else {
-            RendererPipeline::New(Box::new(NewRenderer {
-                compiler: FrameCompiler::new(MadSkin::default(), theme),
-                driver: NewDriver::with_viewport(
-                    CrosstermBackend::new(),
-                    size,
-                    initial_cursor,
-                    resize_reflow_max_rows,
-                ),
-                previous: RenderFrame::default(),
-            }))
-        };
-        Self {
-            pipeline,
+            ),
+            previous: RenderFrame::default(),
             reflow: TranscriptReflowState::new(),
             resize_reflow_max_rows,
         }
     }
 
     pub(super) fn set_theme(&mut self, theme: Theme) {
-        match &mut self.pipeline {
-            RendererPipeline::New(renderer) => renderer.compiler.set_theme(theme),
-            RendererPipeline::Legacy(renderer) => renderer.set_theme(theme),
-            RendererPipeline::Shadow(shadow) => {
-                shadow.renderer.set_theme(theme.clone());
-                shadow.controller.set_theme(theme);
-            }
-        }
+        self.compiler.set_theme(theme);
     }
 
     /// Record a pending resize. No terminal I/O occurs until the next render.
@@ -195,19 +143,7 @@ impl ActiveRenderer {
     ) {
         self.reflow
             .observe_resize(Size::new(width, height), stream_active, now);
-        match &mut self.pipeline {
-            RendererPipeline::New(renderer) => renderer.driver.on_resize(),
-            RendererPipeline::Legacy(renderer) => renderer.on_resize(),
-            RendererPipeline::Shadow(shadow) => {
-                shadow.renderer.on_resize();
-                shadow
-                    .renderer
-                    .sink_mut()
-                    .shadow_mut()
-                    .resize(width, height);
-                shadow.controller.on_resize(width, height);
-            }
-        }
+        self.driver.on_resize();
     }
 
     pub(super) fn preview_due(&self, now: Instant) -> bool {
@@ -254,7 +190,7 @@ impl ActiveRenderer {
         self.reflow.pending_until = Some(now + RESIZE_QUIET_PERIOD);
     }
 
-    /// Normalize/cement once, then emit through the selected pipeline.
+    /// Normalize/cement once, then emit through the new pipeline.
     pub(super) fn render(
         &mut self,
         state: &mut UiState,
@@ -267,129 +203,39 @@ impl ActiveRenderer {
         }
 
         if intent == RenderIntent::ResizeReflow {
-            match &mut self.pipeline {
-                RendererPipeline::New(renderer) => {
-                    let (layout, emission, _) = state.reflow_frame(
-                        renderer.compiler.skin(),
-                        renderer.compiler.theme(),
-                        width,
-                        height,
-                        self.resize_reflow_max_rows,
-                    );
-                    let frame = renderer
-                        .compiler
-                        .compile_layout(layout, Size::new(width, height));
-                    renderer
-                        .driver
-                        .render_reflow_with_emission(&frame, emission)?;
-                    renderer.previous = frame;
-                }
-                RendererPipeline::Legacy(renderer) => {
-                    let (layout, emission, _) = state.reflow_frame(
-                        renderer.skin(),
-                        renderer.theme(),
-                        width,
-                        height,
-                        self.resize_reflow_max_rows,
-                    );
-                    renderer.draw_reflow_at(layout, Size::new(width, height), emission)?;
-                }
-                RendererPipeline::Shadow(shadow) => {
-                    let (layout, emission, _) = state.reflow_frame(
-                        shadow.renderer.skin(),
-                        shadow.renderer.theme(),
-                        width,
-                        height,
-                        self.resize_reflow_max_rows,
-                    );
-                    shadow.renderer.draw_reflow_at(
-                        layout.clone(),
-                        Size::new(width, height),
-                        emission,
-                    )?;
-                    shadow.controller.observe_reflow_layout(
-                        layout,
-                        emission,
-                        Size::new(width, height),
-                        shadow.renderer.sink().shadow(),
-                    );
-                }
-            }
+            let (layout, emission, _) = state.reflow_frame(
+                self.compiler.skin(),
+                self.compiler.theme(),
+                width,
+                height,
+                self.resize_reflow_max_rows,
+            );
+            let frame = self
+                .compiler
+                .compile_layout(layout, Size::new(width, height));
+            self.driver.render_reflow_with_emission(&frame, emission)?;
+            self.previous = frame;
             return Ok(());
         }
 
-        let frame = match &mut self.pipeline {
-            RendererPipeline::New(renderer) => {
-                let normalized = match intent {
-                    RenderIntent::ResizePreview => state.preview_frame(
-                        renderer.compiler.skin(),
-                        renderer.compiler.theme(),
-                        width,
-                        height,
-                    ),
-                    RenderIntent::Update | RenderIntent::ResizeReflow => state.render_frame(
-                        renderer.compiler.skin(),
-                        renderer.compiler.theme(),
-                        width,
-                        height,
-                    ),
-                };
-                let frame = renderer
-                    .compiler
-                    .compile_layout(normalized, Size::new(width, height));
-                renderer.driver.render_with_intent(
-                    &frame,
-                    &renderer.previous,
-                    intent,
-                    self.resize_reflow_max_rows,
-                )?;
-                renderer.previous = frame;
-                return Ok(());
+        let normalized = match intent {
+            RenderIntent::ResizePreview => {
+                state.preview_frame(self.compiler.skin(), self.compiler.theme(), width, height)
             }
-            RendererPipeline::Legacy(renderer) => match intent {
-                RenderIntent::ResizePreview => {
-                    state.preview_frame(renderer.skin(), renderer.theme(), width, height)
-                }
-                RenderIntent::Update | RenderIntent::ResizeReflow => {
-                    state.render_frame(renderer.skin(), renderer.theme(), width, height)
-                }
-            },
-            RendererPipeline::Shadow(shadow) => match intent {
-                RenderIntent::ResizePreview => state.preview_frame(
-                    shadow.renderer.skin(),
-                    shadow.renderer.theme(),
-                    width,
-                    height,
-                ),
-                RenderIntent::Update | RenderIntent::ResizeReflow => state.render_frame(
-                    shadow.renderer.skin(),
-                    shadow.renderer.theme(),
-                    width,
-                    height,
-                ),
-            },
+            RenderIntent::Update | RenderIntent::ResizeReflow => {
+                state.render_frame(self.compiler.skin(), self.compiler.theme(), width, height)
+            }
         };
-
-        match &mut self.pipeline {
-            RendererPipeline::New(_) => unreachable!("new renderer returns after rendering"),
-            RendererPipeline::Legacy(renderer) => {
-                renderer.draw_frame_with_intent_at(frame, Size::new(width, height), intent)?
-            }
-            RendererPipeline::Shadow(shadow) => {
-                shadow.renderer.draw_frame_with_intent_at(
-                    frame,
-                    Size::new(width, height),
-                    intent,
-                )?;
-                shadow.controller.observe_with_intent(
-                    state.screen(),
-                    Size::new(width, height),
-                    shadow.renderer.sink().shadow(),
-                    state.registry(),
-                    intent,
-                );
-            }
-        }
+        let frame = self
+            .compiler
+            .compile_layout(normalized, Size::new(width, height));
+        self.driver.render_with_intent(
+            &frame,
+            &self.previous,
+            intent,
+            self.resize_reflow_max_rows,
+        )?;
+        self.previous = frame;
         Ok(())
     }
 }

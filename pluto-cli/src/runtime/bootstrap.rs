@@ -24,8 +24,11 @@ use crate::ui;
 pub async fn run() -> Result<()> {
     dotenv().ok();
     let args = env::args().skip(1).collect::<Vec<_>>();
-    if args.iter().any(|arg| arg == "--profile-renderers") {
-        ui::profile::run_renderer_comparison()?;
+    if args
+        .iter()
+        .any(|arg| arg == "--profile-renderers" || arg == "--profile-resize")
+    {
+        ui::profile::run_resize_profiler()?;
         return Ok(());
     }
 
@@ -83,8 +86,6 @@ pub async fn run() -> Result<()> {
         initial_selection,
         catalog,
         mock_mode,
-        shadow_mode: shadow_mode_enabled(&args),
-        legacy_mode: legacy_mode_enabled(&args),
     })
     .await
 }
@@ -130,20 +131,6 @@ fn resolve_initial_theme(
             }
         }
     }
-}
-
-fn shadow_mode_enabled(args: &[String]) -> bool {
-    let flag = args.iter().any(|arg| arg == "--shadow-ui");
-    let env = env::var("PLUTO_UI_SHADOW")
-        .map(|value| {
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("on")
-        })
-        .unwrap_or(false);
-    flag || env
-}
-
-fn legacy_mode_enabled(args: &[String]) -> bool {
-    args.iter().any(|arg| arg == "--legacy-ui")
 }
 
 fn init_tracing(logs_dir: impl AsRef<Path>, filter: &str, enable_console: bool) -> WorkerGuard {

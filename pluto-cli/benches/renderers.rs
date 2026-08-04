@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use pluto_cli::ui::bench::{
-    RenderCase, Workload, benchmark_registry, compile, legacy_end_to_end, new_end_to_end,
-    normalize, normalized_layout, plan,
+    RenderCase, Workload, benchmark_registry, compile, new_end_to_end, normalize,
+    normalized_layout, plan,
 };
 use pluto_cli::ui::geometry::Size;
 use pluto_cli::ui::model::UiLayout;
@@ -38,17 +38,6 @@ fn end_to_end(c: &mut Criterion) {
             for layout in [UiLayout::Transcript, UiLayout::Zen] {
                 let parameter = format!("{workload_name}/{size_name}/{layout:?}");
                 let case = RenderCase::new(workload, layout, size, Arc::clone(&registry));
-                group.bench_with_input(
-                    BenchmarkId::new("legacy", &parameter),
-                    &case,
-                    |bencher, input| {
-                        bencher.iter_batched(
-                            || input.clone(),
-                            |case| black_box(legacy_end_to_end(case)),
-                            BatchSize::SmallInput,
-                        );
-                    },
-                );
                 group.bench_with_input(
                     BenchmarkId::new("new", parameter),
                     &case,

@@ -30,8 +30,6 @@ pub(super) struct RunAppArgs<'a, H: HistoryStore + Send + Sync + 'static> {
     pub(super) initial_selection: ThemeSelection,
     pub(super) catalog: ThemeCatalog,
     pub(super) mock_mode: Option<mock::MockMode>,
-    pub(super) shadow_mode: bool,
-    pub(super) legacy_mode: bool,
 }
 
 enum UiMessage {
@@ -65,8 +63,6 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
         initial_selection,
         catalog,
         mock_mode,
-        shadow_mode,
-        legacy_mode,
     } = args;
 
     let mut state = UiState::new(Arc::new(
@@ -95,8 +91,6 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
         height,
         crate::ui::geometry::Position::new(initial_cursor_col, initial_cursor_row),
         cli_config.ui.resize_reflow_row_limit(),
-        legacy_mode,
-        shadow_mode,
     );
     if let Err(error) = renderer.render(
         &mut state,

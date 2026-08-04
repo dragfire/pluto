@@ -68,11 +68,9 @@ impl FrameCompiler {
     /// always yield the same frame; no watermark or cursor state is owned here.
     ///
     /// NOTE: framing currently reuses the (single) `view::layout` and carries
-    /// its structured `RenderLine`s directly into the `RenderFrame`. The dual
-    /// harness therefore proves new-terminal-pipeline equivalence on a shared
-    /// layout, not layout independence — but the legacy `term::repaint` and the
-    /// new `FrameCompiler` now consume the exact same structured lines, so
-    /// there is no longer a diverging ANSI-strip in the compile step.
+    /// its structured `RenderLine`s directly into the `RenderFrame`, so the new
+    /// pipeline shares one authoritative layout (no diverging ANSI-strip in the
+    /// compile step).
     #[cfg(test)]
     pub fn compile(&self, screen: &Screen, size: Size) -> RenderFrame {
         let registry = crate::ui::command::test_registry();

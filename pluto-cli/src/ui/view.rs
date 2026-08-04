@@ -34,9 +34,8 @@ pub use crate::ui::render::RenderLine;
 /// `cement ++ live ++ input ++ status`. In main-buffer mode the `Cement` lines
 /// are appended into the terminal's natural scrollback, and only the non-Cement
 /// ("live") tail is redrawn each frame. Lines are structured `RenderLine`s
-/// (region-tagged spans of text+style); both the legacy `term::repaint` and the
-/// new `FrameCompiler` pipeline consume the same flat list, so they cannot
-/// drift on layout.
+/// (region-tagged spans of text+style); the `FrameCompiler` pipeline consumes
+/// this flat list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Frame {
     pub lines: Vec<RenderLine>,
@@ -346,11 +345,9 @@ mod tests {
         CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout,
     };
     use crate::ui::render::encode_line;
-    use crate::ui::term::repaint;
-    use crate::ui::view as v;
     use termimad::MadSkin;
     use unicode_width::UnicodeWidthStr;
-    use pluto_engine::agent::{AgentEvent, ToolStatus};
+    use pluto_engine::agent::ToolStatus;
 
     fn lines_in(frame: &Frame, region: Region) -> Vec<String> {
         frame
@@ -1012,55 +1009,5 @@ mod tests {
             let name = format!("styled-{ui_layout:?}");
             insta::assert_snapshot!(name, text.join("\n"));
         }
-    }
-
-    /// Snapshot the raw `TermOp` stream (Debug format) across a canonical
-    /// session: empty → type → submit → text chunk → tool → turn complete.
-    /// Diffing this reviews the wire protocol the terminal actually receives.
-    #[test]
-    fn golden_raw_op_stream() {
-        // crossterm 0.29 honors NO_COLOR; snapshots must be hermetic.
-        crossterm::style::force_color_output(true);
-
-        let (w, h) = (40u16, 12u16);
-        let skin = MadSkin::default();
-        let theme = Theme::dark();
-        let mut recorded: Vec<String> = Vec::new();
-        // Track the previous frame ourselves so repaint sees the real prev.
-        let mut prev = v::Frame::default();
-
-        let mut record = |screen: &Screen, prev: &mut v::Frame, label: &str| {
-            let next = layout(screen, w, h, &skin, &theme);
-            let (ops, _) = repaint(prev, &next, Default::default(), 40);
-            recorded.push(format!("--- {label} ---\n{ops:?}"));
-            *prev = next;
-        };
-
-        record(&Screen::new(), &mut prev, "empty");
-        let mut screen = Screen::new();
-        for c in "hello".chars() {
-            screen.push_char(c);
-        }
-        record(&screen, &mut prev, "typed");
-        screen.submit_input();
-        record(&screen, &mut prev, "submitted");
-        screen.on_event(AgentEvent::TextChunk("answer text".to_string()));
-        record(&screen, &mut prev, "text-chunk");
-        screen.on_event(AgentEvent::ToolStarted {
-            id: "t1".into(),
-            name: "bash".into(),
-            args: "ls".into(),
-        });
-        screen.on_event(AgentEvent::ToolResult {
-            id: "t1".into(),
-            name: "bash".into(),
-            output: "file1\nfile2".into(),
-            status: ToolStatus::Ok,
-        });
-        record(&screen, &mut prev, "tool");
-        screen.on_event(AgentEvent::TurnComplete);
-        record(&screen, &mut prev, "turn-complete");
-
-        insta::assert_snapshot!(recorded.join("\n"));
     }
 }

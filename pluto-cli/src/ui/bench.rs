@@ -6,7 +6,6 @@ use termimad::MadSkin;
 use pluto_engine::agent::{AgentEvent, ToolStatus};
 
 use crate::theme::{Theme, ThemeCatalog};
-use crate::ui::Renderer;
 use crate::ui::command::CommandRegistry;
 use crate::ui::frame::{EmissionState, FrameCompiler, plan_scrollback};
 use crate::ui::geometry::{Position, Size};
@@ -178,25 +177,6 @@ pub fn plan(frame: &RenderFrame) -> usize {
     plan.append.len() + plan.live_tail.len()
 }
 
-pub fn legacy_end_to_end(mut case: RenderCase) -> usize {
-    if case.workload == Workload::Resize {
-        return legacy_resize_cycle(case);
-    }
-    let mut renderer = Renderer::with_sink(
-        VirtualTerminal::new(case.size.width, case.size.height),
-        Theme::dark(),
-    );
-    renderer
-        .draw_with_registry(
-            &mut case.screen,
-            case.size.width,
-            case.size.height,
-            &case.registry,
-        )
-        .expect("virtual legacy renderer");
-    renderer.sink().scrollback_lines().len() + renderer.sink().visible_lines().len()
-}
-
 pub fn new_end_to_end(mut case: RenderCase) -> usize {
     if case.workload == Workload::Resize {
         return new_resize_cycle(case);
@@ -280,55 +260,6 @@ fn resize_sizes(final_size: Size) -> [Size; 3] {
         ),
         final_size,
     ]
-}
-
-fn legacy_resize_cycle(mut case: RenderCase) -> usize {
-    let compiler = FrameCompiler::new(MadSkin::default(), Theme::dark());
-    let mut renderer = Renderer::with_viewport(
-        VirtualTerminal::new(case.size.width, case.size.height),
-        Theme::dark(),
-        case.size,
-        Position::new(0, 0),
-        Some(10_000),
-    );
-
-    for size in resize_sizes(case.size) {
-        renderer.sink_mut().resize(size.width, size.height);
-        renderer.on_resize();
-        let preview = resize_preview(&case.screen, &compiler, &case.registry, size);
-        let live_height = preview
-            .lines
-            .iter()
-            .filter(|line| line.region != crate::ui::render::Region::Cement)
-            .count();
-        renderer
-            .draw_frame_with_intent_at(
-                crate::ui::view::Frame {
-                    lines: preview.lines,
-                    caret: preview.cursor.map(|cursor| crate::ui::view::Caret {
-                        rows_up: cursor.rows_up,
-                        col: cursor.column,
-                    }),
-                    live_height,
-                    cement_live: false,
-                },
-                size,
-                RenderIntent::ResizePreview,
-            )
-            .expect("virtual legacy resize preview");
-    }
-
-    let (settled, emission) = reflow_layout(&mut case.screen, &compiler, &case.registry, case.size);
-    renderer
-        .draw_reflow_at(settled, case.size, emission)
-        .expect("virtual legacy settled reflow");
-    case.screen.on_event(AgentEvent::TurnComplete);
-    let (consolidated, emission) =
-        reflow_layout(&mut case.screen, &compiler, &case.registry, case.size);
-    renderer
-        .draw_reflow_at(consolidated, case.size, emission)
-        .expect("virtual legacy post-stream reflow");
-    renderer.sink().scrollback_lines().len() + renderer.sink().visible_lines().len()
 }
 
 fn new_resize_cycle(mut case: RenderCase) -> usize {

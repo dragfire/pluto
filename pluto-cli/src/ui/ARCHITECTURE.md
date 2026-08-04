@@ -3,10 +3,11 @@
 This document describes how `pluto-cli/src/ui` turns a `Screen` into terminal
 output and how input reaches that model. The relevant layers are the reducer
 and contracts (`state.rs`, `contract.rs`, `command.rs`), component views and
-behaviors (`components/`), layout and render data (`view.rs`, `render.rs`),
-legacy repaint (`term.rs`, `mod.rs`), and the structured shadow path
-(`frame.rs`, `backend.rs`, `shadow.rs`). The committed goldens, UI invariants,
-and differential tests are the executable cross-check for the diagrams below.
+behaviors (`components/`), layout and render data (`view.rs`, `render.rs`), and
+the structured frame/driver path (`frame.rs`, `backend.rs`, `shadow.rs`, and
+the `NewDriver` in `term.rs`'s `VirtualTerminal` `Backend` adapter). The
+committed goldens and UI invariants are the executable cross-check for the
+diagrams below.
 
 ## The frame: an ordered list of region-tagged render lines
 
@@ -47,9 +48,8 @@ is handed off.
   history). They remain in the model and frame, but the emission watermark
   ensures the terminal receives each cement line only once.
 - **The live tail** — every non-`Cement` line: `Live`, `Palette`,
-  `InputChrome`, `InputContent`, `Status`. Its height is `live_height`. The
-  legacy renderer usually updates it surgically while the new shadow driver
-  currently redraws it as a full frame.
+  `InputChrome`, `InputContent`, `Status`. Its height is `live_height`, and the
+  driver redraws it as a full frame every emission.
 - **`Region::Palette`** only contributes rows when the palette is open (input
   starts with `/`); otherwise `PaletteView` emits no rows. It is part of the
   live tail, so it slots in with no caret arithmetic: `rows_up` is derived
@@ -109,54 +109,38 @@ line (used for the reversed-video selected palette row). The encoder matches
 crossterm 0.29's byte order exactly, so the committed `styled-*.snap` goldens
 pin the exact SGR bytes.
 
-## Two pipelines, one layout
+## The rendering pipeline
 
-`view::layout` is the single source of truth; **both** renderers consume the
-same structured `RenderLine` list, so they cannot drift on layout.
+`view::layout` is the single source of truth; the `FrameCompiler` consumes the
+same structured `RenderLine` list, so layout and emission cannot drift.
 
 ```
                     ┌──────────────────────────────────────────┐
                     │  view::layout ─► Frame (Vec<RenderLine>) │   shared layout
                     └───────────────────┬──────────────────────┘
-                                        │
-            ┌───────────────────────────┴──────────────────────────┐
-            ▼                                                     ▼
-            legacy   term::repaint                              new   FrameCompiler::compile
-            prev/next diff → TermOp stream                       ─► plan_scrollback
-            Renderer::draw → encode_line                        ─► NewDriver
-            ─► TermSink (stdout / VirtualTerminal)               ─► Backend::write
-                                                                  ─► VirtualTerminal / Crossterm
+                                        ▼
+                              FrameCompiler::compile
+                              ─► plan_scrollback (append-once vs live tail)
+                              ─► NewDriver
+                              ─► Backend::write  (CrosstermBackend<Stdout>,
+                                                    or VirtualTerminal under test)
 ```
 
-- **Legacy pipeline** — `Renderer` (mod.rs:27) normalizes the model through
-  `view::normalize` (view.rs:123), then `repaint` (term.rs:135) diffs `prev`
-  against `next` and emits a `TermOp` stream: new `Cement` rows once into
-  scrollback, and the live tail redrawn every frame (surgical in-place path for
-  typing at term.rs:204, full clear+rewrite otherwise at term.rs:275).
-- **New pipeline** — `FrameCompiler` compiles the same layout,
-  `plan_scrollback` splits it into append-once scrollback vs. the
-  redrawn live tail against a monotonic `EmissionState` watermark, and
-  `NewDriver` (shadow.rs:40) renders onto any `Backend` (backend.rs:83). It only
-  does a full redraw — functionally simpler than the surgical diff.
+- **Pipeline** — `FrameCompiler` compiles the layout into a `RenderFrame`,
+  `plan_scrollback` splits it into append-once scrollback vs. the redrawn live
+  tail against a monotonic `EmissionState` watermark, and `NewDriver`
+  (shadow.rs:40) renders onto any `Backend` (backend.rs:83) as a full redraw
+  (rewind to the live top → clear down → emit append++live_tail → park the
+  caret).
 
-The `dual` harness drives a screen sequence through both terminals and asserts
-visible-grid, cursor, visibility, and scrollback equivalence after every event.
-Normal runtime rendering now uses `CrosstermBackend<Stdout>` with the new
-pipeline. The legacy renderer remains available through `--legacy-ui` as a
-rollback path. Runtime shadow mode is opt-in via `--shadow-ui` or
-`PLUTO_UI_SHADOW`; in that mode legacy remains authoritative for stdout, its
-operations are teed into legacy shadow terminal A, and the new pipeline renders
-into terminal B. A divergence is logged and counted, but does not terminate the
-interactive session.
+Normal runtime rendering uses `CrosstermBackend<Stdout>` with this pipeline;
+tests and tooling drive the same driver over the `VirtualTerminal` model. An
+in-memory `VirtualTerminal` also serves as an independent terminal emulator for
+assertions and a `vt100` oracle checks the `Backend` adapter's output. `Cement`
+rows are appended into the terminal's natural scrollback exactly once; on a
+settled resize the driver purges and rebuilds from the in-memory transcript,
+replaying a capped canonical suffix.
 
-Both pipelines consume the same structured line payloads and encoder. Their
-terminal control streams intentionally differ: legacy uses a diff/surgical
-repaint, while the new driver uses a full redraw. Equivalence is therefore
-defined by terminal state, not byte-identical output. There is no longer a
-diverging ANSI-strip step in the new pipeline; `RawAnsi` is an explicit
-representation for termimad fragments until markdown styling is decomposed
-into structured spans. The remaining migration work is to validate the new
-path's real-terminal performance and then remove the rollback/oracle code.
 
 ## Annotated example (transcript layout, dark theme)
 
