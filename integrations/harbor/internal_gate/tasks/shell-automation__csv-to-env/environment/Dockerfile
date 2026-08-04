@@ -1,6 +1,4 @@
 FROM ubuntu:24.04
-RUN mkdir -p /workspace
-RUN printf %s 'PORT,8080
-HOST,localhost
-' > /workspace/input.txt
-WORKDIR /workspace
+RUN mkdir -p /app
+RUN printf %s UE9SVCw4MDgwCkhPU1QsbG9jYWxob3N0Cg== | base64 -d > /app/input.txt
+WORKDIR /app

@@ -1,5 +1,4 @@
 FROM ubuntu:24.04
-RUN mkdir -p /workspace
-RUN printf %s 'listen=127.0.0.1:8000
-' > /workspace/input.txt
-WORKDIR /workspace
+RUN mkdir -p /app
+RUN printf %s bGlzdGVuPTEyNy4wLjAuMTo4MDAwCg== | base64 -d > /app/input.txt
+WORKDIR /app

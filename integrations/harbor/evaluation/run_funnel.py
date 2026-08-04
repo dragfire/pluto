@@ -102,7 +102,11 @@ def run_gate(
 
 
 def validate_job(root: Path) -> None:
-    results = list(root.rglob("results.json"))
+    results = [
+        path
+        for path in root.rglob("result.json")
+        if "task_name" in json.loads(path.read_text())
+    ]
     trajectories = list(root.rglob("trajectory.json"))
     if not results:
         raise RuntimeError(f"{root}: no Harbor results found")

@@ -1,7 +1,4 @@
 FROM ubuntu:24.04
-RUN mkdir -p /workspace
-RUN printf %s 'interval=30s
-timeout=5s
-retries=2
-' > /workspace/input.txt
-WORKDIR /workspace
+RUN mkdir -p /app
+RUN printf %s aW50ZXJ2YWw9MzBzCnRpbWVvdXQ9NXMKcmV0cmllcz0yCg== | base64 -d > /app/input.txt
+WORKDIR /app

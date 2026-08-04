@@ -1,8 +1,4 @@
 FROM ubuntu:24.04
-RUN mkdir -p /workspace
-RUN printf %s 'beta
-Alpha
-ALPHA
-gamma
-' > /workspace/input.txt
-WORKDIR /workspace
+RUN mkdir -p /app
+RUN printf %s YmV0YQpBbHBoYQpBTFBIQQpnYW1tYQo= | base64 -d > /app/input.txt
+WORKDIR /app

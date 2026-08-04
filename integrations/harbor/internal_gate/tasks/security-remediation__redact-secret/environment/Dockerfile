@@ -1,6 +1,4 @@
 FROM ubuntu:24.04
-RUN mkdir -p /workspace
-RUN printf %s 'user=service
-token=top-secret
-' > /workspace/input.txt
-WORKDIR /workspace
+RUN mkdir -p /app
+RUN printf %s dXNlcj1zZXJ2aWNlCnRva2VuPXRvcC1zZWNyZXQK | base64 -d > /app/input.txt
+WORKDIR /app

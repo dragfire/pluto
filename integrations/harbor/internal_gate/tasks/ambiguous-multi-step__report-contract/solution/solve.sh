@@ -5,4 +5,4 @@ a
 m
 z
 COUNT=3
-' > /workspace/result.txt
+' > /app/result.txt

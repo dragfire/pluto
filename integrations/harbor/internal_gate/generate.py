@@ -1,5 +1,6 @@
 """Generate Pluto's original 24-task deterministic Harbor qualification set."""
 
+import base64
 import shlex
 from pathlib import Path
 
@@ -204,7 +205,7 @@ memory_mb = 1024
 storage_mb = 2048
 gpus = 0
 mcp_servers = []
-workdir = "/workspace"
+workdir = "/app"
 
 [verifier.env]
 [environment.env]
@@ -213,21 +214,23 @@ workdir = "/workspace"
             )
             (task / "environment" / "Dockerfile").write_text(
                 "FROM ubuntu:24.04\n"
-                "RUN mkdir -p /workspace\n"
-                f"RUN printf %s {shlex.quote(seeded)} > /workspace/input.txt\n"
-                "WORKDIR /workspace\n"
+                "RUN mkdir -p /app\n"
+                "RUN printf %s "
+                f"{base64.b64encode(seeded.encode()).decode()} "
+                "| base64 -d > /app/input.txt\n"
+                "WORKDIR /app\n"
             )
             (task / "tests" / "test.sh").write_text(
                 "#!/bin/bash\nset -euo pipefail\n"
-                f"expected={shlex.quote(expected)}\n"
-                "if [ -f /workspace/result.txt ] && "
-                '[ "$(cat /workspace/result.txt; printf x)" = "${expected%$\'\\n\'}x" ]; then\n'
+                f"expected={base64.b64encode(expected.encode()).decode()}\n"
+                "if [ -f /app/result.txt ] && "
+                'printf %s "$expected" | base64 -d | cmp -s - /app/result.txt; then\n'
                 "  echo 1 > /logs/verifier/reward.txt\n"
                 "else\n  echo 0 > /logs/verifier/reward.txt\nfi\n"
             )
             (task / "solution" / "solve.sh").write_text(
                 "#!/bin/bash\nset -euo pipefail\n"
-                f"printf %s {shlex.quote(expected)} > /workspace/result.txt\n"
+                f"printf %s {shlex.quote(expected)} > /app/result.txt\n"
             )
             (task / "tests" / "test.sh").chmod(0o755)
             (task / "solution" / "solve.sh").chmod(0o755)

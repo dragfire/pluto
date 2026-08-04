@@ -1,6 +1,4 @@
 FROM ubuntu:24.04
-RUN mkdir -p /workspace
-RUN printf %s 'defaults:a=1,b=2
-overrides:b=9,c=3
-' > /workspace/input.txt
-WORKDIR /workspace
+RUN mkdir -p /app
+RUN printf %s ZGVmYXVsdHM6YT0xLGI9MgpvdmVycmlkZXM6Yj05LGM9Mwo= | base64 -d > /app/input.txt
+WORKDIR /app

@@ -1,5 +1,4 @@
 FROM ubuntu:24.04
-RUN mkdir -p /workspace
-RUN printf %s 'attempts=4
-' > /workspace/input.txt
-WORKDIR /workspace
+RUN mkdir -p /app
+RUN printf %s YXR0ZW1wdHM9NAo= | base64 -d > /app/input.txt
+WORKDIR /app

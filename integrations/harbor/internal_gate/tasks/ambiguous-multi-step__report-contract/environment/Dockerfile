@@ -1,7 +1,4 @@
 FROM ubuntu:24.04
-RUN mkdir -p /workspace
-RUN printf %s 'z
-a
-m
-' > /workspace/input.txt
-WORKDIR /workspace
+RUN mkdir -p /app
+RUN printf %s egphCm0K | base64 -d > /app/input.txt
+WORKDIR /app

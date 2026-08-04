@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -32,8 +33,28 @@ def run_task(
     )
 
 
+def run_tasks(
+    tasks: list[Path],
+    agent: str,
+    attempts: int,
+    output: Path,
+    extra: list[str],
+) -> None:
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [
+            executor.submit(run_task, task, agent, attempts, output, extra)
+            for task in tasks
+        ]
+        for future in futures:
+            future.result()
+
+
 def summarize(root: Path, expected_trials: int, minimum_reward: float) -> None:
-    results = list(root.rglob("results.json"))
+    results = [
+        path
+        for path in root.rglob("result.json")
+        if "task_name" in json.loads(path.read_text())
+    ]
     if len(results) != expected_trials:
         raise RuntimeError(f"expected {expected_trials} results, found {len(results)}")
     rewards: list[float] = []
@@ -73,8 +94,7 @@ def main() -> None:
         raise RuntimeError(f"expected 24 internal tasks, found {len(tasks)}")
 
     oracle_root = args.output / "oracle"
-    for task in tasks:
-        run_task(task, "oracle", 1, oracle_root, [])
+    run_tasks(tasks, "oracle", 1, oracle_root, [])
     summarize(oracle_root, 24, 1.0)
 
     if not all((args.model, args.release_url, args.release_sha256)):
@@ -103,8 +123,7 @@ def main() -> None:
         host = urlparse(url).hostname
         if host:
             extra.extend(["--allow-agent-host", host])
-    for task in tasks:
-        run_task(task, "harbor_pluto.agent:PlutoAgent", 3, pluto_root, extra)
+    run_tasks(tasks, "harbor_pluto.agent:PlutoAgent", 3, pluto_root, extra)
     summarize(pluto_root, 72, 0.8)
 
 

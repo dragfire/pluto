@@ -3,4 +3,4 @@ set -euo pipefail
 printf %s 'a
 b
 c
-' > /workspace/result.txt
+' > /app/result.txt
