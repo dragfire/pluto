@@ -17,6 +17,21 @@ pub(crate) fn styled(text: &str, color: Color) -> Span {
     )
 }
 
+/// Drop trailing rows whose display text is blank. Streamed text (reasoning,
+/// tool output, markdown) frequently ends with a newline; wrapping that leaves
+/// a stray empty trailing row on top of the one-block separator. Removing only
+/// trailing blank rows preserves internal paragraph spacing.
+pub(crate) fn trim_trailing_blank_rows(spans: Vec<Span>) -> Vec<Span> {
+    let mut spans = spans;
+    while matches!(
+        spans.last(),
+        Some(span) if strip_ansi(span.text()).trim().is_empty()
+    ) {
+        spans.pop();
+    }
+    spans
+}
+
 /// Wrap `text` to `width` display columns, then style each line with `color`.
 pub(crate) fn themed_wrapped(text: &str, width: u16, color: Color) -> Vec<Span> {
     wrap_text(text, width)

@@ -4,7 +4,9 @@
 use termimad::MadSkin;
 
 use crate::theme::Theme;
-use crate::ui::components::text::{styled, take_lines, themed_wrapped, wrap_text};
+use crate::ui::components::text::{
+    styled, take_lines, themed_wrapped, trim_trailing_blank_rows, wrap_text,
+};
 use crate::ui::components::{View, ViewContext};
 use crate::ui::model::{CementedItem, LiveContent, MAX_TOOL_BODY_LINES, UiLayout};
 use crate::ui::render::Span;
@@ -169,7 +171,7 @@ pub(crate) fn render_tool(
             lines.push(styled(&format!("  {line}"), theme.muted));
         }
     }
-    lines
+    trim_trailing_blank_rows(lines)
 }
 
 /// Render a `ToolExpanded` cemented item: header `↳ {name}({args}) — full
@@ -193,7 +195,7 @@ fn render_expanded_tool(
     for line in wrap_text(output, body_width) {
         lines.push(styled(&format!("  {line}"), theme.muted));
     }
-    lines
+    trim_trailing_blank_rows(lines)
 }
 
 /// Renders live or simple (non-collapsible) content.
@@ -220,19 +222,11 @@ pub(crate) fn render_item(
             // carry it as verbatim `RawAnsi` lines. Styling is intentionally
             // not decomposed into `Style`/`Span` yet (see `render::Span`).
             let rendered = skin.text(markdown, Some(width as usize)).to_string();
-            let mut lines = rendered.split('\n').map(Span::raw_ansi).collect::<Vec<_>>();
-            while lines.last().is_some_and(|span| {
-                crate::ui::components::text::strip_ansi(span.text())
-                    .trim()
-                    .is_empty()
-            }) {
-                lines.pop();
-            }
-            lines
+            trim_trailing_blank_rows(rendered.split('\n').map(Span::raw_ansi).collect::<Vec<_>>())
         }
         LiveContent::Reasoning(text) if !layout.shows_reasoning() => Vec::new(),
         LiveContent::Reasoning(text) => {
-            themed_wrapped(&format!("∴ {text}"), width, theme.reasoning)
+            trim_trailing_blank_rows(themed_wrapped(&format!("∴ {text}"), width, theme.reasoning))
         }
         LiveContent::ToolRunning { name, args } => {
             themed_wrapped(&format!("◌ {name}({args})"), width, theme.tool_call)

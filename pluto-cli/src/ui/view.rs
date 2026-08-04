@@ -405,6 +405,32 @@ mod tests {
     }
 
     #[test]
+    fn newline_terminated_reasoning_keeps_single_separator() {
+        // Streamed reasoning commonly ends with a newline. Wrapping that used
+        // to leave a stray blank row inside the reasoning block, which stacked
+        // onto the one-block separator -> two blank rows between entries.
+        let mut screen = Screen::new();
+        screen.input = "q".to_string();
+        screen.submit_input();
+        screen.on_reasoning_chunk("thinking paragraph\n".to_string());
+        screen.on_tool_started("read_file".into(), "path".into());
+        screen.on_tool_result("out".into(), ToolStatus::Ok);
+        let frame = layout(&screen, 80, 40, &MadSkin::default(), &Theme::dark());
+        let lines: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
+        let reasoning = lines.iter().position(|l| l.starts_with("∴ ")).unwrap();
+        let tool = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with('✓'))
+            .unwrap();
+        let between = &lines[reasoning + 1..tool];
+        assert_eq!(
+            between,
+            &[""],
+            "expected exactly one blank separator between reasoning and tool: {between:?}"
+        );
+    }
+
+    #[test]
     fn layout_live_height_counts_non_cement_lines() {
         let mut screen = Screen::new();
         screen.on_text_chunk("one two three".to_string());
