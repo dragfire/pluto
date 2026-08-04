@@ -191,9 +191,11 @@ impl<B: Backend> NewDriver<B> {
         let live = live_lines(frame);
         let old_area = self.viewport.area();
         let clipped = if purge {
-            self.viewport.layout_after_purge(frame.viewport, live.len())
+            self.viewport
+                .layout_after_purge(frame.viewport, live.len(), history.len())
         } else {
-            self.viewport.layout(frame.viewport, live.len())
+            self.viewport
+                .layout(frame.viewport, live.len(), history.len())
         };
         let area = self.viewport.area();
 
@@ -242,8 +244,15 @@ impl<B: Backend> NewDriver<B> {
             }
             this.backend.command(TerminalCommand::ResetScrollRegion)?;
 
-            let (clear_top, clear_bottom) = if purge || !history.is_empty() {
+            let (clear_top, clear_bottom) = if purge {
                 (area.y, area.y.saturating_add(area.height))
+            } else if !history.is_empty() {
+                // Top-anchored live block: sweep every volatile row from the
+                // current live top down to the terminal bottom so stale rows
+                // (the previous frame's live block or earlier blank space)
+                // never linger below the newly-placed block. Rows above
+                // `area.y` (the cement transcript) are preserved.
+                (area.y, frame.viewport.height)
             } else {
                 (
                     old_area.y.min(area.y),

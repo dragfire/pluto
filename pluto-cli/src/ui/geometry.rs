@@ -58,28 +58,36 @@ impl Rect {
     }
 }
 
-/// Bottom-aligned main-buffer area occupied by volatile UI rows.
+/// Main-buffer area occupied by volatile UI rows.
 ///
-/// `area.y` initially honors the shell cursor so startup never overwrites
-/// shell output above Pluto. A settled resize rebuild purges the terminal and
-/// resets the anchor to the top of the rebuilt screen.
+/// The live block (composer + status) follows the transcript content down the
+/// screen as cement rows accumulate, and only pins to the bottom once the
+/// transcript genuinely fills the terminal. `shell_floor` initially honors the
+/// shell cursor so startup never paints over shell output above Pluto; a
+/// settled resize rebuild purges the terminal and resets the floor to the top
+/// of the rebuilt screen. `cement_rows` is the cumulative number of cement
+/// (scrollback) rows currently interleaved above the live block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InlineViewport {
     area: Rect,
     last_screen_size: Size,
     last_cursor: Position,
-    anchor_row: u16,
+    /// Hard floor so startup never paints over shell output above Pluto.
+    shell_floor: u16,
+    /// Cumulative rows of cement/scrollback content above the live block.
+    cement_rows: usize,
 }
 
 impl InlineViewport {
     pub fn new(size: Size, cursor: Position) -> Self {
         let height = size.height.max(1);
-        let anchor = cursor.row.min(height - 1);
+        let floor = cursor.row.min(height - 1);
         Self {
-            area: Rect::new(0, anchor, size.width, height.saturating_sub(anchor)),
+            area: Rect::new(0, floor, size.width, height.saturating_sub(floor)),
             last_screen_size: size,
-            last_cursor: Position::new(cursor.col.min(size.width.saturating_sub(1)), anchor),
-            anchor_row: anchor,
+            last_cursor: Position::new(cursor.col.min(size.width.saturating_sub(1)), floor),
+            shell_floor: floor,
+            cement_rows: 0,
         }
     }
 
@@ -91,16 +99,28 @@ impl InlineViewport {
         self.last_cursor
     }
 
-    /// Place the newest `live_rows` at the bottom without moving above the
-    /// startup anchor. Returns how many oldest live rows must be clipped.
-    pub fn layout(&mut self, size: Size, live_rows: usize) -> usize {
-        self.layout_from_anchor(size, live_rows, self.anchor_row)
+    /// Advance the content cursor by `appended_rows` (newly cemented rows
+    /// pushed into the scroll region this frame) and place the live block with
+    /// its the top following that cursor. The block follows the transcript down
+    /// and clamps at the bottom once the transcript fills the screen. Returns
+    /// how many oldest live rows must be clipped.
+    pub fn layout(&mut self, size: Size, live_rows: usize, appended_rows: usize) -> usize {
+        self.cement_rows = self.cement_rows.saturating_add(appended_rows);
+        self.layout_from_anchor(size, live_rows)
     }
 
-    /// Rebuild layout after a purge, where row zero is the new anchor.
-    pub fn layout_after_purge(&mut self, size: Size, live_rows: usize) -> usize {
-        self.anchor_row = 0;
-        self.layout_from_anchor(size, live_rows, 0)
+    /// Rebuild layout after a purge, where row zero is the new anchor and the
+    /// replayed `replayed_rows` of cement sit above the live block. Returns how
+    /// many oldest live rows must be clipped.
+    pub fn layout_after_purge(
+        &mut self,
+        size: Size,
+        live_rows: usize,
+        replayed_rows: usize,
+    ) -> usize {
+        self.shell_floor = 0;
+        self.cement_rows = replayed_rows;
+        self.layout_from_anchor(size, live_rows)
     }
 
     pub fn record_cursor(&mut self, cursor: Position) {
@@ -135,14 +155,16 @@ impl InlineViewport {
         );
     }
 
-    fn layout_from_anchor(&mut self, size: Size, live_rows: usize, anchor: u16) -> usize {
+    fn layout_from_anchor(&mut self, size: Size, live_rows: usize) -> usize {
         let height = size.height.max(1);
-        let anchor = anchor.min(height - 1);
-        let available = height.saturating_sub(anchor) as usize;
-        let visible = live_rows.min(available);
-        let clipped = live_rows.saturating_sub(visible);
-        let y = height.saturating_sub(visible as u16).max(anchor);
-        self.area = Rect::new(0, y, size.width, visible as u16);
+        let floor = self.shell_floor.min(height - 1);
+        // The live block pins at the bottom once the transcript occupies the
+        // whole screen (max top). Until then it tracks the cement cursor.
+        let max_top = height.saturating_sub((live_rows as u16).min(height));
+        let top = (self.cement_rows as u16).clamp(floor.min(max_top), max_top);
+        let visible = (live_rows as u16).min(height.saturating_sub(top));
+        let clipped = live_rows.saturating_sub(visible as usize);
+        self.area = Rect::new(0, top, size.width, visible);
         self.last_screen_size = size;
         clipped
     }
@@ -207,27 +229,51 @@ mod tests {
     }
 
     #[test]
-    fn inline_viewport_bottom_aligns_and_clips_from_the_top() {
-        let mut viewport = InlineViewport::new(Size::new(20, 6), Position::new(0, 2));
-        assert_eq!(viewport.layout(Size::new(20, 6), 3), 0);
-        assert_eq!(viewport.area(), Rect::new(0, 3, 20, 3));
+    fn inline_viewport_follows_content_then_pins_at_bottom() {
+        // Fresh pane, shell floor at the top: typing keeps the live block at
+        // the top and each cement append advances it, never jumping to the
+        // bottom of a mostly-empty screen.
+        let mut viewport = InlineViewport::new(Size::new(20, 10), Position::new(0, 0));
+        assert_eq!(viewport.layout(Size::new(20, 10), 6, 0), 0);
+        assert_eq!(viewport.area(), Rect::new(0, 0, 20, 6));
 
-        assert_eq!(viewport.layout(Size::new(20, 4), 6), 4);
-        assert_eq!(viewport.area(), Rect::new(0, 2, 20, 2));
+        // Submit appends cement rows: the block rides down under the content.
+        assert_eq!(viewport.layout(Size::new(20, 10), 6, 2), 0);
+        assert_eq!(viewport.area(), Rect::new(0, 2, 20, 6));
 
-        assert_eq!(viewport.layout_after_purge(Size::new(20, 4), 6), 2);
+        assert_eq!(viewport.layout(Size::new(20, 10), 6, 2), 0);
+        assert_eq!(viewport.area(), Rect::new(0, 4, 20, 6));
+
+        // Once the transcript fills the screen, the block pins at the bottom.
+        assert_eq!(viewport.layout(Size::new(20, 10), 6, 5), 0);
+        assert_eq!(viewport.area(), Rect::new(0, 4, 20, 6));
+    }
+
+    #[test]
+    fn inline_viewport_clips_oldest_live_rows_from_the_top() {
+        let mut viewport = InlineViewport::new(Size::new(20, 4), Position::new(0, 0));
+        assert_eq!(viewport.layout(Size::new(20, 4), 8, 2), 4);
         assert_eq!(viewport.area(), Rect::new(0, 0, 20, 4));
     }
 
     #[test]
-    fn relative_draw_preserves_a_rebuilt_bottom_aligned_top() {
+    fn inline_viewport_never_paints_above_the_shell_floor() {
+        // Shell cursor at row 2: even with no cement yet, the live block must
+        // not climb above the shell floor (row 2) on startup.
+        let mut viewport = InlineViewport::new(Size::new(20, 6), Position::new(0, 2));
+        assert_eq!(viewport.layout(Size::new(20, 6), 3, 0), 0);
+        assert_eq!(viewport.area(), Rect::new(0, 2, 20, 3));
+    }
+
+    #[test]
+    fn relative_draw_preserves_a_rebuilt_content_following_top() {
         let mut viewport = InlineViewport::new(Size::new(20, 8), Position::new(0, 0));
-        viewport.layout_after_purge(Size::new(20, 8), 3);
-        assert_eq!(viewport.area(), Rect::new(0, 5, 20, 3));
+        viewport.layout_after_purge(Size::new(20, 8), 3, 3);
+        assert_eq!(viewport.area(), Rect::new(0, 3, 20, 3));
 
         viewport.record_relative_layout(Size::new(20, 8), 3, 0, 4);
 
-        assert_eq!(viewport.area(), Rect::new(0, 5, 20, 3));
-        assert_eq!(viewport.last_cursor(), Position::new(4, 7));
+        assert_eq!(viewport.area(), Rect::new(0, 3, 20, 3));
+        assert_eq!(viewport.last_cursor(), Position::new(4, 5));
     }
 }

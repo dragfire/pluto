@@ -257,9 +257,10 @@ impl<S: TermSink> Renderer<S> {
             .collect::<Vec<_>>();
         let old_area = self.viewport.area();
         let clipped = if purge {
-            self.viewport.layout_after_purge(size, live.len())
+            self.viewport
+                .layout_after_purge(size, live.len(), history.len())
         } else {
-            self.viewport.layout(size, live.len())
+            self.viewport.layout(size, live.len(), history.len())
         };
         let area = self.viewport.area();
         let mut body = Vec::new();
@@ -297,8 +298,10 @@ impl<S: TermSink> Renderer<S> {
         }
         body.push(term::TermOp::ResetScrollRegion);
 
-        let (clear_top, clear_bottom) = if purge || !history.is_empty() {
+        let (clear_top, clear_bottom) = if purge {
             (area.y, area.y.saturating_add(area.height))
+        } else if !history.is_empty() {
+            (area.y, size.height)
         } else {
             (
                 old_area.y.min(area.y),
@@ -487,6 +490,27 @@ mod tests {
         // border, pointed into square (col should be after "│ › hi": 4+2=6).
         assert_eq!(col, 6);
         assert!(row <= 3, "cursor should start from the top, got row {row}");
+    }
+
+    #[test]
+    fn submit_does_not_jump_the_input_to_a_tall_viewport_bottom() {
+        // Regression (tmux pane): on submit the typed prompt is cemented and
+        // the append path used to bottom-align the live block, so the input box
+        // jumped from the top to the bottom of a mostly-empty viewport. The
+        // live block must instead follow the content and stay near the top.
+        let (w, h) = (40u16, 30u16);
+        let mut renderer = Renderer::with_sink(VirtualTerminal::new(w, h), Theme::dark());
+        let mut screen = Screen::new();
+        screen.input = "asd".to_string();
+        renderer.draw(&mut screen, w, h).unwrap();
+        screen.submit_input();
+        renderer.draw(&mut screen, w, h).unwrap();
+
+        let (_, row) = renderer.sink().cursor();
+        assert!(
+            row < h / 2,
+            "input jumped to the bottom of the viewport on submit: row {row} of {h}"
+        );
     }
 
     #[test]
