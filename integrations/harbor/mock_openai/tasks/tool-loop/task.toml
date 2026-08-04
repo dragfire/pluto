@@ -1,0 +1,35 @@
+schema_version = "1.1"
+
+[task]
+name = "pluto/mock-openai-tool-loop"
+description = "Deterministic multi-turn OpenAI-compatible tool loop."
+authors = []
+keywords = ["pluto", "mock-openai", "integration"]
+
+[metadata]
+author_name = "Pluto Project"
+difficulty = "easy"
+category = "integration"
+tags = ["mock-openai-gate"]
+
+[verifier]
+timeout_sec = 60.0
+network_mode = "public"
+
+[agent]
+timeout_sec = 120.0
+network_mode = "public"
+
+[environment]
+build_timeout_sec = 300.0
+network_mode = "public"
+cpus = 1
+memory_mb = 1024
+storage_mb = 2048
+gpus = 0
+mcp_servers = []
+workdir = "/app"
+
+[verifier.env]
+[environment.env]
+[solution.env]

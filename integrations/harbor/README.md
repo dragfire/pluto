@@ -22,6 +22,26 @@ uv run python internal_gate/run_gate.py \
   --release-sha256 SHA256
 ```
 
+Build and run the deterministic Docker-reachable mock OpenAI gate:
+
+```sh
+uv run python mock_openai/build_local.py
+uv run python mock_openai/run_gate.py \
+  --local-binary artifacts/pluto
+```
+
+Run the same scenario through the production release installation path:
+
+```sh
+uv run python mock_openai/run_gate.py \
+  --release-url HTTPS_IMMUTABLE_PLUTO_URL \
+  --release-sha256 SHA256
+```
+
+Both modes run one trial in an isolated Compose project and write a
+`gate-lock.json` containing the binary, source, Harbor, model, sidecar, and
+scenario identities. Add `--keep-containers` only for debugging.
+
 Copy `evaluation/manifest.example.json`, replace its release/model/prompt
 placeholders, and run:
 

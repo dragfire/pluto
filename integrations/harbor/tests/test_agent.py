@@ -6,7 +6,12 @@ from typing import Any
 import pytest
 from harbor.models.agent.context import AgentContext
 
-from harbor_pluto.agent import PlutoAgent, sha256_file, trajectory_from_events
+from harbor_pluto.agent import (
+    LocalPlutoAgent,
+    PlutoAgent,
+    sha256_file,
+    trajectory_from_events,
+)
 
 
 def write_events(path: Path) -> None:
@@ -104,6 +109,19 @@ def test_populate_context_writes_trajectory(tmp_path: Path) -> None:
     assert (tmp_path / "trajectory.json").exists()
 
 
+def test_populate_context_tolerates_run_failure_before_events(tmp_path: Path) -> None:
+    agent = PlutoAgent(
+        logs_dir=tmp_path,
+        model_name="provider/model",
+        version="0.1.0",
+        release_url="https://example.test/pluto",
+        release_sha256="a" * 64,
+    )
+    context = AgentContext()
+    agent.populate_context_post_run(context)
+    assert context.is_empty()
+
+
 def test_sha256_file(tmp_path: Path) -> None:
     path = tmp_path / "artifact"
     path.write_bytes(b"pluto")
@@ -158,3 +176,44 @@ async def test_run_uploads_instruction_and_constructs_headless_command(
     assert "--workspace /workspace" in execution["command"]
     assert "provider/model" in execution["command"]
     assert "a" * 64 not in execution["command"]
+
+
+def test_local_agent_rejects_wrong_host_checksum(tmp_path: Path) -> None:
+    binary = tmp_path / "pluto"
+    binary.write_bytes(b"pluto")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        LocalPlutoAgent(
+            logs_dir=tmp_path,
+            model_name="model",
+            local_binary_path=str(binary),
+            local_binary_sha256="a" * 64,
+        )
+
+
+@pytest.mark.asyncio
+async def test_local_agent_uploads_and_revalidates_binary(tmp_path: Path) -> None:
+    binary = tmp_path / "pluto"
+    binary.write_bytes(b"pluto")
+    environment = FakeEnvironment()
+    agent = LocalPlutoAgent(
+        logs_dir=tmp_path,
+        model_name="model",
+        local_binary_path=str(binary),
+    )
+    await agent.install(environment)
+    upload = next(item for item in environment.commands if "upload" in item)
+    assert upload["upload"] == "/tmp/pluto-local-upload"
+    execution = next(item for item in environment.commands if "command" in item)
+    command = execution["command"]
+    assert 'arch="$(uname -m)"' in command
+    assert agent.local_binary_sha256 in command
+    assert "install -m 0555" in command
+    assert "/installed-agent/pluto --version" in command
+
+
+def test_local_agent_reuses_production_run_and_conversion() -> None:
+    assert LocalPlutoAgent.run is PlutoAgent.run
+    assert (
+        LocalPlutoAgent.populate_context_post_run
+        is PlutoAgent.populate_context_post_run
+    )

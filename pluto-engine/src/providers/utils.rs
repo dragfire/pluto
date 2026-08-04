@@ -68,7 +68,7 @@ impl ToolCallAssembler {
 
     pub fn push_name(&mut self, index: u32, name: String) {
         let entry = self.calls.entry(index).or_default();
-        entry.name = name;
+        entry.name.push_str(&name);
     }
 
     pub fn push_args(&mut self, index: u32, args: String) {
@@ -78,5 +78,26 @@ impl ToolCallAssembler {
 
     pub fn assemble(&mut self) -> Vec<ToolCall> {
         std::mem::take(&mut self.calls).into_values().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolCallAssembler;
+
+    #[test]
+    fn assembles_split_tool_name_and_arguments() {
+        let mut assembler = ToolCallAssembler::new();
+        assembler.push_id(0, "call-1".to_string());
+        assembler.push_name(0, "read_".to_string());
+        assembler.push_args(0, r#"{"path":"/app/"#.to_string());
+        assembler.push_name(0, "file".to_string());
+        assembler.push_args(0, r#"input.txt"}"#.to_string());
+
+        let calls = assembler.assemble();
+
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].args, r#"{"path":"/app/input.txt"}"#);
     }
 }

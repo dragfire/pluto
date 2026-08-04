@@ -1,0 +1,367 @@
+"""Run and validate the deterministic mock OpenAI Harbor gate."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
+
+from harbor_pluto.agent import ATIF_SCHEMA, EVENT_SCHEMA, HARBOR_COMMIT, sha256_file
+
+if TYPE_CHECKING or __package__:
+    from mock_openai.server import FINAL_TEXT, MODEL_ID, USAGE_BY_TURN
+else:
+    from server import FINAL_TEXT, MODEL_ID, USAGE_BY_TURN
+
+ROOT = Path(__file__).resolve().parent
+TASK = ROOT / "tasks" / "tool-loop"
+OVERLAY = ROOT / "docker-compose.yaml"
+CREDENTIAL_NAME = "MOCK_OPENAI_API_KEY"
+CREDENTIAL = "mock-integration-secret"
+BASE_URL = "http://mock-openai:8080/v1/chat/completions"
+EXPECTED_PROMPT_TOKENS = sum(item[0] for item in USAGE_BY_TURN)
+EXPECTED_COMPLETION_TOKENS = sum(item[1] for item in USAGE_BY_TURN)
+
+
+@dataclass(frozen=True)
+class BinarySelection:
+    agent: str
+    kwargs: tuple[tuple[str, str], ...]
+    checksum: str
+    source_commit: str
+
+
+def run(
+    command: list[str],
+    *,
+    cwd: Path | None = None,
+    capture_output: bool = False,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        cwd=cwd,
+        check=True,
+        capture_output=capture_output,
+        text=True,
+        env=env,
+    )
+
+
+def git_commit(path: Path) -> str:
+    return run(
+        ["git", "rev-parse", "HEAD"], cwd=path, capture_output=True
+    ).stdout.strip()
+
+
+def scenario_hash() -> str:
+    digest = hashlib.sha256()
+    for path in sorted(
+        [
+            ROOT / "Dockerfile",
+            ROOT / "server.py",
+            OVERLAY,
+            *[item for item in TASK.rglob("*") if item.is_file()],
+        ]
+    ):
+        relative = path.relative_to(ROOT).as_posix().encode()
+        content = path.read_bytes()
+        digest.update(len(relative).to_bytes(8, "big"))
+        digest.update(relative)
+        digest.update(len(content).to_bytes(8, "big"))
+        digest.update(content)
+    return digest.hexdigest()
+
+
+def verify_docker() -> None:
+    run(["docker", "version"], capture_output=True)
+    result = run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--platform",
+            "linux/amd64",
+            "alpine:3.22",
+            "sh",
+            "-c",
+            '[ "$(uname -m)" = x86_64 ]',
+        ],
+        capture_output=True,
+    )
+    if result.returncode:
+        raise RuntimeError("Docker AMD64 emulation is unavailable")
+
+
+def sidecar_image_name() -> str:
+    return f"pluto-mock-openai:{scenario_hash()[:16]}"
+
+
+def build_sidecar() -> str:
+    compose_environment = os.environ.copy()
+    compose_environment["PLUTO_MOCK_OPENAI_CONTEXT"] = str(ROOT)
+    compose_environment["PLUTO_MOCK_OPENAI_IMAGE"] = sidecar_image_name()
+    with tempfile.TemporaryDirectory(prefix="pluto-compose-") as temporary:
+        base = Path(temporary) / "base.yaml"
+        base.write_text(
+            "services:\n"
+            "  main:\n"
+            "    image: alpine:3.22\n"
+            "    command: [sleep, infinity]\n"
+        )
+        run(
+            ["docker", "compose", "-f", str(base), "-f", str(OVERLAY), "config"],
+            cwd=ROOT,
+            env=compose_environment,
+        )
+    image_name = sidecar_image_name()
+    run(
+        [
+            "docker",
+            "build",
+            "--platform",
+            "linux/amd64",
+            "--tag",
+            image_name,
+            "--file",
+            str(ROOT / "Dockerfile"),
+            str(ROOT),
+        ],
+        cwd=ROOT,
+    )
+    image_id = run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", image_name],
+        capture_output=True,
+    ).stdout.strip()
+    if not isinstance(image_id, str) or not image_id.startswith("sha256:"):
+        raise RuntimeError("mock sidecar image has no immutable digest")
+    return image_id
+
+
+def local_selection(path: Path) -> BinarySelection:
+    resolved = path.resolve()
+    checksum = sha256_file(resolved)
+    metadata_path = resolved.with_name("build.json")
+    if metadata_path.exists():
+        metadata = json.loads(metadata_path.read_text())
+        source = str(metadata["source_commit"])
+    else:
+        source = git_commit(ROOT.parents[2])
+    return BinarySelection(
+        agent="harbor_pluto.agent:LocalPlutoAgent",
+        kwargs=(
+            ("local_binary_path", str(resolved)),
+            ("local_binary_sha256", checksum),
+        ),
+        checksum=checksum,
+        source_commit=source,
+    )
+
+
+def release_selection(url: str, checksum: str) -> BinarySelection:
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError("release URL must be immutable HTTPS")
+    normalized = checksum.lower()
+    if len(normalized) != 64 or any(
+        char not in "0123456789abcdef" for char in normalized
+    ):
+        raise ValueError("release SHA-256 must contain 64 hexadecimal characters")
+    return BinarySelection(
+        agent="harbor_pluto.agent:PlutoAgent",
+        kwargs=(("release_url", url), ("release_sha256", normalized)),
+        checksum=normalized,
+        source_commit="published-release",
+    )
+
+
+def write_lock(output: Path, selection: BinarySelection, sidecar_digest: str) -> None:
+    output.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "binary_sha256": selection.checksum,
+        "source_commit": selection.source_commit,
+        "harbor_commit": HARBOR_COMMIT,
+        "model_id": MODEL_ID,
+        "sidecar_image_digest": sidecar_digest,
+        "scenario_sha256": scenario_hash(),
+    }
+    (output / "gate-lock.json").write_text(json.dumps(payload, indent=2) + "\n")
+
+
+def harbor_command(
+    selection: BinarySelection, output: Path, keep_containers: bool
+) -> list[str]:
+    harbor = shutil.which("harbor")
+    if harbor is None:
+        sibling = Path(sys.executable).with_name("harbor")
+        if not sibling.is_file():
+            raise RuntimeError("Harbor executable is unavailable")
+        harbor = str(sibling)
+    command = [
+        harbor,
+        "run",
+        "--yes",
+        "--path",
+        str(TASK),
+        "--agent",
+        selection.agent,
+        "--model",
+        MODEL_ID,
+        "--n-attempts",
+        "1",
+        "--n-concurrent",
+        "1",
+        "--jobs-dir",
+        str(output),
+        "--extra-docker-compose",
+        str(OVERLAY),
+        "--agent-kwarg",
+        f"base_url={BASE_URL}",
+        "--agent-kwarg",
+        f"api_key_env={CREDENTIAL_NAME}",
+        "--agent-env",
+        f"{CREDENTIAL_NAME}={CREDENTIAL}",
+    ]
+    for key, value in selection.kwargs:
+        command.extend(["--agent-kwarg", f"{key}={value}"])
+    if keep_containers:
+        command.append("--no-delete")
+    return command
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    value = json.loads(path.read_text())
+    if not isinstance(value, dict):
+        raise TypeError(f"expected object in {path}")
+    return value
+
+
+def _artifact_texts(output: Path) -> list[tuple[Path, str]]:
+    texts = []
+    for path in output.rglob("*"):
+        if path.is_file() and path.suffix in {".json", ".jsonl", ".txt", ".md"}:
+            texts.append((path, path.read_text(errors="replace")))
+    return texts
+
+
+def validate_output(output: Path) -> None:
+    results = [
+        path for path in output.rglob("result.json") if "task_name" in _read_json(path)
+    ]
+    if len(results) != 1:
+        raise RuntimeError(f"expected one Harbor result, found {len(results)}")
+    result = _read_json(results[0])
+    if result.get("exception_info"):
+        raise RuntimeError(f"Harbor reported an exception in {results[0]}")
+    rewards = result.get("verifier_result", {}).get("rewards", {})
+    if float(rewards.get("reward", 0)) != 1.0:
+        raise RuntimeError("mock OpenAI gate reward was not 1.0")
+
+    event_paths = list(output.rglob("pluto-events.jsonl"))
+    trajectory_paths = list(output.rglob("trajectory.json"))
+    if len(event_paths) != 1 or len(trajectory_paths) != 1:
+        raise RuntimeError("expected exactly one events file and one trajectory")
+    events = [
+        json.loads(line)
+        for line in event_paths[0].read_text().splitlines()
+        if line.strip()
+    ]
+    if not events or any(item.get("schema_version") != EVENT_SCHEMA for item in events):
+        raise RuntimeError("invalid Pluto event schema")
+    terminal = [item for item in events if item.get("kind") == "terminal"]
+    if len(terminal) != 1 or terminal[0].get("status") != "completed":
+        raise RuntimeError("Pluto did not terminate as completed")
+    usage = [item for item in events if item.get("kind") == "usage"]
+    if len(usage) != 4:
+        raise RuntimeError(f"expected four LLM calls, found {len(usage)}")
+    if sum(int(item["input_tokens"]) for item in usage) != EXPECTED_PROMPT_TOKENS:
+        raise RuntimeError("unexpected aggregate prompt-token count")
+    if sum(int(item["output_tokens"]) for item in usage) != EXPECTED_COMPLETION_TOKENS:
+        raise RuntimeError("unexpected aggregate completion-token count")
+    starts = [item for item in events if item.get("kind") == "tool_started"]
+    tool_results = [item for item in events if item.get("kind") == "tool_result"]
+    expected_tools = {"read_file", "list_dir", "write_file", "bash"}
+    if {item.get("name") for item in starts} != expected_tools:
+        raise RuntimeError("tool-start set does not match the scenario")
+    if {item.get("name") for item in tool_results} != expected_tools:
+        raise RuntimeError("tool-result set does not match the scenario")
+    initial_starts = [
+        item for item in starts if item.get("name") in {"read_file", "list_dir"}
+    ]
+    first_usage_sequence = int(usage[0]["sequence"])
+    second_usage_sequence = int(usage[1]["sequence"])
+    if len(initial_starts) != 2 or any(
+        not first_usage_sequence < int(item["sequence"]) < second_usage_sequence
+        for item in initial_starts
+    ):
+        raise RuntimeError("initial tools were not dispatched in the same tool turn")
+    bash_result = next(item for item in tool_results if item.get("name") == "bash")
+    if "credential-unavailable" not in str(bash_result.get("output")):
+        raise RuntimeError("Bash did not confirm credential isolation")
+    if FINAL_TEXT not in "".join(
+        str(item.get("content", ""))
+        for item in events
+        if item.get("kind") == "assistant_delta"
+    ):
+        raise RuntimeError("final assistant text is absent")
+
+    trajectory = _read_json(trajectory_paths[0])
+    if trajectory.get("schema_version") != ATIF_SCHEMA:
+        raise RuntimeError("invalid ATIF schema")
+    metrics = trajectory.get("final_metrics", {})
+    if metrics.get("total_prompt_tokens") != EXPECTED_PROMPT_TOKENS:
+        raise RuntimeError("ATIF prompt-token total is incorrect")
+    if metrics.get("total_completion_tokens") != EXPECTED_COMPLETION_TOKENS:
+        raise RuntimeError("ATIF completion-token total is incorrect")
+    for path, text in _artifact_texts(output):
+        if CREDENTIAL in text:
+            raise RuntimeError(f"dummy credential leaked into {path}")
+        if "private-turn-" in text:
+            raise RuntimeError(f"reasoning leaked into {path}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--local-binary", type=Path)
+    mode.add_argument("--release-url")
+    parser.add_argument("--release-sha256")
+    parser.add_argument("--output", type=Path, default=ROOT / "jobs" / "mock-openai")
+    parser.add_argument("--keep-containers", action="store_true")
+    args = parser.parse_args()
+    if args.local_binary:
+        if args.release_sha256:
+            parser.error("--release-sha256 is only valid with --release-url")
+        selection = local_selection(args.local_binary)
+    else:
+        if not args.release_sha256:
+            parser.error("--release-sha256 is required with --release-url")
+        selection = release_selection(args.release_url, args.release_sha256)
+
+    verify_docker()
+    sidecar_digest = build_sidecar()
+    output = args.output.resolve()
+    write_lock(output, selection, sidecar_digest)
+    environment = os.environ.copy()
+    environment["MOCK_OPENAI_FAILURE"] = "none"
+    environment["PLUTO_MOCK_OPENAI_CONTEXT"] = str(ROOT)
+    environment["PLUTO_MOCK_OPENAI_IMAGE"] = sidecar_image_name()
+    run(
+        harbor_command(selection, output, args.keep_containers),
+        cwd=ROOT.parent,
+        env=environment,
+    )
+    validate_output(output)
+
+
+if __name__ == "__main__":
+    main()

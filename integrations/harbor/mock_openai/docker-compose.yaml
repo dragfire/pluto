@@ -1,0 +1,38 @@
+services:
+  main:
+    platform: linux/amd64
+    depends_on:
+      mock-openai:
+        condition: service_healthy
+    networks:
+      - mock-openai
+
+  mock-openai:
+    platform: linux/amd64
+    image: ${PLUTO_MOCK_OPENAI_IMAGE:?PLUTO_MOCK_OPENAI_IMAGE is required}
+    build:
+      context: ${PLUTO_MOCK_OPENAI_CONTEXT:?PLUTO_MOCK_OPENAI_CONTEXT is required}
+      dockerfile: Dockerfile
+    expose:
+      - "8080"
+    environment:
+      MOCK_OPENAI_FAILURE: ${MOCK_OPENAI_FAILURE:-none}
+      MOCK_OPENAI_DELAY_SECONDS: ${MOCK_OPENAI_DELAY_SECONDS:-130}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"
+      interval: 1s
+      timeout: 2s
+      retries: 20
+      start_period: 1s
+    networks:
+      mock-openai:
+        aliases:
+          - mock-openai
+
+networks:
+  mock-openai:
+    internal: true

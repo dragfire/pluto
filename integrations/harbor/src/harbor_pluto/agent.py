@@ -37,7 +37,10 @@ class PlutoAgent(BaseInstalledAgent):
     SUPPORTS_ATIF = True
     SUPPORTS_WINDOWS = False
     ERROR_PATTERNS: ClassVar[list[ErrorPattern]] = [
-        ErrorPattern(r"missing provider credential", AgentAuthenticationError),
+        ErrorPattern(
+            r"missing provider credential|401|unauthorized|authentication failed",
+            AgentAuthenticationError,
+        ),
         ErrorPattern(r"429|rate.?limit|too many requests", ApiRateLimitError),
         ErrorPattern(
             r"stream closed|connection reset|connection closed",
@@ -170,6 +173,8 @@ class PlutoAgent(BaseInstalledAgent):
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
         events_path = self.logs_dir / self._EVENTS.name
+        if not events_path.exists():
+            return
         trajectory = trajectory_from_events(
             events_path,
             instruction=self._instruction,
@@ -189,6 +194,51 @@ class PlutoAgent(BaseInstalledAgent):
             "harbor_commit": HARBOR_COMMIT,
             "pluto_release_sha256": self.release_sha256,
         }
+
+
+class LocalPlutoAgent(PlutoAgent):
+    """Test-only agent that installs a host-built Linux AMD64 Pluto binary."""
+
+    def __init__(
+        self,
+        *args: Any,
+        local_binary_path: str,
+        local_binary_sha256: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.local_binary_path = Path(local_binary_path).resolve()
+        if not self.local_binary_path.is_file():
+            raise ValueError(
+                f"local Pluto binary does not exist: {self.local_binary_path}"
+            )
+        actual = sha256_file(self.local_binary_path)
+        if local_binary_sha256 and actual != local_binary_sha256.lower():
+            raise ValueError("local Pluto binary checksum mismatch")
+        self.local_binary_sha256 = actual
+        self.release_sha256 = actual
+
+    @override
+    async def install(self, environment: BaseEnvironment) -> None:
+        upload_path = PurePosixPath("/tmp/pluto-local-upload")
+        await environment.upload_file(self.local_binary_path, str(upload_path))
+        checksum = shlex.quote(self.local_binary_sha256)
+        await self.exec_as_root(
+            environment,
+            command=(
+                "set -euo pipefail; "
+                'arch="$(uname -m)"; '
+                '[ "$arch" = x86_64 ] || { '
+                'echo "Pluto supports Linux x86-64 only, got $arch" >&2; exit 1; }; '
+                f'actual="$(sha256sum {upload_path} | cut -d" " -f1)"; '
+                f'[ "$actual" = {checksum} ] || {{ '
+                'echo "Pluto checksum mismatch after upload" >&2; exit 1; }; '
+                "install -d -m 0755 /installed-agent; "
+                f"install -m 0555 {upload_path} {self._BINARY}; "
+                f"rm -f {upload_path}; "
+                f"{self._BINARY} --version"
+            ),
+        )
 
 
 def trajectory_from_events(
@@ -338,6 +388,7 @@ def sha256_file(path: Path) -> str:
 
 
 __all__ = [
+    "LocalPlutoAgent",
     "NonZeroAgentExitCodeError",
     "PlutoAgent",
     "sha256_file",

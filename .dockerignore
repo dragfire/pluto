@@ -1,0 +1,8 @@
+.git
+target
+integrations/harbor/.venv
+integrations/harbor/.mypy_cache
+integrations/harbor/.pytest_cache
+integrations/harbor/.ruff_cache
+integrations/harbor/artifacts
+integrations/harbor/jobs
