@@ -13,8 +13,15 @@ from typing import Any, ClassVar
 
 AUTHORIZATION = "Bearer mock-integration-secret"
 MODEL_ID = "mock/pluto-tool-loop"
-REQUIRED_TOOLS = {"read_file", "list_dir", "write_file", "bash"}
-USAGE_BY_TURN = ((101, 11), (202, 22), (303, 33), (404, 44))
+REQUIRED_TOOLS = {"read_file", "write_file", "edit_file", "bash"}
+USAGE_BY_TURN = (
+    (101, 11),
+    (202, 22),
+    (303, 33),
+    (404, 44),
+    (505, 55),
+    (606, 66),
+)
 FINAL_TEXT = "Mock sidecar workflow completed successfully."
 FAILURE_SCENARIOS = {
     "none",
@@ -92,18 +99,31 @@ def validate_request(payload: object) -> Turn:
         if typed[-1].get("role") != "user":
             raise RequestError("initial turn must end with a user message")
         return Turn(1, results)
-    if ids == {"read-input", "list-app"}:
-        if declared != {"read-input": "read_file", "list-app": "list_dir"}:
+    initial = {"read-input", "list-app"}
+    create = initial | {"create-result"}
+    append = create | {"append-result"}
+    edit = append | {"edit-result"}
+    verify = edit | {"verify-result"}
+    if ids == initial:
+        if declared != {"read-input": "read_file", "list-app": "bash"}:
             raise RequestError("initial assistant tool calls do not match")
         return Turn(2, results)
-    if ids == {"read-input", "list-app", "write-result"}:
-        if declared.get("write-result") != "write_file":
-            raise RequestError("write assistant tool call does not match")
+    if ids == create:
+        if declared.get("create-result") != "write_file":
+            raise RequestError("create assistant tool call does not match")
         return Turn(3, results)
-    if ids == {"read-input", "list-app", "write-result", "verify-result"}:
-        if declared.get("verify-result") != "bash":
-            raise RequestError("Bash assistant tool call does not match")
+    if ids == append:
+        if declared.get("append-result") != "write_file":
+            raise RequestError("append assistant tool call does not match")
         return Turn(4, results)
+    if ids == edit:
+        if declared.get("edit-result") != "edit_file":
+            raise RequestError("edit assistant tool call does not match")
+        return Turn(5, results)
+    if ids == verify:
+        if declared.get("verify-result") != "bash":
+            raise RequestError("verification assistant tool call does not match")
+        return Turn(6, results)
     raise RequestError("wrong tool-result IDs or unexpected turn order")
 
 
@@ -159,7 +179,7 @@ def response_chunks(turn: Turn) -> list[dict[str, Any]]:
                     {
                         "tool_calls": [
                             _tool_part(0, call_id="read-input", name="read_"),
-                            _tool_part(1, call_id="list-app", name="list_"),
+                            _tool_part(1, call_id="list-app", name="ba"),
                         ]
                     }
                 ),
@@ -169,14 +189,20 @@ def response_chunks(turn: Turn) -> list[dict[str, Any]]:
                             _tool_part(
                                 0, name="file", arguments='{"absolute_path":"/app/'
                             ),
-                            _tool_part(1, name="dir", arguments='{"absolute_path":"/'),
+                            _tool_part(1, name="sh", arguments='{"command":"ls -la /'),
                         ]
                     }
                 ),
                 _chunk(
                     {
                         "tool_calls": [
-                            _tool_part(0, arguments='input.txt"}'),
+                            _tool_part(
+                                0,
+                                arguments=(
+                                    'input.txt","start_line":1,"line_count":1,'
+                                    '"include_line_numbers":true,"include_metadata":true}'
+                                ),
+                            ),
                             _tool_part(1, arguments='app"}'),
                         ]
                     },
@@ -190,7 +216,7 @@ def response_chunks(turn: Turn) -> list[dict[str, Any]]:
                 _chunk(
                     {
                         "tool_calls": [
-                            _tool_part(0, call_id="write-result", name="write_")
+                            _tool_part(0, call_id="create-result", name="write_")
                         ]
                     }
                 ),
@@ -202,19 +228,88 @@ def response_chunks(turn: Turn) -> list[dict[str, Any]]:
                                 name="file",
                                 arguments=(
                                     '{"absolute_path":"/app/result.txt",'
-                                    '"content":"mock-'
+                                    '"content":"mock-created\\n","mode":"cre'
                                 ),
                             )
                         ]
                     }
                 ),
                 _chunk(
-                    {"tool_calls": [_tool_part(0, arguments='sidecar-ok\\n"}')]},
+                    {"tool_calls": [_tool_part(0, arguments='ate"}')]},
                     finish_reason="tool_calls",
                 ),
             ]
         )
     elif turn.number == 3:
+        chunks.extend(
+            [
+                _chunk(
+                    {
+                        "tool_calls": [
+                            _tool_part(0, call_id="append-result", name="write_")
+                        ]
+                    }
+                ),
+                _chunk(
+                    {
+                        "tool_calls": [
+                            _tool_part(
+                                0,
+                                name="file",
+                                arguments=(
+                                    '{"absolute_path":"/app/result.txt","content":"append-me\\n",'
+                                    '"mode":"append","expected_sha256":"5dbc24597d0c0285020b5914030833'
+                                ),
+                            )
+                        ]
+                    }
+                ),
+                _chunk(
+                    {
+                        "tool_calls": [
+                            _tool_part(
+                                0, arguments='c658d3d8f696abb52594145e57f55ce51d"}'
+                            )
+                        ]
+                    },
+                    finish_reason="tool_calls",
+                ),
+            ]
+        )
+    elif turn.number == 4:
+        chunks.extend(
+            [
+                _chunk(
+                    {"tool_calls": [_tool_part(0, call_id="edit-result", name="edit_")]}
+                ),
+                _chunk(
+                    {
+                        "tool_calls": [
+                            _tool_part(
+                                0,
+                                name="file",
+                                arguments=(
+                                    '{"absolute_path":"/app/result.txt","old_text":"mock-created\\n'
+                                    'append-me\\n","new_text":"mock-sidecar-ok\\n","expected_sha256":"'
+                                ),
+                            )
+                        ]
+                    }
+                ),
+                _chunk(
+                    {
+                        "tool_calls": [
+                            _tool_part(
+                                0,
+                                arguments='7177b4aaff7449c4cedbc808fc4a9a38d50bb6398c69e50b17d4ab4baa4066aa"}',
+                            )
+                        ]
+                    },
+                    finish_reason="tool_calls",
+                ),
+            ]
+        )
+    elif turn.number == 5:
         command = (
             'test "$(cat /app/result.txt)" = mock-sidecar-ok && '
             'test -z "${MOCK_OPENAI_API_KEY+x}" && '
@@ -248,7 +343,7 @@ def response_chunks(turn: Turn) -> list[dict[str, Any]]:
                 _chunk({"content": "completed successfully."}, finish_reason="stop"),
             ]
         )
-    if turn.number != 4:
+    if turn.number != 6:
         chunks.append(usage_chunk)
     return chunks
 

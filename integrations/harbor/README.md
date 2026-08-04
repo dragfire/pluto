@@ -10,7 +10,7 @@ uv sync --extra dev
 uv run pytest
 uv run ruff check .
 uv run ruff format --check .
-uv run mypy src tests
+uv run mypy src tests mock_openai
 ```
 
 Run the internal gate after publishing the Linux x86-64 artifact:

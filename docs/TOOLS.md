@@ -1,119 +1,66 @@
 # Pluto Tools Reference
 
-All tools are defined in `pluto-engine/src/tools.rs` and registered via `build_registry()` using the `[tools]` section of `pluto.toml`. Each tool implements the `Tool` trait, which requires a `name()`, `description()`, JSON `schema()`, and an `execute()` method.
-
----
+Built-in tools are registered by `pluto_engine::tools::build_registry` from the
+names in `[tools].enabled`. Unknown names, including the removed `list_dir`,
+are invalid and produce a warning.
 
 ## `read_file`
 
-**Description:** Reads the exact contents of a file from the local filesystem.
+Reads regular UTF-8 files inside the workspace. `absolute_path` is required.
+Optional `start_line` and `line_count` are positive integers;
+`include_line_numbers` and `include_metadata` default to `false`.
 
-**Arguments:**
-
-| Field | Type | Description |
-|---|---|---|
-| `absolute_path` | `string` | Absolute path to the file. Resolved and sandboxed through `ExecutionContext`. |
-
-**Behavior:**
-- The path is resolved relative to the workspace root via `ExecutionContext::resolve_sandboxed()`.
-- If the resolved path falls outside the workspace root, the tool returns a permission-denied error.
-- Returns the full file contents as a string.
-
----
+An untruncated default read preserves the exact legacy file contents. Advanced
+or truncated reads contain complete lines only and end with JSON metadata that
+reports the SHA-256 digest, total and returned line ranges, truncation, and the
+next line. Use pagination when a file exceeds the configured output budget.
 
 ## `write_file`
 
-**Description:** Creates or overwrites a file with the exact provided content.
+Atomically mutates a regular UTF-8 file inside the workspace.
 
-**Arguments:**
-
-| Field | Type | Description |
+| Field | Type | Default |
 |---|---|---|
-| `absolute_path` | `string` | Absolute path to the file. Resolved and sandboxed through `ExecutionContext`. |
-| `content` | `string` | The exact content to write. |
+| `absolute_path` | string | required |
+| `content` | string | required |
+| `mode` | `overwrite`, `create`, or `append` | `overwrite` |
+| `create_parent_dirs` | boolean | `true` |
+| `expected_sha256` | 64-digit hexadecimal string | omitted |
 
-**Behavior:**
-- The path is resolved relative to the workspace root via `ExecutionContext::resolve_sandboxed()`.
-- If the resolved path falls outside the workspace root, the tool returns a permission-denied error.
-- Parent directories are created automatically if they don't exist (`fs::create_dir_all`).
-- Returns a success message with the written path.
+`create` fails if the target exists and cannot be combined with
+`expected_sha256`. `append` requires an existing file. A supplied digest must
+match before mutation. Writes use a synced same-directory temporary file,
+preserve existing permissions, and enforce `[runtime].max_file_bytes`.
 
----
+## `edit_file`
+
+Atomically replaces exactly one occurrence of non-empty `old_text` with
+`new_text`. It accepts `absolute_path` and optional `expected_sha256`.
+Zero matches, multiple matches, identical old/new text, digest conflicts,
+non-UTF-8 input, special files, and oversized results fail without mutation.
 
 ## `bash`
 
-**Description:** Executes a bash command in a sandboxed shell process and returns stdout/stderr.
+Runs a shell command with bounded stdout/stderr and the configured timeout.
+Provider credentials are removed from its environment. Use `ls`, `find`, or
+`rg --files` for directory inspection. Bash follows its own security model and
+does not use the editor tools' workspace path resolver.
 
-**Arguments:**
+## Runtime limits
 
-| Field | Type | Description |
-|---|---|---|
-| `command` | `string` | The shell command to execute via `sh -c`. |
+`ExecutionPolicy` controls command timeout, tool output size, excluded
+environment variables, and the maximum final file size. The file-size limit
+defaults to 16 MiB and can be configured with `[runtime].max_file_bytes`,
+`pluto run --max-file-bytes`, or the Harbor agent's `max_file_bytes` kwarg.
 
-**Behavior:**
-- Spawns a `tokio::process::Command` running `sh -c <command>`.
-- Captures both stdout and stderr.
-- Output is truncated to **4,096 characters**; if exceeded, appends `...[OUTPUT TRUNCATED]...`.
-- On a non-zero exit code, returns an error containing the exit status and stderr content.
-- Does **not** use `ExecutionContext` sandboxing (runs in the host shell environment).
-
----
-
-## `list_dir`
-
-**Description:** Lists the contents of a directory.
-
-**Arguments:**
-
-| Field | Type | Description |
-|---|---|---|
-| `absolute_path` | `string` | Absolute path to the directory. Resolved and sandboxed through `ExecutionContext`. |
-
-**Behavior:**
-- The path is resolved relative to the workspace root via `ExecutionContext::resolve_sandboxed()`.
-- If the resolved path falls outside the workspace root, the tool returns a permission-denied error.
-- Returns a sorted list of entries prefixed with `[DIR]`, `[FILE]`, or `[LNK]`.
-
----
-
-## `ExecutionContext`
-
-Not a tool itself, but a shared context passed to every tool's `execute()` method.
-
-| Field | Type | Description |
-|---|---|---|
-| `workspace_root` | `PathBuf` | The root directory that all file paths must resolve within. |
-
-**`resolve_sandboxed(raw: &str) -> Result<PathBuf>`:**
-- If `raw` is absolute, uses it as-is; if relative, joins it with `workspace_root`.
-- Uses semantic path canonicalization (`fs::canonicalize`) to definitively resolve symlinks, `.`, and `..` components.
-- If a file doesn't exist yet, it gracefully attempts to canonicalize its parent directory instead.
-- Includes a strict security guard that violently rejects unresolved `..` components to prevent directory traversal bypasses.
-- Validates that the final resolved path starts with `workspace_root`.
-- Returns `Err` with a permission-denied message if the path escapes the workspace.
-
----
-
-## Tool Registry
-
-Tools are enabled in `pluto.toml`:
+Existing paths are canonicalized before access. Write targets canonicalize the
+nearest existing ancestor. Both are rejected if they escape the workspace, and
+mutation targets are revalidated immediately before persistence.
 
 ```toml
 [tools]
-enabled = ["read_file", "write_file", "bash"]
-```
+enabled = ["read_file", "write_file", "edit_file", "bash"]
 
-`build_registry()` iterates all built-in tools and registers only those whose names appear in `config.enabled`. Unknown tool names in the config produce a warning via `tracing::warn!`.
-
-Each registered tool is wrapped in an OpenAI-compatible JSON schema envelope:
-
-```json
-{
-  "type": "function",
-  "function": {
-    "name": "<tool_name>",
-    "description": "<tool_description>",
-    "parameters": { ... }
-  }
-}
+[runtime]
+max_file_bytes = 16777216
 ```

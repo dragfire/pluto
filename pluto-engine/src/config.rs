@@ -30,6 +30,8 @@ pub struct OpenAiRuntimeConfig {
     pub command_timeout_secs: u64,
     #[serde(default = "default_runtime_output_bytes")]
     pub max_output_bytes: usize,
+    #[serde(default = "default_runtime_file_bytes")]
+    pub max_file_bytes: usize,
 }
 
 fn default_runtime_provider() -> String {
@@ -56,6 +58,9 @@ fn default_runtime_output_bytes() -> usize {
     64 * 1024
 }
 
+fn default_runtime_file_bytes() -> usize {
+    16 * 1024 * 1024
+}
 #[derive(Debug, Deserialize, Default)]
 pub struct AgentConfig {
     /// Which agent to use by default (e.g. "build", "plan", or a custom name).

@@ -15,7 +15,7 @@
 - [x] `max_iterations` guard in the agent loop
 - [x] Rename project from `octree` to `pluto`
 - [x] Serde derives on all domain types (`AgentState`, `ToolCall`, `Message`, `Role`)
-- [x] `ListDirTool` for directory inspection
+- [x] Bash-based directory inspection (`ls`, `find`, or `rg --files`)
 - [x] Agent autonomous sandbox security audit & canonicalize patch
 - [x] Streaming architecture — refactored `LlmProvider` to return a token stream
 - [x] `AgentEvent` enum and `tokio::sync::broadcast` event bus (in CLI)

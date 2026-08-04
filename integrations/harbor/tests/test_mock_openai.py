@@ -74,15 +74,19 @@ def first_results() -> list[dict[str, Any]]:
                     "type": "function",
                     "function": {
                         "name": "read_file",
-                        "arguments": '{"absolute_path":"/app/input.txt"}',
+                        "arguments": (
+                            '{"absolute_path":"/app/input.txt","start_line":1,'
+                            '"line_count":1,"include_line_numbers":true,'
+                            '"include_metadata":true}'
+                        ),
                     },
                 },
                 {
                     "id": "list-app",
                     "type": "function",
                     "function": {
-                        "name": "list_dir",
-                        "arguments": '{"absolute_path":"/app"}',
+                        "name": "bash",
+                        "arguments": '{"command":"ls -la /app"}',
                     },
                 },
             ],
@@ -103,15 +107,23 @@ def test_request_history_drives_all_turns() -> None:
     assert validate_request(request(messages)).number == 2
     messages.extend(
         [
-            assistant_call("write-result", "write_file"),
-            tool_result("write-result"),
+            assistant_call("create-result", "write_file"),
+            tool_result("create-result"),
         ]
     )
     assert validate_request(request(messages)).number == 3
     messages.extend(
-        [assistant_call("verify-result", "bash"), tool_result("verify-result")]
+        [assistant_call("append-result", "write_file"), tool_result("append-result")]
     )
     assert validate_request(request(messages)).number == 4
+    messages.extend(
+        [assistant_call("edit-result", "edit_file"), tool_result("edit-result")]
+    )
+    assert validate_request(request(messages)).number == 5
+    messages.extend(
+        [assistant_call("verify-result", "bash"), tool_result("verify-result")]
+    )
+    assert validate_request(request(messages)).number == 6
 
 
 @pytest.mark.parametrize(
@@ -146,7 +158,7 @@ def test_sse_is_framed_split_and_done() -> None:
 
 
 def test_final_response_is_streamed() -> None:
-    payload = frame_sse(response_chunks(Turn(4, {}))).decode()
+    payload = frame_sse(response_chunks(Turn(6, {}))).decode()
     assert FINAL_TEXT not in payload
     assert "Mock sidecar workflow " in payload
     assert "completed successfully." in payload

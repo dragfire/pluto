@@ -7,7 +7,7 @@ Use this prompt in a fresh session to generate a polished HTML design preview fo
 Create a single-file `tui_designs.html` that previews **8 terminal UI layouts** for a Rust CLI tool called **Pluto** (an agentic coding assistant). The file must be visually stunning — use JetBrains Mono for the terminal font and Inter for UI chrome.
 
 **Context about Pluto:**
-- It runs an LLM agent that can call tools (`read_file`, `write_file`, `bash`, `list_dir`)
+- It runs an LLM agent that can call tools (`read_file`, `write_file`, `edit_file`, `bash`)
 - The agent emits events: `TextChunk`, `ToolStarted`, `ToolResult`, `TurnComplete`, `StreamUsage`, `Error`
 - It will be built with `ratatui` + `crossterm` in Rust
 

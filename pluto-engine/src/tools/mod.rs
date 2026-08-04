@@ -71,8 +71,8 @@ pub fn build_registry(config: &ToolsConfig) -> ToolRegistry {
     let all_tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(fs::ReadFileTool),
         Arc::new(fs::WriteFileTool),
+        Arc::new(fs::EditFileTool),
         Arc::new(bash::BashTool),
-        Arc::new(fs::ListDirTool),
     ];
 
     for tool in all_tools {
@@ -88,4 +88,29 @@ pub fn build_registry(config: &ToolsConfig) -> ToolRegistry {
     }
 
     reg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_exposes_edit_file_and_has_no_list_dir_compatibility_alias() {
+        let registry = build_registry(&ToolsConfig {
+            enabled: vec![
+                "read_file".into(),
+                "write_file".into(),
+                "edit_file".into(),
+                "bash".into(),
+                "list_dir".into(),
+            ],
+        });
+        let names: Vec<_> = registry
+            .schemas()
+            .into_iter()
+            .map(|schema| schema["function"]["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(names.iter().any(|name| name == "edit_file"));
+        assert!(!names.iter().any(|name| name == "list_dir"));
+    }
 }

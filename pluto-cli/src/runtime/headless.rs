@@ -31,6 +31,7 @@ struct RunArgs {
     max_turns: Option<usize>,
     command_timeout_secs: Option<u64>,
     max_output_bytes: Option<usize>,
+    max_file_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +43,7 @@ struct ResolvedRuntime {
     max_turns: usize,
     command_timeout_secs: u64,
     max_output_bytes: usize,
+    max_file_bytes: usize,
 }
 
 #[derive(Serialize)]
@@ -183,15 +185,16 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         enabled: vec![
             "read_file".to_string(),
             "write_file".to_string(),
+            "edit_file".to_string(),
             "bash".to_string(),
-            "list_dir".to_string(),
         ],
     });
     let policy = ExecutionPolicy::new(
         Duration::from_secs(runtime.command_timeout_secs),
         runtime.max_output_bytes,
         vec![runtime.api_key_env.clone()],
-    )?;
+    )?
+    .with_max_file_bytes(runtime.max_file_bytes)?;
     let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
         name: "build".to_string(),
         provider: runtime.provider_id.clone(),
@@ -318,6 +321,9 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
             "--max-output-bytes" => {
                 parsed.max_output_bytes = Some(value.parse().context("invalid --max-output-bytes")?)
             }
+            "--max-file-bytes" => {
+                parsed.max_file_bytes = Some(value.parse().context("invalid --max-file-bytes")?)
+            }
             _ => bail!("unknown pluto run argument: {flag}"),
         }
         index += 2;
@@ -334,6 +340,7 @@ fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Resul
         max_turns: 80,
         command_timeout_secs: 120,
         max_output_bytes: 64 * 1024,
+        max_file_bytes: 16 * 1024 * 1024,
     };
     let config = config.unwrap_or(defaults);
     let resolved = ResolvedRuntime {
@@ -346,6 +353,7 @@ fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Resul
             .command_timeout_secs
             .unwrap_or(config.command_timeout_secs),
         max_output_bytes: args.max_output_bytes.unwrap_or(config.max_output_bytes),
+        max_file_bytes: args.max_file_bytes.unwrap_or(config.max_file_bytes),
     };
     if resolved.model.is_empty() {
         bail!("model is required via --model or [runtime].model");
@@ -409,6 +417,7 @@ mod tests {
                 max_turns: 40,
                 command_timeout_secs: 60,
                 max_output_bytes: 8_192,
+                max_file_bytes: 1024 * 1024,
             }),
         )
         .unwrap();

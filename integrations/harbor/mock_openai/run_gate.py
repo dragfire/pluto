@@ -281,21 +281,21 @@ def validate_output(output: Path) -> None:
     if len(terminal) != 1 or terminal[0].get("status") != "completed":
         raise RuntimeError("Pluto did not terminate as completed")
     usage = [item for item in events if item.get("kind") == "usage"]
-    if len(usage) != 4:
-        raise RuntimeError(f"expected four LLM calls, found {len(usage)}")
+    if len(usage) != 6:
+        raise RuntimeError(f"expected six LLM calls, found {len(usage)}")
     if sum(int(item["input_tokens"]) for item in usage) != EXPECTED_PROMPT_TOKENS:
         raise RuntimeError("unexpected aggregate prompt-token count")
     if sum(int(item["output_tokens"]) for item in usage) != EXPECTED_COMPLETION_TOKENS:
         raise RuntimeError("unexpected aggregate completion-token count")
     starts = [item for item in events if item.get("kind") == "tool_started"]
     tool_results = [item for item in events if item.get("kind") == "tool_result"]
-    expected_tools = {"read_file", "list_dir", "write_file", "bash"}
+    expected_tools = {"read_file", "write_file", "edit_file", "bash"}
     if {item.get("name") for item in starts} != expected_tools:
         raise RuntimeError("tool-start set does not match the scenario")
     if {item.get("name") for item in tool_results} != expected_tools:
         raise RuntimeError("tool-result set does not match the scenario")
     initial_starts = [
-        item for item in starts if item.get("name") in {"read_file", "list_dir"}
+        item for item in starts if item.get("id") in {"read-input", "list-app"}
     ]
     first_usage_sequence = int(usage[0]["sequence"])
     second_usage_sequence = int(usage[1]["sequence"])
@@ -304,7 +304,12 @@ def validate_output(output: Path) -> None:
         for item in initial_starts
     ):
         raise RuntimeError("initial tools were not dispatched in the same tool turn")
-    bash_result = next(item for item in tool_results if item.get("name") == "bash")
+    bash_results = [item for item in tool_results if item.get("name") == "bash"]
+    if len(bash_results) != 2:
+        raise RuntimeError("expected directory inspection and verification Bash calls")
+    bash_result = next(
+        item for item in bash_results if item.get("id") == "verify-result"
+    )
     if "credential-unavailable" not in str(bash_result.get("output")):
         raise RuntimeError("Bash did not confirm credential isolation")
     if FINAL_TEXT not in "".join(

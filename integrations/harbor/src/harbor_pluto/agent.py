@@ -68,6 +68,7 @@ class PlutoAgent(BaseInstalledAgent):
         max_turns: int = 80,
         command_timeout_secs: int = 120,
         max_output_bytes: int = 65536,
+        max_file_bytes: int = 16777216,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -82,6 +83,7 @@ class PlutoAgent(BaseInstalledAgent):
         self.max_turns = max_turns
         self.command_timeout_secs = command_timeout_secs
         self.max_output_bytes = max_output_bytes
+        self.max_file_bytes = max_file_bytes
         self._instruction: str | None = None
 
     @staticmethod
@@ -160,6 +162,8 @@ class PlutoAgent(BaseInstalledAgent):
                 str(self.command_timeout_secs),
                 "--max-output-bytes",
                 str(self.max_output_bytes),
+                "--max-file-bytes",
+                str(self.max_file_bytes),
             ]
         )
         result = await self.exec_as_agent(

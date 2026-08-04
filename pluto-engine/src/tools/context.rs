@@ -1,11 +1,14 @@
 use anyhow::Result;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+
+const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ExecutionPolicy {
     command_timeout: Duration,
     max_output_bytes: usize,
+    max_file_bytes: usize,
     excluded_environment: Vec<String>,
 }
 
@@ -26,8 +29,15 @@ impl ExecutionPolicy {
         Ok(Self {
             command_timeout,
             max_output_bytes,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             excluded_environment,
         })
+    }
+
+    pub fn with_max_file_bytes(mut self, max_file_bytes: usize) -> Result<Self> {
+        anyhow::ensure!(max_file_bytes > 0, "maximum file size must be positive");
+        self.max_file_bytes = max_file_bytes;
+        Ok(self)
     }
 
     pub fn command_timeout(&self) -> Duration {
@@ -36,6 +46,10 @@ impl ExecutionPolicy {
 
     pub fn max_output_bytes(&self) -> usize {
         self.max_output_bytes
+    }
+
+    pub fn max_file_bytes(&self) -> usize {
+        self.max_file_bytes
     }
 
     pub fn excluded_environment(&self) -> &[String] {
@@ -48,6 +62,7 @@ impl Default for ExecutionPolicy {
         Self {
             command_timeout: Duration::from_secs(15),
             max_output_bytes: 4_096,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             excluded_environment: Vec::new(),
         }
     }
@@ -78,66 +93,69 @@ impl ExecutionContext {
     }
 
     pub fn resolve_sandboxed(&self, raw: &str) -> Result<PathBuf> {
-        let raw_path = PathBuf::from(raw);
+        self.resolve_existing(raw)
+    }
 
-        // Build the candidate: absolute as-is, relative joined to workspace.
+    pub fn resolve_existing(&self, raw: &str) -> Result<PathBuf> {
+        let candidate = self.candidate(raw)?;
+        let canonical = std::fs::canonicalize(&candidate).map_err(|error| {
+            anyhow::anyhow!(
+                "Unable to resolve existing path '{}': {error}",
+                candidate.display()
+            )
+        })?;
+        self.ensure_in_workspace(raw, &canonical)?;
+        Ok(canonical)
+    }
+
+    pub fn resolve_write_target(&self, raw: &str) -> Result<PathBuf> {
+        let candidate = self.candidate(raw)?;
+        let mut ancestor = candidate.as_path();
+        let mut missing = Vec::new();
+        while !ancestor.exists() {
+            let name = ancestor.file_name().ok_or_else(|| {
+                anyhow::anyhow!("Permission denied: '{}' has no existing ancestor", raw)
+            })?;
+            missing.push(name.to_os_string());
+            ancestor = ancestor.parent().ok_or_else(|| {
+                anyhow::anyhow!("Permission denied: '{}' has no existing ancestor", raw)
+            })?;
+        }
+        let mut resolved = std::fs::canonicalize(ancestor)?;
+        self.ensure_in_workspace(raw, &resolved)?;
+        for component in missing.iter().rev() {
+            resolved.push(component);
+        }
+        self.ensure_in_workspace(raw, &resolved)?;
+        Ok(resolved)
+    }
+
+    fn candidate(&self, raw: &str) -> Result<PathBuf> {
+        anyhow::ensure!(!raw.is_empty(), "path must not be empty");
+        let raw_path = PathBuf::from(raw);
         let candidate = if raw_path.is_absolute() {
             raw_path
         } else {
             self.workspace_root.join(raw_path)
         };
+        anyhow::ensure!(
+            !candidate
+                .components()
+                .any(|component| matches!(component, Component::ParentDir)),
+            "Permission denied: '{}' contains parent traversal",
+            raw
+        );
+        Ok(candidate)
+    }
 
-        // Canonicalize to resolve `..`, `.`, and symlinks.
-        // If the file doesn't exist yet (e.g. write_file target),
-        // canonicalize the parent directory and re-append the file name.
-        let canonical = match std::fs::canonicalize(&candidate) {
-            Ok(p) => p,
-            Err(_) => {
-                // File/dir may not exist yet — canonicalize what we can.
-                let parent = candidate
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Permission denied: '{}' has no parent directory",
-                            candidate.display()
-                        )
-                    })?;
-                let canonical_parent =
-                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-
-                if canonical_parent.components().any(|c| {
-                    matches!(
-                        c,
-                        std::path::Component::ParentDir | std::path::Component::CurDir
-                    )
-                }) {
-                    anyhow::bail!(
-                        "Permission denied: '{}' contains unresolved relative components",
-                        candidate.display()
-                    );
-                }
-
-                canonical_parent.join(candidate.file_name().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Permission denied: '{}' has no file name component",
-                        candidate.display()
-                    )
-                })?)
-            }
-        };
-
-        // Final check: the canonical path must be inside the workspace root.
-        if !canonical.starts_with(&self.workspace_root) {
-            anyhow::bail!(
-                "Permission denied: '{}' resolves to '{}' which is outside the workspace root '{}'",
-                raw,
-                canonical.display(),
-                self.workspace_root.display()
-            );
-        }
-
-        Ok(canonical)
+    fn ensure_in_workspace(&self, raw: &str, path: &Path) -> Result<()> {
+        anyhow::ensure!(
+            path.starts_with(&self.workspace_root),
+            "Permission denied: '{}' resolves outside workspace root '{}'",
+            raw,
+            self.workspace_root.display()
+        );
+        Ok(())
     }
 }
 
@@ -207,8 +225,8 @@ mod tests {
         let file_path = dir.path().join("test.txt");
         File::create(&file_path).unwrap();
 
-        let resolved = ctx.resolve_sandboxed("subdir/../test.txt").unwrap();
-        assert_eq!(resolved, fs::canonicalize(file_path).unwrap());
+        let resolved = ctx.resolve_sandboxed("subdir/../test.txt");
+        assert!(resolved.is_err());
     }
 
     #[test]
@@ -238,7 +256,7 @@ mod tests {
         let sub_dir = dir.path().join("subdir");
         fs::create_dir(&sub_dir).unwrap();
 
-        let resolved = ctx.resolve_sandboxed("subdir/new_file.txt").unwrap();
+        let resolved = ctx.resolve_write_target("subdir/new_file.txt").unwrap();
         let expected = fs::canonicalize(&sub_dir).unwrap().join("new_file.txt");
         assert_eq!(resolved, expected);
     }
@@ -249,7 +267,22 @@ mod tests {
         let sub_dir = dir.path().join("subdir");
         fs::create_dir(&sub_dir).unwrap();
 
-        let res = ctx.resolve_sandboxed("subdir/../../../new_file.txt");
+        let res = ctx.resolve_write_target("subdir/../../../new_file.txt");
         assert!(res.is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn internal_symlink_is_allowed_but_escaping_write_symlink_is_rejected() {
+        let (dir, ctx) = setup_sandbox();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        symlink(&real, dir.path().join("internal")).unwrap();
+        assert_eq!(
+            ctx.resolve_write_target("internal/file").unwrap(),
+            fs::canonicalize(&real).unwrap().join("file")
+        );
+        symlink("/tmp", dir.path().join("escape")).unwrap();
+        assert!(ctx.resolve_write_target("escape/file").is_err());
     }
 }

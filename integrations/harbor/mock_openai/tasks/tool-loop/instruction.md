@@ -1,1 +1,1 @@
-Read `/app/input.txt` and inspect `/app`. Then follow the required tool workflow and finish the task.
+Read `/app/input.txt` with advanced pagination and inspect `/app` using Bash. Then follow the required guarded create, append, exact-edit, and verification workflow.
