@@ -4,7 +4,7 @@ This document describes how `pluto-cli/src/ui` turns a `Screen` into terminal
 output and how input reaches that model. The relevant layers are the reducer
 and contracts (`state.rs`, `contract.rs`, `command.rs`), component views and
 behaviors (`components/`), layout and render data (`view.rs`, `render.rs`), and
-the structured frame/driver path (`frame.rs`, `backend.rs`, `shadow.rs`, and
+the structured frame/driver path (`frame.rs`, `backend.rs`, `driver.rs`, and
 the `NewDriver` in `term.rs`'s `VirtualTerminal` `Backend` adapter). The
 committed goldens and UI invariants are the executable cross-check for the
 diagrams below.
@@ -129,7 +129,7 @@ same structured `RenderLine` list, so layout and emission cannot drift.
 - **Pipeline** — `FrameCompiler` compiles the layout into a `RenderFrame`,
   `plan_scrollback` splits it into append-once scrollback vs. the redrawn live
   tail against a monotonic `EmissionState` watermark, and `NewDriver`
-  (shadow.rs:40) renders onto any `Backend` (backend.rs:83) as a full redraw
+  (driver.rs:40) renders onto any `Backend` (backend.rs:83) as a full redraw
   (rewind to the live top → clear down → emit append++live_tail → park the
   caret).
 

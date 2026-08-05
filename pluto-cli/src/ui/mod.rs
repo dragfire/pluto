@@ -3,12 +3,12 @@ pub mod bench;
 pub mod command;
 pub mod components;
 pub mod contract;
+pub mod driver;
 pub mod frame;
 pub mod geometry;
 pub mod model;
 pub mod profile;
 pub mod render;
-pub mod shadow;
 pub mod state;
 pub mod term;
 #[cfg(test)]
@@ -19,11 +19,11 @@ pub mod widget;
 #[cfg(test)]
 mod regression_seeds {
     use crate::theme::Theme;
+    use crate::ui::driver::NewDriver;
     use crate::ui::frame::FrameCompiler;
     use crate::ui::geometry::Size;
     use crate::ui::model::Screen;
     use crate::ui::render::{RenderFrame, RenderIntent};
-    use crate::ui::shadow::NewDriver;
     use crate::ui::term::{TermOp, VirtualTerminal};
     use crate::ui::view;
 

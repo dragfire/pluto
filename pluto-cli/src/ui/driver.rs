@@ -16,8 +16,8 @@ use crate::ui::render::{Region, RenderFrame, RenderIntent, RenderLine, encode_li
 /// The driver is generic over the terminal boundary: line content goes through
 /// `Backend::write` (one structured `RenderLine` per body row, advanced with
 /// `TerminalCommand::NewLine` between rows — never after the final row), while
-/// cursor/screen state goes through `Backend::command`. The runtime shadow
-/// binds it to `VirtualTerminal`; a `CrosstermBackend` is the production shape.
+/// cursor/screen state goes through `Backend::command`. Tests bind it to
+/// `VirtualTerminal`; `CrosstermBackend` is the production shape.
 pub struct NewDriver<B> {
     backend: B,
     emission: EmissionState,
@@ -46,7 +46,7 @@ impl<B: Backend> NewDriver<B> {
         }
     }
 
-    /// The backend this driver renders into, for shadow sampling.
+    /// The backend this driver renders into (for tests to inspect).
     pub fn backend(&self) -> &B {
         &self.backend
     }

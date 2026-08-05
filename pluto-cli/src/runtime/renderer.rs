@@ -5,10 +5,10 @@ use termimad::MadSkin;
 
 use crate::theme::Theme;
 use crate::ui::backend::CrosstermBackend;
+use crate::ui::driver::NewDriver;
 use crate::ui::frame::FrameCompiler;
 use crate::ui::geometry::Size;
 use crate::ui::render::{RenderFrame, RenderIntent};
-use crate::ui::shadow::NewDriver;
 use crate::ui::state::UiState;
 
 /// The active render pipeline. Built from the new `FrameCompiler` +

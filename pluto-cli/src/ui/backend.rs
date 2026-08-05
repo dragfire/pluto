@@ -213,8 +213,8 @@ impl<W: Write> Backend for CrosstermBackend<W> {
 #[cfg(test)]
 mod encoder_tests {
     use super::{Backend, ClearMode, CrosstermBackend, TerminalCommand};
+    use crate::ui::driver::NewDriver;
     use crate::ui::render::{Region, RenderFrame, RenderLine};
-    use crate::ui::shadow::NewDriver;
 
     fn encoded(ops: &[TerminalCommand], line: Option<&RenderLine>) -> String {
         let mut backend = CrosstermBackend::with_writer(Vec::new());

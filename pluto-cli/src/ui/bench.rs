@@ -7,11 +7,11 @@ use pluto_engine::agent::{AgentEvent, ToolStatus};
 
 use crate::theme::{Theme, ThemeCatalog};
 use crate::ui::command::CommandRegistry;
+use crate::ui::driver::NewDriver;
 use crate::ui::frame::{EmissionState, FrameCompiler, plan_scrollback};
 use crate::ui::geometry::{Position, Size};
 use crate::ui::model::{Screen, UiLayout};
 use crate::ui::render::{RenderFrame, RenderIntent};
-use crate::ui::shadow::NewDriver;
 use crate::ui::term::VirtualTerminal;
 use crate::ui::view;
 

@@ -11,11 +11,11 @@ use termimad::MadSkin;
 use crate::theme::Theme;
 use crate::ui::backend::{Backend, TerminalCommand};
 use crate::ui::command::{CommandRegistry, builtin_registry};
+use crate::ui::driver::NewDriver;
 use crate::ui::frame::FrameCompiler;
 use crate::ui::geometry::Size;
 use crate::ui::model::Screen;
 use crate::ui::render::{RenderFrame, RenderIntent, RenderLine, encode_line};
-use crate::ui::shadow::NewDriver;
 use crate::ui::view;
 
 #[derive(Debug, Default)]
