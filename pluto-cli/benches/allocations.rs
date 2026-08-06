@@ -19,6 +19,7 @@ fn main() {
         (Workload::LargeToolCancellation, "large-tool-cancellation"),
         (Workload::Overflow, "overflow"),
         (Workload::Resize, "resize"),
+        (Workload::LargeCementAppend, "large-cement-append"),
     ] {
         let new_label = format!("new/{name}/standard");
         measure_case(&new_label, workload, new_end_to_end, Arc::clone(&registry));

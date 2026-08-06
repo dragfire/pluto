@@ -38,6 +38,10 @@ pub enum Workload {
     LargeToolCancellation,
     Overflow,
     Resize,
+    /// Repeated `TurnComplete` cycles with tall answers through the ordinary
+    /// non-purge append path — the large-cement discontinuity case repaired
+    /// by `driver::cement_inline_rows`.
+    LargeCementAppend,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +133,16 @@ impl RenderCase {
                         .repeat(30),
                 ));
             }
+            Workload::LargeCementAppend => {
+                // Turn 0 begins mid-stream; the cycle driver fires
+                // `TurnComplete` and starts the next turn on each iteration,
+                // so every consolidated frame hits the non-purge large-cement
+                // append path (`NewDriver::render_explicit`) with the live
+                // block shrinking far below its streaming height.
+                screen.input = "benchmark tall answer turn 0".to_string();
+                screen.submit_input();
+                screen.on_text_chunk(tall_answer(0));
+            }
         }
         Self {
             screen,
@@ -180,6 +194,9 @@ pub fn plan(frame: &RenderFrame) -> usize {
 pub fn new_end_to_end(mut case: RenderCase) -> usize {
     if case.workload == Workload::Resize {
         return new_resize_cycle(case);
+    }
+    if case.workload == Workload::LargeCementAppend {
+        return new_large_cement_append_cycle(case);
     }
     let compiler = FrameCompiler::new(MadSkin::default(), Theme::dark());
     let mut driver = NewDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
@@ -299,5 +316,56 @@ fn new_resize_cycle(mut case: RenderCase) -> usize {
     driver
         .render_reflow_with_emission(&consolidated, emission)
         .expect("virtual new post-stream reflow");
+    driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
+}
+
+/// A tall markdown answer: enough rows to span most of the benchmark
+/// terminal while streaming, so cementing it at `TurnComplete` is a large
+/// append that shrinks the live block back to composer + status.
+fn tall_answer(turn: usize) -> String {
+    (0..48)
+        .map(|line| format!("turn {turn} answer row {line:02}: lorem ipsum dolor sit amet\n"))
+        .collect()
+}
+
+/// Drives repeated turn cycles — stream a tall answer, `TurnComplete`, next
+/// prompt — through the ordinary non-purge render path (`NewDriver::render`),
+/// so each consolidated frame cements a large append while the live block
+/// shrinks: the discontinuity case repaired by `driver::cement_inline_rows`.
+///
+/// Profilers must use the same injected dependencies and public execution
+/// paths as production (`VirtualTerminal`, `FrameCompiler`, `view::normalize`,
+/// `NewDriver::render`), with no test-only helpers. Returns the same
+/// scrollback + visible row count shape as the other end-to-end workloads.
+fn new_large_cement_append_cycle(mut case: RenderCase) -> usize {
+    let compiler = FrameCompiler::new(MadSkin::default(), Theme::dark());
+    let mut driver = NewDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
+    let content_width = crate::ui::geometry::inline_content_width(case.size.width)
+        .expect("benchmark widths have an inline content column");
+    let mut previous = RenderFrame::default();
+
+    for turn in 0..4 {
+        for complete in [false, true] {
+            if complete {
+                case.screen.on_event(AgentEvent::TurnComplete);
+            }
+            let layout = view::normalize_with_registry(
+                &mut case.screen,
+                compiler.skin(),
+                compiler.theme(),
+                content_width,
+                case.size.height,
+                &case.registry,
+            );
+            let frame = compiler.compile_layout(layout, case.size);
+            driver
+                .render(&frame, &previous)
+                .expect("virtual new large-cement append");
+            previous = frame;
+        }
+        case.screen.input = format!("benchmark tall answer turn {}", turn + 1);
+        case.screen.submit_input();
+        case.screen.on_text_chunk(tall_answer(turn + 1));
+    }
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
 }

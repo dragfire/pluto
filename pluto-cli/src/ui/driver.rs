@@ -199,13 +199,58 @@ impl<B: Backend> NewDriver<B> {
                 }
             }
 
-            if !history.is_empty() && area.y > 0 {
+            // Shrink repair: when the live block grew, the region shrank and
+            // the rows [area.y, old_area.y) still display un-evicted cement
+            // that the live write and clear sweep below would clobber —
+            // a transcript hole, since those rows never reach scrollback.
+            // Scroll the *old* region up by the overlap first, so they are
+            // evicted in scroll order before anything overwrites them.
+            let shrink_rows = if purge {
+                0
+            } else {
+                old_area.y.saturating_sub(area.y)
+            };
+            if shrink_rows > 0 && old_area.y > 0 {
+                this.backend.command(TerminalCommand::SetScrollRegion {
+                    top: 0,
+                    bottom: old_area.y,
+                })?;
+                this.backend.command(TerminalCommand::MoveTo {
+                    column: 0,
+                    row: old_area.y.saturating_sub(1),
+                })?;
+                for _ in 0..shrink_rows {
+                    this.backend.command(TerminalCommand::NewLine)?;
+                }
+                this.backend.command(TerminalCommand::ResetScrollRegion)?;
+            }
+
+            // Growth repair: when the live block shrank, the region absorbed
+            // the just-cleared old live rows. Write the head of the append
+            // into that vacated band in place (no scroll) so no eviction can
+            // emit blank rows, and only scroll for the remaining lines, whose
+            // evictions are genuine cement in scroll order.
+            let inline_rows = if purge {
+                0
+            } else {
+                cement_inline_rows(history.len(), area.y, old_area.y)
+            };
+            for (index, line) in history.iter().take(inline_rows).enumerate() {
+                this.backend.command(TerminalCommand::MoveTo {
+                    column: 0,
+                    row: old_area.y.saturating_add(index as u16),
+                })?;
+                this.backend.write(line)?;
+            }
+            let scrolled = &history[inline_rows..];
+
+            if !scrolled.is_empty() && area.y > 0 {
                 this.backend.command(TerminalCommand::SetScrollRegion {
                     top: 0,
                     bottom: area.y,
                 })?;
-                let start_row = if purge && history.len() < area.y as usize {
-                    area.y.saturating_sub(history.len() as u16)
+                let start_row = if purge && scrolled.len() < area.y as usize {
+                    area.y.saturating_sub(scrolled.len() as u16)
                 } else if purge {
                     0
                 } else {
@@ -215,7 +260,7 @@ impl<B: Backend> NewDriver<B> {
                     column: 0,
                     row: start_row,
                 })?;
-                for (index, line) in history.iter().enumerate() {
+                for (index, line) in scrolled.iter().enumerate() {
                     if index > 0 || !purge {
                         this.backend.command(TerminalCommand::NewLine)?;
                     }
@@ -443,6 +488,28 @@ fn live_top_to_caret(frame: &RenderFrame) -> u16 {
                 .saturating_sub(cursor.rows_up as usize) as u16
         })
         .unwrap_or_else(|| live_count(frame).saturating_sub(1) as u16)
+}
+
+/// Number of leading append rows that can be written into the vacated band
+/// `[old_area_y, area_y)` in place — no region scroll — because the live
+/// block shrank this frame and freed those rows.
+///
+/// The scroll-region append loop performs one region scroll per written line,
+/// evicting one region-top row into scrollback each time. A scroll is only
+/// correct when the transcript genuinely outgrew the visible cement area:
+/// the evicted row must be the oldest un-emitted cement row. When the region
+/// *grew* (`area_y > old_area_y`), the rows it absorbed are the just-cleared
+/// old live rows — evicting them would leak blank rows into scrollback (and
+/// prematurely evict genuine cement that should have stayed visible). Writing
+/// the head of the append into the vacated band instead keeps the transcript
+/// contiguous: region rows `[0, area_y)` end up holding exactly the last
+/// `area_y` transcript rows.
+///
+/// Returns 0 when the region did not grow (steady state, live block pinned
+/// or growing), where every scroll evicts genuine cement and the plain
+/// append loop is already correct.
+fn cement_inline_rows(history_len: usize, area_y: u16, old_area_y: u16) -> usize {
+    history_len.min(area_y.saturating_sub(old_area_y) as usize)
 }
 #[cfg(test)]
 mod tests {

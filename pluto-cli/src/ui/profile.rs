@@ -182,6 +182,79 @@ pub fn profile_production_resize_workload(
     Ok(metrics)
 }
 
+#[derive(Debug, Default)]
+pub struct LargeCementAppendMetrics {
+    pub frames: usize,
+    pub discontinuity_frames: usize,
+    pub payload_bytes: usize,
+    pub line_breaks: usize,
+}
+
+/// Profile the ordinary non-purge append path on large-cement frames: tall
+/// answers cementing at `TurnComplete` while the live block shrinks — the
+/// growth-repair case handled by `driver::cement_inline_rows`.
+///
+/// Uses the same injected dependencies and public execution paths as
+/// production (`CountingBackend` + `view::normalize_with_registry` +
+/// `NewDriver::render`), per the profiling gate; no test-only helpers. The
+/// scrollback plan is mirrored via the public `plan_scrollback` watermark so
+/// `discontinuity_frames` counts frames whose append outgrows the remaining
+/// live block — the growth-repair's trigger shape.
+pub fn profile_large_cement_append_workload(
+    registry: &CommandRegistry,
+    turns: usize,
+) -> Result<LargeCementAppendMetrics> {
+    let size = Size::new(120, 40);
+    let compiler = FrameCompiler::new(MadSkin::default(), Theme::dark());
+    let content_width = crate::ui::geometry::inline_content_width(size.width)
+        .context("append profile width is too narrow")?;
+    let mut screen = Screen::new();
+    let mut driver = NewDriver::new(CountingBackend::new(size.width, size.height));
+    let mut previous = RenderFrame::default();
+    let mut emission = crate::ui::frame::EmissionState::default();
+    let mut metrics = LargeCementAppendMetrics::default();
+
+    for turn in 0..turns {
+        screen.input = format!("profile append turn {turn}");
+        screen.submit_input();
+        screen.on_text_chunk(
+            (0..48)
+                .map(|line| {
+                    format!("turn {turn} answer row {line:02}: lorem ipsum dolor sit amet\n")
+                })
+                .collect(),
+        );
+        for complete in [false, true] {
+            if complete {
+                screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
+            }
+            let layout = view::normalize_with_registry(
+                &mut screen,
+                compiler.skin(),
+                compiler.theme(),
+                content_width,
+                size.height,
+                registry,
+            );
+            let frame = compiler.compile_layout(layout, size);
+            let plan = crate::ui::frame::plan_scrollback(&frame, &mut emission);
+            if plan.append.len() > crate::ui::driver::live_count(&frame) {
+                metrics.discontinuity_frames += 1;
+            }
+            driver
+                .render(&frame, &previous)
+                .context("production large-cement append failed")?;
+            previous = frame;
+            metrics.frames += 1;
+        }
+    }
+    std::hint::black_box(&previous);
+    let work = driver.backend_mut().take_work();
+    metrics.payload_bytes = work.payload_bytes;
+    metrics.line_breaks = work.line_breaks;
+    Ok(metrics)
+}
+
 /// Profile the production resize-reflow workload and print a one-line summary.
 /// Intended for `pluto --profile-resize`.
 pub fn run_resize_profiler() -> Result<()> {
@@ -211,8 +284,19 @@ pub fn run_resize_profiler() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::profile_production_resize_workload;
+    use super::{profile_large_cement_append_workload, profile_production_resize_workload};
     use crate::ui::command::test_registry;
+
+    #[test]
+    fn append_profile_records_frames_and_work() {
+        let metrics = profile_large_cement_append_workload(&test_registry(), 3).unwrap();
+        assert_eq!(metrics.frames, 6);
+        assert!(
+            metrics.discontinuity_frames > 0,
+            "tall-answer turns must trigger the growth-repair shape: {metrics:?}"
+        );
+        assert!(metrics.payload_bytes > 0);
+    }
 
     #[test]
     fn resize_profile_records_preview_reflow_and_post_stream_work() {

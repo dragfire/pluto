@@ -256,4 +256,141 @@ mod regression_seeds {
             "duplicate status footer: {visible:?}"
         );
     }
+
+    /// Large-cement append through the ordinary (non-purge) path: a tall
+    /// streaming answer (~21 live rows) cements at `TurnComplete`, the live
+    /// block shrinks back to composer + status, and the new live top lands
+    /// far below the old one. The append loop's scroll-region evictions must
+    /// emit genuine cement only — previously the cleared old-live rows fell
+    /// inside the new region and blank runs of ~the old live height leaked
+    /// into native scrollback (see `driver::cement_inline_rows`).
+    ///
+    /// Asserts the leak's signature — blank *runs* and duplicated/non-cement
+    /// rows in scrollback — rather than the absence of single blank rows:
+    /// genuine cement legitimately contains blank separator lines.
+    #[test]
+    fn large_turn_complete_append_leaks_no_blank_rows_into_scrollback() {
+        let theme = Theme::dark();
+        let compiler = FrameCompiler::new(termimad::MadSkin::default(), theme);
+        let registry = crate::ui::command::test_registry();
+        let size = Size::new(80, 40);
+        let width = crate::ui::geometry::inline_content_width(size.width).unwrap();
+
+        let mut screen = Screen::new();
+        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+        let mut previous = RenderFrame::default();
+
+        let mut render = |screen: &mut Screen, previous: &RenderFrame| {
+            let layout = view::normalize_with_registry(
+                screen,
+                compiler.skin(),
+                compiler.theme(),
+                width,
+                size.height,
+                &registry,
+            );
+            let frame = compiler.compile_layout(layout, size);
+            driver.render(&frame, previous).unwrap();
+            frame
+        };
+
+        // Turn 1: stream a tall answer, then cement it at turn complete. The
+        // consolidated render is the discontinuity frame: large append, live
+        // block shrinking from ~answer height to composer + status.
+        screen.input = "unique first prompt".into();
+        screen.submit_input();
+        screen.on_text_chunk(
+            (0..24)
+                .map(|line| format!("unique answer one line {line:02}\n"))
+                .collect(),
+        );
+        previous = render(&mut screen, &previous);
+        screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
+        previous = render(&mut screen, &previous);
+
+        // Turn 2: another tall cemented turn forces further evictions, so any
+        // leaked blanks sit deep inside scrollback rather than at its tail.
+        screen.input = "unique second prompt".into();
+        screen.submit_input();
+        screen.on_text_chunk(
+            (0..24)
+                .map(|line| format!("unique answer two line {line:02}\n"))
+                .collect(),
+        );
+        previous = render(&mut screen, &previous);
+        screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
+        let _ = render(&mut screen, &previous);
+
+        let scrollback = driver
+            .backend()
+            .scrollback_lines()
+            .iter()
+            .map(|line| crate::ui::test_utils::norm(line))
+            .collect::<Vec<_>>();
+
+        // The leak's signature is a *run* of blank rows (~the old live
+        // height); genuine cement only contributes single blank separators.
+        // Every scrollback row must be genuine, in-order cement: no blank
+        // runs, no duplicates, no rows that were never cemented.
+        let blank_runs = scrollback
+            .windows(2)
+            .filter(|pair| pair[0].is_empty() && pair[1].is_empty())
+            .count();
+        assert_eq!(
+            blank_runs, 0,
+            "blank rows leaked into scrollback: {scrollback:?}"
+        );
+        let mut expected: std::collections::BTreeSet<String> = ["›uniquefirstprompt".to_string()]
+            .into_iter()
+            .chain((0..24).map(|line| format!("uniqueansweroneline{line:02}")))
+            .collect();
+        expected.insert("›uniquesecondprompt".to_string());
+        expected.extend((0..24).map(|line| format!("uniqueanswertwoline{line:02}")));
+        let mut seen = std::collections::BTreeSet::new();
+        for row in &scrollback {
+            if row.is_empty() {
+                continue;
+            }
+            assert!(
+                expected.contains(row),
+                "non-cement row in scrollback: {row:?} in {scrollback:?}"
+            );
+            assert!(
+                seen.insert(row),
+                "duplicate row in scrollback: {row:?} in {scrollback:?}"
+            );
+        }
+        // The full transcript (scrollback + visible) must carry each genuine
+        // row exactly once: no blank leaks, no premature evictions, no
+        // duplicates, and no rows clobbered by a growing live block.
+        let transcript = scrollback
+            .iter()
+            .cloned()
+            .chain(
+                driver
+                    .backend()
+                    .visible_lines()
+                    .iter()
+                    .map(|line| crate::ui::test_utils::norm(line)),
+            )
+            .collect::<Vec<_>>();
+        for (turn, prompt) in [
+            ("one", "›uniquefirstprompt"),
+            ("two", "›uniquesecondprompt"),
+        ] {
+            assert_eq!(
+                transcript.iter().filter(|row| **row == prompt).count(),
+                1,
+                "prompt lost or duplicated: {prompt:?} in {transcript:?}"
+            );
+            for line in 0..24 {
+                let expected = format!("uniqueanswer{turn}line{line:02}");
+                assert_eq!(
+                    transcript.iter().filter(|row| **row == expected).count(),
+                    1,
+                    "cement row lost or duplicated: {expected:?} in {transcript:?}"
+                );
+            }
+        }
+    }
 }
