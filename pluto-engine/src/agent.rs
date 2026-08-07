@@ -1150,7 +1150,11 @@ fn message_bytes(message: &Message) -> usize {
 /// Dropping, not summarising: a summary costs a model call on every request and
 /// can invent detail, and this must be cheap and predictable.
 ///
-/// Two invariants make the result usable rather than merely small:
+/// Three invariants make the result usable rather than merely small:
+///
+/// - The retained window's start moves in chunks, not continuously, so the
+///   prompt prefix stays byte-identical across the calls between trims and the
+///   server's prompt cache can reuse it.
 ///
 /// - The newest user message survives regardless of budget. It is the task, and
 ///   tool output must never be able to push it out.
@@ -1159,20 +1163,36 @@ fn message_bytes(message: &Message) -> usize {
 ///   start rewinds onto the assistant that issued the call rather than dropping
 ///   the result.
 fn trim_history(history: &mut Vec<Message>, budget: usize) {
-    if history.iter().map(message_bytes).sum::<usize>() <= budget {
+    let total: usize = history.iter().map(message_bytes).sum();
+    if total <= budget || history.is_empty() {
         return;
     }
 
-    let mut start = history.len();
-    let mut kept = 0usize;
-    for (index, message) in history.iter().enumerate().rev() {
-        let size = message_bytes(message);
-        if kept + size > budget {
-            break;
-        }
-        kept += size;
-        start = index;
+    // How many bytes of the *oldest* end to drop, rounded up to a whole chunk.
+    //
+    // Anchoring at the front, in steps, is what keeps the retained window's
+    // start still while messages are appended. Selecting the newest messages
+    // that fit the budget would slide that start forward on every call, and a
+    // prefix that changes every call can never be reused: the server reprocesses
+    // the entire prompt each time. On a local model that is minutes of prefill
+    // per turn, and it shows up as a cache evicting gigabytes while a single
+    // tool call is generated.
+    //
+    // With chunked drops the boundary holds until another chunk's worth of
+    // conversation has accumulated, so the prefix is stable across the calls in
+    // between and only misses once per trim.
+    let chunk = (budget / 2).max(1);
+    let target = (total - budget).div_ceil(chunk) * chunk;
+
+    let mut dropped_bytes = 0usize;
+    let mut start = 0usize;
+    while start < history.len() && dropped_bytes < target {
+        dropped_bytes += message_bytes(&history[start]);
+        start += 1;
     }
+    // Never drop the newest message; a single message larger than the budget
+    // would otherwise empty the request entirely.
+    start = start.min(history.len() - 1);
     while start > 0 && history[start].role == Role::Tool {
         start -= 1;
     }
@@ -1343,6 +1363,47 @@ mod history_tests {
                     "budget {budget}: result {id} has no matching call"
                 );
             }
+        }
+    }
+
+    /// Prompt caches key on a shared prefix. Selecting the newest messages that
+    /// fit would advance the window's start on every append, so the prefix would
+    /// differ every call and the server would reprocess the whole prompt each
+    /// time — observed as a cache evicting gigabytes while one tool call
+    /// generated. The boundary must hold still between trims.
+    #[test]
+    fn the_window_start_holds_still_while_messages_are_appended() {
+        let budget = 8 * 1024;
+        let mut history = vec![message(Role::User, "task")];
+        for index in 0..40 {
+            history.push(message(
+                Role::Assistant,
+                &format!("m{index}: {}", "x".repeat(400)),
+            ));
+        }
+
+        let mut trimmed = history.clone();
+        trim_history(&mut trimmed, budget);
+        let first_retained = trimmed[1].content.clone();
+        assert!(trimmed.len() < history.len(), "history was trimmed");
+
+        // Several more turns arrive, each the size of a real tool result —
+        // small appends would not move the boundary even under the sliding
+        // algorithm, and would make this test prove nothing. Until another
+        // chunk accumulates the window must begin at exactly the same message.
+        for step in 0..4 {
+            history.push(message(
+                Role::Assistant,
+                &format!("later{step}: {}", "y".repeat(400)),
+            ));
+            let mut trimmed = history.clone();
+            trim_history(&mut trimmed, budget);
+            assert_eq!(
+                trimmed[1].content,
+                first_retained,
+                "the window start moved after {} appended messages",
+                step + 1
+            );
         }
     }
 
