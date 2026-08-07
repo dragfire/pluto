@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::mem::discriminant;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -791,7 +792,10 @@ impl<H: HistoryStore> AgentRunner<H> {
                     0,
                     Message {
                         role: Role::System,
-                        content: this.spec.system_prompt().to_string(),
+                        content: system_message(
+                            this.spec.system_prompt(),
+                            &this.execution_context.workspace_root,
+                        ),
                         tool_call_id: None,
                         tool_calls: Vec::new(),
                     },
@@ -1088,6 +1092,24 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
     }
 }
 
+/// The agent's system prompt plus the one fact it cannot discover on its own.
+///
+/// Without the workspace root a model guesses — commonly `/home/user/...`, the
+/// most frequent working directory in training data — and burns several turns
+/// on rejected paths before shelling out to `pwd`. Tool paths may be relative,
+/// so saying so up front is cheaper than every tool call learning it the hard
+/// way.
+fn system_message(system_prompt: &str, workspace_root: &Path) -> String {
+    format!(
+        "{system_prompt}\n\n\
+         Workspace root: {}\n\
+         All tool paths are resolved against this root. Prefer paths relative \
+         to it; absolute paths must lie inside it, and anything outside is \
+         rejected.",
+        workspace_root.display()
+    )
+}
+
 async fn save_assistant_turn<H: HistoryStore + ?Sized>(
     history_store: &H,
     session_id: &str,
@@ -1108,4 +1130,21 @@ async fn save_assistant_turn<H: HistoryStore + ?Sized>(
             },
         )
         .await
+}
+
+#[cfg(test)]
+mod system_message_tests {
+    use super::system_message;
+    use std::path::Path;
+
+    /// The workspace root is the one fact the model cannot derive, and the
+    /// omission is expensive: a local run guessed `/home/user/...`, had three
+    /// tool calls rejected, and recovered only by shelling out to `pwd`.
+    #[test]
+    fn the_system_message_states_the_workspace_root_and_that_paths_may_be_relative() {
+        let message = system_message("You are an expert.", Path::new("/w/project"));
+        assert!(message.starts_with("You are an expert."), "{message}");
+        assert!(message.contains("/w/project"), "{message}");
+        assert!(message.contains("relative"), "{message}");
+    }
 }

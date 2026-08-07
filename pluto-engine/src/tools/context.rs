@@ -105,10 +105,16 @@ impl ExecutionContext {
 
     pub fn resolve_existing(&self, raw: &str) -> Result<PathBuf> {
         let candidate = self.candidate(raw)?;
+        // Names the root on failure. A caller that guessed the wrong absolute
+        // path gets the right one here and recovers on its next call, rather
+        // than learning it from a shell.
         let canonical = std::fs::canonicalize(&candidate).map_err(|error| {
             anyhow::anyhow!(
-                "Unable to resolve existing path '{}': {error}",
-                candidate.display()
+                "Unable to resolve existing path '{}': {error}. Paths resolve \
+                 against the workspace root '{}'; a relative path is taken from \
+                 there.",
+                candidate.display(),
+                self.workspace_root.display()
             )
         })?;
         self.ensure_in_workspace(raw, &canonical)?;
@@ -198,6 +204,23 @@ mod tests {
 
         let resolved = ctx.resolve_sandboxed(file_path.to_str().unwrap()).unwrap();
         assert_eq!(resolved, fs::canonicalize(file_path).unwrap());
+    }
+
+    /// A caller that guessed the wrong root learns the right one from the
+    /// error itself. Without this the model burns turns on rejected paths and
+    /// then shells out to `pwd`.
+    #[test]
+    fn unresolvable_paths_report_the_workspace_root() {
+        let (dir, ctx) = setup_sandbox();
+        let error = ctx
+            .resolve_existing("/home/user/pluto-engine")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("/home/user/pluto-engine"), "{error}");
+        assert!(
+            error.contains(&fs::canonicalize(dir.path()).unwrap().display().to_string()),
+            "{error}"
+        );
     }
 
     #[test]

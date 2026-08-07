@@ -25,6 +25,7 @@ impl Named for EditFileTool {
 
 #[derive(Deserialize, JsonSchema)]
 struct EditFileArgs {
+    /// Path to edit. Absolute, or relative to the workspace root.
     absolute_path: String,
     old_text: String,
     new_text: String,

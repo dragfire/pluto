@@ -128,11 +128,17 @@ pub(crate) fn call_label(name: &str, args: &str) -> String {
 fn call_target(name: &str, args: &str) -> String {
     #[derive(Deserialize)]
     struct Identifying {
-        #[serde(alias = "pattern")]
+        #[serde(alias = "pattern", alias = "command")]
         absolute_path: String,
         glob: Option<String>,
     }
-    const STRUCTURED: [&str; 4] = ["read_file", "write_file", "edit_file", "search_files"];
+    const STRUCTURED: [&str; 5] = [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "search_files",
+        "bash",
+    ];
     if !STRUCTURED.contains(&name) {
         return args.to_owned();
     }
@@ -254,6 +260,13 @@ mod tests {
             call_label("read_file", r#"{"absolute_path":"/w/a.rs","start_line":2}"#),
             "read_file(/w/a.rs)"
         );
+        // Bash args are JSON on the wire; the command alone is what identifies
+        // the call, not `{"command":"…"}`.
+        assert_eq!(
+            call_label("bash", r#"{"command":"cargo test --workspace"}"#),
+            "bash(cargo test --workspace)"
+        );
+        // A bare string (older transcripts, hand-built calls) still shows.
         assert_eq!(call_label("bash", "cargo test"), "bash(cargo test)");
         // A search shows what it looked for, and where when it was scoped.
         assert_eq!(

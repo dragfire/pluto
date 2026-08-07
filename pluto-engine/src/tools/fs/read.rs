@@ -19,6 +19,8 @@ use crate::tools::{ExecutionContext, Tool};
 
 #[derive(Deserialize, JsonSchema)]
 struct ReadFileArgs {
+    /// Path to read. Absolute, or relative to the workspace root — relative is
+    /// usually what you want, since the root is given in the system prompt.
     absolute_path: String,
     /// First line to return, one-based and inclusive. Omit to start at line 1.
     start_line: Option<usize>,

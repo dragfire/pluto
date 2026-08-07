@@ -32,7 +32,8 @@ struct SearchFilesArgs {
     /// Glob restricting which files are searched, e.g. `**/*.rs`. Omit to
     /// search every text file that is not git-ignored.
     glob: Option<String>,
-    /// Directory to search under. Defaults to the workspace root.
+    /// Directory to search under, absolute or relative to the workspace root.
+    /// Defaults to the workspace root itself.
     path: Option<String>,
     /// Match without regard to case.
     #[serde(default)]

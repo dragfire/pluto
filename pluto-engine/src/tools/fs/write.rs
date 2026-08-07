@@ -26,6 +26,7 @@ enum WriteMode {
 
 #[derive(Deserialize, JsonSchema)]
 struct WriteFileArgs {
+    /// Path to write. Absolute, or relative to the workspace root.
     absolute_path: String,
     content: String,
     #[serde(default)]
