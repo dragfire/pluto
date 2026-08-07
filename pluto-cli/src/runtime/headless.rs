@@ -189,6 +189,9 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
             "search_files".to_string(),
             "bash".to_string(),
         ],
+        // Only tool selection is taken from here; this path's limits come from
+        // the `[runtime]` section below.
+        ..ToolsConfig::default()
     });
     let policy = ExecutionPolicy::new(
         Duration::from_secs(runtime.command_timeout_secs),

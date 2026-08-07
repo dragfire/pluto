@@ -98,12 +98,38 @@ pub trait LlmProvider: Named + Send + Sync {
 
 pub type LlmProviderRegistry = Registry<dyn LlmProvider>;
 
+/// Environment variables holding provider credentials.
+///
+/// Named once and used both to read the key and to hide it, so a provider
+/// cannot start reading a secret without that secret also becoming something
+/// tools are denied.
+const OPENROUTER_KEY_ENV: &str = "OPENROUTER_API_KEY";
+const GOOGLE_KEY_ENV: &str = "GEMINI_API_KEY";
+const LMSTUDIO_KEY_ENV: &str = "DUMMY_KEY";
+
+/// The credential variables the configured providers read.
+///
+/// Tools run with these removed from their environment, so a shell command
+/// cannot echo back the key this process authenticates with.
+pub fn credential_environment(config: &ProvidersConfig) -> Vec<String> {
+    let configured = [
+        (config.openrouter.is_some(), OPENROUTER_KEY_ENV),
+        (config.google.is_some(), GOOGLE_KEY_ENV),
+        (config.lmstudio.is_some(), LMSTUDIO_KEY_ENV),
+    ];
+    configured
+        .into_iter()
+        .filter(|(present, _)| *present)
+        .map(|(_, name)| name.to_string())
+        .collect()
+}
+
 pub async fn build_registry(config: &ProvidersConfig) -> Result<LlmProviderRegistry> {
     let mut registry: LlmProviderRegistry = Registry::new();
     let client = reqwest::Client::new();
 
     if let Some(or_cfg) = &config.openrouter {
-        let api_key = std::env::var("OPENROUTER_API_KEY").context("Missing OPENROUTER_API_KEY")?;
+        let api_key = std::env::var(OPENROUTER_KEY_ENV).context("Missing OPENROUTER_API_KEY")?;
         let model = or_cfg.model.clone();
         registry.add(Arc::new(openrouter::new_openrouter(
             client.clone(),
@@ -114,7 +140,7 @@ pub async fn build_registry(config: &ProvidersConfig) -> Result<LlmProviderRegis
     }
 
     if let Some(g_cfg) = &config.google {
-        let api_key = std::env::var("GEMINI_API_KEY").context("Missing GEMINI_API_KEY")?;
+        let api_key = std::env::var(GOOGLE_KEY_ENV).context("Missing GEMINI_API_KEY")?;
         registry.add(Arc::new(google::GoogleProvider {
             client: client.clone(),
             model: g_cfg.model.clone(),
@@ -124,7 +150,7 @@ pub async fn build_registry(config: &ProvidersConfig) -> Result<LlmProviderRegis
 
     if let Some(lm_cfg) = &config.lmstudio {
         // Fallback to "lm-studio" if the env var isn't perfectly set
-        let api_key = std::env::var("DUMMY_KEY").unwrap_or_else(|_| "lm-studio".to_string());
+        let api_key = std::env::var(LMSTUDIO_KEY_ENV).unwrap_or_else(|_| "lm-studio".to_string());
 
         let mut base_url = lm_cfg
             .base_url

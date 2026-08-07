@@ -107,6 +107,7 @@ mod tests {
                 "bash".into(),
                 "list_dir".into(),
             ],
+            ..ToolsConfig::default()
         });
         let names: Vec<_> = registry
             .schemas()

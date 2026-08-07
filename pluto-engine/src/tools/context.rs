@@ -74,7 +74,14 @@ pub struct ExecutionContext {
 }
 
 impl ExecutionContext {
-    pub fn new(workspace_root: PathBuf) -> Self {
+    /// A context under `ExecutionPolicy::default()`, whose limits are sized
+    /// for tests: a 4 KiB output budget truncates ordinary source files
+    /// mid-read, and an empty exclusion list leaves provider credentials
+    /// readable by `bash`. Named for its audience so production paths reach
+    /// for [`Self::with_policy`] and a configured policy instead — the
+    /// interactive TUI once took these defaults by calling a plausible-looking
+    /// `new`, and paginated every read for it.
+    pub fn with_test_policy(workspace_root: PathBuf) -> Self {
         Self::with_policy(workspace_root, ExecutionPolicy::default())
     }
 
@@ -169,7 +176,7 @@ mod tests {
 
     fn setup_sandbox() -> (TempDir, ExecutionContext) {
         let temp_dir = TempDir::new().unwrap();
-        let ctx = ExecutionContext::new(temp_dir.path().to_path_buf());
+        let ctx = ExecutionContext::with_test_policy(temp_dir.path().to_path_buf());
         (temp_dir, ctx)
     }
 

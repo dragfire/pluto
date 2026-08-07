@@ -672,7 +672,7 @@ mod run_loop_integration {
             store,
             providers,
             tool_reg,
-            ExecutionContext::new(std::env::current_dir().unwrap()),
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
             event_tx,
             input_tx.clone(),
             spec,
@@ -940,7 +940,7 @@ tools = "maybe"
             store,
             providers,
             tools,
-            ExecutionContext::new(std::env::current_dir().unwrap()),
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
             event_tx,
             input_tx.clone(),
             Arc::new(AgentSpec {
@@ -1128,7 +1128,7 @@ tools = "maybe"
             Arc::clone(&store),
             providers,
             Registry::new(),
-            ExecutionContext::new(std::env::current_dir().unwrap()),
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
             event_tx,
             input_tx.clone(),
             Arc::new(AgentSpec {
@@ -1180,7 +1180,7 @@ tools = "maybe"
             Arc::clone(&store),
             providers,
             Registry::new(),
-            ExecutionContext::new(std::env::current_dir().unwrap()),
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
             event_tx,
             input_tx,
             Arc::new(AgentSpec {

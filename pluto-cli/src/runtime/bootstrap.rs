@@ -1,6 +1,7 @@
 use std::env;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use dotenvy::dotenv;
@@ -12,7 +13,7 @@ use pluto_engine::agent::{Agent, resolve_agent};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::providers;
 use pluto_engine::store::SqliteStore;
-use pluto_engine::tools::{self, ExecutionContext};
+use pluto_engine::tools::{self, ExecutionContext, ExecutionPolicy};
 
 use super::event_loop::{RunAppArgs, run_app};
 use super::session;
@@ -62,11 +63,21 @@ pub async fn run() -> Result<()> {
         &config.agent.active_provider,
         &config.agents,
     )?);
+    // Built from config rather than taken from `ExecutionPolicy::default()`,
+    // whose 4 KiB output budget is sized for tests and truncated ordinary
+    // source files mid-read, and whose empty exclusion list left the provider
+    // credential readable by every `bash` command.
+    let policy = ExecutionPolicy::new(
+        Duration::from_secs(config.tools.command_timeout_secs),
+        config.tools.max_output_bytes,
+        providers::credential_environment(&config.providers),
+    )?
+    .with_max_file_bytes(config.tools.max_file_bytes)?;
     let runtime_session = session::assemble(
         Arc::clone(&db),
         llm_providers,
         tools,
-        ExecutionContext::new(env::current_dir()?),
+        ExecutionContext::with_policy(env::current_dir()?, policy),
         spec,
     );
 
