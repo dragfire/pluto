@@ -236,6 +236,10 @@ pub struct PaletteState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Screen {
     pub live: LiveContent,
+    /// Prompt tokens of the most recent call — how full the model's context
+    /// window currently is. Distinct from `input_tokens`, which totals the
+    /// session's spend.
+    pub context_tokens: u32,
     /// Tool calls dispatched and not yet resolved, in dispatch order. Part of
     /// the live region — a running tool cannot be cemented, since cement is
     /// written to terminal scrollback once and never revised.
@@ -275,6 +279,7 @@ impl Screen {
     pub fn new() -> Self {
         Self {
             live: LiveContent::Empty,
+            context_tokens: 0,
             running: Vec::new(),
             cemented: Vec::new(),
             input: String::new(),
@@ -787,6 +792,13 @@ impl Screen {
     }
 
     pub fn on_usage(&mut self, input_tokens: u32, output_tokens: u32) {
+        // A provider reports the prompt size of *this* call, which already
+        // contains the whole conversation so far. Summing those double-counts
+        // every earlier turn, so the running totals answer "what has this
+        // session cost" while the latest value alone answers "how full is the
+        // window" — the meter was showing the sum and reached 111% of a limit
+        // that occupancy cannot exceed.
+        self.context_tokens = input_tokens;
         self.input_tokens = self.input_tokens.saturating_add(input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(output_tokens);
     }

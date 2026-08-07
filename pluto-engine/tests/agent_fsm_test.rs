@@ -191,6 +191,7 @@ fn resolves_built_in_and_custom_agents() {
         system_prompt: "review".to_string(),
         tools: ToolFilter::None,
         max_turns: 4,
+        max_history_bytes: pluto_engine::agent::DEFAULT_MAX_HISTORY_BYTES,
     };
     assert_eq!(
         resolve_agent(
@@ -213,6 +214,7 @@ fn rejects_reserved_or_duplicate_custom_agent_names() {
         system_prompt: "test".to_string(),
         tools: ToolFilter::All,
         max_turns: 4,
+        max_history_bytes: pluto_engine::agent::DEFAULT_MAX_HISTORY_BYTES,
     };
     assert!(resolve_agent("build", "provider", &[reserved]).is_err());
 
@@ -222,6 +224,7 @@ fn rejects_reserved_or_duplicate_custom_agent_names() {
         system_prompt: "test".to_string(),
         tools: ToolFilter::All,
         max_turns: 4,
+        max_history_bytes: pluto_engine::agent::DEFAULT_MAX_HISTORY_BYTES,
     };
     assert!(resolve_agent("review", "provider", &[custom.clone(), custom]).is_err());
 }
@@ -667,6 +670,7 @@ mod run_loop_integration {
             system_prompt: "You are a test agent.".to_string(),
             tools: ToolFilter::All,
             max_turns: 80,
+            max_history_bytes: pluto_engine::agent::DEFAULT_MAX_HISTORY_BYTES,
         });
         let runner = Arc::new(AgentRunner::new(
             store,
@@ -949,6 +953,7 @@ tools = "maybe"
                 system_prompt: "test".to_string(),
                 tools: ToolFilter::All,
                 max_turns: 2,
+                max_history_bytes: pluto_engine::agent::DEFAULT_MAX_HISTORY_BYTES,
             }),
         ));
         let loop_runner = Arc::clone(&runner);
@@ -1137,6 +1142,7 @@ tools = "maybe"
                 system_prompt: "test".to_string(),
                 tools: ToolFilter::None,
                 max_turns: 2,
+                max_history_bytes: pluto_engine::agent::DEFAULT_MAX_HISTORY_BYTES,
             }),
         ));
         let loop_runner = Arc::clone(&runner);
@@ -1189,6 +1195,7 @@ tools = "maybe"
                 system_prompt: "test".to_string(),
                 tools: ToolFilter::None,
                 max_turns: 2,
+                max_history_bytes: pluto_engine::agent::DEFAULT_MAX_HISTORY_BYTES,
             }),
         ));
         let loop_runner = Arc::clone(&runner);

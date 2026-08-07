@@ -7,7 +7,7 @@ pub use sqlite::SqliteStore;
 use crate::agent::AgentState;
 use crate::providers::ToolCall;
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, sqlx::Type)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(type_name = "TEXT", rename_all = "lowercase")]
 pub enum Role {
     #[default]

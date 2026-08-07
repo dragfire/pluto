@@ -205,6 +205,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         system_prompt: "You are an expert software engineer operating non-interactively. Complete the requested task in the workspace, verify your work, and use tools as needed.".to_string(),
         tools: ToolFilter::All,
         max_turns: runtime.max_turns,
+        max_history_bytes: pluto_engine::agent::DEFAULT_MAX_HISTORY_BYTES,
     });
     let runtime_session = session::assemble(
         store,

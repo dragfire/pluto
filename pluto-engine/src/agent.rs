@@ -126,6 +126,13 @@ pub trait Agent: Send + Sync {
 
     /// Maximum LLM turns before the agent is forced into `Faulted`.
     fn max_turns(&self) -> usize;
+
+    /// Approximate ceiling on conversation bytes per request. Defaulted so an
+    /// agent that predates history trimming still gets a bounded prompt rather
+    /// than one that grows until the provider silently truncates the task.
+    fn max_history_bytes(&self) -> usize {
+        DEFAULT_MAX_HISTORY_BYTES
+    }
 }
 
 /// Reserved agent names — users cannot define agents with these names in TOML.
@@ -151,6 +158,14 @@ pub struct AgentSpec {
     pub tools: ToolFilter,
     #[serde(default = "default_max_turns")]
     pub max_turns: usize,
+    /// Set this to match the serving model's context window; the default suits
+    /// roughly a 32k-token model.
+    #[serde(default = "default_max_history_bytes")]
+    pub max_history_bytes: usize,
+}
+
+fn default_max_history_bytes() -> usize {
+    DEFAULT_MAX_HISTORY_BYTES
 }
 
 fn default_max_turns() -> usize {
@@ -177,6 +192,10 @@ impl Agent for AgentSpec {
     fn max_turns(&self) -> usize {
         self.max_turns
     }
+
+    fn max_history_bytes(&self) -> usize {
+        self.max_history_bytes
+    }
 }
 
 impl AgentSpec {
@@ -188,6 +207,7 @@ impl AgentSpec {
             system_prompt: "You are an expert software engineer. Inspect the workspace, use the available tools when needed, and make precise, production-grade changes.".to_string(),
             tools: ToolFilter::All,
             max_turns: default_max_turns(),
+            max_history_bytes: default_max_history_bytes(),
         }
     }
 
@@ -199,6 +219,7 @@ impl AgentSpec {
             system_prompt: "You are a software architecture planner. Analyze the request and produce a concrete implementation plan without modifying the workspace.".to_string(),
             tools: ToolFilter::None,
             max_turns: default_max_turns(),
+            max_history_bytes: default_max_history_bytes(),
         }
     }
 }
@@ -788,6 +809,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                     .get(this.spec.provider_id())
                     .with_context(|| format!("unknown provider: {}", this.spec.provider_id()))?;
                 let mut history = this.history_store.load_history(&session_id).await?;
+                trim_history(&mut history, this.spec.max_history_bytes());
                 history.insert(
                     0,
                     Message {
@@ -1092,6 +1114,90 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
     }
 }
 
+/// Approximate ceiling on conversation bytes sent per call, before the system
+/// message. Bytes rather than tokens because tokenizing on every request needs
+/// the model's own vocabulary; code runs roughly three to four bytes per token,
+/// so this is on the order of 32–40k tokens.
+///
+/// Tune it to the model actually serving the session: a local model loaded with
+/// a 32k window silently discards whatever does not fit, and what it discards
+/// is the oldest messages — the task.
+pub const DEFAULT_MAX_HISTORY_BYTES: usize = 128 * 1024;
+
+/// Bytes a message contributes to the request.
+fn message_bytes(message: &Message) -> usize {
+    const FRAMING: usize = 32; // role, delimiters, JSON punctuation
+    message.content.len()
+        + message.tool_call_id.as_ref().map_or(0, String::len)
+        + message
+            .tool_calls
+            .iter()
+            .map(|call| call.name.len() + call.args.len() + call.id.as_str().len())
+            .sum::<usize>()
+        + FRAMING
+}
+
+/// Trim `history` to the newest messages fitting `budget`, keeping the exchange
+/// well-formed and the task intact.
+///
+/// History was previously sent whole and unbounded, so a long exploration grew
+/// the request until it exceeded the model's real window. What a provider drops
+/// at that point is the *oldest* messages — the system prompt and the task —
+/// leaving a model surrounded by tool output with no idea what it was asked
+/// for. One local run confabulated an entirely different task from the source
+/// still in view.
+///
+/// Dropping, not summarising: a summary costs a model call on every request and
+/// can invent detail, and this must be cheap and predictable.
+///
+/// Two invariants make the result usable rather than merely small:
+///
+/// - The newest user message survives regardless of budget. It is the task, and
+///   tool output must never be able to push it out.
+/// - The window may not begin with a tool result, whose `tool_call_id` would
+///   reference an assistant message that is gone — providers reject that. The
+///   start rewinds onto the assistant that issued the call rather than dropping
+///   the result.
+fn trim_history(history: &mut Vec<Message>, budget: usize) {
+    if history.iter().map(message_bytes).sum::<usize>() <= budget {
+        return;
+    }
+
+    let mut start = history.len();
+    let mut kept = 0usize;
+    for (index, message) in history.iter().enumerate().rev() {
+        let size = message_bytes(message);
+        if kept + size > budget {
+            break;
+        }
+        kept += size;
+        start = index;
+    }
+    while start > 0 && history[start].role == Role::Tool {
+        start -= 1;
+    }
+    if start == 0 {
+        return;
+    }
+
+    let task = history
+        .iter()
+        .rposition(|message| message.role == Role::User)
+        .filter(|task| *task < start)
+        .map(|task| history[task].clone());
+    let dropped = start;
+    history.drain(..start);
+    if let Some(task) = task {
+        history.insert(0, task);
+    }
+    tracing::debug!(
+        dropped,
+        remaining = history.len(),
+        budget,
+        "trimmed conversation history to fit the request budget"
+    );
+}
+
 /// The agent's system prompt plus the one fact it cannot discover on its own.
 ///
 /// Without the workspace root a model guesses — commonly `/home/user/...`, the
@@ -1146,5 +1252,105 @@ mod system_message_tests {
         assert!(message.starts_with("You are an expert."), "{message}");
         assert!(message.contains("/w/project"), "{message}");
         assert!(message.contains("relative"), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::{DEFAULT_MAX_HISTORY_BYTES, message_bytes, trim_history};
+    use crate::providers::{ToolCall, ToolCallId};
+    use crate::store::{Message, Role};
+
+    fn message(role: Role, content: &str) -> Message {
+        Message {
+            role,
+            content: content.to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    fn call(id: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_call_id: None,
+            tool_calls: vec![ToolCall {
+                id: ToolCallId::new(id.to_string()),
+                name: "read_file".to_string(),
+                args: "{}".to_string(),
+            }],
+        }
+    }
+
+    fn result(id: &str, output: &str) -> Message {
+        Message {
+            role: Role::Tool,
+            content: output.to_string(),
+            tool_call_id: Some(id.to_string()),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_history_within_budget_is_untouched() {
+        let mut history = vec![message(Role::User, "task"), message(Role::Assistant, "ok")];
+        let before = history.clone();
+        trim_history(&mut history, DEFAULT_MAX_HISTORY_BYTES);
+        assert_eq!(history.len(), before.len());
+    }
+
+    /// The failure this exists to prevent: tool output accumulating until the
+    /// request exceeds the model's window, at which point the provider drops
+    /// the oldest messages — the task — and the model invents a new one.
+    #[test]
+    fn the_task_survives_unbounded_tool_output() {
+        let mut history = vec![message(Role::User, "add an outline tool")];
+        for index in 0..40 {
+            history.push(call(&format!("c{index}")));
+            history.push(result(&format!("c{index}"), &"x".repeat(4096)));
+        }
+        trim_history(&mut history, 32 * 1024);
+
+        assert_eq!(history[0].role, Role::User);
+        assert_eq!(history[0].content, "add an outline tool");
+        assert!(history.len() < 81, "history was actually trimmed");
+        // The newest exchange is kept, so the model sees what it just did.
+        assert_eq!(history.last().unwrap().role, Role::Tool);
+    }
+
+    /// A window starting on a tool result orphans it: its `tool_call_id` names
+    /// an assistant message that is no longer present, and providers reject it.
+    #[test]
+    fn a_window_never_begins_with_an_orphaned_tool_result() {
+        for budget in [600usize, 1200, 2400, 5000] {
+            let mut history = vec![message(Role::User, "task")];
+            for index in 0..12 {
+                history.push(call(&format!("c{index}")));
+                history.push(result(&format!("c{index}"), &"y".repeat(200)));
+            }
+            trim_history(&mut history, budget);
+
+            let issued: Vec<&str> = history
+                .iter()
+                .flat_map(|message| message.tool_calls.iter())
+                .map(|call| call.id.as_str())
+                .collect();
+            for message in history.iter().filter(|m| m.role == Role::Tool) {
+                let id = message.tool_call_id.as_deref().unwrap();
+                assert!(
+                    issued.contains(&id),
+                    "budget {budget}: result {id} has no matching call"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn message_bytes_counts_tool_call_payloads() {
+        // A call's arguments are sent too, so they cannot be free.
+        let mut heavy = call("c0");
+        heavy.tool_calls[0].args = "z".repeat(1000);
+        assert!(message_bytes(&heavy) > 1000);
     }
 }

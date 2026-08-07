@@ -14,7 +14,7 @@ impl View for StatusView {
             "[{}] {}  ctx {}/{}  in {}  out {}",
             ctx.screen.mode.label(),
             ctx.screen.layout.label(),
-            ctx.screen.input_tokens,
+            ctx.screen.context_tokens,
             ctx.screen.context_limit,
             ctx.screen.input_tokens,
             ctx.screen.output_tokens,
