@@ -153,6 +153,55 @@ pub(crate) struct CementedItem {
     pub(crate) content: LiveContent,
 }
 
+/// Byte offset of the last point in `markdown` that can be cut without
+/// changing how either side renders, or `None` when there is no such point.
+///
+/// Only a blank line qualifies, and only when it is outside a fenced code block
+/// and the content resuming after it does not open a list. A blank line inside
+/// a fence is ordinary code; a blank line before a list item may be separating
+/// the items of one loose list, and cutting there restarts its numbering.
+///
+/// A trailing blank line is never a boundary: the stream has not yet shown what
+/// follows it, and that could be the header of a table whose body would then
+/// land on the other side of the cut.
+fn paragraph_boundary(markdown: &str) -> Option<usize> {
+    let mut fenced = false;
+    let mut boundary = None;
+    let mut candidate = None;
+    let mut offset = 0usize;
+    for line in markdown.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            candidate = None;
+        } else if trimmed.is_empty() {
+            if !fenced {
+                // Later blank lines supersede earlier ones: cut as late as
+                // possible so the live tail stays small.
+                candidate = Some(offset + line.len());
+            }
+        } else if let Some(at) = candidate.take() {
+            // The first content after a blank line is what decides whether that
+            // blank line was safe to cut at.
+            if !opens_list_item(trimmed) {
+                boundary = Some(at);
+            }
+        }
+        offset += line.len();
+    }
+    boundary
+}
+
+/// Whether `line` opens a bulleted or numbered list item.
+fn opens_list_item(line: &str) -> bool {
+    if ["- ", "* ", "+ "].iter().any(|dash| line.starts_with(dash)) {
+        return true;
+    }
+    line.split_once(". ").is_some_and(|(ordinal, _)| {
+        !ordinal.is_empty() && ordinal.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
 /// A dispatched tool call that has not resolved yet.
 ///
 /// Keyed by the engine's call id, because `spawn_tool_task` runs calls
@@ -820,6 +869,40 @@ impl Screen {
         }
     }
 
+    /// Cement only as much of the live region as stands alone, keeping the rest
+    /// live. This is the overflow transition, and the only cement that happens
+    /// while content is still arriving — every other caller cements at a
+    /// natural end, where the whole block is already complete.
+    ///
+    /// Markdown is the case that matters. Cement is appended to terminal
+    /// scrollback and never revised, so cementing a prefix that ends mid-table,
+    /// mid-fence, or mid-word leaves two halves that termimad renders as
+    /// separate documents: the table grows a second header, a numbered list
+    /// restarts, an unclosed fence swallows what follows. Splitting only at a
+    /// paragraph boundary keeps each cemented piece a valid document.
+    ///
+    /// When nothing can be split off safely this cements nothing and the
+    /// viewport clips the live region instead — a briefly oversized tail is
+    /// recoverable on the next frame, corrupted scrollback is not.
+    pub(crate) fn cement_live_prefix(&mut self) {
+        let split = match &self.live {
+            LiveContent::Markdown(markdown) => paragraph_boundary(markdown),
+            _ => {
+                self.cement_live();
+                return;
+            }
+        };
+        let Some(at) = split else {
+            return;
+        };
+        let LiveContent::Markdown(markdown) = &mut self.live else {
+            unreachable!("only the markdown arm reaches here");
+        };
+        let rest = markdown.split_off(at);
+        let settled = std::mem::replace(markdown, rest);
+        self.cement(LiveContent::Markdown(settled));
+    }
+
     fn cement(&mut self, content: LiveContent) {
         self.cemented.push(CementedItem {
             id: self.next_cement_id,
@@ -831,7 +914,9 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
-    use super::{CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout};
+    use super::{
+        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout, paragraph_boundary,
+    };
     use pluto_engine::agent::{AgentEvent, ToolStatus};
 
     #[test]
@@ -912,6 +997,80 @@ mod tests {
             }
         );
         assert!(screen.is_busy());
+    }
+
+    /// Cement is appended to scrollback and never revised, so the overflow
+    /// transition may only cut streamed markdown where both halves still render
+    /// as they did. Regression: cutting at the byte the stream happened to
+    /// reach severed words mid-token and split tables and lists, which termimad
+    /// then re-rendered with duplicated headers and restarted numbering.
+    #[test]
+    fn markdown_only_cements_at_a_paragraph_boundary() {
+        // The cut lands where the following content begins, so each side is a
+        // whole document; `find` states that rather than a hand-counted offset.
+        let at = |text: &str, resumes: &str| {
+            assert_eq!(
+                paragraph_boundary(text),
+                Some(text.find(resumes).unwrap()),
+                "{text:?} should cut where {resumes:?} begins"
+            );
+        };
+        // A blank line between two paragraphs is a boundary.
+        at("one\n\ntwo\n", "two");
+        // The last such boundary wins, keeping the live tail short.
+        at("a\n\nb\n\nc\n", "c\n");
+        // Nothing safe to cut: no blank line at all, or only a trailing one
+        // whose following content the stream has not produced yet.
+        assert_eq!(paragraph_boundary("still streaming"), None);
+        assert_eq!(paragraph_boundary("done\n\n"), None);
+
+        // A blank line inside a fence is code, not a boundary.
+        assert_eq!(
+            paragraph_boundary("```rust\nlet a = 1;\n\nlet b = 2;\n"),
+            None
+        );
+        // Once the fence closes, the blank line after it is a boundary.
+        at("```rust\nlet a = 1;\n\nlet b = 2;\n```\n\nafter\n", "after");
+
+        // A table has no interior blank line, so it is never cut apart.
+        let table = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+        assert_eq!(paragraph_boundary(table), None);
+
+        // A blank line before a list item may be separating one loose list.
+        assert_eq!(paragraph_boundary("intro\n\n1. first\n\n2. second\n"), None);
+        assert_eq!(paragraph_boundary("intro\n\n- first\n\n- second\n"), None);
+        // A decimal in prose is not a list item.
+        at("intro\n\ne.g. a value\n", "e.g.");
+    }
+
+    #[test]
+    fn overflow_cements_the_settled_prefix_and_keeps_the_rest_live() {
+        let mut screen = Screen::new();
+        screen.on_text_chunk("settled paragraph\n\n| a | b |\n|---|---|\n| 1 |".to_string());
+        screen.cement_live_prefix();
+
+        // The complete paragraph cements; the half-built table stays live.
+        match &screen.cemented[..] {
+            [item] => assert_eq!(
+                item.content,
+                LiveContent::Markdown("settled paragraph\n\n".to_string())
+            ),
+            other => panic!("expected one cemented block, got {other:?}"),
+        }
+        assert_eq!(
+            screen.live,
+            LiveContent::Markdown("| a | b |\n|---|---|\n| 1 |".to_string())
+        );
+
+        // With nothing safe to cut, cementing is declined rather than forced —
+        // the viewport clips instead of corrupting scrollback.
+        let before = screen.cemented.len();
+        screen.cement_live_prefix();
+        assert_eq!(screen.cemented.len(), before);
+        assert_eq!(
+            screen.live,
+            LiveContent::Markdown("| a | b |\n|---|---|\n| 1 |".to_string())
+        );
     }
 
     /// Tool calls run concurrently in the engine, so results arrive interleaved

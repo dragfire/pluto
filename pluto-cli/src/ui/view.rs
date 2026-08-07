@@ -274,7 +274,7 @@ pub fn normalize_with_registry(
 ) -> Frame {
     let mut next = layout_with_registry(screen, width, term_height, skin, theme, registry);
     if next.cement_live {
-        screen.cement_live();
+        screen.cement_live_prefix();
         next = layout_with_registry(screen, width, term_height, skin, theme, registry);
     }
     next
@@ -290,7 +290,7 @@ pub fn normalize_live_with_registry(
 ) -> Frame {
     let mut next = layout_live_with_registry(screen, width, term_height, skin, theme, registry);
     if next.cement_live {
-        screen.cement_live();
+        screen.cement_live_prefix();
         next = layout_live_with_registry(screen, width, term_height, skin, theme, registry);
     }
     next
