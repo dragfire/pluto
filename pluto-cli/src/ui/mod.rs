@@ -13,6 +13,7 @@ pub mod state;
 pub mod term;
 #[cfg(test)]
 pub mod test_utils;
+pub mod toolview;
 pub mod view;
 pub mod widget;
 

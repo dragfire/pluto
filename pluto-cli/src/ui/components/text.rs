@@ -121,12 +121,5 @@ pub(crate) fn split_at_width(text: &str, width: usize) -> (String, String) {
     (prefix, suffix)
 }
 
-/// The first `n` source lines of `text` (newline-split). Used to truncate tool
-/// output on source lines BEFORE wrapping, so a single wrapped body line never
-/// silently pushes past the budget.
-pub(crate) fn take_lines(text: &str, n: usize) -> String {
-    text.split('\n').take(n).collect::<Vec<_>>().join("\n")
-}
-
 /// Strip ANSI SGR/CSI sequences from `text`, leaving plain display text.
 pub use crate::ui::render::strip_ansi;

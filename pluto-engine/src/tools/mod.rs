@@ -1,5 +1,6 @@
 pub mod bash;
 pub mod context;
+pub mod diff;
 pub mod fs;
 
 use std::sync::Arc;

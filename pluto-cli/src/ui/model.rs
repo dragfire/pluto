@@ -38,6 +38,20 @@ pub enum LiveContent {
     Echo(String),
 }
 
+impl LiveContent {
+    /// Whether this is a completed tool whose body exceeds its render budget,
+    /// and so carries a `#n` ordinal and an expand hint. The single definition
+    /// used by `/expand` selection, ordinal numbering, and the renderer.
+    pub(crate) fn is_truncated_tool(&self) -> bool {
+        match self {
+            LiveContent::ToolComplete { name, output, .. } => {
+                crate::ui::toolview::is_truncated(name, output)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Agent operating mode, surfaced in the status line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -129,11 +143,13 @@ impl UiLayout {
 /// Default context window (tokens) used when no configured limit is supplied.
 pub const DEFAULT_CONTEXT_LIMIT: u32 = 200_000;
 
-/// Maximum number of tool output lines rendered for a `ToolComplete` item.
-/// Longer bodies are truncated at render time (see `view::render_tool`); the
-/// full output is reachable via `/expand` / `ctrl+o`, which cements a new
-/// `ToolExpanded` item. Single source of truth: `view` imports this.
-pub const MAX_TOOL_BODY_LINES: usize = 3;
+/// Body-line budgets for a `ToolComplete` item, and the truncation predicate
+/// derived from them. Longer bodies are truncated at render time (see
+/// `components::transcript::render_tool`); the full output is reachable via
+/// `/expand` / `ctrl+o`, which cements a new `ToolExpanded` item. Defined in
+/// `toolview`, which owns how a result is laid out, and re-exported here for
+/// the existing import sites.
+pub use crate::ui::toolview::{MAX_DIFF_BODY_LINES, MAX_TOOL_BODY_LINES};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CementedItem {
@@ -748,19 +764,13 @@ impl Screen {
     }
 
     /// Truncated `ToolComplete` cemented items in chronological order: those
-    /// whose `output` exceeds `MAX_TOOL_BODY_LINES`. The renderer prefixes each
-    /// with a `#n` ordinal computed from this ordering, keeping `/expand <n>`
-    /// discoverable.
+    /// whose body exceeds the budget for their kind of result (see
+    /// `toolview::is_truncated`). The renderer prefixes each with a `#n`
+    /// ordinal computed from this ordering, keeping `/expand <n>` discoverable.
     fn truncated_tools(&self) -> Vec<&CementedItem> {
         self.cemented
             .iter()
-            .filter(|item| {
-                matches!(
-                    &item.content,
-                    LiveContent::ToolComplete { output, .. }
-                        if output.lines().count() > MAX_TOOL_BODY_LINES
-                )
-            })
+            .filter(|item| item.content.is_truncated_tool())
             .collect()
     }
 

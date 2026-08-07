@@ -166,19 +166,12 @@ pub fn render_history_tail(
     max_rows: Option<usize>,
 ) -> (Vec<RenderLine>, crate::ui::frame::EmissionState, usize) {
     use crate::ui::components::transcript::{render_cemented_item, render_item};
-    use crate::ui::model::{LiveContent, MAX_TOOL_BODY_LINES};
     use crate::ui::render::{Attributes, Span};
 
     let truncated_total = screen
         .cemented
         .iter()
-        .filter(|item| {
-            matches!(
-                &item.content,
-                LiveContent::ToolComplete { output, .. }
-                    if output.lines().count() > MAX_TOOL_BODY_LINES
-            )
-        })
+        .filter(|item| item.content.is_truncated_tool())
         .count();
     let live_visible =
         !render_item(&screen.live, width, screen.tick, skin, theme, screen.layout).is_empty();
@@ -191,16 +184,11 @@ pub fn render_history_tail(
     let latest_id = screen.cemented.last().map(|item| item.id);
 
     for item in screen.cemented.iter().rev() {
-        let ordinal = match &item.content {
-            LiveContent::ToolComplete { output, .. }
-                if output.lines().count() > MAX_TOOL_BODY_LINES =>
-            {
-                let ordinal = truncated_ordinal;
-                truncated_ordinal = truncated_ordinal.saturating_sub(1);
-                Some(ordinal)
-            }
-            _ => None,
-        };
+        let ordinal = item.content.is_truncated_tool().then(|| {
+            let ordinal = truncated_ordinal;
+            truncated_ordinal = truncated_ordinal.saturating_sub(1);
+            ordinal
+        });
         let spans = render_cemented_item(
             item,
             width,
@@ -673,6 +661,112 @@ mod tests {
         // Text-only: the output body lines are included, not hidden by a
         // collapsible expander.
         assert!(ok.iter().any(|span| span.text().contains("chunk")));
+    }
+
+    /// An `edit_file` result reaches the frame as a diff, not as the JSON
+    /// report the engine actually returned: a path-and-line-stat summary, one
+    /// colored row per diff line, and truncation at the *diff* budget rather
+    /// than the ordinary three-line one.
+    #[test]
+    fn file_mutations_render_as_a_colored_diff() {
+        use crate::ui::model::{MAX_DIFF_BODY_LINES, MAX_TOOL_BODY_LINES};
+        use crate::ui::render::Span;
+
+        let hunk = |lines: usize| {
+            let body: Vec<String> = (0..lines).map(|i| format!("+added{i}")).collect();
+            serde_json::json!({
+                "operation": "edit",
+                "path": "src/main.rs",
+                "final_size": 1,
+                "sha256": "0".repeat(64),
+                "lines_added": lines,
+                "lines_removed": 1,
+                "diff": format!("@@ -1,1 +1,{lines} @@\n-gone\n{}", body.join("\n")),
+                "diff_truncated": false,
+            })
+            .to_string()
+        };
+        let screen_with = |output: String| {
+            let mut screen = Screen::new();
+            screen.cemented.push(CementedItem {
+                id: 1,
+                content: LiveContent::ToolComplete {
+                    name: "edit_file".to_string(),
+                    args: r#"{"absolute_path":"/w/src/main.rs","old_text":"gone"}"#.to_string(),
+                    output,
+                    status: ToolStatus::Ok,
+                },
+            });
+            screen
+        };
+
+        // Short diff: fully rendered, no ordinal, no expand hint. The raw args
+        // (which carry the replacement text) never appear.
+        let frame = layout(
+            &screen_with(hunk(2)),
+            60,
+            40,
+            &MadSkin::default(),
+            &Theme::dark(),
+        );
+        let rows: Vec<String> = lines_in(&frame, Region::Cement);
+        assert!(
+            rows[0].contains("✓ edit_file(src/main.rs) +2 -1"),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|row| row.contains("-gone")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("+added1")), "{rows:?}");
+        assert!(!rows.iter().any(|row| row.contains("sha256")), "{rows:?}");
+        assert!(!rows.iter().any(|row| row.contains("ctrl+o")), "{rows:?}");
+
+        // Deletions, insertions and hunk headers are distinguished by color.
+        let colored = |needle: &str| {
+            frame
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find_map(|span| match span {
+                    Span::Styled { text, style } if text.contains(needle) => style.foreground,
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no styled span for {needle}"))
+        };
+        let theme = Theme::dark();
+        assert_eq!(colored("-gone"), theme.error);
+        assert_eq!(colored("+added0"), theme.tool_result);
+        assert_eq!(colored("@@ "), theme.tool_call);
+
+        // A diff longer than MAX_TOOL_BODY_LINES but within the diff budget is
+        // still shown whole; only past MAX_DIFF_BODY_LINES does it truncate.
+        let mid = MAX_TOOL_BODY_LINES + 1;
+        assert!(mid + 2 <= MAX_DIFF_BODY_LINES, "budgets must leave a gap");
+        let frame = layout(
+            &screen_with(hunk(mid)),
+            60,
+            40,
+            &MadSkin::default(),
+            &Theme::dark(),
+        );
+        let rows = lines_in(&frame, Region::Cement);
+        assert!(!rows.iter().any(|row| row.contains("ctrl+o")), "{rows:?}");
+
+        let long = MAX_DIFF_BODY_LINES + 3;
+        let frame = layout(
+            &screen_with(hunk(long)),
+            60,
+            40,
+            &MadSkin::default(),
+            &Theme::dark(),
+        );
+        let rows = lines_in(&frame, Region::Cement);
+        assert!(rows[0].contains("✓ #1 edit_file"), "{rows:?}");
+        // long + 2 body lines (hunk header, deletion), MAX_DIFF_BODY_LINES shown.
+        let hidden = long + 2 - MAX_DIFF_BODY_LINES;
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(&format!("… +{hidden} lines · ctrl+o to expand"))),
+            "{rows:?}"
+        );
     }
 
     /// A canonical screen rendered across layouts/widths for golden tests: one

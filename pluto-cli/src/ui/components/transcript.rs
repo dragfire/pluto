@@ -4,12 +4,11 @@
 use termimad::MadSkin;
 
 use crate::theme::Theme;
-use crate::ui::components::text::{
-    styled, take_lines, themed_wrapped, trim_trailing_blank_rows, wrap_text,
-};
+use crate::ui::components::text::{themed_wrapped, trim_trailing_blank_rows};
 use crate::ui::components::{View, ViewContext};
-use crate::ui::model::{CementedItem, LiveContent, MAX_TOOL_BODY_LINES, UiLayout};
+use crate::ui::model::{CementedItem, LiveContent, UiLayout};
 use crate::ui::render::Span;
+use crate::ui::toolview::{self, tool_view};
 use crate::ui::view::Region;
 use pluto_engine::agent::ToolStatus;
 
@@ -28,15 +27,10 @@ impl View for TranscriptView {
         let mut truncated_seen = 0usize;
         let mut preceding_block_id = None;
         for item in &ctx.screen.cemented {
-            let truncated_ordinal = match &item.content {
-                LiveContent::ToolComplete { output, .. }
-                    if output.lines().count() > MAX_TOOL_BODY_LINES =>
-                {
-                    truncated_seen += 1;
-                    Some(truncated_seen)
-                }
-                _ => None,
-            };
+            let truncated_ordinal = item.content.is_truncated_tool().then(|| {
+                truncated_seen += 1;
+                truncated_seen
+            });
             let spans = render_cemented_item(
                 item,
                 ctx.width,
@@ -119,9 +113,13 @@ pub(crate) fn render_cemented_item(
 
 /// Render a completed tool call as plain text (summary + output body) that
 /// scrolls into the terminal transcript, like Claude/Codex. Bodies longer than
-/// `MAX_TOOL_BODY_LINES` are truncated at render time with an expand hint; the
-/// rest is reachable via `/expand` / `ctrl+o`, which cements a NEW `ToolExpanded`
-/// item (the truncated original is never mutated).
+/// their budget are truncated at render time with an expand hint; the rest is
+/// reachable via `/expand` / `ctrl+o`, which cements a NEW `ToolExpanded` item
+/// (the truncated original is never mutated).
+///
+/// The summary and body come from `toolview`, so a `write_file`/`edit_file`
+/// result renders as `path +added -removed` over a colored diff instead of the
+/// raw JSON report the tool actually returned.
 ///
 /// `truncated_ordinal` is the 1-based ordinal of this tool among all truncated
 /// tools in the frame, computed in `TranscriptView` where the whole cemented
@@ -145,40 +143,43 @@ pub(crate) fn render_tool(
         ToolStatus::Ok => (theme.tool_result, "✓"),
         ToolStatus::Err => (theme.error, "✗"),
     };
-    let total_lines = output.lines().count();
-    if total_lines > MAX_TOOL_BODY_LINES {
-        let ordinal = truncated_ordinal.unwrap_or(0);
-        let summary = format!("{marker} #{ordinal} {name}({args})");
-        let mut lines = themed_wrapped(&summary, width, color);
-        if layout.shows_tool_output() {
-            let body_width = width.saturating_sub(2).max(1);
-            for line in wrap_text(&take_lines(output, MAX_TOOL_BODY_LINES), body_width) {
-                lines.push(styled(&format!("  {line}"), theme.muted));
-            }
-        }
+    let view = tool_view(name, args, output);
+    let truncated = view.is_truncated();
+    let ordinal = if truncated {
+        format!(" #{}", truncated_ordinal.unwrap_or(0))
+    } else {
+        String::new()
+    };
+    let mut lines = themed_wrapped(
+        &format!("{marker}{ordinal} {}", view.headline),
+        width,
+        color,
+    );
+    if layout.shows_tool_output() {
+        let shown = if truncated {
+            view.budget
+        } else {
+            view.lines.len()
+        };
+        lines.extend(view.spans(shown, body_width(width), theme));
+    }
+    if truncated {
         // The hint renders in BOTH layouts: zen hides the body but still needs
         // to signal that output exists and how to reach it. One muted line.
-        let hidden = total_lines - MAX_TOOL_BODY_LINES;
+        let hidden = view.lines.len() - view.budget;
         let hint = format!("  … +{hidden} lines · ctrl+o to expand");
         lines.extend(themed_wrapped(&hint, width, theme.muted));
         return lines;
     }
-    let summary = format!("{marker} {name}({args})");
-    let mut lines = themed_wrapped(&summary, width, color);
-    if layout.shows_tool_output() && !output.is_empty() {
-        let body_width = width.saturating_sub(2).max(1);
-        for line in wrap_text(output, body_width) {
-            lines.push(styled(&format!("  {line}"), theme.muted));
-        }
-    }
     trim_trailing_blank_rows(lines)
 }
 
-/// Render a `ToolExpanded` cemented item: header `↳ {name}({args}) — full
-/// output` in `theme.tool_call`, then the full output body with the usual
-/// 2-space muted indent. Renders in BOTH layouts — the explicit user request
-/// overrides zen's summary-only rule (all width-bound invariants still hold;
-/// everything goes through `themed_wrapped`/`styled`).
+/// Render a `ToolExpanded` cemented item: header `↳ {summary} — full output` in
+/// `theme.tool_call`, then the whole body with the usual 2-space indent (and,
+/// for a file mutation, the whole diff with its per-line colors). Renders in
+/// BOTH layouts — the explicit user request overrides zen's summary-only rule
+/// (all width-bound invariants still hold; everything goes through
+/// `themed_wrapped` / `ToolView::spans`).
 fn render_expanded_tool(
     name: &str,
     args: &str,
@@ -186,16 +187,19 @@ fn render_expanded_tool(
     width: u16,
     theme: &Theme,
 ) -> Vec<Span> {
+    let view = tool_view(name, args, output);
     let mut lines = themed_wrapped(
-        &format!("↳ {name}({args}) — full output"),
+        &format!("↳ {} — full output", view.headline),
         width,
         theme.tool_call,
     );
-    let body_width = width.saturating_sub(2).max(1);
-    for line in wrap_text(output, body_width) {
-        lines.push(styled(&format!("  {line}"), theme.muted));
-    }
+    lines.extend(view.spans(view.lines.len(), body_width(width), theme));
     trim_trailing_blank_rows(lines)
+}
+
+/// Columns available to a tool body, which is indented two columns.
+fn body_width(width: u16) -> u16 {
+    width.saturating_sub(2).max(1)
 }
 
 /// Renders live or simple (non-collapsible) content.
@@ -228,9 +232,11 @@ pub(crate) fn render_item(
         LiveContent::Reasoning(text) => {
             trim_trailing_blank_rows(themed_wrapped(&format!("∴ {text}"), width, theme.reasoning))
         }
-        LiveContent::ToolRunning { name, args } => {
-            themed_wrapped(&format!("◌ {name}({args})"), width, theme.tool_call)
-        }
+        LiveContent::ToolRunning { name, args } => themed_wrapped(
+            &format!("◌ {}", toolview::call_label(name, args)),
+            width,
+            theme.tool_call,
+        ),
         LiveContent::ToolComplete { .. } => unreachable!("tools render via render_tool"),
         LiveContent::ToolExpanded { .. } => {
             unreachable!("expanded tools render via render_expanded_tool")
