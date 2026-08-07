@@ -2,6 +2,7 @@ pub mod bash;
 pub mod context;
 pub mod diff;
 pub mod fs;
+pub mod search;
 
 use std::sync::Arc;
 
@@ -73,6 +74,7 @@ pub fn build_registry(config: &ToolsConfig) -> ToolRegistry {
         Arc::new(fs::ReadFileTool),
         Arc::new(fs::WriteFileTool),
         Arc::new(fs::EditFileTool),
+        Arc::new(search::SearchFilesTool),
         Arc::new(bash::BashTool),
     ];
 

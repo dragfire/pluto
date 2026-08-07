@@ -117,25 +117,33 @@ pub(crate) fn is_truncated(name: &str, output: &str) -> bool {
     }
 }
 
-/// How a tool invocation reads while it is still running. Filesystem calls pass
-/// their whole payload — an `edit_file` `args` is the replacement text — so they
-/// show their path instead; every other tool shows its arguments verbatim.
+/// How a tool invocation reads while it is still running. Tools that pass a
+/// structured payload — an `edit_file` `args` carries the replacement text —
+/// show the one field that identifies the call; every other tool shows its
+/// arguments verbatim.
 pub(crate) fn call_label(name: &str, args: &str) -> String {
     format!("{name}({})", call_target(name, args))
 }
 
 fn call_target(name: &str, args: &str) -> String {
-    const PATH_TOOLS: [&str; 3] = ["read_file", "write_file", "edit_file"];
-    if !PATH_TOOLS.contains(&name) {
+    #[derive(Deserialize)]
+    struct Identifying {
+        #[serde(alias = "pattern")]
+        absolute_path: String,
+        glob: Option<String>,
+    }
+    const STRUCTURED: [&str; 4] = ["read_file", "write_file", "edit_file", "search_files"];
+    if !STRUCTURED.contains(&name) {
         return args.to_owned();
     }
-    #[derive(Deserialize)]
-    struct PathArgs {
-        absolute_path: String,
+    // Unparsable args degrade to the raw payload rather than vanishing.
+    let Ok(parsed) = serde_json::from_str::<Identifying>(args) else {
+        return args.to_owned();
+    };
+    match parsed.glob {
+        Some(glob) => format!("{} in {glob}", parsed.absolute_path),
+        None => parsed.absolute_path,
     }
-    serde_json::from_str::<PathArgs>(args)
-        .map(|parsed| parsed.absolute_path)
-        .unwrap_or_else(|_| args.to_owned())
 }
 
 fn mutation_report(name: &str, output: &str) -> Option<MutationReport> {
@@ -247,6 +255,15 @@ mod tests {
             "read_file(/w/a.rs)"
         );
         assert_eq!(call_label("bash", "cargo test"), "bash(cargo test)");
+        // A search shows what it looked for, and where when it was scoped.
+        assert_eq!(
+            call_label("search_files", r#"{"pattern":"fn main"}"#),
+            "search_files(fn main)"
+        );
+        assert_eq!(
+            call_label("search_files", r#"{"pattern":"todo","glob":"**/*.rs"}"#),
+            "search_files(todo in **/*.rs)"
+        );
         // Unparsable fs args degrade to the raw payload rather than vanishing.
         assert_eq!(call_label("edit_file", "{partial"), "edit_file({partial)");
     }

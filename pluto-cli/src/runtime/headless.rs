@@ -186,6 +186,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
             "read_file".to_string(),
             "write_file".to_string(),
             "edit_file".to_string(),
+            "search_files".to_string(),
             "bash".to_string(),
         ],
     });
