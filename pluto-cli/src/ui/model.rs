@@ -13,10 +13,6 @@ pub enum LiveContent {
     },
     Markdown(String),
     Reasoning(String),
-    ToolRunning {
-        name: String,
-        args: String,
-    },
     ToolComplete {
         name: String,
         args: String,
@@ -157,6 +153,20 @@ pub(crate) struct CementedItem {
     pub(crate) content: LiveContent,
 }
 
+/// A dispatched tool call that has not resolved yet.
+///
+/// Keyed by the engine's call id, because `spawn_tool_task` runs calls
+/// concurrently. A single in-flight slot cannot represent that: a second
+/// dispatch orphaned the first as a `◌` that never resolved, the first result
+/// was cemented under the second call's name and arguments, and the second
+/// result — finding nothing to pair with — was discarded silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunningTool {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) args: String,
+}
+
 /// Cursor state for the open slash-command palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteState {
@@ -177,6 +187,10 @@ pub struct PaletteState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Screen {
     pub live: LiveContent,
+    /// Tool calls dispatched and not yet resolved, in dispatch order. Part of
+    /// the live region — a running tool cannot be cemented, since cement is
+    /// written to terminal scrollback once and never revised.
+    pub(crate) running: Vec<RunningTool>,
     pub(crate) cemented: Vec<CementedItem>,
     pub input: String,
     pub input_tokens: u32,
@@ -212,6 +226,7 @@ impl Screen {
     pub fn new() -> Self {
         Self {
             live: LiveContent::Empty,
+            running: Vec::new(),
             cemented: Vec::new(),
             input: String::new(),
             input_tokens: 0,
@@ -618,8 +633,13 @@ impl Screen {
         match event {
             AgentEvent::TextChunk(chunk) => self.on_text_chunk(chunk),
             AgentEvent::ReasoningChunk(chunk) => self.on_reasoning_chunk(chunk),
-            AgentEvent::ToolStarted { name, args, .. } => self.on_tool_started(name, args),
-            AgentEvent::ToolResult { output, status, .. } => self.on_tool_result(output, status),
+            AgentEvent::ToolStarted { id, name, args } => self.on_tool_started(id, name, args),
+            AgentEvent::ToolResult {
+                id,
+                name,
+                output,
+                status,
+            } => self.on_tool_result(&id, name, output, status),
             AgentEvent::StreamUsage {
                 input_tokens,
                 output_tokens,
@@ -653,37 +673,56 @@ impl Screen {
         self.busy = true;
     }
 
-    pub fn on_tool_started(&mut self, name: String, args: String) {
+    pub fn on_tool_started(&mut self, id: String, name: String, args: String) {
+        // Any streamed text preceding the dispatch belongs above it.
         self.cement_live();
-        self.live = LiveContent::ToolRunning { name, args };
+        self.live = LiveContent::Empty;
+        self.running.push(RunningTool { id, name, args });
         self.busy = true;
     }
 
-    pub fn on_tool_result(&mut self, output: String, status: ToolStatus) {
-        let completed = match std::mem::replace(&mut self.live, LiveContent::Empty) {
-            LiveContent::ToolRunning { name, args } => Some(LiveContent::ToolComplete {
-                name,
-                args,
-                output,
-                status,
-            }),
-            other => {
-                self.live = other;
-                None
-            }
+    /// Resolve the dispatch matching `id` and cement it as a completed tool.
+    ///
+    /// The result is cemented with the *dispatch's* name and arguments, not the
+    /// most recent ones, so concurrent calls stay paired with what they asked
+    /// for. A result whose id matches nothing still cements — under the name
+    /// the event carries, with no arguments — because losing output is worse
+    /// than showing it without its arguments.
+    pub fn on_tool_result(&mut self, id: &str, name: String, output: String, status: ToolStatus) {
+        let dispatched = self
+            .running
+            .iter()
+            .position(|tool| tool.id == id)
+            .map(|index| self.running.remove(index));
+        let (name, args) = match dispatched {
+            Some(tool) => (tool.name, tool.args),
+            None => (name, String::new()),
         };
-
-        if let Some(content) = completed {
-            self.cement(content);
-        }
-        self.live = LiveContent::Spinner {
-            label: "Thinking".to_string(),
+        // Text streamed while the tool ran started earlier, so it cements first.
+        self.cement_live();
+        self.cement(LiveContent::ToolComplete {
+            name,
+            args,
+            output,
+            status,
+        });
+        // The spinner is the "waiting on the model" state; while other calls are
+        // still in flight their `◌` rows already say what is happening.
+        self.live = if self.running.is_empty() {
+            LiveContent::Spinner {
+                label: "Thinking".to_string(),
+            }
+        } else {
+            LiveContent::Empty
         };
         self.busy = true;
     }
 
     pub fn on_turn_complete(&mut self) {
         self.cement_live();
+        // A cancelled turn abandons its in-flight calls; dropping them here is
+        // what stops their `◌` rows outliving the turn as permanent ghosts.
+        self.running.clear();
         self.live = LiveContent::Empty;
         self.busy = false;
     }
@@ -873,6 +912,73 @@ mod tests {
             }
         );
         assert!(screen.is_busy());
+    }
+
+    /// Tool calls run concurrently in the engine, so results arrive interleaved
+    /// and out of order. Each must cement against the dispatch it belongs to.
+    /// Regression: a single in-flight slot orphaned the first `◌` forever,
+    /// cemented the first result under the *second* call's arguments, and
+    /// dropped the second result without a trace.
+    #[test]
+    fn concurrent_tools_pair_each_result_with_its_own_dispatch() {
+        let mut screen = Screen::new();
+        let started = |id: &str, args: &str| AgentEvent::ToolStarted {
+            id: id.to_string(),
+            name: "read_file".to_string(),
+            args: args.to_string(),
+        };
+        let finished = |id: &str, output: &str| AgentEvent::ToolResult {
+            id: id.to_string(),
+            name: "read_file".to_string(),
+            output: output.to_string(),
+            status: ToolStatus::Ok,
+        };
+
+        screen.on_event(started("a", "edit.rs"));
+        screen.on_event(started("b", "write.rs"));
+        assert_eq!(screen.running.len(), 2, "both calls are in flight");
+        assert!(screen.cemented.is_empty(), "neither has resolved yet");
+
+        // Resolved in reverse dispatch order, as a slower first call would.
+        screen.on_event(finished("b", "WRITE BODY"));
+        screen.on_event(finished("a", "EDIT BODY"));
+
+        assert!(screen.running.is_empty(), "no dispatch is left dangling");
+        let pairs: Vec<(&str, &str)> = screen
+            .cemented
+            .iter()
+            .map(|item| match &item.content {
+                LiveContent::ToolComplete { args, output, .. } => (args.as_str(), output.as_str()),
+                other => panic!("expected a completed tool, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("write.rs", "WRITE BODY"), ("edit.rs", "EDIT BODY")],
+            "each result carries its own call's arguments, and none was dropped"
+        );
+    }
+
+    /// A result with no matching dispatch keeps its output rather than being
+    /// silently discarded — losing it is worse than showing it bare.
+    #[test]
+    fn an_unmatched_result_is_still_cemented() {
+        let mut screen = Screen::new();
+        screen.on_event(AgentEvent::ToolResult {
+            id: "ghost".to_string(),
+            name: "bash".to_string(),
+            output: "orphaned output".to_string(),
+            status: ToolStatus::Ok,
+        });
+        match &screen.cemented[..] {
+            [item] => assert!(
+                matches!(&item.content, LiveContent::ToolComplete { name, args, output, .. }
+                    if name == "bash" && args.is_empty() && output == "orphaned output"),
+                "{:?}",
+                item.content
+            ),
+            other => panic!("expected exactly one cemented item, got {other:?}"),
+        }
     }
 
     #[test]

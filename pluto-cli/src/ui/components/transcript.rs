@@ -6,7 +6,7 @@ use termimad::MadSkin;
 use crate::theme::Theme;
 use crate::ui::components::text::{themed_wrapped, trim_trailing_blank_rows};
 use crate::ui::components::{View, ViewContext};
-use crate::ui::model::{CementedItem, LiveContent, UiLayout};
+use crate::ui::model::{CementedItem, LiveContent, Screen, UiLayout};
 use crate::ui::render::Span;
 use crate::ui::toolview::{self, tool_view};
 use crate::ui::view::Region;
@@ -69,14 +69,15 @@ impl TranscriptView {
         preceding_block_id: Option<u64>,
         emit_history_separator: bool,
     ) {
-        let live_spans = render_item(
+        let mut live_spans = render_running(ctx.screen, ctx.width, ctx.theme);
+        live_spans.extend(render_item(
             &ctx.screen.live,
             ctx.width,
             ctx.screen.tick,
             ctx.skin,
             ctx.theme,
             ctx.screen.layout,
-        );
+        ));
         if !live_spans.is_empty()
             && let Some(cement_id) = preceding_block_id
         {
@@ -89,6 +90,23 @@ impl TranscriptView {
             ctx.push(Region::Live, vec![span], None);
         }
     }
+}
+
+/// One `◌` row per in-flight tool call, in dispatch order. Concurrent calls
+/// each get their own row, so a batch of reads reads as a batch rather than as
+/// whichever one happened to be dispatched last.
+pub(crate) fn render_running(screen: &Screen, width: u16, theme: &Theme) -> Vec<Span> {
+    screen
+        .running
+        .iter()
+        .flat_map(|tool| {
+            themed_wrapped(
+                &format!("◌ {}", toolview::call_label(&tool.name, &tool.args)),
+                width,
+                theme.tool_call,
+            )
+        })
+        .collect()
 }
 
 pub(crate) fn render_cemented_item(
@@ -232,11 +250,6 @@ pub(crate) fn render_item(
         LiveContent::Reasoning(text) => {
             trim_trailing_blank_rows(themed_wrapped(&format!("∴ {text}"), width, theme.reasoning))
         }
-        LiveContent::ToolRunning { name, args } => themed_wrapped(
-            &format!("◌ {}", toolview::call_label(name, args)),
-            width,
-            theme.tool_call,
-        ),
         LiveContent::ToolComplete { .. } => unreachable!("tools render via render_tool"),
         LiveContent::ToolExpanded { .. } => {
             unreachable!("expanded tools render via render_expanded_tool")

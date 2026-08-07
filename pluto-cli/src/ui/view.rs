@@ -173,8 +173,10 @@ pub fn render_history_tail(
         .iter()
         .filter(|item| item.content.is_truncated_tool())
         .count();
-    let live_visible =
-        !render_item(&screen.live, width, screen.tick, skin, theme, screen.layout).is_empty();
+    // In-flight tool rows are part of the live region, so history that ends
+    // above them still needs its separator.
+    let live_visible = !screen.running.is_empty()
+        || !render_item(&screen.live, width, screen.tick, skin, theme, screen.layout).is_empty();
     let mut truncated_ordinal = truncated_total;
     let mut blocks = Vec::new();
     let mut rows = 0usize;
@@ -398,8 +400,8 @@ mod tests {
         screen.input = "q".to_string();
         screen.submit_input();
         screen.on_reasoning_chunk("thinking paragraph\n".to_string());
-        screen.on_tool_started("read_file".into(), "path".into());
-        screen.on_tool_result("out".into(), ToolStatus::Ok);
+        screen.on_tool_started("t1".into(), "read_file".into(), "path".into());
+        screen.on_tool_result("t1", "read_file".into(), "out".into(), ToolStatus::Ok);
         let frame = layout(&screen, 80, 40, &MadSkin::default(), &Theme::dark());
         let lines: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
         let reasoning = lines.iter().position(|l| l.starts_with("∴ ")).unwrap();
