@@ -59,6 +59,13 @@ pub enum LiveContent {
         members: Vec<ToolGroupMember>,
     },
     Error(String),
+    /// A turn completed but produced no text (see `AgentEvent::Notice`):
+    /// rendered in [`Theme::muted`] as a remark, not an error. Unlike
+    /// `Error`, which lives in the live region, this cements on arrival — an
+    /// empty turn has no block of its own to outlive the live region in, and a
+    /// notice that lived only there would vanish with it, re-creating the
+    /// "finished but displayed nothing" state it exists to prevent.
+    Notice(String),
     Echo(String),
 }
 
@@ -324,7 +331,7 @@ fn opens_list_item(line: &str) -> bool {
 ///
 /// Keyed by the engine's call id, because `spawn_tool_task` runs calls
 /// concurrently. A single in-flight slot cannot represent that: a second
-/// dispatch orphaned the first as a `◌` that never resolved, the first result
+/// dispatch orphaned the first as a spinner row that never resolved, the first result
 /// was cemented under the second call's name and arguments, and the second
 /// result — finding nothing to pair with — was discarded silently.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -998,6 +1005,7 @@ impl Screen {
             AgentEvent::TurnComplete => self.on_turn_complete(),
             AgentEvent::TurnCancelled => self.on_turn_complete(),
             AgentEvent::Error(message) => self.on_error(message),
+            AgentEvent::Notice(message) => self.on_notice(message),
         }
     }
 
@@ -1220,7 +1228,7 @@ impl Screen {
 
     /// Return the live region to its resting state after tool output cemented.
     /// The spinner is the "waiting on the model" state; while other calls are
-    /// still in flight their `◌` rows already say what is happening.
+    /// still in flight their spinner rows already say what is happening.
     fn settle_live(&mut self) {
         self.live = if self.running.is_empty() && self.settled.is_empty() {
             LiveContent::Spinner {
@@ -1238,7 +1246,7 @@ impl Screen {
         self.flush_batch();
         self.cement_live();
         // A cancelled turn abandons its in-flight calls; dropping them here is
-        // what stops their `◌` rows outliving the turn as permanent ghosts.
+        // what stops their spinner rows outliving the turn as permanent ghosts.
         self.running.clear();
         self.live = LiveContent::Empty;
         self.busy = false;
@@ -1254,6 +1262,18 @@ impl Screen {
         // visibly jump up and back down).
         self.cement_live();
         self.live = LiveContent::Error(message);
+        self.busy = false;
+    }
+
+    pub fn on_notice(&mut self, message: String) {
+        // Like `on_error`, flush held results and cement the partial stream —
+        // a reasoning-only turn cements its thinking above the notice. Unlike
+        // `on_error`, the notice itself is cemented rather than left in the
+        // live region (which is empty here): the notice is the only record
+        // this turn leaves, and it must survive in scrollback.
+        self.flush_batch();
+        self.cement_live();
+        self.cement(LiveContent::Notice(message));
         self.busy = false;
     }
 
@@ -1474,6 +1494,28 @@ mod tests {
         assert!(screen.is_busy());
     }
 
+    /// An empty turn's notice cements like any other block, above whatever
+    /// partial stream preceded it: it is the only record the turn leaves, so
+    /// it must survive in scrollback, not live only in the live region.
+    #[test]
+    fn on_notice_cements_above_the_partial_stream_and_clears_busy() {
+        let mut screen = Screen::new();
+        screen.on_reasoning_chunk("thinking…".to_string());
+        screen.on_notice("no reply".to_string());
+
+        assert!(!screen.is_busy());
+        assert_eq!(screen.live, LiveContent::Empty);
+        assert_eq!(screen.cemented.len(), 2);
+        assert_eq!(
+            screen.cemented[0].content,
+            LiveContent::Reasoning("thinking…".to_string())
+        );
+        assert_eq!(
+            screen.cemented[1].content,
+            LiveContent::Notice("no reply".to_string())
+        );
+    }
+
     /// Cement is appended to scrollback and never revised, so the overflow
     /// transition may only cut streamed markdown where both halves still render
     /// as they did. Regression: cutting at the byte the stream happened to
@@ -1644,7 +1686,7 @@ mod tests {
 
     /// Tool calls run concurrently in the engine, so results arrive interleaved
     /// and out of order. Each must cement against the dispatch it belongs to.
-    /// Regression: a single in-flight slot orphaned the first `◌` forever,
+    /// Regression: a single in-flight slot orphaned the first spinner row forever,
     /// cemented the first result under the *second* call's arguments, and
     /// dropped the second result without a trace.
     #[test]

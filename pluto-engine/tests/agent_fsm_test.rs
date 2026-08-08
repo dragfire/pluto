@@ -250,7 +250,11 @@ mod transition_idle {
     #[test]
     fn unexpected_events_are_dropped() {
         for input in [
-            AgentInput::LlmCompleted { calls: vec![] },
+            AgentInput::LlmCompleted {
+                calls: vec![],
+                stop_reason: Some(pluto_engine::providers::StopReason::EndTurn),
+                produced_text: false,
+            },
             AgentInput::LlmFailed("err".into()),
             AgentInput::LlmCancelled,
             AgentInput::ToolCompleted {
@@ -312,7 +316,11 @@ mod transition_awaiting_llm {
     fn llm_completed_with_no_calls_ends_turn() {
         let next = transition(
             awaiting(LlmPhase::Connecting),
-            &AgentInput::LlmCompleted { calls: vec![] },
+            &AgentInput::LlmCompleted {
+                calls: vec![],
+                stop_reason: Some(pluto_engine::providers::StopReason::EndTurn),
+                produced_text: false,
+            },
         );
         assert_eq!(next, AgentState::Idle);
     }
@@ -326,7 +334,11 @@ mod transition_awaiting_llm {
         }];
         let next = transition(
             awaiting(LlmPhase::Streaming),
-            &AgentInput::LlmCompleted { calls },
+            &AgentInput::LlmCompleted {
+                calls,
+                stop_reason: Some(pluto_engine::providers::StopReason::ToolCalls),
+                produced_text: true,
+            },
         );
         let expected_pending = HashSet::from([ToolCallId::from("a")]);
         assert_eq!(
@@ -511,7 +523,11 @@ mod transition_executing_tools {
             pending: pending(&["a"]),
         };
         for input in [
-            AgentInput::LlmCompleted { calls: vec![] },
+            AgentInput::LlmCompleted {
+                calls: vec![],
+                stop_reason: Some(pluto_engine::providers::StopReason::EndTurn),
+                produced_text: false,
+            },
             AgentInput::LlmFailed("err".into()),
             AgentInput::LlmCancelled,
             AgentInput::StreamingStarted,
@@ -558,7 +574,11 @@ mod transition_faulted {
     fn unexpected_events_are_dropped() {
         let state = AgentState::Faulted("err".into());
         for input in [
-            AgentInput::LlmCompleted { calls: vec![] },
+            AgentInput::LlmCompleted {
+                calls: vec![],
+                stop_reason: Some(pluto_engine::providers::StopReason::EndTurn),
+                produced_text: false,
+            },
             AgentInput::LlmFailed("late".into()),
             AgentInput::LlmCancelled,
             AgentInput::ToolCompleted {
@@ -825,6 +845,206 @@ tools = "maybe"
             pluto_engine::store::Role::Assistant
         ));
         assert_eq!(history[1].content, "hello");
+
+        loop_handle.abort();
+    }
+
+    /// Reasoning with no reply, ending cleanly (`Done { EndTurn }`): the turn
+    /// surfaces a muted `Notice`, never a `TurnComplete` that would read as a
+    /// real answer.
+    #[tokio::test]
+    async fn reasoning_only_with_end_turn_emits_a_notice() {
+        let provider = MockProvider::new(
+            "mock",
+            vec![
+                StreamEvent::ReasoningChunk("thinking…".into()),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                    usage: None,
+                },
+            ],
+        );
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+        let session_id = "test-notice".to_string();
+
+        let runner_clone = Arc::clone(&runner);
+        let sid = session_id.clone();
+        let loop_handle = tokio::spawn(async move { runner_clone.run_loop(&sid, input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("hi".into()))
+            .await
+            .unwrap();
+
+        let mut events = vec![];
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
+        {
+            events.push(event.clone());
+            if matches!(
+                event,
+                AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+            ) {
+                break;
+            }
+        }
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ReasoningChunk(_))),
+            "reasoning should have streamed: {events:?}"
+        );
+        let notices: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Notice(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices, vec!["no reply"], "events: {events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TurnComplete)),
+            "an empty turn must not complete as if it answered"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(_)))
+        );
+        assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
+        // An empty turn is not recorded to history: only the prompt message is
+        // on file, and the notice does not depend on one having been saved.
+        let history = runner.history(&session_id).await.unwrap();
+        assert_eq!(history.len(), 1);
+
+        loop_handle.abort();
+    }
+
+    /// The provider closes the stream without ever sending `Done`: a failure.
+    /// An empty live region is byte-identical to a hung UI, so this must read
+    /// as an error rather than passing as a normal completion.
+    #[tokio::test]
+    async fn stream_closing_without_done_is_an_error() {
+        let provider = MockProvider::new(
+            "mock",
+            vec![StreamEvent::ReasoningChunk("thinking…".into())],
+            // No `Done` — `hold_open` is false, so the stream just ends.
+        );
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+        let session_id = "test-no-done".to_string();
+
+        let runner_clone = Arc::clone(&runner);
+        let sid = session_id.clone();
+        let loop_handle = tokio::spawn(async move { runner_clone.run_loop(&sid, input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("hi".into()))
+            .await
+            .unwrap();
+
+        let mut events = vec![];
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
+        {
+            events.push(event.clone());
+            if matches!(
+                event,
+                AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+            ) {
+                break;
+            }
+        }
+
+        let errors: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Error(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            errors,
+            vec!["stream ended without a reply"],
+            "events: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TurnComplete))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Notice(_)))
+        );
+        assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
+
+        loop_handle.abort();
+    }
+
+    /// A turn that produced normal text and ended cleanly stays completely
+    /// silent beyond `TurnComplete`: neither a notice nor an error.
+    #[tokio::test]
+    async fn a_text_reply_emits_neither_notice_nor_error() {
+        let provider = MockProvider::new(
+            "mock",
+            vec![
+                StreamEvent::TextChunk("an answer".into()),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                    usage: Some(TokenUsage {
+                        input_tokens: 1,
+                        output_tokens: 1,
+                    }),
+                },
+            ],
+        );
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+        let session_id = "test-text-reply".to_string();
+
+        let runner_clone = Arc::clone(&runner);
+        let sid = session_id.clone();
+        let loop_handle = tokio::spawn(async move { runner_clone.run_loop(&sid, input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("hi".into()))
+            .await
+            .unwrap();
+
+        let mut events = vec![];
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
+        {
+            events.push(event.clone());
+            if matches!(
+                event,
+                AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+            ) {
+                break;
+            }
+        }
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TurnComplete))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Notice(_)))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(_)))
+        );
+        // The reply is recorded.
+        let history = runner.history(&session_id).await.unwrap();
+        assert_eq!(history.len(), 2);
 
         loop_handle.abort();
     }

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::providers::{LlmProviderRegistry, StreamEvent, ToolCall, ToolCallId};
+use crate::providers::{LlmProviderRegistry, StopReason, StreamEvent, ToolCall, ToolCallId};
 use crate::store::{HistoryStore, Message, Role};
 use crate::tools::{ExecutionContext, ToolRegistry};
 
@@ -365,7 +365,22 @@ pub enum AgentInput {
     /// LLM stream finished successfully. `calls` is the set of tool calls the
     /// model requested (possibly empty, which ends the turn). `spawn_llm_task`
     /// saves accumulated text before sending this.
-    LlmCompleted { calls: Vec<ToolCall> },
+    LlmCompleted {
+        calls: Vec<ToolCall>,
+        /// How the stream ended: `Some(reason)` from a `Done` event, `None`
+        /// when the provider closed the stream without one — the connection
+        /// just went away. The two cannot be collapsed: an empty turn that
+        /// ended with a clean `EndTurn` is "no reply", while one whose stream
+        /// silently stopped is a failure, and both would otherwise read
+        /// identically as an empty live region.
+        stop_reason: Option<StopReason>,
+        /// Whether the turn produced any assistant text. Empty turns must not
+        /// pass as normal completions — a model that streams only reasoning
+        /// and stops leaves the UI looking hung — so `run_loop` uses this (not
+        /// whether a message was saved, which `save_assistant_turn` omits for
+        /// empty turns) to decide whether to call one out.
+        produced_text: bool,
+    },
     /// LLM stream aborted with an unrecoverable error (network, parse, etc.).
     LlmFailed(String),
     /// LLM stream was cancelled via `CancellationToken`. No payload — the
@@ -431,6 +446,12 @@ pub enum AgentEvent {
     TurnComplete,
     TurnCancelled,
     Error(String),
+    /// A turn completed but produced no reply: the model hit its token limit
+    /// before emitting text (`StopReason::MaxTokens`) or simply ended without
+    /// text (`StopReason::EndTurn`). Muted, not an error — the stream done,
+    /// there is just nothing to show, and an empty live region would otherwise
+    /// be indistinguishable from a hung UI.
+    Notice(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -578,7 +599,7 @@ impl<H: HistoryStore> AgentRunner<H> {
     /// **before** spawning — disallowed calls never reach `spawn_tool_task`),
     /// `max_turns` (turn-depth guard).
     ///
-    /// Tool filtering: when `LlmCompleted { calls }` arrives, `run_loop`
+    /// Tool filtering: when `LlmCompleted { calls, .. }` arrives, `run_loop`
     /// filters `calls` through `self.spec.allowed_tools().is_allowed(name)`.
     /// - If all calls are allowed: proceed to `ExecutingTools`, spawn each.
     /// - If any call is disallowed: emit `AgentEvent::Error`, transition to
@@ -640,6 +661,10 @@ impl<H: HistoryStore> AgentRunner<H> {
         // CancellationToken for the live LLM task, if any.
         let mut llm_cancel: Option<CancellationToken> = None;
         let mut llm_handle: Option<tokio::task::JoinHandle<Result<()>>> = None;
+        // Whether the current turn has dispatched tool calls. Reset when a turn
+        // begins; an empty final LLM call that follows tool work must not be
+        // flagged (see the `Idle` arm below).
+        let mut tools_dispatched_this_turn = false;
 
         while let Some(mut input) = input_rx.recv().await {
             let previous = state.clone();
@@ -647,6 +672,9 @@ impl<H: HistoryStore> AgentRunner<H> {
             if let AgentInput::Prompt(text) = &input
                 && matches!(state, AgentState::Idle | AgentState::Faulted(_))
             {
+                // A prompt in Idle (or recovering in Faulted) starts a fresh
+                // turn, whose tool usage is not yet known.
+                tools_dispatched_this_turn = false;
                 self.history_store
                     .save_message(
                         session_id,
@@ -661,7 +689,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                     .await?;
             }
 
-            if let AgentInput::LlmCompleted { calls } = &input
+            if let AgentInput::LlmCompleted { calls, .. } = &input
                 && let Some(call) = calls
                     .iter()
                     .find(|call| !self.spec.allowed_tools().is_allowed(&call.name))
@@ -741,7 +769,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                 (
                     AgentState::AwaitingLlm { .. },
                     AgentState::ExecutingTools { .. },
-                    AgentInput::LlmCompleted { calls },
+                    AgentInput::LlmCompleted { calls, .. },
                 ) => {
                     // Announce the whole batch before spawning any of it: this
                     // is the only point where the roster is known ahead of the
@@ -761,9 +789,52 @@ impl<H: HistoryStore> AgentRunner<H> {
                             self.spawn_tool_task(session_id, call.clone(), self.input_tx());
                         tool_handles.insert(call.id.clone(), handle);
                     }
+                    tools_dispatched_this_turn = true;
                 }
-                (_, AgentState::Idle, AgentInput::LlmCompleted { calls }) if calls.is_empty() => {
-                    self.emit(AgentEvent::TurnComplete).await?;
+                (
+                    _,
+                    AgentState::Idle,
+                    AgentInput::LlmCompleted {
+                        calls,
+                        stop_reason,
+                        produced_text,
+                    },
+                ) if calls.is_empty() => {
+                    if *produced_text || tools_dispatched_this_turn {
+                        // A turn that answered — or one that already did its
+                        // work through tools — is healthy and ends silently.
+                        // Only a first-call empty reply gets a notice: the
+                        // notices exist because an empty live region is
+                        // byte-identical to a hung UI, and a turn that ran
+                        // tools leaves visible activity, so that failure mode
+                        // cannot occur.
+                        self.emit(AgentEvent::TurnComplete).await?;
+                    } else {
+                        match stop_reason {
+                            // The provider closed the stream without a `Done`
+                            // event. An empty live region is byte-identical to
+                            // a hung UI, so this is a failure, not a pass.
+                            None => {
+                                self.emit(AgentEvent::Error(
+                                    "stream ended without a reply".to_string(),
+                                ))
+                                .await?;
+                            }
+                            // The turn hit its token budget before producing
+                            // text: real but not a crash.
+                            Some(StopReason::MaxTokens) => {
+                                self.emit(AgentEvent::Notice("reply truncated".to_string()))
+                                    .await?;
+                            }
+                            // A normal `EndTurn` (or any other terminal reason)
+                            // with nothing to show — e.g. a model that streamed
+                            // only reasoning and stopped.
+                            Some(_) => {
+                                self.emit(AgentEvent::Notice("no reply".to_string()))
+                                    .await?;
+                            }
+                        }
+                    }
                 }
                 (_, AgentState::Idle, AgentInput::LlmCancelled | AgentInput::CancelRequested) => {
                     self.emit(AgentEvent::TurnCancelled).await?;
@@ -816,7 +887,9 @@ impl<H: HistoryStore> AgentRunner<H> {
     ///   `AgentInput::ReasoningStarted` (phase update to `Reasoning`).
     /// - Emits `AgentEvent::StreamUsage` directly on `event_tx`.
     /// - On normal completion: saves accumulated text to store as assistant
-    ///   message, sends `AgentInput::LlmCompleted { calls }`.
+    ///   message, sends `AgentInput::LlmCompleted` (carrying the `stop_reason`
+    ///   from `Done`, or `None` when the stream just closed, plus whether any
+    ///   assistant text was produced).
     /// - On stream error: saves any accumulated partial text, sends
     ///   `AgentInput::LlmFailed(msg)`.
     /// - On cancellation (the `cancel_token` is fired by `run_loop` on
@@ -892,8 +965,18 @@ impl<H: HistoryStore> AgentRunner<H> {
                                     .await?;
                                     return Err(error);
                                 }
+                                // Computed before the move: `assistant_text`
+                                // is consumed by the save below.
+                                let produced_text = !assistant_text.is_empty();
                                 save_assistant_turn(&*this.history_store, &session_id, assistant_text, reasoning_text, calls.clone()).await?;
-                                input_tx.send(AgentInput::LlmCompleted { calls }).await?;
+                                input_tx.send(AgentInput::LlmCompleted {
+                                    calls,
+                                    // The stream closed without ever saying
+                                    // why (no `Done` event).
+                                    stop_reason: None,
+                                    produced_text,
+                                })
+                                .await?;
                                 return Ok(());
                             };
                             let event = match event {
@@ -928,7 +1011,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                                     this.emit(AgentEvent::ReasoningChunk(chunk)).await?;
                                 }
                                 StreamEvent::ToolCalls(mut stream_calls) => calls.append(&mut stream_calls),
-                                StreamEvent::Done { usage, .. } => {
+                                StreamEvent::Done { stop_reason, usage } => {
                                     if let Some(usage) = usage {
                                         this.emit(AgentEvent::StreamUsage {
                                             input_tokens: usage.input_tokens,
@@ -946,8 +1029,14 @@ impl<H: HistoryStore> AgentRunner<H> {
                                         .await?;
                                         return Err(error);
                                     }
+                                    let produced_text = !assistant_text.is_empty();
                                     save_assistant_turn(&*this.history_store, &session_id, assistant_text, reasoning_text, calls.clone()).await?;
-                                    input_tx.send(AgentInput::LlmCompleted { calls }).await?;
+                                    input_tx.send(AgentInput::LlmCompleted {
+                                        calls,
+                                        stop_reason: Some(stop_reason),
+                                        produced_text,
+                                    })
+                                    .await?;
                                     return Ok(());
                                 }
                                 StreamEvent::Error(message) => {
@@ -1108,8 +1197,8 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             AgentInput::ReasoningStarted => AgentState::AwaitingLlm {
                 phase: LlmPhase::Reasoning,
             },
-            AgentInput::LlmCompleted { calls } if calls.is_empty() => AgentState::Idle,
-            AgentInput::LlmCompleted { calls } => AgentState::ExecutingTools {
+            AgentInput::LlmCompleted { calls, .. } if calls.is_empty() => AgentState::Idle,
+            AgentInput::LlmCompleted { calls, .. } => AgentState::ExecutingTools {
                 pending: calls.iter().map(|call| call.id.clone()).collect(),
             },
             AgentInput::LlmFailed(message) => AgentState::Faulted(message.clone()),

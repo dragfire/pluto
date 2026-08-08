@@ -111,7 +111,7 @@ impl TranscriptView {
         preceding_block_id: Option<u64>,
         emit_history_separator: bool,
     ) {
-        let mut live_spans = render_running(ctx.screen, ctx.width, ctx.theme);
+        let mut live_spans = render_running(ctx.screen, ctx.width, ctx.screen.tick, ctx.theme);
         live_spans.extend(render_item(
             &ctx.screen.live,
             ctx.width,
@@ -133,12 +133,20 @@ impl TranscriptView {
     }
 }
 
-/// One `◌` row per in-flight tool call, in dispatch order — except where a
+/// One spinner row per in-flight tool call, in dispatch order — except where a
 /// batch dispatched three or more calls to the same groupable tool, which
-/// collapse to a single `◌ Reading 5 files…` row. `Screen::live_tool_rows`
+/// collapse to a single `⠹ Reading 5 files…` row. `Screen::live_tool_rows`
 /// owns that decision, including counting calls that have already settled but
 /// not yet cemented, so the row does not tick down as results land.
-pub(crate) fn render_running(screen: &Screen, width: u16, theme: &Theme) -> Vec<Row> {
+///
+/// The marker animates on [`SPINNER_FRAMES`], the same cycle the `Thinking`
+/// label turns on, because these rows *replace* that label: `on_tool_started`
+/// empties the live region, so a static marker here would stop the only moving
+/// thing on screen at the exact moment the work started. A long call — a
+/// `write_file` of a large file, a `bash` that builds — would then be
+/// indistinguishable from a hung UI.
+pub(crate) fn render_running(screen: &Screen, width: u16, tick: usize, theme: &Theme) -> Vec<Row> {
+    let frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
     screen
         .live_tool_rows()
         .iter()
@@ -147,7 +155,11 @@ pub(crate) fn render_running(screen: &Screen, width: u16, theme: &Theme) -> Vec<
                 LiveToolRow::Individual { name, args } => toolview::call_label(name, args),
                 LiveToolRow::Group { name, count } => toolview::group_headline(name, *count, true),
             };
-            rows(themed_wrapped(&format!("◌ {text}"), width, theme.tool_call))
+            rows(themed_wrapped(
+                &format!("{frame} {text}"),
+                width,
+                theme.tool_call,
+            ))
         })
         .collect()
 }
@@ -562,6 +574,9 @@ pub(crate) fn render_item(
         LiveContent::Error(message) => {
             rows(themed_wrapped(&format!("✗ {message}"), width, theme.error))
         }
+        // A muted remark, so it reads as the system noting the turn said
+        // nothing rather than as assistant content that faded out.
+        LiveContent::Notice(message) => rows(themed_wrapped(message, width, theme.muted)),
         LiveContent::Echo(text) => rows(themed_wrapped(&format!("› {text}"), width, theme.user)),
     }
 }

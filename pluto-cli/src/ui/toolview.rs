@@ -261,7 +261,7 @@ pub(crate) struct CallTarget {
 
 impl CallTarget {
     /// The whole target as one string, for the places that render it in a
-    /// single ink: `name(target)` labels and the live `◌` rows.
+    /// single ink: `name(target)` labels and the live spinner rows.
     pub(crate) fn text(&self) -> String {
         format!("{}{}{}", self.directory, self.name, self.scope)
     }

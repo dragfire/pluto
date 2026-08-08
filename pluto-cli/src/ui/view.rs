@@ -165,7 +165,7 @@ pub fn render_history_tail(
     // In-flight tool rows are part of the live region, so history that ends
     // above them still needs its separator. Held results count too: a batch
     // whose calls have all resolved but not yet cemented still shows its
-    // collapsed `◌` row, with `running` already empty.
+    // collapsed spinner row, with `running` already empty.
     let live_visible = !screen.running.is_empty()
         || screen.has_held_results()
         || !render_item(&screen.live, width, screen.tick, theme, screen.layout).is_empty();
@@ -316,7 +316,7 @@ mod tests {
     use crate::ui::model::{
         CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, ToolGroupMember, UiLayout,
     };
-    use crate::ui::render::encode_line;
+    use crate::ui::render::{Span, encode_line};
     use crossterm::style::Color;
     use unicode_width::UnicodeWidthStr;
     use pluto_engine::agent::ToolStatus;
@@ -602,6 +602,30 @@ mod tests {
             UiLayout::Transcript,
         );
         assert!(!shown.is_empty());
+    }
+
+    /// An empty-turn notice renders as a muted remark, in both layouts: like
+    /// `Error` it is a turn-status signal, not content that zen suppresses.
+    #[test]
+    fn notice_renders_muted_in_both_layouts() {
+        let theme = Theme::dark();
+        for layout in [UiLayout::Transcript, UiLayout::Zen] {
+            let rows = render_item(
+                &LiveContent::Notice("no reply".to_string()),
+                40,
+                0,
+                &theme,
+                layout,
+            );
+            assert_eq!(row_text(&rows[0]), "no reply", "layout {layout:?}");
+            match &rows[0][0] {
+                Span::Styled { text, style } => {
+                    assert_eq!(text, "no reply");
+                    assert_eq!(style.foreground, Some(theme.muted));
+                }
+                other => panic!("expected a styled span, got {other:?}"),
+            }
+        }
     }
 
     /// Long reasoning occupies a fixed 3-row window holding the newest text,
@@ -984,6 +1008,41 @@ mod tests {
                 "    body",
                 "",
             ]
+        );
+    }
+
+    /// A running call's marker has to move. `on_tool_started` empties the live
+    /// region, so the `Thinking` spinner — the only animated thing on screen —
+    /// goes away exactly when the work begins; a static marker in its place
+    /// makes a slow `write_file` or `bash` read as a hung UI.
+    #[test]
+    fn an_in_flight_tool_row_animates_its_marker() {
+        use pluto_engine::agent::AgentEvent;
+
+        let mut screen = Screen::new();
+        screen.on_event(AgentEvent::ToolStarted {
+            id: "c0".to_string(),
+            name: "write_file".to_string(),
+            args: r#"{"absolute_path":"src/ui/view.rs"}"#.to_string(),
+        });
+
+        let marker = |screen: &Screen| {
+            let rows = lines_in(&layout(screen, 60, 40, &Theme::dark()), Region::Live);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            let row = rows.into_iter().next().unwrap();
+            assert!(row.ends_with(" write_file(src/ui/view.rs)"), "{row}");
+            row.chars().next().unwrap()
+        };
+
+        // Ticks only advance while the screen is busy, which a running call is.
+        let mut seen = vec![marker(&screen)];
+        for _ in 0..3 {
+            screen.tick();
+            seen.push(marker(&screen));
+        }
+        assert!(
+            seen.windows(2).all(|pair| pair[0] != pair[1]),
+            "the marker stalled across ticks: {seen:?}"
         );
     }
 

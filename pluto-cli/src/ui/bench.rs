@@ -43,7 +43,7 @@ pub enum Workload {
     LargeCementAppend,
     /// One announced batch of `read_file` calls, held and collapsed by the
     /// grouping path: mid-batch the live region shows the collapsed
-    /// `◌ Reading N files…` row, and settling cements a single `ToolGroup`.
+    /// `⠹ Reading N files…` row, and settling cements a single `ToolGroup`.
     ToolBatch,
 }
 
@@ -150,7 +150,7 @@ impl RenderCase {
                 // The batch starts mid-flight: the roster announced, every
                 // call started, two results already held — so the ordinary
                 // normalize/compile stages render the collapsed
-                // `◌ Reading 6 files…` live row via `Screen::live_tool_rows`,
+                // `⠹ Reading 6 files…` live row via `Screen::live_tool_rows`,
                 // and the cycle driver settles the rest to cement the group.
                 screen.on_event(AgentEvent::ToolBatch {
                     calls: batch_roster(TOOL_BATCH_SIZE),

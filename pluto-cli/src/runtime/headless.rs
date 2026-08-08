@@ -294,6 +294,18 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         loop_handle.abort();
                         return Ok(130);
                     }
+                    // An empty reply is still a completed turn in headless
+                    // terms (nothing to write), but it must not vanish without
+                    // a trace — surface the reason on stderr, then finish.
+                    AgentEvent::Notice(message) => {
+                        eprintln!("pluto: {message}");
+                        recorder.record(EventData::Terminal { status: "completed" })?;
+                        loop_handle.abort();
+                        let mut stdout = std::io::stdout().lock();
+                        stdout.write_all(final_text.as_bytes())?;
+                        stdout.flush()?;
+                        return Ok(0);
+                    }
                     AgentEvent::Error(message) => {
                         eprintln!("pluto agent: {message}");
                         recorder.record(EventData::Error { message })?;
