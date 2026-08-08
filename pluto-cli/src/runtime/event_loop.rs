@@ -5,7 +5,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use pluto_engine::agent::{AgentEvent, AgentRunner};
-use pluto_engine::store::{HistoryStore, SqliteStore};
+use pluto_engine::store::{HistoryStore, SessionSummary, SqliteStore};
 
 use super::effects::{ExecuteContext, ExecutionOutcome};
 use super::renderer::ActiveRenderer;
@@ -109,6 +109,7 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
         return Err(error);
     }
 
+    let mocked = mock_mode.is_some();
     let (ui_tx, mut ui_rx) = mpsc::channel::<UiMessage>(128);
     let (control_tx, control_rx) = mpsc::channel::<control::UiCommand>(16);
     let _loop_task = spawn_agent_loop(
@@ -272,9 +273,50 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     .await;
 
     let raw_mode_result = crossterm::terminal::disable_raw_mode();
+    // Printed before the error is propagated: a run that ended badly is exactly
+    // when getting back into the session matters most.
+    if let Some(hint) = resume_hint(
+        &db.list_sessions().await.unwrap_or_default(),
+        session_id,
+        mocked,
+    ) {
+        println!("{hint}");
+    }
     result?;
     raw_mode_result?;
     Ok(())
+}
+
+/// The parting line telling the user how to reopen this session, or `None` when
+/// there is nothing to reopen: a session that recorded no messages, or a mock
+/// run, whose store is thrown away with the process.
+///
+/// The invocation is echoed back as the user typed it (`cargo run --` and an
+/// installed `pluto` are both common here), so the line can be copied as-is.
+fn resume_hint(sessions: &[SessionSummary], session_id: &str, mocked: bool) -> Option<String> {
+    if mocked {
+        return None;
+    }
+    let recorded = sessions
+        .iter()
+        .any(|session| session.id == session_id && session.messages > 0);
+    if !recorded {
+        return None;
+    }
+    Some(format!(
+        "\nresume: {} --resume {session_id}",
+        program_name()
+    ))
+}
+
+/// How this process was invoked, for a hint the user can paste back.
+fn program_name() -> String {
+    std::env::args()
+        .next()
+        .as_deref()
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pluto".to_string())
 }
 
 fn spawn_agent_loop<H: HistoryStore + Send + Sync + 'static>(
@@ -477,8 +519,39 @@ fn translate_key(key: crossterm::event::KeyEvent) -> Key {
 
 #[cfg(test)]
 mod tests {
-    use super::{RESIZE_FOLLOWUP_DELAY, RESIZE_PREVIEW_INTERVAL};
+    use super::{RESIZE_FOLLOWUP_DELAY, RESIZE_PREVIEW_INTERVAL, resume_hint};
     use std::time::Duration;
+    use pluto_engine::store::SessionSummary;
+
+    fn session(id: &str, messages: usize) -> SessionSummary {
+        SessionSummary {
+            id: id.to_string(),
+            messages,
+            opening_prompt: "hello".to_string(),
+        }
+    }
+
+    /// The exit hint names the session that was actually just used, and only
+    /// when there is something in it worth reopening.
+    #[test]
+    fn resume_hint_names_a_session_that_recorded_something() {
+        let sessions = vec![session("older", 4), session("current", 2)];
+        let hint = resume_hint(&sessions, "current", false).expect("session has messages");
+        assert!(hint.contains("--resume current"), "{hint}");
+        assert!(
+            hint.starts_with('\n'),
+            "hint must clear the composer: {hint:?}"
+        );
+
+        // Nothing said, nothing to resume — and a mock run's store is thrown
+        // away with the process, so its id would never resolve.
+        assert_eq!(
+            resume_hint(&[session("current", 0)], "current", false),
+            None
+        );
+        assert_eq!(resume_hint(&sessions, "current", true), None);
+        assert_eq!(resume_hint(&sessions, "unknown", false), None);
+    }
 
     #[test]
     fn resize_timing_matches_the_inline_reflow_protocol() {
