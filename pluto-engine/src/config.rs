@@ -1,11 +1,25 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fs;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct EngineConfig {
     pub agent: AgentConfig,
     pub providers: ProvidersConfig,
+    /// Selectable models, keyed by the id used to choose one.
+    ///
+    /// A `[providers.*]` entry is an *endpoint* — a base URL and the credential
+    /// that opens it — and carries one model so a catalog is never required.
+    /// The catalog is how one endpoint offers several models: each entry names
+    /// the provider it dials and the model to ask for, and its key becomes the
+    /// id `default_model` selects.
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelConfig>,
+    /// Which catalog entry to use. Falls back to `[agent] active_provider`,
+    /// which selects a provider's own configured model.
+    #[serde(default)]
+    pub default_model: Option<String>,
     #[serde(default)]
     pub tools: ToolsConfig,
     #[serde(default)]
@@ -13,6 +27,20 @@ pub struct EngineConfig {
     pub log_level: Option<String>,
     #[serde(default)]
     pub runtime: Option<OpenAiRuntimeConfig>,
+}
+
+/// One selectable model: which endpoint serves it, and what to call it there.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelConfig {
+    /// Key in `[providers]` — the endpoint and credential this model uses.
+    pub provider: String,
+    /// Model identifier as the endpoint expects it on the wire.
+    pub model: String,
+    /// Tokens this model accepts. Feeds the context meter when the UI has no
+    /// explicit `context_limit`, so a catalog entry does not have to be
+    /// re-stated per install.
+    #[serde(default)]
+    pub max_context_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,8 +107,12 @@ pub struct ProvidersConfig {
     pub openrouter: Option<OpenRouterConfig>,
     pub google: Option<GoogleConfig>,
     pub lmstudio: Option<OpenRouterConfig>,
+    /// OpenCode Zen — OpenAI-compatible, credential in `OPENCODE_API_KEY`.
+    pub opencode: Option<OpenRouterConfig>,
 }
 
+/// An OpenAI-compatible endpoint: where to reach it, and the model to ask for
+/// when no catalog entry names one.
 #[derive(Debug, Deserialize)]
 pub struct OpenRouterConfig {
     pub model: String,
@@ -140,6 +172,14 @@ impl Default for ToolsConfig {
 }
 
 impl EngineConfig {
+    /// The registry key the session talks to: the catalog id when one is set,
+    /// otherwise the provider named by `[agent] active_provider`.
+    pub fn active_model(&self) -> &str {
+        self.default_model
+            .as_deref()
+            .unwrap_or(&self.agent.active_provider)
+    }
+
     pub fn load(path: &str) -> Result<Self> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file at {}", path))?;
@@ -209,6 +249,63 @@ mod tests {
         assert_eq!(config.tools.max_file_bytes, 16 * 1024 * 1024);
     }
 
+    /// The catalog is how one endpoint offers several models: entries share a
+    /// provider and differ only in the model they ask for. The entry key is the
+    /// id `default_model` selects, and `active_model` prefers it over the bare
+    /// provider name.
+    #[test]
+    fn model_catalog_entries_share_a_provider_and_name_the_default() {
+        let config: EngineConfig = toml::from_str(
+            r#"
+            default_model = "opencode/deepseek-v4-flash-free"
+            [agent]
+            active_provider = "opencode"
+            [providers.opencode]
+            model = "deepseek-v4-flash-free"
+            base_url = "https://opencode.ai/zen/v1"
+            [providers.openrouter]
+            model = "openrouter/free"
+            [models."opencode/deepseek-v4-flash-free"]
+            provider = "opencode"
+            model = "deepseek-v4-flash-free"
+            max_context_size = 200000
+            [models."openrouter/ling-tiny-free"]
+            provider = "openrouter"
+            model = "inclusionai/ling-3.0-tiny:free"
+            max_context_size = 262144
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.active_model(), "opencode/deepseek-v4-flash-free");
+        let entry = &config.models["opencode/deepseek-v4-flash-free"];
+        assert_eq!(entry.provider, "opencode");
+        // The id is a label; the wire model is what the endpoint is asked for.
+        assert_eq!(entry.model, "deepseek-v4-flash-free");
+        assert_eq!(entry.max_context_size, Some(200_000));
+        assert_eq!(
+            config.models["openrouter/ling-tiny-free"].model,
+            "inclusionai/ling-3.0-tiny:free"
+        );
+    }
+
+    /// A config predating the catalog still resolves: no `[models]`, no
+    /// `default_model`, and the active provider names its own model.
+    #[test]
+    fn active_model_falls_back_to_the_active_provider() {
+        let config: EngineConfig = toml::from_str(
+            r#"
+            [agent]
+            active_provider = "lmstudio"
+            [providers.lmstudio]
+            model = "local-model"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.active_model(), "lmstudio");
+        assert!(config.models.is_empty());
+    }
+
     /// Tools must not inherit the credential this process authenticates with.
     #[test]
     fn configured_providers_contribute_their_credential_to_the_exclusion_list() {
@@ -229,9 +326,34 @@ mod tests {
             excluded.contains(&"GEMINI_API_KEY".to_string()),
             "{excluded:?}"
         );
+        assert!(
+            !excluded.contains(&"OPENCODE_API_KEY".to_string()),
+            "{excluded:?}"
+        );
         // Providers that are not configured read no key, so exclude nothing.
         assert!(
             !excluded.contains(&"OPENROUTER_API_KEY".to_string()),
+            "{excluded:?}"
+        );
+    }
+
+    /// The OpenCode key must be hidden from tools on the same terms as every
+    /// other credential — it is the one this install authenticates with by
+    /// default, so a `bash` command must not be able to echo it back.
+    #[test]
+    fn opencode_credential_is_excluded_from_the_tool_environment() {
+        let config: EngineConfig = toml::from_str(
+            r#"
+            [agent]
+            active_provider = "opencode"
+            [providers.opencode]
+            model = "deepseek-v4-flash-free"
+            "#,
+        )
+        .unwrap();
+        let excluded = providers::credential_environment(&config.providers);
+        assert!(
+            excluded.contains(&"OPENCODE_API_KEY".to_string()),
             "{excluded:?}"
         );
     }

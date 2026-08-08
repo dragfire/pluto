@@ -179,6 +179,59 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// `pluto.toml` is rewritten on every layout/mode toggle, and the model
+    /// catalog lives in the same file. A round-trip that dropped `[models]` or
+    /// `default_model` would silently move the session back to whichever
+    /// provider `active_provider` names — after a keystroke, not a config edit.
+    #[test]
+    fn persist_ui_preserves_the_model_catalog() {
+        let dir = std::env::temp_dir().join(format!("pluto-config-models-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pluto.toml");
+        fs::write(
+            &path,
+            r#"default_model = "opencode/deepseek-v4-flash-free"
+
+[agent]
+active_provider = "opencode"
+
+[providers.opencode]
+base_url = "https://opencode.ai/zen/v1"
+model = "deepseek-v4-flash-free"
+
+[models."opencode/deepseek-v4-flash-free"]
+provider = "opencode"
+model = "deepseek-v4-flash-free"
+max_context_size = 200000
+
+[models."openrouter/ling-tiny-free"]
+provider = "openrouter"
+model = "inclusionai/ling-3.0-tiny:free"
+max_context_size = 262144
+"#,
+        )
+        .unwrap();
+
+        CliConfig::persist_ui(path.to_str().unwrap(), "build", "zen", "dark").unwrap();
+
+        let engine = pluto_engine::config::EngineConfig::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(engine.active_model(), "opencode/deepseek-v4-flash-free");
+        assert_eq!(engine.models.len(), 2);
+        assert_eq!(
+            engine.models["openrouter/ling-tiny-free"].model,
+            "inclusionai/ling-3.0-tiny:free"
+        );
+        assert_eq!(
+            engine.models["opencode/deepseek-v4-flash-free"].max_context_size,
+            Some(200_000)
+        );
+        // The toggle still landed.
+        let parsed: CliConfig = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed.ui.layout, "zen");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn ui_config_defaults_to_build_classic() {
         let dir = std::env::temp_dir().join(format!("pluto-config-default-{}", std::process::id()));

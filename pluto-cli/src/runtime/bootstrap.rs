@@ -59,23 +59,28 @@ pub async fn run() -> Result<()> {
     let llm_providers = if mock_mode.is_some() {
         providers::LlmProviderRegistry::new()
     } else {
-        providers::build_registry(&config.providers).await?
+        providers::build_registry(&config.providers, &config.models).await?
     };
     // Asked before the registry is handed to the session, and before the
     // terminal is taken over, so a slow provider delays a still-quiet startup
     // rather than stalling a live frame.
     let cli_config = load_cli_config();
+    let active_model = config.active_model().to_string();
     let context_limit = resolve_context_limit(
         &llm_providers,
-        &config.agent.active_provider,
+        &active_model,
         cli_config.ui.context_limit,
+        config
+            .models
+            .get(&active_model)
+            .and_then(|entry| entry.max_context_size),
     )
     .await;
 
     let tools = tools::build_registry(&config.tools);
     let spec: Arc<dyn Agent> = Arc::new(resolve_agent(
         &config.agent.active,
-        &config.agent.active_provider,
+        &active_model,
         &config.agents,
     )?);
     // Built from config rather than taken from `ExecutionPolicy::default()`,
@@ -134,19 +139,24 @@ pub async fn run() -> Result<()> {
 /// costs a moment and falls back rather than holding the terminal.
 const CONTEXT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Resolve the context meter's denominator: the configured value if there is
-/// one, otherwise whatever the active provider reports, otherwise the default.
+/// Resolve the context meter's denominator: `[ui] context_limit` if set, then
+/// the active model's catalog `max_context_size`, then whatever the provider
+/// reports, then the default.
 ///
 /// Configuration wins over the provider deliberately. The provider knows the
 /// endpoint's limit, but a person who wrote a number into `pluto.toml` has a
 /// reason — a self-imposed budget, or a gateway that truncates below what it
 /// advertises — and silently overriding it would make the setting look broken.
+/// The catalog entry sits between the two: it is configuration, but it
+/// describes the model rather than this install, so an explicit `[ui]` value
+/// still overrides it.
 async fn resolve_context_limit(
     providers: &providers::LlmProviderRegistry,
     active_provider: &str,
     configured: Option<u32>,
+    catalog: Option<u32>,
 ) -> u32 {
-    if let Some(configured) = configured {
+    if let Some(configured) = configured.or(catalog).filter(|limit| *limit > 0) {
         return configured;
     }
     let Some(provider) = providers.get(active_provider) else {

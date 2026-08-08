@@ -12,9 +12,10 @@ use async_trait::async_trait;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 
-use crate::config::ProvidersConfig;
+use crate::config::{ModelConfig, ProvidersConfig};
 use crate::registry::{Named, Registry};
 use crate::store::Message;
+use std::collections::BTreeMap;
 
 // --------- Streaming ------------
 #[derive(Debug)]
@@ -118,6 +119,11 @@ pub type LlmProviderRegistry = Registry<dyn LlmProvider>;
 const OPENROUTER_KEY_ENV: &str = "OPENROUTER_API_KEY";
 const GOOGLE_KEY_ENV: &str = "GEMINI_API_KEY";
 const LMSTUDIO_KEY_ENV: &str = "DUMMY_KEY";
+const OPENCODE_KEY_ENV: &str = "OPENCODE_API_KEY";
+
+/// Default endpoints for the providers that have a fixed public one.
+const OPENCODE_BASE_URL: &str = "https://opencode.ai/zen/v1";
+const LMSTUDIO_BASE_URL: &str = "http://localhost:1234/v1";
 
 /// The credential variables the configured providers read.
 ///
@@ -128,6 +134,7 @@ pub fn credential_environment(config: &ProvidersConfig) -> Vec<String> {
         (config.openrouter.is_some(), OPENROUTER_KEY_ENV),
         (config.google.is_some(), GOOGLE_KEY_ENV),
         (config.lmstudio.is_some(), LMSTUDIO_KEY_ENV),
+        (config.opencode.is_some(), OPENCODE_KEY_ENV),
     ];
     configured
         .into_iter()
@@ -136,9 +143,125 @@ pub fn credential_environment(config: &ProvidersConfig) -> Vec<String> {
         .collect()
 }
 
-pub async fn build_registry(config: &ProvidersConfig) -> Result<LlmProviderRegistry> {
+/// Point an OpenAI-compatible base URL at its chat-completions endpoint, so a
+/// config may give either form.
+fn chat_completions_url(base_url: &str) -> String {
+    if base_url.ends_with("/chat/completions") {
+        base_url.to_string()
+    } else {
+        format!("{}/chat/completions", base_url.trim_end_matches('/'))
+    }
+}
+
+/// Build one provider instance per catalog entry and register it under the
+/// entry's id.
+///
+/// Registering by id rather than by `Named::name` is what lets one endpoint
+/// serve several models: a provider instance is bound to a single model, so
+/// "three OpenRouter models" is three instances that differ only in the model
+/// they ask for. The id is the name a person writes in `default_model`.
+fn register_catalog(
+    registry: &mut LlmProviderRegistry,
+    client: &reqwest::Client,
+    config: &ProvidersConfig,
+    models: &BTreeMap<String, ModelConfig>,
+) -> Result<()> {
+    for (id, entry) in models {
+        let model = entry.model.clone();
+        let provider: Arc<dyn LlmProvider> = match entry.provider.as_str() {
+            "openrouter" => {
+                let key = std::env::var(OPENROUTER_KEY_ENV)
+                    .with_context(|| format!("model {id:?} needs {OPENROUTER_KEY_ENV}"))?;
+                let base_url = config
+                    .openrouter
+                    .as_ref()
+                    .and_then(|cfg| cfg.base_url.clone());
+                Arc::new(openrouter::new_openrouter(
+                    client.clone(),
+                    model,
+                    key,
+                    base_url,
+                ))
+            }
+            "google" => {
+                let key = std::env::var(GOOGLE_KEY_ENV)
+                    .with_context(|| format!("model {id:?} needs {GOOGLE_KEY_ENV}"))?;
+                Arc::new(google::GoogleProvider {
+                    client: client.clone(),
+                    model,
+                    api_key: key,
+                })
+            }
+            name @ ("opencode" | "lmstudio") => {
+                let (endpoint, key_env, fallback, default_url) = if name == "opencode" {
+                    (
+                        config.opencode.as_ref(),
+                        OPENCODE_KEY_ENV,
+                        None,
+                        OPENCODE_BASE_URL,
+                    )
+                } else {
+                    (
+                        config.lmstudio.as_ref(),
+                        LMSTUDIO_KEY_ENV,
+                        // A local server authenticates with anything.
+                        Some("lm-studio".to_string()),
+                        LMSTUDIO_BASE_URL,
+                    )
+                };
+                let key = match (std::env::var(key_env), fallback) {
+                    (Ok(key), _) => key,
+                    (Err(_), Some(fallback)) => fallback,
+                    (Err(_), None) => {
+                        anyhow::bail!("model {id:?} needs {key_env}");
+                    }
+                };
+                let base_url = endpoint
+                    .and_then(|cfg| cfg.base_url.clone())
+                    .unwrap_or_else(|| default_url.to_string());
+                Arc::new(openai::OpenAiCompatibleProvider::new(
+                    client.clone(),
+                    chat_completions_url(&base_url),
+                    model,
+                    key,
+                    if name == "opencode" {
+                        "opencode"
+                    } else {
+                        "lmstudio"
+                    },
+                ))
+            }
+            other => anyhow::bail!(
+                "model {id:?} names unknown provider {other:?}; \
+                 expected one of: openrouter, opencode, lmstudio, google"
+            ),
+        };
+        registry.register(id.clone(), provider);
+    }
+    Ok(())
+}
+
+pub async fn build_registry(
+    config: &ProvidersConfig,
+    models: &BTreeMap<String, ModelConfig>,
+) -> Result<LlmProviderRegistry> {
     let mut registry: LlmProviderRegistry = Registry::new();
     let client = reqwest::Client::new();
+
+    if let Some(oc_cfg) = &config.opencode {
+        let api_key = std::env::var(OPENCODE_KEY_ENV).context("Missing OPENCODE_API_KEY")?;
+        let base_url = oc_cfg
+            .base_url
+            .clone()
+            .unwrap_or_else(|| OPENCODE_BASE_URL.to_string());
+        registry.add(Arc::new(openai::OpenAiCompatibleProvider::new(
+            client.clone(),
+            chat_completions_url(&base_url),
+            oc_cfg.model.clone(),
+            api_key,
+            "opencode",
+        )));
+    }
 
     if let Some(or_cfg) = &config.openrouter {
         let api_key = std::env::var(OPENROUTER_KEY_ENV).context("Missing OPENROUTER_API_KEY")?;
@@ -164,23 +287,134 @@ pub async fn build_registry(config: &ProvidersConfig) -> Result<LlmProviderRegis
         // Fallback to "lm-studio" if the env var isn't perfectly set
         let api_key = std::env::var(LMSTUDIO_KEY_ENV).unwrap_or_else(|_| "lm-studio".to_string());
 
-        let mut base_url = lm_cfg
+        let base_url = lm_cfg
             .base_url
             .clone()
-            .unwrap_or_else(|| "http://localhost:1234/v1".to_string());
-        // Ensure it points to the chat completions endpoint if just the base path was given
-        if !base_url.ends_with("/chat/completions") {
-            base_url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-        }
+            .unwrap_or_else(|| LMSTUDIO_BASE_URL.to_string());
 
         registry.add(Arc::new(openai::OpenAiCompatibleProvider::new(
             client.clone(),
-            base_url,
+            chat_completions_url(&base_url),
             lm_cfg.model.clone(),
             api_key,
             "lmstudio",
         )));
     }
 
+    // Registered last so a catalog id always wins over a bare provider name
+    // that happens to collide with it.
+    register_catalog(&mut registry, &client, config, models)?;
+
     Ok(registry)
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    use crate::config::OpenRouterConfig;
+
+    fn catalog(entries: &[(&str, &str, &str)]) -> BTreeMap<String, ModelConfig> {
+        entries
+            .iter()
+            .map(|(id, provider, model)| {
+                (
+                    (*id).to_string(),
+                    ModelConfig {
+                        provider: (*provider).to_string(),
+                        model: (*model).to_string(),
+                        max_context_size: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// One endpoint, several models: each catalog entry becomes its own
+    /// provider instance registered under the entry's id, since an instance is
+    /// bound to a single model.
+    ///
+    /// Uses lmstudio because a local server authenticates with anything, so the
+    /// registration is exercised without a test mutating process environment
+    /// that its neighbours read.
+    #[test]
+    fn catalog_registers_one_instance_per_model_id() {
+        let config = ProvidersConfig {
+            lmstudio: Some(OpenRouterConfig {
+                model: "local-model".to_string(),
+                base_url: Some("http://localhost:1234/v1".to_string()),
+            }),
+            ..Default::default()
+        };
+        let models = catalog(&[
+            ("local/small", "lmstudio", "qwen-small"),
+            ("local/large", "lmstudio", "qwen-large"),
+        ]);
+
+        let mut registry: LlmProviderRegistry = Registry::new();
+        register_catalog(&mut registry, &reqwest::Client::new(), &config, &models).unwrap();
+
+        assert!(registry.get("local/small").is_some());
+        assert!(registry.get("local/large").is_some());
+        assert_eq!(registry.values().count(), 2);
+    }
+
+    /// An endpoint with no anonymous fallback fails at startup with the name of
+    /// the variable to set, rather than building a provider that 401s on the
+    /// first turn.
+    #[test]
+    fn a_catalog_entry_without_its_credential_names_the_variable() {
+        // Only meaningful when the ambient environment has no key; a developer
+        // machine with one configured is not a failing test.
+        if std::env::var(OPENCODE_KEY_ENV).is_ok() {
+            return;
+        }
+        let models = catalog(&[(
+            "opencode/deepseek-v4-flash-free",
+            "opencode",
+            "deepseek-v4-flash-free",
+        )]);
+        let error = register_catalog(
+            &mut Registry::new(),
+            &reqwest::Client::new(),
+            &ProvidersConfig::default(),
+            &models,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(OPENCODE_KEY_ENV), "{error}");
+    }
+
+    /// A typo in `provider` names a real endpoint or fails loudly at startup —
+    /// it must not silently produce a registry the session cannot dial.
+    #[test]
+    fn catalog_rejects_an_unknown_provider() {
+        let models = catalog(&[("some/model", "openai", "gpt-4")]);
+        let mut registry: LlmProviderRegistry = Registry::new();
+        let error = register_catalog(
+            &mut registry,
+            &reqwest::Client::new(),
+            &ProvidersConfig::default(),
+            &models,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("some/model"), "{error}");
+        assert!(error.contains("openrouter"), "{error}");
+    }
+
+    #[test]
+    fn base_url_reaches_chat_completions_from_either_form() {
+        assert_eq!(
+            chat_completions_url("https://opencode.ai/zen/v1"),
+            "https://opencode.ai/zen/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://opencode.ai/zen/v1/"),
+            "https://opencode.ai/zen/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://opencode.ai/zen/v1/chat/completions"),
+            "https://opencode.ai/zen/v1/chat/completions"
+        );
+    }
 }
