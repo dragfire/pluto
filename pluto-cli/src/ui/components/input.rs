@@ -258,7 +258,7 @@ pub fn dispatch(
                     screen.expand_tool(value);
                 }
                 None => {
-                    screen.expand_latest_tool();
+                    screen.expand_latest();
                 }
             }
             Vec::new()

@@ -201,7 +201,7 @@ impl UiState {
                 vec![UiEffect::PersistPreferences]
             }
             Key::Ctrl('o') => {
-                self.model.expand_latest_tool();
+                self.model.expand_latest();
                 Vec::new()
             }
             key => {

@@ -20,7 +20,7 @@ pub enum LiveContent {
         status: ToolStatus,
     },
     /// A user-requested full re-render of a previously truncated tool's output
-    /// (see `Screen::expand_latest_tool` / `Screen::expand_tool`). Always
+    /// (see `Screen::expand_latest` / `Screen::expand_tool`). Always
     /// cemented as a NEW item — the truncated `ToolComplete` original is never
     /// mutated. Its body renders in both layouts (explicit override of zen's
     /// summary-only rule). No `status`: the `↳` header is neutral; the
@@ -30,6 +30,12 @@ pub enum LiveContent {
         args: String,
         output: String,
     },
+    /// A user-requested full re-render of a reasoning block that the scrolling
+    /// window clipped (see `Screen::expand_latest`). Cemented as a NEW item
+    /// beneath the window, showing the thought from its beginning. Like
+    /// `ToolExpanded` it renders in both layouts — an explicit request beats
+    /// zen's "no reasoning" rule.
+    ReasoningExpanded(String),
     Error(String),
     Echo(String),
 }
@@ -42,6 +48,22 @@ impl LiveContent {
         match self {
             LiveContent::ToolComplete { name, output, .. } => {
                 crate::ui::toolview::is_truncated(name, output)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this is a reasoning block the 3-row window can clip, and so a
+    /// candidate for `ctrl+o`. The renderer's window is width-dependent and the
+    /// model is width-free, so this asks the width-free question the model can
+    /// answer soundly: does the text overflow the window even at the narrowest
+    /// width a transcript renders at? Wrapping only ever produces fewer rows as
+    /// the terminal widens, so a `false` here means "never clipped, at any
+    /// width" — never a thought silently stuck behind a key that does nothing.
+    pub(crate) fn is_clippable_reasoning(&self) -> bool {
+        match self {
+            LiveContent::Reasoning(text) => {
+                crate::ui::components::transcript::reasoning_may_clip(text)
             }
             _ => false,
         }
@@ -258,14 +280,14 @@ pub struct Screen {
     /// `push_char`/`pop_char`) plus explicit dismissal in `submit_input`.
     palette: Option<PaletteState>,
     command_error: Option<CommandParseError>,
-    /// Cement ids of truncated `ToolComplete` items that already have a
-    /// `ToolExpanded` companion (created via `ctrl+o` or `/expand`). Repeated
-    /// `ctrl+o` picks the most recent truncated tool NOT in this set, so it
-    /// cycles to progressively older tools instead of duplicating the newest
-    /// expansion. Explicit `/expand <n>` ignores the set for selection
+    /// Cement ids of clipped items — truncated tools and clipped reasoning —
+    /// that already have an expansion companion (created via `ctrl+o` or
+    /// `/expand`). Repeated `ctrl+o` picks the most recent clipped item NOT in
+    /// this set, so it walks back through the transcript instead of duplicating
+    /// the newest expansion. Explicit `/expand <n>` ignores the set for selection
     /// (explicit is explicit) but still records its target, keeping the
     /// "one companion per tool" rule consistent across both entry points.
-    expanded_tools: HashSet<u64>,
+    expanded_items: HashSet<u64>,
     next_cement_id: u64,
 }
 
@@ -292,7 +314,7 @@ impl Screen {
             busy: false,
             palette: None,
             command_error: None,
-            expanded_tools: HashSet::new(),
+            expanded_items: HashSet::new(),
             next_cement_id: 1,
         }
     }
@@ -803,34 +825,38 @@ impl Screen {
         self.output_tokens = self.output_tokens.saturating_add(output_tokens);
     }
 
-    /// Expand the most recent truncated `ToolComplete` that does NOT already
-    /// have an expansion companion (output exceeding `MAX_TOOL_BODY_LINES`) by
-    /// cementing a NEW `ToolExpanded` item that clones its name/args/full
-    /// output. Repeated calls cycle to progressively older truncated tools.
-    /// Returns `false` (no-op, no cement, no status flash) when nothing
-    /// truncated is left unexpanded — the caller stays silent.
-    pub fn expand_latest_tool(&mut self) -> bool {
-        let item = self
-            .truncated_tools()
-            .into_iter()
-            .rev()
-            .find(|item| !self.expanded_tools.contains(&item.id));
+    /// Expand the most recent clipped block that does NOT already have an
+    /// expansion companion — a truncated `ToolComplete` (output exceeding
+    /// `MAX_TOOL_BODY_LINES`) or a reasoning block the 3-row window can clip —
+    /// by cementing a NEW `ToolExpanded` / `ReasoningExpanded` item holding the
+    /// full content. Tools and thinking share one key and one ordering: `ctrl+o`
+    /// means "show me all of the last thing I could only partly see", and
+    /// repeated presses walk backwards through the transcript.
+    ///
+    /// Returns `false` (no-op, no cement, no status flash) when nothing clipped
+    /// is left unexpanded — the caller stays silent.
+    pub fn expand_latest(&mut self) -> bool {
+        let item = self.cemented.iter().rev().find(|item| {
+            !self.expanded_items.contains(&item.id)
+                && (item.content.is_truncated_tool() || item.content.is_clippable_reasoning())
+        });
         let Some(item) = item else {
             return false;
         };
         let id = item.id;
-        let LiveContent::ToolComplete {
-            name, args, output, ..
-        } = &item.content
-        else {
-            return false;
+        let expansion = match &item.content {
+            LiveContent::ToolComplete {
+                name, args, output, ..
+            } => LiveContent::ToolExpanded {
+                name: name.clone(),
+                args: args.clone(),
+                output: output.clone(),
+            },
+            LiveContent::Reasoning(text) => LiveContent::ReasoningExpanded(text.clone()),
+            _ => return false,
         };
-        self.cement(LiveContent::ToolExpanded {
-            name: name.clone(),
-            args: args.clone(),
-            output: output.clone(),
-        });
-        self.expanded_tools.insert(id);
+        self.cement(expansion);
+        self.expanded_items.insert(id);
         true
     }
 
@@ -859,7 +885,7 @@ impl Screen {
             args: args.clone(),
             output: output.clone(),
         });
-        self.expanded_tools.insert(id);
+        self.expanded_items.insert(id);
         true
     }
 
@@ -1224,7 +1250,7 @@ mod tests {
         let mut screen = Screen::new();
         screen.cemented.push(truncated_tool(1, "short\noutput"));
         screen.cemented.push(truncated_tool(2, "also short"));
-        assert!(!screen.expand_latest_tool());
+        assert!(!screen.expand_latest());
         assert_eq!(screen.cemented.len(), 2, "no-op must not cement");
     }
 
@@ -1237,7 +1263,7 @@ mod tests {
         screen
             .cemented
             .push(truncated_tool(2, &long_tool_output("second")));
-        assert!(screen.expand_latest_tool());
+        assert!(screen.expand_latest());
         assert_eq!(screen.cemented.len(), 3);
         match &screen.cemented[2].content {
             LiveContent::ToolExpanded { name, output, .. } => {
@@ -1246,6 +1272,64 @@ mod tests {
             }
             other => panic!("expected ToolExpanded, got {other:?}"),
         }
+    }
+
+    /// ctrl+o reaches thinking too: a reasoning block the 3-row window clips
+    /// expands to its full text, once, and short thoughts are never offered.
+    #[test]
+    fn expand_latest_expands_clipped_reasoning_once() {
+        let long = (1..=9)
+            .map(|n| format!("thought line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut screen = Screen::new();
+        screen.cemented.push(CementedItem {
+            id: 1,
+            content: LiveContent::Reasoning("brief".to_string()),
+        });
+        screen.cemented.push(CementedItem {
+            id: 2,
+            content: LiveContent::Reasoning(long.clone()),
+        });
+
+        assert!(screen.expand_latest());
+        assert_eq!(
+            screen.cemented.last().unwrap().content,
+            LiveContent::ReasoningExpanded(long)
+        );
+
+        // The short block is not clippable, so there is nothing left to expand.
+        assert!(!screen.expand_latest());
+        assert_eq!(screen.cemented.len(), 3);
+    }
+
+    /// One key, one ordering: the newest clipped block wins whether it is a
+    /// tool or a thought, and repeats walk backwards.
+    #[test]
+    fn expand_latest_interleaves_tools_and_reasoning() {
+        let long = "reasoning ".repeat(60);
+        let mut screen = Screen::new();
+        screen
+            .cemented
+            .push(truncated_tool(1, &long_tool_output("older")));
+        screen.cemented.push(CementedItem {
+            id: 2,
+            content: LiveContent::Reasoning(long.clone()),
+        });
+
+        assert!(screen.expand_latest());
+        assert_eq!(
+            screen.cemented.last().unwrap().content,
+            LiveContent::ReasoningExpanded(long)
+        );
+
+        assert!(screen.expand_latest());
+        assert!(matches!(
+            &screen.cemented.last().unwrap().content,
+            LiveContent::ToolExpanded { .. }
+        ));
+
+        assert!(!screen.expand_latest());
     }
 
     #[test]
@@ -1282,7 +1366,7 @@ mod tests {
             .cemented
             .push(truncated_tool(1, &long_tool_output("tag")));
         let base = screen.next_cement_id;
-        assert!(screen.expand_latest_tool());
+        assert!(screen.expand_latest());
         assert_eq!(screen.cemented.last().unwrap().id, base);
         assert_eq!(screen.next_cement_id, base + 1);
     }
@@ -1301,19 +1385,19 @@ mod tests {
             .push(truncated_tool(3, &long_tool_output("third")));
 
         // Repeated ctrl+o expands newest → older → oldest, never duplicating.
-        assert!(screen.expand_latest_tool());
+        assert!(screen.expand_latest());
         assert!(matches!(
             &screen.cemented[3].content,
             LiveContent::ToolExpanded { output, .. }
                 if output == &long_tool_output("third")
         ));
-        assert!(screen.expand_latest_tool());
+        assert!(screen.expand_latest());
         assert!(matches!(
             &screen.cemented[4].content,
             LiveContent::ToolExpanded { output, .. }
                 if output == &long_tool_output("second")
         ));
-        assert!(screen.expand_latest_tool());
+        assert!(screen.expand_latest());
         assert!(matches!(
             &screen.cemented[5].content,
             LiveContent::ToolExpanded { output, .. }
@@ -1321,7 +1405,7 @@ mod tests {
         ));
 
         // All three expanded: further ctrl+o is a silent no-op.
-        assert!(!screen.expand_latest_tool());
+        assert!(!screen.expand_latest());
         assert_eq!(screen.cemented.len(), 6);
     }
 
@@ -1351,13 +1435,13 @@ mod tests {
         ));
 
         // The recorded ids make ctrl+o pick the never-expanded tool.
-        assert!(screen.expand_latest_tool());
+        assert!(screen.expand_latest());
         assert!(matches!(
             &screen.cemented[4].content,
             LiveContent::ToolExpanded { output, .. }
                 if output == &long_tool_output("second")
         ));
-        assert!(!screen.expand_latest_tool());
+        assert!(!screen.expand_latest());
         assert_eq!(screen.cemented.len(), 5);
     }
 }

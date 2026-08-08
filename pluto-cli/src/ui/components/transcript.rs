@@ -4,7 +4,7 @@
 use termimad::MadSkin;
 
 use crate::theme::Theme;
-use crate::ui::components::text::{themed_wrapped, trim_trailing_blank_rows};
+use crate::ui::components::text::{styled, themed_wrapped, trim_trailing_blank_rows, wrap_text};
 use crate::ui::components::{View, ViewContext};
 use crate::ui::model::{CementedItem, LiveContent, Screen, UiLayout};
 use crate::ui::render::Span;
@@ -13,6 +13,26 @@ use crate::ui::view::Region;
 use pluto_engine::agent::ToolStatus;
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Terminal rows a reasoning block may occupy. Thinking is context, not the
+/// answer: it gets a small fixed window that scrolls rather than an unbounded
+/// share of the screen.
+const REASONING_ROWS: usize = 3;
+
+/// Gutter marker for the reasoning window, animated while the thought streams.
+/// The frames rotate the three dots of `∴` rather than swapping in unrelated
+/// glyphs, so the motion reads as one mark turning over — quieter than the tool
+/// spinner, which is what a background activity should be. Frame 0 is the
+/// resting shape every cemented block renders with.
+const REASONING_FRAMES: [&str; 2] = ["∴", "∵"];
+
+/// Ticks each reasoning frame holds. The tick drives the tool spinner at one
+/// frame per tick; the marker moves at a quarter of that.
+const REASONING_FRAME_TICKS: usize = 4;
+
+/// Narrowest content width a transcript renders at, used only to answer the
+/// width-free "can this reasoning ever be clipped?" question.
+const MIN_TRANSCRIPT_WIDTH: u16 = 20;
 
 /// Lays out the transcript: every rendered cemented item is a semantic block,
 /// separated from the next rendered block (or live content) by one cement-owned
@@ -125,6 +145,12 @@ pub(crate) fn render_cemented_item(
         LiveContent::ToolExpanded { name, args, output } => {
             render_expanded_tool(name, args, output, width, theme)
         }
+        // Cemented reasoning is settled text: the marker stops animating, and
+        // a clipped window earns its `ctrl+o` hint (offered only once thinking
+        // is done — the hint would be a moving target mid-stream).
+        LiveContent::Reasoning(text) if layout.shows_reasoning() => {
+            render_reasoning(text, width, theme, None, true)
+        }
         _ => render_item(&item.content, width, tick, skin, theme, layout),
     }
 }
@@ -215,6 +241,84 @@ fn render_expanded_tool(
     trim_trailing_blank_rows(lines)
 }
 
+/// Render reasoning as a fixed-height window over the wrapped text: at most
+/// `REASONING_ROWS` rows, holding the *last* ones, so a long thought scrolls
+/// past in place instead of pushing the rest of the transcript around. Every
+/// row is indented two columns, with the `∴` marker in the gutter of the first
+/// shown row — the marker belongs to the window, not to the text, so it stays
+/// visible once the opening rows have scrolled off.
+///
+/// `tick` animates that marker while the thought is still streaming (`None`
+/// once cemented — settled rows must render identically every frame, since
+/// scrollback is written once). `hint` appends the `ctrl+o` affordance when the
+/// window actually clipped something.
+fn render_reasoning(
+    text: &str,
+    width: u16,
+    theme: &Theme,
+    tick: Option<usize>,
+    hint: bool,
+) -> Vec<Span> {
+    let rows = reasoning_rows(text, body_width(width));
+    let hidden = rows.len().saturating_sub(REASONING_ROWS);
+    let marker = match tick {
+        Some(tick) => REASONING_FRAMES[(tick / REASONING_FRAME_TICKS) % REASONING_FRAMES.len()],
+        None => REASONING_FRAMES[0],
+    };
+    let mut spans: Vec<Span> = rows[hidden..]
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let gutter = if index == 0 {
+                format!("{marker} ")
+            } else {
+                "  ".to_string()
+            };
+            styled(&format!("{gutter}{row}"), theme.reasoning)
+        })
+        .collect();
+    if hint && hidden > 0 {
+        spans.extend(themed_wrapped(
+            &format!("  … +{hidden} lines · ctrl+o to expand"),
+            width,
+            theme.muted,
+        ));
+    }
+    spans
+}
+
+/// Render a reasoning block the user asked to see in full: the whole thought
+/// from its beginning, under a header that ties it back to the window above.
+fn render_expanded_reasoning(text: &str, width: u16, theme: &Theme) -> Vec<Span> {
+    let mut spans = themed_wrapped("↳ thinking — full text", width, theme.muted);
+    spans.extend(
+        reasoning_rows(text, body_width(width))
+            .iter()
+            .map(|row| styled(&format!("  {row}"), theme.reasoning)),
+    );
+    spans
+}
+
+/// Reasoning text wrapped to `width`, with trailing blank rows dropped —
+/// streamed chunks routinely end on a newline, and a window that spent a row on
+/// it would show two lines of thought instead of three.
+fn reasoning_rows(text: &str, width: u16) -> Vec<String> {
+    let mut rows = wrap_text(text, width);
+    while matches!(rows.last(), Some(row) if row.trim().is_empty()) {
+        rows.pop();
+    }
+    rows
+}
+
+/// Whether the reasoning window can clip `text` — the width-free question
+/// `Screen` asks before offering `ctrl+o` (see
+/// `LiveContent::is_clippable_reasoning`). Wrapping is monotonic in width, so
+/// measuring at the narrowest width a transcript renders at answers "at any
+/// width" for the negative case.
+pub(crate) fn reasoning_may_clip(text: &str) -> bool {
+    reasoning_rows(text, body_width(MIN_TRANSCRIPT_WIDTH)).len() > REASONING_ROWS
+}
+
 /// Columns available to a tool body, which is indented two columns.
 fn body_width(width: u16) -> u16 {
     width.saturating_sub(2).max(1)
@@ -247,9 +351,10 @@ pub(crate) fn render_item(
             trim_trailing_blank_rows(rendered.split('\n').map(Span::raw_ansi).collect::<Vec<_>>())
         }
         LiveContent::Reasoning(text) if !layout.shows_reasoning() => Vec::new(),
-        LiveContent::Reasoning(text) => {
-            trim_trailing_blank_rows(themed_wrapped(&format!("∴ {text}"), width, theme.reasoning))
-        }
+        LiveContent::Reasoning(text) => render_reasoning(text, width, theme, Some(tick), false),
+        // Expanded on request, so it renders in both layouts — same override
+        // `ToolExpanded` makes.
+        LiveContent::ReasoningExpanded(text) => render_expanded_reasoning(text, width, theme),
         LiveContent::ToolComplete { .. } => unreachable!("tools render via render_tool"),
         LiveContent::ToolExpanded { .. } => {
             unreachable!("expanded tools render via render_expanded_tool")

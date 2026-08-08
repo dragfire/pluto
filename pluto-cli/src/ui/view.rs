@@ -631,6 +631,127 @@ mod tests {
         assert!(!shown.is_empty());
     }
 
+    /// Long reasoning occupies a fixed 3-row window holding the newest text,
+    /// with the `∴` marker still in the gutter of the first shown row.
+    #[test]
+    fn long_reasoning_scrolls_in_a_three_row_window() {
+        let skin = MadSkin::default();
+        let theme = Theme::dark();
+        let text = (1..=8)
+            .map(|n| format!("line{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rows = render_item(
+            &LiveContent::Reasoning(text),
+            40,
+            0,
+            &skin,
+            &theme,
+            UiLayout::Transcript,
+        );
+        let text: Vec<String> = rows.iter().map(|row| strip_ansi(row.text())).collect();
+        assert_eq!(text, vec!["∴ line6", "  line7", "  line8"]);
+    }
+
+    /// Once thinking is done the block is cemented: the marker settles on `∴`
+    /// and a clipped window advertises `ctrl+o`. The expansion companion then
+    /// renders the thought from its beginning, in both layouts.
+    #[test]
+    fn cemented_reasoning_hints_at_expansion_and_expands_from_the_start() {
+        use crate::ui::components::transcript::render_cemented_item;
+
+        let skin = MadSkin::default();
+        let theme = Theme::dark();
+        let text = (1..=6)
+            .map(|n| format!("line{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let item = CementedItem {
+            id: 1,
+            content: LiveContent::Reasoning(text.clone()),
+        };
+        let rows: Vec<String> =
+            render_cemented_item(&item, 40, 0, &skin, &theme, UiLayout::Transcript, None)
+                .iter()
+                .map(|row| strip_ansi(row.text()))
+                .collect();
+        assert_eq!(
+            rows,
+            vec![
+                "∴ line4",
+                "  line5",
+                "  line6",
+                "  … +3 lines · ctrl+o to expand",
+            ]
+        );
+
+        for layout in [UiLayout::Transcript, UiLayout::Zen] {
+            let expanded: Vec<String> = render_item(
+                &LiveContent::ReasoningExpanded(text.clone()),
+                40,
+                0,
+                &skin,
+                &theme,
+                layout,
+            )
+            .iter()
+            .map(|row| strip_ansi(row.text()))
+            .collect();
+            assert_eq!(expanded.len(), 7, "{layout:?}: header + 6 lines");
+            assert_eq!(expanded[1], "  line1", "{layout:?}: starts at the top");
+            assert_eq!(expanded[6], "  line6");
+        }
+    }
+
+    /// The window marker animates while the thought streams, and settles on the
+    /// resting glyph once cemented — cemented rows are written to scrollback
+    /// once, so they may not depend on `tick`.
+    #[test]
+    fn reasoning_marker_animates_only_while_live() {
+        use crate::ui::components::transcript::render_cemented_item;
+
+        let skin = MadSkin::default();
+        let theme = Theme::dark();
+        let live = LiveContent::Reasoning("thinking".to_string());
+        let markers: Vec<String> = (0..8)
+            .map(|tick| {
+                let rows = render_item(&live, 40, tick, &skin, &theme, UiLayout::Transcript);
+                strip_ansi(rows[0].text())
+                    .chars()
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            markers.iter().any(|marker| marker != &markers[0]),
+            "marker never moved: {markers:?}"
+        );
+
+        let item = CementedItem {
+            id: 1,
+            content: live,
+        };
+        let settled: Vec<String> = (0..8)
+            .map(|tick| {
+                let rows = render_cemented_item(
+                    &item,
+                    40,
+                    tick,
+                    &skin,
+                    &theme,
+                    UiLayout::Transcript,
+                    None,
+                );
+                strip_ansi(rows[0].text())
+            })
+            .collect();
+        assert!(
+            settled.iter().all(|row| row == "∴ thinking"),
+            "cemented rows moved: {settled:?}"
+        );
+    }
+
     #[test]
     fn ansi_stripping_removes_sgr() {
         assert_eq!(strip_ansi("\x1b[31mred\x1b[39m"), "red");
