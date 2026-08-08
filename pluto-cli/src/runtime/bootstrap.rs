@@ -61,6 +61,17 @@ pub async fn run() -> Result<()> {
     } else {
         providers::build_registry(&config.providers).await?
     };
+    // Asked before the registry is handed to the session, and before the
+    // terminal is taken over, so a slow provider delays a still-quiet startup
+    // rather than stalling a live frame.
+    let cli_config = load_cli_config();
+    let context_limit = resolve_context_limit(
+        &llm_providers,
+        &config.agent.active_provider,
+        cli_config.ui.context_limit,
+    )
+    .await;
+
     let tools = tools::build_registry(&config.tools);
     let spec: Arc<dyn Agent> = Arc::new(resolve_agent(
         &config.agent.active,
@@ -99,7 +110,6 @@ pub async fn run() -> Result<()> {
         None => (uuid::Uuid::new_v4().to_string(), Vec::new()),
     };
     let catalog = ThemeCatalog::load(env::current_dir()?);
-    let cli_config = load_cli_config();
     let (initial_theme, initial_selection) = resolve_initial_theme(&args, &cli_config, &catalog)?;
 
     run_app(RunAppArgs {
@@ -114,8 +124,53 @@ pub async fn run() -> Result<()> {
         catalog,
         mock_mode,
         resumed,
+        context_limit,
     })
     .await
+}
+
+/// How long to wait for a provider's model catalog. Startup is blocked on this,
+/// so it is a courtesy timeout, not a retry budget: an unreachable endpoint
+/// costs a moment and falls back rather than holding the terminal.
+const CONTEXT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Resolve the context meter's denominator: the configured value if there is
+/// one, otherwise whatever the active provider reports, otherwise the default.
+///
+/// Configuration wins over the provider deliberately. The provider knows the
+/// endpoint's limit, but a person who wrote a number into `pluto.toml` has a
+/// reason — a self-imposed budget, or a gateway that truncates below what it
+/// advertises — and silently overriding it would make the setting look broken.
+async fn resolve_context_limit(
+    providers: &providers::LlmProviderRegistry,
+    active_provider: &str,
+    configured: Option<u32>,
+) -> u32 {
+    if let Some(configured) = configured {
+        return configured;
+    }
+    let Some(provider) = providers.get(active_provider) else {
+        return crate::ui::model::DEFAULT_CONTEXT_LIMIT;
+    };
+    let reported = tokio::time::timeout(CONTEXT_LOOKUP_TIMEOUT, provider.context_length())
+        .await
+        .unwrap_or_else(|_| {
+            tracing::debug!(
+                provider = active_provider,
+                "context length lookup timed out"
+            );
+            None
+        });
+    choose_context_limit(configured, reported)
+}
+
+/// Pick between what was configured, what the provider reported, and the
+/// built-in default, in that order.
+fn choose_context_limit(configured: Option<u32>, reported: Option<u32>) -> u32 {
+    configured
+        .or(reported)
+        .filter(|limit| *limit > 0)
+        .unwrap_or(crate::ui::model::DEFAULT_CONTEXT_LIMIT)
 }
 
 /// Number of transcript blocks replayed when resuming.
@@ -236,4 +291,21 @@ fn init_tracing(logs_dir: impl AsRef<Path>, filter: &str, enable_console: bool) 
         .with(tracing_subscriber::EnvFilter::new(filter))
         .init();
     guard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose_context_limit;
+    use crate::ui::model::DEFAULT_CONTEXT_LIMIT;
+
+    /// Configuration outranks the provider: a number someone wrote down is a
+    /// decision, not a guess. Absent both, the meter keeps its default rather
+    /// than dividing by an invented — or zero — window.
+    #[test]
+    fn configured_limit_outranks_the_reported_one() {
+        assert_eq!(choose_context_limit(Some(65_536), Some(1_000_000)), 65_536);
+        assert_eq!(choose_context_limit(None, Some(1_000_000)), 1_000_000);
+        assert_eq!(choose_context_limit(None, None), DEFAULT_CONTEXT_LIMIT);
+        assert_eq!(choose_context_limit(Some(0), None), DEFAULT_CONTEXT_LIMIT);
+    }
 }

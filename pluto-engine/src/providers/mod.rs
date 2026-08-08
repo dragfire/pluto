@@ -94,6 +94,18 @@ pub trait LlmProvider: Named + Send + Sync {
     // Returns a token stream
     async fn stream(&self, history: &[Message], tools: &[serde_json::Value])
     -> Result<TokenStream>;
+
+    /// Tokens this endpoint accepts for the model it is configured with, when
+    /// the provider will say.
+    ///
+    /// `None` means "did not say" — not "unlimited" — so a caller keeps its
+    /// configured value rather than inventing one. Two numbers are easily
+    /// confused here and the useful one is this: what the endpoint will accept
+    /// today, which for a routed or locally-loaded model is often well below
+    /// what the model was trained for.
+    async fn context_length(&self) -> Option<u32> {
+        None
+    }
 }
 
 pub type LlmProviderRegistry = Registry<dyn LlmProvider>;

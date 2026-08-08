@@ -56,3 +56,29 @@ pub struct ChunkUsage {
     pub completion_tokens: u32,
     pub total_tokens: u32,
 }
+
+// ---------- Model catalog ----------
+
+/// `GET {base}/models`, read permissively: the OpenAI shape carries no context
+/// length at all, while OpenRouter adds one per model and another per routed
+/// endpoint. Every field defaults, so the same struct reads both and simply
+/// answers `None` where the field does not exist.
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct ModelCatalog {
+    pub data: Vec<CatalogEntry>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct CatalogEntry {
+    pub id: String,
+    pub context_length: Option<u32>,
+    pub top_provider: Option<TopProvider>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct TopProvider {
+    pub context_length: Option<u32>,
+}

@@ -22,6 +22,11 @@ pub struct UiConfig {
     /// scrollback after a resize. Zero means unlimited replay.
     #[serde(default = "UiConfig::default_resize_reflow_max_rows")]
     pub resize_reflow_max_rows: usize,
+    /// Denominator of the context meter, in tokens. Set this only for providers
+    /// that will not report their own limit: when present it wins, because a
+    /// person who wrote a number down means it.
+    #[serde(default)]
+    pub context_limit: Option<u32>,
 }
 
 impl Default for UiConfig {
@@ -30,6 +35,7 @@ impl Default for UiConfig {
             mode: Self::default_mode(),
             layout: Self::default_layout(),
             resize_reflow_max_rows: Self::default_resize_reflow_max_rows(),
+            context_limit: None,
         }
     }
 }

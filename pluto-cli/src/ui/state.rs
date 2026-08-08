@@ -69,6 +69,12 @@ impl UiState {
         }
     }
 
+    /// Apply the resolved context-window size to the meter. Bootstrap-time,
+    /// like `apply_config`.
+    pub fn set_context_limit(&mut self, tokens: u32) {
+        self.model.set_context_limit(tokens);
+    }
+
     /// Seed a resumed session's transcript onto a fresh model. Like
     /// `apply_config`, a bootstrap-time write that happens before any reducer
     /// transition — not a reducer path, and never called once the loop runs.

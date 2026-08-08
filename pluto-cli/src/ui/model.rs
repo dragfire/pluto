@@ -320,6 +320,16 @@ impl Screen {
         }
     }
 
+    /// Set the context meter's denominator, resolved at bootstrap from config
+    /// or from what the provider reports. A bootstrap-time write like
+    /// `apply_config`, never a reducer transition. Zero is ignored: a meter
+    /// divided by nothing reports every session as full.
+    pub fn set_context_limit(&mut self, tokens: u32) {
+        if tokens > 0 {
+            self.context_limit = tokens;
+        }
+    }
+
     /// Rebuild a transcript from stored messages, newest `limit` blocks kept.
     ///
     /// Only the tail is replayed. The model still receives the whole history —
@@ -1418,6 +1428,17 @@ mod tests {
             }
             other => panic!("expected ToolExpanded, got {other:?}"),
         }
+    }
+
+    /// The meter's denominator comes from outside the model, so it defends
+    /// itself: zero would report every session as full.
+    #[test]
+    fn context_limit_ignores_a_zero_window() {
+        let mut screen = Screen::new();
+        screen.set_context_limit(128_000);
+        assert_eq!(screen.context_limit, 128_000);
+        screen.set_context_limit(0);
+        assert_eq!(screen.context_limit, 128_000);
     }
 
     /// ctrl+o reaches thinking too: a reasoning block the 3-row window clips

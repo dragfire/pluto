@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use crate::{
     providers::{
         LlmProvider, SseStreamParser, StopReason, StreamEvent, TokenStream, TokenUsage, ToolCall,
-        openai_types::StreamChunk,
+        openai_types::{ModelCatalog, StreamChunk},
         utils::{ToolCallAssembler, stream_sse},
     },
     registry::Named,
@@ -238,11 +238,72 @@ impl LlmProvider for OpenAiCompatibleProvider {
         }
         Ok(stream_sse(response, OpenAiParser::new()))
     }
+
+    /// Read the context length out of the endpoint's own model catalog.
+    ///
+    /// OpenRouter publishes one per model and another for the endpoint it
+    /// routes to; the routed number wins, since it is the one that will
+    /// actually reject a request. Plain OpenAI-compatible servers list models
+    /// without any size at all, which reads back as `None` — the catalog struct
+    /// is deliberately permissive so both shapes parse.
+    ///
+    /// Every failure is `None`. A context meter is not worth failing a launch
+    /// over, and the caller has a configured value to fall back to.
+    async fn context_length(&self) -> Option<u32> {
+        let response = self
+            .client
+            .get(models_url(&self.base_url))
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            tracing::debug!(status = %response.status(), "model catalog unavailable");
+            return None;
+        }
+        let catalog: ModelCatalog = response.json().await.ok()?;
+        let entry = catalog.data.iter().find(|entry| entry.id == self.model)?;
+        entry
+            .top_provider
+            .as_ref()
+            .and_then(|provider| provider.context_length)
+            .or(entry.context_length)
+    }
+}
+
+/// The catalog URL beside a chat-completions URL: `.../v1/chat/completions`
+/// becomes `.../v1/models`. Providers are configured by their completions
+/// endpoint, and this is the sibling every OpenAI-compatible server exposes.
+fn models_url(base_url: &str) -> String {
+    let root = base_url
+        .trim_end_matches('/')
+        .strip_suffix("/chat/completions")
+        .unwrap_or_else(|| base_url.trim_end_matches('/'));
+    format!("{root}/models")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenAiParser, SseStreamParser, StreamEvent};
+    use super::{OpenAiParser, SseStreamParser, StreamEvent, models_url};
+
+    /// Providers are configured by their completions endpoint; the catalog is
+    /// its sibling, whatever host it lives on.
+    #[test]
+    fn catalog_url_sits_beside_the_completions_endpoint() {
+        assert_eq!(
+            models_url("https://openrouter.ai/api/v1/chat/completions"),
+            "https://openrouter.ai/api/v1/models"
+        );
+        assert_eq!(
+            models_url("http://localhost:1234/v1/chat/completions/"),
+            "http://localhost:1234/v1/models"
+        );
+        // Already a root: left alone rather than mangled.
+        assert_eq!(
+            models_url("http://localhost:1234/v1"),
+            "http://localhost:1234/v1/models"
+        );
+    }
 
     fn event(data: &str) -> eventsource_stream::Event {
         eventsource_stream::Event {
