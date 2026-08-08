@@ -299,25 +299,34 @@ mod encoder_tests {
         );
     }
 
-    /// Protocol-boundary regression: the bytes emitted by the real backend
-    /// must make an independent terminal emulator scroll rows into scrollback.
-    /// Testing only `Backend<VirtualTerminal>` would miss a cursor-only
-    /// newline encoding that looks like a scrolling newline to the model.
+    /// Protocol-boundary regression: `TerminalCommand::NewLine` must encode as
+    /// a genuine scrolling advance, so that emitting more rows than the screen
+    /// holds makes an independent terminal emulator push the overflow into
+    /// scrollback. Testing only `Backend<VirtualTerminal>` would miss a
+    /// cursor-only newline encoding that looks like a scrolling newline to the
+    /// model.
+    ///
+    /// Driven at the encoder, not through the driver: which rows the driver
+    /// *chooses* to advance through is a dispatch decision (only cement may
+    /// scroll — see `regression_seeds::overtall_unsplittable_stream_leaks_no_live_rows_into_scrollback`),
+    /// and this test is about the byte encoding alone.
     #[test]
-    fn new_driver_scrolls_cemented_rows_in_vt100() {
-        let backend = CrosstermBackend::with_writer(Vec::new());
-        let mut driver = NewDriver::new(backend);
-        let frame = RenderFrame {
-            lines: ["cement-1", "cement-2", "cement-3", "live-1", "live-2"]
-                .into_iter()
-                .map(|text| RenderLine::new(Region::Live, text))
-                .collect(),
-            cursor: None,
-            viewport: crate::ui::geometry::Size::new(40, 3),
-        };
-        driver.render(&frame, &RenderFrame::default()).unwrap();
+    fn newline_command_scrolls_rows_into_vt100_scrollback() {
+        let mut backend = CrosstermBackend::with_writer(Vec::new());
+        for (index, text) in ["cement-1", "cement-2", "cement-3", "cement-4", "cement-5"]
+            .into_iter()
+            .enumerate()
+        {
+            if index > 0 {
+                backend.command(TerminalCommand::NewLine).unwrap();
+            }
+            backend
+                .write(&RenderLine::new(Region::Cement, text))
+                .unwrap();
+        }
+        backend.flush().unwrap();
 
-        let bytes = std::mem::take(driver.backend_mut().out.get_mut());
+        let bytes = std::mem::take(backend.out.get_mut());
         let mut parser = vt100::Parser::new(3, 40, 32);
         parser.process(&bytes);
 

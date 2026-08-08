@@ -379,4 +379,190 @@ mod regression_seeds {
             }
         }
     }
+
+    /// Render a stream frame-by-frame into a fixed terminal and return the
+    /// driver, so a test can inspect the transcript it left behind. `step` is
+    /// called before every frame with the chunk index; `steps` frames are
+    /// rendered, then `TurnComplete` and a final frame.
+    fn stream_into_terminal(
+        size: Size,
+        prompt: &str,
+        steps: usize,
+        mut step: impl FnMut(&mut Screen, usize),
+        mut after_frame: impl FnMut(usize, &NewDriver<VirtualTerminal>),
+    ) -> NewDriver<VirtualTerminal> {
+        let compiler = FrameCompiler::new(Theme::dark());
+        let registry = crate::ui::command::test_registry();
+        let width = crate::ui::geometry::inline_content_width(size.width).unwrap();
+        let mut screen = Screen::new();
+        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+        let mut previous = RenderFrame::default();
+
+        let render = |screen: &mut Screen,
+                      driver: &mut NewDriver<VirtualTerminal>,
+                      previous: &RenderFrame| {
+            let layout = view::normalize_with_registry(
+                screen,
+                compiler.theme(),
+                width,
+                size.height,
+                &registry,
+            );
+            let frame = compiler.compile_layout(layout, size);
+            driver.render(&frame, previous).unwrap();
+            frame
+        };
+
+        screen.input = prompt.into();
+        screen.submit_input();
+        for index in 0..steps {
+            step(&mut screen, index);
+            previous = render(&mut screen, &mut driver, &previous);
+            after_frame(index, &driver);
+        }
+        screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
+        let _ = render(&mut screen, &mut driver, &previous);
+        driver
+    }
+
+    fn normalized_scrollback(driver: &NewDriver<VirtualTerminal>) -> Vec<String> {
+        driver
+            .backend()
+            .scrollback_lines()
+            .iter()
+            .map(|line| crate::ui::test_utils::norm(line))
+            .collect()
+    }
+
+    fn assert_no_duplicate_scrollback(scrollback: &[String]) {
+        let mut seen = std::collections::BTreeSet::new();
+        for row in scrollback {
+            if row.is_empty() {
+                continue;
+            }
+            assert!(
+                seen.insert(row),
+                "duplicate row in scrollback: {row:?} in {scrollback:?}"
+            );
+        }
+    }
+
+    /// A live block that overflows the terminal and cannot be split at a
+    /// paragraph boundary (no blank lines) is never cemented mid-stream, so
+    /// every frame re-emits the whole block. The relative repaint path advances
+    /// with `NewLine` outside any scroll region, so each frame used to scroll
+    /// the block's own head into native scrollback — unreclaimable, and
+    /// repainted below itself on the next frame, duplicating the transcript
+    /// (~n²/2 leaked rows). Live rows must never reach scrollback: the viewport
+    /// clips them instead (`driver::render_explicit` -> `skip(clipped)`).
+    #[test]
+    fn overtall_unsplittable_stream_leaks_no_live_rows_into_scrollback() {
+        let size = Size::new(80, 8);
+        let rows = 17;
+        let driver = stream_into_terminal(
+            size,
+            "unique tall prompt",
+            rows,
+            |screen, index| screen.on_text_chunk(format!("unique tall line {index:02}\n")),
+            |index, driver| {
+                // Only the prompt is genuine cement while the answer streams;
+                // pre-fix this grew by a batch of live rows every frame.
+                let leaked = normalized_scrollback(driver)
+                    .into_iter()
+                    .filter(|row| row.starts_with("uniquetallline"))
+                    .count();
+                assert_eq!(
+                    leaked, 0,
+                    "live rows leaked into scrollback at step {index}"
+                );
+            },
+        );
+
+        let scrollback = normalized_scrollback(&driver);
+        assert_no_duplicate_scrollback(&scrollback);
+
+        // After the turn completes the block cements once, so every row appears
+        // exactly once across the whole transcript.
+        let transcript = scrollback
+            .iter()
+            .cloned()
+            .chain(
+                driver
+                    .backend()
+                    .visible_lines()
+                    .iter()
+                    .map(|line| crate::ui::test_utils::norm(line)),
+            )
+            .collect::<Vec<_>>();
+        for index in 0..rows {
+            let expected = format!("uniquetallline{index:02}");
+            assert_eq!(
+                transcript.iter().filter(|row| **row == expected).count(),
+                1,
+                "row lost or duplicated: {expected:?} in {transcript:?}"
+            );
+        }
+    }
+
+    /// The reported repro: a streaming markdown table. A table has no interior
+    /// blank line, so `paragraph_boundary` never finds a safe cut and the block
+    /// stays live and over-tall for the whole stream — the same path as
+    /// `overtall_unsplittable_stream_leaks_no_live_rows_into_scrollback`, with
+    /// the renderer's own table rows. Asserts only what does not depend on
+    /// table cell layout: no row of the live table may reach scrollback while
+    /// it streams. (Scrollback does legitimately gain the cemented prompt as
+    /// the growing block pushes it off the top — that is genuine cement.)
+    #[test]
+    fn overtall_table_stream_leaks_no_live_rows_into_scrollback() {
+        let size = Size::new(80, 8);
+        let table: Vec<String> = std::iter::once("| file | role |".to_string())
+            .chain(std::iter::once("| --- | --- |".to_string()))
+            .chain((0..15).map(|index| format!("| file{index:02}.rs | role{index:02} |")))
+            .collect();
+        let driver = stream_into_terminal(
+            size,
+            "unique table prompt",
+            table.len(),
+            |screen, index| screen.on_text_chunk(format!("{}\n", table[index])),
+            |index, driver| {
+                let leaked = normalized_scrollback(driver)
+                    .into_iter()
+                    .filter(|row| row.contains(".rs"))
+                    .count();
+                assert_eq!(
+                    leaked, 0,
+                    "live table rows leaked into scrollback at step {index}"
+                );
+            },
+        );
+
+        assert_no_duplicate_scrollback(&normalized_scrollback(&driver));
+    }
+
+    /// Control for the dispatch change: a block that *is* splittable still
+    /// cements incrementally through the relative path, so frames that
+    /// `render_full` handles correctly were not diverted.
+    #[test]
+    fn overtall_splittable_stream_still_cements_incrementally() {
+        let size = Size::new(80, 8);
+        let rows = 17;
+        let driver = stream_into_terminal(
+            size,
+            "unique split prompt",
+            rows,
+            |screen, index| screen.on_text_chunk(format!("unique split line {index:02}\n\n")),
+            |_, _| {},
+        );
+
+        let scrollback = normalized_scrollback(&driver);
+        assert!(
+            scrollback
+                .iter()
+                .filter(|row| row.starts_with("uniquesplitline"))
+                .count()
+                > 0,
+            "splittable content never cemented: {scrollback:?}"
+        );
+        assert_no_duplicate_scrollback(&scrollback);
+    }
 }

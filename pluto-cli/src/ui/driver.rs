@@ -113,15 +113,23 @@ impl<B: Backend> NewDriver<B> {
 
         let prev_live = live_lines(prev);
         let next_live = live_lines(frame);
+        // Both relative paths emit live rows separated by `NewLine`, outside any
+        // scroll region. A live block taller than the viewport therefore scrolls
+        // its own head into native scrollback, where the next frame's rewind can
+        // never reclaim it and the block is repainted below its own leaked rows.
+        // The absolute path clips instead — which is what the geometry already
+        // intends (`layout_from_anchor` -> `skip(clipped)`).
+        let overflowing = next_live.len() > frame.viewport.height as usize;
         let surgical = plan.append.is_empty()
             && prev_live.len() == next_live.len()
-            && next_live.len() <= frame.viewport.height as usize
+            && !overflowing
             && prev.cursor.is_some()
             && frame.cursor.is_some();
+        let relative = plan.append.is_empty() && !overflowing;
 
         if surgical {
             self.transaction(|this| this.render_surgical(frame, prev, prev_live, next_live))?;
-        } else if plan.append.is_empty() {
+        } else if relative {
             self.transaction(|this| this.render_full(frame, prev, &plan))?;
         } else {
             self.render_explicit(frame, &plan.append.iter().collect::<Vec<_>>(), false)?;
@@ -129,7 +137,10 @@ impl<B: Backend> NewDriver<B> {
 
         self.emission = next_emission;
         self.pending_resize = false;
-        if plan.append.is_empty() {
+        // Only the relative paths leave geometry the viewport has to infer;
+        // `render_explicit` placed the block itself through `layout`, and
+        // recording over that would forget the placement.
+        if relative {
             let cursor = frame.cursor.unwrap_or(crate::ui::render::CursorTarget {
                 rows_up: 0,
                 column: 0,
@@ -377,6 +388,14 @@ impl<B: Backend> NewDriver<B> {
         prev: &RenderFrame,
         plan: &crate::ui::render::ScrollbackPlan,
     ) -> Result<(), B::Error> {
+        // Precondition: the body fits the viewport. This path advances with
+        // `NewLine` outside any scroll region, so an over-tall body would scroll
+        // its own head into scrollback irrecoverably; the dispatch routes those
+        // frames to `render_explicit`, which clips.
+        debug_assert!(
+            plan.append.len() + plan.live_tail.len() <= frame.viewport.height as usize,
+            "render_full received a body taller than the viewport"
+        );
         // 1. Rewind to the top of the live body (distance derived from `prev`'s
         //    caret, mirroring legacy repaint_full).
         let rewind = live_top_to_caret(prev);
