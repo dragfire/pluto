@@ -2,10 +2,15 @@
 //! view over `Screen::cemented` / `Screen::live`; no behavior.
 
 use crate::theme::Theme;
-use crate::ui::components::text::{styled, themed_wrapped, trim_trailing_blank_rows, wrap_text};
+use crate::ui::components::text::{
+    styled, styled_bold, themed_wrapped, trim_trailing_blank_rows, wrap_styled, wrap_text,
+};
 use crate::ui::components::{View, ViewContext};
+use crate::ui::geometry::str_width;
 use crate::ui::markdown::{self, Row};
-use crate::ui::model::{CementedItem, LiveContent, LiveToolRow, Screen, ToolGroupMember, UiLayout};
+use crate::ui::model::{
+    CementedItem, LiveContent, LiveToolRow, Rail, Screen, ToolGroupMember, UiLayout,
+};
 use crate::ui::render::Span;
 use crate::ui::toolview::{self, tool_view};
 use crate::ui::view::Region;
@@ -33,6 +38,23 @@ const REASONING_FRAME_TICKS: usize = 4;
 /// width-free "can this reasoning ever be clipped?" question.
 const MIN_TRANSCRIPT_WIDTH: u16 = 20;
 
+/// Columns the turn rail's gutter occupies (`│ `). Taken off the content width,
+/// so a railed block wraps inside its rail instead of under it.
+const RAIL_WIDTH: u16 = 2;
+
+/// Column a call's target starts at, measured from after the status marker, so
+/// a turn's rows line up instead of stepping in and out with the length of each
+/// verb. `Searched` is the longest verb; the rest is [`TARGET_GAP`].
+const VERB_COLUMN: usize = 10;
+
+/// Least whitespace between a headline and the target it introduces.
+const TARGET_GAP: usize = 2;
+
+/// Blank columns kept between a headline and the right-margin ordinal. Below
+/// this the two read as one string, so the ordinal is dropped instead — it is
+/// an `/expand` handle, not content, and it may never push the headline around.
+const ORDINAL_GAP: usize = 2;
+
 /// Lays out the transcript: every rendered cemented item is a semantic block,
 /// separated from the next rendered block (or live content) by one cement-owned
 /// blank row.
@@ -50,7 +72,7 @@ impl View for TranscriptView {
                 truncated_seen += 1;
                 truncated_seen
             });
-            let spans = render_cemented_item(
+            let spans = render_cemented_block(
                 item,
                 ctx.width,
                 ctx.screen.tick,
@@ -61,7 +83,9 @@ impl View for TranscriptView {
             if spans.is_empty() {
                 continue;
             }
-            if let Some(cement_id) = preceding_block_id {
+            // A rail is one visual unit: the usual block separator would cut
+            // its gutter in half.
+            if let Some(cement_id) = preceding_block_id.filter(|_| !item.continues_rail()) {
                 ctx.push_plain(Region::Cement, "", Some(cement_id));
             }
             for row in spans {
@@ -128,6 +152,50 @@ pub(crate) fn render_running(screen: &Screen, width: u16, theme: &Theme) -> Vec<
         .collect()
 }
 
+/// Render a cemented item inside its turn rail, or plainly when it has none.
+///
+/// The rail is applied here rather than inside each block renderer so that
+/// every kind of block gets the same gutter and the same reduced content width,
+/// and so the block renderers stay unaware that turns exist.
+pub(crate) fn render_cemented_block(
+    item: &CementedItem,
+    width: u16,
+    tick: usize,
+    theme: &Theme,
+    layout: UiLayout,
+    truncated_ordinal: Option<usize>,
+) -> Vec<Row> {
+    let Some(rail) = item.rail else {
+        return render_cemented_item(item, width, tick, theme, layout, truncated_ordinal);
+    };
+    let inner = width.saturating_sub(RAIL_WIDTH).max(1);
+    let rows = render_cemented_item(item, inner, tick, theme, layout, truncated_ordinal);
+    if rows.is_empty() {
+        return rows;
+    }
+    let mut railed = Vec::new();
+    if let Rail::Opening { calls } = rail {
+        railed.extend(self::rows(themed_wrapped(
+            &format!("╭─ {calls} calls"),
+            width,
+            theme.muted,
+        )));
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        // The closing glyph belongs to the block's first row; what follows it
+        // is that block's own body, already past the end of the rail.
+        let gutter = match (rail, index) {
+            (Rail::Closing, 0) => "╰ ",
+            (Rail::Closing, _) => "  ",
+            _ => "│ ",
+        };
+        let mut prefixed = vec![styled(gutter, theme.muted)];
+        prefixed.extend(row);
+        railed.push(prefixed);
+    }
+    railed
+}
+
 pub(crate) fn render_cemented_item(
     item: &CementedItem,
     width: u16,
@@ -169,6 +237,12 @@ pub(crate) fn render_cemented_item(
 /// result renders as `path +added -removed` over a colored diff instead of the
 /// raw JSON report the tool actually returned.
 ///
+/// Only the status marker carries the status color. The headline used to be one
+/// full-width green run, which made every successful call shout as loudly as the
+/// one failure among them and left nothing to distinguish the file that was read
+/// from the fact that it was read. Now the verb and the directory recede and the
+/// basename is lit, so a column of calls reads down its targets.
+///
 /// `truncated_ordinal` is the 1-based ordinal of this tool among all truncated
 /// tools in the frame, computed in `TranscriptView` where the whole cemented
 /// list is visible (never per-item here — that would be unstable). `None` when
@@ -193,16 +267,30 @@ pub(crate) fn render_tool(
     };
     let view = tool_view(name, args, output);
     let truncated = view.is_truncated();
-    let ordinal = if truncated {
-        format!(" #{}", truncated_ordinal.unwrap_or(0))
-    } else {
-        String::new()
-    };
-    let mut lines = themed_wrapped(
-        &format!("{marker}{ordinal} {}", view.headline),
-        width,
-        color,
-    );
+
+    let mut headline = vec![styled(&format!("{marker} "), color)];
+    // What sits in the left column. A verb where one exists, otherwise the
+    // tool's own name — `bash` has no verb, since its command is the thing
+    // worth reading, but the name still belongs in the column or the targets
+    // of a mixed turn stop lining up under one another. A mutation is the one
+    // exemption: its headline is a unit (see `toolview::is_mutation`).
+    let label =
+        toolview::call_verb(name).or_else(|| (!toolview::is_mutation(name)).then_some(name));
+    match label {
+        Some(label) => {
+            let target = toolview::call_target(name, args);
+            headline.push(styled(&pad(label, VERB_COLUMN), theme.muted));
+            headline.push(styled(&target.directory, theme.muted));
+            headline.push(styled_bold(&target.name, theme.assistant));
+            headline.push(styled(&target.scope, theme.muted));
+        }
+        None => headline.push(styled(&view.headline, theme.assistant)),
+    }
+    if truncated && let Some(ordinal) = truncated_ordinal {
+        push_ordinal(&mut headline, ordinal, width, theme);
+    }
+    let mut lines: Vec<Span> = Vec::new();
+    let mut rows: Vec<Row> = wrap_styled(&headline, width);
     if layout.shows_tool_output() {
         let shown = if truncated {
             view.budget
@@ -217,9 +305,42 @@ pub(crate) fn render_tool(
         let hidden = view.lines.len() - view.budget;
         let hint = format!("  … +{hidden} lines · ctrl+o to expand");
         lines.extend(themed_wrapped(&hint, width, theme.muted));
-        return rows(lines);
+    } else {
+        lines = trim_trailing_blank_rows(lines);
     }
-    rows(trim_trailing_blank_rows(lines))
+    rows.extend(self::rows(lines));
+    rows
+}
+
+/// Pad `text` out to `columns`, never leaving less than [`TARGET_GAP`] after it
+/// — a headline wider than the column (`Read 4 files`) gives up the alignment
+/// rather than colliding with the target it introduces.
+fn pad(text: &str, columns: usize) -> String {
+    let width = str_width(text) as usize;
+    format!(
+        "{text}{}",
+        " ".repeat(columns.saturating_sub(width).max(TARGET_GAP))
+    )
+}
+
+/// Right-align `ordinal` at the far edge of a one-row headline.
+///
+/// The ordinal exists only as the `/expand <n>` handle, so it sits out of the
+/// reading path — and it yields entirely when the headline is long enough that
+/// placing it would either overlap the text or wrap the row. A handle is worth
+/// less than the line it labels.
+fn push_ordinal(headline: &mut Vec<Span>, ordinal: usize, width: u16, theme: &Theme) {
+    let ordinal = ordinal.to_string();
+    let used: usize = headline
+        .iter()
+        .map(|span| str_width(span.text()) as usize)
+        .sum();
+    let room = (width as usize).saturating_sub(used + ordinal.len());
+    if room < ORDINAL_GAP {
+        return;
+    }
+    headline.push(styled(&" ".repeat(room), theme.muted));
+    headline.push(styled(&ordinal, theme.muted));
 }
 
 /// Render a `ToolExpanded` cemented item: header `↳ {summary} — full output` in
@@ -245,19 +366,22 @@ fn render_expanded_tool(
     rows(trim_trailing_blank_rows(lines))
 }
 
-/// Render a collapsed batch: one status row naming what the calls did, one
-/// summary row naming what they did it to, and the expand hint.
+/// Render a collapsed batch: one row naming what the calls did and what they
+/// did it to, then the expand hint.
 ///
 /// ```text
-/// ✓ #1 Read 5 files
-///   src/main.rs, src/lib.rs, src/ui/mod.rs, +2 more
-///   … 5 outputs · ctrl+o to expand
+/// ✓ Read 4 files  view.rs, mod.rs, state.rs, +1 more     1
+///   … 4 outputs · ctrl+o to expand
 /// ```
+///
+/// The headline sits in the same verb column an individual call's does, so a
+/// group inside a turn lines up with the rows around it — a group is one call
+/// row that happens to name four files, not a differently shaped block.
 ///
 /// Unconditionally `✓`: only successful calls are ever folded into a group, so
 /// a failure keeps its own `✗` row and cannot hide behind this one.
 ///
-/// Takes no `UiLayout`, unlike `render_tool`. The target row is summary, not
+/// Takes no `UiLayout`, unlike `render_tool`. The target list is summary, not
 /// output — it is the collapsed stand-in for the headlines this group replaced,
 /// not the bodies — so zen's "summaries only" rule keeps it, and a group reads
 /// identically in both layouts.
@@ -268,14 +392,20 @@ fn render_group(
     theme: &Theme,
     truncated_ordinal: Option<usize>,
 ) -> Vec<Row> {
-    let ordinal = format!(" #{}", truncated_ordinal.unwrap_or(0));
     let headline = toolview::group_headline(name, members.len(), false);
-    let mut lines = themed_wrapped(&format!("✓{ordinal} {headline}"), width, theme.tool_result);
     let targets = toolview::group_targets(name, members.iter().map(|m| m.args.as_str()));
-    lines.extend(themed_wrapped(&format!("  {targets}"), width, theme.muted));
+    let mut summary = vec![
+        styled("✓ ", theme.tool_result),
+        styled(&pad(&headline, VERB_COLUMN), theme.muted),
+        styled_bold(&targets, theme.assistant),
+    ];
+    if let Some(ordinal) = truncated_ordinal {
+        push_ordinal(&mut summary, ordinal, width, theme);
+    }
+    let mut lines = wrap_styled(&summary, width);
     let hint = format!("  … {} outputs · ctrl+o to expand", members.len());
-    lines.extend(themed_wrapped(&hint, width, theme.muted));
-    rows(lines)
+    lines.extend(rows(themed_wrapped(&hint, width, theme.muted)));
+    lines
 }
 
 /// Render a `ToolGroupExpanded`: the group's header, then every member laid out

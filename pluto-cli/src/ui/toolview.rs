@@ -30,6 +30,15 @@ pub const MAX_DIFF_BODY_LINES: usize = 16;
 /// tools. Anything else is treated as opaque output.
 const DIFF_TOOLS: [&str; 2] = ["write_file", "edit_file"];
 
+/// Whether this tool's headline is a mutation report.
+///
+/// Such a headline carries the path and the diff stat as one unit
+/// (`edit_file(src/main.rs) +3 -1`), so it is the one kind that must not be
+/// split into the verb/target columns the other tools align on.
+pub(crate) fn is_mutation(name: &str) -> bool {
+    DIFF_TOOLS.contains(&name)
+}
+
 /// Calls to the same tool in one batch collapse into a group at this count.
 /// Two rows are still two rows: the collapse has to pay for the detail it hides.
 pub(crate) const GROUP_MIN: usize = 3;
@@ -42,6 +51,10 @@ const GROUP_TARGETS_SHOWN: usize = 3;
 /// How a tool's calls read once collapsed: `Reading 5 files…` while they run,
 /// `Read 5 files` once they have. The noun is plural because a group is never
 /// smaller than [`GROUP_MIN`].
+///
+/// `past` also names a *single* completed call (see [`call_verb`]), so a lone
+/// read and a collapsed group speak with one voice — `Read` over `Read 5 files`
+/// rather than `read_file(…)` over `Read 5 files`.
 pub(crate) struct GroupVerb {
     present: &'static str,
     past: &'static str,
@@ -82,6 +95,16 @@ pub(crate) fn is_groupable(name: &str) -> bool {
     group_verb(name).is_some()
 }
 
+/// How one completed call to `name` reads: `Read`, `Searched`, `Listed`.
+///
+/// `None` for a tool with no verb, which keeps the raw `name(args)` headline.
+/// The exemptions are the same ones grouping has, and for the same reason:
+/// `bash`'s command and a mutation's diff *are* the result, and a verb in front
+/// of them would push the thing worth reading further right.
+pub(crate) fn call_verb(name: &str) -> Option<&'static str> {
+    group_verb(name).map(|verb| verb.past)
+}
+
 /// The headline for a group of `count` calls to `name`: `Reading 5 files…`
 /// while they are in flight, `Read 5 files` once they have all settled.
 ///
@@ -99,14 +122,16 @@ pub(crate) fn group_headline(name: &str, count: usize, running: bool) -> String 
     }
 }
 
-/// The summary line under a cemented group: `src/main.rs, src/lib.rs, +3 more`.
+/// The target list beside a cemented group's headline: `main.rs, lib.rs,
+/// +3 more`.
 ///
-/// Built from [`call_target`] per member, so a group's targets read exactly as
-/// the parenthesized halves of the individual `read_file(path)` rows it
-/// replaced — including `search_files`' `pattern in glob` form, which needs no
-/// special case here.
+/// Built from [`call_target`] per member, so a group names its calls the way the
+/// individual rows it replaced do — including `search_files`' `pattern in glob`
+/// form, which needs no special case here. Only the lit half of each target is
+/// shown: the group already sits under one verb, and four repetitions of the
+/// same directory would spend the row on the part every member shares.
 pub(crate) fn group_targets<'a>(name: &str, args: impl Iterator<Item = &'a str>) -> String {
-    let targets: Vec<String> = args.map(|args| call_target(name, args)).collect();
+    let targets: Vec<String> = args.map(|args| call_target(name, args).short()).collect();
     let shown = targets
         .iter()
         .take(GROUP_TARGETS_SHOWN)
@@ -186,7 +211,7 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
             }
         }
         None => ToolView {
-            headline: format!("{name}({})", call_target(name, args)),
+            headline: call_label(name, args),
             lines: output.lines().map(str::to_owned).collect(),
             budget: MAX_TOOL_BODY_LINES,
             diff: false,
@@ -211,13 +236,46 @@ pub(crate) fn is_truncated(name: &str, output: &str) -> bool {
 /// show the one field that identifies the call; every other tool shows its
 /// arguments verbatim.
 pub(crate) fn call_label(name: &str, args: &str) -> String {
-    format!("{name}({})", call_target(name, args))
+    format!("{name}({})", call_target(name, args).text())
+}
+
+/// What identifies a call, split into the parts the transcript inks
+/// differently.
+///
+/// One green row per call made every completed call look equally important and
+/// buried the one word that distinguishes them. The split is what lets the
+/// renderer mute the shared context and light the part that differs — the file,
+/// the pattern, the command — without the renderer having to know how any tool
+/// names its arguments.
+pub(crate) struct CallTarget {
+    /// Leading directories, trailing `/` included, or empty when the target is
+    /// not a path.
+    pub(crate) directory: String,
+    /// The part that identifies the call at a glance: a basename, a search
+    /// pattern, a command.
+    pub(crate) name: String,
+    /// A qualifier that belongs with `name` but is not it — currently only a
+    /// scoped search's ` in {glob}`.
+    pub(crate) scope: String,
+}
+
+impl CallTarget {
+    /// The whole target as one string, for the places that render it in a
+    /// single ink: `name(target)` labels and the live `◌` rows.
+    pub(crate) fn text(&self) -> String {
+        format!("{}{}{}", self.directory, self.name, self.scope)
+    }
+
+    /// The target without its directory, for a group's target list.
+    pub(crate) fn short(&self) -> String {
+        format!("{}{}", self.name, self.scope)
+    }
 }
 
 /// The one field of `args` that identifies a call — the path it touches, the
 /// pattern it looks for, the command it runs. Shared by the individual call
 /// label and by a group's target list, so both name a call the same way.
-pub(crate) fn call_target(name: &str, args: &str) -> String {
+pub(crate) fn call_target(name: &str, args: &str) -> CallTarget {
     #[derive(Deserialize)]
     struct Identifying {
         #[serde(alias = "pattern", alias = "command")]
@@ -232,26 +290,54 @@ pub(crate) fn call_target(name: &str, args: &str) -> String {
         "list_directory",
         "bash",
     ];
+    // Tools whose identifying field is a filesystem path, and so the only ones
+    // whose target splits at the last `/`. A search pattern or a shell command
+    // may well contain a slash without anything before it being a directory.
+    const PATH_TOOLS: [&str; 4] = ["read_file", "write_file", "edit_file", "list_directory"];
+
+    let whole = |text: &str| CallTarget {
+        directory: String::new(),
+        name: text.to_owned(),
+        scope: String::new(),
+    };
     if !STRUCTURED.contains(&name) {
-        return args.to_owned();
+        return whole(args);
     }
     // Unparsable args degrade to the raw payload rather than vanishing.
     let Ok(parsed) = serde_json::from_str::<Identifying>(args) else {
-        return args.to_owned();
+        return whole(args);
     };
     // `list_directory` is the one tool whose path is optional, and omitting it
     // means the workspace root — which is what `.` names. Every other tool
     // requires the field, so its absence there is malformed args, and the raw
     // payload says more than a bare `.` would.
-    let Some(path) = parsed
+    let Some(value) = parsed
         .absolute_path
         .or_else(|| (name == "list_directory").then(|| ".".to_owned()))
     else {
-        return args.to_owned();
+        return whole(args);
     };
-    match parsed.glob {
-        Some(glob) => format!("{path} in {glob}"),
-        None => path,
+    let (directory, value) = if PATH_TOOLS.contains(&name) {
+        split_path(value)
+    } else {
+        (String::new(), value)
+    };
+    CallTarget {
+        directory,
+        name: value,
+        scope: parsed
+            .glob
+            .map_or_else(String::new, |glob| format!(" in {glob}")),
+    }
+}
+
+/// Split a path into its directories (trailing `/` kept, so the two halves
+/// concatenate back to the original) and its basename. A path that ends in `/`
+/// names no file, so it stays whole rather than lighting an empty basename.
+fn split_path(path: String) -> (String, String) {
+    match path.rfind('/') {
+        Some(at) if at + 1 < path.len() => (path[..=at].to_owned(), path[at + 1..].to_owned()),
+        _ => (String::new(), path),
     }
 }
 
@@ -396,6 +482,80 @@ mod tests {
         // A missing path is only a root for `list_directory`; elsewhere it is
         // malformed, and the payload says more than a bare `.` would.
         assert_eq!(call_label("read_file", "{}"), "read_file({})");
+    }
+
+    /// The renderer inks a target's halves differently, so the split has to
+    /// happen here, where what counts as a path is known. A search pattern or a
+    /// shell command may contain a slash without anything before it being a
+    /// directory.
+    #[test]
+    fn a_path_target_splits_into_a_directory_and_a_basename() {
+        let split = |name: &str, args: &str| {
+            let target = call_target(name, args);
+            (target.directory, target.name, target.scope)
+        };
+        assert_eq!(
+            split(
+                "read_file",
+                r#"{"absolute_path":"pluto-cli/src/ui/view.rs"}"#
+            ),
+            (
+                "pluto-cli/src/ui/".to_string(),
+                "view.rs".to_string(),
+                String::new()
+            )
+        );
+        // A bare name has no directory to mute.
+        assert_eq!(
+            split("read_file", r#"{"absolute_path":"Cargo.toml"}"#),
+            (String::new(), "Cargo.toml".to_string(), String::new())
+        );
+        // A trailing slash names no file, so the path stays whole rather than
+        // lighting an empty basename.
+        assert_eq!(
+            split("list_directory", r#"{"absolute_path":"src/ui/"}"#),
+            (String::new(), "src/ui/".to_string(), String::new())
+        );
+        // A pattern is not a path: it is lit whole, and only its glob recedes.
+        assert_eq!(
+            split("search_files", r#"{"pattern":"a/b","glob":"**/*.rs"}"#),
+            (String::new(), "a/b".to_string(), " in **/*.rs".to_string())
+        );
+        // Nor is a command.
+        assert_eq!(
+            split("bash", r#"{"command":"ls src/ui"}"#),
+            (String::new(), "ls src/ui".to_string(), String::new())
+        );
+    }
+
+    /// A lone call and a collapsed group speak with one voice — and a tool with
+    /// no verb has none invented for it, because its raw name is what carries
+    /// the result.
+    #[test]
+    fn a_single_call_borrows_the_group_verb_and_unverbed_tools_keep_their_name() {
+        assert_eq!(call_verb("read_file"), Some("Read"));
+        assert_eq!(call_verb("search_files"), Some("Searched"));
+        assert_eq!(call_verb("list_directory"), Some("Listed"));
+        for name in ["bash", "write_file", "edit_file", "unknown_tool"] {
+            assert_eq!(call_verb(name), None, "{name}");
+        }
+    }
+
+    /// A group's targets drop the directory every member shares: the row is
+    /// already under one verb, and four copies of `pluto-cli/src/ui/` would
+    /// spend it on the part that does not distinguish them.
+    #[test]
+    fn a_groups_targets_name_files_not_paths() {
+        let args = [
+            r#"{"absolute_path":"pluto-cli/src/ui/view.rs"}"#,
+            r#"{"absolute_path":"pluto-cli/src/ui/mod.rs"}"#,
+            r#"{"absolute_path":"pluto-cli/src/ui/state.rs"}"#,
+            r#"{"absolute_path":"pluto-cli/src/theme.rs"}"#,
+        ];
+        assert_eq!(
+            group_targets("read_file", args.iter().copied()),
+            "view.rs, mod.rs, state.rs, +1 more"
+        );
     }
 
     /// The cheap predicate and the laid-out view must never disagree, or the

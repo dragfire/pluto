@@ -227,10 +227,48 @@ pub const DEFAULT_CONTEXT_LIMIT: u32 = 200_000;
 /// the existing import sites.
 pub use crate::ui::toolview::{MAX_DIFF_BODY_LINES, MAX_TOOL_BODY_LINES};
 
+/// Where a cemented block sits in its turn's rail — the `╭─ │ ╰` gutter that
+/// ties one `AgentEvent::ToolBatch` roster together.
+///
+/// `None` for anything that stands on its own: a lone call, streamed text, an
+/// expansion companion, a restored transcript. A rail exists only where a batch
+/// cemented two or more blocks at once, which is also the only moment the whole
+/// roster is known (see `Screen::flush_batch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rail {
+    /// The first block, under a `╭─ {calls} calls` header. Counts *calls*, not
+    /// blocks: a turn that read four files and searched twice says `6 calls`
+    /// however many of those collapsed into a group.
+    Opening {
+        calls: usize,
+    },
+    Inside,
+    Closing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CementedItem {
     pub(crate) id: u64,
     pub(crate) content: LiveContent,
+    /// Set only by `flush_batch`; see [`Rail`].
+    pub(crate) rail: Option<Rail>,
+}
+
+impl CementedItem {
+    /// A block with no turn rail — everything but a multi-block batch.
+    pub(crate) fn new(id: u64, content: LiveContent) -> Self {
+        Self {
+            id,
+            content,
+            rail: None,
+        }
+    }
+
+    /// Whether this block continues the rail its predecessor opened, and so
+    /// must not be pushed away from it by the usual one-row block separator.
+    pub(crate) fn continues_rail(&self) -> bool {
+        matches!(self.rail, Some(Rail::Inside | Rail::Closing))
+    }
 }
 
 /// Byte offset of the last point in `markdown` that can be cut without
@@ -355,11 +393,10 @@ pub struct Screen {
     pub(crate) running: Vec<RunningTool>,
     /// Ids of the open batch, or `None` when nothing is being held.
     ///
-    /// Set only for a batch that can actually produce a group (see
-    /// `on_tool_batch`); every other batch keeps cementing each result the
-    /// moment it lands. Holding is what makes grouping possible, and it is also
-    /// what reorders cement into dispatch order — so it is confined to the
-    /// batches that grouping was going to reorder anyway.
+    /// Set for every batch of two or more calls (see `on_tool_batch`); a lone
+    /// call keeps cementing the moment it lands. Holding is what makes grouping
+    /// and the turn rail possible, and it is also what reorders cement into
+    /// dispatch order.
     batch: Option<HashSet<String>>,
     /// Resolved calls of the open batch, awaiting `flush_batch`.
     settled: Vec<SettledTool>,
@@ -987,29 +1024,30 @@ impl Screen {
         self.busy = true;
     }
 
-    /// Open a batch, but only if it could produce a group.
+    /// Open a batch, and hold its results, whenever it dispatched more than one
+    /// call.
     ///
-    /// Holding results costs the immediacy of seeing each one cement as it
-    /// lands, and it changes cement order from completion order to dispatch
-    /// order. Neither is worth paying for a batch that will render exactly as
-    /// it does today — a lone call, a pair, an all-`bash` batch — so those are
-    /// left entirely on the existing path.
+    /// This used to hold only the batches that could produce a group, on the
+    /// grounds that holding costs the immediacy of seeing each result cement as
+    /// it lands and reorders cement from completion order into dispatch order —
+    /// neither worth paying for a batch that would render the same either way.
+    /// The turn rail changed what "the same either way" means. A rail can only
+    /// be drawn once the whole roster is known: cement is written to scrollback
+    /// once and never revised, so a result cemented alone would have to claim
+    /// `╰` (it is, so far, the last of its turn) and then be rewritten to `│`
+    /// when its batch-mate landed. Holding is what makes the roster knowable at
+    /// the one moment the rows are written.
     ///
-    /// Note this only decides whether to *hold*. What actually collapses is
-    /// decided again in `flush_batch`, against the results: a batch of three
-    /// reads opens here, but cements as three ordinary rows if one of them
-    /// fails.
+    /// A batch of one still cements immediately: it has no rail to draw, so it
+    /// would pay the cost for nothing.
+    ///
+    /// Note this only decides whether to *hold*. What actually collapses, and
+    /// whether a rail is drawn at all, is decided again in `flush_batch`
+    /// against the results: a batch of three reads opens here, but cements as
+    /// three railed rows if one of them fails, and as one unrailed group if
+    /// none did.
     pub fn on_tool_batch(&mut self, calls: &[ToolBatchCall]) {
-        let mut groupable: HashMap<&str, usize> = HashMap::new();
-        for call in calls {
-            if crate::ui::toolview::is_groupable(&call.name) {
-                *groupable.entry(call.name.as_str()).or_default() += 1;
-            }
-        }
-        let collapses = groupable
-            .values()
-            .any(|&count| count >= crate::ui::toolview::GROUP_MIN);
-        self.batch = collapses.then(|| calls.iter().map(|call| call.id.clone()).collect());
+        self.batch = (calls.len() > 1).then(|| calls.iter().map(|call| call.id.clone()).collect());
         self.busy = true;
     }
 
@@ -1098,6 +1136,12 @@ impl Screen {
     /// the calls it gathers, and this is the one place cement order departs
     /// from anything the user could have predicted from the dispatch.
     ///
+    /// This is also where the turn rail is assigned, because it is the one
+    /// moment the whole turn is in hand: a block's `╭─ │ ╰` position cannot be
+    /// known while its batch-mates are still outstanding, and cemented rows are
+    /// never revised. Two or more blocks earn a rail; a turn that collapsed to
+    /// a single block is already one visual unit and gets none.
+    ///
     /// Idempotent and safe to call with nothing held, since every turn
     /// terminator calls it to guarantee no completed work is dropped.
     fn flush_batch(&mut self) {
@@ -1159,8 +1203,17 @@ impl Screen {
                     .collect(),
             });
         }
-        for block in blocks {
-            self.cement(block);
+        let last = blocks.len().saturating_sub(1);
+        let railed = blocks.len() > 1;
+        for (index, block) in blocks.into_iter().enumerate() {
+            let rail = railed.then_some(match index {
+                0 => Rail::Opening {
+                    calls: settled.len(),
+                },
+                index if index == last => Rail::Closing,
+                _ => Rail::Inside,
+            });
+            self.cement_railed(block, rail);
         }
         self.settle_live();
     }
@@ -1322,10 +1375,13 @@ impl Screen {
     }
 
     fn cement(&mut self, content: LiveContent) {
-        self.cemented.push(CementedItem {
-            id: self.next_cement_id,
-            content,
-        });
+        self.cement_railed(content, None);
+    }
+
+    fn cement_railed(&mut self, content: LiveContent, rail: Option<Rail>) {
+        let mut item = CementedItem::new(self.next_cement_id, content);
+        item.rail = rail;
+        self.cemented.push(item);
         self.next_cement_id = self.next_cement_id.saturating_add(1);
     }
 }
@@ -1333,7 +1389,8 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::{
-        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout, paragraph_boundary,
+        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Rail, Screen, UiLayout,
+        paragraph_boundary,
     };
     use pluto_engine::agent::{AgentEvent, ToolStatus};
 
@@ -1708,15 +1765,15 @@ mod tests {
     }
 
     fn truncated_tool(id: u64, output: &str) -> CementedItem {
-        CementedItem {
+        CementedItem::new(
             id,
-            content: LiveContent::ToolComplete {
+            LiveContent::ToolComplete {
                 name: "bash".to_string(),
                 args: "long".to_string(),
                 output: output.to_string(),
                 status: ToolStatus::Ok,
             },
-        }
+        )
     }
 
     #[test]
@@ -1768,14 +1825,13 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let mut screen = Screen::new();
-        screen.cemented.push(CementedItem {
-            id: 1,
-            content: LiveContent::Reasoning("brief".to_string()),
-        });
-        screen.cemented.push(CementedItem {
-            id: 2,
-            content: LiveContent::Reasoning(long.clone()),
-        });
+        screen.cemented.push(CementedItem::new(
+            1,
+            LiveContent::Reasoning("brief".to_string()),
+        ));
+        screen
+            .cemented
+            .push(CementedItem::new(2, LiveContent::Reasoning(long.clone())));
 
         assert!(screen.expand_latest());
         assert_eq!(
@@ -1797,10 +1853,9 @@ mod tests {
         screen
             .cemented
             .push(truncated_tool(1, &long_tool_output("older")));
-        screen.cemented.push(CementedItem {
-            id: 2,
-            content: LiveContent::Reasoning(long.clone()),
-        });
+        screen
+            .cemented
+            .push(CementedItem::new(2, LiveContent::Reasoning(long.clone())));
 
         assert!(screen.expand_latest());
         assert_eq!(
@@ -1967,12 +2022,12 @@ mod tests {
         });
     }
 
-    /// A batch below the collapse threshold keeps the immediate cement path:
-    /// nothing is held, and each result cements as it lands.
+    /// A lone call keeps the immediate cement path: it has no batch-mates to be
+    /// railed with, so holding it would cost immediacy for nothing.
     #[test]
-    fn small_batch_does_not_hold_results() {
+    fn a_single_call_batch_does_not_hold_its_result() {
         let mut screen = Screen::new();
-        let ids = dispatch_batch(&mut screen, "read_file", 2);
+        let ids = dispatch_batch(&mut screen, "read_file", 1);
 
         resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
         assert!(!screen.has_held_results());
@@ -1981,6 +2036,58 @@ mod tests {
             screen.cemented[0].content,
             LiveContent::ToolComplete { .. }
         ));
+        assert_eq!(screen.cemented[0].rail, None, "one block needs no rail");
+    }
+
+    /// A pair is below the collapse threshold but still a turn: it is held so
+    /// both rows can be written under one rail, which is only knowable once the
+    /// roster has closed.
+    #[test]
+    fn a_pair_is_held_and_cements_under_one_rail() {
+        let mut screen = Screen::new();
+        let ids = dispatch_batch(&mut screen, "read_file", 2);
+
+        resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
+        assert!(screen.has_held_results());
+        assert!(screen.cemented.is_empty(), "the roster is still open");
+
+        resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
+        assert!(!screen.has_held_results());
+        let rails: Vec<Option<Rail>> = screen.cemented.iter().map(|item| item.rail).collect();
+        assert_eq!(
+            rails,
+            vec![Some(Rail::Opening { calls: 2 }), Some(Rail::Closing)]
+        );
+    }
+
+    /// Rail positions count *calls*, and a turn that collapsed to one block is
+    /// already a single visual unit, so it gets no rail at all.
+    #[test]
+    fn rail_positions_span_the_blocks_a_turn_cemented() {
+        let mut screen = Screen::new();
+        let ids = dispatch_batch(&mut screen, "read_file", 3);
+        for id in &ids {
+            resolve(&mut screen, id, "read_file", ToolStatus::Ok);
+        }
+        assert_eq!(screen.cemented.len(), 1, "three reads collapse into one");
+        assert_eq!(screen.cemented[0].rail, None);
+
+        // The same three calls, one of them failed: three blocks, one rail, and
+        // the header still counts the three calls that were dispatched.
+        let mut screen = Screen::new();
+        let ids = dispatch_batch(&mut screen, "read_file", 3);
+        resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
+        resolve(&mut screen, &ids[1], "read_file", ToolStatus::Err);
+        resolve(&mut screen, &ids[2], "read_file", ToolStatus::Ok);
+        let rails: Vec<Option<Rail>> = screen.cemented.iter().map(|item| item.rail).collect();
+        assert_eq!(
+            rails,
+            vec![
+                Some(Rail::Opening { calls: 3 }),
+                Some(Rail::Inside),
+                Some(Rail::Closing),
+            ]
+        );
     }
 
     /// Three or more calls to a groupable tool hold their results until the

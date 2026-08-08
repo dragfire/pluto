@@ -1,0 +1,32 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+╭─ 3 calls
+│ ✓ Read      
+│ pluto-cli/src/ui/v
+│ iew.rs
+│   out0
+│ ✓ Searched  
+│ component in 
+│ **/*.rs
+│   out0
+│   out1
+│   out2
+│   … +2 lines · 
+│ ctrl+o to expand
+╰ ✓ bash      cargo 
+  test
+    out0
+    out1
+    out2
+    … +6 lines · 
+  ctrl+o to expand
+
+⠋ Thinking…
+╭──────────────────╮
+│ ›                │
+╰──────────────────╯
+[build] transcript  
+ctx 0/200000  in 0  
+out 0

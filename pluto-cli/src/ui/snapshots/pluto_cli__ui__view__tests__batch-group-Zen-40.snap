@@ -2,8 +2,7 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
-✓ #1 Read 4 files
-  src/main.rs, src/lib.rs, 
-src/state.rs, +1 more
+✓ Read 4 files  main.rs, lib.rs, 
+state.rs, +1 more
   … 4 outputs · ctrl+o to expand
 ›

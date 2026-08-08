@@ -154,7 +154,7 @@ pub fn render_history_tail(
     theme: &Theme,
     max_rows: Option<usize>,
 ) -> (Vec<RenderLine>, crate::ui::frame::EmissionState, usize) {
-    use crate::ui::components::transcript::{render_cemented_item, render_item};
+    use crate::ui::components::transcript::{render_cemented_block, render_item};
     use crate::ui::render::{Attributes, Span};
 
     let truncated_total = screen
@@ -174,6 +174,10 @@ pub fn render_history_tail(
     let mut rows = 0usize;
     let mut formatted_items = 0usize;
     let mut newer_visible = live_visible;
+    // Whether the block already formatted (the newer one) sits inside a turn
+    // rail, in which case no separator may come between them — the same rule
+    // `TranscriptView` applies walking the other way.
+    let mut newer_continues_rail = false;
     let mut latest_rows = 0usize;
     let latest_id = screen.cemented.last().map(|item| item.id);
 
@@ -183,7 +187,7 @@ pub fn render_history_tail(
             truncated_ordinal = truncated_ordinal.saturating_sub(1);
             ordinal
         });
-        let spans = render_cemented_item(item, width, screen.tick, theme, screen.layout, ordinal);
+        let spans = render_cemented_block(item, width, screen.tick, theme, screen.layout, ordinal);
         formatted_items += 1;
         let mut block = spans
             .into_iter()
@@ -194,7 +198,7 @@ pub fn render_history_tail(
                 attributes: Attributes::default(),
             })
             .collect::<Vec<_>>();
-        if !block.is_empty() && newer_visible {
+        if !block.is_empty() && newer_visible && !newer_continues_rail {
             block.push(RenderLine {
                 region: Region::Cement,
                 spans: vec![Span::plain("")],
@@ -209,6 +213,7 @@ pub fn render_history_tail(
             continue;
         }
         newer_visible = true;
+        newer_continues_rail = item.continues_rail();
         rows += block.len();
         blocks.push(block);
         if max_rows.is_some_and(|limit| rows >= limit) {
@@ -312,6 +317,7 @@ mod tests {
         CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, ToolGroupMember, UiLayout,
     };
     use crate::ui::render::encode_line;
+    use crossterm::style::Color;
     use unicode_width::UnicodeWidthStr;
     use pluto_engine::agent::ToolStatus;
 
@@ -325,25 +331,24 @@ mod tests {
     }
 
     fn tool_item(id: u64, status: ToolStatus) -> CementedItem {
-        CementedItem {
+        CementedItem::new(
             id,
-            content: LiveContent::ToolComplete {
+            LiveContent::ToolComplete {
                 name: "bash".to_string(),
                 args: "ls".to_string(),
                 output: "chunk\ncontent".to_string(),
                 status,
             },
-        }
+        )
     }
 
     #[test]
     fn history_tail_keeps_exact_newest_rows_and_separator_ownership() {
         let mut screen = Screen::new();
         for (id, text) in [(1, "old"), (2, "middle"), (3, "new界")] {
-            screen.cemented.push(CementedItem {
-                id,
-                content: LiveContent::Echo(text.to_string()),
-            });
+            screen
+                .cemented
+                .push(CementedItem::new(id, LiveContent::Echo(text.to_string())));
         }
         let (lines, emission, formatted) =
             render_history_tail(&screen, 40, &Theme::dark(), Some(3));
@@ -412,10 +417,9 @@ mod tests {
     #[test]
     fn cement_lines_are_tagged_with_ids() {
         let mut screen = Screen::new();
-        screen.cemented.push(CementedItem {
-            id: 7,
-            content: LiveContent::Echo("hi".to_string()),
-        });
+        screen
+            .cemented
+            .push(CementedItem::new(7, LiveContent::Echo("hi".to_string())));
         let frame = layout(&screen, 40, 20, &Theme::dark());
         assert!(frame.lines.iter().any(|l| l.cement_id == Some(7)));
     }
@@ -436,10 +440,9 @@ mod tests {
             LiveContent::Error("failure".to_string()),
         ];
         for (index, content) in contents.into_iter().enumerate() {
-            screen.cemented.push(CementedItem {
-                id: index as u64 + 1,
-                content,
-            });
+            screen
+                .cemented
+                .push(CementedItem::new(index as u64 + 1, content));
         }
 
         let frame = layout(&screen, 80, 40, &Theme::dark());
@@ -461,14 +464,13 @@ mod tests {
     #[test]
     fn wrapped_and_multiline_blocks_have_no_internal_spacers() {
         let mut screen = Screen::new();
-        screen.cemented.push(CementedItem {
-            id: 1,
-            content: LiveContent::Markdown("one two three four five six".to_string()),
-        });
-        screen.cemented.push(CementedItem {
-            id: 2,
-            content: tool_content(ToolStatus::Ok),
-        });
+        screen.cemented.push(CementedItem::new(
+            1,
+            LiveContent::Markdown("one two three four five six".to_string()),
+        ));
+        screen
+            .cemented
+            .push(CementedItem::new(2, tool_content(ToolStatus::Ok)));
 
         let frame = layout(&screen, 10, 40, &Theme::dark());
         let cement: Vec<_> = frame
@@ -490,10 +492,10 @@ mod tests {
     #[test]
     fn live_content_has_one_cement_owned_boundary_without_input_duplicate() {
         let mut screen = Screen::new();
-        screen.cemented.push(CementedItem {
-            id: 7,
-            content: LiveContent::Echo("question".to_string()),
-        });
+        screen.cemented.push(CementedItem::new(
+            7,
+            LiveContent::Echo("question".to_string()),
+        ));
         screen.live = LiveContent::Markdown("answer".to_string());
 
         let frame = layout(&screen, 80, 40, &Theme::dark());
@@ -528,18 +530,18 @@ mod tests {
     fn hidden_zen_reasoning_does_not_create_a_spacer() {
         let mut screen = Screen::new();
         screen.layout = UiLayout::Zen;
-        screen.cemented.push(CementedItem {
-            id: 1,
-            content: LiveContent::Echo("question".to_string()),
-        });
-        screen.cemented.push(CementedItem {
-            id: 2,
-            content: LiveContent::Reasoning("hidden".to_string()),
-        });
-        screen.cemented.push(CementedItem {
-            id: 3,
-            content: LiveContent::Markdown("answer".to_string()),
-        });
+        screen.cemented.push(CementedItem::new(
+            1,
+            LiveContent::Echo("question".to_string()),
+        ));
+        screen.cemented.push(CementedItem::new(
+            2,
+            LiveContent::Reasoning("hidden".to_string()),
+        ));
+        screen.cemented.push(CementedItem::new(
+            3,
+            LiveContent::Markdown("answer".to_string()),
+        ));
 
         let frame = layout(&screen, 80, 40, &Theme::dark());
         let blank_ids: Vec<_> = frame
@@ -634,10 +636,7 @@ mod tests {
             .map(|n| format!("line{n}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let item = CementedItem {
-            id: 1,
-            content: LiveContent::Reasoning(text.clone()),
-        };
+        let item = CementedItem::new(1, LiveContent::Reasoning(text.clone()));
         let rows: Vec<String> =
             render_cemented_item(&item, 40, 0, &theme, UiLayout::Transcript, None)
                 .iter()
@@ -690,10 +689,7 @@ mod tests {
             "marker never moved: {markers:?}"
         );
 
-        let item = CementedItem {
-            id: 1,
-            content: live,
-        };
+        let item = CementedItem::new(1, live);
         let settled: Vec<String> = (0..8)
             .map(|tick| {
                 let rows =
@@ -741,6 +737,256 @@ mod tests {
         assert!(ok.iter().any(|row| row_text(row).contains("chunk")));
     }
 
+    /// `(text, foreground, bold)` per span of a row — what the redesign is
+    /// actually about, and invisible to `row_text`.
+    fn inks(row: &[crate::ui::render::Span]) -> Vec<(String, Option<Color>, bool)> {
+        row.iter()
+            .map(|span| match span {
+                crate::ui::render::Span::Styled { text, style } => {
+                    (text.clone(), style.foreground, style.attributes.bold)
+                }
+                other => (other.text().to_string(), None, false),
+            })
+            .collect()
+    }
+
+    fn completed(name: &str, args: &str, output: &str, status: ToolStatus) -> CementedItem {
+        CementedItem::new(
+            1,
+            LiveContent::ToolComplete {
+                name: name.to_string(),
+                args: args.to_string(),
+                output: output.to_string(),
+                status,
+            },
+        )
+    }
+
+    /// Only the marker carries the status color, and the path splits: the
+    /// directory recedes, the basename is lit. A full-width green headline made
+    /// every success shout as loudly as the one failure beside it, and drowned
+    /// the one word that told the calls apart.
+    #[test]
+    fn a_completed_call_colors_its_marker_and_lights_only_the_basename() {
+        let theme = Theme::dark();
+        let item = completed(
+            "read_file",
+            r#"{"absolute_path":"pluto-cli/src/ui/view.rs"}"#,
+            "one line",
+            ToolStatus::Ok,
+        );
+        let rows = render_tool(&item, "one line", 60, &theme, UiLayout::Transcript, None);
+        assert_eq!(row_text(&rows[0]), "✓ Read      pluto-cli/src/ui/view.rs");
+        assert_eq!(
+            inks(&rows[0]),
+            vec![
+                ("✓ ".to_string(), Some(theme.tool_result), false),
+                ("Read      ".to_string(), Some(theme.muted), false),
+                ("pluto-cli/src/ui/".to_string(), Some(theme.muted), false),
+                ("view.rs".to_string(), Some(theme.assistant), true),
+            ]
+        );
+
+        // A failure recolors the marker and nothing else.
+        let failed = completed(
+            "read_file",
+            r#"{"absolute_path":"pluto-cli/src/ui/missing.rs"}"#,
+            "Unable to resolve existing path",
+            ToolStatus::Err,
+        );
+        let rows = render_tool(
+            &failed,
+            "Unable to resolve existing path",
+            60,
+            &theme,
+            UiLayout::Transcript,
+            None,
+        );
+        assert_eq!(inks(&rows[0])[0].1, Some(theme.error));
+        assert_eq!(inks(&rows[0])[1].1, Some(theme.muted));
+
+        // A search has no directory: the pattern is lit whole and only its
+        // glob scope is muted.
+        let searched = completed(
+            "search_files",
+            r#"{"pattern":"component","glob":"**/*.rs"}"#,
+            "hit",
+            ToolStatus::Ok,
+        );
+        let rows = render_tool(&searched, "hit", 60, &theme, UiLayout::Transcript, None);
+        assert_eq!(
+            inks(&rows[0]),
+            vec![
+                ("✓ ".to_string(), Some(theme.tool_result), false),
+                ("Searched  ".to_string(), Some(theme.muted), false),
+                ("component".to_string(), Some(theme.assistant), true),
+                (" in **/*.rs".to_string(), Some(theme.muted), false),
+            ]
+        );
+    }
+
+    /// A tool with no verb keeps its raw `name(args)` headline: for `bash` the
+    /// command is the thing worth reading, and `Ran  cargo test` would only
+    /// push it right.
+    #[test]
+    fn an_unverbed_tool_shares_the_verb_column_but_a_mutation_does_not() {
+        let theme = Theme::dark();
+
+        // `bash` has no verb — its command is the thing worth reading — but its
+        // name still takes the column, so in a turn mixing it with `Read` and
+        // `Searched` every target starts at the same place.
+        let item = completed(
+            "bash",
+            r#"{"command":"cargo test --workspace"}"#,
+            "ok",
+            ToolStatus::Ok,
+        );
+        let rows = render_tool(&item, "ok", 60, &theme, UiLayout::Transcript, None);
+        assert_eq!(row_text(&rows[0]), "✓ bash      cargo test --workspace");
+        let inked = inks(&rows[0]);
+        assert!(
+            inked.contains(&("bash      ".to_string(), Some(theme.muted), false)),
+            "{inked:?}"
+        );
+        assert!(
+            inked.contains(&(
+                "cargo test --workspace".to_string(),
+                Some(theme.assistant),
+                true
+            )),
+            "{inked:?}"
+        );
+
+        // A mutation is the one exemption: its headline carries the path and
+        // the diff stat as a unit, which columns would break apart.
+        let report = serde_json::json!({
+            "operation": "edit",
+            "path": "src/main.rs",
+            "lines_added": 3,
+            "lines_removed": 1,
+            "diff": "-alpha\n+beta\n",
+            "diff_truncated": false,
+        })
+        .to_string();
+        let item = completed(
+            "edit_file",
+            r#"{"absolute_path":"src/main.rs"}"#,
+            &report,
+            ToolStatus::Ok,
+        );
+        let rows = render_tool(&item, &report, 60, &theme, UiLayout::Transcript, None);
+        assert_eq!(row_text(&rows[0]), "✓ edit_file(src/main.rs) +3 -1");
+    }
+
+    /// The expand ordinal is a handle, not content: it is right-aligned out of
+    /// the reading path, and it yields entirely rather than colliding with a
+    /// headline or wrapping the row it labels.
+    #[test]
+    fn the_expand_ordinal_yields_before_it_collides() {
+        let theme = Theme::dark();
+        let output = (0..(MAX_TOOL_BODY_LINES + 2))
+            .map(|n| format!("line{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let item = completed(
+            "read_file",
+            r#"{"absolute_path":"src/ui/view.rs"}"#,
+            &output,
+            ToolStatus::Ok,
+        );
+        let headline = "✓ Read      src/ui/view.rs";
+
+        let render = |width: u16| {
+            let rows = render_tool(
+                &item,
+                &output,
+                width,
+                &theme,
+                UiLayout::Transcript,
+                Some(17),
+            );
+            row_text(&rows[0])
+        };
+        // Room for the gap: the ordinal sits at the far edge, muted and bare.
+        let wide = render(40);
+        assert_eq!(wide, format!("{headline}{}17", " ".repeat(12)));
+        assert_eq!(wide.chars().count(), 40);
+        // Exactly the gap still fits.
+        assert_eq!(
+            render((headline.chars().count() + 4) as u16),
+            format!("{headline}  17")
+        );
+        // One column less and the ordinal is dropped rather than crowding the
+        // headline or pushing it onto a second row.
+        assert_eq!(
+            render((headline.chars().count() + 3) as u16),
+            headline.to_string()
+        );
+    }
+
+    /// A turn of two or more blocks is drawn as one unit: a `╭─ n calls`
+    /// header, a `│ ` gutter, and a `╰ ` on the last block, with no separator
+    /// row cutting the rail in half. A lone call renders exactly as before.
+    #[test]
+    fn a_multi_call_turn_is_drawn_inside_one_rail() {
+        use pluto_engine::agent::{AgentEvent, ToolBatchCall};
+
+        let dispatch = |screen: &mut Screen, names: &[&str]| {
+            screen.on_event(AgentEvent::ToolBatch {
+                calls: names
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| ToolBatchCall {
+                        id: format!("c{index}"),
+                        name: (*name).to_string(),
+                    })
+                    .collect(),
+            });
+            for (index, name) in names.iter().enumerate() {
+                screen.on_event(AgentEvent::ToolStarted {
+                    id: format!("c{index}"),
+                    name: (*name).to_string(),
+                    args: format!(r#"{{"absolute_path":"src/f{index}.rs"}}"#),
+                });
+            }
+            for (index, name) in names.iter().enumerate() {
+                screen.on_event(AgentEvent::ToolResult {
+                    id: format!("c{index}"),
+                    name: (*name).to_string(),
+                    output: "body".to_string(),
+                    status: ToolStatus::Ok,
+                });
+            }
+        };
+
+        let mut single = Screen::new();
+        dispatch(&mut single, &["read_file"]);
+        let rows = lines_in(&layout(&single, 60, 40, &Theme::dark()), Region::Cement);
+        // The trailing blank row is the separator the live region owns.
+        assert_eq!(rows, vec!["✓ Read      src/f0.rs", "  body", ""]);
+
+        // Three calls to different tools cannot collapse, so the turn cements
+        // three blocks and the rail ties them together.
+        let mut turn = Screen::new();
+        dispatch(&mut turn, &["read_file", "list_directory", "bash"]);
+        let rows = lines_in(&layout(&turn, 60, 40, &Theme::dark()), Region::Cement);
+        assert_eq!(
+            rows,
+            vec![
+                "╭─ 3 calls",
+                "│ ✓ Read      src/f0.rs",
+                "│   body",
+                "│ ✓ Listed    src/f1.rs",
+                "│   body",
+                // The unverbed tool holds the same column, so the three
+                // targets line up under one another.
+                "╰ ✓ bash      src/f2.rs",
+                "    body",
+                "",
+            ]
+        );
+    }
+
     /// An `edit_file` result reaches the frame as a diff, not as the JSON
     /// report the engine actually returned: a path-and-line-stat summary, one
     /// colored row per diff line, and truncation at the *diff* budget rather
@@ -766,15 +1012,15 @@ mod tests {
         };
         let screen_with = |output: String| {
             let mut screen = Screen::new();
-            screen.cemented.push(CementedItem {
-                id: 1,
-                content: LiveContent::ToolComplete {
+            screen.cemented.push(CementedItem::new(
+                1,
+                LiveContent::ToolComplete {
                     name: "edit_file".to_string(),
                     args: r#"{"absolute_path":"/w/src/main.rs","old_text":"gone"}"#.to_string(),
                     output,
                     status: ToolStatus::Ok,
                 },
-            });
+            ));
             screen
         };
 
@@ -819,7 +1065,10 @@ mod tests {
         let long = MAX_DIFF_BODY_LINES + 3;
         let frame = layout(&screen_with(hunk(long)), 60, 40, &Theme::dark());
         let rows = lines_in(&frame, Region::Cement);
-        assert!(rows[0].contains("✓ #1 edit_file"), "{rows:?}");
+        // A mutation keeps its raw `name(path) +a -r` headline; the expand
+        // ordinal sits at the right margin instead of inside it.
+        assert!(rows[0].starts_with("✓ edit_file"), "{rows:?}");
+        assert!(rows[0].ends_with(" 1"), "{rows:?}");
         // long + 2 body lines (hunk header, deletion), MAX_DIFF_BODY_LINES shown.
         let hidden = long + 2 - MAX_DIFF_BODY_LINES;
         assert!(
@@ -834,22 +1083,21 @@ mod tests {
     /// input containing a wide character.
     fn canonical_screen() -> Screen {
         let mut screen = Screen::new();
-        screen.cemented.push(CementedItem {
-            id: 1,
-            content: LiveContent::Echo("summarize".to_string()),
-        });
-        screen.cemented.push(CementedItem {
-            id: 2,
-            content: LiveContent::Markdown("**bold** and `code` table".to_string()),
-        });
-        screen.cemented.push(CementedItem {
-            id: 3,
-            content: LiveContent::Reasoning("reasoning text".to_string()),
-        });
-        screen.cemented.push(CementedItem {
-            id: 4,
-            content: tool_content(ToolStatus::Ok),
-        });
+        screen.cemented.push(CementedItem::new(
+            1,
+            LiveContent::Echo("summarize".to_string()),
+        ));
+        screen.cemented.push(CementedItem::new(
+            2,
+            LiveContent::Markdown("**bold** and `code` table".to_string()),
+        ));
+        screen.cemented.push(CementedItem::new(
+            3,
+            LiveContent::Reasoning("reasoning text".to_string()),
+        ));
+        screen
+            .cemented
+            .push(CementedItem::new(4, tool_content(ToolStatus::Ok)));
         screen.input = "界cmd".to_string();
         screen
     }
@@ -912,10 +1160,9 @@ mod tests {
         for status in [ToolStatus::Ok, ToolStatus::Err] {
             let mut screen = canonical_screen();
             screen.cemented.pop();
-            screen.cemented.push(CementedItem {
-                id: 4,
-                content: tool_content(status),
-            });
+            screen
+                .cemented
+                .push(CementedItem::new(4, tool_content(status)));
             let frame = layout(&screen, 40, 40, &Theme::dark());
             let text: Vec<String> = frame
                 .lines
@@ -944,23 +1191,23 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let truncated_item = CementedItem {
-            id: 1,
-            content: LiveContent::ToolComplete {
+        let truncated_item = CementedItem::new(
+            1,
+            LiveContent::ToolComplete {
                 name: "bash".to_string(),
                 args: "cargo clippy".to_string(),
                 output: long_output.clone(),
                 status: ToolStatus::Ok,
             },
-        };
-        let expanded_item = CementedItem {
-            id: 2,
-            content: LiveContent::ToolExpanded {
+        );
+        let expanded_item = CementedItem::new(
+            2,
+            LiveContent::ToolExpanded {
                 name: "bash".to_string(),
                 args: "cargo clippy".to_string(),
                 output: long_output.clone(),
             },
-        };
+        );
 
         // Rendered separately so `contains`/`!contains` assertions stay scoped
         // to one block (the expanded body would re-introduce the hidden lines).
@@ -975,8 +1222,14 @@ mod tests {
                 .map(|l| l.plain_text())
                 .collect::<Vec<_>>()
                 .join("\n");
-            // Summary carries the 1-based ordinal in both layouts.
-            assert!(joined.contains("#1"), "{ui_layout:?}:\n{joined}");
+            // Summary carries the 1-based ordinal, right-aligned, in both
+            // layouts.
+            assert!(
+                joined
+                    .lines()
+                    .any(|row| row.starts_with("✓ bash") && row.ends_with(" 1")),
+                "{ui_layout:?}:\n{joined}"
+            );
             match ui_layout {
                 UiLayout::Transcript => {
                     // First MAX lines visible, hidden ones not, hint present.
@@ -1158,6 +1411,70 @@ mod tests {
         }
     }
 
+    /// One turn's calls under one rail, per layout/width: the `╭─ n calls`
+    /// header, the `│ ` gutter carrying a truncated body and its hint, and the
+    /// `╰ ` on the last block. The rail is charged to the content width, so this
+    /// also pins that a railed row never grows past the terminal.
+    #[test]
+    fn golden_turn_rail() {
+        use pluto_engine::agent::{AgentEvent, ToolBatchCall};
+
+        let calls = [
+            (
+                "read_file",
+                r#"{"absolute_path":"pluto-cli/src/ui/view.rs"}"#,
+            ),
+            (
+                "search_files",
+                r#"{"pattern":"component","glob":"**/*.rs"}"#,
+            ),
+            ("bash", r#"{"command":"cargo test"}"#),
+        ];
+        for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
+            for width in [20u16, 40u16, 80u16] {
+                let mut screen = Screen::new();
+                screen.layout = ui_layout;
+                screen.on_event(AgentEvent::ToolBatch {
+                    calls: calls
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (name, _))| ToolBatchCall {
+                            id: format!("c{index}"),
+                            name: (*name).to_string(),
+                        })
+                        .collect(),
+                });
+                for (index, (name, args)) in calls.iter().enumerate() {
+                    screen.on_event(AgentEvent::ToolStarted {
+                        id: format!("c{index}"),
+                        name: (*name).to_string(),
+                        args: (*args).to_string(),
+                    });
+                }
+                for (index, (name, _)) in calls.iter().enumerate() {
+                    screen.on_event(AgentEvent::ToolResult {
+                        id: format!("c{index}"),
+                        name: (*name).to_string(),
+                        // The first call is long enough to truncate, so the
+                        // rail has to carry a hint row and an ordinal too.
+                        output: (0..=index * 4).map(|n| format!("out{n}\n")).collect(),
+                        status: ToolStatus::Ok,
+                    });
+                }
+                let frame = layout(&screen, width, 40, &Theme::dark());
+                assert!(
+                    frame.lines.iter().all(|line| line.display_width() <= width),
+                    "{ui_layout:?} {width}: a row outgrew the terminal"
+                );
+                let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
+                insta::assert_snapshot!(
+                    format!("turn-rail-{ui_layout:?}-{width}"),
+                    text.join("\n")
+                );
+            }
+        }
+    }
+
     /// A collapsed batch group (summary + targets + expand hint) and its
     /// expanded companion, per layout/width. Groups render identically in both
     /// layouts — the target row is summary, not body — and the expanded form
@@ -1188,13 +1505,13 @@ mod tests {
             for width in [20u16, 40u16, 80u16] {
                 let mut collapsed = Screen::new();
                 collapsed.layout = ui_layout;
-                collapsed.cemented.push(CementedItem {
-                    id: 1,
-                    content: LiveContent::ToolGroup {
+                collapsed.cemented.push(CementedItem::new(
+                    1,
+                    LiveContent::ToolGroup {
                         name: "read_file".to_string(),
                         members: members.clone(),
                     },
-                });
+                ));
                 let frame = layout(&collapsed, width, 40, &Theme::dark());
                 let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
                 let name = format!("batch-group-{ui_layout:?}-{width}");
@@ -1202,13 +1519,13 @@ mod tests {
 
                 let mut expanded = Screen::new();
                 expanded.layout = ui_layout;
-                expanded.cemented.push(CementedItem {
-                    id: 1,
-                    content: LiveContent::ToolGroupExpanded {
+                expanded.cemented.push(CementedItem::new(
+                    1,
+                    LiveContent::ToolGroupExpanded {
                         name: "read_file".to_string(),
                         members: members.clone(),
                     },
-                });
+                ));
                 let frame = layout(&expanded, width, 40, &Theme::dark());
                 let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
                 let name = format!("batch-expanded-{ui_layout:?}-{width}");

@@ -2,8 +2,8 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
-✓ #1 bash(cargo 
-clippy)
+✓ bash      cargo 
+clippy
   line0
   line1
   line2

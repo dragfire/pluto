@@ -4,7 +4,7 @@
 use crossterm::style::Color;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::ui::render::{Span, Style};
+use crate::ui::render::{Attributes, Span, Style};
 
 /// One theme-color `Styled` span.
 pub(crate) fn styled(text: &str, color: Color) -> Span {
@@ -15,6 +15,62 @@ pub(crate) fn styled(text: &str, color: Color) -> Span {
             ..Default::default()
         },
     )
+}
+
+/// One theme-color `Styled` span, bolded — the lit half of a two-tone run such
+/// as a tool call's `directory/` + `basename`.
+pub(crate) fn styled_bold(text: &str, color: Color) -> Span {
+    Span::styled(
+        text,
+        Style {
+            foreground: Some(color),
+            attributes: Attributes {
+                bold: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+}
+
+/// Wrap a run of differently-inked spans to `width`, one row per wrapped line.
+///
+/// Layered on [`wrap_text`] rather than wrapping the spans directly: a tool
+/// headline whose verb, directory and basename carry different ink has to break
+/// in exactly the places the single-ink helper would, or the same text would
+/// wrap differently depending on how many colors it happened to use. `wrap_text`
+/// keeps every byte of its input — the space it breaks on stays on the row above
+/// — so the inks can be re-applied by byte offset afterwards.
+pub(crate) fn wrap_styled(spans: &[Span], width: u16) -> Vec<Vec<Span>> {
+    let plain: String = spans.iter().map(Span::text).collect();
+    let mut rows = Vec::new();
+    let mut start = 0usize;
+    for line in wrap_text(&plain, width) {
+        let end = start + line.len();
+        let mut row: Vec<Span> = Vec::new();
+        let mut at = 0usize;
+        for span in spans {
+            let (span_start, span_end) = (at, at + span.text().len());
+            at = span_end;
+            let (from, to) = (span_start.max(start), span_end.min(end));
+            if from >= to {
+                continue;
+            }
+            let slice = &span.text()[from - span_start..to - span_start];
+            row.push(match span {
+                Span::Styled { style, .. } => Span::styled(slice, *style),
+                _ => Span::plain(slice),
+            });
+        }
+        // A blank wrapped line still owns a row; an empty span list would make
+        // it vanish and shift everything below it up one.
+        if row.is_empty() {
+            row.push(Span::plain(""));
+        }
+        rows.push(row);
+        start = end;
+    }
+    rows
 }
 
 /// Drop trailing rows whose display text is blank. Streamed text (reasoning,
