@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use dotenvy::dotenv;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::fmt::format::FmtSpan;
@@ -12,7 +12,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use pluto_engine::agent::{Agent, resolve_agent};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::providers;
-use pluto_engine::store::SqliteStore;
+use pluto_engine::store::{HistoryStore, SqliteStore};
 use pluto_engine::tools::{self, ExecutionContext, ExecutionPolicy};
 
 use super::event_loop::{RunAppArgs, run_app};
@@ -52,6 +52,10 @@ pub async fn run() -> Result<()> {
         Arc::new(SqliteStore::connect(db_path.to_str().unwrap()).await?)
     };
 
+    if crate::config::sessions_arg(&args) {
+        return print_sessions(&db).await;
+    }
+
     let llm_providers = if mock_mode.is_some() {
         providers::LlmProviderRegistry::new()
     } else {
@@ -81,7 +85,19 @@ pub async fn run() -> Result<()> {
         spec,
     );
 
-    let session_id = uuid::Uuid::new_v4().to_string();
+    // Resolved after the store is open, since both listing and "latest" need it.
+    let (session_id, resumed) = match crate::config::resume_arg(&args)? {
+        Some(target) => {
+            let id = resolve_session(db.as_ref(), target).await?;
+            let history = db.load_history(&id).await?;
+            // A session interrupted mid-turn has no tasks still running, so it
+            // resumes idle rather than waiting on tools that died with it.
+            db.update_state(&id, pluto_engine::agent::AgentState::Idle)
+                .await?;
+            (id, history)
+        }
+        None => (uuid::Uuid::new_v4().to_string(), Vec::new()),
+    };
     let catalog = ThemeCatalog::load(env::current_dir()?);
     let cli_config = load_cli_config();
     let (initial_theme, initial_selection) = resolve_initial_theme(&args, &cli_config, &catalog)?;
@@ -97,8 +113,61 @@ pub async fn run() -> Result<()> {
         initial_selection,
         catalog,
         mock_mode,
+        resumed,
     })
     .await
+}
+
+/// Number of transcript blocks replayed when resuming.
+///
+/// The model receives the whole history regardless — that is `load_history`'s
+/// job — but replaying every block would push thousands of rows into terminal
+/// scrollback before the prompt appears. Visual replay and model context are
+/// deliberately different lengths.
+pub(super) const RESUMED_BLOCKS_SHOWN: usize = 12;
+
+/// Turn a `--resume` target into a concrete session id.
+async fn resolve_session(db: &SqliteStore, target: crate::config::ResumeTarget) -> Result<String> {
+    use crate::config::ResumeTarget;
+    let sessions = db.list_sessions().await?;
+    match target {
+        ResumeTarget::Latest => sessions
+            .first()
+            .map(|session| session.id.clone())
+            .context("no previous session to resume"),
+        ResumeTarget::Id(id) => {
+            anyhow::ensure!(
+                sessions.iter().any(|session| session.id == id),
+                "unknown session '{id}'; run --sessions to list them"
+            );
+            Ok(id)
+        }
+    }
+}
+
+/// Print stored sessions, most recent first, and exit.
+async fn print_sessions(db: &SqliteStore) -> Result<()> {
+    let sessions = db.list_sessions().await?;
+    if sessions.is_empty() {
+        println!("no sessions recorded yet");
+        return Ok(());
+    }
+    for session in sessions {
+        let opening = session.opening_prompt.replace('\n', " ");
+        let opening = opening.trim();
+        let preview: String = opening.chars().take(60).collect();
+        println!(
+            "{}  {:>4} msgs  {}",
+            session.id,
+            session.messages,
+            if opening.chars().count() > 60 {
+                format!("{preview}…")
+            } else {
+                preview.to_string()
+            }
+        );
+    }
+    Ok(())
 }
 
 fn load_cli_config() -> CliConfig {

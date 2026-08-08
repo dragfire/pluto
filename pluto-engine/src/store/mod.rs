@@ -31,10 +31,26 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
 }
 
+/// Enough of a stored session to identify it without loading its messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub messages: usize,
+    /// The session's opening request, which is what a person recognises it by.
+    pub opening_prompt: String,
+}
+
 #[async_trait]
 pub trait HistoryStore: Send + Sync {
     async fn load_history(&self, session_id: &str) -> Result<Vec<Message>>;
     async fn save_message(&self, session_id: &str, msg: Message) -> Result<()>;
     async fn get_state(&self, session_id: &str) -> Result<AgentState>;
     async fn update_state(&self, session_id: &str, state: AgentState) -> Result<()>;
+
+    /// Stored sessions, most recently active first.
+    ///
+    /// Recency comes from the message id, which is monotonic across the whole
+    /// table, so ordering needs no timestamp column and cannot disagree with
+    /// insertion order.
+    async fn list_sessions(&self) -> Result<Vec<SessionSummary>>;
 }

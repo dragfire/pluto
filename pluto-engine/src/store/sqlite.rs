@@ -8,7 +8,7 @@ use sqlx::{
 
 use crate::{
     agent::AgentState,
-    store::{HistoryStore, Message, Role},
+    store::{HistoryStore, Message, Role, SessionSummary},
 };
 
 pub struct SqliteStore {
@@ -209,6 +209,33 @@ impl HistoryStore for SqliteStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
+        // The opening prompt comes from the session's lowest-id user message,
+        // which is the request that started it; ordering is by highest id, the
+        // most recent activity.
+        let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT m.session_id,
+                    COUNT(*),
+                    (SELECT content FROM messages
+                      WHERE session_id = m.session_id AND role = 'user'
+                      ORDER BY id LIMIT 1)
+               FROM messages m
+              GROUP BY m.session_id
+              ORDER BY MAX(m.id) DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(id, messages, opening_prompt)| SessionSummary {
+                id,
+                messages: messages.max(0) as usize,
+                opening_prompt: opening_prompt.unwrap_or_default(),
+            })
+            .collect())
     }
 }
 

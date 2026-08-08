@@ -69,6 +69,17 @@ impl UiState {
         }
     }
 
+    /// Seed a resumed session's transcript onto a fresh model. Like
+    /// `apply_config`, a bootstrap-time write that happens before any reducer
+    /// transition — not a reducer path, and never called once the loop runs.
+    pub fn restore_transcript(
+        &mut self,
+        messages: &[pluto_engine::store::Message],
+        blocks_shown: usize,
+    ) {
+        self.model.restore(messages, blocks_shown);
+    }
+
     /// Normalize the model into a render-ready frame, applying the
     /// `cement_live` overflow transition ONCE. The single render-time mutation
     /// on the model: callers hand the result to the renderer for pure

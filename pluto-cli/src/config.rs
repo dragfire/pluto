@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
@@ -193,4 +193,52 @@ mod tests {
         let parsed: CliConfig = toml::from_str("[ui]\nresize_reflow_max_rows = 0\n").unwrap();
         assert_eq!(parsed.ui.resize_reflow_row_limit(), None);
     }
+}
+
+/// Which session the launch should attach to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeTarget {
+    /// The most recently active session in this workspace.
+    Latest,
+    /// A session named explicitly, as printed by `--sessions`.
+    Id(String),
+}
+
+/// Parse `--resume`, `--resume <id>`, `--resume=<id>`, and `--sessions`.
+///
+/// Follows the existing ad-hoc argument handling rather than introducing a
+/// parser framework, matching `theme_file_arg` and `mock::parse_mode`.
+pub fn resume_arg(args: &[String]) -> Result<Option<ResumeTarget>> {
+    let mut target = None;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = &args[index];
+        let parsed = if argument == "--resume" {
+            // A following value is an id, unless it is the next flag.
+            match args.get(index + 1) {
+                Some(value) if !value.starts_with("--") => {
+                    index += 1;
+                    Some(ResumeTarget::Id(value.clone()))
+                }
+                _ => Some(ResumeTarget::Latest),
+            }
+        } else {
+            argument
+                .strip_prefix("--resume=")
+                .filter(|value| !value.is_empty())
+                .map(|value| ResumeTarget::Id(value.to_string()))
+        };
+        if let Some(parsed) = parsed
+            && target.replace(parsed).is_some()
+        {
+            bail!("--resume may only be specified once");
+        }
+        index += 1;
+    }
+    Ok(target)
+}
+
+/// Whether `--sessions` was passed, which lists sessions and exits.
+pub fn sessions_arg(args: &[String]) -> bool {
+    args.iter().any(|argument| argument == "--sessions")
 }

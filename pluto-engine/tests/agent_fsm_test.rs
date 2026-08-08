@@ -173,6 +173,10 @@ impl HistoryStore for MockStore {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+
+    async fn list_sessions(&self) -> Result<Vec<pluto_engine::store::SessionSummary>> {
+        Ok(Vec::new())
+    }
 }
 
 // ---------------------------------------------------------------------------

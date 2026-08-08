@@ -30,6 +30,9 @@ pub(super) struct RunAppArgs<'a, H: HistoryStore + Send + Sync + 'static> {
     pub(super) initial_selection: ThemeSelection,
     pub(super) catalog: ThemeCatalog,
     pub(super) mock_mode: Option<mock::MockMode>,
+    /// Messages of a resumed session, replayed into the transcript. Empty for a
+    /// fresh session.
+    pub(super) resumed: Vec<pluto_engine::store::Message>,
 }
 
 enum UiMessage {
@@ -63,6 +66,7 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
         initial_selection,
         catalog,
         mock_mode,
+        resumed,
     } = args;
 
     let mut state = UiState::new(Arc::new(
@@ -72,6 +76,9 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
         Mode::from_label(&cli_config.ui.mode),
         UiLayout::from_label(&cli_config.ui.layout),
     );
+    if !resumed.is_empty() {
+        state.restore_transcript(&resumed, super::bootstrap::RESUMED_BLOCKS_SHOWN);
+    }
     let mut active_theme = initial_selection;
 
     crossterm::terminal::enable_raw_mode()?;

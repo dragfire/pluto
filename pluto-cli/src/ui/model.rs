@@ -1,9 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ui::command::{
     CommandId, CommandParseError, CommandPath, CommandRegistry, CompletionItem,
 };
 use pluto_engine::agent::{AgentEvent, ToolStatus};
+use pluto_engine::store::{Message as StoredMessage, Role};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveContent {
@@ -316,6 +317,62 @@ impl Screen {
             command_error: None,
             expanded_items: HashSet::new(),
             next_cement_id: 1,
+        }
+    }
+
+    /// Rebuild a transcript from stored messages, newest `limit` blocks kept.
+    ///
+    /// Only the tail is replayed. The model still receives the whole history —
+    /// that is `load_history`'s job — but pushing thousands of rows into
+    /// terminal scrollback at launch would bury the prompt the session is
+    /// resuming at. Visual replay and model context are deliberately different
+    /// lengths.
+    ///
+    /// A tool result is stored apart from the call that produced it, so the
+    /// name and arguments are recovered by matching `tool_call_id` against the
+    /// `tool_calls` of the assistant messages seen so far.
+    pub fn restore(&mut self, messages: &[StoredMessage], limit: usize) {
+        let mut dispatched: HashMap<&str, (&str, &str)> = HashMap::new();
+        let mut blocks = Vec::new();
+        for message in messages {
+            for call in &message.tool_calls {
+                dispatched.insert(call.id.as_str(), (&call.name, &call.args));
+            }
+            let content = match message.role {
+                Role::User => LiveContent::Echo(message.content.clone()),
+                Role::Assistant if !message.content.trim().is_empty() => {
+                    LiveContent::Markdown(message.content.clone())
+                }
+                // An assistant turn that only issued tool calls has no text of
+                // its own; its calls surface as the results below.
+                Role::Assistant => continue,
+                Role::Tool => {
+                    let (name, args) = message
+                        .tool_call_id
+                        .as_deref()
+                        .and_then(|id| dispatched.get(id).copied())
+                        .unwrap_or(("tool", ""));
+                    LiveContent::ToolComplete {
+                        name: name.to_string(),
+                        args: args.to_string(),
+                        output: message.content.clone(),
+                        // Errors are stored as ordinary content, so a restored
+                        // result cannot be distinguished as having failed.
+                        status: ToolStatus::Ok,
+                    }
+                }
+                Role::System => continue,
+            };
+            blocks.push(content);
+        }
+        for content in blocks
+            .into_iter()
+            .rev()
+            .take(limit)
+            .rev()
+            .collect::<Vec<_>>()
+        {
+            self.cement(content);
         }
     }
 
@@ -1109,6 +1166,94 @@ mod tests {
         assert_eq!(
             screen.live,
             LiveContent::Markdown("| a | b |\n|---|---|\n| 1 |".to_string())
+        );
+    }
+
+    /// A resumed transcript must pair each stored tool result back with the
+    /// call that produced it — they are separate rows, and the name/arguments
+    /// live only on the assistant message that issued the call.
+    #[test]
+    fn restoring_rebuilds_tool_calls_from_their_dispatch() {
+        use pluto_engine::providers::{ToolCall, ToolCallId};
+        use pluto_engine::store::{Message as StoredMessage, Role};
+
+        let stored = vec![
+            StoredMessage {
+                role: Role::User,
+                content: "find it".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            StoredMessage {
+                role: Role::Assistant,
+                content: "  ".into(),
+                tool_call_id: None,
+                tool_calls: vec![ToolCall {
+                    id: ToolCallId::new("c1".into()),
+                    name: "read_file".into(),
+                    args: r#"{"absolute_path":"a.rs"}"#.into(),
+                }],
+            },
+            StoredMessage {
+                role: Role::Tool,
+                content: "file body".into(),
+                tool_call_id: Some("c1".into()),
+                tool_calls: Vec::new(),
+            },
+            StoredMessage {
+                role: Role::Assistant,
+                content: "Here it is.".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+
+        let mut screen = Screen::new();
+        screen.restore(&stored, 50);
+        let contents: Vec<&LiveContent> =
+            screen.cemented.iter().map(|item| &item.content).collect();
+
+        // The text-free assistant turn contributes no block of its own; its
+        // call surfaces as the result.
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[0], &LiveContent::Echo("find it".into()));
+        match contents[1] {
+            LiveContent::ToolComplete {
+                name, args, output, ..
+            } => {
+                assert_eq!(name, "read_file");
+                assert_eq!(args, r#"{"absolute_path":"a.rs"}"#);
+                assert_eq!(output, "file body");
+            }
+            other => panic!("expected a completed tool, got {other:?}"),
+        }
+        assert_eq!(contents[2], &LiveContent::Markdown("Here it is.".into()));
+    }
+
+    /// Only the tail is replayed: the model still receives the whole history,
+    /// but the terminal must not be buried before the prompt appears.
+    #[test]
+    fn restoring_keeps_only_the_newest_blocks() {
+        use pluto_engine::store::{Message as StoredMessage, Role};
+        let stored: Vec<StoredMessage> = (0..30)
+            .map(|index| StoredMessage {
+                role: Role::User,
+                content: format!("turn{index}"),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            })
+            .collect();
+
+        let mut screen = Screen::new();
+        screen.restore(&stored, 5);
+        assert_eq!(screen.cemented.len(), 5);
+        assert_eq!(
+            screen.cemented[0].content,
+            LiveContent::Echo("turn25".into())
+        );
+        assert_eq!(
+            screen.cemented[4].content,
+            LiveContent::Echo("turn29".into())
         );
     }
 
