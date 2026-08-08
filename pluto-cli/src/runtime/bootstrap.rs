@@ -37,7 +37,14 @@ pub async fn run() -> Result<()> {
     let mock_mode = mock::parse_mode(&args)?;
     let project_dirs = directories::ProjectDirs::from("", "", "pluto")
         .expect("Failed to determine application directories");
-    let config = EngineConfig::load("pluto.toml").expect("pluto.toml failed to load");
+    let pluto_home = crate::paths::pluto_home().context("Failed to resolve ~/.pluto")?;
+    std::fs::create_dir_all(&pluto_home).context("Failed to create ~/.pluto")?;
+    let config_path = crate::paths::config_path()?;
+    if crate::paths::migrate_workspace_config()? {
+        tracing::info!("migrated workspace pluto.toml to ~/.pluto/config.toml");
+    }
+    let config = EngineConfig::load(config_path.to_str().unwrap())
+        .expect("~/.pluto/config.toml failed to load");
     let log_level_filter = config.log_level.as_deref().unwrap_or("pluto=debug");
     let _guard = init_tracing(
         project_dirs.data_dir().join("logs"),
@@ -48,7 +55,7 @@ pub async fn run() -> Result<()> {
     let db = if mock_mode.is_some() {
         Arc::new(SqliteStore::connect(":memory:").await?)
     } else {
-        let db_path = env::current_dir()?.join("pluto.db");
+        let db_path = crate::paths::db_path()?;
         Arc::new(SqliteStore::connect(db_path.to_str().unwrap()).await?)
     };
 
@@ -64,7 +71,7 @@ pub async fn run() -> Result<()> {
     // Asked before the registry is handed to the session, and before the
     // terminal is taken over, so a slow provider delays a still-quiet startup
     // rather than stalling a live frame.
-    let cli_config = load_cli_config();
+    let cli_config = load_cli_config(&config_path);
     let active_model = config.active_model().to_string();
     let context_limit = resolve_context_limit(
         &llm_providers,
@@ -115,7 +122,8 @@ pub async fn run() -> Result<()> {
         None => (uuid::Uuid::new_v4().to_string(), Vec::new()),
     };
     let catalog = ThemeCatalog::load(env::current_dir()?);
-    let (initial_theme, initial_selection) = resolve_initial_theme(&args, &cli_config, &catalog)?;
+    let (initial_theme, initial_selection) =
+        resolve_initial_theme(&args, &cli_config, &catalog, &config_path)?;
 
     run_app(RunAppArgs {
         runner: runtime_session.runner,
@@ -144,7 +152,7 @@ const CONTEXT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// reports, then the default.
 ///
 /// Configuration wins over the provider deliberately. The provider knows the
-/// endpoint's limit, but a person who wrote a number into `pluto.toml` has a
+/// endpoint's limit, but a person who wrote a number into `config.toml` has a
 /// reason — a self-imposed budget, or a gateway that truncates below what it
 /// advertises — and silently overriding it would make the setting look broken.
 /// The catalog entry sits between the two: it is configuration, but it
@@ -235,11 +243,11 @@ async fn print_sessions(db: &SqliteStore) -> Result<()> {
     Ok(())
 }
 
-fn load_cli_config() -> CliConfig {
-    match CliConfig::load("pluto.toml") {
+fn load_cli_config(config_path: &Path) -> CliConfig {
+    match CliConfig::load(config_path.to_str().unwrap()) {
         Ok(config) => config,
         Err(error) => {
-            tracing::warn!(%error, "unable to load pluto.toml; using default theme");
+            tracing::warn!(%error, "unable to load ~/.pluto/config.toml; using default theme");
             CliConfig::default()
         }
     }
@@ -249,13 +257,14 @@ fn resolve_initial_theme(
     args: &[String],
     config: &CliConfig,
     catalog: &ThemeCatalog,
+    config_path: &Path,
 ) -> Result<(Theme, ThemeSelection)> {
     if let Some(path) = theme_file_arg(args)? {
         let loaded = Theme::load_file(&path)?;
         return Ok((loaded.theme, ThemeSelection::File(path)));
     }
 
-    let selection = selection_from_config(&config.theme, "pluto.toml");
+    let selection = selection_from_config(&config.theme, config_path);
     match catalog.resolve(selection.clone()) {
         Ok(loaded) => Ok((loaded.theme, selection)),
         Err(error) => {

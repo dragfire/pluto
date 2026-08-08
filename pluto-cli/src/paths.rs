@@ -1,0 +1,46 @@
+use anyhow::{Context, Result};
+use std::path::PathBuf;
+
+/// The global pluto state directory, `~/.pluto`. Holds the config file
+/// (`config.toml`) and the session database (`pluto.db`) shared across every
+/// workspace, so projects stay free of per-run state files.
+pub fn pluto_home() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".pluto"))
+}
+
+/// Path to the global TOML config, `~/.pluto/config.toml`.
+pub fn config_path() -> Result<PathBuf> {
+    Ok(pluto_home()?.join("config.toml"))
+}
+
+/// Path to the global session database, `~/.pluto/pluto.db`.
+pub fn db_path() -> Result<PathBuf> {
+    Ok(pluto_home()?.join("pluto.db"))
+}
+
+/// One-time upgrade from the old workspace-local layout: if the global config
+/// is absent but a legacy `pluto.toml` sits in the working directory, copy it
+/// into `~/.pluto/config.toml` so an upgrade doesn't silently drop the model
+/// catalog or provider settings. No-op otherwise.
+///
+/// The copy is pure — the legacy file is left in place for the caller to
+/// clean up once the migration has happened.
+pub fn migrate_workspace_config() -> Result<bool> {
+    let config = config_path()?;
+    if config.exists() {
+        return Ok(false);
+    }
+    let legacy = PathBuf::from("pluto.toml");
+    if !legacy.exists() {
+        return Ok(false);
+    }
+    std::fs::copy(&legacy, &config).with_context(|| {
+        format!(
+            "failed to migrate {} to {}",
+            legacy.display(),
+            config.display()
+        )
+    })?;
+    Ok(true)
+}

@@ -95,13 +95,17 @@ pub(super) enum ExecutionOutcome {
     Quit,
 }
 
-/// Write the current screen mode/layout and bundled theme back to pluto.toml.
+/// Write the current screen mode/layout and bundled theme back to the global
+/// config, `~/.pluto/config.toml`.
 fn persist_ui_config(screen: &Screen, selection: &ThemeSelection) {
     let ThemeSelection::Bundled(theme_name) = selection else {
         return;
     };
+    let Ok(config_path) = crate::paths::config_path() else {
+        return;
+    };
     if let Err(error) = CliConfig::persist_ui(
-        "pluto.toml",
+        config_path.to_str().unwrap(),
         screen.mode.label(),
         screen.layout.label(),
         theme_name,

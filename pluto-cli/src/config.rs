@@ -11,7 +11,7 @@ pub struct CliConfig {
 }
 
 /// Non-theme UI preferences (agent mode and layout grammar), persisted to
-/// pluto.toml so they survive restarts.
+/// the global config so they survive restarts.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct UiConfig {
     #[serde(default = "UiConfig::default_mode")]
@@ -90,7 +90,7 @@ impl CliConfig {
     }
 
     /// Persist the `[ui]` mode/layout and the `[theme]` name back to `path`,
-    /// preserving every other key in the file (the same pluto.toml is shared
+    /// preserving every other key in the file (the same config.toml is shared
     /// with engine config). Missing sections are created; a missing file fails.
     pub fn persist_ui(path: &str, mode: &str, layout: &str, theme: &str) -> Result<()> {
         let content = fs::read_to_string(path)
@@ -179,7 +179,7 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// `pluto.toml` is rewritten on every layout/mode toggle, and the model
+    /// `config.toml` is rewritten on every layout/mode toggle, and the model
     /// catalog lives in the same file. A round-trip that dropped `[models]` or
     /// `default_model` would silently move the session back to whichever
     /// provider `active_provider` names — after a keystroke, not a config edit.

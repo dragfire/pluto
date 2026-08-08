@@ -388,8 +388,10 @@ fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Resul
 }
 
 fn load_optional_config() -> Result<EngineConfig> {
-    if Path::new("pluto.toml").exists() {
-        EngineConfig::load("pluto.toml")
+    crate::paths::migrate_workspace_config()?;
+    let config_path = crate::paths::config_path()?;
+    if config_path.exists() {
+        EngineConfig::load(config_path.to_str().unwrap())
     } else {
         Ok(EngineConfig::default())
     }
