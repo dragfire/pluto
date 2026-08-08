@@ -7,7 +7,12 @@ pub use sqlite::SqliteStore;
 use crate::agent::AgentState;
 use crate::providers::ToolCall;
 
+/// Both encodings are renamed together on purpose. `sqlx` was lowercasing while
+/// serde defaulted to the variant names, so rows written through one path could
+/// not be read through the other: a store that predates this holds `"User"` and
+/// fails to decode with `invalid value "\"User\"" for enum Role`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
 #[sqlx(type_name = "TEXT", rename_all = "lowercase")]
 pub enum Role {
     #[default]

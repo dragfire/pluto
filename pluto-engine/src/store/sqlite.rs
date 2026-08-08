@@ -228,4 +228,75 @@ mod tests {
             .unwrap();
         assert!(store.get_state("session").await.is_ok());
     }
+
+    /// Every role a conversation uses must survive the round trip it will
+    /// actually make. `Role` carries two independent encodings — serde's and
+    /// sqlx's — and they had drifted apart: rows written as `"User"` could not
+    /// be decoded as `user`, so a whole session failed to load with
+    /// `invalid value "\"User\"" for enum Role`.
+    #[tokio::test]
+    async fn every_role_survives_a_save_and_load() {
+        use crate::providers::{ToolCall, ToolCallId};
+        use crate::store::{Message, Role};
+
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let saved = vec![
+            Message {
+                role: Role::User,
+                content: "task".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            Message {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_call_id: None,
+                tool_calls: vec![ToolCall {
+                    id: ToolCallId::new("c1".into()),
+                    name: "read_file".into(),
+                    args: "{}".into(),
+                }],
+            },
+            Message {
+                role: Role::Tool,
+                content: "output".into(),
+                tool_call_id: Some("c1".into()),
+                tool_calls: Vec::new(),
+            },
+            Message {
+                role: Role::System,
+                content: "preamble".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+        for message in &saved {
+            store.save_message("s", message.clone()).await.unwrap();
+        }
+
+        let loaded = store.load_history("s").await.unwrap();
+        assert_eq!(
+            loaded.iter().map(|m| m.role.clone()).collect::<Vec<_>>(),
+            saved.iter().map(|m| m.role.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(loaded[1].tool_calls[0].id.as_str(), "c1");
+        assert_eq!(loaded[2].tool_call_id.as_deref(), Some("c1"));
+    }
+
+    /// The two encodings must agree, which is what stops them drifting again.
+    #[test]
+    fn serde_encodes_roles_the_way_sqlx_stores_them() {
+        use crate::store::Role;
+        for (role, stored) in [
+            (Role::System, "system"),
+            (Role::User, "user"),
+            (Role::Assistant, "assistant"),
+            (Role::Tool, "tool"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&role).unwrap(),
+                format!("\"{stored}\"")
+            );
+        }
+    }
 }
