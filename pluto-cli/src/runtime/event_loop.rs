@@ -280,7 +280,12 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
         session_id,
         mocked,
     ) {
-        println!("{hint}");
+        // Step past the rest of the frame first: the caret sits inside the
+        // composer, so printing where it stands writes over the box's own
+        // bottom border. One row clears the frame, the second is breathing
+        // room before the shell prompt follows.
+        let clearance = "\n".repeat(renderer.rows_below_cursor() as usize + 2);
+        println!("{clearance}{hint}");
     }
     result?;
     raw_mode_result?;

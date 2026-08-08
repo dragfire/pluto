@@ -190,6 +190,14 @@ impl ActiveRenderer {
     }
 
     /// Normalize/cement once, then emit through the new pipeline.
+    /// Rows between the caret and the bottom of the frame last drawn — the
+    /// composer's lower border and the status line. Anything printed after the
+    /// UI has to clear them, or it lands on top of the frame instead of below
+    /// it: the terminal cursor is parked in the composer, not at the end.
+    pub(super) fn rows_below_cursor(&self) -> u16 {
+        self.previous.cursor.map_or(0, |cursor| cursor.rows_up)
+    }
+
     pub(super) fn render(
         &mut self,
         state: &mut UiState,
