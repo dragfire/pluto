@@ -19,11 +19,13 @@ impl SqliteStore {
     /// Current schema version. Bump on any breaking change to persisted shapes.
     /// v1: introduces `AgentState { Idle, AwaitingLlm, ExecutingTools, Faulted }`.
     /// v2: persists assistant tool calls alongside messages.
+    /// v3: persists assistant reasoning, which a thinking-mode model requires
+    /// to be replayed with the turn it belongs to.
     /// replacing the old `AwaitingUser`/`Finished` enum. Older rows cannot be
     /// deserialized into the new enum, so the `agent_states` table is wiped
     /// once on the first connect at v1.
     #[allow(dead_code)]
-    const SCHEMA_VERSION: i64 = 2;
+    const SCHEMA_VERSION: i64 = 3;
 
     pub async fn connect(path: &str) -> Result<Self> {
         let options = SqliteConnectOptions::new()
@@ -59,7 +61,8 @@ impl SqliteStore {
                    role TEXT NOT NULL,
                    content TEXT NOT NULL,
                    tool_call_id TEXT,
-                   tool_calls_json TEXT
+                   tool_calls_json TEXT,
+                   reasoning TEXT
             )",
         )
         .execute(&pool)
@@ -136,6 +139,29 @@ impl SqliteStore {
             tracing::info!(from = current.max(1), to = 2, "schema migration applied");
         }
 
+        if current < 3 {
+            // v3: `reasoning`, carrying what a thinking-mode model must be sent
+            // back. Existing rows read as NULL, which is correct — a turn saved
+            // before this column existed genuinely has no reasoning to replay.
+            let has_column: bool = sqlx::query_scalar(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'reasoning'",
+            )
+            .fetch_one(pool)
+            .await?;
+            if !has_column {
+                sqlx::query("ALTER TABLE messages ADD COLUMN reasoning TEXT")
+                    .execute(pool)
+                    .await?;
+            }
+            sqlx::query(
+                "INSERT INTO schema_meta (key, value) VALUES ('version', '3')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .execute(pool)
+            .await?;
+            tracing::info!(from = current.max(2), to = 3, "schema migration applied");
+        }
+
         Ok(())
     }
 }
@@ -143,35 +169,39 @@ impl SqliteStore {
 #[async_trait]
 impl HistoryStore for SqliteStore {
     async fn load_history(&self, session_id: &str) -> Result<Vec<Message>> {
-        let rows: Vec<(Role, String, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT role, content, tool_call_id, tool_calls_json
+        let rows: Vec<(Role, String, Option<String>, Option<String>, Option<String>)> =
+            sqlx::query_as(
+                "SELECT role, content, tool_call_id, tool_calls_json, reasoning
              FROM messages WHERE session_id = ? ORDER BY id",
-        )
-        .bind(session_id)
-        .fetch_all(&self.pool)
-        .await?;
+            )
+            .bind(session_id)
+            .fetch_all(&self.pool)
+            .await?;
 
         rows.into_iter()
-            .map(|(role, content, tool_call_id, tool_calls_json)| {
-                let tool_calls = tool_calls_json
-                    .map(|json| serde_json::from_str(&json))
-                    .transpose()?
-                    .unwrap_or_default();
-                Ok(Message {
-                    role,
-                    content,
-                    tool_call_id,
-                    tool_calls,
-                })
-            })
+            .map(
+                |(role, content, tool_call_id, tool_calls_json, reasoning)| {
+                    let tool_calls = tool_calls_json
+                        .map(|json| serde_json::from_str(&json))
+                        .transpose()?
+                        .unwrap_or_default();
+                    Ok(Message {
+                        role,
+                        content,
+                        tool_call_id,
+                        tool_calls,
+                        reasoning,
+                    })
+                },
+            )
             .collect()
     }
 
     async fn save_message(&self, session_id: &str, msg: Message) -> Result<()> {
         sqlx::query(
             "INSERT INTO messages
-             (role, session_id, tool_call_id, content, tool_calls_json)
-             VALUES (?, ?, ?, ?, ?)",
+             (role, session_id, tool_call_id, content, tool_calls_json, reasoning)
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(&msg.role)
         .bind(session_id)
@@ -182,6 +212,7 @@ impl HistoryStore for SqliteStore {
         } else {
             Some(serde_json::to_string(&msg.tool_calls)?)
         })
+        .bind(&msg.reasoning)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -273,6 +304,7 @@ mod tests {
                 content: "task".into(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                reasoning: None,
             },
             Message {
                 role: Role::Assistant,
@@ -283,18 +315,21 @@ mod tests {
                     name: "read_file".into(),
                     args: "{}".into(),
                 }],
+                reasoning: Some("weighing it".into()),
             },
             Message {
                 role: Role::Tool,
                 content: "output".into(),
                 tool_call_id: Some("c1".into()),
                 tool_calls: Vec::new(),
+                reasoning: None,
             },
             Message {
                 role: Role::System,
                 content: "preamble".into(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                reasoning: None,
             },
         ];
         for message in &saved {
@@ -308,6 +343,41 @@ mod tests {
         );
         assert_eq!(loaded[1].tool_calls[0].id.as_str(), "c1");
         assert_eq!(loaded[2].tool_call_id.as_deref(), Some("c1"));
+        // Reasoning survives with the turn it belongs to, and only that turn:
+        // a thinking model is sent it back or refuses the next request.
+        assert_eq!(loaded[1].reasoning.as_deref(), Some("weighing it"));
+        assert!(loaded[0].reasoning.is_none());
+    }
+
+    /// A store written before the `reasoning` column existed must open and read
+    /// back, with its old rows reporting no reasoning rather than failing.
+    #[tokio::test]
+    async fn a_pre_reasoning_store_migrates_and_reads_its_old_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db").display().to_string();
+        {
+            let store = SqliteStore::connect(&path).await.unwrap();
+            sqlx::query("ALTER TABLE messages DROP COLUMN reasoning")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE schema_meta SET value = '2' WHERE key = 'version'")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO messages (role, session_id, content) VALUES ('user', 's', 'old')",
+            )
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+
+        let store = SqliteStore::connect(&path).await.unwrap();
+        let loaded = store.load_history("s").await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].content, "old");
+        assert!(loaded[0].reasoning.is_none());
     }
 
     /// The two encodings must agree, which is what stops them drifting again.

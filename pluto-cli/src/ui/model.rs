@@ -1506,6 +1506,7 @@ mod tests {
                 content: "find it".into(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                reasoning: None,
             },
             StoredMessage {
                 role: Role::Assistant,
@@ -1516,18 +1517,21 @@ mod tests {
                     name: "read_file".into(),
                     args: r#"{"absolute_path":"a.rs"}"#.into(),
                 }],
+                reasoning: None,
             },
             StoredMessage {
                 role: Role::Tool,
                 content: "file body".into(),
                 tool_call_id: Some("c1".into()),
                 tool_calls: Vec::new(),
+                reasoning: None,
             },
             StoredMessage {
                 role: Role::Assistant,
                 content: "Here it is.".into(),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                reasoning: None,
             },
         ];
 
@@ -1564,6 +1568,7 @@ mod tests {
                 content: format!("turn{index}"),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
+                reasoning: None,
             })
             .collect();
 

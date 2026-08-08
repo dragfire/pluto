@@ -58,6 +58,7 @@ impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
                                 content: text,
                                 tool_call_id: None,
                                 tool_calls: Vec::new(),
+                                reasoning: None,
                             },
                         )
                         .await?;

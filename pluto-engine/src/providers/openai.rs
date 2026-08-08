@@ -174,6 +174,55 @@ impl SseStreamParser for OpenAiParser {
     }
 }
 
+/// Encode history into the `messages` array of a chat-completions request.
+///
+/// A free function rather than a closure inside `stream` so it can be tested
+/// without a live endpoint. This is the shape a provider rejects the whole
+/// request over, and the reasoning replay it does was learned exactly that way.
+fn encode_messages(history: &[Message]) -> Vec<serde_json::Value> {
+    history
+        .iter()
+        .map(|msg| {
+            let role = match msg.role {
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+            };
+            let mut json = serde_json::json!({ "role": role, "content": msg.content });
+            if let Some(id) = &msg.tool_call_id {
+                json["tool_call_id"] = serde_json::json!(id);
+            }
+            // Replayed under both spellings the family uses. A model in
+            // thinking mode is sent its own reasoning back with the turn it
+            // belongs to — DeepSeek rejects the whole request without it, and
+            // an endpoint that does not know the field ignores it.
+            if let Some(reasoning) = &msg.reasoning {
+                json["reasoning"] = serde_json::json!(reasoning);
+                json["reasoning_content"] = serde_json::json!(reasoning);
+            }
+            if !msg.tool_calls.is_empty() {
+                json["tool_calls"] = serde_json::Value::Array(
+                    msg.tool_calls
+                        .iter()
+                        .map(|call| {
+                            serde_json::json!({
+                                "id": call.id.as_str(),
+                                "type": "function",
+                                "function": {
+                                    "name": call.name,
+                                    "arguments": call.args,
+                                }
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            json
+        })
+        .collect()
+}
+
 #[async_trait]
 impl LlmProvider for OpenAiCompatibleProvider {
     async fn stream(
@@ -181,39 +230,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         history: &[Message],
         tools: &[serde_json::Value],
     ) -> Result<TokenStream> {
-        let messages: Vec<serde_json::Value> = history
-            .iter()
-            .map(|msg| {
-                let role = match msg.role {
-                    Role::System => "system",
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                    Role::Tool => "tool",
-                };
-                let mut json = serde_json::json!({ "role": role, "content": msg.content });
-                if let Some(id) = &msg.tool_call_id {
-                    json["tool_call_id"] = serde_json::json!(id);
-                }
-                if !msg.tool_calls.is_empty() {
-                    json["tool_calls"] = serde_json::Value::Array(
-                        msg.tool_calls
-                            .iter()
-                            .map(|call| {
-                                serde_json::json!({
-                                    "id": call.id.as_str(),
-                                    "type": "function",
-                                    "function": {
-                                        "name": call.name,
-                                        "arguments": call.args,
-                                    }
-                                })
-                            })
-                            .collect(),
-                    );
-                }
-                json
-            })
-            .collect();
+        let messages = encode_messages(history);
 
         let mut payload = serde_json::json!({
             "model": self.model,
@@ -300,7 +317,39 @@ fn models_url(base_url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenAiParser, SseStreamParser, StreamEvent, models_url};
+    use super::{
+        Message, OpenAiParser, Role, SseStreamParser, StreamEvent, encode_messages, models_url,
+    };
+
+    fn message(role: Role, content: &str, reasoning: Option<&str>) -> Message {
+        Message {
+            role,
+            content: content.to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: reasoning.map(str::to_string),
+        }
+    }
+
+    /// A thinking-mode model is sent its own reasoning back with the turn it
+    /// belongs to. Without this DeepSeek fails the whole request: "the
+    /// `reasoning_content` in the thinking mode must be passed back to the API".
+    #[test]
+    fn assistant_reasoning_is_replayed_and_never_invented() {
+        let encoded = encode_messages(&[
+            message(Role::User, "find it", None),
+            message(Role::Assistant, "found it", Some("weighing it")),
+        ]);
+        // Both spellings: the family is split between them, and an endpoint
+        // that knows neither ignores the field.
+        assert_eq!(encoded[1]["reasoning"], "weighing it");
+        assert_eq!(encoded[1]["reasoning_content"], "weighing it");
+
+        // A turn with no reasoning carries no key at all — an empty string is
+        // itself a claim about a thinking turn.
+        assert!(encoded[0].get("reasoning").is_none());
+        assert!(encoded[0].get("reasoning_content").is_none());
+    }
 
     /// Providers are configured by their completions endpoint; the catalog is
     /// its sibling, whatever host it lives on.

@@ -655,6 +655,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                             content: text.clone(),
                             tool_call_id: None,
                             tool_calls: Vec::new(),
+                            reasoning: None,
                         },
                     )
                     .await?;
@@ -853,12 +854,13 @@ impl<H: HistoryStore> AgentRunner<H> {
                         ),
                         tool_call_id: None,
                         tool_calls: Vec::new(),
+                        reasoning: None,
                     },
                 );
                 let schemas = this.tools.schemas();
                 let mut stream = provider.stream(&history, &schemas).await?;
                 let mut assistant_text = String::new();
-                let mut _reasoning_text = String::new();
+                let mut reasoning_text = String::new();
                 let mut calls = Vec::new();
                 let mut phase = LlmPhase::Connecting;
 
@@ -870,6 +872,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                                 &*this.history_store,
                                 &session_id,
                                 assistant_text,
+                                reasoning_text,
                                 Vec::new(),
                             )
                             .await?;
@@ -883,12 +886,13 @@ impl<H: HistoryStore> AgentRunner<H> {
                                         &*this.history_store,
                                         &session_id,
                                         assistant_text,
+                                        reasoning_text,
                                         Vec::new(),
                                     )
                                     .await?;
                                     return Err(error);
                                 }
-                                save_assistant_turn(&*this.history_store, &session_id, assistant_text, calls.clone()).await?;
+                                save_assistant_turn(&*this.history_store, &session_id, assistant_text, reasoning_text, calls.clone()).await?;
                                 input_tx.send(AgentInput::LlmCompleted { calls }).await?;
                                 return Ok(());
                             };
@@ -899,6 +903,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                                         &*this.history_store,
                                         &session_id,
                                         assistant_text,
+                                        reasoning_text,
                                         Vec::new(),
                                     )
                                     .await?;
@@ -919,7 +924,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                                         input_tx.send(AgentInput::ReasoningStarted).await?;
                                         phase = LlmPhase::Reasoning;
                                     }
-                                    _reasoning_text.push_str(&chunk);
+                                    reasoning_text.push_str(&chunk);
                                     this.emit(AgentEvent::ReasoningChunk(chunk)).await?;
                                 }
                                 StreamEvent::ToolCalls(mut stream_calls) => calls.append(&mut stream_calls),
@@ -935,12 +940,13 @@ impl<H: HistoryStore> AgentRunner<H> {
                                             &*this.history_store,
                                             &session_id,
                                             assistant_text,
+                                            reasoning_text,
                                             Vec::new(),
                                         )
                                         .await?;
                                         return Err(error);
                                     }
-                                    save_assistant_turn(&*this.history_store, &session_id, assistant_text, calls.clone()).await?;
+                                    save_assistant_turn(&*this.history_store, &session_id, assistant_text, reasoning_text, calls.clone()).await?;
                                     input_tx.send(AgentInput::LlmCompleted { calls }).await?;
                                     return Ok(());
                                 }
@@ -949,6 +955,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                                         &*this.history_store,
                                         &session_id,
                                         assistant_text,
+                                        reasoning_text,
                                         Vec::new(),
                                     )
                                     .await?;
@@ -1049,6 +1056,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                         content: output,
                         tool_call_id: Some(id.as_str().to_string()),
                         tool_calls: Vec::new(),
+                        reasoning: None,
                     },
                 )
                 .await?;
@@ -1162,6 +1170,10 @@ fn message_bytes(message: &Message) -> usize {
     const FRAMING: usize = 32; // role, delimiters, JSON punctuation
     message.content.len()
         + message.tool_call_id.as_ref().map_or(0, String::len)
+        // Replayed on every request, and on a thinking model routinely larger
+        // than the content it accompanies — a trim that ignored it would size
+        // the window against a fraction of what actually goes on the wire.
+        + message.reasoning.as_ref().map_or(0, String::len)
         + message
             .tool_calls
             .iter()
@@ -1282,6 +1294,7 @@ async fn save_assistant_turn<H: HistoryStore + ?Sized>(
     history_store: &H,
     session_id: &str,
     content: String,
+    reasoning: String,
     tool_calls: Vec<ToolCall>,
 ) -> Result<()> {
     if content.is_empty() && tool_calls.is_empty() {
@@ -1295,6 +1308,9 @@ async fn save_assistant_turn<H: HistoryStore + ?Sized>(
                 content,
                 tool_call_id: None,
                 tool_calls,
+                // Empty is `None`, not `Some("")`: a provider that sees the
+                // field at all may treat it as a thinking turn.
+                reasoning: (!reasoning.is_empty()).then_some(reasoning),
             },
         )
         .await
@@ -1329,6 +1345,7 @@ mod history_tests {
             content: content.to_string(),
             tool_call_id: None,
             tool_calls: Vec::new(),
+            reasoning: None,
         }
     }
 
@@ -1342,6 +1359,7 @@ mod history_tests {
                 name: "read_file".to_string(),
                 args: "{}".to_string(),
             }],
+            reasoning: None,
         }
     }
 
@@ -1351,6 +1369,7 @@ mod history_tests {
             content: output.to_string(),
             tool_call_id: Some(id.to_string()),
             tool_calls: Vec::new(),
+            reasoning: None,
         }
     }
 

@@ -29,6 +29,16 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
+    /// The assistant's reasoning tokens, when the provider reported them
+    /// separately from `content`.
+    ///
+    /// Kept rather than displayed: a model in thinking mode is sent its own
+    /// reasoning back with the turn it belongs to, and DeepSeek rejects the
+    /// next request outright without it ("the `reasoning_content` in the
+    /// thinking mode must be passed back to the API"). Only assistant messages
+    /// ever carry it.
+    #[serde(default)]
+    pub reasoning: Option<String>,
 }
 
 /// Enough of a stored session to identify it without loading its messages.
