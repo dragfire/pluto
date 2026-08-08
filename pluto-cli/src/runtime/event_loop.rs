@@ -282,9 +282,10 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     ) {
         // Step past the rest of the frame first: the caret sits inside the
         // composer, so printing where it stands writes over the box's own
-        // bottom border. One row clears the frame, the second is breathing
-        // room before the shell prompt follows.
-        let clearance = "\n".repeat(renderer.rows_below_cursor() as usize + 2);
+        // bottom border. The extra row lands the hint on the first row after
+        // the frame — no blank of our own, since the terminal already leaves
+        // one there.
+        let clearance = "\n".repeat(renderer.rows_below_cursor() as usize + 1);
         println!("{clearance}{hint}");
     }
     result?;
