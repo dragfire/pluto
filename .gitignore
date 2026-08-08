@@ -4,3 +4,6 @@ pluto.db*
 
 # runtime UI/config state (rewritten on every layout/mode toggle)
 pluto.toml
+
+# provider credentials
+.env
