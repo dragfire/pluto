@@ -46,6 +46,12 @@ impl Named for OpenAiCompatibleProvider {
 pub struct OpenAiParser {
     tc_assembler: ToolCallAssembler,
     last_usage: Option<TokenUsage>,
+    /// Why the model stopped, recorded when its `finish_reason` arrives and
+    /// reported with `Done` at the end of the stream. Usage rides a *separate,
+    /// later* chunk — one with an empty `choices` array — so emitting `Done` on
+    /// `finish_reason` would end the stream one chunk before the token counts
+    /// arrive, and the context meter would sit at zero all session.
+    pending_stop: Option<StopReason>,
 }
 
 impl Default for OpenAiParser {
@@ -59,6 +65,7 @@ impl OpenAiParser {
         Self {
             tc_assembler: ToolCallAssembler::new(),
             last_usage: None,
+            pending_stop: None,
         }
     }
 }
@@ -68,7 +75,7 @@ impl SseStreamParser for OpenAiParser {
         if event.data == "[DONE]" {
             tracing::debug!("Stream finished: [DONE]");
             return Ok(vec![StreamEvent::Done {
-                stop_reason: StopReason::EndTurn,
+                stop_reason: self.pending_stop.take().unwrap_or(StopReason::EndTurn),
                 usage: self.last_usage.take(),
             }]);
         }
@@ -115,6 +122,7 @@ impl SseStreamParser for OpenAiParser {
         if let Some(reason) = &choice.finish_reason
             && reason == "tool_calls"
         {
+            self.pending_stop = Some(StopReason::ToolCalls);
             let completed: Vec<ToolCall> = self.tc_assembler.assemble();
             if !completed.is_empty() {
                 tracing::debug!(assembled_tool_calls = ?completed, "Assembled tool calls");
@@ -138,14 +146,17 @@ impl SseStreamParser for OpenAiParser {
             events.push(StreamEvent::TextChunk(content.to_string()));
         }
 
-        // 5. If finished with "stop", emit Done LAST (after yielding any final text/tool_calls)
+        // 5. Record why the model stopped. `Done` is deliberately NOT emitted
+        // here: it terminates the stream (see `stream_sse`), and the usage
+        // chunk still to come is what feeds the context meter. The same
+        // deferral the `tool_calls` finish already relied on.
         if let Some(reason) = &choice.finish_reason
-            && reason == "stop"
+            && reason != "tool_calls"
         {
-            tracing::debug!("Stream finished: finish_reason=stop");
-            events.push(StreamEvent::Done {
-                stop_reason: StopReason::EndTurn,
-                usage: self.last_usage.take(),
+            tracing::debug!(finish_reason = %reason, "Stream finished");
+            self.pending_stop = Some(match reason.as_str() {
+                "length" => StopReason::MaxTokens,
+                _ => StopReason::EndTurn,
             });
         }
 
@@ -226,5 +237,66 @@ impl LlmProvider for OpenAiCompatibleProvider {
             anyhow::bail!("OpenRouter API error {}: {}", status, error_body);
         }
         Ok(stream_sse(response, OpenAiParser::new()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OpenAiParser, SseStreamParser, StreamEvent};
+
+    fn event(data: &str) -> eventsource_stream::Event {
+        eventsource_stream::Event {
+            data: data.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// The usage chunk arrives AFTER the one carrying `finish_reason`, in a
+    /// chunk with no choices at all. `Done` therefore has to wait for `[DONE]`:
+    /// emitting it at `finish_reason` ends the stream first and the turn
+    /// reports no tokens, leaving the context meter pinned at zero.
+    #[test]
+    fn done_carries_the_usage_that_arrives_after_the_finish_reason() {
+        let mut parser = OpenAiParser::new();
+        let mut events = Vec::new();
+
+        events.extend(
+            parser
+                .parse_event(event(
+                    r#"{"choices":[{"index":0,"delta":{"content":"hi"}}]}"#,
+                ))
+                .unwrap(),
+        );
+        events.extend(
+            parser
+                .parse_event(event(
+                    r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+                ))
+                .unwrap(),
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, StreamEvent::Done { .. })),
+            "finish_reason must not end the stream: {events:?}"
+        );
+
+        events.extend(
+            parser
+                .parse_event(event(
+                    r#"{"choices":[],"usage":{"prompt_tokens":1234,"completion_tokens":56,"total_tokens":1290}}"#,
+                ))
+                .unwrap(),
+        );
+        events.extend(parser.parse_event(event("[DONE]")).unwrap());
+
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done { usage, .. } => Some(usage.clone()),
+                _ => None,
+            })
+            .expect("stream must finish with Done")
+            .expect("Done must carry the usage from the trailing chunk");
+        assert_eq!(usage.input_tokens, 1234);
+        assert_eq!(usage.output_tokens, 56);
     }
 }

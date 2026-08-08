@@ -1,7 +1,12 @@
 use serde::{Deserialize, Serialize};
 
 // ---------- Stream Types ---------
+/// One `data:` chunk of an OpenAI-compatible stream. Every field defaults:
+/// only `choices`/`usage` carry meaning here, and a provider that omits a
+/// metadata field it considers optional must not abort the turn with a parse
+/// error. The final usage chunk, notably, carries an empty `choices` array.
 #[derive(Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
 pub struct StreamChunk {
     pub id: String,
     pub object: String,
@@ -44,7 +49,8 @@ pub struct ChunkFunction {
     pub arguments: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
 pub struct ChunkUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
