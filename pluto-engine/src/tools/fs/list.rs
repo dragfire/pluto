@@ -53,10 +53,12 @@ impl Named for ListDirectoryTool {
 #[async_trait]
 impl Tool for ListDirectoryTool {
     fn description(&self) -> &'static str {
-        "Lists directory entries, sorted, honouring .gitignore. Directories end \
-         in `/`; files carry their size in bytes. Use max_depth to see a whole \
-         subtree in one call rather than descending one level per turn. Prefer \
-         this over running ls through bash."
+        "Lists directory entries, sorted, honouring .gitignore. Returns a JSON \
+         object: `entries` holds one string per entry — directories end in `/`, \
+         files carry their size in bytes — alongside `directories`, `files`, \
+         and `truncated`. Use max_depth to see a whole subtree in one call \
+         rather than descending one level per turn. Prefer this over running ls \
+         through bash."
     }
 
     fn schema(&self) -> serde_json::Value {
@@ -79,11 +81,17 @@ impl Tool for ListDirectoryTool {
     }
 }
 
-/// What the listing covered, always emitted: a bare entry list cannot
-/// distinguish an empty directory from one whose entries were all filtered.
+/// A directory listing: the entries themselves, plus what the walk covered.
+///
+/// One JSON object rather than a body and a `--- summary ---` tail, for the
+/// same reason `mutation_report` is one: a caller that has to split a string on
+/// a marker to find where the data ends is parsing a private wire format, and
+/// both the model and the CLI are callers. The counts are not derivable from
+/// `entries` alone — a bare list cannot distinguish an empty directory from one
+/// whose entries were all filtered, or a complete listing from a truncated one.
 #[derive(Serialize)]
-struct ListSummary {
-    entries: usize,
+struct Listing {
+    entries: Vec<String>,
     directories: usize,
     files: usize,
     truncated: bool,
@@ -110,8 +118,12 @@ fn list_directory(
         builder.hidden(true);
     }
 
-    let reserve = summary_reserve()?;
-    let mut rendered = String::new();
+    let reserve = envelope_reserve()?;
+    let mut entries = Vec::new();
+    // Bytes the serialized `entries` array will occupy, charged per entry as
+    // its *escaped* length: a path holding a tab or a quote costs more inside
+    // JSON than it does raw, and the budget is on the output the caller gets.
+    let mut entry_bytes = 0usize;
     let mut directories = 0usize;
     let mut files = 0usize;
     let mut truncated = false;
@@ -126,21 +138,24 @@ fn list_directory(
         let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
         let display = relative(entry.path(), &root);
         let line = if is_dir {
-            format!("{display}/\n")
+            format!("{display}/")
         } else {
             // A missing size is not worth failing a listing over: the entry
             // exists, which is what was asked. It reads as `-` rather than 0,
             // so an unreadable file is never mistaken for an empty one.
             match entry.metadata() {
-                Ok(data) => format!("{display}\t{}\n", data.len()),
-                Err(_) => format!("{display}\t-\n"),
+                Ok(data) => format!("{display}\t{}", data.len()),
+                Err(_) => format!("{display}\t-"),
             }
         };
-        if rendered.len() + line.len() + reserve > output_limit {
+        // The serialized entry plus the comma that will separate it.
+        let cost = serde_json::to_string(&line)?.len() + 1;
+        if entry_bytes + cost + reserve > output_limit {
             truncated = true;
             break;
         }
-        rendered.push_str(&line);
+        entry_bytes += cost;
+        entries.push(line);
         if is_dir {
             directories += 1;
         } else {
@@ -154,17 +169,12 @@ fn list_directory(
         !truncated || directories + files > 0,
         "no entry fits within the {output_limit}-byte output limit"
     );
-    let summary = ListSummary {
-        entries: directories + files,
+    Ok(serde_json::to_string(&Listing {
+        entries,
         directories,
         files,
         truncated,
-    };
-    rendered.push_str(&format!(
-        "\n--- summary ---\n{}",
-        serde_json::to_string(&summary)?
-    ));
-    Ok(rendered)
+    })?)
 }
 
 fn relative(path: &Path, root: &Path) -> String {
@@ -174,17 +184,19 @@ fn relative(path: &Path, root: &Path) -> String {
         .to_string()
 }
 
-/// Headroom for the summary, reserved before the walk so it can never be the
-/// thing that overflows the budget. `usize::MAX` bounds every count's decimal
-/// width, which is what makes this an upper bound rather than an estimate.
-fn summary_reserve() -> Result<usize> {
-    let widest = serde_json::to_string(&ListSummary {
-        entries: usize::MAX,
+/// Headroom for everything in the object that is not an entry — the field
+/// names, the braces, the counts — reserved before the walk so it can never be
+/// the thing that overflows the budget. `usize::MAX` bounds every count's
+/// decimal width, which is what makes this an upper bound rather than an
+/// estimate.
+fn envelope_reserve() -> Result<usize> {
+    let widest = serde_json::to_string(&Listing {
+        entries: Vec::new(),
         directories: usize::MAX,
         files: usize::MAX,
-        truncated: false,
+        truncated: true,
     })?;
-    Ok(widest.len() + "\n--- summary ---\n".len())
+    Ok(widest.len())
 }
 
 #[cfg(test)]
@@ -206,12 +218,29 @@ mod tests {
         fs::write(root.join("target/debug/blob"), "x".repeat(4096)).unwrap();
     }
 
-    fn body(output: &str) -> &str {
-        output.split_once("\n--- summary ---\n").unwrap().0
+    fn parsed(output: &str) -> serde_json::Value {
+        serde_json::from_str(output).unwrap()
+    }
+
+    /// The entries as one newline-joined string, for the assertions that care
+    /// about order and formatting rather than about the envelope.
+    fn body(output: &str) -> String {
+        parsed(output)["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn summary(output: &str) -> serde_json::Value {
-        serde_json::from_str(output.split_once("\n--- summary ---\n").unwrap().1).unwrap()
+        let mut value = parsed(output);
+        // `entries` is the list itself; its length is the count the old
+        // `--- summary ---` tail carried as a field.
+        let count = value["entries"].as_array().unwrap().len();
+        value["entries"] = serde_json::json!(count);
+        value
     }
 
     #[tokio::test]
@@ -223,7 +252,7 @@ mod tests {
             .unwrap();
 
         // Directories are marked, files carry their size, order is the walk's.
-        assert_eq!(body(&output), "Cargo.toml\t10\nsrc/\n");
+        assert_eq!(body(&output), "Cargo.toml\t10\nsrc/");
 
         // `.git` is hidden, `target/` is git-ignored, and neither costs the
         // caller a line — this is the whole difference from `ls -la`.
@@ -248,7 +277,7 @@ mod tests {
         let deep = list(serde_json::json!({"max_depth": 3})).await.unwrap();
         assert_eq!(
             body(&deep),
-            "Cargo.toml\t10\nsrc/\nsrc/main.rs\t13\nsrc/ui/\nsrc/ui/view.rs\t8\n"
+            "Cargo.toml\t10\nsrc/\nsrc/main.rs\t13\nsrc/ui/\nsrc/ui/view.rs\t8"
         );
         assert_eq!(summary(&deep)["directories"], 2);
         assert_eq!(summary(&deep)["files"], 3);
@@ -273,9 +302,21 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(output.contains(".git/"), "{output}");
-        assert!(output.contains(".gitignore\t"), "{output}");
-        assert!(output.contains("target/"), "{output}");
+        // Asserted against the parsed entries, not the raw output: JSON escapes
+        // the tab a file entry carries, so a substring match on the wire form
+        // would be testing the encoding rather than the listing.
+        let entries: Vec<String> = body(&output).lines().map(str::to_owned).collect();
+        assert!(entries.iter().any(|entry| entry == ".git/"), "{entries:?}");
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.starts_with(".gitignore\t")),
+            "{entries:?}"
+        );
+        assert!(
+            entries.iter().any(|entry| entry == "target/"),
+            "{entries:?}"
+        );
     }
 
     #[tokio::test]
@@ -291,7 +332,7 @@ mod tests {
         .unwrap();
         // Paths are relative to the directory asked about, not the workspace,
         // so nothing has to be re-rooted before it can be read.
-        assert_eq!(body(&output), "main.rs\t13\nui/\nui/view.rs\t8\n");
+        assert_eq!(body(&output), "main.rs\t13\nui/\nui/view.rs\t8");
     }
 
     #[tokio::test]

@@ -45,6 +45,15 @@ pub enum Workload {
     /// grouping path: mid-batch the live region shows the collapsed
     /// `⠹ Reading N files…` row, and settling cements a single `ToolGroup`.
     ToolBatch,
+    /// A `write_file` result: the mutation-report path, where the body is a
+    /// multi-hunk unified diff walked for its line numbers and rendered over a
+    /// gutter (`toolview::ToolView::rows`) rather than as opaque output.
+    FileMutation,
+    /// A `list_directory` result: the summary-carrying path, where every frame
+    /// scans the output for the `--- summary ---` separator to find where the
+    /// body ends (`toolview::summary_body`, called per cemented item by the
+    /// truncation predicate) and lifts the JSON tail into the headline.
+    DirectoryListing,
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +174,32 @@ impl RenderCase {
                 for index in [3, 0] {
                     screen.on_event(batch_read_result(index));
                 }
+            }
+            Workload::FileMutation => {
+                screen.on_event(AgentEvent::ToolStarted {
+                    id: "bench-mutation".into(),
+                    name: "write_file".into(),
+                    args: r#"{"absolute_path":"pluto-cli/src/ui/toolview.rs"}"#.into(),
+                });
+                screen.on_event(AgentEvent::ToolResult {
+                    id: "bench-mutation".into(),
+                    name: "write_file".into(),
+                    output: mutation_report(),
+                    status: ToolStatus::Ok,
+                });
+            }
+            Workload::DirectoryListing => {
+                screen.on_event(AgentEvent::ToolStarted {
+                    id: "bench-listing".into(),
+                    name: "list_directory".into(),
+                    args: r#"{"absolute_path":"pluto-cli/src/ui"}"#.into(),
+                });
+                screen.on_event(AgentEvent::ToolResult {
+                    id: "bench-listing".into(),
+                    name: "list_directory".into(),
+                    output: directory_listing(),
+                    status: ToolStatus::Ok,
+                });
             }
         }
         Self {
@@ -363,6 +398,52 @@ fn batch_read_result(index: usize) -> AgentEvent {
             .join("\n"),
         status: ToolStatus::Ok,
     }
+}
+
+/// The `mutation_report` JSON a `write_file` returns, shaped like the engine's
+/// (`pluto_engine::tools::diff`): several hunks of context, deletions and
+/// insertions, past `toolview::MAX_DIFF_BODY_LINES` so the render walks a whole
+/// diff to number a truncated body — and starting far enough into the file that
+/// the gutter is several columns wide.
+/// A `list_directory` result as the engine's `Listing` serializes one. Long
+/// enough that deserializing it is not free — the per-frame truncation check
+/// parses this for every cemented listing on every frame.
+fn directory_listing() -> String {
+    let entries: Vec<String> = (0..80)
+        .map(|entry| format!("pluto-cli/src/ui/component_{entry}.rs\t{}", entry * 137))
+        .collect();
+    serde_json::json!({
+        "entries": entries, "directories": 0, "files": 80, "truncated": false
+    })
+    .to_string()
+}
+
+fn mutation_report() -> String {
+    let mut diff = String::new();
+    for hunk in 0..4 {
+        let start = 120 + hunk * 90;
+        diff.push_str(&format!("@@ -{start},7 +{start},8 @@\n"));
+        for line in 0..3 {
+            diff.push_str(&format!(" context row {line} of hunk {hunk}\n"));
+        }
+        diff.push_str(&format!("-let removed = hunk_{hunk}();\n"));
+        diff.push_str(&format!("+let inserted = hunk_{hunk}(width, theme);\n"));
+        diff.push_str(&format!("+let also_inserted = hunk_{hunk}();\n"));
+        for line in 3..6 {
+            diff.push_str(&format!(" context row {line} of hunk {hunk}\n"));
+        }
+    }
+    serde_json::json!({
+        "operation": "edit",
+        "path": "pluto-cli/src/ui/toolview.rs",
+        "final_size": 4_096,
+        "sha256": "0".repeat(64),
+        "lines_added": 8,
+        "lines_removed": 4,
+        "diff": diff.trim_end(),
+        "diff_truncated": false,
+    })
+    .to_string()
 }
 
 /// A tall markdown answer: enough rows to span most of the benchmark

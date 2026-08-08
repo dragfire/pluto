@@ -10,7 +10,7 @@ use pluto_cli::ui::bench::{
 use pluto_cli::ui::geometry::Size;
 use pluto_cli::ui::model::UiLayout;
 
-const CASES: [(Workload, &str); 8] = [
+const CASES: [(Workload, &str); 10] = [
     (Workload::Keystroke, "keystroke"),
     (Workload::StreamingMarkdown, "markdown"),
     (Workload::ToolOutput, "tool"),
@@ -19,6 +19,8 @@ const CASES: [(Workload, &str); 8] = [
     (Workload::Resize, "resize"),
     (Workload::LargeCementAppend, "large-cement-append"),
     (Workload::ToolBatch, "tool-batch"),
+    (Workload::FileMutation, "file-mutation"),
+    (Workload::DirectoryListing, "directory-listing"),
 ];
 const SIZES: [(Size, &str); 4] = [
     (Size::new(20, 8), "tiny"),

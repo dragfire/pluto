@@ -298,29 +298,30 @@ pub(crate) fn render_tool(
         }
         None => headline.push(styled(&view.headline, theme.assistant)),
     }
+    // What the call amounted to, beside what it was called on: `Listed tests —
+    // 3 entries`. Muted, because it qualifies the target rather than naming it.
+    if let Some(detail) = &view.detail {
+        headline.push(styled(&format!(" — {detail}"), theme.muted));
+    }
     if truncated && let Some(ordinal) = truncated_ordinal {
         push_ordinal(&mut headline, ordinal, width, theme);
     }
-    let mut lines: Vec<Span> = Vec::new();
+    let mut body: Vec<Row> = Vec::new();
     let mut rows: Vec<Row> = wrap_styled(&headline, width);
     if layout.shows_tool_output() {
-        let shown = if truncated {
-            view.budget
-        } else {
-            view.lines.len()
-        };
-        lines.extend(view.spans(shown, body_width(width), theme));
+        let shown = if truncated { view.budget() } else { view.len() };
+        body.extend(view.rows(shown, body_width(width), theme));
     }
     if truncated {
         // The hint renders in BOTH layouts: zen hides the body but still needs
         // to signal that output exists and how to reach it. One muted line.
-        let hidden = view.lines.len() - view.budget;
+        let hidden = view.len() - view.budget();
         let hint = format!("  … +{hidden} lines · ctrl+o to expand");
-        lines.extend(themed_wrapped(&hint, width, theme.muted));
+        body.extend(self::rows(themed_wrapped(&hint, width, theme.muted)));
     } else {
-        lines = trim_trailing_blank_rows(lines);
+        body = trim_trailing_blank_rows(body);
     }
-    rows.extend(self::rows(lines));
+    rows.extend(body);
     rows
 }
 
@@ -369,13 +370,13 @@ fn render_expanded_tool(
     theme: &Theme,
 ) -> Vec<Row> {
     let view = tool_view(name, args, output);
-    let mut lines = themed_wrapped(
-        &format!("↳ {} — full output", view.headline),
+    let mut lines = rows(themed_wrapped(
+        &format!("↳ {} — full output", view.headline_with_detail()),
         width,
         theme.tool_call,
-    );
-    lines.extend(view.spans(view.lines.len(), body_width(width), theme));
-    rows(trim_trailing_blank_rows(lines))
+    ));
+    lines.extend(view.rows(view.len(), body_width(width), theme));
+    trim_trailing_blank_rows(lines)
 }
 
 /// Render a collapsed batch: one row naming what the calls did and what they
@@ -432,21 +433,21 @@ fn render_expanded_group(
     theme: &Theme,
 ) -> Vec<Row> {
     let headline = toolview::group_headline(name, members.len(), false);
-    let mut lines = themed_wrapped(
+    let mut lines = rows(themed_wrapped(
         &format!("↳ {headline} — full output"),
         width,
         theme.tool_call,
-    );
+    ));
     for member in members {
         let view = tool_view(name, &member.args, &member.output);
-        lines.extend(themed_wrapped(
-            &format!("  ✓ {}", view.headline),
+        lines.extend(rows(themed_wrapped(
+            &format!("  ✓ {}", view.headline_with_detail()),
             width,
             theme.tool_result,
-        ));
-        lines.extend(view.spans(view.lines.len(), body_width(width), theme));
+        )));
+        lines.extend(view.rows(view.len(), body_width(width), theme));
     }
-    rows(trim_trailing_blank_rows(lines))
+    trim_trailing_blank_rows(lines)
 }
 
 /// Render reasoning as a fixed-height window over the wrapped text: at most

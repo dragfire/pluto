@@ -1,0 +1,696 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pluto Statusline Studio</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --app: #14151a;
+      --surface: #1c1e25;
+      --raised: #242731;
+      --border: #343844;
+      --text: #e7e9ee;
+      --muted-ui: #9298a7;
+      --accent: #7aa2f7;
+      --danger: #f7768e;
+      --ok: #9ece6a;
+      --focus: #bb9af7;
+      --shadow: 0 14px 40px rgb(0 0 0 / .24);
+      --radius: 9px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { min-height: 100%; }
+    body {
+      margin: 0;
+      color: var(--text);
+      background: var(--app);
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    button, input, select { font: inherit; }
+    button, input, select {
+      color: var(--text);
+      background: var(--raised);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    button {
+      min-height: 32px;
+      padding: 5px 10px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
+    button:active { transform: translateY(1px); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #101218; font-weight: 700; }
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    input, select { min-height: 32px; padding: 5px 8px; }
+    input[type="checkbox"] { min-height: auto; width: 15px; height: 15px; accent-color: var(--accent); }
+    input[type="color"] { width: 35px; height: 30px; padding: 2px; cursor: pointer; }
+    input[type="range"] { padding: 0; }
+    input[aria-invalid="true"] { border-color: var(--danger); }
+
+    .app-header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-height: 54px;
+      padding: 9px 14px;
+      background: color-mix(in srgb, var(--surface) 94%, transparent);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+    }
+    .brand { font-size: 15px; font-weight: 750; letter-spacing: -.01em; white-space: nowrap; }
+    .theme-name { width: min(210px, 18vw); }
+    .header-actions { display: flex; gap: 6px; margin-left: auto; }
+
+    main {
+      display: grid;
+      grid-template-columns: minmax(340px, 5fr) minmax(380px, 6fr);
+      gap: 14px;
+      padding: 14px;
+      max-width: 1360px;
+      margin: 0 auto;
+    }
+    @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+      margin-bottom: 14px;
+    }
+    .panel h2 {
+      margin: 0 0 10px;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: .08em;
+      color: var(--muted-ui);
+    }
+    .hint { color: var(--muted-ui); font-size: 12px; margin: 6px 0 0; }
+
+    /* ---- preview ---- */
+    .term {
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 12.5px;
+    }
+    .term-titlebar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 10px;
+      background: rgb(0 0 0 / .25);
+      border-bottom: 1px solid rgb(255 255 255 / .06);
+      color: var(--muted-ui);
+      font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+      font-size: 11px;
+    }
+    .dot { width: 10px; height: 10px; border-radius: 50%; }
+    .term-body { padding: 10px 12px; min-height: 200px; }
+    .term-line { white-space: pre-wrap; word-break: break-all; line-height: 1.5; }
+    .term-input {
+      margin: 8px 0 4px;
+      padding: 6px 8px;
+      border: 1px solid rgb(255 255 255 / .12);
+      border-radius: 6px;
+    }
+    .term-status {
+      padding: 3px 2px 2px;
+      border-top: 1px dashed rgb(255 255 255 / .10);
+      margin-top: 4px;
+    }
+    .preview-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
+      font-size: 12px;
+      color: var(--muted-ui);
+    }
+    .preview-toolbar label { display: flex; align-items: center; gap: 6px; }
+    .preview-toolbar input[type="number"] { width: 76px; }
+    .preview-toolbar input[type="range"] { width: 120px; }
+
+    /* ---- presets ---- */
+    .presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+    .preset {
+      text-align: left;
+      padding: 8px 10px;
+      border-radius: 8px;
+      min-height: 54px;
+    }
+    .preset.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--raised)); }
+    .preset .p-name { display: block; font-weight: 700; margin-bottom: 3px; }
+    .preset .p-sample {
+      display: block;
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 10.5px;
+      color: var(--muted-ui);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* ---- format editor ---- */
+    .format-row { display: flex; gap: 6px; }
+    #format { flex: 1; font-family: ui-monospace, Menlo, monospace; }
+    .tokens { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+    .token {
+      min-height: 24px;
+      padding: 2px 8px;
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 11px;
+      border-radius: 999px;
+    }
+    .token.proposed { border-style: dashed; color: var(--muted-ui); }
+
+    /* ---- palette ---- */
+    .palette-head { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+    .palette-head select { flex: 1; }
+    .slots { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; }
+    .slot {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      background: var(--raised);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .slot .s-name { width: 78px; font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; }
+    .slot .s-hex {
+      flex: 1;
+      min-width: 0;
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 11.5px;
+      text-transform: uppercase;
+    }
+
+    /* ---- segment color map ---- */
+    .segmap { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; }
+    .seg { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+    .seg .seg-label { width: 62px; font-family: ui-monospace, Menlo, monospace; color: var(--muted-ui); }
+    .seg select { flex: 1; min-width: 0; }
+
+    /* ---- export ---- */
+    pre.export {
+      margin: 0;
+      padding: 10px;
+      background: var(--raised);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 11.5px;
+      line-height: 1.5;
+      overflow: auto;
+      max-height: 260px;
+    }
+    .export-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .footnote {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 0 14px 18px;
+      color: var(--muted-ui);
+      font-size: 12px;
+    }
+    .toast {
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%) translateY(8px);
+      padding: 7px 14px;
+      background: var(--raised);
+      border: 1px solid var(--accent);
+      border-radius: 999px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity .18s, transform .18s;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  </style>
+</head>
+<body>
+  <header class="app-header">
+    <span class="brand">Pluto Statusline Studio</span>
+    <input id="themeName" class="theme-name" value="My Statusline Theme" aria-label="Theme name">
+    <div class="header-actions">
+      <button id="copyTheme" class="primary">Copy theme JSON</button>
+      <button id="downloadTheme">Download .json</button>
+      <button id="copyToml">Copy pluto.toml</button>
+      <button id="reset">Reset</button>
+    </div>
+  </header>
+
+  <main>
+    <section>
+      <div class="panel">
+        <h2>Preview</h2>
+        <div class="preview-toolbar">
+          <label>mode
+            <select id="pvMode">
+              <option value="plan" selected>plan</option>
+              <option value="build">build</option>
+              <option value="ask">ask</option>
+            </select>
+          </label>
+          <label>layout
+            <select id="pvLayout">
+              <option value="transcript" selected>transcript</option>
+              <option value="zen">zen</option>
+            </select>
+          </label>
+          <label>ctx <input id="pvCtx" type="number" value="48210" min="0"></label>
+          <label>limit <input id="pvLimit" type="number" value="200000" min="1"></label>
+          <label>in <input id="pvIn" type="number" value="1204" min="0"></label>
+          <label>out <input id="pvOut" type="number" value="87" min="0"></label>
+          <label>cols <input id="pvCols" type="range" min="30" max="120" value="80"> <span id="pvColsOut">80</span></label>
+          <label><input id="pvBg" type="checkbox"> light surface</label>
+        </div>
+        <div class="term" id="term">
+          <div class="term-titlebar">
+            <span class="dot" style="background:#f7768e"></span>
+            <span class="dot" style="background:#e0af68"></span>
+            <span class="dot" style="background:#9ece6a"></span>
+            <span style="margin-left:6px">pluto — ~/dev/pluto</span>
+          </div>
+          <div class="term-body" id="termBody"></div>
+        </div>
+        <p class="hint">The status line wraps at the column width, like <code>themed_wrapped</code> does in pluto.</p>
+      </div>
+
+      <div class="panel">
+        <h2>Design presets</h2>
+        <div class="presets" id="presets"></div>
+        <p class="hint">“Current pluto” matches <code>StatusView</code> today: one line, <code>status</code> color only.</p>
+      </div>
+
+      <div class="panel">
+        <h2>Statusline format</h2>
+        <div class="format-row">
+          <input id="format" spellcheck="false" aria-label="Statusline format string">
+        </div>
+        <div class="tokens" id="tokens"></div>
+        <p class="hint">This string is the value a <code>/statusline</code> command would store. Dashed tokens are proposals — the current <code>StatusView</code> only knows mode, layout, ctx/limit, in, out.</p>
+      </div>
+
+      <div class="panel">
+        <h2>Segment colors <span style="text-transform:none;font-weight:400">(proposal)</span></h2>
+        <label style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+          <input id="multiColor" type="checkbox">
+          Color each segment with its mapped palette slot
+        </label>
+        <div class="segmap" id="segmap"></div>
+        <p class="hint">Off = today's behavior: the whole line renders in <code>status</code>. On = design exploration for a multi-color status line.</p>
+      </div>
+    </section>
+
+    <section>
+      <div class="panel">
+        <h2>Palette</h2>
+        <div class="palette-head">
+          <select id="bundled" aria-label="Load a bundled theme"></select>
+          <button id="loadBundled">Load</button>
+        </div>
+        <div class="slots" id="slots"></div>
+        <p class="hint">The eight slots are the pluto theme format (<code>themes/*.json</code>, version 1). The status line uses <code>status</code> (and <code>muted</code> for literals, in multi-color mode).</p>
+      </div>
+
+      <div class="panel">
+        <h2>Export</h2>
+        <pre class="export" id="exportOut"></pre>
+        <div class="export-actions">
+          <button data-exp="theme">theme JSON</button>
+          <button data-exp="toml">pluto.toml</button>
+          <button data-exp="statusline">/statusline value</button>
+          <button id="copyExport" class="primary">Copy</button>
+        </div>
+        <p class="hint">Save the theme JSON as <code>themes/&lt;slug&gt;.json</code> (or point <code>[theme] file</code> at it), then set <code>[theme] name</code> in <code>pluto.toml</code>.</p>
+      </div>
+    </section>
+  </main>
+
+  <p class="footnote">
+    Pluto's <code>StatusView</code> currently renders <code>[mode] layout  ctx used/limit  in N  out N</code> in the single
+    <code>status</code> theme color. Presets beyond “Current pluto”, the extra tokens, and per-segment colors are design
+    candidates for a future <code>/statusline</code> configuration — this file is the exploration artifact, not shipped behavior.
+  </p>
+
+  <div class="toast" id="toast">Copied</div>
+
+  <script>
+    "use strict";
+
+    // ---- bundled themes (verbatim copies of themes/*.json, version 1) ----
+    const BUNDLED = {
+      "ayu-mirage":       { name: "Ayu Mirage",       colors: { user:"#CCCAC2", assistant:"#CCCAC2", reasoning:"#707A8C", tool_call:"#D2A6FF", tool_result:"#AAD94C", error:"#F28779", status:"#FFCC66", muted:"#6C7A8B" } },
+      "catppuccin-latte": { name: "Catppuccin Latte", colors: { user:"#4C4F69", assistant:"#4C4F69", reasoning:"#7C7F93", tool_call:"#8839EF", tool_result:"#40A02B", error:"#D20F39", status:"#179299", muted:"#8C8FA1" } },
+      "catppuccin-mocha": { name: "Catppuccin Mocha", colors: { user:"#CDD6F4", assistant:"#CDD6F4", reasoning:"#9399B2", tool_call:"#CBA6F7", tool_result:"#A6E3A1", error:"#F38BA8", status:"#94E2D5", muted:"#6C7086" } },
+      "dracula":          { name: "Dracula",          colors: { user:"#F8F8F2", assistant:"#F8F8F2", reasoning:"#7A86B8", tool_call:"#BD93F9", tool_result:"#50FA7B", error:"#FF5555", status:"#FFB86C", muted:"#6272A4" } },
+      "everforest":       { name: "Everforest",       colors: { user:"#D3C6AA", assistant:"#D3C6AA", reasoning:"#859289", tool_call:"#D699B6", tool_result:"#A7C080", error:"#E67E80", status:"#DBBC7F", muted:"#7A8478" } },
+      "gruvbox-dark":     { name: "Gruvbox Dark",     colors: { user:"#EBDBB2", assistant:"#EBDBB2", reasoning:"#A89984", tool_call:"#D3869B", tool_result:"#B8BB26", error:"#FB4934", status:"#8EC07C", muted:"#928374" } },
+      "kanagawa-lotus":   { name: "Kanagawa Lotus",   colors: { user:"#545464", assistant:"#545464", reasoning:"#8A7B63", tool_call:"#624C83", tool_result:"#6F894E", error:"#C84053", status:"#597B75", muted:"#8A8980" } },
+      "kanagawa-wave":    { name: "Kanagawa Wave",    colors: { user:"#DCD7BA", assistant:"#DCD7BA", reasoning:"#A6936A", tool_call:"#957FB8", tool_result:"#98BB6C", error:"#E82424", status:"#7FB4CA", muted:"#727169" } },
+      "nord":             { name: "Nord",             colors: { user:"#ECEFF4", assistant:"#ECEFF4", reasoning:"#8F9AAF", tool_call:"#B48EAD", tool_result:"#A3BE8C", error:"#BF616A", status:"#81A1C1", muted:"#7B88A1" } },
+      "one-dark":         { name: "One Dark",         colors: { user:"#ABB2BF", assistant:"#ABB2BF", reasoning:"#7F848E", tool_call:"#C678DD", tool_result:"#98C379", error:"#E06C75", status:"#56B6C2", muted:"#5C6370" } },
+      "rose-pine":        { name: "Rosé Pine",        colors: { user:"#E0DEF4", assistant:"#E0DEF4", reasoning:"#908CAA", tool_call:"#EBBCBA", tool_result:"#9CCFD8", error:"#EB6F92", status:"#31748F", muted:"#6E6A86" } },
+      "solarized-dark":   { name: "Solarized Dark",   colors: { user:"#EEE8D5", assistant:"#EEE8D5", reasoning:"#839496", tool_call:"#6C71C4", tool_result:"#859900", error:"#DC322F", status:"#2AA198", muted:"#657B83" } },
+      "tokyo-night":      { name: "Tokyo Night",      colors: { user:"#C0CAF5", assistant:"#C0CAF5", reasoning:"#737AA2", tool_call:"#BB9AF7", tool_result:"#9ECE6A", error:"#F7768E", status:"#7DCFFF", muted:"#565F89" } },
+    };
+
+    const SLOTS = ["user", "assistant", "reasoning", "tool_call", "tool_result", "error", "status", "muted"];
+
+    // Tokens the format string understands. `current: false` = not in StatusView today.
+    const TOKENS = [
+      { key: "mode",   current: true  },
+      { key: "layout", current: true  },
+      { key: "ctx",    current: true  },
+      { key: "limit",  current: true  },
+      { key: "in",     current: true  },
+      { key: "out",    current: true  },
+      { key: "pct",    current: false },
+      { key: "bar",    current: false },
+      { key: "model",  current: false },
+      { key: "git",    current: false },
+      { key: "time",   current: false },
+    ];
+
+    const PRESETS = [
+      { id: "current",  name: "Current pluto", format: "[{mode}] {layout}  ctx {ctx}/{limit}  in {in}  out {out}" },
+      { id: "compact",  name: "Compact",       format: "{mode} · {layout} · {pct}% · ↑{in} ↓{out}" },
+      { id: "powerline",name: "Powerline",     format: " {mode} ▸ {layout} ▸ {ctx}/{limit} ▸ ↑{in} ↓{out} " },
+      { id: "bar",      name: "Progress bar",  format: "[{mode}] {bar} {pct}%  ↑{in} ↓{out}" },
+      { id: "verbose",  name: "Verbose",       format: "mode {mode} │ layout {layout} │ ctx {ctx}/{limit} │ in {in} │ out {out}" },
+      { id: "minimal",  name: "Minimal",       format: "ctx {ctx}/{limit}" },
+    ];
+
+    // Default segment -> palette slot map for the multi-color proposal.
+    const DEFAULT_SEGMAP = {
+      mode: "status", layout: "muted", ctx: "tool_call", limit: "muted",
+      pct: "tool_call", bar: "tool_result", in: "tool_result", out: "reasoning",
+      model: "assistant", git: "tool_result", time: "muted",
+    };
+
+    const state = {
+      themeName: "My Statusline Theme",
+      colors: { ...BUNDLED["catppuccin-mocha"].colors },
+      format: PRESETS[0].format,
+      multiColor: false,
+      segmap: { ...DEFAULT_SEGMAP },
+      pv: { mode: "plan", layout: "transcript", ctx: 48210, limit: 200000, in: 1204, out: 87, cols: 80, light: false },
+      exportTab: "theme",
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    // ---- formatting ----
+    function tokenValues() {
+      const { mode, layout, ctx, limit, in: tin, out } = state.pv;
+      const pct = limit > 0 ? Math.round((ctx / limit) * 100) : 0;
+      const filled = Math.round(pct / 10);
+      return {
+        mode, layout, ctx: String(ctx), limit: String(limit),
+        in: String(tin), out: String(out), pct: String(pct),
+        bar: "█".repeat(filled) + "░".repeat(10 - filled),
+        model: "deepseek-v4-flash-free",
+        git: "main",
+        time: "12:34",
+      };
+    }
+
+    // Split the format string into spans: { text, token|null }.
+    function spans() {
+      const values = tokenValues();
+      const parts = [];
+      const re = /\{(\w+)\}/g;
+      let last = 0, m;
+      while ((m = re.exec(state.format)) !== null) {
+        if (m.index > last) parts.push({ text: state.format.slice(last, m.index), token: null });
+        const key = m[1];
+        if (key in values) parts.push({ text: values[key], token: key });
+        else parts.push({ text: m[0], token: null }); // unknown token: render literally
+        last = m.index + m[0].length;
+      }
+      if (last < state.format.length) parts.push({ text: state.format.slice(last), token: null });
+      return parts;
+    }
+
+    function spanColor(span) {
+      if (!state.multiColor) return state.colors.status;
+      if (!span.token) return state.colors.muted;
+      return state.colors[state.segmap[span.token]] || state.colors.status;
+    }
+
+    // ---- preview rendering ----
+    function escapeHtml(s) {
+      return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function renderPreview() {
+      const c = state.colors;
+      const body = $("termBody");
+      const light = state.pv.light;
+      $("term").style.background = light ? "#f2f0e8" : "#16161e";
+      $("term").style.color = light ? "#343b58" : "#c0caf5";
+
+      const lines = [];
+      lines.push(`<div class="term-line" style="color:${c.user}">› refactor the status line to use segments</div>`);
+      lines.push(`<div class="term-line" style="color:${c.assistant}">I'll update StatusView to render per-segment spans…</div>`);
+      lines.push(`<div class="term-line" style="color:${c.tool_call}">⚙ edit_file pluto-cli/src/ui/components/status.rs</div>`);
+      lines.push(`<div class="term-line" style="color:${c.tool_result}">✓ applied 1 edit</div>`);
+      lines.push(`<div class="term-line" style="color:${c.muted}">⠿ streaming…</div>`);
+
+      const statusHtml = spans()
+        .map((s) => `<span style="color:${spanColor(s)}">${escapeHtml(s.text)}</span>`)
+        .join("");
+
+      body.innerHTML =
+        lines.join("") +
+        `<div class="term-input" style="color:${c.user}">› <span style="opacity:.7">type a message…</span></div>` +
+        `<div class="term-status"><div class="term-line" id="statusLine">${statusHtml}</div></div>`;
+
+      // Wrap indicator: report whether the flat text exceeds the column width.
+      const flat = spans().map((s) => s.text).join("");
+      const cols = state.pv.cols;
+      $("statusLine").style.maxWidth = cols + "ch";
+      const wrapped = flat.length > cols;
+      $("statusLine").title = wrapped ? `wraps at ${cols} cols (${flat.length} chars)` : `${flat.length} chars`;
+    }
+
+    // ---- palette UI ----
+    function renderSlots() {
+      $("slots").innerHTML = SLOTS.map((slot) => `
+        <div class="slot" data-slot="${slot}">
+          <input type="color" value="${state.colors[slot]}" aria-label="${slot} color">
+          <span class="s-name">${slot}</span>
+          <input class="s-hex" value="${state.colors[slot].toUpperCase()}" maxlength="7" spellcheck="false" aria-label="${slot} hex">
+        </div>`).join("");
+      $("slots").querySelectorAll(".slot").forEach((el) => {
+        const slot = el.dataset.slot;
+        const picker = el.querySelector('input[type="color"]');
+        const hex = el.querySelector(".s-hex");
+        picker.addEventListener("input", () => { state.colors[slot] = picker.value; hex.value = picker.value.toUpperCase(); hex.removeAttribute("aria-invalid"); refresh(); });
+        hex.addEventListener("input", () => {
+          const v = hex.value.trim();
+          if (/^#[0-9a-fA-F]{6}$/.test(v)) {
+            state.colors[slot] = v.toLowerCase();
+            picker.value = v;
+            hex.removeAttribute("aria-invalid");
+            refresh();
+          } else {
+            hex.setAttribute("aria-invalid", "true");
+          }
+        });
+      });
+    }
+
+    function renderBundled() {
+      $("bundled").innerHTML = Object.entries(BUNDLED)
+        .map(([slug, t]) => `<option value="${slug}">${t.name}</option>`).join("");
+      $("bundled").value = "catppuccin-mocha";
+    }
+
+    // ---- presets & format ----
+    function renderPresets() {
+      $("presets").innerHTML = PRESETS.map((p) => {
+        const sample = p.format.replace(/\{(\w+)\}/g, (_, k) => tokenValues()[k] ?? `{${k}}`);
+        const active = state.format === p.format ? " active" : "";
+        return `<button class="preset${active}" data-id="${p.id}">
+          <span class="p-name">${p.name}</span><span class="p-sample">${escapeHtml(sample)}</span>
+        </button>`;
+      }).join("");
+      $("presets").querySelectorAll(".preset").forEach((el) => {
+        el.addEventListener("click", () => {
+          state.format = PRESETS.find((p) => p.id === el.dataset.id).format;
+          $("format").value = state.format;
+          refresh();
+        });
+      });
+    }
+
+    function renderTokens() {
+      $("tokens").innerHTML = TOKENS.map((t) =>
+        `<button class="token${t.current ? "" : " proposed"}" data-token="${t.key}" title="${t.current ? "current StatusView" : "proposed"}">{${t.key}}</button>`
+      ).join("");
+      $("tokens").querySelectorAll(".token").forEach((el) => {
+        el.addEventListener("click", () => {
+          const input = $("format");
+          const insert = `{${el.dataset.token}}`;
+          const start = input.selectionStart ?? input.value.length;
+          const end = input.selectionEnd ?? start;
+          input.value = input.value.slice(0, start) + insert + input.value.slice(end);
+          input.focus();
+          input.selectionStart = input.selectionEnd = start + insert.length;
+          state.format = input.value;
+          refresh();
+        });
+      });
+    }
+
+    function renderSegmap() {
+      const keys = Object.keys(DEFAULT_SEGMAP);
+      $("segmap").innerHTML = keys.map((k) => `
+        <div class="seg">
+          <span class="seg-label">{${k}}</span>
+          <select data-seg="${k}" ${state.multiColor ? "" : "disabled"}>
+            ${SLOTS.map((s) => `<option value="${s}" ${state.segmap[k] === s ? "selected" : ""}>${s}</option>`).join("")}
+          </select>
+        </div>`).join("");
+      $("segmap").querySelectorAll("select").forEach((sel) => {
+        sel.addEventListener("change", () => { state.segmap[sel.dataset.seg] = sel.value; refresh(); });
+      });
+    }
+
+    // ---- export ----
+    function slugify(name) {
+      return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "custom";
+    }
+
+    function themeJson() {
+      return JSON.stringify({ version: 1, name: state.themeName, colors: state.colors }, null, 2);
+    }
+
+    function tomlSnippet() {
+      return `# themes/${slugify(state.themeName)}.json — or use an absolute path with file = "…"\n[theme]\nname = "${slugify(state.themeName)}"`;
+    }
+
+    function statuslineValue() {
+      return `/statusline ${state.format}`;
+    }
+
+    function exportText() {
+      if (state.exportTab === "toml") return tomlSnippet();
+      if (state.exportTab === "statusline") return statuslineValue();
+      return themeJson();
+    }
+
+    function renderExport() {
+      $("exportOut").textContent = exportText();
+    }
+
+    // ---- plumbing ----
+    function refresh() {
+      renderPreview();
+      renderPresets();
+      renderExport();
+    }
+
+    function toast(msg) {
+      const t = $("toast");
+      t.textContent = msg;
+      t.classList.add("show");
+      setTimeout(() => t.classList.remove("show"), 1400);
+    }
+
+    function copy(text, msg) {
+      navigator.clipboard.writeText(text).then(() => toast(msg), () => toast("Clipboard unavailable"));
+    }
+
+    function init() {
+      renderBundled();
+      renderSlots();
+      renderTokens();
+      renderSegmap();
+      $("format").value = state.format;
+
+      $("themeName").addEventListener("input", () => { state.themeName = $("themeName").value || "Custom"; renderExport(); });
+      $("format").addEventListener("input", () => { state.format = $("format").value; refresh(); });
+      $("multiColor").addEventListener("change", () => { state.multiColor = $("multiColor").checked; renderSegmap(); refresh(); });
+
+      $("loadBundled").addEventListener("click", () => {
+        const t = BUNDLED[$("bundled").value];
+        state.colors = { ...t.colors };
+        state.themeName = t.name;
+        $("themeName").value = t.name;
+        renderSlots();
+        refresh();
+      });
+
+      const pv = state.pv;
+      const bind = (id, key, parse = (v) => v) => {
+        $(id).addEventListener("input", () => { pv[key] = parse($(id).value); refresh(); });
+      };
+      bind("pvMode", "mode");
+      bind("pvLayout", "layout");
+      bind("pvCtx", "ctx", (v) => Math.max(0, parseInt(v) || 0));
+      bind("pvLimit", "limit", (v) => Math.max(1, parseInt(v) || 1));
+      bind("pvIn", "in", (v) => Math.max(0, parseInt(v) || 0));
+      bind("pvOut", "out", (v) => Math.max(0, parseInt(v) || 0));
+      $("pvCols").addEventListener("input", () => { pv.cols = parseInt($("pvCols").value); $("pvColsOut").textContent = pv.cols; refresh(); });
+      $("pvBg").addEventListener("change", () => { pv.light = $("pvBg").checked; refresh(); });
+
+      document.querySelectorAll("[data-exp]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.exportTab = btn.dataset.exp;
+          document.querySelectorAll("[data-exp]").forEach((b) => b.classList.remove("primary"));
+          btn.classList.add("primary");
+          renderExport();
+        });
+      });
+      document.querySelector('[data-exp="theme"]').classList.add("primary");
+
+      $("copyExport").addEventListener("click", () => copy(exportText(), "Copied"));
+      $("copyTheme").addEventListener("click", () => copy(themeJson(), "Theme JSON copied"));
+      $("copyToml").addEventListener("click", () => copy(tomlSnippet(), "pluto.toml snippet copied"));
+      $("downloadTheme").addEventListener("click", () => {
+        const blob = new Blob([themeJson()], { type: "application/json" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = slugify(state.themeName) + ".json";
+        a.click();
+        URL.revokeObjectURL(a.href);
+      });
+      $("reset").addEventListener("click", () => {
+        state.colors = { ...BUNDLED["catppuccin-mocha"].colors };
+        state.format = PRESETS[0].format;
+        state.multiColor = false;
+        state.segmap = { ...DEFAULT_SEGMAP };
+        state.themeName = "My Statusline Theme";
+        $("themeName").value = state.themeName;
+        $("format").value = state.format;
+        $("multiColor").checked = false;
+        $("bundled").value = "catppuccin-mocha";
+        renderSlots();
+        renderSegmap();
+        refresh();
+      });
+
+      refresh();
+    }
+
+    init();
+  </script>
+</body>
+</html>

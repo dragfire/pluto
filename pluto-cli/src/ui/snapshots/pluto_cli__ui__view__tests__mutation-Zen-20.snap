@@ -1,0 +1,19 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+✓ 
+edit_file(pluto-cli/
+src/ui/toolview.rs) 
++3 -2
+
+✓ 
+write_file(src/palin
+drome.rs) +4
+  … +4 lines · 
+ctrl+o to expand
+
+✓ Listed    
+pluto-cli/src/ui — 
+2 entries
+›

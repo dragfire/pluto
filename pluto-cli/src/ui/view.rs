@@ -1435,6 +1435,107 @@ mod tests {
         insta::assert_snapshot!(text.join("\n"));
     }
 
+    /// A screen carrying the two result shapes that render as something other
+    /// than raw output: an `edit_file` diff (numbered gutter, per-sign ink, a
+    /// create suppressed to its headline) and a `list_directory` whose wire
+    /// summary is lifted into the headline.
+    ///
+    /// Kept out of `canonical_screen` deliberately. That screen is the baseline
+    /// every other golden shares, and widening it to cover these would have
+    /// reflowed every committed snapshot for content most of them are not
+    /// about.
+    fn mutation_screen() -> Screen {
+        let mut screen = Screen::new();
+        let report = |operation: &str, path: &str, added: usize, removed: usize, diff: &str| {
+            serde_json::json!({
+                "operation": operation,
+                "path": path,
+                "final_size": 512,
+                "sha256": "0".repeat(64),
+                "lines_added": added,
+                "lines_removed": removed,
+                "diff": diff,
+                "diff_truncated": false,
+            })
+            .to_string()
+        };
+        screen.cemented.push(CementedItem::new(
+            1,
+            LiveContent::ToolComplete {
+                name: "edit_file".to_string(),
+                args: r#"{"absolute_path":"pluto-cli/src/ui/toolview.rs"}"#.to_string(),
+                // Two hunks: the second proves old and new diverge, and the
+                // long line proves a continuation row keeps a blank gutter.
+                output: report(
+                    "edit",
+                    "pluto-cli/src/ui/toolview.rs",
+                    3,
+                    2,
+                    "@@ -8,4 +8,5 @@\n fn diff_color(line: &str) -> Color {\n-    let color = muted;\n+    let color = theme.muted; // the gutter is scaffolding, not content\n+    let sign = line.as_bytes().first();\n@@ -98,3 +99,2 @@\n     let mut spans = Vec::new();\n-    for line in self.lines.iter() {\n+    for row in rows.iter() {",
+                ),
+                status: ToolStatus::Ok,
+            },
+        ));
+        screen.cemented.push(CementedItem::new(
+            2,
+            LiveContent::ToolComplete {
+                name: "write_file".to_string(),
+                args: r#"{"absolute_path":"src/palindrome.rs"}"#.to_string(),
+                output: report(
+                    "create",
+                    "src/palindrome.rs",
+                    4,
+                    0,
+                    "@@ -1,0 +1,4 @@\n+pub fn is_palindrome(s: &str) -> bool {\n+    let c: Vec<char> = s.chars().collect();\n+    c.iter().eq(c.iter().rev())\n+}",
+                ),
+                status: ToolStatus::Ok,
+            },
+        ));
+        screen.cemented.push(CementedItem::new(
+            3,
+            LiveContent::ToolComplete {
+                name: "list_directory".to_string(),
+                args: r#"{"absolute_path":"pluto-cli/src/ui"}"#.to_string(),
+                output: serde_json::json!({
+                    "entries": ["toolview.rs\t9210", "view.rs\t41880"],
+                    "directories": 0,
+                    "files": 2,
+                    "truncated": false,
+                })
+                .to_string(),
+                status: ToolStatus::Ok,
+            },
+        ));
+        screen
+    }
+
+    /// Pins how a diff body, a suppressed create, and a lifted summary actually
+    /// render — the paths no committed golden covered.
+    #[test]
+    fn golden_mutation_and_summary_results() {
+        for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
+            for width in [20u16, 40u16, 80u16] {
+                let mut screen = mutation_screen();
+                screen.layout = ui_layout;
+                let frame = layout(&screen, width, 40, &Theme::dark());
+                let text: Vec<String> = frame.lines.iter().map(|line| line.plain_text()).collect();
+                let name = format!("mutation-{ui_layout:?}-{width}");
+                insta::assert_snapshot!(name, text.join("\n"));
+            }
+        }
+    }
+
+    /// One styled snapshot pins the inks the plain-text goldens cannot see:
+    /// the gutter must be muted while the line it numbers carries its own
+    /// per-sign color.
+    #[test]
+    fn golden_mutation_styled() {
+        crossterm::style::force_color_output(true);
+        let frame = layout(&mutation_screen(), 80, 40, &Theme::dark());
+        let text: Vec<String> = frame.lines.iter().map(encode_line).collect();
+        insta::assert_snapshot!("mutation-styled", text.join("\n"));
+    }
+
     #[test]
     fn golden_ansi_stripped_frames() {
         for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {

@@ -77,15 +77,15 @@ pub(crate) fn wrap_styled(spans: &[Span], width: u16) -> Vec<Vec<Span>> {
 /// tool output, markdown) frequently ends with a newline; wrapping that leaves
 /// a stray empty trailing row on top of the one-block separator. Removing only
 /// trailing blank rows preserves internal paragraph spacing.
-pub(crate) fn trim_trailing_blank_rows(spans: Vec<Span>) -> Vec<Span> {
-    let mut spans = spans;
-    while matches!(
-        spans.last(),
-        Some(span) if strip_ansi(span.text()).trim().is_empty()
-    ) {
-        spans.pop();
+///
+/// Takes whole rows rather than single spans: a row may be several spans — a
+/// diff body's muted gutter and its colored line — and blankness is a property
+/// of the row's text, not of any one span in it.
+pub(crate) fn trim_trailing_blank_rows(mut rows: Vec<Vec<Span>>) -> Vec<Vec<Span>> {
+    while matches!(rows.last(), Some(row) if row_text(row).trim().is_empty()) {
+        rows.pop();
     }
-    spans
+    rows
 }
 
 /// Wrap `text` to `width` display columns, then style each line with `color`.
@@ -183,7 +183,6 @@ pub use crate::ui::render::strip_ansi;
 /// Plain text of one rendered row: span text concatenated, ANSI stripped. A row
 /// is a run of styled spans, so assertions about *what* a row says go through
 /// here rather than reaching into span zero.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn row_text(row: &[Span]) -> String {
     row.iter().map(|span| strip_ansi(span.text())).collect()
 }

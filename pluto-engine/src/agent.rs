@@ -665,6 +665,12 @@ impl<H: HistoryStore> AgentRunner<H> {
         // begins; an empty final LLM call that follows tool work must not be
         // flagged (see the `Idle` arm below).
         let mut tools_dispatched_this_turn = false;
+        // Tool calls dispatched across the whole run, against which `turns` is
+        // the divisor. A turn is one LLM round-trip however many calls it
+        // dispatches, so this ratio is what says whether the model is batching
+        // independent work or spending a round-trip per call — the difference
+        // between `max_turns` buying 80 actions and buying several hundred.
+        let mut calls_dispatched = 0usize;
 
         while let Some(mut input) = input_rx.recv().await {
             let previous = state.clone();
@@ -723,7 +729,16 @@ impl<H: HistoryStore> AgentRunner<H> {
                 && matches!(next, AgentState::AwaitingLlm { .. });
             if entering_llm {
                 if turns >= max_turns {
-                    let message = format!("maximum turn limit ({max_turns}) exhausted");
+                    // The ratio is the actionable half of this message. A run
+                    // that batched well and still ran out needs a larger limit;
+                    // one that spent a round-trip per call ran out because it
+                    // serialized independent work, and raising the limit would
+                    // only buy more of the same.
+                    let message = format!(
+                        "maximum turn limit ({max_turns}) exhausted after \
+                         {calls_dispatched} tool calls ({:.1} per turn)",
+                        calls_per_turn(calls_dispatched, turns)
+                    );
                     next = AgentState::Faulted(message.clone());
                     self.emit(AgentEvent::Error(message)).await?;
                 } else {
@@ -784,6 +799,11 @@ impl<H: HistoryStore> AgentRunner<H> {
                             .collect(),
                     })
                     .await?;
+                    tracing::debug!(
+                        batch_size = calls.len(),
+                        "dispatching tool batch concurrently"
+                    );
+                    calls_dispatched += calls.len();
                     for call in calls {
                         let handle =
                             self.spawn_tool_task(session_id, call.clone(), self.input_tx());
@@ -855,9 +875,11 @@ impl<H: HistoryStore> AgentRunner<H> {
             handle.abort();
         }
         tracing::info!(
-            "--- AGENT ACTOR LOOP SHUT DOWN (turns: {}/{}) ---",
             turns,
-            max_turns
+            max_turns,
+            calls_dispatched,
+            calls_per_turn = calls_per_turn(calls_dispatched, turns),
+            "--- AGENT ACTOR LOOP SHUT DOWN ---"
         );
         Ok(())
     }
@@ -1377,6 +1399,19 @@ fn system_message(system_prompt: &str, workspace_root: &Path) -> String {
          response rather than one per turn.",
         workspace_root.display()
     )
+}
+
+/// Tool calls dispatched per LLM round-trip, or 0.0 before the first turn.
+///
+/// The headline number for whether a run is using its turn budget well. One
+/// call per turn means independent work is being serialized — the system
+/// message tells the model that a response's calls run concurrently (see
+/// [`system_message`]), and this is how you find out whether it listened.
+fn calls_per_turn(calls: usize, turns: usize) -> f64 {
+    if turns == 0 {
+        return 0.0;
+    }
+    calls as f64 / turns as f64
 }
 
 async fn save_assistant_turn<H: HistoryStore + ?Sized>(

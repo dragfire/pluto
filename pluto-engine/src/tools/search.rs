@@ -42,9 +42,9 @@ struct SearchFilesArgs {
     /// Much cheaper when the question is "which files mention this".
     #[serde(default)]
     files_only: bool,
-    /// Resume cursor from a truncated search: the `next_after` its footer
-    /// reported. Prefer narrowing `pattern` or `glob` — resuming is for when
-    /// you genuinely want the remaining matches.
+    /// Resume cursor from a truncated search: the `next_after` it reported.
+    /// Prefer narrowing `pattern` or `glob` — resuming is for when you
+    /// genuinely want the remaining matches.
     after: Option<String>,
 }
 
@@ -60,10 +60,12 @@ impl Named for SearchFilesTool {
 impl Tool for SearchFilesTool {
     fn description(&self) -> &'static str {
         "Searches file contents by regular expression, honouring .gitignore. \
-         Returns `path:line:text` (or bare paths with files_only), newest \
-         results never dropped from the middle: when the output fills up it \
-         truncates at the end and reports a cursor to resume from. Prefer this \
-         over running grep through bash."
+         Returns a JSON object: `matches` holds one `path:line:text` per hit \
+         (or a bare path with files_only), alongside `files_matched`, \
+         `files_searched`, and `truncated`. Results are never dropped from the \
+         middle: when the output fills up it truncates at the end and reports a \
+         `next_after` cursor to resume from. Prefer this over running grep \
+         through bash."
     }
 
     fn schema(&self) -> serde_json::Value {
@@ -85,11 +87,18 @@ impl Tool for SearchFilesTool {
     }
 }
 
-/// Footer describing what the search covered, always emitted: a bare result
-/// list cannot distinguish "no matches" from "searched nothing".
+/// A search result: the hits themselves, plus what the search covered.
+///
+/// One JSON object rather than a body and a `--- summary ---` tail, matching
+/// `list_directory` and `mutation_report`: a caller that has to split a string
+/// on a marker to find where the data ends is parsing a private wire format,
+/// and both the model and the CLI are callers. The counts are not derivable
+/// from `matches` alone — a bare list cannot distinguish "no matches" from
+/// "searched nothing".
 #[derive(Serialize)]
-struct SearchSummary {
-    matches: usize,
+struct SearchResult {
+    /// `path:line:text` per hit, or a bare `path` when `files_only` is set.
+    matches: Vec<String>,
     files_matched: usize,
     files_searched: usize,
     truncated: bool,
@@ -149,10 +158,14 @@ fn search_files(
         );
     }
 
-    // Reserved up front so the summary can never be the thing that overflows
+    // Reserved up front so the envelope can never be the thing that overflows
     // the budget; sized with the widest counts this search could report.
-    let reserve = summary_reserve(file_limit)?;
-    let mut rendered = String::new();
+    let reserve = envelope_reserve(file_limit)?;
+    let mut rendered = Vec::new();
+    // Bytes the serialized `matches` array will occupy, charged per hit as its
+    // *escaped* length: matched source lines routinely hold quotes, tabs, and
+    // backslashes, each of which costs more inside JSON than it does raw.
+    let mut rendered_bytes = 0usize;
     let mut matches = 0usize;
     let mut files_matched = 0usize;
     let mut files_searched = 0usize;
@@ -195,20 +208,23 @@ fn search_files(
                 continue;
             }
             let entry = if args.files_only {
-                format!("{display}\n")
+                display.clone()
             } else {
-                format!("{display}:{line}:{text}\n")
+                format!("{display}:{line}:{text}")
             };
             // Truncating here would put a cursor naming *this* file in the
-            // summary, so that cursor's width is charged against the budget
+            // envelope, so that cursor's width is charged against the budget
             // now rather than guessed at up front.
             let cursor_cost = display.len() + CURSOR_OVERHEAD;
-            if rendered.len() + entry.len() + reserve + cursor_cost > output_limit {
+            // The serialized hit plus the comma that will separate it.
+            let cost = serde_json::to_string(&entry)?.len() + 1;
+            if rendered_bytes + cost + reserve + cursor_cost > output_limit {
                 truncated = true;
                 next_after = Some(format!("{display}:{}", line.saturating_sub(1)));
                 break 'walk;
             }
-            rendered.push_str(&entry);
+            rendered_bytes += cost;
+            rendered.push(entry);
             matches += 1;
             next_after = Some(format!("{display}:{line}"));
         }
@@ -221,18 +237,13 @@ fn search_files(
         "no single match fits within the {output_limit}-byte output limit; \
          narrow the pattern or use files_only"
     );
-    let summary = SearchSummary {
-        matches,
+    Ok(serde_json::to_string(&SearchResult {
+        matches: rendered,
         files_matched,
         files_searched,
         truncated,
         next_after: truncated.then(|| next_after.unwrap_or_default()),
-    };
-    rendered.push_str(&format!(
-        "\n--- summary ---\n{}",
-        serde_json::to_string(&summary)?
-    ));
-    Ok(rendered)
+    })?)
 }
 
 /// Matching lines in `path`, or `None` when the file is not UTF-8 text.
@@ -282,19 +293,20 @@ fn relative(path: &Path, root: &Path) -> String {
 /// `:line` suffix, and the separators.
 const CURSOR_OVERHEAD: usize = 40;
 
-/// Headroom for the summary excluding its cursor, whose width depends on the
-/// path it names and is charged at the point of truncation. Sized with counts
-/// no search can exceed: a match needs at least a byte, so `file_limit` bounds
-/// every count's decimal width.
-fn summary_reserve(file_limit: usize) -> Result<usize> {
-    let widest = serde_json::to_string(&SearchSummary {
-        matches: file_limit,
+/// Headroom for everything in the object that is not a match — the field
+/// names, the braces, the counts — excluding the cursor, whose width depends on
+/// the path it names and is charged at the point of truncation. Sized with
+/// counts no search can exceed: a match needs at least a byte, so `file_limit`
+/// bounds every count's decimal width.
+fn envelope_reserve(file_limit: usize) -> Result<usize> {
+    let widest = serde_json::to_string(&SearchResult {
+        matches: Vec::new(),
         files_matched: file_limit,
         files_searched: file_limit,
-        truncated: false,
+        truncated: true,
         next_after: None,
     })?;
-    Ok(widest.len() + "\n--- summary ---\n".len())
+    Ok(widest.len())
 }
 
 #[cfg(test)]
@@ -330,8 +342,29 @@ mod tests {
         SearchFilesTool.execute(&args.to_string(), ctx).await
     }
 
+    fn parsed(output: &str) -> serde_json::Value {
+        serde_json::from_str(output).unwrap()
+    }
+
+    /// The hits as one newline-joined string, for the assertions that care
+    /// about what was found rather than about the envelope.
+    fn hits(output: &str) -> String {
+        parsed(output)["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn summary(output: &str) -> serde_json::Value {
-        serde_json::from_str(output.split_once("\n--- summary ---\n").unwrap().1).unwrap()
+        let mut value = parsed(output);
+        // `matches` is the list itself; its length is the count the old
+        // `--- summary ---` tail carried as a field.
+        let count = value["matches"].as_array().unwrap().len();
+        value["matches"] = serde_json::json!(count);
+        value
     }
 
     #[tokio::test]
@@ -340,17 +373,15 @@ mod tests {
         let output = search(&ctx, serde_json::json!({"pattern": "needle"}))
             .await
             .unwrap();
-        assert!(
-            output.contains("src/alpha.rs:2:let needle = 1;"),
-            "{output}"
-        );
-        assert!(
-            output.contains("src/alpha.rs:3:// needle again"),
-            "{output}"
-        );
-        assert!(output.contains("notes.md:1:needle in prose"), "{output}");
+        // Asserted against the parsed hits, not the raw output: JSON escapes
+        // whatever a matched source line happens to contain, so a substring
+        // match on the wire form would be testing the encoding.
+        let hits = hits(&output);
+        assert!(hits.contains("src/alpha.rs:2:let needle = 1;"), "{hits}");
+        assert!(hits.contains("src/alpha.rs:3:// needle again"), "{hits}");
+        assert!(hits.contains("notes.md:1:needle in prose"), "{hits}");
         // Case-sensitive by default, so beta.rs's NEEDLE does not match.
-        assert!(!output.contains("beta.rs"), "{output}");
+        assert!(!hits.contains("beta.rs"), "{hits}");
         let summary = summary(&output);
         assert_eq!(summary["matches"], 3);
         assert_eq!(summary["files_matched"], 2);
@@ -367,8 +398,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(scoped.contains("alpha.rs"), "{scoped}");
-        assert!(!scoped.contains("notes.md"), "{scoped}");
+        assert!(hits(&scoped).contains("alpha.rs"), "{scoped}");
+        assert!(!hits(&scoped).contains("notes.md"), "{scoped}");
 
         let insensitive = search(
             &ctx,
@@ -376,7 +407,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(insensitive.contains("beta.rs:2"), "{insensitive}");
+        assert!(hits(&insensitive).contains("beta.rs:2"), "{insensitive}");
 
         // files_only collapses alpha.rs's two hits to one bare path.
         let paths = search(
@@ -385,8 +416,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let listed = paths.split_once("\n--- summary ---\n").unwrap().0;
-        assert_eq!(listed, "notes.md\nsrc/alpha.rs\n");
+        assert_eq!(hits(&paths), "notes.md\nsrc/alpha.rs");
         assert_eq!(summary(&paths)["matches"], 2);
     }
 
@@ -409,7 +439,7 @@ mod tests {
         let reported = head["matches"].as_u64().unwrap();
         assert!(reported > 0 && reported < 200, "{head}");
         // Truncation drops the tail, never the middle: the first match survives.
-        assert!(first.contains("many.txt:1:needle 1\n"), "{first}");
+        assert!(hits(&first).contains("many.txt:1:needle 1"), "{first}");
 
         // Resuming continues where it stopped, with no repeats and no gap.
         let cursor = head["next_after"].as_str().unwrap();
@@ -421,12 +451,12 @@ mod tests {
         .unwrap();
         let resumed_from: usize = cursor.rsplit_once(':').unwrap().1.parse().unwrap();
         assert!(
-            second.contains(&format!("many.txt:{}:", resumed_from + 1)),
+            hits(&second).contains(&format!("many.txt:{}:", resumed_from + 1)),
             "expected to resume at {}\n{second}",
             resumed_from + 1
         );
         assert!(
-            !second.contains(&format!("many.txt:{resumed_from}:")),
+            !hits(&second).contains(&format!("many.txt:{resumed_from}:")),
             "{second}"
         );
     }
