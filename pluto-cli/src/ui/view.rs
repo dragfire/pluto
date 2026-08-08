@@ -160,11 +160,14 @@ pub fn render_history_tail(
     let truncated_total = screen
         .cemented
         .iter()
-        .filter(|item| item.content.is_truncated_tool())
+        .filter(|item| item.content.is_expandable_tool())
         .count();
     // In-flight tool rows are part of the live region, so history that ends
-    // above them still needs its separator.
+    // above them still needs its separator. Held results count too: a batch
+    // whose calls have all resolved but not yet cemented still shows its
+    // collapsed `◌` row, with `running` already empty.
     let live_visible = !screen.running.is_empty()
+        || screen.has_held_results()
         || !render_item(&screen.live, width, screen.tick, theme, screen.layout).is_empty();
     let mut truncated_ordinal = truncated_total;
     let mut blocks = Vec::new();
@@ -175,7 +178,7 @@ pub fn render_history_tail(
     let latest_id = screen.cemented.last().map(|item| item.id);
 
     for item in screen.cemented.iter().rev() {
-        let ordinal = item.content.is_truncated_tool().then(|| {
+        let ordinal = item.content.is_expandable_tool().then(|| {
             let ordinal = truncated_ordinal;
             truncated_ordinal = truncated_ordinal.saturating_sub(1);
             ordinal
@@ -306,7 +309,7 @@ mod tests {
     use crate::theme::Theme;
     use crate::ui::components::text::row_text;
     use crate::ui::model::{
-        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout,
+        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, ToolGroupMember, UiLayout,
     };
     use crate::ui::render::encode_line;
     use unicode_width::UnicodeWidthStr;
@@ -1152,6 +1155,65 @@ mod tests {
             let text: Vec<String> = frame.lines.iter().map(encode_line).collect();
             let name = format!("styled-{ui_layout:?}");
             insta::assert_snapshot!(name, text.join("\n"));
+        }
+    }
+
+    /// A collapsed batch group (summary + targets + expand hint) and its
+    /// expanded companion, per layout/width. Groups render identically in both
+    /// layouts — the target row is summary, not body — and the expanded form
+    /// reproduces every member's full output, so this pins the byte-level
+    /// contract for the batch view.
+    #[test]
+    fn golden_batch_group() {
+        let members = vec![
+            ToolGroupMember {
+                args: r#"{"absolute_path":"src/main.rs","start_line":1}"#.to_string(),
+                output: "fn main() {}\n".to_string(),
+            },
+            ToolGroupMember {
+                args: r#"{"absolute_path":"src/lib.rs","start_line":1}"#.to_string(),
+                output: "pub mod ui;\n".to_string(),
+            },
+            ToolGroupMember {
+                args: r#"{"absolute_path":"src/state.rs","start_line":1}"#.to_string(),
+                output: "#[derive(Default)]\npub struct State;\n".to_string(),
+            },
+            ToolGroupMember {
+                args: r#"{"absolute_path":"Cargo.toml","start_line":1}"#.to_string(),
+                output: "[workspace]\nmembers = []\n".to_string(),
+            },
+        ];
+
+        for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
+            for width in [20u16, 40u16, 80u16] {
+                let mut collapsed = Screen::new();
+                collapsed.layout = ui_layout;
+                collapsed.cemented.push(CementedItem {
+                    id: 1,
+                    content: LiveContent::ToolGroup {
+                        name: "read_file".to_string(),
+                        members: members.clone(),
+                    },
+                });
+                let frame = layout(&collapsed, width, 40, &Theme::dark());
+                let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
+                let name = format!("batch-group-{ui_layout:?}-{width}");
+                insta::assert_snapshot!(name, text.join("\n"));
+
+                let mut expanded = Screen::new();
+                expanded.layout = ui_layout;
+                expanded.cemented.push(CementedItem {
+                    id: 1,
+                    content: LiveContent::ToolGroupExpanded {
+                        name: "read_file".to_string(),
+                        members: members.clone(),
+                    },
+                });
+                let frame = layout(&expanded, width, 40, &Theme::dark());
+                let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
+                let name = format!("batch-expanded-{ui_layout:?}-{width}");
+                insta::assert_snapshot!(name, text.join("\n"));
+            }
         }
     }
 }

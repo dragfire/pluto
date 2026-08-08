@@ -1,16 +1,18 @@
 //! Filesystem tools, and the machinery they share.
 //!
-//! One module per tool — [`read`], [`write`], [`edit`] — over the common
+//! One module per tool — [`read`], [`write`], [`edit`], [`list`] — over the common
 //! guarantees that make a mutation safe: a per-path lock, a re-validation of
 //! the target against the workspace immediately before the rename, and the
 //! digest check that turns a stale edit into an error instead of a silent
 //! overwrite. Those live here because the invariant is shared, not per-tool.
 
 mod edit;
+mod list;
 mod read;
 mod write;
 
 pub use edit::EditFileTool;
+pub use list::ListDirectoryTool;
 pub use read::ReadFileTool;
 pub use write::WriteFileTool;
 

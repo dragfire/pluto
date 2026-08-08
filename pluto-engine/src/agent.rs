@@ -389,10 +389,30 @@ pub enum ToolStatus {
     Err,
 }
 
+/// One call of a dispatched batch, as announced by [`AgentEvent::ToolBatch`].
+/// Name and id only: the arguments arrive with the call's own `ToolStarted`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolBatchCall {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
     TextChunk(String),
     ReasoningChunk(String),
+    /// The full roster of a batch, emitted once before any of its calls start.
+    ///
+    /// `ToolStarted` is emitted from inside each spawned task, so a fast call
+    /// can resolve before a later sibling has even been polled — the set of
+    /// in-flight calls therefore empties transiently mid-batch, and a consumer
+    /// cannot infer the batch boundary by watching it. This roster is emitted
+    /// from `run_loop` itself, single-producer and strictly ahead of every
+    /// `ToolStarted`, so a consumer can tell when a batch is complete by
+    /// counting results against it.
+    ToolBatch {
+        calls: Vec<ToolBatchCall>,
+    },
     ToolStarted {
         id: String,
         name: String,
@@ -722,6 +742,19 @@ impl<H: HistoryStore> AgentRunner<H> {
                     AgentState::ExecutingTools { .. },
                     AgentInput::LlmCompleted { calls },
                 ) => {
+                    // Announce the whole batch before spawning any of it: this
+                    // is the only point where the roster is known ahead of the
+                    // tasks that would race to report themselves.
+                    self.emit(AgentEvent::ToolBatch {
+                        calls: calls
+                            .iter()
+                            .map(|call| ToolBatchCall {
+                                id: call.id.as_str().to_string(),
+                                name: call.name.clone(),
+                            })
+                            .collect(),
+                    })
+                    .await?;
                     for call in calls {
                         let handle =
                             self.spawn_tool_task(session_id, call.clone(), self.input_tx());
@@ -1218,20 +1251,29 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) {
     );
 }
 
-/// The agent's system prompt plus the one fact it cannot discover on its own.
+/// The agent's system prompt plus the two things it cannot discover on its own:
+/// where the workspace is, and that its calls run concurrently.
 ///
 /// Without the workspace root a model guesses — commonly `/home/user/...`, the
 /// most frequent working directory in training data — and burns several turns
 /// on rejected paths before shelling out to `pwd`. Tool paths may be relative,
 /// so saying so up front is cheaper than every tool call learning it the hard
 /// way.
+///
+/// The batching sentence is the same kind of fact. Every call of a turn is
+/// dispatched concurrently, but nothing in the protocol tells the model that,
+/// and a model that does not know it explores one directory per turn. Smaller
+/// models in particular almost never emit parallel calls unprompted.
 fn system_message(system_prompt: &str, workspace_root: &Path) -> String {
     format!(
         "{system_prompt}\n\n\
          Workspace root: {}\n\
          All tool paths are resolved against this root. Prefer paths relative \
          to it; absolute paths must lie inside it, and anything outside is \
-         rejected.",
+         rejected.\n\
+         Tool calls in one response run concurrently. When several calls do not \
+         depend on each other's results, issue them together in a single \
+         response rather than one per turn.",
         workspace_root.display()
     )
 }

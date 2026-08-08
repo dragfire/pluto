@@ -72,6 +72,7 @@ pub fn build_registry(config: &ToolsConfig) -> ToolRegistry {
     let mut reg: ToolRegistry = Registry::new();
     let all_tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(fs::ReadFileTool),
+        Arc::new(fs::ListDirectoryTool),
         Arc::new(fs::WriteFileTool),
         Arc::new(fs::EditFileTool),
         Arc::new(search::SearchFilesTool),
@@ -105,6 +106,7 @@ mod tests {
                 "write_file".into(),
                 "edit_file".into(),
                 "bash".into(),
+                "list_directory".into(),
                 "list_dir".into(),
             ],
             ..ToolsConfig::default()
@@ -115,6 +117,9 @@ mod tests {
             .map(|schema| schema["function"]["name"].as_str().unwrap().to_owned())
             .collect();
         assert!(names.iter().any(|name| name == "edit_file"));
+        assert!(names.iter().any(|name| name == "list_directory"));
+        // The tool the removed `list_dir` was replaced by is spelled in full;
+        // the old name stays unknown rather than quietly aliasing to it.
         assert!(!names.iter().any(|name| name == "list_dir"));
     }
 }

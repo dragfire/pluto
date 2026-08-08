@@ -22,7 +22,7 @@ use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use pluto_engine::agent::AgentRunner;
-use pluto_engine::agent::{AgentEvent, AgentInput, ToolStatus};
+use pluto_engine::agent::{AgentEvent, AgentInput, ToolBatchCall, ToolStatus};
 use pluto_engine::store::HistoryStore;
 
 use std::sync::Arc;
@@ -110,6 +110,24 @@ impl From<MockStatus> for ToolStatus {
     }
 }
 
+/// One call in a fixture's `tool_batch` roster. Mirrors the engine's
+/// `ToolBatchCall`, which deliberately stays serde-free; the mock owns the
+/// wire shape.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct MockBatchCall {
+    pub id: String,
+    pub name: String,
+}
+
+impl From<MockBatchCall> for ToolBatchCall {
+    fn from(call: MockBatchCall) -> Self {
+        ToolBatchCall {
+            id: call.id,
+            name: call.name,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FixtureAction {
@@ -121,6 +139,13 @@ pub enum FixtureAction {
     },
     ReasoningChunk {
         text: String,
+    },
+    /// The batch roster the real engine emits before spawning a batch's calls.
+    /// A fixture that dispatches three or more calls to the same groupable
+    /// tool should announce them here, or the TUI will not hold and group
+    /// their results the way a real run does.
+    ToolBatch {
+        calls: Vec<MockBatchCall>,
     },
     ToolStarted {
         id: String,
@@ -151,6 +176,9 @@ impl FixtureAction {
         match self {
             Self::TextChunk { text } => Some(AgentEvent::TextChunk(text.clone())),
             Self::ReasoningChunk { text } => Some(AgentEvent::ReasoningChunk(text.clone())),
+            Self::ToolBatch { calls } => Some(AgentEvent::ToolBatch {
+                calls: calls.iter().cloned().map(Into::into).collect(),
+            }),
             Self::ToolStarted { id, name, args } => Some(AgentEvent::ToolStarted {
                 id: id.clone(),
                 name: name.clone(),
@@ -202,6 +230,7 @@ pub(crate) const FIXTURES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixt
 /// and the `all_bundled_fixtures_parse` test so the list can't drift.
 pub const ALL_FIXTURES: &[&str] = &[
     "complex.jsonl",
+    "batch-reads.jsonl",
     "cancel-and-recover.jsonl",
     "debug-and-fix.jsonl",
     "multi-turn-research.jsonl",

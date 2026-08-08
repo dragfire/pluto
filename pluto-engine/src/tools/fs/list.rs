@@ -1,0 +1,346 @@
+//! `list_directory`: a sorted, depth-bounded view of a directory.
+//!
+//! The tool whose absence was most expensive. Without it "what is in here" has
+//! to go through `bash("ls -la")`, which costs a turn per directory, never
+//! collapses in the transcript (a shell command's *command* is the thing worth
+//! reading, so `bash` calls deliberately do not group), and returns a listing
+//! padded with permissions and timestamps nobody asked for.
+//!
+//! Two things it does that a shell loop does not: it honours `.gitignore`, so
+//! a listing of a Rust workspace is not four thousand lines of `target/`, and
+//! it takes a `max_depth`, so the eight-directory sweep that opens most
+//! sessions is one call rather than eight.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use async_trait::async_trait;
+use ignore::WalkBuilder;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::registry::Named;
+use crate::tools::{ExecutionContext, Tool};
+
+/// Depth ceiling. Beyond this a listing stops being a listing — it is a
+/// `search_files` query with no pattern, at the price of the whole tree.
+const MAX_DEPTH: usize = 8;
+
+#[derive(Deserialize, JsonSchema)]
+struct ListDirectoryArgs {
+    /// Directory to list. Absolute, or relative to the workspace root. Omit to
+    /// list the workspace root itself.
+    absolute_path: Option<String>,
+    /// How many levels to descend: 1 lists this directory's own entries, 2
+    /// includes their children, and so on, up to 8. Prefer one deeper call
+    /// over several shallow ones.
+    max_depth: Option<usize>,
+    /// Include entries that are git-ignored or dot-prefixed. Off by default —
+    /// `target/`, `node_modules/`, and `.git/` are the bulk of most trees and
+    /// almost never the thing being looked for.
+    #[serde(default)]
+    include_ignored: bool,
+}
+
+pub struct ListDirectoryTool;
+
+impl Named for ListDirectoryTool {
+    fn name(&self) -> &'static str {
+        "list_directory"
+    }
+}
+
+#[async_trait]
+impl Tool for ListDirectoryTool {
+    fn description(&self) -> &'static str {
+        "Lists directory entries, sorted, honouring .gitignore. Directories end \
+         in `/`; files carry their size in bytes. Use max_depth to see a whole \
+         subtree in one call rather than descending one level per turn. Prefer \
+         this over running ls through bash."
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        serde_json::to_value(schemars::schema_for!(ListDirectoryArgs)).unwrap()
+    }
+
+    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<String> {
+        let args: ListDirectoryArgs = serde_json::from_str(raw_args)?;
+        let depth = args.max_depth.unwrap_or(1);
+        ensure!(depth > 0, "max_depth must be at least 1");
+        ensure!(depth <= MAX_DEPTH, "max_depth must not exceed {MAX_DEPTH}");
+        let root = match &args.absolute_path {
+            Some(path) => ctx.resolve_existing(path)?,
+            None => ctx.workspace_root.clone(),
+        };
+        let output_limit = ctx.policy().max_output_bytes();
+        tokio::task::spawn_blocking(move || list_directory(root, args, depth, output_limit))
+            .await
+            .context("list_directory worker failed")?
+    }
+}
+
+/// What the listing covered, always emitted: a bare entry list cannot
+/// distinguish an empty directory from one whose entries were all filtered.
+#[derive(Serialize)]
+struct ListSummary {
+    entries: usize,
+    directories: usize,
+    files: usize,
+    truncated: bool,
+}
+
+fn list_directory(
+    root: PathBuf,
+    args: ListDirectoryArgs,
+    depth: usize,
+    output_limit: usize,
+) -> Result<String> {
+    ensure!(
+        root.is_dir(),
+        "list_directory supports directories only; {} is not one",
+        root.display()
+    );
+
+    let mut builder = WalkBuilder::new(&root);
+    builder.sort_by_file_path(Path::cmp);
+    builder.max_depth(Some(depth));
+    if args.include_ignored {
+        builder.standard_filters(false);
+    } else {
+        builder.hidden(true);
+    }
+
+    let reserve = summary_reserve()?;
+    let mut rendered = String::new();
+    let mut directories = 0usize;
+    let mut files = 0usize;
+    let mut truncated = false;
+
+    for entry in builder.build() {
+        let entry = entry?;
+        // The walk yields the root itself at depth 0, which is the thing being
+        // listed rather than an entry in it.
+        if entry.depth() == 0 {
+            continue;
+        }
+        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        let display = relative(entry.path(), &root);
+        let line = if is_dir {
+            format!("{display}/\n")
+        } else {
+            // A missing size is not worth failing a listing over: the entry
+            // exists, which is what was asked. It reads as `-` rather than 0,
+            // so an unreadable file is never mistaken for an empty one.
+            match entry.metadata() {
+                Ok(data) => format!("{display}\t{}\n", data.len()),
+                Err(_) => format!("{display}\t-\n"),
+            }
+        };
+        if rendered.len() + line.len() + reserve > output_limit {
+            truncated = true;
+            break;
+        }
+        rendered.push_str(&line);
+        if is_dir {
+            directories += 1;
+        } else {
+            files += 1;
+        }
+    }
+
+    // A truncation that reported nothing hands back a listing the caller cannot
+    // act on or narrow, so it is an error rather than an empty result.
+    ensure!(
+        !truncated || directories + files > 0,
+        "no entry fits within the {output_limit}-byte output limit"
+    );
+    let summary = ListSummary {
+        entries: directories + files,
+        directories,
+        files,
+        truncated,
+    };
+    rendered.push_str(&format!(
+        "\n--- summary ---\n{}",
+        serde_json::to_string(&summary)?
+    ));
+    Ok(rendered)
+}
+
+fn relative(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+/// Headroom for the summary, reserved before the walk so it can never be the
+/// thing that overflows the budget. `usize::MAX` bounds every count's decimal
+/// width, which is what makes this an upper bound rather than an estimate.
+fn summary_reserve() -> Result<usize> {
+    let widest = serde_json::to_string(&ListSummary {
+        entries: usize::MAX,
+        directories: usize::MAX,
+        files: usize::MAX,
+        truncated: false,
+    })?;
+    Ok(widest.len() + "\n--- summary ---\n".len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::fs::tests::{context, execute};
+    use std::fs;
+
+    /// Builds a small tree: two source dirs, a nested file, and the two things
+    /// a default listing must hide.
+    fn tree(root: &Path) {
+        fs::create_dir_all(root.join("src/ui")).unwrap();
+        fs::create_dir_all(root.join("target/debug")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(root.join(".gitignore"), "target\n").unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join("src/ui/view.rs"), "// view\n").unwrap();
+        fs::write(root.join("target/debug/blob"), "x".repeat(4096)).unwrap();
+    }
+
+    fn body(output: &str) -> &str {
+        output.split_once("\n--- summary ---\n").unwrap().0
+    }
+
+    fn summary(output: &str) -> serde_json::Value {
+        serde_json::from_str(output.split_once("\n--- summary ---\n").unwrap().1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_default_listing_is_one_level_sorted_and_free_of_noise() {
+        let (root, ctx) = context(4096, 4096);
+        tree(root.path());
+        let output = execute(&ListDirectoryTool, serde_json::json!({}), &ctx)
+            .await
+            .unwrap();
+
+        // Directories are marked, files carry their size, order is the walk's.
+        assert_eq!(body(&output), "Cargo.toml\t10\nsrc/\n");
+
+        // `.git` is hidden, `target/` is git-ignored, and neither costs the
+        // caller a line — this is the whole difference from `ls -la`.
+        assert!(!output.contains(".git"), "{output}");
+        assert!(!output.contains("target"), "{output}");
+
+        // Depth 1 stops at `src/` rather than descending into it.
+        assert!(!output.contains("main.rs"), "{output}");
+        assert_eq!(summary(&output)["entries"], 2);
+        assert_eq!(summary(&output)["truncated"], false);
+    }
+
+    /// The point of the parameter: the eight-directory sweep that opens a
+    /// session is one call, not one call per level.
+    #[tokio::test]
+    async fn max_depth_descends_and_is_bounded_at_both_ends() {
+        let (root, ctx) = context(4096, 4096);
+        tree(root.path());
+        let list =
+            |args: serde_json::Value| async { execute(&ListDirectoryTool, args, &ctx).await };
+
+        let deep = list(serde_json::json!({"max_depth": 3})).await.unwrap();
+        assert_eq!(
+            body(&deep),
+            "Cargo.toml\t10\nsrc/\nsrc/main.rs\t13\nsrc/ui/\nsrc/ui/view.rs\t8\n"
+        );
+        assert_eq!(summary(&deep)["directories"], 2);
+        assert_eq!(summary(&deep)["files"], 3);
+
+        for (depth, expected) in [(0, "at least 1"), (99, "must not exceed 8")] {
+            let error = list(serde_json::json!({"max_depth": depth}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn include_ignored_is_the_opt_in_to_hidden_and_git_ignored_entries() {
+        let (root, ctx) = context(4096, 4096);
+        tree(root.path());
+        let output = execute(
+            &ListDirectoryTool,
+            serde_json::json!({"include_ignored": true}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(output.contains(".git/"), "{output}");
+        assert!(output.contains(".gitignore\t"), "{output}");
+        assert!(output.contains("target/"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn a_subdirectory_is_listed_relative_to_itself() {
+        let (root, ctx) = context(4096, 4096);
+        tree(root.path());
+        let output = execute(
+            &ListDirectoryTool,
+            serde_json::json!({"absolute_path": "src", "max_depth": 2}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        // Paths are relative to the directory asked about, not the workspace,
+        // so nothing has to be re-rooted before it can be read.
+        assert_eq!(body(&output), "main.rs\t13\nui/\nui/view.rs\t8\n");
+    }
+
+    #[tokio::test]
+    async fn an_overflowing_listing_truncates_and_says_so() {
+        let (root, ctx) = context(256, 4096);
+        fs::create_dir(root.path().join("many")).unwrap();
+        for index in 0..200 {
+            fs::write(
+                root.path().join("many").join(format!("file{index:03}")),
+                "x",
+            )
+            .unwrap();
+        }
+        let output = execute(
+            &ListDirectoryTool,
+            serde_json::json!({"absolute_path": "many"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary(&output)["truncated"], true);
+        // The summary is reserved up front, so it survives the truncation that
+        // has to report it.
+        assert!(output.len() <= 256, "{}", output.len());
+        assert!(summary(&output)["entries"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn listing_rejects_a_file_and_a_path_outside_the_workspace() {
+        let (root, ctx) = context(4096, 4096);
+        tree(root.path());
+        let error = execute(
+            &ListDirectoryTool,
+            serde_json::json!({"absolute_path": "Cargo.toml"}),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("directories only"), "{error}");
+
+        assert!(
+            execute(
+                &ListDirectoryTool,
+                serde_json::json!({"absolute_path": "/etc"}),
+                &ctx
+            )
+            .await
+            .is_err()
+        );
+    }
+}

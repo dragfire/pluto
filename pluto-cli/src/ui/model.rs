@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ui::command::{
     CommandId, CommandParseError, CommandPath, CommandRegistry, CompletionItem,
 };
-use pluto_engine::agent::{AgentEvent, ToolStatus};
+use pluto_engine::agent::{AgentEvent, ToolBatchCall, ToolStatus};
 use pluto_engine::store::{Message as StoredMessage, Role};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,19 +37,55 @@ pub enum LiveContent {
     /// `ToolExpanded` it renders in both layouts — an explicit request beats
     /// zen's "no reasoning" rule.
     ReasoningExpanded(String),
+    /// Three or more successful calls to the same groupable tool, dispatched in
+    /// one batch and cemented as a single block instead of one block each (see
+    /// `Screen::flush_batch`). Never live: a group only exists once its whole
+    /// batch has settled, so it is built at cement time and never revised.
+    ///
+    /// A distinct variant rather than a `ToolComplete` with a synthetic output,
+    /// because `toolview`'s `tool_view`/`is_truncated` are keyed on
+    /// `(name, output)` and would have to parse a fabricated payload — and
+    /// because it keeps "a group exists only where a batch existed" structural,
+    /// so `restore` cannot invent one.
+    ToolGroup {
+        name: String,
+        /// At least `toolview::GROUP_MIN` members, in dispatch order.
+        members: Vec<ToolGroupMember>,
+    },
+    /// The expansion companion for a `ToolGroup` — same append-only contract as
+    /// [`LiveContent::ToolExpanded`]: a NEW cemented item, original untouched.
+    ToolGroupExpanded {
+        name: String,
+        members: Vec<ToolGroupMember>,
+    },
     Error(String),
     Echo(String),
 }
 
+/// One call folded into a [`LiveContent::ToolGroup`]. No `status`: only
+/// successful calls are ever grouped, so a group's marker is unconditionally ✓
+/// and a failure always keeps its own row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolGroupMember {
+    pub(crate) args: String,
+    pub(crate) output: String,
+}
+
 impl LiveContent {
-    /// Whether this is a completed tool whose body exceeds its render budget,
-    /// and so carries a `#n` ordinal and an expand hint. The single definition
-    /// used by `/expand` selection, ordinal numbering, and the renderer.
-    pub(crate) fn is_truncated_tool(&self) -> bool {
+    /// Whether this block shows less than it holds, and so carries a `#n`
+    /// ordinal and an expand hint. The single definition used by `/expand`
+    /// selection, ordinal numbering, and the renderer.
+    ///
+    /// Two ways to hold back content: a completed tool whose body exceeds its
+    /// render budget, and a group, which hides the bodies of every call it
+    /// folded. A group needs no predicate — it is never smaller than
+    /// `toolview::GROUP_MIN`, so it always hides at least three outputs.
+    pub(crate) fn is_expandable_tool(&self) -> bool {
         match self {
             LiveContent::ToolComplete { name, output, .. } => {
                 crate::ui::toolview::is_truncated(name, output)
             }
+            LiveContent::ToolGroup { .. } => true,
             _ => false,
         }
     }
@@ -68,6 +104,27 @@ impl LiveContent {
             }
             _ => false,
         }
+    }
+}
+
+/// The expansion companion for a clipped block, or `None` for a block that
+/// shows everything it holds. Shared by `ctrl+o` and `/expand <n>` so the two
+/// entry points cannot disagree about what expanding something produces.
+fn expansion_of(content: &LiveContent) -> Option<LiveContent> {
+    match content {
+        LiveContent::ToolComplete {
+            name, args, output, ..
+        } => Some(LiveContent::ToolExpanded {
+            name: name.clone(),
+            args: args.clone(),
+            output: output.clone(),
+        }),
+        LiveContent::ToolGroup { name, members } => Some(LiveContent::ToolGroupExpanded {
+            name: name.clone(),
+            members: members.clone(),
+        }),
+        LiveContent::Reasoning(text) => Some(LiveContent::ReasoningExpanded(text.clone())),
+        _ => None,
     }
 }
 
@@ -237,6 +294,35 @@ pub(crate) struct RunningTool {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) args: String,
+    /// Dispatch ordinal, so a held batch can cement in the order the model
+    /// asked for rather than the order the calls happened to finish in.
+    pub(crate) seq: u64,
+}
+
+/// A call that has resolved but is being held until its batch closes.
+///
+/// Cement is written to scrollback once and never revised, so a group cannot be
+/// assembled from rows already written: every result of a groupable batch waits
+/// here until the roster is complete and `flush_batch` can decide what collapses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SettledTool {
+    pub(crate) seq: u64,
+    pub(crate) name: String,
+    pub(crate) args: String,
+    pub(crate) output: String,
+    pub(crate) status: ToolStatus,
+    /// Cleared when the result could not be paired with its dispatch, which
+    /// keeps it out of any group — a call whose arguments are unknown cannot
+    /// contribute a target to a group's summary line.
+    pub(crate) groupable: bool,
+}
+
+/// One row of the in-flight tool display: either a single call, or a collapsed
+/// count of calls to the same tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LiveToolRow {
+    Individual { name: String, args: String },
+    Group { name: String, count: usize },
 }
 
 /// Cursor state for the open slash-command palette.
@@ -267,6 +353,17 @@ pub struct Screen {
     /// the live region — a running tool cannot be cemented, since cement is
     /// written to terminal scrollback once and never revised.
     pub(crate) running: Vec<RunningTool>,
+    /// Ids of the open batch, or `None` when nothing is being held.
+    ///
+    /// Set only for a batch that can actually produce a group (see
+    /// `on_tool_batch`); every other batch keeps cementing each result the
+    /// moment it lands. Holding is what makes grouping possible, and it is also
+    /// what reorders cement into dispatch order — so it is confined to the
+    /// batches that grouping was going to reorder anyway.
+    batch: Option<HashSet<String>>,
+    /// Resolved calls of the open batch, awaiting `flush_batch`.
+    settled: Vec<SettledTool>,
+    next_tool_seq: u64,
     pub(crate) cemented: Vec<CementedItem>,
     pub input: String,
     pub input_tokens: u32,
@@ -304,6 +401,9 @@ impl Screen {
             live: LiveContent::Empty,
             context_tokens: 0,
             running: Vec::new(),
+            batch: None,
+            settled: Vec::new(),
+            next_tool_seq: 0,
             cemented: Vec::new(),
             input: String::new(),
             input_tokens: 0,
@@ -747,6 +847,11 @@ impl Screen {
     }
 
     pub fn cancel(&mut self) {
+        // Held results are completed calls, not a partial stream, so they
+        // cement like `on_error` does rather than being discarded. Flushing
+        // also clears the roster, without which the next turn would inherit
+        // this one's and never close.
+        self.flush_batch();
         // Deliberately discards live content without cementing: cancel is the
         // user saying "never mind", unlike `on_error` where the partial work
         // is preserved.
@@ -756,6 +861,71 @@ impl Screen {
 
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    /// Whether a batch is holding resolved calls that have not cemented yet.
+    /// They occupy the live region, so the transcript's history separator has
+    /// to account for them even when nothing is still running.
+    pub(crate) fn has_held_results(&self) -> bool {
+        !self.settled.is_empty()
+    }
+
+    /// The in-flight tool rows: calls still running plus this batch's settled
+    /// but unflushed ones, in dispatch order, collapsed by the same rule the
+    /// flush uses.
+    ///
+    /// Settled calls are counted because the row reports what the batch is
+    /// doing, not what is left of it — counting only `running` would tick the
+    /// row *down* (`Reading 5 files…` → `Reading 2 files…`) as results land,
+    /// reading as "reading 2" when the truth is "3 of 5 done".
+    ///
+    /// One deliberate departure from `flush_batch`: this ignores status,
+    /// because a running call has none. A live `Reading 3 files…` where one
+    /// read then fails cements as three ordinary rows. The divergence errs
+    /// toward showing more at cement time, and the alternative — a live rule
+    /// that predicts failures — does not exist.
+    pub(crate) fn live_tool_rows(&self) -> Vec<LiveToolRow> {
+        let calls: Vec<(u64, &str, &str)> = {
+            let mut calls: Vec<(u64, &str, &str)> = self
+                .running
+                .iter()
+                .map(|tool| (tool.seq, tool.name.as_str(), tool.args.as_str()))
+                .chain(
+                    self.settled
+                        .iter()
+                        .map(|tool| (tool.seq, tool.name.as_str(), tool.args.as_str())),
+                )
+                .collect();
+            calls.sort_by_key(|&(seq, _, _)| seq);
+            calls
+        };
+
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for &(_, name, _) in &calls {
+            if crate::ui::toolview::is_groupable(name) {
+                *counts.entry(name).or_default() += 1;
+            }
+        }
+
+        let mut rows = Vec::new();
+        let mut emitted: HashSet<&str> = HashSet::new();
+        for &(_, name, args) in &calls {
+            let count = counts.get(name).copied().unwrap_or(0);
+            if count < crate::ui::toolview::GROUP_MIN {
+                rows.push(LiveToolRow::Individual {
+                    name: name.to_string(),
+                    args: args.to_string(),
+                });
+                continue;
+            }
+            if emitted.insert(name) {
+                rows.push(LiveToolRow::Group {
+                    name: name.to_string(),
+                    count,
+                });
+            }
+        }
+        rows
     }
 
     pub fn toggle_mode(&mut self) {
@@ -776,6 +946,7 @@ impl Screen {
         match event {
             AgentEvent::TextChunk(chunk) => self.on_text_chunk(chunk),
             AgentEvent::ReasoningChunk(chunk) => self.on_reasoning_chunk(chunk),
+            AgentEvent::ToolBatch { calls } => self.on_tool_batch(&calls),
             AgentEvent::ToolStarted { id, name, args } => self.on_tool_started(id, name, args),
             AgentEvent::ToolResult {
                 id,
@@ -816,11 +987,44 @@ impl Screen {
         self.busy = true;
     }
 
+    /// Open a batch, but only if it could produce a group.
+    ///
+    /// Holding results costs the immediacy of seeing each one cement as it
+    /// lands, and it changes cement order from completion order to dispatch
+    /// order. Neither is worth paying for a batch that will render exactly as
+    /// it does today — a lone call, a pair, an all-`bash` batch — so those are
+    /// left entirely on the existing path.
+    ///
+    /// Note this only decides whether to *hold*. What actually collapses is
+    /// decided again in `flush_batch`, against the results: a batch of three
+    /// reads opens here, but cements as three ordinary rows if one of them
+    /// fails.
+    pub fn on_tool_batch(&mut self, calls: &[ToolBatchCall]) {
+        let mut groupable: HashMap<&str, usize> = HashMap::new();
+        for call in calls {
+            if crate::ui::toolview::is_groupable(&call.name) {
+                *groupable.entry(call.name.as_str()).or_default() += 1;
+            }
+        }
+        let collapses = groupable
+            .values()
+            .any(|&count| count >= crate::ui::toolview::GROUP_MIN);
+        self.batch = collapses.then(|| calls.iter().map(|call| call.id.clone()).collect());
+        self.busy = true;
+    }
+
     pub fn on_tool_started(&mut self, id: String, name: String, args: String) {
         // Any streamed text preceding the dispatch belongs above it.
         self.cement_live();
         self.live = LiveContent::Empty;
-        self.running.push(RunningTool { id, name, args });
+        let seq = self.next_tool_seq;
+        self.next_tool_seq += 1;
+        self.running.push(RunningTool {
+            id,
+            name,
+            args,
+            seq,
+        });
         self.busy = true;
     }
 
@@ -837,6 +1041,38 @@ impl Screen {
             .iter()
             .position(|tool| tool.id == id)
             .map(|index| self.running.remove(index));
+        if self
+            .batch
+            .as_ref()
+            .is_some_and(|roster| roster.contains(id))
+        {
+            // A held result's own `ToolStarted` provably preceded it on the
+            // same channel, so `dispatched` is `Some` — but a reducer driving a
+            // terminal must not panic on a violated expectation, so an
+            // unpaired result is held with what the event carries and kept out
+            // of any group.
+            let (seq, name, args, groupable) = match dispatched {
+                Some(tool) => (tool.seq, tool.name, tool.args, true),
+                None => (u64::MAX, name, String::new(), false),
+            };
+            self.settled.push(SettledTool {
+                seq,
+                name,
+                args,
+                output,
+                status,
+                groupable,
+            });
+            if self
+                .batch
+                .as_ref()
+                .is_some_and(|roster| roster.len() == self.settled.len())
+            {
+                self.flush_batch();
+            }
+            self.busy = true;
+            return;
+        }
         let (name, args) = match dispatched {
             Some(tool) => (tool.name, tool.args),
             None => (name, String::new()),
@@ -849,19 +1085,104 @@ impl Screen {
             output,
             status,
         });
-        // The spinner is the "waiting on the model" state; while other calls are
-        // still in flight their `◌` rows already say what is happening.
-        self.live = if self.running.is_empty() {
+        self.settle_live();
+        self.busy = true;
+    }
+
+    /// Cement a held batch: one `ToolGroup` per tool name that qualifies, one
+    /// `ToolComplete` per remaining call, in dispatch order.
+    ///
+    /// A group is emitted where its *first* member was dispatched, and the rest
+    /// of its members fold into it. So `read, read, bash, read` cements as the
+    /// group of three reads followed by the bash — collapsing necessarily moves
+    /// the calls it gathers, and this is the one place cement order departs
+    /// from anything the user could have predicted from the dispatch.
+    ///
+    /// Idempotent and safe to call with nothing held, since every turn
+    /// terminator calls it to guarantee no completed work is dropped.
+    fn flush_batch(&mut self) {
+        self.batch = None;
+        if self.settled.is_empty() {
+            return;
+        }
+        let mut settled = std::mem::take(&mut self.settled);
+        settled.sort_by_key(|tool| tool.seq);
+
+        // Text that streamed while the batch ran started before any of it
+        // cemented, so it belongs above — the ordering `on_tool_result` keeps
+        // for the unheld path.
+        self.cement_live();
+
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for tool in &settled {
+            if tool.groupable && tool.status == ToolStatus::Ok {
+                *counts.entry(tool.name.as_str()).or_default() += 1;
+            }
+        }
+        let collapsed: HashSet<&str> = counts
+            .iter()
+            .filter(|&(_, &count)| count >= crate::ui::toolview::GROUP_MIN)
+            .map(|(&name, _)| name)
+            .collect();
+
+        let mut blocks = Vec::new();
+        let mut emitted: HashSet<&str> = HashSet::new();
+        for tool in &settled {
+            let joins_group = tool.groupable
+                && tool.status == ToolStatus::Ok
+                && collapsed.contains(tool.name.as_str());
+            if !joins_group {
+                blocks.push(LiveContent::ToolComplete {
+                    name: tool.name.clone(),
+                    args: tool.args.clone(),
+                    output: tool.output.clone(),
+                    status: tool.status,
+                });
+                continue;
+            }
+            if !emitted.insert(tool.name.as_str()) {
+                continue; // Folded into the group its first member opened.
+            }
+            blocks.push(LiveContent::ToolGroup {
+                name: tool.name.clone(),
+                members: settled
+                    .iter()
+                    .filter(|member| {
+                        member.name == tool.name
+                            && member.groupable
+                            && member.status == ToolStatus::Ok
+                    })
+                    .map(|member| ToolGroupMember {
+                        args: member.args.clone(),
+                        output: member.output.clone(),
+                    })
+                    .collect(),
+            });
+        }
+        for block in blocks {
+            self.cement(block);
+        }
+        self.settle_live();
+    }
+
+    /// Return the live region to its resting state after tool output cemented.
+    /// The spinner is the "waiting on the model" state; while other calls are
+    /// still in flight their `◌` rows already say what is happening.
+    fn settle_live(&mut self) {
+        self.live = if self.running.is_empty() && self.settled.is_empty() {
             LiveContent::Spinner {
                 label: "Thinking".to_string(),
             }
         } else {
             LiveContent::Empty
         };
-        self.busy = true;
     }
 
     pub fn on_turn_complete(&mut self) {
+        // Held results are finished work, not a partial stream: cement them
+        // before the turn tears down, or a batch that never completed its
+        // roster would take its completed calls down with it.
+        self.flush_batch();
         self.cement_live();
         // A cancelled turn abandons its in-flight calls; dropping them here is
         // what stops their `◌` rows outliving the turn as permanent ghosts.
@@ -871,6 +1192,9 @@ impl Screen {
     }
 
     pub fn on_error(&mut self, message: String) {
+        // Held results are finished work and cement above the error, for the
+        // same reason the partial stream below does.
+        self.flush_batch();
         // Cement the partially-streamed content before replacing it with the
         // error: the partial answer is preserved in the transcript, and the
         // live region does not shrink mid-stream (which made the input box
@@ -894,76 +1218,65 @@ impl Screen {
 
     /// Expand the most recent clipped block that does NOT already have an
     /// expansion companion — a truncated `ToolComplete` (output exceeding
-    /// `MAX_TOOL_BODY_LINES`) or a reasoning block the 3-row window can clip —
-    /// by cementing a NEW `ToolExpanded` / `ReasoningExpanded` item holding the
-    /// full content. Tools and thinking share one key and one ordering: `ctrl+o`
-    /// means "show me all of the last thing I could only partly see", and
-    /// repeated presses walk backwards through the transcript.
+    /// `MAX_TOOL_BODY_LINES`), a `ToolGroup` (whose members' bodies are hidden
+    /// entirely), or a reasoning block the 3-row window can clip — by cementing
+    /// a NEW `ToolExpanded` / `ToolGroupExpanded` / `ReasoningExpanded` item
+    /// holding the full content. Tools and thinking share one key and one
+    /// ordering: `ctrl+o` means "show me all of the last thing I could only
+    /// partly see", and repeated presses walk backwards through the transcript.
     ///
     /// Returns `false` (no-op, no cement, no status flash) when nothing clipped
     /// is left unexpanded — the caller stays silent.
     pub fn expand_latest(&mut self) -> bool {
         let item = self.cemented.iter().rev().find(|item| {
             !self.expanded_items.contains(&item.id)
-                && (item.content.is_truncated_tool() || item.content.is_clippable_reasoning())
+                && (item.content.is_expandable_tool() || item.content.is_clippable_reasoning())
         });
         let Some(item) = item else {
             return false;
         };
         let id = item.id;
-        let expansion = match &item.content {
-            LiveContent::ToolComplete {
-                name, args, output, ..
-            } => LiveContent::ToolExpanded {
-                name: name.clone(),
-                args: args.clone(),
-                output: output.clone(),
-            },
-            LiveContent::Reasoning(text) => LiveContent::ReasoningExpanded(text.clone()),
-            _ => return false,
+        let Some(expansion) = expansion_of(&item.content) else {
+            return false;
         };
         self.cement(expansion);
         self.expanded_items.insert(id);
         true
     }
 
-    /// Expand the n-th (1-based) truncated `ToolComplete` in chronological
-    /// order, for `/expand <n>`. Unconditional selection: `/expand 1` twice
-    /// appends a second companion (explicit is explicit). The target id is
-    /// still recorded so a later `ctrl+o` won't re-pick it. Returns `false`
-    /// (silent no-op) for `n == 0` or an out-of-range ordinal.
+    /// Expand the n-th (1-based) expandable block in chronological order, for
+    /// `/expand <n>`. Unconditional selection: `/expand 1` twice appends a
+    /// second companion (explicit is explicit). The target id is still recorded
+    /// so a later `ctrl+o` won't re-pick it. Returns `false` (silent no-op) for
+    /// `n == 0` or an out-of-range ordinal.
+    ///
+    /// A group is selected whole; there is no syntax for a single member.
     pub fn expand_tool(&mut self, n: usize) -> bool {
         if n == 0 {
             return false;
         }
-        let truncated = self.truncated_tools();
-        let Some(item) = truncated.get(n - 1) else {
+        let expandable = self.expandable_items();
+        let Some(item) = expandable.get(n - 1) else {
             return false;
         };
         let id = item.id;
-        let LiveContent::ToolComplete {
-            name, args, output, ..
-        } = &item.content
-        else {
+        let Some(expansion) = expansion_of(&item.content) else {
             return false;
         };
-        self.cement(LiveContent::ToolExpanded {
-            name: name.clone(),
-            args: args.clone(),
-            output: output.clone(),
-        });
+        self.cement(expansion);
         self.expanded_items.insert(id);
         true
     }
 
-    /// Truncated `ToolComplete` cemented items in chronological order: those
-    /// whose body exceeds the budget for their kind of result (see
-    /// `toolview::is_truncated`). The renderer prefixes each with a `#n`
-    /// ordinal computed from this ordering, keeping `/expand <n>` discoverable.
-    fn truncated_tools(&self) -> Vec<&CementedItem> {
+    /// Expandable cemented items in chronological order: tools whose body
+    /// exceeds the budget for their kind of result (see
+    /// `toolview::is_truncated`) and groups, which hide every member's body.
+    /// The renderer prefixes each with a `#n` ordinal computed from this
+    /// ordering, keeping `/expand <n>` discoverable.
+    fn expandable_items(&self) -> Vec<&CementedItem> {
         self.cemented
             .iter()
-            .filter(|item| item.content.is_truncated_tool())
+            .filter(|item| item.content.is_expandable_tool())
             .collect()
     }
 
@@ -1610,5 +1923,286 @@ mod tests {
         ));
         assert!(!screen.expand_latest());
         assert_eq!(screen.cemented.len(), 5);
+    }
+
+    // --- Tool batch hold/flush/grouping ---
+
+    use super::{LiveToolRow, ToolGroupMember};
+    use pluto_engine::agent::ToolBatchCall;
+
+    /// Announce a batch of `count` calls to `name` and start every call with
+    /// identifying args, returning the ids in dispatch order.
+    fn dispatch_batch(screen: &mut Screen, name: &str, count: usize) -> Vec<String> {
+        let ids: Vec<String> = (0..count).map(|index| format!("batch-{index}")).collect();
+        screen.on_event(AgentEvent::ToolBatch {
+            calls: ids
+                .iter()
+                .map(|id| ToolBatchCall {
+                    id: id.clone(),
+                    name: name.to_string(),
+                })
+                .collect(),
+        });
+        for (index, id) in ids.iter().enumerate() {
+            screen.on_event(AgentEvent::ToolStarted {
+                id: id.clone(),
+                name: name.to_string(),
+                args: format!("{{\"path\": \"src/file_{index}.rs\"}}"),
+            });
+        }
+        ids
+    }
+
+    fn resolve(screen: &mut Screen, id: &str, name: &str, status: ToolStatus) {
+        screen.on_event(AgentEvent::ToolResult {
+            id: id.to_string(),
+            name: name.to_string(),
+            output: format!("output of {id}"),
+            status,
+        });
+    }
+
+    /// A batch below the collapse threshold keeps the immediate cement path:
+    /// nothing is held, and each result cements as it lands.
+    #[test]
+    fn small_batch_does_not_hold_results() {
+        let mut screen = Screen::new();
+        let ids = dispatch_batch(&mut screen, "read_file", 2);
+
+        resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
+        assert!(!screen.has_held_results());
+        assert_eq!(screen.cemented.len(), 1);
+        assert!(matches!(
+            screen.cemented[0].content,
+            LiveContent::ToolComplete { .. }
+        ));
+    }
+
+    /// Three or more calls to a groupable tool hold their results until the
+    /// roster completes, then cement as one group — in dispatch order even
+    /// though they finished out of order.
+    #[test]
+    fn groupable_batch_flushes_to_one_group_in_dispatch_order() {
+        let mut screen = Screen::new();
+        let ids = dispatch_batch(&mut screen, "read_file", 4);
+
+        resolve(&mut screen, &ids[2], "read_file", ToolStatus::Ok);
+        resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
+        // Held, not cemented: a group cannot be assembled from rows already
+        // written to scrollback.
+        assert!(screen.has_held_results());
+        assert!(screen.cemented.is_empty());
+
+        resolve(&mut screen, &ids[3], "read_file", ToolStatus::Ok);
+        resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
+        assert!(!screen.has_held_results());
+        assert_eq!(screen.cemented.len(), 1);
+        match &screen.cemented[0].content {
+            LiveContent::ToolGroup { name, members } => {
+                assert_eq!(name, "read_file");
+                let targets: Vec<&str> =
+                    members.iter().map(|member| member.args.as_str()).collect();
+                assert_eq!(
+                    targets,
+                    [
+                        "{\"path\": \"src/file_0.rs\"}",
+                        "{\"path\": \"src/file_1.rs\"}",
+                        "{\"path\": \"src/file_2.rs\"}",
+                        "{\"path\": \"src/file_3.rs\"}",
+                    ]
+                );
+            }
+            other => panic!("expected ToolGroup, got {other:?}"),
+        }
+    }
+
+    /// A failed call breaks the collapse: its batch-mates cement as ordinary
+    /// rows and the failure keeps its own row — nothing hides behind a group.
+    #[test]
+    fn a_failure_in_the_batch_prevents_grouping() {
+        let mut screen = Screen::new();
+        let ids = dispatch_batch(&mut screen, "read_file", 3);
+
+        resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
+        resolve(&mut screen, &ids[1], "read_file", ToolStatus::Err);
+        resolve(&mut screen, &ids[2], "read_file", ToolStatus::Ok);
+
+        assert_eq!(screen.cemented.len(), 3);
+        for (index, item) in screen.cemented.iter().enumerate() {
+            match &item.content {
+                LiveContent::ToolComplete { name, status, .. } => {
+                    assert_eq!(name, "read_file");
+                    let expected = if index == 1 {
+                        ToolStatus::Err
+                    } else {
+                        ToolStatus::Ok
+                    };
+                    assert_eq!(*status, expected);
+                }
+                other => panic!("expected ToolComplete, got {other:?}"),
+            }
+        }
+    }
+
+    /// A mixed batch cements the group where its first member was dispatched;
+    /// non-groupable calls keep their own rows around it.
+    #[test]
+    fn mixed_batch_groups_only_the_groupable_calls() {
+        let mut screen = Screen::new();
+        let read_ids: Vec<String> = (0..3).map(|index| format!("read-{index}")).collect();
+        let bash_id = "bash-0".to_string();
+        screen.on_event(AgentEvent::ToolBatch {
+            calls: [
+                read_ids
+                    .iter()
+                    .map(|id| ToolBatchCall {
+                        id: id.clone(),
+                        name: "read_file".to_string(),
+                    })
+                    .collect::<Vec<_>>(),
+                vec![ToolBatchCall {
+                    id: bash_id.clone(),
+                    name: "bash".to_string(),
+                }],
+            ]
+            .concat(),
+        });
+        for (index, id) in read_ids.iter().enumerate() {
+            screen.on_event(AgentEvent::ToolStarted {
+                id: id.clone(),
+                name: "read_file".to_string(),
+                args: format!("{{\"path\": \"src/file_{index}.rs\"}}"),
+            });
+        }
+        screen.on_event(AgentEvent::ToolStarted {
+            id: bash_id.clone(),
+            name: "bash".to_string(),
+            args: "cargo test".to_string(),
+        });
+
+        resolve(&mut screen, &bash_id, "bash", ToolStatus::Ok);
+        for id in &read_ids {
+            resolve(&mut screen, id, "read_file", ToolStatus::Ok);
+        }
+
+        assert_eq!(screen.cemented.len(), 2);
+        assert!(matches!(
+            screen.cemented[0].content,
+            LiveContent::ToolGroup { .. }
+        ));
+        match &screen.cemented[1].content {
+            LiveContent::ToolComplete { name, .. } => assert_eq!(name, "bash"),
+            other => panic!("expected ToolComplete, got {other:?}"),
+        }
+    }
+
+    /// Mid-batch the live region shows one collapsed row for the groupable
+    /// calls, and settling a call does not tick the count down.
+    #[test]
+    fn live_rows_collapse_and_do_not_tick_down_as_results_land() {
+        let mut screen = Screen::new();
+        let ids = dispatch_batch(&mut screen, "read_file", 5);
+
+        assert_eq!(
+            screen.live_tool_rows(),
+            vec![LiveToolRow::Group {
+                name: "read_file".to_string(),
+                count: 5,
+            }]
+        );
+
+        resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
+        resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
+        assert_eq!(
+            screen.live_tool_rows(),
+            vec![LiveToolRow::Group {
+                name: "read_file".to_string(),
+                count: 5,
+            }]
+        );
+    }
+
+    /// Below the collapse threshold the live region shows one row per call.
+    #[test]
+    fn live_rows_below_threshold_stay_individual() {
+        let mut screen = Screen::new();
+        dispatch_batch(&mut screen, "read_file", 2);
+
+        let rows = screen.live_tool_rows();
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[0], LiveToolRow::Individual { .. }));
+    }
+
+    /// A turn that ends with the roster incomplete must still cement the held
+    /// results — completed work is never dropped.
+    #[test]
+    fn turn_complete_with_an_open_roster_cements_held_results() {
+        let mut screen = Screen::new();
+        let ids = dispatch_batch(&mut screen, "read_file", 4);
+
+        resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
+        resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
+        screen.on_event(AgentEvent::TurnComplete);
+
+        assert!(!screen.has_held_results());
+        // The roster never closed, so the held results cement individually —
+        // a partial batch cannot form a truthful group.
+        assert_eq!(screen.cemented.len(), 2);
+        assert!(
+            screen
+                .cemented
+                .iter()
+                .all(|item| matches!(item.content, LiveContent::ToolComplete { .. }))
+        );
+    }
+
+    /// Cancel flushes held results the same way: they are finished work, not
+    /// the partial stream cancel discards.
+    #[test]
+    fn cancel_cements_held_results() {
+        let mut screen = Screen::new();
+        let ids = dispatch_batch(&mut screen, "read_file", 3);
+
+        resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
+        screen.cancel();
+
+        assert!(!screen.has_held_results());
+        assert_eq!(screen.cemented.len(), 1);
+        assert!(matches!(
+            screen.cemented[0].content,
+            LiveContent::ToolComplete { .. }
+        ));
+    }
+
+    /// Expanding a group cements a `ToolGroupExpanded` holding every member's
+    /// full output, and the group participates in ordinal selection.
+    #[test]
+    fn expand_latest_expands_a_group() {
+        let mut screen = Screen::new();
+        let ids = dispatch_batch(&mut screen, "read_file", 3);
+        for id in &ids {
+            resolve(&mut screen, id, "read_file", ToolStatus::Ok);
+        }
+        assert_eq!(screen.cemented.len(), 1);
+
+        assert!(screen.expand_tool(1));
+        assert_eq!(screen.cemented.len(), 2);
+        match &screen.cemented[1].content {
+            LiveContent::ToolGroupExpanded { name, members } => {
+                assert_eq!(name, "read_file");
+                assert_eq!(members.len(), 3);
+                assert_eq!(
+                    members[0],
+                    ToolGroupMember {
+                        args: "{\"path\": \"src/file_0.rs\"}".to_string(),
+                        output: "output of batch-0".to_string(),
+                    }
+                );
+            }
+            other => panic!("expected ToolGroupExpanded, got {other:?}"),
+        }
+
+        // The group is recorded as expanded; nothing else is clipped.
+        assert!(!screen.expand_latest());
     }
 }

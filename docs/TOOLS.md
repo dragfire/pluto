@@ -1,8 +1,8 @@
 # Pluto Tools Reference
 
 Built-in tools are registered by `pluto_engine::tools::build_registry` from the
-names in `[tools].enabled`. Unknown names, including the removed `list_dir`,
-are invalid and produce a warning.
+names in `[tools].enabled`. Unknown names, including the removed `list_dir`
+(superseded by `list_directory`), are invalid and produce a warning.
 
 ## `read_file`
 
@@ -14,6 +14,19 @@ An untruncated default read preserves the exact legacy file contents. Advanced
 or truncated reads contain complete lines only and end with JSON metadata that
 reports the SHA-256 digest, total and returned line ranges, truncation, and the
 next line. Use pagination when a file exceeds the configured output budget.
+
+## `list_directory`
+
+Lists directory entries inside the workspace. `absolute_path` is optional and
+defaults to the workspace root; `max_depth` defaults to `1` and is capped at
+`8`; `include_ignored` defaults to `false`.
+
+The walk is sorted and, by default, skips dot-prefixed and git-ignored entries.
+Directories are printed with a trailing `/`, files with a tab and their size in
+bytes (`-` when unreadable). Output ends with a JSON summary reporting entry,
+directory, and file counts plus whether the listing was truncated by the output
+budget. Prefer one call with a larger `max_depth` over one call per level, and
+prefer this over `bash("ls")` — shell listings never collapse in the transcript.
 
 ## `write_file`
 

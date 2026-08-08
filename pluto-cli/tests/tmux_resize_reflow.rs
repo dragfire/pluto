@@ -9,6 +9,14 @@ static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
 
 struct TmuxServer {
     socket: String,
+    /// `@n`, the window's own id. Targets are taken from tmux rather than
+    /// written as `pluto:0`, because a window's *index* depends on the
+    /// `base-index` option — a developer with `base-index 1` set has no window
+    /// 0, and every `-t pluto:0` here failed with "can't find window: 0".
+    window: String,
+    /// `%n`, the pane's own id, index-independent for the same reason
+    /// (`pane-base-index`).
+    pane: String,
 }
 
 impl TmuxServer {
@@ -18,7 +26,11 @@ impl TmuxServer {
             std::process::id(),
             NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
         );
-        let server = Self { socket };
+        let mut server = Self {
+            socket,
+            window: String::new(),
+            pane: String::new(),
+        };
         server.run_checked(&[
             "new-session",
             "-d",
@@ -30,6 +42,22 @@ impl TmuxServer {
             "30",
             command,
         ])?;
+        // Ids, not indices: see the field docs. Asked for once, after the
+        // session exists, and used for every target from here on.
+        let ids = server.run_checked(&[
+            "display-message",
+            "-p",
+            "-t",
+            "pluto",
+            "#{window_id} #{pane_id}",
+        ])?;
+        let ids = String::from_utf8_lossy(&ids.stdout);
+        let (window, pane) = ids
+            .trim()
+            .split_once(' ')
+            .ok_or_else(|| format!("tmux reported no window/pane id: {ids:?}"))?;
+        server.window = window.to_string();
+        server.pane = pane.to_string();
         Ok(server)
     }
 
@@ -37,6 +65,12 @@ impl TmuxServer {
         Command::new("tmux")
             .arg("-L")
             .arg(&self.socket)
+            // The socket isolates this server's *state*; `-f` isolates its
+            // *configuration*. Without it the run inherits ~/.tmux.conf, and a
+            // regression test for pluto's reflow starts depending on whatever
+            // the developer happens to have set.
+            .arg("-f")
+            .arg("/dev/null")
             .args(args)
             .output()
     }
@@ -101,7 +135,7 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
             .run_checked(&[
                 "resize-window",
                 "-t",
-                "pluto:0",
+                &server.window,
                 "-x",
                 &width.to_string(),
                 "-y",
@@ -112,7 +146,7 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
             .run_checked(&[
                 "resize-pane",
                 "-t",
-                "pluto:0.0",
+                &server.pane,
                 "-x",
                 &width.to_string(),
                 "-y",
@@ -126,7 +160,7 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
     // rebuild and its settled-size recheck, but before the second prompt.
     std::thread::sleep(Duration::from_millis(760));
     let output = server
-        .run_checked(&["capture-pane", "-p", "-t", "pluto:0.0", "-S", "-10000"])
+        .run_checked(&["capture-pane", "-p", "-t", &server.pane, "-S", "-10000"])
         .expect("capture tmux native history");
     let capture = String::from_utf8_lossy(&output.stdout);
 

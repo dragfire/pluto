@@ -5,7 +5,7 @@ use crate::{
     providers::{
         LlmProvider, SseStreamParser, StopReason, StreamEvent, TokenStream, TokenUsage, ToolCall,
         openai_types::{ModelCatalog, StreamChunk},
-        utils::{ToolCallAssembler, stream_sse},
+        utils::{ThinkSplitter, ToolCallAssembler, stream_sse},
     },
     registry::Named,
     store::{Message, Role},
@@ -52,6 +52,9 @@ pub struct OpenAiParser {
     /// `finish_reason` would end the stream one chunk before the token counts
     /// arrive, and the context meter would sit at zero all session.
     pending_stop: Option<StopReason>,
+    /// Separates inline `<think>…</think>` reasoning from visible content, for
+    /// the endpoints that inline it instead of using `delta.reasoning`.
+    think: ThinkSplitter,
 }
 
 impl Default for OpenAiParser {
@@ -66,6 +69,7 @@ impl OpenAiParser {
             tc_assembler: ToolCallAssembler::new(),
             last_usage: None,
             pending_stop: None,
+            think: ThinkSplitter::new(),
         }
     }
 }
@@ -74,10 +78,14 @@ impl SseStreamParser for OpenAiParser {
     fn parse_event(&mut self, event: eventsource_stream::Event) -> Result<Vec<StreamEvent>> {
         if event.data == "[DONE]" {
             tracing::debug!("Stream finished: [DONE]");
-            return Ok(vec![StreamEvent::Done {
+            // Anything the splitter is still holding goes out ahead of `Done`,
+            // which ends the stream — after it, nothing more is read.
+            let mut events = self.think.flush();
+            events.push(StreamEvent::Done {
                 stop_reason: self.pending_stop.take().unwrap_or(StopReason::EndTurn),
                 usage: self.last_usage.take(),
-            }]);
+            });
+            return Ok(events);
         }
 
         let data = event.data;
@@ -138,12 +146,14 @@ impl SseStreamParser for OpenAiParser {
             events.push(StreamEvent::ReasoningChunk(reasoning.to_string()));
         }
 
-        // 4. Finally, process text chunk
+        // 4. Finally, process text chunk. Routed through the splitter because
+        // an endpoint that inlines `<think>…</think>` into content would
+        // otherwise print the model's reasoning, tags and all, as prose.
         if let Some(content) = choice.delta.content.as_ref()
             && !content.is_empty()
         {
             tracing::debug!(content = %content, "TextChunk");
-            events.push(StreamEvent::TextChunk(content.to_string()));
+            events.extend(self.think.push(content));
         }
 
         // 5. Record why the model stopped. `Done` is deliberately NOT emitted
@@ -217,6 +227,12 @@ impl LlmProvider for OpenAiCompatibleProvider {
         if !tools.is_empty() {
             payload["tools"] = serde_json::json!(tools);
             payload["tool_choice"] = serde_json::json!("auto");
+            // Sent explicitly rather than left to the default. OpenAI's own
+            // default is true, but "OpenAI-compatible" is a wide family — local
+            // servers and proxies commonly default it to false, and a false
+            // here serializes the whole session one call per turn, which is the
+            // cost the batching machinery exists to avoid.
+            payload["parallel_tool_calls"] = serde_json::json!(true);
         }
 
         tracing::debug!(url = %self.base_url, model = %self.model, provider = %self.name, "Sending stream request");

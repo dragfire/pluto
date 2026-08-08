@@ -30,6 +30,95 @@ pub const MAX_DIFF_BODY_LINES: usize = 16;
 /// tools. Anything else is treated as opaque output.
 const DIFF_TOOLS: [&str; 2] = ["write_file", "edit_file"];
 
+/// Calls to the same tool in one batch collapse into a group at this count.
+/// Two rows are still two rows: the collapse has to pay for the detail it hides.
+pub(crate) const GROUP_MIN: usize = 3;
+
+/// Targets named in a group's summary line before the `+n more` tail. Three
+/// paths plus the tail is one wrapped row at a typical width, which is the
+/// whole point of collapsing.
+const GROUP_TARGETS_SHOWN: usize = 3;
+
+/// How a tool's calls read once collapsed: `Reading 5 files…` while they run,
+/// `Read 5 files` once they have. The noun is plural because a group is never
+/// smaller than [`GROUP_MIN`].
+pub(crate) struct GroupVerb {
+    present: &'static str,
+    past: &'static str,
+    noun: &'static str,
+}
+
+/// The verb for a tool whose calls collapse, or `None` for one whose calls
+/// never do.
+///
+/// This is the single definition of what groups. The exemptions are expressed
+/// by absence — `write_file`/`edit_file` (whose diff *is* the result) and
+/// `bash` (whose command is the thing worth reading) are simply not listed —
+/// so there is no second list that could drift out of step with [`DIFF_TOOLS`].
+pub(crate) fn group_verb(name: &str) -> Option<GroupVerb> {
+    match name {
+        "read_file" => Some(GroupVerb {
+            present: "Reading",
+            past: "Read",
+            noun: "files",
+        }),
+        "search_files" => Some(GroupVerb {
+            present: "Searching",
+            past: "Searched",
+            noun: "patterns",
+        }),
+        "list_directory" => Some(GroupVerb {
+            present: "Listing",
+            past: "Listed",
+            noun: "directories",
+        }),
+        _ => None,
+    }
+}
+
+/// Whether calls to this tool collapse into a group when a batch holds
+/// [`GROUP_MIN`] or more of them.
+pub(crate) fn is_groupable(name: &str) -> bool {
+    group_verb(name).is_some()
+}
+
+/// The headline for a group of `count` calls to `name`: `Reading 5 files…`
+/// while they are in flight, `Read 5 files` once they have all settled.
+///
+/// Falls back to the mechanical `name × count` for a tool with no verb, which
+/// no caller should reach — grouping is gated on [`is_groupable`] — but which
+/// keeps the function total rather than panicking inside a renderer.
+pub(crate) fn group_headline(name: &str, count: usize, running: bool) -> String {
+    let Some(verb) = group_verb(name) else {
+        return format!("{name} × {count}");
+    };
+    if running {
+        format!("{} {count} {}…", verb.present, verb.noun)
+    } else {
+        format!("{} {count} {}", verb.past, verb.noun)
+    }
+}
+
+/// The summary line under a cemented group: `src/main.rs, src/lib.rs, +3 more`.
+///
+/// Built from [`call_target`] per member, so a group's targets read exactly as
+/// the parenthesized halves of the individual `read_file(path)` rows it
+/// replaced — including `search_files`' `pattern in glob` form, which needs no
+/// special case here.
+pub(crate) fn group_targets<'a>(name: &str, args: impl Iterator<Item = &'a str>) -> String {
+    let targets: Vec<String> = args.map(|args| call_target(name, args)).collect();
+    let shown = targets
+        .iter()
+        .take(GROUP_TARGETS_SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    match targets.len().saturating_sub(GROUP_TARGETS_SHOWN) {
+        0 => shown,
+        hidden => format!("{shown}, +{hidden} more"),
+    }
+}
+
 /// The subset of `mutation_report` this view needs.
 #[derive(Deserialize)]
 struct MutationReport {
@@ -125,18 +214,22 @@ pub(crate) fn call_label(name: &str, args: &str) -> String {
     format!("{name}({})", call_target(name, args))
 }
 
-fn call_target(name: &str, args: &str) -> String {
+/// The one field of `args` that identifies a call — the path it touches, the
+/// pattern it looks for, the command it runs. Shared by the individual call
+/// label and by a group's target list, so both name a call the same way.
+pub(crate) fn call_target(name: &str, args: &str) -> String {
     #[derive(Deserialize)]
     struct Identifying {
         #[serde(alias = "pattern", alias = "command")]
-        absolute_path: String,
+        absolute_path: Option<String>,
         glob: Option<String>,
     }
-    const STRUCTURED: [&str; 5] = [
+    const STRUCTURED: [&str; 6] = [
         "read_file",
         "write_file",
         "edit_file",
         "search_files",
+        "list_directory",
         "bash",
     ];
     if !STRUCTURED.contains(&name) {
@@ -146,9 +239,19 @@ fn call_target(name: &str, args: &str) -> String {
     let Ok(parsed) = serde_json::from_str::<Identifying>(args) else {
         return args.to_owned();
     };
+    // `list_directory` is the one tool whose path is optional, and omitting it
+    // means the workspace root — which is what `.` names. Every other tool
+    // requires the field, so its absence there is malformed args, and the raw
+    // payload says more than a bare `.` would.
+    let Some(path) = parsed
+        .absolute_path
+        .or_else(|| (name == "list_directory").then(|| ".".to_owned()))
+    else {
+        return args.to_owned();
+    };
     match parsed.glob {
-        Some(glob) => format!("{} in {glob}", parsed.absolute_path),
-        None => parsed.absolute_path,
+        Some(glob) => format!("{path} in {glob}"),
+        None => path,
     }
 }
 
@@ -277,8 +380,22 @@ mod tests {
             call_label("search_files", r#"{"pattern":"todo","glob":"**/*.rs"}"#),
             "search_files(todo in **/*.rs)"
         );
+        // A listing names its directory, and the workspace root when the
+        // optional path is omitted — `list_directory({"max_depth":2})` would
+        // be a label made of plumbing.
+        assert_eq!(
+            call_label("list_directory", r#"{"absolute_path":"src/ui"}"#),
+            "list_directory(src/ui)"
+        );
+        assert_eq!(
+            call_label("list_directory", r#"{"max_depth":2}"#),
+            "list_directory(.)"
+        );
         // Unparsable fs args degrade to the raw payload rather than vanishing.
         assert_eq!(call_label("edit_file", "{partial"), "edit_file({partial)");
+        // A missing path is only a root for `list_directory`; elsewhere it is
+        // malformed, and the payload says more than a bare `.` would.
+        assert_eq!(call_label("read_file", "{}"), "read_file({})");
     }
 
     /// The cheap predicate and the laid-out view must never disagree, or the

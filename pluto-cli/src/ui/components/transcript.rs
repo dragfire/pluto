@@ -5,7 +5,7 @@ use crate::theme::Theme;
 use crate::ui::components::text::{styled, themed_wrapped, trim_trailing_blank_rows, wrap_text};
 use crate::ui::components::{View, ViewContext};
 use crate::ui::markdown::{self, Row};
-use crate::ui::model::{CementedItem, LiveContent, Screen, UiLayout};
+use crate::ui::model::{CementedItem, LiveContent, LiveToolRow, Screen, ToolGroupMember, UiLayout};
 use crate::ui::render::Span;
 use crate::ui::toolview::{self, tool_view};
 use crate::ui::view::Region;
@@ -46,7 +46,7 @@ impl View for TranscriptView {
         let mut truncated_seen = 0usize;
         let mut preceding_block_id = None;
         for item in &ctx.screen.cemented {
-            let truncated_ordinal = item.content.is_truncated_tool().then(|| {
+            let truncated_ordinal = item.content.is_expandable_tool().then(|| {
                 truncated_seen += 1;
                 truncated_seen
             });
@@ -109,19 +109,21 @@ impl TranscriptView {
     }
 }
 
-/// One `◌` row per in-flight tool call, in dispatch order. Concurrent calls
-/// each get their own row, so a batch of reads reads as a batch rather than as
-/// whichever one happened to be dispatched last.
+/// One `◌` row per in-flight tool call, in dispatch order — except where a
+/// batch dispatched three or more calls to the same groupable tool, which
+/// collapse to a single `◌ Reading 5 files…` row. `Screen::live_tool_rows`
+/// owns that decision, including counting calls that have already settled but
+/// not yet cemented, so the row does not tick down as results land.
 pub(crate) fn render_running(screen: &Screen, width: u16, theme: &Theme) -> Vec<Row> {
     screen
-        .running
+        .live_tool_rows()
         .iter()
-        .flat_map(|tool| {
-            rows(themed_wrapped(
-                &format!("◌ {}", toolview::call_label(&tool.name, &tool.args)),
-                width,
-                theme.tool_call,
-            ))
+        .flat_map(|row| {
+            let text = match row {
+                LiveToolRow::Individual { name, args } => toolview::call_label(name, args),
+                LiveToolRow::Group { name, count } => toolview::group_headline(name, *count, true),
+            };
+            rows(themed_wrapped(&format!("◌ {text}"), width, theme.tool_call))
         })
         .collect()
 }
@@ -140,6 +142,12 @@ pub(crate) fn render_cemented_item(
         }
         LiveContent::ToolExpanded { name, args, output } => {
             render_expanded_tool(name, args, output, width, theme)
+        }
+        LiveContent::ToolGroup { name, members } => {
+            render_group(name, members, width, theme, truncated_ordinal)
+        }
+        LiveContent::ToolGroupExpanded { name, members } => {
+            render_expanded_group(name, members, width, theme)
         }
         // Cemented reasoning is settled text: the marker stops animating, and
         // a clipped window earns its `ctrl+o` hint (offered only once thinking
@@ -234,6 +242,68 @@ fn render_expanded_tool(
         theme.tool_call,
     );
     lines.extend(view.spans(view.lines.len(), body_width(width), theme));
+    rows(trim_trailing_blank_rows(lines))
+}
+
+/// Render a collapsed batch: one status row naming what the calls did, one
+/// summary row naming what they did it to, and the expand hint.
+///
+/// ```text
+/// ✓ #1 Read 5 files
+///   src/main.rs, src/lib.rs, src/ui/mod.rs, +2 more
+///   … 5 outputs · ctrl+o to expand
+/// ```
+///
+/// Unconditionally `✓`: only successful calls are ever folded into a group, so
+/// a failure keeps its own `✗` row and cannot hide behind this one.
+///
+/// Takes no `UiLayout`, unlike `render_tool`. The target row is summary, not
+/// output — it is the collapsed stand-in for the headlines this group replaced,
+/// not the bodies — so zen's "summaries only" rule keeps it, and a group reads
+/// identically in both layouts.
+fn render_group(
+    name: &str,
+    members: &[ToolGroupMember],
+    width: u16,
+    theme: &Theme,
+    truncated_ordinal: Option<usize>,
+) -> Vec<Row> {
+    let ordinal = format!(" #{}", truncated_ordinal.unwrap_or(0));
+    let headline = toolview::group_headline(name, members.len(), false);
+    let mut lines = themed_wrapped(&format!("✓{ordinal} {headline}"), width, theme.tool_result);
+    let targets = toolview::group_targets(name, members.iter().map(|m| m.args.as_str()));
+    lines.extend(themed_wrapped(&format!("  {targets}"), width, theme.muted));
+    let hint = format!("  … {} outputs · ctrl+o to expand", members.len());
+    lines.extend(themed_wrapped(&hint, width, theme.muted));
+    rows(lines)
+}
+
+/// Render a `ToolGroupExpanded`: the group's header, then every member laid out
+/// as the individual `✓ name(target)` row plus full body it would have had if
+/// the batch had never collapsed. Members go through `tool_view` and
+/// `ToolView::spans` like any other result, so wrapping and width invariants
+/// hold without restating them here.
+fn render_expanded_group(
+    name: &str,
+    members: &[ToolGroupMember],
+    width: u16,
+    theme: &Theme,
+) -> Vec<Row> {
+    let headline = toolview::group_headline(name, members.len(), false);
+    let mut lines = themed_wrapped(
+        &format!("↳ {headline} — full output"),
+        width,
+        theme.tool_call,
+    );
+    for member in members {
+        let view = tool_view(name, &member.args, &member.output);
+        lines.extend(themed_wrapped(
+            &format!("  ✓ {}", view.headline),
+            width,
+            theme.tool_result,
+        ));
+        lines.extend(view.spans(view.lines.len(), body_width(width), theme));
+    }
     rows(trim_trailing_blank_rows(lines))
 }
 
@@ -352,6 +422,12 @@ pub(crate) fn render_item(
         LiveContent::ToolComplete { .. } => unreachable!("tools render via render_tool"),
         LiveContent::ToolExpanded { .. } => {
             unreachable!("expanded tools render via render_expanded_tool")
+        }
+        // A group is assembled at cement time from a batch that has fully
+        // settled, so it is never live.
+        LiveContent::ToolGroup { .. } => unreachable!("groups render via render_group"),
+        LiveContent::ToolGroupExpanded { .. } => {
+            unreachable!("expanded groups render via render_expanded_group")
         }
         LiveContent::Error(message) => {
             rows(themed_wrapped(&format!("✗ {message}"), width, theme.error))

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use pluto_engine::agent::{AgentEvent, ToolStatus};
+use pluto_engine::agent::{AgentEvent, ToolBatchCall, ToolStatus};
 
 use crate::theme::{Theme, ThemeCatalog};
 use crate::ui::command::CommandRegistry;
@@ -41,6 +41,10 @@ pub enum Workload {
     /// non-purge append path — the large-cement discontinuity case repaired
     /// by `driver::cement_inline_rows`.
     LargeCementAppend,
+    /// One announced batch of `read_file` calls, held and collapsed by the
+    /// grouping path: mid-batch the live region shows the collapsed
+    /// `◌ Reading N files…` row, and settling cements a single `ToolGroup`.
+    ToolBatch,
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +146,26 @@ impl RenderCase {
                 screen.submit_input();
                 screen.on_text_chunk(tall_answer(0));
             }
+            Workload::ToolBatch => {
+                // The batch starts mid-flight: the roster announced, every
+                // call started, two results already held — so the ordinary
+                // normalize/compile stages render the collapsed
+                // `◌ Reading 6 files…` live row via `Screen::live_tool_rows`,
+                // and the cycle driver settles the rest to cement the group.
+                screen.on_event(AgentEvent::ToolBatch {
+                    calls: batch_roster(TOOL_BATCH_SIZE),
+                });
+                for index in 0..TOOL_BATCH_SIZE {
+                    screen.on_event(AgentEvent::ToolStarted {
+                        id: batch_call_id(index),
+                        name: "read_file".into(),
+                        args: format!("{{\"path\": \"src/module_{index}.rs\"}}"),
+                    });
+                }
+                for index in [3, 0] {
+                    screen.on_event(batch_read_result(index));
+                }
+            }
         }
         Self {
             screen,
@@ -194,6 +218,9 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
     }
     if case.workload == Workload::LargeCementAppend {
         return new_large_cement_append_cycle(case);
+    }
+    if case.workload == Workload::ToolBatch {
+        return new_tool_batch_cycle(case);
     }
     let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = NewDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
@@ -308,6 +335,36 @@ fn new_resize_cycle(mut case: RenderCase) -> usize {
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
 }
 
+/// The batch size for [`Workload::ToolBatch`]: comfortably over
+/// `toolview::GROUP_MIN`, with a body per call realistic enough for the
+/// cemented group to wrap a target line.
+const TOOL_BATCH_SIZE: usize = 6;
+
+fn batch_call_id(index: usize) -> String {
+    format!("batch-{index}")
+}
+
+fn batch_roster(count: usize) -> Vec<ToolBatchCall> {
+    (0..count)
+        .map(|index| ToolBatchCall {
+            id: batch_call_id(index),
+            name: "read_file".into(),
+        })
+        .collect()
+}
+
+fn batch_read_result(index: usize) -> AgentEvent {
+    AgentEvent::ToolResult {
+        id: batch_call_id(index),
+        name: "read_file".into(),
+        output: (0..12)
+            .map(|line| format!("module {index} source line {line:02}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        status: ToolStatus::Ok,
+    }
+}
+
 /// A tall markdown answer: enough rows to span most of the benchmark
 /// terminal while streaming, so cementing it at `TurnComplete` is a large
 /// append that shrinks the live block back to composer + status.
@@ -315,6 +372,45 @@ fn tall_answer(turn: usize) -> String {
     (0..48)
         .map(|line| format!("turn {turn} answer row {line:02}: lorem ipsum dolor sit amet\n"))
         .collect()
+}
+
+/// Drives the batch workload through its two render states on the ordinary
+/// non-purge path: first the mid-batch frame (collapsed live row over held
+/// results), then the remaining results — whose final `ToolResult` triggers
+/// `Screen::flush_batch` and cements the group — and its frame.
+fn new_tool_batch_cycle(mut case: RenderCase) -> usize {
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = NewDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
+    let content_width = crate::ui::geometry::inline_content_width(case.size.width)
+        .expect("benchmark widths have an inline content column");
+    let mut previous = RenderFrame::default();
+
+    let mut render = |case: &mut RenderCase, previous: &mut RenderFrame| {
+        let layout = view::normalize_with_registry(
+            &mut case.screen,
+            compiler.theme(),
+            content_width,
+            case.size.height,
+            &case.registry,
+        );
+        let frame = compiler.compile_layout(layout, case.size);
+        driver
+            .render(&frame, previous)
+            .expect("virtual new tool batch");
+        *previous = frame;
+    };
+
+    // Mid-batch: the collapsed live row. Two results were already held by the
+    // constructor; settle the rest in completion order, so the final result
+    // flushes the roster and cements the group in dispatch order.
+    render(&mut case, &mut previous);
+    for index in [1, 4, 2, 5] {
+        case.screen.on_event(batch_read_result(index));
+        render(&mut case, &mut previous);
+    }
+    case.screen.on_event(AgentEvent::TurnComplete);
+    render(&mut case, &mut previous);
+    driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
 }
 
 /// Drives repeated turn cycles — stream a tall answer, `TurnComplete`, next

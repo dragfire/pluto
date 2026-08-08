@@ -184,6 +184,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     let tools = pluto_engine::tools::build_registry(&ToolsConfig {
         enabled: vec![
             "read_file".to_string(),
+            "list_directory".to_string(),
             "write_file".to_string(),
             "edit_file".to_string(),
             "search_files".to_string(),
@@ -258,6 +259,11 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         recorder.record(EventData::AssistantDelta { content })?;
                     }
                     AgentEvent::ReasoningChunk(_) => {}
+                    // The roster only exists to let the TUI group calls it has
+                    // not seen start yet. The JSONL already carries every call
+                    // individually as `ToolStarted`, so recording it would add
+                    // a redundant event to a stable schema.
+                    AgentEvent::ToolBatch { .. } => {}
                     AgentEvent::ToolStarted { id, name, args } => {
                         recorder.record(EventData::ToolStarted { id, name, args })?;
                     }
