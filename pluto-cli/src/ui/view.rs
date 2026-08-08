@@ -4,7 +4,6 @@
 //! produces is the single source of truth for the caret, `live_height`, and
 //! the repaint rewind.
 
-use termimad::MadSkin;
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
@@ -57,50 +56,41 @@ pub struct Caret {
 }
 
 #[cfg(test)]
-pub fn layout(
-    screen: &Screen,
-    width: u16,
-    term_height: u16,
-    skin: &MadSkin,
-    theme: &Theme,
-) -> Frame {
+pub fn layout(screen: &Screen, width: u16, term_height: u16, theme: &Theme) -> Frame {
     let registry = crate::ui::command::test_registry();
-    layout_with_registry(screen, width, term_height, skin, theme, &registry)
+    layout_with_registry(screen, width, term_height, theme, &registry)
 }
 
 pub fn layout_with_registry(
     screen: &Screen,
     width: u16,
     term_height: u16,
-    skin: &MadSkin,
     theme: &Theme,
     registry: &CommandRegistry,
 ) -> Frame {
-    layout_impl(screen, width, term_height, skin, theme, registry, true)
+    layout_impl(screen, width, term_height, theme, registry, true)
 }
 
 pub fn layout_live_with_registry(
     screen: &Screen,
     width: u16,
     term_height: u16,
-    skin: &MadSkin,
     theme: &Theme,
     registry: &CommandRegistry,
 ) -> Frame {
-    layout_impl(screen, width, term_height, skin, theme, registry, false)
+    layout_impl(screen, width, term_height, theme, registry, false)
 }
 
 fn layout_impl(
     screen: &Screen,
     width: u16,
     term_height: u16,
-    skin: &MadSkin,
     theme: &Theme,
     registry: &CommandRegistry,
     include_history: bool,
 ) -> Frame {
     let width = width.max(1);
-    let mut ctx = ViewContext::new(screen, registry, width, skin, theme);
+    let mut ctx = ViewContext::new(screen, registry, width, theme);
 
     if include_history {
         TranscriptView.render(&mut ctx);
@@ -161,7 +151,6 @@ fn layout_impl(
 pub fn render_history_tail(
     screen: &Screen,
     width: u16,
-    skin: &MadSkin,
     theme: &Theme,
     max_rows: Option<usize>,
 ) -> (Vec<RenderLine>, crate::ui::frame::EmissionState, usize) {
@@ -176,7 +165,7 @@ pub fn render_history_tail(
     // In-flight tool rows are part of the live region, so history that ends
     // above them still needs its separator.
     let live_visible = !screen.running.is_empty()
-        || !render_item(&screen.live, width, screen.tick, skin, theme, screen.layout).is_empty();
+        || !render_item(&screen.live, width, screen.tick, theme, screen.layout).is_empty();
     let mut truncated_ordinal = truncated_total;
     let mut blocks = Vec::new();
     let mut rows = 0usize;
@@ -191,21 +180,13 @@ pub fn render_history_tail(
             truncated_ordinal = truncated_ordinal.saturating_sub(1);
             ordinal
         });
-        let spans = render_cemented_item(
-            item,
-            width,
-            screen.tick,
-            skin,
-            theme,
-            screen.layout,
-            ordinal,
-        );
+        let spans = render_cemented_item(item, width, screen.tick, theme, screen.layout, ordinal);
         formatted_items += 1;
         let mut block = spans
             .into_iter()
-            .map(|span| RenderLine {
+            .map(|row| RenderLine {
                 region: Region::Cement,
-                spans: vec![span],
+                spans: row,
                 cement_id: Some(item.id),
                 attributes: Attributes::default(),
             })
@@ -253,45 +234,37 @@ pub fn render_history_tail(
 /// controller must call this before rendering BOTH pipelines so they operate
 /// on the same normalized model.
 #[cfg(test)]
-pub fn normalize(
-    screen: &mut Screen,
-    skin: &MadSkin,
-    theme: &Theme,
-    width: u16,
-    term_height: u16,
-) -> Frame {
+pub fn normalize(screen: &mut Screen, theme: &Theme, width: u16, term_height: u16) -> Frame {
     let registry = crate::ui::command::test_registry();
-    normalize_with_registry(screen, skin, theme, width, term_height, &registry)
+    normalize_with_registry(screen, theme, width, term_height, &registry)
 }
 
 pub fn normalize_with_registry(
     screen: &mut Screen,
-    skin: &MadSkin,
     theme: &Theme,
     width: u16,
     term_height: u16,
     registry: &CommandRegistry,
 ) -> Frame {
-    let mut next = layout_with_registry(screen, width, term_height, skin, theme, registry);
+    let mut next = layout_with_registry(screen, width, term_height, theme, registry);
     if next.cement_live {
         screen.cement_live_prefix();
-        next = layout_with_registry(screen, width, term_height, skin, theme, registry);
+        next = layout_with_registry(screen, width, term_height, theme, registry);
     }
     next
 }
 
 pub fn normalize_live_with_registry(
     screen: &mut Screen,
-    skin: &MadSkin,
     theme: &Theme,
     width: u16,
     term_height: u16,
     registry: &CommandRegistry,
 ) -> Frame {
-    let mut next = layout_live_with_registry(screen, width, term_height, skin, theme, registry);
+    let mut next = layout_live_with_registry(screen, width, term_height, theme, registry);
     if next.cement_live {
         screen.cement_live_prefix();
-        next = layout_live_with_registry(screen, width, term_height, skin, theme, registry);
+        next = layout_live_with_registry(screen, width, term_height, theme, registry);
     }
     next
 }
@@ -331,11 +304,11 @@ mod tests {
         Frame, Region, layout, render_history_tail, render_item, render_tool, strip_ansi, wrap_text,
     };
     use crate::theme::Theme;
+    use crate::ui::components::text::row_text;
     use crate::ui::model::{
         CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, UiLayout,
     };
     use crate::ui::render::encode_line;
-    use termimad::MadSkin;
     use unicode_width::UnicodeWidthStr;
     use pluto_engine::agent::ToolStatus;
 
@@ -370,7 +343,7 @@ mod tests {
             });
         }
         let (lines, emission, formatted) =
-            render_history_tail(&screen, 40, &MadSkin::default(), &Theme::dark(), Some(3));
+            render_history_tail(&screen, 40, &Theme::dark(), Some(3));
         assert_eq!(
             lines
                 .iter()
@@ -402,7 +375,7 @@ mod tests {
         screen.on_reasoning_chunk("thinking paragraph\n".to_string());
         screen.on_tool_started("t1".into(), "read_file".into(), "path".into());
         screen.on_tool_result("t1", "read_file".into(), "out".into(), ToolStatus::Ok);
-        let frame = layout(&screen, 80, 40, &MadSkin::default(), &Theme::dark());
+        let frame = layout(&screen, 80, 40, &Theme::dark());
         let lines: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
         let reasoning = lines.iter().position(|l| l.starts_with("∴ ")).unwrap();
         let tool = lines
@@ -422,7 +395,7 @@ mod tests {
         let mut screen = Screen::new();
         screen.on_text_chunk("one two three".to_string());
         screen.input = "x".to_string();
-        let frame = layout(&screen, 40, 20, &MadSkin::default(), &Theme::dark());
+        let frame = layout(&screen, 40, 20, &Theme::dark());
 
         let non_cement: usize = frame
             .lines
@@ -440,7 +413,7 @@ mod tests {
             id: 7,
             content: LiveContent::Echo("hi".to_string()),
         });
-        let frame = layout(&screen, 40, 20, &MadSkin::default(), &Theme::dark());
+        let frame = layout(&screen, 40, 20, &Theme::dark());
         assert!(frame.lines.iter().any(|l| l.cement_id == Some(7)));
     }
 
@@ -466,7 +439,7 @@ mod tests {
             });
         }
 
-        let frame = layout(&screen, 80, 40, &MadSkin::default(), &Theme::dark());
+        let frame = layout(&screen, 80, 40, &Theme::dark());
         let cement: Vec<_> = frame
             .lines
             .iter()
@@ -494,7 +467,7 @@ mod tests {
             content: tool_content(ToolStatus::Ok),
         });
 
-        let frame = layout(&screen, 10, 40, &MadSkin::default(), &Theme::dark());
+        let frame = layout(&screen, 10, 40, &Theme::dark());
         let cement: Vec<_> = frame
             .lines
             .iter()
@@ -520,7 +493,7 @@ mod tests {
         });
         screen.live = LiveContent::Markdown("answer".to_string());
 
-        let frame = layout(&screen, 80, 40, &MadSkin::default(), &Theme::dark());
+        let frame = layout(&screen, 80, 40, &Theme::dark());
         let boundary = frame
             .lines
             .windows(2)
@@ -539,7 +512,7 @@ mod tests {
 
     #[test]
     fn empty_transcript_preserves_input_spacer() {
-        let frame = layout(&Screen::new(), 80, 40, &MadSkin::default(), &Theme::dark());
+        let frame = layout(&Screen::new(), 80, 40, &Theme::dark());
         assert!(
             frame
                 .lines
@@ -565,7 +538,7 @@ mod tests {
             content: LiveContent::Markdown("answer".to_string()),
         });
 
-        let frame = layout(&screen, 80, 40, &MadSkin::default(), &Theme::dark());
+        let frame = layout(&screen, 80, 40, &Theme::dark());
         let blank_ids: Vec<_> = frame
             .lines
             .iter()
@@ -580,7 +553,7 @@ mod tests {
         let mut screen = Screen::new();
         screen.on_usage(100, 42);
         screen.input = "x".to_string();
-        let frame = layout(&screen, 80, 20, &MadSkin::default(), &Theme::dark());
+        let frame = layout(&screen, 80, 20, &Theme::dark());
         let status = lines_in(&frame, Region::Status).join(" ");
         assert!(status.contains("[build]"), "status: {status}");
         assert!(status.contains("transcript"), "status: {status}");
@@ -590,7 +563,6 @@ mod tests {
 
     #[test]
     fn echo_chrome_varies_by_layout() {
-        let skin = MadSkin::default();
         let theme = Theme::dark();
         for (layout, expected) in [(UiLayout::Transcript, "› ping"), (UiLayout::Zen, "› ping")]
         {
@@ -598,23 +570,20 @@ mod tests {
                 &LiveContent::Echo("ping".to_string()),
                 40,
                 0,
-                &skin,
                 &theme,
                 layout,
             );
-            assert_eq!(rows[0].text(), expected, "layout {layout:?}");
+            assert_eq!(row_text(&rows[0]), expected, "layout {layout:?}");
         }
     }
 
     #[test]
     fn zen_hides_reasoning() {
-        let skin = MadSkin::default();
         let theme = Theme::dark();
         let hidden = render_item(
             &LiveContent::Reasoning("think".to_string()),
             40,
             0,
-            &skin,
             &theme,
             UiLayout::Zen,
         );
@@ -624,7 +593,6 @@ mod tests {
             &LiveContent::Reasoning("think".to_string()),
             40,
             0,
-            &skin,
             &theme,
             UiLayout::Transcript,
         );
@@ -635,7 +603,6 @@ mod tests {
     /// with the `∴` marker still in the gutter of the first shown row.
     #[test]
     fn long_reasoning_scrolls_in_a_three_row_window() {
-        let skin = MadSkin::default();
         let theme = Theme::dark();
         let text = (1..=8)
             .map(|n| format!("line{n}"))
@@ -645,11 +612,10 @@ mod tests {
             &LiveContent::Reasoning(text),
             40,
             0,
-            &skin,
             &theme,
             UiLayout::Transcript,
         );
-        let text: Vec<String> = rows.iter().map(|row| strip_ansi(row.text())).collect();
+        let text: Vec<String> = rows.iter().map(|row| row_text(row)).collect();
         assert_eq!(text, vec!["∴ line6", "  line7", "  line8"]);
     }
 
@@ -660,7 +626,6 @@ mod tests {
     fn cemented_reasoning_hints_at_expansion_and_expands_from_the_start() {
         use crate::ui::components::transcript::render_cemented_item;
 
-        let skin = MadSkin::default();
         let theme = Theme::dark();
         let text = (1..=6)
             .map(|n| format!("line{n}"))
@@ -671,9 +636,9 @@ mod tests {
             content: LiveContent::Reasoning(text.clone()),
         };
         let rows: Vec<String> =
-            render_cemented_item(&item, 40, 0, &skin, &theme, UiLayout::Transcript, None)
+            render_cemented_item(&item, 40, 0, &theme, UiLayout::Transcript, None)
                 .iter()
-                .map(|row| strip_ansi(row.text()))
+                .map(|row| row_text(row))
                 .collect();
         assert_eq!(
             rows,
@@ -690,12 +655,11 @@ mod tests {
                 &LiveContent::ReasoningExpanded(text.clone()),
                 40,
                 0,
-                &skin,
                 &theme,
                 layout,
             )
             .iter()
-            .map(|row| strip_ansi(row.text()))
+            .map(|row| row_text(row))
             .collect();
             assert_eq!(expanded.len(), 7, "{layout:?}: header + 6 lines");
             assert_eq!(expanded[1], "  line1", "{layout:?}: starts at the top");
@@ -710,17 +674,12 @@ mod tests {
     fn reasoning_marker_animates_only_while_live() {
         use crate::ui::components::transcript::render_cemented_item;
 
-        let skin = MadSkin::default();
         let theme = Theme::dark();
         let live = LiveContent::Reasoning("thinking".to_string());
         let markers: Vec<String> = (0..8)
             .map(|tick| {
-                let rows = render_item(&live, 40, tick, &skin, &theme, UiLayout::Transcript);
-                strip_ansi(rows[0].text())
-                    .chars()
-                    .next()
-                    .unwrap()
-                    .to_string()
+                let rows = render_item(&live, 40, tick, &theme, UiLayout::Transcript);
+                row_text(&rows[0]).chars().next().unwrap().to_string()
             })
             .collect();
         assert!(
@@ -734,16 +693,9 @@ mod tests {
         };
         let settled: Vec<String> = (0..8)
             .map(|tick| {
-                let rows = render_cemented_item(
-                    &item,
-                    40,
-                    tick,
-                    &skin,
-                    &theme,
-                    UiLayout::Transcript,
-                    None,
-                );
-                strip_ansi(rows[0].text())
+                let rows =
+                    render_cemented_item(&item, 40, tick, &theme, UiLayout::Transcript, None);
+                row_text(&rows[0])
             })
             .collect();
         assert!(
@@ -776,14 +728,14 @@ mod tests {
         let ok = mk(&tool_item(1, ToolStatus::Ok));
         let err = mk(&tool_item(2, ToolStatus::Err));
 
-        let ok_first = ok[0].text();
-        let err_first = err[0].text();
+        let ok_first = row_text(&ok[0]);
+        let err_first = row_text(&err[0]);
         assert!(ok_first.contains("✓"), "ok: {ok_first}");
         assert!(err_first.contains("✗"), "err: {err_first}");
         assert!(ok_first.contains("bash"), "ok summary: {ok_first}");
         // Text-only: the output body lines are included, not hidden by a
         // collapsible expander.
-        assert!(ok.iter().any(|span| span.text().contains("chunk")));
+        assert!(ok.iter().any(|row| row_text(row).contains("chunk")));
     }
 
     /// An `edit_file` result reaches the frame as a diff, not as the JSON
@@ -825,13 +777,7 @@ mod tests {
 
         // Short diff: fully rendered, no ordinal, no expand hint. The raw args
         // (which carry the replacement text) never appear.
-        let frame = layout(
-            &screen_with(hunk(2)),
-            60,
-            40,
-            &MadSkin::default(),
-            &Theme::dark(),
-        );
+        let frame = layout(&screen_with(hunk(2)), 60, 40, &Theme::dark());
         let rows: Vec<String> = lines_in(&frame, Region::Cement);
         assert!(
             rows[0].contains("✓ edit_file(src/main.rs) +2 -1"),
@@ -863,24 +809,12 @@ mod tests {
         // still shown whole; only past MAX_DIFF_BODY_LINES does it truncate.
         let mid = MAX_TOOL_BODY_LINES + 1;
         assert!(mid + 2 <= MAX_DIFF_BODY_LINES, "budgets must leave a gap");
-        let frame = layout(
-            &screen_with(hunk(mid)),
-            60,
-            40,
-            &MadSkin::default(),
-            &Theme::dark(),
-        );
+        let frame = layout(&screen_with(hunk(mid)), 60, 40, &Theme::dark());
         let rows = lines_in(&frame, Region::Cement);
         assert!(!rows.iter().any(|row| row.contains("ctrl+o")), "{rows:?}");
 
         let long = MAX_DIFF_BODY_LINES + 3;
-        let frame = layout(
-            &screen_with(hunk(long)),
-            60,
-            40,
-            &MadSkin::default(),
-            &Theme::dark(),
-        );
+        let frame = layout(&screen_with(hunk(long)), 60, 40, &Theme::dark());
         let rows = lines_in(&frame, Region::Cement);
         assert!(rows[0].contains("✓ #1 edit_file"), "{rows:?}");
         // long + 2 body lines (hunk header, deletion), MAX_DIFF_BODY_LINES shown.
@@ -928,12 +862,11 @@ mod tests {
 
     #[test]
     fn golden_region_tags_per_layout_and_width() {
-        let skin = MadSkin::default();
         for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
             for width in [20u16, 40u16, 80u16] {
                 let mut screen = canonical_screen();
                 screen.layout = ui_layout;
-                let frame = layout(&screen, width, 40, &skin, &Theme::dark());
+                let frame = layout(&screen, width, 40, &Theme::dark());
 
                 // Regions must appear in order: cement, then a block of
                 // live/input (chrome and content interleave around the box),
@@ -973,7 +906,6 @@ mod tests {
 
     #[test]
     fn golden_renders_ok_and_err_tools() {
-        let skin = MadSkin::default();
         for status in [ToolStatus::Ok, ToolStatus::Err] {
             let mut screen = canonical_screen();
             screen.cemented.pop();
@@ -981,7 +913,7 @@ mod tests {
                 id: 4,
                 content: tool_content(status),
             });
-            let frame = layout(&screen, 40, 40, &skin, &Theme::dark());
+            let frame = layout(&screen, 40, 40, &Theme::dark());
             let text: Vec<String> = frame
                 .lines
                 .iter()
@@ -1003,7 +935,6 @@ mod tests {
     /// `ToolExpanded` item renders the full block in BOTH layouts.
     #[test]
     fn golden_truncated_and_expanded_tools() {
-        let skin = MadSkin::default();
         // `MAX_TOOL_BODY_LINES + 3` source lines: 10 visible, 3 hidden.
         let long_output = (0..(MAX_TOOL_BODY_LINES + 3))
             .map(|i| format!("line{i}"))
@@ -1034,7 +965,7 @@ mod tests {
             let mut truncated_screen = Screen::new();
             truncated_screen.cemented.push(truncated_item.clone());
             truncated_screen.layout = ui_layout;
-            let frame = layout(&truncated_screen, 40, 40, &skin, &Theme::dark());
+            let frame = layout(&truncated_screen, 40, 40, &Theme::dark());
             let joined = frame
                 .lines
                 .iter()
@@ -1074,7 +1005,7 @@ mod tests {
             let mut expanded_screen = Screen::new();
             expanded_screen.cemented.push(expanded_item.clone());
             expanded_screen.layout = ui_layout;
-            let frame = layout(&expanded_screen, 40, 40, &skin, &Theme::dark());
+            let frame = layout(&expanded_screen, 40, 40, &Theme::dark());
             let joined = frame
                 .lines
                 .iter()
@@ -1100,7 +1031,7 @@ mod tests {
                 screen.cemented.push(truncated_item.clone());
                 screen.cemented.push(expanded_item.clone());
                 screen.layout = ui_layout;
-                let frame = layout(&screen, width, 40, &skin, &Theme::dark());
+                let frame = layout(&screen, width, 40, &Theme::dark());
                 let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
                 let name = format!("expand-{ui_layout:?}-{width}");
                 insta::assert_snapshot!(name, text.join("\n"));
@@ -1120,13 +1051,12 @@ mod tests {
     /// Width 20 exercises truncation; palette rows must stay one line wide.
     #[test]
     fn golden_palette() {
-        let skin = MadSkin::default();
         for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
             for width in [20u16, 80u16] {
                 let mut screen = Screen::new();
                 screen.layout = ui_layout;
                 screen.push_char('/');
-                let frame = layout(&screen, width, 40, &skin, &Theme::dark());
+                let frame = layout(&screen, width, 40, &Theme::dark());
                 let regions: Vec<Region> = frame.lines.iter().map(|l| l.region).collect();
                 assert!(
                     regions
@@ -1148,7 +1078,7 @@ mod tests {
             for character in "/theme d".chars() {
                 screen.push_char(character);
             }
-            let frame = layout(&screen, 80, 40, &skin, &Theme::dark());
+            let frame = layout(&screen, 80, 40, &Theme::dark());
             let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
             insta::assert_snapshot!(format!("palette-filter-{ui_layout:?}"), text.join("\n"));
         }
@@ -1160,7 +1090,7 @@ mod tests {
                 screen.palette_down();
             }
             assert!(screen.palette_enter());
-            let frame = layout(&screen, 20, 40, &skin, &Theme::dark());
+            let frame = layout(&screen, 20, 40, &Theme::dark());
             let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
             insta::assert_snapshot!(name, text.join("\n"));
             assert_eq!(screen.input_chars(), &format!("/{group} "));
@@ -1172,7 +1102,7 @@ mod tests {
             for character in "/expand".chars() {
                 screen.push_char(character);
             }
-            let frame = layout(&screen, 80, 40, &skin, &Theme::dark());
+            let frame = layout(&screen, 80, 40, &Theme::dark());
             let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
             insta::assert_snapshot!(format!("palette-no-match-{ui_layout:?}"), text.join("\n"));
         }
@@ -1183,22 +1113,20 @@ mod tests {
     #[test]
     fn golden_palette_styled_reverse_row() {
         crossterm::style::force_color_output(true);
-        let skin = MadSkin::default();
         let mut screen = Screen::new();
         screen.push_char('/');
-        let frame = layout(&screen, 80, 40, &skin, &Theme::dark());
+        let frame = layout(&screen, 80, 40, &Theme::dark());
         let text: Vec<String> = frame.lines.iter().map(encode_line).collect();
         insta::assert_snapshot!(text.join("\n"));
     }
 
     #[test]
     fn golden_ansi_stripped_frames() {
-        let skin = MadSkin::default();
         for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
             for width in [20u16, 40u16, 80u16] {
                 let mut screen = canonical_screen();
                 screen.layout = ui_layout;
-                let frame = layout(&screen, width, 40, &skin, &Theme::dark());
+                let frame = layout(&screen, width, 40, &Theme::dark());
                 let text: Vec<String> = frame
                     .lines
                     .iter()
@@ -1217,11 +1145,10 @@ mod tests {
     fn golden_styled_single_layout() {
         // crossterm 0.29 honors NO_COLOR; snapshots must be hermetic.
         crossterm::style::force_color_output(true);
-        let skin = MadSkin::default();
         for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
             let mut screen = canonical_screen();
             screen.layout = ui_layout;
-            let frame = layout(&screen, 40, 40, &skin, &Theme::dark());
+            let frame = layout(&screen, 40, 40, &Theme::dark());
             let text: Vec<String> = frame.lines.iter().map(encode_line).collect();
             let name = format!("styled-{ui_layout:?}");
             insta::assert_snapshot!(name, text.join("\n"));

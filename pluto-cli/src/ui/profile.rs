@@ -6,7 +6,6 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use termimad::MadSkin;
 
 use crate::theme::Theme;
 use crate::ui::backend::{Backend, TerminalCommand};
@@ -87,7 +86,7 @@ pub fn profile_production_resize_workload(
     cap: usize,
 ) -> Result<ResizeWorkloadMetrics> {
     let final_size = Size::new(100, 30);
-    let compiler = FrameCompiler::new(MadSkin::default(), Theme::dark());
+    let compiler = FrameCompiler::new(Theme::dark());
     let mut screen = Screen::new();
     for index in 0..history_items {
         screen.input = format!("canonical profile history {index}");
@@ -121,7 +120,6 @@ pub fn profile_production_resize_workload(
             &screen,
             content_width,
             size.height,
-            compiler.skin(),
             compiler.theme(),
             registry,
         );
@@ -146,19 +144,13 @@ pub fn profile_production_resize_workload(
             .context("resize profile width is too narrow")?;
         let mut live = view::normalize_live_with_registry(
             &mut screen,
-            compiler.skin(),
             compiler.theme(),
             content_width,
             final_size.height,
             registry,
         );
-        let (mut history, emission, _) = view::render_history_tail(
-            &screen,
-            content_width,
-            compiler.skin(),
-            compiler.theme(),
-            Some(cap),
-        );
+        let (mut history, emission, _) =
+            view::render_history_tail(&screen, content_width, compiler.theme(), Some(cap));
         metrics.history_rows_formatted += history.len();
         metrics.history_rows_replayed += history.len();
         history.append(&mut live.lines);
@@ -205,7 +197,7 @@ pub fn profile_large_cement_append_workload(
     turns: usize,
 ) -> Result<LargeCementAppendMetrics> {
     let size = Size::new(120, 40);
-    let compiler = FrameCompiler::new(MadSkin::default(), Theme::dark());
+    let compiler = FrameCompiler::new(Theme::dark());
     let content_width = crate::ui::geometry::inline_content_width(size.width)
         .context("append profile width is too narrow")?;
     let mut screen = Screen::new();
@@ -230,7 +222,6 @@ pub fn profile_large_cement_append_workload(
             }
             let layout = view::normalize_with_registry(
                 &mut screen,
-                compiler.skin(),
                 compiler.theme(),
                 content_width,
                 size.height,

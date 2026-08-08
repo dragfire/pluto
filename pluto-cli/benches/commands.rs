@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
-use termimad::MadSkin;
 use pluto_cli::theme::Theme;
 use pluto_cli::ui::command::{
     ArgumentSchema, CommandDescriptor, CommandId, CommandOrigin, CommandPath, CommandRegistry,
@@ -32,7 +31,7 @@ fn reduce_chars(state: &mut UiState, input: &str) {
 
 fn render(state: &mut UiState) -> usize {
     state
-        .render_frame(&MadSkin::default(), &Theme::dark(), SIZE.0, SIZE.1)
+        .render_frame(&Theme::dark(), SIZE.0, SIZE.1)
         .lines
         .len()
 }

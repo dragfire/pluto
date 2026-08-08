@@ -6,6 +6,7 @@ pub mod contract;
 pub mod driver;
 pub mod frame;
 pub mod geometry;
+pub mod markdown;
 pub mod model;
 pub mod profile;
 pub mod render;
@@ -37,17 +38,11 @@ mod regression_seeds {
         let mut screen = Screen::new();
         screen.input = "unique cemented resize prompt".into();
         screen.submit_input();
-        let compiler = FrameCompiler::new(termimad::MadSkin::default(), Theme::dark());
+        let compiler = FrameCompiler::new(Theme::dark());
         let mut driver = NewDriver::new(VirtualTerminal::new(initial_width, height));
         let initial_content_width = crate::ui::geometry::inline_content_width(initial_width)
             .expect("fixture has usable inline width");
-        let initial = view::normalize(
-            &mut screen,
-            compiler.skin(),
-            compiler.theme(),
-            initial_content_width,
-            height,
-        );
+        let initial = view::normalize(&mut screen, compiler.theme(), initial_content_width, height);
         let mut previous = compiler.compile_layout(initial, Size::new(initial_width, height));
         driver.render(&previous, &RenderFrame::default()).unwrap();
         driver.backend_mut().drain_last();
@@ -61,13 +56,7 @@ mod regression_seeds {
             driver.on_resize();
             let content_width = crate::ui::geometry::inline_content_width(width)
                 .expect("fixture has usable inline width");
-            let next = view::normalize(
-                &mut screen,
-                compiler.skin(),
-                compiler.theme(),
-                content_width,
-                height,
-            );
+            let next = view::normalize(&mut screen, compiler.theme(), content_width, height);
             let next = compiler.compile_layout(next, Size::new(width, height));
             driver.render(&next, &previous).unwrap();
             previous = next;
@@ -143,7 +132,7 @@ mod regression_seeds {
     #[test]
     fn rapid_resize_stream_then_finish_replays_each_logical_block_once() {
         let theme = Theme::dark();
-        let compiler = FrameCompiler::new(termimad::MadSkin::default(), theme);
+        let compiler = FrameCompiler::new(theme);
         let registry = crate::ui::command::test_registry();
         let mut screen = Screen::new();
         screen.input = "unique prompt echo".into();
@@ -166,7 +155,6 @@ mod regression_seeds {
                 &screen,
                 width,
                 size.height,
-                compiler.skin(),
                 compiler.theme(),
                 &registry,
             );
@@ -186,14 +174,13 @@ mod regression_seeds {
         let width = crate::ui::geometry::inline_content_width(size.width).unwrap();
         let mut live = view::normalize_live_with_registry(
             &mut screen,
-            compiler.skin(),
             compiler.theme(),
             width,
             size.height,
             &registry,
         );
         let (mut history, emission, _) =
-            view::render_history_tail(&screen, width, compiler.skin(), compiler.theme(), None);
+            view::render_history_tail(&screen, width, compiler.theme(), None);
         history.append(&mut live.lines);
         live.lines = history;
         let settled = compiler.compile_layout(live, size);
@@ -205,14 +192,13 @@ mod regression_seeds {
         screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
         let mut live = view::normalize_live_with_registry(
             &mut screen,
-            compiler.skin(),
             compiler.theme(),
             width,
             size.height,
             &registry,
         );
         let (mut history, emission, _) =
-            view::render_history_tail(&screen, width, compiler.skin(), compiler.theme(), None);
+            view::render_history_tail(&screen, width, compiler.theme(), None);
         let canonical = history
             .iter()
             .filter(|line| !line.plain_text().is_empty())
@@ -272,7 +258,7 @@ mod regression_seeds {
     #[test]
     fn large_turn_complete_append_leaks_no_blank_rows_into_scrollback() {
         let theme = Theme::dark();
-        let compiler = FrameCompiler::new(termimad::MadSkin::default(), theme);
+        let compiler = FrameCompiler::new(theme);
         let registry = crate::ui::command::test_registry();
         let size = Size::new(80, 40);
         let width = crate::ui::geometry::inline_content_width(size.width).unwrap();
@@ -284,7 +270,6 @@ mod regression_seeds {
         let mut render = |screen: &mut Screen, previous: &RenderFrame| {
             let layout = view::normalize_with_registry(
                 screen,
-                compiler.skin(),
                 compiler.theme(),
                 width,
                 size.height,

@@ -7,7 +7,6 @@
 //! model, it never mutates it.
 
 use std::sync::Arc;
-use termimad::MadSkin;
 
 use pluto_engine::agent::AgentEvent;
 
@@ -73,21 +72,14 @@ impl UiState {
     /// Normalize the model into a render-ready frame, applying the
     /// `cement_live` overflow transition ONCE. The single render-time mutation
     /// on the model: callers hand the result to the renderer for pure
-    /// emission. Takes the renderer's style context (`skin`/`theme`) so the
+    /// emission. Takes the renderer's style context (`theme`) so the
     /// model stays the owner of the mutation.
-    pub fn render_frame(
-        &mut self,
-        skin: &MadSkin,
-        theme: &Theme,
-        width: u16,
-        height: u16,
-    ) -> view::Frame {
+    pub fn render_frame(&mut self, theme: &Theme, width: u16, height: u16) -> view::Frame {
         let Some(content_width) = crate::ui::geometry::inline_content_width(width) else {
             return view::Frame::default();
         };
         view::normalize_with_registry(
             &mut self.model,
-            skin,
             theme,
             content_width,
             height,
@@ -98,31 +90,17 @@ impl UiState {
     /// Read-only layout used while terminal geometry is still changing.
     /// Unlike `render_frame`, this must never trigger the overflow-to-cement
     /// model transition.
-    pub fn preview_frame(
-        &self,
-        skin: &MadSkin,
-        theme: &Theme,
-        width: u16,
-        height: u16,
-    ) -> view::Frame {
+    pub fn preview_frame(&self, theme: &Theme, width: u16, height: u16) -> view::Frame {
         let Some(content_width) = crate::ui::geometry::inline_content_width(width) else {
             return view::Frame::default();
         };
-        view::layout_live_with_registry(
-            &self.model,
-            content_width,
-            height,
-            skin,
-            theme,
-            &self.registry,
-        )
+        view::layout_live_with_registry(&self.model, content_width, height, theme, &self.registry)
     }
 
     /// Normalize live overflow once, then render only the capped canonical
     /// history suffix needed by a settled resize reconstruction.
     pub fn reflow_frame(
         &mut self,
-        skin: &MadSkin,
         theme: &Theme,
         width: u16,
         height: u16,
@@ -133,14 +111,13 @@ impl UiState {
         };
         let mut live = view::normalize_live_with_registry(
             &mut self.model,
-            skin,
             theme,
             content_width,
             height,
             &self.registry,
         );
         let (mut history, emission, formatted_items) =
-            view::render_history_tail(&self.model, content_width, skin, theme, max_rows);
+            view::render_history_tail(&self.model, content_width, theme, max_rows);
         history.append(&mut live.lines);
         live.lines = history;
         (live, emission, formatted_items)
@@ -364,12 +341,7 @@ mod tests {
             .screen_mut()
             .on_text_chunk("preview remains live".repeat(20));
         let before = state.screen().cemented.len();
-        let _ = state.preview_frame(
-            &termimad::MadSkin::default(),
-            &crate::theme::Theme::dark(),
-            12,
-            2,
-        );
+        let _ = state.preview_frame(&crate::theme::Theme::dark(), 12, 2);
         assert_eq!(state.screen().cemented.len(), before);
         assert!(matches!(
             state.screen().live,

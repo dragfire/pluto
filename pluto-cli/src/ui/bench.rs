@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use termimad::MadSkin;
 use pluto_engine::agent::{AgentEvent, ToolStatus};
 
 use crate::theme::{Theme, ThemeCatalog};
@@ -158,7 +157,6 @@ pub fn normalize(case: &mut RenderCase) -> usize {
         .expect("benchmark widths have an inline content column");
     let frame = view::normalize_with_registry(
         &mut case.screen,
-        &MadSkin::default(),
         &Theme::dark(),
         width,
         case.size.height,
@@ -168,21 +166,20 @@ pub fn normalize(case: &mut RenderCase) -> usize {
 }
 
 pub fn normalized_layout(case: &RenderCase) -> view::Frame {
-    let compiler = FrameCompiler::new(MadSkin::default(), Theme::dark());
+    let compiler = FrameCompiler::new(Theme::dark());
     let width = crate::ui::geometry::inline_content_width(case.size.width)
         .expect("benchmark widths have an inline content column");
     view::layout_with_registry(
         &case.screen,
         width,
         case.size.height,
-        compiler.skin(),
         compiler.theme(),
         &case.registry,
     )
 }
 
 pub fn compile(layout: view::Frame, size: Size) -> RenderFrame {
-    FrameCompiler::new(MadSkin::default(), Theme::dark()).compile_layout(layout, size)
+    FrameCompiler::new(Theme::dark()).compile_layout(layout, size)
 }
 
 pub fn plan(frame: &RenderFrame) -> usize {
@@ -198,14 +195,13 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
     if case.workload == Workload::LargeCementAppend {
         return new_large_cement_append_cycle(case);
     }
-    let compiler = FrameCompiler::new(MadSkin::default(), Theme::dark());
+    let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = NewDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
     let previous = RenderFrame::default();
     let content_width = crate::ui::geometry::inline_content_width(case.size.width)
         .expect("benchmark widths have an inline content column");
     let normalized = view::normalize_with_registry(
         &mut case.screen,
-        compiler.skin(),
         compiler.theme(),
         content_width,
         case.size.height,
@@ -228,19 +224,13 @@ fn reflow_layout(
         .expect("benchmark widths have an inline content column");
     let mut live = view::normalize_live_with_registry(
         screen,
-        compiler.skin(),
         compiler.theme(),
         content_width,
         size.height,
         registry,
     );
-    let (mut history, emission, _) = view::render_history_tail(
-        screen,
-        content_width,
-        compiler.skin(),
-        compiler.theme(),
-        Some(10_000),
-    );
+    let (mut history, emission, _) =
+        view::render_history_tail(screen, content_width, compiler.theme(), Some(10_000));
     history.append(&mut live.lines);
     live.lines = history;
     (live, emission)
@@ -258,7 +248,6 @@ fn resize_preview(
         screen,
         content_width,
         size.height,
-        compiler.skin(),
         compiler.theme(),
         registry,
     );
@@ -280,7 +269,7 @@ fn resize_sizes(final_size: Size) -> [Size; 3] {
 }
 
 fn new_resize_cycle(mut case: RenderCase) -> usize {
-    let compiler = FrameCompiler::new(MadSkin::default(), Theme::dark());
+    let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = NewDriver::with_viewport(
         VirtualTerminal::new(case.size.width, case.size.height),
         case.size,
@@ -338,7 +327,7 @@ fn tall_answer(turn: usize) -> String {
 /// `NewDriver::render`), with no test-only helpers. Returns the same
 /// scrollback + visible row count shape as the other end-to-end workloads.
 fn new_large_cement_append_cycle(mut case: RenderCase) -> usize {
-    let compiler = FrameCompiler::new(MadSkin::default(), Theme::dark());
+    let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = NewDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
     let content_width = crate::ui::geometry::inline_content_width(case.size.width)
         .expect("benchmark widths have an inline content column");
@@ -351,7 +340,6 @@ fn new_large_cement_append_cycle(mut case: RenderCase) -> usize {
             }
             let layout = view::normalize_with_registry(
                 &mut case.screen,
-                compiler.skin(),
                 compiler.theme(),
                 content_width,
                 case.size.height,

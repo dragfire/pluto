@@ -23,7 +23,6 @@ use crate::ui::command::CommandRegistry;
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model::Screen;
 use crate::ui::render::{Attributes, Region, RenderLine, Span};
-use termimad::MadSkin;
 
 /// Everything a view needs to lay out its region: read-only `Screen` access
 /// plus the shared line accumulator. Views mutate `lines` only — never
@@ -32,7 +31,6 @@ pub struct ViewContext<'a> {
     pub screen: &'a Screen,
     pub registry: &'a CommandRegistry,
     pub width: u16,
-    pub skin: &'a MadSkin,
     pub theme: &'a Theme,
     /// Output accumulator, appended to in region order.
     pub lines: Vec<RenderLine>,
@@ -51,14 +49,12 @@ impl<'a> ViewContext<'a> {
         screen: &'a Screen,
         registry: &'a CommandRegistry,
         width: u16,
-        skin: &'a MadSkin,
         theme: &'a Theme,
     ) -> Self {
         Self {
             screen,
             registry,
             width,
-            skin,
             theme,
             lines: Vec::new(),
             input_prefix_width: 0,

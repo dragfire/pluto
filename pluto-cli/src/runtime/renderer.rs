@@ -1,7 +1,6 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use termimad::MadSkin;
 
 use crate::theme::Theme;
 use crate::ui::backend::CrosstermBackend;
@@ -116,7 +115,7 @@ impl ActiveRenderer {
     ) -> Self {
         let size = Size::new(width, height);
         Self {
-            compiler: FrameCompiler::new(MadSkin::default(), theme),
+            compiler: FrameCompiler::new(theme),
             driver: NewDriver::with_viewport(
                 CrosstermBackend::new(),
                 size,
@@ -204,7 +203,6 @@ impl ActiveRenderer {
 
         if intent == RenderIntent::ResizeReflow {
             let (layout, emission, _) = state.reflow_frame(
-                self.compiler.skin(),
                 self.compiler.theme(),
                 width,
                 height,
@@ -220,10 +218,10 @@ impl ActiveRenderer {
 
         let normalized = match intent {
             RenderIntent::ResizePreview => {
-                state.preview_frame(self.compiler.skin(), self.compiler.theme(), width, height)
+                state.preview_frame(self.compiler.theme(), width, height)
             }
             RenderIntent::Update | RenderIntent::ResizeReflow => {
-                state.render_frame(self.compiler.skin(), self.compiler.theme(), width, height)
+                state.render_frame(self.compiler.theme(), width, height)
             }
         };
         let frame = self

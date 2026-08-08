@@ -123,3 +123,11 @@ pub(crate) fn split_at_width(text: &str, width: usize) -> (String, String) {
 
 /// Strip ANSI SGR/CSI sequences from `text`, leaving plain display text.
 pub use crate::ui::render::strip_ansi;
+
+/// Plain text of one rendered row: span text concatenated, ANSI stripped. A row
+/// is a run of styled spans, so assertions about *what* a row says go through
+/// here rather than reaching into span zero.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn row_text(row: &[Span]) -> String {
+    row.iter().map(|span| strip_ansi(span.text())).collect()
+}

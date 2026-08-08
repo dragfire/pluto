@@ -914,7 +914,7 @@ impl Screen {
     ///
     /// Markdown is the case that matters. Cement is appended to terminal
     /// scrollback and never revised, so cementing a prefix that ends mid-table,
-    /// mid-fence, or mid-word leaves two halves that termimad renders as
+    /// mid-fence, or mid-word leaves two halves the renderer treats as
     /// separate documents: the table grows a second header, a numbered list
     /// restarts, an unclosed fence swallows what follows. Splitting only at a
     /// paragraph boundary keeps each cemented piece a valid document.
@@ -1040,8 +1040,9 @@ mod tests {
     /// Cement is appended to scrollback and never revised, so the overflow
     /// transition may only cut streamed markdown where both halves still render
     /// as they did. Regression: cutting at the byte the stream happened to
-    /// reach severed words mid-token and split tables and lists, which termimad
-    /// then re-rendered with duplicated headers and restarted numbering.
+    /// reach severed words mid-token and split tables and lists, which the
+    /// markdown renderer then re-rendered with duplicated headers and restarted
+    /// numbering.
     #[test]
     fn markdown_only_cements_at_a_paragraph_boundary() {
         // The cut lands where the following content begins, so each side is a

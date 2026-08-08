@@ -332,10 +332,7 @@ mod encoder_tests {
     fn inline_frame_never_sets_vt100_soft_wrap_or_enters_alternate_screen() {
         let width = 20;
         let height = 12;
-        let compiler = crate::ui::frame::FrameCompiler::new(
-            termimad::MadSkin::default(),
-            crate::theme::Theme::dark(),
-        );
+        let compiler = crate::ui::frame::FrameCompiler::new(crate::theme::Theme::dark());
         let mut screen = crate::ui::model::Screen::new();
         screen.input = "wide live input".to_string();
         let frame = compiler.compile(&screen, crate::ui::geometry::Size::new(width, height));

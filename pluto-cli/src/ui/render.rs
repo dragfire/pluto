@@ -2,23 +2,21 @@
 //!
 //! Widgets produce `RenderLine`s of `Span`s whose styling is **semantic**: a
 //! `Styled` span carries an explicit `Style` that the encoder turns into SGR
-//! bytes. The one exception is `RawAnsi`, an *explicitly opaque* span that
-//! intentionally carries pre-styled ANSI bytes (markdown rendered by termimad)
-//! and passes them through verbatim — a documented compromise, not the normal
-//! path. Display width is always computed from the visible text BEFORE any ANSI
-//! encoding, so styling can never corrupt geometry. A backend encodes these
-//! lines into terminal bytes; tests inspect text and style independently
-//! without an ANSI stripper.
+//! bytes. Markdown included — it is parsed into styled spans by `ui::markdown`,
+//! not handed over as pre-styled bytes. `RawAnsi` remains for fragments that
+//! genuinely arrive pre-styled (tool output that already carries escapes) and
+//! passes them through verbatim. Display width is always computed from the
+//! visible text BEFORE any ANSI encoding, so styling can never corrupt
+//! geometry. A backend encodes these lines into terminal bytes; tests inspect
+//! text and style independently without an ANSI stripper.
 //!
 //! A `Span` is one of:
 //!
 //! - `Plain` — unstyled text, written verbatim.
 //! - `Styled` — text plus an explicit `Style`; the encoder generates the SGR.
-//! - `RawAnsi` — an opaque fragment of already-styled bytes (markdown rendered
-//!   by termimad), passed through verbatim. It still reports display width from
-//!   its visible text, never its escape bytes. This is an explicit, documented
-//!   limitation: the model is structurally unified, but markdown styling is not
-//!   yet semantically decomposed into `Style`/`Span`.
+//! - `RawAnsi` — an opaque fragment of already-styled bytes, passed through
+//!   verbatim. It still reports display width from its visible text, never its
+//!   escape bytes.
 
 use crossterm::style::Color;
 
@@ -39,12 +37,20 @@ pub struct Attributes {
     pub reverse: bool,
     pub bold: bool,
     pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
 }
 
 impl Attributes {
     /// Whether any attribute is set.
     pub fn is_empty(self) -> bool {
-        !self.reverse && !self.bold && !self.dim
+        !self.reverse
+            && !self.bold
+            && !self.dim
+            && !self.italic
+            && !self.underline
+            && !self.strikethrough
     }
 }
 
@@ -63,8 +69,8 @@ pub enum Span {
     Plain(String),
     /// Text with an explicit style; the encoder generates the SGR.
     Styled { text: String, style: Style },
-    /// Opaque pre-styled ANSI bytes (markdown), written verbatim. Display width
-    /// is computed from the visible text, not the escape bytes.
+    /// Opaque pre-styled ANSI bytes, written verbatim. Display width is
+    /// computed from the visible text, not the escape bytes.
     RawAnsi(String),
 }
 
@@ -246,7 +252,7 @@ fn sgr_color(color: Color) -> String {
 }
 
 /// SGR attribute params for the line/span attributes (crossterm `Attribute`
-/// codes: reverse 7, bold 1, dim 2).
+/// codes: bold 1, dim 2, italic 3, underline 4, reverse 7, strikethrough 9).
 fn attribute_params(attributes: Attributes) -> Vec<String> {
     let mut params = Vec::new();
     if attributes.reverse {
@@ -257,6 +263,15 @@ fn attribute_params(attributes: Attributes) -> Vec<String> {
     }
     if attributes.dim {
         params.push("2".to_string());
+    }
+    if attributes.italic {
+        params.push("3".to_string());
+    }
+    if attributes.underline {
+        params.push("4".to_string());
+    }
+    if attributes.strikethrough {
+        params.push("9".to_string());
     }
     params
 }

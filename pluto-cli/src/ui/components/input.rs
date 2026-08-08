@@ -285,7 +285,6 @@ mod tests {
     use crate::ui::state::UiState;
     use crate::ui::view::Region;
     use std::sync::Arc;
-    use termimad::MadSkin;
 
     #[test]
     fn selected_no_argument_commands_precede_raw_parse() {
@@ -357,14 +356,8 @@ mod tests {
         screen.set_command_error(crate::ui::command::CommandParseError::UnknownCommand(
             "unknown".into(),
         ));
-        let frame = crate::ui::view::layout_with_registry(
-            &screen,
-            80,
-            24,
-            &MadSkin::default(),
-            &Theme::dark(),
-            &registry,
-        );
+        let frame =
+            crate::ui::view::layout_with_registry(&screen, 80, 24, &Theme::dark(), &registry);
         let palette = frame
             .lines
             .iter()

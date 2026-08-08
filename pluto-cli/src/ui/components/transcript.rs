@@ -1,11 +1,10 @@
 //! Transcript region: the committed scrollback plus the live tail. Stateless
 //! view over `Screen::cemented` / `Screen::live`; no behavior.
 
-use termimad::MadSkin;
-
 use crate::theme::Theme;
 use crate::ui::components::text::{styled, themed_wrapped, trim_trailing_blank_rows, wrap_text};
 use crate::ui::components::{View, ViewContext};
+use crate::ui::markdown::{self, Row};
 use crate::ui::model::{CementedItem, LiveContent, Screen, UiLayout};
 use crate::ui::render::Span;
 use crate::ui::toolview::{self, tool_view};
@@ -55,7 +54,6 @@ impl View for TranscriptView {
                 item,
                 ctx.width,
                 ctx.screen.tick,
-                ctx.skin,
                 ctx.theme,
                 ctx.screen.layout,
                 truncated_ordinal,
@@ -66,8 +64,8 @@ impl View for TranscriptView {
             if let Some(cement_id) = preceding_block_id {
                 ctx.push_plain(Region::Cement, "", Some(cement_id));
             }
-            for span in spans {
-                ctx.push(Region::Cement, vec![span], Some(item.id));
+            for row in spans {
+                ctx.push(Region::Cement, row, Some(item.id));
             }
             preceding_block_id = Some(item.id);
         }
@@ -94,7 +92,6 @@ impl TranscriptView {
             &ctx.screen.live,
             ctx.width,
             ctx.screen.tick,
-            ctx.skin,
             ctx.theme,
             ctx.screen.layout,
         ));
@@ -106,8 +103,8 @@ impl TranscriptView {
             }
             ctx.cement_live_separator = true;
         }
-        for span in live_spans {
-            ctx.push(Region::Live, vec![span], None);
+        for row in live_spans {
+            ctx.push(Region::Live, row, None);
         }
     }
 }
@@ -115,16 +112,16 @@ impl TranscriptView {
 /// One `◌` row per in-flight tool call, in dispatch order. Concurrent calls
 /// each get their own row, so a batch of reads reads as a batch rather than as
 /// whichever one happened to be dispatched last.
-pub(crate) fn render_running(screen: &Screen, width: u16, theme: &Theme) -> Vec<Span> {
+pub(crate) fn render_running(screen: &Screen, width: u16, theme: &Theme) -> Vec<Row> {
     screen
         .running
         .iter()
         .flat_map(|tool| {
-            themed_wrapped(
+            rows(themed_wrapped(
                 &format!("◌ {}", toolview::call_label(&tool.name, &tool.args)),
                 width,
                 theme.tool_call,
-            )
+            ))
         })
         .collect()
 }
@@ -133,11 +130,10 @@ pub(crate) fn render_cemented_item(
     item: &CementedItem,
     width: u16,
     tick: usize,
-    skin: &MadSkin,
     theme: &Theme,
     layout: UiLayout,
     truncated_ordinal: Option<usize>,
-) -> Vec<Span> {
+) -> Vec<Row> {
     match &item.content {
         LiveContent::ToolComplete { output, .. } => {
             render_tool(item, output, width, theme, layout, truncated_ordinal)
@@ -151,7 +147,7 @@ pub(crate) fn render_cemented_item(
         LiveContent::Reasoning(text) if layout.shows_reasoning() => {
             render_reasoning(text, width, theme, None, true)
         }
-        _ => render_item(&item.content, width, tick, skin, theme, layout),
+        _ => render_item(&item.content, width, tick, theme, layout),
     }
 }
 
@@ -176,7 +172,7 @@ pub(crate) fn render_tool(
     theme: &Theme,
     layout: UiLayout,
     truncated_ordinal: Option<usize>,
-) -> Vec<Span> {
+) -> Vec<Row> {
     let (name, args, status) = match &item.content {
         LiveContent::ToolComplete {
             name, args, status, ..
@@ -213,9 +209,9 @@ pub(crate) fn render_tool(
         let hidden = view.lines.len() - view.budget;
         let hint = format!("  … +{hidden} lines · ctrl+o to expand");
         lines.extend(themed_wrapped(&hint, width, theme.muted));
-        return lines;
+        return rows(lines);
     }
-    trim_trailing_blank_rows(lines)
+    rows(trim_trailing_blank_rows(lines))
 }
 
 /// Render a `ToolExpanded` cemented item: header `↳ {summary} — full output` in
@@ -230,7 +226,7 @@ fn render_expanded_tool(
     output: &str,
     width: u16,
     theme: &Theme,
-) -> Vec<Span> {
+) -> Vec<Row> {
     let view = tool_view(name, args, output);
     let mut lines = themed_wrapped(
         &format!("↳ {} — full output", view.headline),
@@ -238,7 +234,7 @@ fn render_expanded_tool(
         theme.tool_call,
     );
     lines.extend(view.spans(view.lines.len(), body_width(width), theme));
-    trim_trailing_blank_rows(lines)
+    rows(trim_trailing_blank_rows(lines))
 }
 
 /// Render reasoning as a fixed-height window over the wrapped text: at most
@@ -258,14 +254,14 @@ fn render_reasoning(
     theme: &Theme,
     tick: Option<usize>,
     hint: bool,
-) -> Vec<Span> {
-    let rows = reasoning_rows(text, body_width(width));
-    let hidden = rows.len().saturating_sub(REASONING_ROWS);
+) -> Vec<Row> {
+    let wrapped = reasoning_rows(text, body_width(width));
+    let hidden = wrapped.len().saturating_sub(REASONING_ROWS);
     let marker = match tick {
         Some(tick) => REASONING_FRAMES[(tick / REASONING_FRAME_TICKS) % REASONING_FRAMES.len()],
         None => REASONING_FRAMES[0],
     };
-    let mut spans: Vec<Span> = rows[hidden..]
+    let mut spans: Vec<Span> = wrapped[hidden..]
         .iter()
         .enumerate()
         .map(|(index, row)| {
@@ -284,19 +280,19 @@ fn render_reasoning(
             theme.muted,
         ));
     }
-    spans
+    rows(spans)
 }
 
 /// Render a reasoning block the user asked to see in full: the whole thought
 /// from its beginning, under a header that ties it back to the window above.
-fn render_expanded_reasoning(text: &str, width: u16, theme: &Theme) -> Vec<Span> {
+fn render_expanded_reasoning(text: &str, width: u16, theme: &Theme) -> Vec<Row> {
     let mut spans = themed_wrapped("↳ thinking — full text", width, theme.muted);
     spans.extend(
         reasoning_rows(text, body_width(width))
             .iter()
             .map(|row| styled(&format!("  {row}"), theme.reasoning)),
     );
-    spans
+    rows(spans)
 }
 
 /// Reasoning text wrapped to `width`, with trailing blank rows dropped —
@@ -319,6 +315,12 @@ pub(crate) fn reasoning_may_clip(text: &str) -> bool {
     reasoning_rows(text, body_width(MIN_TRANSCRIPT_WIDTH)).len() > REASONING_ROWS
 }
 
+/// Lift single-span lines into rows. Most transcript content is one styled run
+/// per line; only markdown mixes styles within a row.
+fn rows(spans: Vec<Span>) -> Vec<Row> {
+    spans.into_iter().map(|span| vec![span]).collect()
+}
+
 /// Columns available to a tool body, which is indented two columns.
 fn body_width(width: u16) -> u16 {
     width.saturating_sub(2).max(1)
@@ -329,27 +331,19 @@ pub(crate) fn render_item(
     item: &LiveContent,
     width: u16,
     tick: usize,
-    skin: &MadSkin,
     theme: &Theme,
     layout: UiLayout,
-) -> Vec<Span> {
+) -> Vec<Row> {
     match item {
         LiveContent::Empty => Vec::new(),
-        LiveContent::Spinner { label } => themed_wrapped(
+        LiveContent::Spinner { label } => rows(themed_wrapped(
             &format!("{} {}…", SPINNER_FRAMES[tick % SPINNER_FRAMES.len()], label),
             width,
             theme.assistant,
-        ),
-        LiveContent::Markdown(markdown) => {
-            if markdown.is_empty() {
-                return Vec::new();
-            }
-            // termimad output is an opaque, already-styled ANSI fragment —
-            // carry it as verbatim `RawAnsi` lines. Styling is intentionally
-            // not decomposed into `Style`/`Span` yet (see `render::Span`).
-            let rendered = skin.text(markdown, Some(width as usize)).to_string();
-            trim_trailing_blank_rows(rendered.split('\n').map(Span::raw_ansi).collect::<Vec<_>>())
-        }
+        )),
+        // Markdown arrives as semantic rows of styled spans, themed and wrapped
+        // in one pass (`ui::markdown`) — not as opaque pre-styled ANSI.
+        LiveContent::Markdown(source) => markdown::render(source, width, theme),
         LiveContent::Reasoning(text) if !layout.shows_reasoning() => Vec::new(),
         LiveContent::Reasoning(text) => render_reasoning(text, width, theme, Some(tick), false),
         // Expanded on request, so it renders in both layouts — same override
@@ -359,7 +353,9 @@ pub(crate) fn render_item(
         LiveContent::ToolExpanded { .. } => {
             unreachable!("expanded tools render via render_expanded_tool")
         }
-        LiveContent::Error(message) => themed_wrapped(&format!("✗ {message}"), width, theme.error),
-        LiveContent::Echo(text) => themed_wrapped(&format!("› {text}"), width, theme.user),
+        LiveContent::Error(message) => {
+            rows(themed_wrapped(&format!("✗ {message}"), width, theme.error))
+        }
+        LiveContent::Echo(text) => rows(themed_wrapped(&format!("› {text}"), width, theme.user)),
     }
 }

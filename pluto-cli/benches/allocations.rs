@@ -55,7 +55,7 @@ fn measure_palette_filtering() {
     let mut state = UiState::new(registry);
     for key in ['/', 't', 'h', 'e', 'm', 'e', ' ', 'd'].map(Key::Char) {
         let _ = state.reduce(UiEvent::Key(key));
-        let frame = state.render_frame(&termimad::MadSkin::default(), &Theme::dark(), 120, 40);
+        let frame = state.render_frame(&Theme::dark(), 120, 40);
         std::hint::black_box(frame);
     }
     let stats = HeapStats::get();

@@ -24,8 +24,6 @@
 //! `EmissionState`, and the planner can later be swapped for an alternate-screen
 //! policy without touching the compiler.
 
-use termimad::MadSkin;
-
 use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
 use crate::ui::geometry::Size;
@@ -35,22 +33,16 @@ use crate::ui::view;
 
 /// Turns a `Screen` + terminal `Size` into a complete, structured `RenderFrame`.
 ///
-/// Rendering configuration (`MadSkin` for markdown, `Theme` for colors) is an
-/// explicit owned dependency, never implicit/global, which keeps output
-/// deterministic and testable.
+/// Rendering configuration (`Theme` for colors) is an explicit owned
+/// dependency, never implicit/global, which keeps output deterministic and
+/// testable.
 pub struct FrameCompiler {
-    skin: MadSkin,
     theme: Theme,
 }
 
 impl FrameCompiler {
-    pub fn new(skin: MadSkin, theme: Theme) -> Self {
-        Self { skin, theme }
-    }
-
-    /// Markdown styling context used by the shared normalization/layout step.
-    pub fn skin(&self) -> &MadSkin {
-        &self.skin
+    pub fn new(theme: Theme) -> Self {
+        Self { theme }
     }
 
     /// Current theme used by the shared normalization/layout step.
@@ -58,8 +50,7 @@ impl FrameCompiler {
         &self.theme
     }
 
-    /// Swap the runtime theme (e.g. `UiEffect::SetTheme`) without rebuilding the
-    /// markdown skin. Returns the old theme for callers that track it.
+    /// Swap the runtime theme (e.g. `UiEffect::SetTheme`).
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
     }
@@ -89,14 +80,8 @@ impl FrameCompiler {
                 ..RenderFrame::default()
             };
         };
-        let frame = view::layout_with_registry(
-            screen,
-            content_width,
-            size.height,
-            &self.skin,
-            &self.theme,
-            registry,
-        );
+        let frame =
+            view::layout_with_registry(screen, content_width, size.height, &self.theme, registry);
         self.compile_layout(frame, size)
     }
 
@@ -196,7 +181,6 @@ pub fn complete_emission_for_lines(lines: &[RenderLine]) -> EmissionState {
 #[cfg(test)]
 mod tests {
     use super::{EmissionState, FrameCompiler, plan_scrollback};
-    use termimad::MadSkin;
 
     use crate::theme::Theme;
     use crate::ui::geometry::Size;
@@ -204,7 +188,7 @@ mod tests {
     use crate::ui::render::Region;
 
     fn compiler() -> FrameCompiler {
-        FrameCompiler::new(MadSkin::default(), Theme::dark())
+        FrameCompiler::new(Theme::dark())
     }
 
     /// A screen with two cemented items and some typed input.
