@@ -22,32 +22,39 @@ impl View for InputView {
         let (input_lines, prefix_width) =
             render_input_box(&ctx.screen.input, ctx.width, ctx.theme, layout);
         let input_len = input_lines.len();
-        for (index, span) in input_lines.into_iter().enumerate() {
+        for (index, row) in input_lines.into_iter().enumerate() {
             let boxed = layout.shows_input_chrome();
             let region = if boxed && (index == 0 || index == input_len - 1) {
                 Region::InputChrome
             } else {
                 Region::InputContent
             };
-            ctx.push(region, vec![span], None);
+            ctx.push(region, row, None);
         }
         ctx.input_prefix_width = prefix_width;
     }
 }
 
+/// Lay out the composer: its rows, and the display width of the prefix before
+/// the typed text (the caret anchor).
+///
+/// The box is chrome and takes `theme.muted`; only what the user typed carries
+/// `theme.user`. Border and content are separate spans on the same row, which
+/// is what lets the two colors coexist without splitting the row into
+/// separately-positioned pieces.
 fn render_input_box(
     input: &str,
     width: u16,
     theme: &Theme,
     layout: UiLayout,
-) -> (Vec<Span>, usize) {
+) -> (Vec<Vec<Span>>, usize) {
     let prompt = format!("› {input}");
     if !layout.shows_input_chrome() {
         let prefix_width = UnicodeWidthStr::width("› ");
         return (
             wrap_text(&prompt, width)
                 .into_iter()
-                .map(|line| styled(&line, theme.user))
+                .map(|line| vec![styled(&line, theme.user)])
                 .collect(),
             prefix_width,
         );
@@ -56,15 +63,16 @@ fn render_input_box(
     let inner = width.saturating_sub(4);
     let content = wrap_text(&prompt, inner as u16);
     let rule = "─".repeat(inner + 2);
-    let mut lines = vec![styled(&format!("╭{rule}╮"), theme.user)];
+    let mut lines = vec![vec![styled(&format!("╭{rule}╮"), theme.muted)]];
     for line in content {
         let pad = inner.saturating_sub(UnicodeWidthStr::width(line.as_str()));
-        lines.push(styled(
-            &format!("│ {line}{} │", " ".repeat(pad)),
-            theme.user,
-        ));
+        lines.push(vec![
+            styled("│ ", theme.muted),
+            styled(&line, theme.user),
+            styled(&format!("{} │", " ".repeat(pad)), theme.muted),
+        ]);
     }
-    lines.push(styled(&format!("╰{rule}╯"), theme.user));
+    lines.push(vec![styled(&format!("╰{rule}╯"), theme.muted)]);
     (lines, UnicodeWidthStr::width("│ › "))
 }
 

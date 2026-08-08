@@ -2,9 +2,9 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
-[38;2;126;156;216m› summarize[39m
+[38;2;220;215;186m› summarize[39m
 
 [38;2;220;215;186m[1mbold[0m[38;2;220;215;186m and [39m[38;2;230;195;132mcode[39m[38;2;220;215;186m table[39m
 
 [38;2;152;187;108m✓ bash(ls)[39m
-[38;2;126;156;216m› 界cmd[39m
+[38;2;220;215;186m› 界cmd[39m

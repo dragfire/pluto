@@ -224,7 +224,9 @@ mod tests {
             frame
                 .lines
                 .iter()
-                .any(|l| { l.region == Region::InputContent && l.spans[0].text().contains("hi") })
+                // The composer row is several spans now — muted border, typed
+                // text — so the assertion reads the whole row.
+                .any(|l| { l.region == Region::InputContent && l.plain_text().contains("hi") })
         );
     }
 

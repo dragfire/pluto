@@ -82,7 +82,10 @@ impl Theme {
     /// Kanagawa wave (default dark theme).
     pub fn dark() -> Self {
         Self {
-            user: rgb(0x7E9CD8),        // crystal blue
+            // The person's own words read as ordinary text, in the same ink as
+            // the reply: the `›` marker already says who is speaking, and a
+            // second color spent on that is a color not available for meaning.
+            user: rgb(0xDCD7BA),        // fuji white
             assistant: rgb(0xDCD7BA),   // fuji white
             reasoning: rgb(0x957FB8),   // spring violet
             tool_call: rgb(0xE6C384),   // ronin yellow
@@ -96,7 +99,7 @@ impl Theme {
     /// Kanagawa lotus (light theme).
     pub fn light() -> Self {
         Self {
-            user: rgb(0x4D699B),        // lotus blue
+            user: rgb(0x545464),        // lotus ink
             assistant: rgb(0x545464),   // lotus ink
             reasoning: rgb(0x624C83),   // lotus violet
             tool_call: rgb(0xCC6D00),   // lotus orange
