@@ -252,8 +252,9 @@ pub(crate) fn render_cemented_item(
 /// Only the status marker carries the status color. The headline used to be one
 /// full-width green run, which made every successful call shout as loudly as the
 /// one failure among them and left nothing to distinguish the file that was read
-/// from the fact that it was read. Now the verb and the directory recede and the
-/// basename is lit, so a column of calls reads down its targets.
+/// from the fact that it was read. Now the verb takes the tool accent in its own
+/// column, the directory recedes, and the basename is lit — so a column of calls
+/// reads its actions down the left edge and its targets down the basename.
 ///
 /// `truncated_ordinal` is the 1-based ordinal of this tool among all truncated
 /// tools in the frame, computed in `TranscriptView` where the whole cemented
@@ -286,12 +287,19 @@ pub(crate) fn render_tool(
     // worth reading, but the name still belongs in the column or the targets
     // of a mixed turn stop lining up under one another. A mutation is the one
     // exemption: its headline is a unit (see `toolview::is_mutation`).
-    let label =
-        toolview::call_verb(name).or_else(|| (!toolview::is_mutation(name)).then_some(name));
+    let verb = toolview::call_verb(name);
+    let label = verb.or_else(|| (!toolview::is_mutation(name)).then_some(name));
     match label {
         Some(label) => {
             let target = toolview::call_target(name, args);
-            headline.push(styled(&pad(label, VERB_COLUMN), theme.muted));
+            // A real verb (`Read`, `Listed`) pops in the tool accent; a bare
+            // name (`bash`) stays muted, its command being the thing worth
+            // reading in that row.
+            if verb.is_some() {
+                headline.push(styled_bold(&pad(label, VERB_COLUMN), theme.tool_call));
+            } else {
+                headline.push(styled(&pad(label, VERB_COLUMN), theme.muted));
+            }
             headline.push(styled(&target.directory, theme.muted));
             headline.push(styled_bold(&target.name, theme.assistant));
             headline.push(styled(&target.scope, theme.muted));
@@ -334,6 +342,28 @@ fn pad(text: &str, columns: usize) -> String {
         "{text}{}",
         " ".repeat(columns.saturating_sub(width).max(TARGET_GAP))
     )
+}
+
+/// Render a group headline (`Read 4 files`) as spans: the verb in the tool
+/// accent, the count in `muted`, padded collectively to `columns` so the
+/// targets line up under an individual call's verb. Padding is applied to the
+/// unit as a whole with `pad`'s invariant (a headline wider than the column
+/// still leaves [`TARGET_GAP`]), never between the parts, so the split never
+/// shifts the targets.
+fn group_headline_spans(headline: &str, columns: usize, theme: &Theme) -> Vec<Span> {
+    let Some((verb, rest)) = headline.split_once(' ') else {
+        return vec![styled(&pad(headline, columns), theme.muted)];
+    };
+    let rest = format!(" {rest}");
+    let width = (str_width(verb) + str_width(&rest)) as usize;
+    vec![
+        styled_bold(verb, theme.tool_call),
+        styled(&rest, theme.muted),
+        styled(
+            &" ".repeat(columns.saturating_sub(width).max(TARGET_GAP)),
+            theme.muted,
+        ),
+    ]
 }
 
 /// Right-align `ordinal` at the far edge of a one-row headline.
@@ -407,11 +437,9 @@ fn render_group(
 ) -> Vec<Row> {
     let headline = toolview::group_headline(name, members.len(), false);
     let targets = toolview::group_targets(name, members.iter().map(|m| m.args.as_str()));
-    let mut summary = vec![
-        styled("✓ ", theme.tool_result),
-        styled(&pad(&headline, VERB_COLUMN), theme.muted),
-        styled_bold(&targets, theme.assistant),
-    ];
+    let mut summary = vec![styled("✓ ", theme.tool_result)];
+    summary.extend(group_headline_spans(&headline, VERB_COLUMN, theme));
+    summary.push(styled_bold(&targets, theme.assistant));
     if let Some(ordinal) = truncated_ordinal {
         push_ordinal(&mut summary, ordinal, width, theme);
     }
@@ -579,5 +607,34 @@ pub(crate) fn render_item(
         // nothing rather than as assistant content that faded out.
         LiveContent::Notice(message) => rows(themed_wrapped(message, width, theme.muted)),
         LiveContent::Echo(text) => rows(themed_wrapped(&format!("› {text}"), width, theme.user)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{group_headline_spans, pad};
+    use crate::theme::Theme;
+
+    /// The verb gets its own accent but keeps the count and the trailing pad on
+    /// the same width budget `pad` reserves, so a split never shifts the targets
+    /// the column introduces.
+    #[test]
+    fn group_headline_splits_verb_from_count_and_preserves_padding() {
+        let theme = Theme::dark();
+
+        // The concatenated text is byte-identical to `pad` of the whole
+        // headline — the split only re-inks the parts, it never re-pads them.
+        let spans = group_headline_spans("Read 4 files", 10, &theme);
+        let concat: String = spans.iter().map(|s| s.text()).collect();
+        assert_eq!(concat, pad("Read 4 files", 10));
+        assert_eq!(concat, "Read 4 files  ");
+        // Verb is accent, count and pad recede.
+        assert_eq!(spans[0].text(), "Read");
+
+        // A headline whose count/reste keeps it under the column pads up to it.
+        let spans = group_headline_spans("Read 1 file", 10, &theme);
+        let concat: String = spans.iter().map(|s| s.text()).collect();
+        assert_eq!(concat, pad("Read 1 file", 10));
+        assert_eq!(concat, "Read 1 file  ");
     }
 }

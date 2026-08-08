@@ -169,7 +169,7 @@ replaying a capped canonical suffix.
   │   ╭──────────────────────────────────────────╮ │
   │   │ › /theme d▊                              │ │  ── Region::InputChrome YES
   │   ╰──────────────────────────────────────────╯ │      Region::InputContent
-  │   [build] transcript  ctx 0/200000  in 0  out 0│  ── Region::Status       YES
+  │   [build] transcript  ctx 0/200k  in 0  out 0│  ── Region::Status       YES
   └────────────────────────────────────────────────┘
 ```
 

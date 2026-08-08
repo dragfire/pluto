@@ -28,5 +28,5 @@ expression: "text.join(\"\\n\")"
 │ ›                │
 ╰──────────────────╯
 [build] transcript  
-ctx 0/200000  in 0  
+ctx 0/200k  in 0  
 out 0

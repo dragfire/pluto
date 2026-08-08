@@ -562,8 +562,49 @@ mod tests {
         let status = lines_in(&frame, Region::Status).join(" ");
         assert!(status.contains("[build]"), "status: {status}");
         assert!(status.contains("transcript"), "status: {status}");
-        assert!(status.contains("ctx 100/200000"), "status: {status}");
+        assert!(status.contains("ctx 100/200k"), "status: {status}");
         assert!(status.contains("out 42"), "status: {status}");
+    }
+
+    /// Each status segment carries its own theme ink rather than the whole
+    /// line in a single color: `[mode]` in `status`, the metrics in their
+    /// accent slots, structural labels and the limit in `muted`.
+    #[test]
+    fn status_line_uses_per_segment_palette() {
+        let mut screen = Screen::new();
+        screen.context_tokens = 100;
+        screen.input_tokens = 42;
+        screen.output_tokens = 7;
+        screen.input = "x".to_string();
+        let theme = Theme::dark();
+        let frame = layout(&screen, 80, 20, &theme);
+
+        let mut colored: Vec<(String, Color)> = Vec::new();
+        for line in frame.lines.iter().filter(|l| l.region == Region::Status) {
+            for span in &line.spans {
+                if let Span::Styled { text, style } = span {
+                    colored.push((text.clone(), style.foreground.unwrap_or(Color::Reset)));
+                }
+            }
+        }
+        let fg_of = |needle: &str| {
+            colored
+                .iter()
+                .find(|(t, _)| t.as_str() == needle)
+                .map(|(_, c)| *c)
+        };
+
+        // Operating mode and the context metric draw accent ink.
+        assert_eq!(fg_of("[build]"), Some(theme.status));
+        assert_eq!(fg_of("100"), Some(theme.tool_call));
+        assert_eq!(fg_of("42"), Some(theme.tool_result));
+        assert_eq!(fg_of("7"), Some(theme.reasoning));
+        // Structural labels and the context ceiling stay quiet.
+        assert_eq!(fg_of(" transcript"), Some(theme.muted));
+        assert_eq!(fg_of("  ctx "), Some(theme.muted));
+        assert_eq!(fg_of("/200k"), Some(theme.muted));
+        assert_eq!(fg_of("  in "), Some(theme.muted));
+        assert_eq!(fg_of("  out "), Some(theme.muted));
     }
 
     #[test]
@@ -786,10 +827,11 @@ mod tests {
         )
     }
 
-    /// Only the marker carries the status color, and the path splits: the
-    /// directory recedes, the basename is lit. A full-width green headline made
-    /// every success shout as loudly as the one failure beside it, and drowned
-    /// the one word that told the calls apart.
+    /// The marker carries the status color, the verb takes the tool accent in
+    /// its own column, and the path splits: the directory recedes, the basename
+    /// is lit. A full-width green headline once made every success shout as
+    /// loudly as the one failure beside it, and drowned the verb that told the
+    /// calls apart.
     #[test]
     fn a_completed_call_colors_its_marker_and_lights_only_the_basename() {
         let theme = Theme::dark();
@@ -805,7 +847,7 @@ mod tests {
             inks(&rows[0]),
             vec![
                 ("✓ ".to_string(), Some(theme.tool_result), false),
-                ("Read      ".to_string(), Some(theme.muted), false),
+                ("Read      ".to_string(), Some(theme.tool_call), true),
                 ("pluto-cli/src/ui/".to_string(), Some(theme.muted), false),
                 ("view.rs".to_string(), Some(theme.assistant), true),
             ]
@@ -827,7 +869,7 @@ mod tests {
             None,
         );
         assert_eq!(inks(&rows[0])[0].1, Some(theme.error));
-        assert_eq!(inks(&rows[0])[1].1, Some(theme.muted));
+        assert_eq!(inks(&rows[0])[1].1, Some(theme.tool_call));
 
         // A search has no directory: the pattern is lit whole and only its
         // glob scope is muted.
@@ -842,11 +884,43 @@ mod tests {
             inks(&rows[0]),
             vec![
                 ("✓ ".to_string(), Some(theme.tool_result), false),
-                ("Searched  ".to_string(), Some(theme.muted), false),
+                ("Searched  ".to_string(), Some(theme.tool_call), true),
                 ("component".to_string(), Some(theme.assistant), true),
                 (" in **/*.rs".to_string(), Some(theme.muted), false),
             ]
         );
+    }
+
+    /// Every verb's arg starts at the same column, however long the verb is:
+    /// `Read` and `Searched` both pad to the verb column, so a column of calls
+    /// reads its targets straight down instead of stepping with the verb length.
+    #[test]
+    fn verb_column_puts_short_and_long_verb_args_at_the_same_column() {
+        let theme = Theme::dark();
+        let read = completed(
+            "read_file",
+            r#"{"absolute_path":"a.rs"}"#,
+            "",
+            ToolStatus::Ok,
+        );
+        let searched = completed(
+            "search_files",
+            r#"{"pattern":"x","glob":"**/*.rs"}"#,
+            "",
+            ToolStatus::Ok,
+        );
+        // Column (from the `✓ ` marker) where the arg starts: the verb plus its
+        // padding, which is `VERB_COLUMN` for every verb regardless of length.
+        let arg_col = |text: &str| {
+            let post = text.chars().skip(2);
+            let verb_len = post.clone().take_while(|c| *c != ' ').count();
+            let pad = post.skip(verb_len).take_while(|c| *c == ' ').count();
+            verb_len + pad
+        };
+        let read_rows = render_tool(&read, "", 80, &theme, UiLayout::Transcript, None);
+        let search_rows = render_tool(&searched, "", 80, &theme, UiLayout::Transcript, None);
+        assert_eq!(arg_col(&row_text(&read_rows[0])), 10);
+        assert_eq!(arg_col(&row_text(&search_rows[0])), 10);
     }
 
     /// A tool with no verb keeps its raw `name(args)` headline: for `bash` the
