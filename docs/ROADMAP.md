@@ -11,7 +11,7 @@
 - [x] `WriteFileTool` with `ExecutionContext` sandbox
 - [x] `BashTool` with output truncation and exit code handling
 - [x] `ExecutionContext` with `resolve_sandboxed()` path helper
-- [x] `pluto-cli` REPL with `rustyline` and `termimad` rendering
+- [x] `pluto-cli` TUI built on `crossterm`, with markdown rendered via `pulldown-cmark` into `Span`s/`Style` (superseded the originally planned `rustyline`/`termimad` REPL)
 - [x] `max_iterations` guard in the agent loop
 - [x] Rename project from `octree` to `pluto`
 - [x] Serde derives on all domain types (`AgentState`, `ToolCall`, `Message`, `Role`)

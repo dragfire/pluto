@@ -76,11 +76,13 @@ pub struct RenderLine {
 - `Plain(String)` — unstyled text, written verbatim.
 - `Styled { text, style }` — text plus an explicit `Style` (`foreground`,
   `background`, `attributes`).
-- `RawAnsi(String)` — an opaque already-styled fragment (markdown rendered by
-  `termimad`), passed through verbatim. Its display width is computed from the
-  *visible* text, never the escape bytes. This is a documented limitation:
-  the model is structurally unified, but markdown styling isn't yet decomposed
-  into `Style`/`Span`.
+- `RawAnsi(String)` — an opaque already-styled fragment, passed through
+  verbatim. Its display width is computed from the *visible* text, never the
+  escape bytes. Assistant markdown no longer arrives this way: it is rendered
+  by `ui/markdown.rs`, which walks a `pulldown-cmark` pull parser into rows of
+  `Span`s carrying a semantic `Style`. `RawAnsi` survives for other
+  pre-styled fragments; see `ui/markdown.rs`'s header comment for why
+  markdown moved off of it.
 
 Components (in `components/`) emit spans through a `ViewContext` line
 accumulator: `push` takes spans, `push_plain` takes a plain string, and

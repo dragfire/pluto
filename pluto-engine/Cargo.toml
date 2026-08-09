@@ -11,7 +11,6 @@ dotenvy = "0.15.7"
 eventsource-stream = "0.2.3"
 futures = "0.3.32"
 rand = "0.10.1"
-repomap = { path = "../repomap" }
 reqwest = { version = "0.13.4", features = ["json", "stream"] }
 schemars = "1.2.1"
 serde = { version = "1.0.228", features = ["derive"] }
