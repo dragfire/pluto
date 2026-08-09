@@ -9,9 +9,7 @@ use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 use pluto_engine::agent::{Agent, AgentEvent, AgentSpec, ToolFilter, ToolStatus};
 use pluto_engine::config::{EngineConfig, OpenAiRuntimeConfig};
-use pluto_engine::providers::{
-    LlmProviderRegistry, chat_completions_url, openai::OpenAiCompatibleProvider,
-};
+use pluto_engine::providers::{LlmProviderRegistry, openai_compatible};
 use pluto_engine::registry::Registry;
 use pluto_engine::store::SqliteStore;
 use pluto_engine::tools::{ExecutionContext, ExecutionPolicy};
@@ -176,13 +174,15 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     let mut providers: LlmProviderRegistry = Registry::new();
     providers.register(
         runtime.provider_id.clone(),
-        Arc::new(OpenAiCompatibleProvider::new(
+        // Shares the same normalization + construction the built-in
+        // `ProviderKind`s use. `--base-url` and the `base_url` config key
+        // mean an API root everywhere else, and taking the raw value here
+        // made the identical setting work in the TUI and 404 under `pluto
+        // run` — normalizing through a different call site was how that
+        // drifted the first time.
+        Arc::new(openai_compatible(
             reqwest::Client::new(),
-            // Normalized the same way the TUI normalizes it. `--base-url` and
-            // the `base_url` config key mean an API root everywhere else, and
-            // taking the raw value here made the identical setting work in one
-            // entry point and 404 in the other.
-            chat_completions_url(&runtime.base_url),
+            &runtime.base_url,
             runtime.model.clone(),
             api_key,
             "openai-compatible",
@@ -424,6 +424,7 @@ fn ensure_external_path(workspace: &Path, path: &Path, label: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pluto_engine::providers::chat_completions_url;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

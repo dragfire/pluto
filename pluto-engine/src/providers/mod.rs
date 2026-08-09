@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ModelConfig, ProvidersConfig};
+use crate::config::{ModelConfig, OpenRouterConfig, ProvidersConfig};
 use crate::registry::{Named, Registry};
 use crate::store::Message;
 use std::collections::BTreeMap;
@@ -110,23 +110,153 @@ pub trait LlmProvider: Named + Send + Sync {
 
 pub type LlmProviderRegistry = Registry<dyn LlmProvider>;
 
-/// Environment variables holding provider credentials.
+/// The closed set of built-in, constructible providers.
 ///
-/// Named once and used both to read the key and to hide it, so a provider
-/// cannot start reading a secret without that secret also becoming something
-/// tools are denied.
-const OPENROUTER_KEY_ENV: &str = "OPENROUTER_API_KEY";
-const LMSTUDIO_KEY_ENV: &str = "DUMMY_KEY";
-const OPENCODE_KEY_ENV: &str = "OPENCODE_API_KEY";
+/// Closed deliberately: this is the "which OpenAI-compatible endpoint" axis,
+/// not an open plugin ABI. Adding a new built-in provider means adding one
+/// variant and one arm in each of the `impl` blocks below — the compiler
+/// finds every site through the exhaustive matches, rather than a stringly
+/// typed comparison that can silently miss one.
+///
+/// `google` is deliberately absent: it was removed as a provider, and a
+/// variant here would make it constructible again. Its bare-vs-catalog
+/// handling stays hand-written in [`build_registry`] and [`register_catalog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Openrouter,
+    Opencode,
+    Lmstudio,
+}
 
-/// Default endpoints for the providers that have a fixed public one.
+/// Every constructible built-in provider, in the order the unknown-provider
+/// error lists them.
+const PROVIDER_KINDS: [ProviderKind; 3] = [
+    ProviderKind::Openrouter,
+    ProviderKind::Opencode,
+    ProviderKind::Lmstudio,
+];
+
+/// A provider name that is not one of the closed [`ProviderKind`] variants.
 ///
-/// All three are API roots, normalized by [`chat_completions_url`] at
-/// construction — never the completions URL itself, so there is one form to
-/// reason about and one place that appends the path.
-const OPENCODE_BASE_URL: &str = "https://opencode.ai/zen/v1";
-const LMSTUDIO_BASE_URL: &str = "http://localhost:1234/v1";
-const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+/// The valid-kinds list is generated from [`ProviderKind::as_str`] rather
+/// than hand-typed into the message, so it cannot drift the way the old
+/// hard-coded error text once did — it named `google` after `google` had
+/// already been removed as a provider.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "unknown provider {found:?}; expected one of: {}",
+    ProviderKind::joined_names()
+)]
+pub struct UnknownProviderKind {
+    found: String,
+}
+
+impl ProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderKind::Openrouter => "openrouter",
+            ProviderKind::Opencode => "opencode",
+            ProviderKind::Lmstudio => "lmstudio",
+        }
+    }
+
+    /// The valid provider names, comma-joined, for error messages.
+    fn joined_names() -> String {
+        PROVIDER_KINDS
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Environment variable this provider's credential is read from.
+    ///
+    /// Named once and used both to read the key and to hide it, so a provider
+    /// cannot start reading a secret without that secret also becoming
+    /// something tools are denied.
+    pub(crate) fn credential_env(self) -> &'static str {
+        match self {
+            ProviderKind::Openrouter => "OPENROUTER_API_KEY",
+            ProviderKind::Opencode => "OPENCODE_API_KEY",
+            ProviderKind::Lmstudio => "DUMMY_KEY",
+        }
+    }
+
+    /// Default API root, normalized by [`chat_completions_url`] at
+    /// construction — never the completions URL itself, so there is one form
+    /// to reason about and one place that appends the path.
+    pub(crate) fn default_base_url(self) -> &'static str {
+        match self {
+            ProviderKind::Openrouter => "https://openrouter.ai/api/v1",
+            ProviderKind::Opencode => "https://opencode.ai/zen/v1",
+            ProviderKind::Lmstudio => "http://localhost:1234/v1",
+        }
+    }
+
+    /// Credential to use when [`Self::credential_env`] is unset, if any.
+    ///
+    /// Only `lmstudio` has one: a local server authenticates with anything,
+    /// so a missing `DUMMY_KEY` is not an error the way a missing
+    /// `OPENROUTER_API_KEY` is.
+    fn anonymous_fallback(self) -> Option<&'static str> {
+        match self {
+            ProviderKind::Lmstudio => Some("lm-studio"),
+            ProviderKind::Openrouter | ProviderKind::Opencode => None,
+        }
+    }
+
+    /// Resolve this kind's credential from the environment, applying its
+    /// anonymous fallback when one exists.
+    fn resolve_key(self) -> Result<String> {
+        match (
+            std::env::var(self.credential_env()),
+            self.anonymous_fallback(),
+        ) {
+            (Ok(key), _) => Ok(key),
+            (Err(_), Some(fallback)) => Ok(fallback.to_string()),
+            (Err(_), None) => anyhow::bail!("needs {}", self.credential_env()),
+        }
+    }
+
+    /// Build the provider instance for this kind, given the endpoint override
+    /// and model a config entry (catalog or bare) supplied.
+    ///
+    /// The single factory both the catalog path and the bare-`[providers.x]`
+    /// path call: the two used to construct an `OpenAiCompatibleProvider`
+    /// independently, with credential lookup and endpoint normalization
+    /// duplicated between them, which is exactly the drift this type exists
+    /// to close off.
+    pub(crate) fn build(
+        self,
+        client: &reqwest::Client,
+        base_url: Option<&str>,
+        model: String,
+    ) -> Result<Arc<dyn LlmProvider>> {
+        let key = self.resolve_key()?;
+        let base_url = base_url.unwrap_or_else(|| self.default_base_url());
+        Ok(Arc::new(openai_compatible(
+            client.clone(),
+            base_url,
+            model,
+            key,
+            self.as_str(),
+        )))
+    }
+}
+
+impl TryFrom<&str> for ProviderKind {
+    type Error = UnknownProviderKind;
+
+    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
+        PROVIDER_KINDS
+            .into_iter()
+            .find(|kind| kind.as_str() == value)
+            .ok_or_else(|| UnknownProviderKind {
+                found: value.to_string(),
+            })
+    }
+}
 
 /// The credential variables the configured providers read.
 ///
@@ -134,14 +264,14 @@ const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 /// cannot echo back the key this process authenticates with.
 pub fn credential_environment(config: &ProvidersConfig) -> Vec<String> {
     let configured = [
-        (config.openrouter.is_some(), OPENROUTER_KEY_ENV),
-        (config.lmstudio.is_some(), LMSTUDIO_KEY_ENV),
-        (config.opencode.is_some(), OPENCODE_KEY_ENV),
+        (config.openrouter.is_some(), ProviderKind::Openrouter),
+        (config.lmstudio.is_some(), ProviderKind::Lmstudio),
+        (config.opencode.is_some(), ProviderKind::Opencode),
     ];
     configured
         .into_iter()
         .filter(|(present, _)| *present)
-        .map(|(_, name)| name.to_string())
+        .map(|(_, kind)| kind.credential_env().to_string())
         .collect()
 }
 
@@ -160,6 +290,40 @@ pub fn chat_completions_url(base_url: &str) -> String {
     }
 }
 
+/// Build an OpenAI-compatible provider from an already-resolved base URL,
+/// model, and credential.
+///
+/// The one place that pairs [`chat_completions_url`] normalization with
+/// `OpenAiCompatibleProvider` construction. [`ProviderKind::build`] calls it
+/// for the three built-in kinds; `pluto run`'s `--base-url`/`--api-key-env`
+/// runtime calls it directly, since that endpoint is arbitrary and does not
+/// name one of the closed [`ProviderKind`] variants.
+pub fn openai_compatible(
+    client: reqwest::Client,
+    base_url: &str,
+    model: String,
+    api_key: String,
+    name: &'static str,
+) -> openai::OpenAiCompatibleProvider {
+    openai::OpenAiCompatibleProvider::new(
+        client,
+        chat_completions_url(base_url),
+        model,
+        api_key,
+        name,
+    )
+}
+
+/// The `[providers.<kind>]` section matching a [`ProviderKind`], if the
+/// config has one — the source of a base URL override for the bare path.
+fn endpoint_config(config: &ProvidersConfig, kind: ProviderKind) -> Option<&OpenRouterConfig> {
+    match kind {
+        ProviderKind::Openrouter => config.openrouter.as_ref(),
+        ProviderKind::Opencode => config.opencode.as_ref(),
+        ProviderKind::Lmstudio => config.lmstudio.as_ref(),
+    }
+}
+
 /// Build one provider instance per catalog entry and register it under the
 /// entry's id.
 ///
@@ -167,6 +331,11 @@ pub fn chat_completions_url(base_url: &str) -> String {
 /// serve several models: a provider instance is bound to a single model, so
 /// "three OpenRouter models" is three instances that differ only in the model
 /// they ask for. The id is the name a person writes in `default_model`.
+///
+/// A catalog entry's base URL comes from the matching `[providers.<kind>]`
+/// section if one exists, so an entry naming `provider = "opencode"` reuses a
+/// configured `[providers.opencode]` endpoint override rather than always
+/// falling back to the public default.
 fn register_catalog(
     registry: &mut LlmProviderRegistry,
     client: &reqwest::Client,
@@ -174,72 +343,23 @@ fn register_catalog(
     models: &BTreeMap<String, ModelConfig>,
 ) -> Result<()> {
     for (id, entry) in models {
-        let model = entry.model.clone();
-        let provider: Arc<dyn LlmProvider> = match entry.provider.as_str() {
-            "openrouter" => {
-                let key = std::env::var(OPENROUTER_KEY_ENV)
-                    .with_context(|| format!("model {id:?} needs {OPENROUTER_KEY_ENV}"))?;
-                let base_url = config
-                    .openrouter
-                    .as_ref()
-                    .and_then(|cfg| cfg.base_url.clone());
-                Arc::new(openrouter::new_openrouter(
-                    client.clone(),
-                    model,
-                    key,
-                    base_url,
-                ))
-            }
-            "google" => {
-                anyhow::bail!(
-                    "model {id:?} names provider \"google\", which is not implemented; \
-                     remove it from [models] or point it at a supported provider"
-                );
-            }
-            name @ ("opencode" | "lmstudio") => {
-                let (endpoint, key_env, fallback, default_url) = if name == "opencode" {
-                    (
-                        config.opencode.as_ref(),
-                        OPENCODE_KEY_ENV,
-                        None,
-                        OPENCODE_BASE_URL,
-                    )
-                } else {
-                    (
-                        config.lmstudio.as_ref(),
-                        LMSTUDIO_KEY_ENV,
-                        // A local server authenticates with anything.
-                        Some("lm-studio".to_string()),
-                        LMSTUDIO_BASE_URL,
-                    )
-                };
-                let key = match (std::env::var(key_env), fallback) {
-                    (Ok(key), _) => key,
-                    (Err(_), Some(fallback)) => fallback,
-                    (Err(_), None) => {
-                        anyhow::bail!("model {id:?} needs {key_env}");
-                    }
-                };
-                let base_url = endpoint
-                    .and_then(|cfg| cfg.base_url.clone())
-                    .unwrap_or_else(|| default_url.to_string());
-                Arc::new(openai::OpenAiCompatibleProvider::new(
-                    client.clone(),
-                    chat_completions_url(&base_url),
-                    model,
-                    key,
-                    if name == "opencode" {
-                        "opencode"
-                    } else {
-                        "lmstudio"
-                    },
-                ))
-            }
-            other => anyhow::bail!(
-                "model {id:?} names unknown provider {other:?}; \
-                 expected one of: openrouter, opencode, lmstudio"
-            ),
-        };
+        if entry.provider == "google" {
+            anyhow::bail!(
+                "model {id:?} names provider \"google\", which is not implemented; \
+                 remove it from [models] or point it at a supported provider"
+            );
+        }
+        // `anyhow::Error::to_string()` shows only the outermost context, not
+        // the chain, so the underlying reason (unknown kind / missing
+        // credential) is folded into the message text itself here rather
+        // than attached with `.context()`, which would silently drop it from
+        // anything that calls `.to_string()` instead of formatting with `{:#}`.
+        let kind = ProviderKind::try_from(entry.provider.as_str())
+            .map_err(|err| anyhow::anyhow!("model {id:?} names {err}"))?;
+        let base_url = endpoint_config(config, kind).and_then(|cfg| cfg.base_url.as_deref());
+        let provider = kind
+            .build(client, base_url, entry.model.clone())
+            .map_err(|err| anyhow::anyhow!("model {id:?} {err}"))?;
         registry.register(id.clone(), provider);
     }
     Ok(())
@@ -253,29 +373,17 @@ pub async fn build_registry(
     let client = reqwest::Client::new();
 
     if let Some(oc_cfg) = &config.opencode {
-        let api_key = std::env::var(OPENCODE_KEY_ENV).context("Missing OPENCODE_API_KEY")?;
-        let base_url = oc_cfg
-            .base_url
-            .clone()
-            .unwrap_or_else(|| OPENCODE_BASE_URL.to_string());
-        registry.add(Arc::new(openai::OpenAiCompatibleProvider::new(
-            client.clone(),
-            chat_completions_url(&base_url),
-            oc_cfg.model.clone(),
-            api_key,
-            "opencode",
-        )));
+        let provider = ProviderKind::Opencode
+            .build(&client, oc_cfg.base_url.as_deref(), oc_cfg.model.clone())
+            .context("Missing OPENCODE_API_KEY")?;
+        registry.add(provider);
     }
 
     if let Some(or_cfg) = &config.openrouter {
-        let api_key = std::env::var(OPENROUTER_KEY_ENV).context("Missing OPENROUTER_API_KEY")?;
-        let model = or_cfg.model.clone();
-        registry.add(Arc::new(openrouter::new_openrouter(
-            client.clone(),
-            model,
-            api_key,
-            or_cfg.base_url.clone(),
-        )));
+        let provider = ProviderKind::Openrouter
+            .build(&client, or_cfg.base_url.as_deref(), or_cfg.model.clone())
+            .context("Missing OPENROUTER_API_KEY")?;
+        registry.add(provider);
     }
 
     // `google` parses (`ProvidersConfig::google`) but there is no working
@@ -295,21 +403,14 @@ pub async fn build_registry(
     }
 
     if let Some(lm_cfg) = &config.lmstudio {
-        // Fallback to "lm-studio" if the env var isn't perfectly set
-        let api_key = std::env::var(LMSTUDIO_KEY_ENV).unwrap_or_else(|_| "lm-studio".to_string());
-
-        let base_url = lm_cfg
-            .base_url
-            .clone()
-            .unwrap_or_else(|| LMSTUDIO_BASE_URL.to_string());
-
-        registry.add(Arc::new(openai::OpenAiCompatibleProvider::new(
-            client.clone(),
-            chat_completions_url(&base_url),
+        // `build` never fails for lmstudio: it has an anonymous fallback, so
+        // there is no credential error path to surface here.
+        let provider = ProviderKind::Lmstudio.build(
+            &client,
+            lm_cfg.base_url.as_deref(),
             lm_cfg.model.clone(),
-            api_key,
-            "lmstudio",
-        )));
+        )?;
+        registry.add(provider);
     }
 
     // Registered last so a catalog id always wins over a bare provider name
@@ -322,7 +423,7 @@ pub async fn build_registry(
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
-    use crate::config::{GoogleConfig, OpenRouterConfig};
+    use crate::config::GoogleConfig;
 
     fn catalog(entries: &[(&str, &str, &str)]) -> BTreeMap<String, ModelConfig> {
         entries
@@ -376,7 +477,7 @@ mod catalog_tests {
     fn a_catalog_entry_without_its_credential_names_the_variable() {
         // Only meaningful when the ambient environment has no key; a developer
         // machine with one configured is not a failing test.
-        if std::env::var(OPENCODE_KEY_ENV).is_ok() {
+        if std::env::var(ProviderKind::Opencode.credential_env()).is_ok() {
             return;
         }
         let models = catalog(&[(
@@ -392,7 +493,10 @@ mod catalog_tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains(OPENCODE_KEY_ENV), "{error}");
+        assert!(
+            error.contains(ProviderKind::Opencode.credential_env()),
+            "{error}"
+        );
     }
 
     /// A typo in `provider` names a real endpoint or fails loudly at startup —
@@ -427,6 +531,29 @@ mod catalog_tests {
             chat_completions_url("https://opencode.ai/zen/v1/chat/completions"),
             "https://opencode.ai/zen/v1/chat/completions"
         );
+    }
+
+    /// Every closed `ProviderKind` variant has to survive the round trip
+    /// through its config spelling: `as_str()` is exactly what a person
+    /// writes as `provider = "..."`, and `TryFrom` is what parses it back.
+    #[test]
+    fn every_provider_kind_round_trips_through_its_config_spelling() {
+        for kind in PROVIDER_KINDS {
+            assert_eq!(ProviderKind::try_from(kind.as_str()).unwrap(), kind);
+        }
+    }
+
+    /// An unrecognized provider name has to name the offender and every valid
+    /// kind, generated from `ProviderKind` itself rather than a hand-typed
+    /// list that can drift out from under the enum — which is exactly what
+    /// happened to the old error text after `google` was removed.
+    #[test]
+    fn an_unknown_provider_name_is_rejected_naming_the_offender_and_every_valid_kind() {
+        let error = ProviderKind::try_from("bogus").unwrap_err().to_string();
+        assert!(error.contains("bogus"), "{error}");
+        for kind in PROVIDER_KINDS {
+            assert!(error.contains(kind.as_str()), "{error}: missing {kind:?}");
+        }
     }
 
     /// Regression for the defect this module exists to prevent: `google` was
@@ -569,5 +696,78 @@ mod usable_registry_tests {
                 Err(_) => panic!("provider {name:?} panicked while streaming"),
             }
         }
+    }
+
+    /// The catalog path (`register_catalog`) and the bare path
+    /// (`build_registry`'s `[providers.lmstudio]` handling) both bottom out
+    /// in `ProviderKind::build`. This asserts they actually agree rather than
+    /// being tested in isolation and drifting apart the way the pre-refactor
+    /// duplication did: both a bare `[providers.lmstudio]` provider and a
+    /// `[models.x]` catalog entry naming `provider = "lmstudio"`, given the
+    /// same base URL override and model, must post to the identical
+    /// endpoint. `expect(2)` on one mock is what proves it — two providers
+    /// built through two different call sites, hitting the same URL.
+    #[tokio::test]
+    async fn catalog_and_bare_paths_reach_the_identical_endpoint_for_equivalent_input() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string("data: [DONE]\n\n"),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let config = ProvidersConfig {
+            lmstudio: Some(OpenRouterConfig {
+                model: "unused-here".to_string(),
+                base_url: Some(server.uri()),
+            }),
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+
+        // Bare path: exactly what `build_registry` does with `[providers.lmstudio]`.
+        let bare = ProviderKind::Lmstudio
+            .build(
+                &client,
+                Some(server.uri().as_str()),
+                "shared-model".to_string(),
+            )
+            .unwrap();
+
+        // Catalog path: a `[models.x]` entry naming the same provider and
+        // model, resolving the same `[providers.lmstudio]` base URL override.
+        let mut models = BTreeMap::new();
+        models.insert(
+            "catalog/entry".to_string(),
+            ModelConfig {
+                provider: "lmstudio".to_string(),
+                model: "shared-model".to_string(),
+                max_context_size: None,
+            },
+        );
+        let mut registry: LlmProviderRegistry = Registry::new();
+        register_catalog(&mut registry, &client, &config, &models).unwrap();
+        let catalog_provider = registry.get("catalog/entry").unwrap();
+
+        let history = vec![Message {
+            role: Role::User,
+            content: "hi".to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+        }];
+
+        for provider in [bare, catalog_provider] {
+            let mut stream = provider.stream(&history, &[]).await.unwrap();
+            while let Some(event) = stream.next().await {
+                event.unwrap();
+            }
+        }
+        // `expect(2)` above is checked when `server` drops at end of scope.
     }
 }

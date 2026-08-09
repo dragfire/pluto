@@ -1,14 +1,15 @@
 use reqwest::Client;
 
 use crate::providers::openai::OpenAiCompatibleProvider;
-use crate::providers::{OPENROUTER_BASE_URL, chat_completions_url};
+use crate::providers::{ProviderKind, openai_compatible};
 
 /// Build the OpenRouter provider for `model`.
 ///
-/// `base_url` is normalized through [`chat_completions_url`], the same way
-/// `opencode` and `lmstudio` normalize theirs. It used to be taken verbatim,
-/// which made the natural config — `base_url = "https://openrouter.ai/api/v1"`,
-/// the form every OpenAI-compatible client documents — post the chat request to
+/// `base_url` is normalized through [`openai_compatible`]'s call to
+/// `chat_completions_url`, the same way `opencode` and `lmstudio` normalize
+/// theirs. It used to be taken verbatim, which made the natural config —
+/// `base_url = "https://openrouter.ai/api/v1"`, the form every
+/// OpenAI-compatible client documents — post the chat request to
 /// OpenRouter's index page. That returns 200 and an HTML document, so the SSE
 /// parser saw no events and the turn produced nothing at all: no error, no
 /// output. Only the `None` case worked, because its default already spelled out
@@ -19,8 +20,9 @@ pub fn new_openrouter(
     api_key: String,
     base_url: Option<String>,
 ) -> OpenAiCompatibleProvider {
-    let url = chat_completions_url(base_url.as_deref().unwrap_or(OPENROUTER_BASE_URL));
-    OpenAiCompatibleProvider::new(client, url, model, api_key, "openrouter")
+    let base_url =
+        base_url.unwrap_or_else(|| ProviderKind::Openrouter.default_base_url().to_string());
+    openai_compatible(client, &base_url, model, api_key, "openrouter")
 }
 
 #[cfg(test)]
