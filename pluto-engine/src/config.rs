@@ -107,6 +107,11 @@ fn default_active_agent() -> String {
 #[derive(Debug, Deserialize, Default)]
 pub struct ProvidersConfig {
     pub openrouter: Option<OpenRouterConfig>,
+    /// Parsed but not usable: there is no working Google provider behind it.
+    /// Kept as a field (rather than dropped from the struct) so a config
+    /// containing `[providers.google]` is recognized and rejected with a
+    /// clear error by `providers::build_registry`, instead of being silently
+    /// ignored by serde's default unknown-field tolerance.
     pub google: Option<GoogleConfig>,
     pub lmstudio: Option<OpenRouterConfig>,
     /// OpenCode Zen — OpenAI-compatible, credential in `OPENCODE_API_KEY`.
@@ -121,6 +126,8 @@ pub struct OpenRouterConfig {
     pub base_url: Option<String>,
 }
 
+/// Shape of `[providers.google]`, retained only so the section is
+/// distinguishable from an unknown key. See [`ProvidersConfig::google`].
 #[derive(Debug, Deserialize)]
 pub struct GoogleConfig {
     pub model: String,
@@ -312,26 +319,43 @@ mod tests {
             active_provider = "lmstudio"
             [providers.lmstudio]
             model = "local-model"
-            [providers.google]
-            model = "gemini-2.0-flash"
+            [providers.openrouter]
+            model = "openrouter/free"
             "#,
         )
         .unwrap();
         let excluded = providers::credential_environment(&config.providers);
         assert!(excluded.contains(&"DUMMY_KEY".to_string()), "{excluded:?}");
         assert!(
-            excluded.contains(&"GEMINI_API_KEY".to_string()),
+            excluded.contains(&"OPENROUTER_API_KEY".to_string()),
             "{excluded:?}"
         );
         assert!(
             !excluded.contains(&"OPENCODE_API_KEY".to_string()),
             "{excluded:?}"
         );
-        // Providers that are not configured read no key, so exclude nothing.
-        assert!(
-            !excluded.contains(&"OPENROUTER_API_KEY".to_string()),
-            "{excluded:?}"
-        );
+    }
+
+    /// `[providers.google]` still parses — `GoogleConfig` exists so the
+    /// section is recognized rather than silently swallowed by serde's
+    /// default unknown-field tolerance — but there is no working provider
+    /// behind it. `providers::build_registry` is the layer that turns this
+    /// into a startup error instead of a panic on first use; see
+    /// `providers::catalog_tests::configuring_google_fails_the_registry_build_with_a_clear_error`.
+    #[test]
+    fn google_section_still_parses_so_build_registry_can_reject_it_clearly() {
+        let config: EngineConfig = toml::from_str(
+            r#"
+            [agent]
+            active_provider = "lmstudio"
+            [providers.lmstudio]
+            model = "local-model"
+            [providers.google]
+            model = "gemini-2.0-flash"
+            "#,
+        )
+        .unwrap();
+        assert!(config.providers.google.is_some());
     }
 
     /// The OpenCode key must be hidden from tools on the same terms as every

@@ -1,4 +1,3 @@
-pub mod google;
 pub mod openai;
 pub mod openai_types;
 pub mod openrouter;
@@ -117,7 +116,6 @@ pub type LlmProviderRegistry = Registry<dyn LlmProvider>;
 /// cannot start reading a secret without that secret also becoming something
 /// tools are denied.
 const OPENROUTER_KEY_ENV: &str = "OPENROUTER_API_KEY";
-const GOOGLE_KEY_ENV: &str = "GEMINI_API_KEY";
 const LMSTUDIO_KEY_ENV: &str = "DUMMY_KEY";
 const OPENCODE_KEY_ENV: &str = "OPENCODE_API_KEY";
 
@@ -137,7 +135,6 @@ const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 pub fn credential_environment(config: &ProvidersConfig) -> Vec<String> {
     let configured = [
         (config.openrouter.is_some(), OPENROUTER_KEY_ENV),
-        (config.google.is_some(), GOOGLE_KEY_ENV),
         (config.lmstudio.is_some(), LMSTUDIO_KEY_ENV),
         (config.opencode.is_some(), OPENCODE_KEY_ENV),
     ];
@@ -194,13 +191,10 @@ fn register_catalog(
                 ))
             }
             "google" => {
-                let key = std::env::var(GOOGLE_KEY_ENV)
-                    .with_context(|| format!("model {id:?} needs {GOOGLE_KEY_ENV}"))?;
-                Arc::new(google::GoogleProvider {
-                    client: client.clone(),
-                    model,
-                    api_key: key,
-                })
+                anyhow::bail!(
+                    "model {id:?} names provider \"google\", which is not implemented; \
+                     remove it from [models] or point it at a supported provider"
+                );
             }
             name @ ("opencode" | "lmstudio") => {
                 let (endpoint, key_env, fallback, default_url) = if name == "opencode" {
@@ -243,7 +237,7 @@ fn register_catalog(
             }
             other => anyhow::bail!(
                 "model {id:?} names unknown provider {other:?}; \
-                 expected one of: openrouter, opencode, lmstudio, google"
+                 expected one of: openrouter, opencode, lmstudio"
             ),
         };
         registry.register(id.clone(), provider);
@@ -284,13 +278,16 @@ pub async fn build_registry(
         )));
     }
 
-    if let Some(g_cfg) = &config.google {
-        let api_key = std::env::var(GOOGLE_KEY_ENV).context("Missing GEMINI_API_KEY")?;
-        registry.add(Arc::new(google::GoogleProvider {
-            client: client.clone(),
-            model: g_cfg.model.clone(),
-            api_key,
-        }));
+    // `google` is accepted by config parsing (`ProvidersConfig::google`) so a
+    // config file with a stray `[providers.google]` section gets a clear,
+    // actionable error here rather than a silently ignored section or, worse,
+    // a registered provider whose `stream` panics on first use. There is no
+    // working `GoogleProvider` to construct — fail loudly instead.
+    if config.google.is_some() {
+        anyhow::bail!(
+            "[providers.google] is configured but the google provider is not implemented; \
+             remove [providers.google] from your config"
+        );
     }
 
     if let Some(lm_cfg) = &config.lmstudio {
@@ -321,7 +318,7 @@ pub async fn build_registry(
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
-    use crate::config::OpenRouterConfig;
+    use crate::config::{GoogleConfig, OpenRouterConfig};
 
     fn catalog(entries: &[(&str, &str, &str)]) -> BTreeMap<String, ModelConfig> {
         entries
@@ -426,5 +423,141 @@ mod catalog_tests {
             chat_completions_url("https://opencode.ai/zen/v1/chat/completions"),
             "https://opencode.ai/zen/v1/chat/completions"
         );
+    }
+
+    /// Regression for the defect this module exists to prevent: `google` was
+    /// accepted by `[providers.google]`, registered as a usable provider, and
+    /// its `stream` was `unimplemented!()` — selecting it panicked the
+    /// process on the first message, not at startup. `build_registry` must
+    /// now fail fast, before a session ever starts, with an error that names
+    /// the offending section.
+    #[tokio::test]
+    async fn configuring_google_fails_registry_build_with_a_clear_error_instead_of_registering() {
+        let config = ProvidersConfig {
+            google: Some(GoogleConfig {
+                model: "gemini-2.0-flash".to_string(),
+            }),
+            ..Default::default()
+        };
+
+        let error = match build_registry(&config, &BTreeMap::new()).await {
+            Ok(_) => panic!("expected build_registry to reject [providers.google]"),
+            Err(err) => err.to_string(),
+        };
+        assert!(error.contains("google"), "{error}");
+        assert!(error.contains("not implemented"), "{error}");
+    }
+
+    /// A catalog entry naming `provider = "google"` gets the same fail-fast
+    /// treatment as `[providers.google]`, rather than falling into the
+    /// generic "unknown provider" branch (whose message no longer mentions
+    /// google as a valid option, so that path would be actively misleading).
+    #[test]
+    fn a_catalog_entry_naming_google_is_rejected_with_a_clear_error() {
+        let models = catalog(&[("some/model", "google", "gemini-2.0-flash")]);
+        let error = register_catalog(
+            &mut Registry::new(),
+            &reqwest::Client::new(),
+            &ProvidersConfig::default(),
+            &models,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("some/model"), "{error}");
+        assert!(error.contains("not implemented"), "{error}");
+    }
+}
+
+/// Guards against the class of bug the `google` incident was: a provider
+/// registered by configuration whose `stream` panics instead of returning an
+/// `Err`. Every provider config can actually build has to survive a real
+/// request/response cycle without panicking, exercised against a local
+/// `wiremock` endpoint so the test needs no network and no credentials.
+#[cfg(test)]
+mod usable_registry_tests {
+    use std::panic::AssertUnwindSafe;
+
+    use futures::{FutureExt, StreamExt};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::store::{Message, Role};
+
+    #[tokio::test]
+    async fn every_provider_config_can_build_streams_without_panicking() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string("data: [DONE]\n\n"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let endpoint = format!("{}/chat/completions", server.uri());
+
+        // Every provider the catalog currently accepts (`openrouter`,
+        // `opencode`, `lmstudio`) is an `OpenAiCompatibleProvider` under a
+        // different name; `google` is deliberately absent — it is no longer
+        // something config accepts (see `catalog_tests`).
+        let providers: Vec<Arc<dyn LlmProvider>> = vec![
+            Arc::new(openai::OpenAiCompatibleProvider::new(
+                client.clone(),
+                endpoint.clone(),
+                "local-model".to_string(),
+                "key".to_string(),
+                "lmstudio",
+            )),
+            Arc::new(openai::OpenAiCompatibleProvider::new(
+                client.clone(),
+                endpoint.clone(),
+                "deepseek-v4-flash-free".to_string(),
+                "key".to_string(),
+                "opencode",
+            )),
+            Arc::new(openrouter::new_openrouter(
+                client.clone(),
+                "some/model".to_string(),
+                "key".to_string(),
+                Some(endpoint.clone()),
+            )),
+        ];
+
+        let history = vec![Message {
+            role: Role::User,
+            content: "hi".to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+        }];
+
+        for provider in providers {
+            let name = provider.name();
+            // `catch_unwind` turns a stray `unimplemented!()`/`panic!()` deep
+            // in a provider into a normal test failure that names the
+            // provider, instead of aborting the whole test binary the way an
+            // unwound async panic otherwise would.
+            let outcome = AssertUnwindSafe(async {
+                let mut stream = provider.stream(&history, &[]).await?;
+                while let Some(event) = stream.next().await {
+                    event?;
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+            .catch_unwind()
+            .await;
+
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    panic!("provider {name:?} returned an error instead of succeeding: {err}")
+                }
+                Err(_) => panic!("provider {name:?} panicked while streaming"),
+            }
+        }
     }
 }
