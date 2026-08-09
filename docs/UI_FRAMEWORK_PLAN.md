@@ -1,5 +1,19 @@
 # Reusable Terminal UI Framework Plan
 
+## Status
+
+Phases 0-6 and 8-11 are implemented. Phase 7 was superseded by the component
+layer (see its section). Phase 10 is complete as specified — the screen-mode
+and capability *policy* is explicit in `backend.rs`; the phase deliberately
+scoped out implementing alternate-screen support, which remains unbuilt and
+unplanned. Phase 12 is partial: the profiling work (items 6-7) is done, the
+markdown render cache (item 4) is not.
+
+The success criteria at the end of this document are met for the single
+transcript screen. A second screen — modal dialogs, confirmation prompts,
+selection lists — would need alternate-screen support that no phase here
+covers.
+
 ## Objective
 
 Evolve `pluto-cli/src/ui` into a reusable retained-mode terminal UI framework

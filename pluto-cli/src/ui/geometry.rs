@@ -2,7 +2,6 @@
 //! produce `Rect`s from `Size` constraints; the input caret and wrapped rows
 //! are derived once from a single authoritative layout result.
 
-#![allow(dead_code)] // framework foundation: consumed once the runtime wires phases 8-9
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// A 2D size in terminal cells.

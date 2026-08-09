@@ -1,5 +1,13 @@
 # VCR & WireMock Testing Strategy
 
+## Status
+
+Option 2 (mock server) adopted. `wiremock` is a dev-dependency of `pluto-cli`
+and backs the headless end-to-end tests in `pluto-cli/src/runtime/headless.rs`,
+which stand up a `MockServer` streaming OpenAI-formatted responses. The VCR
+cassette pattern in section 1 was not adopted; the rest of this document is
+the evaluation that led there.
+
 ## Overview
 
 When you get beyond hacking together a quick local fuzzer, the industry relies on a few standardized patterns for testing LLM agents.
