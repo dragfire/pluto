@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::mem::discriminant;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use futures::StreamExt;
@@ -458,6 +458,11 @@ pub enum AgentEvent {
 // AgentRunner (the engine — infrastructure)
 // ---------------------------------------------------------------------------
 
+/// Re-derives an `Arc<dyn Agent>` for a catalog model id, enabling live model
+/// switching (`AgentRunner::set_model`). The CLI builds it from its engine
+/// config; engine tests leave it unset to disable switching.
+pub type ModelSwitchResolver = Arc<dyn Fn(&str) -> anyhow::Result<Arc<dyn Agent>> + Send + Sync>;
+
 #[allow(dead_code)]
 pub struct AgentRunner<H: HistoryStore> {
     history_store: Arc<H>,
@@ -467,7 +472,17 @@ pub struct AgentRunner<H: HistoryStore> {
     event_tx: mpsc::Sender<AgentEvent>,
     input_tx: mpsc::Sender<AgentInput>,
     /// The behavior definition — which LLM, system prompt, tools, turn limit.
-    spec: Arc<dyn Agent>,
+    ///
+    /// Behind an `RwLock` so a frontend can hot-swap the model live
+    /// (`AgentRunner::set_model`) without disturbing the actor loop. `run_loop`
+    /// only ever reads it at LLM-call spawn time, so a swap lands on the next
+    /// turn. `max_turns` is captured once at startup from the original spec and
+    /// is not recomputed on a swap — accepted limitation.
+    spec: RwLock<Arc<dyn Agent>>,
+    /// Re-resolves an `Arc<dyn Agent>` for a model id, enabling
+    /// `set_model`. `None` disables switching (unit tests; headless clients
+    /// that never swap). See `AgentRunner::with_model_switching`.
+    model_switch: Option<ModelSwitchResolver>,
 }
 
 impl<H: HistoryStore> AgentRunner<H> {
@@ -487,8 +502,47 @@ impl<H: HistoryStore> AgentRunner<H> {
             execution_context,
             event_tx,
             input_tx,
-            spec,
+            spec: RwLock::new(spec),
+            model_switch: None,
         }
+    }
+
+    /// Enable live model switching: give the runner a resolver that rebuilds an
+    /// `Arc<dyn Agent>` from a catalog model id (see `vec![...]`).
+    ///
+    /// The CLI wires this from its engine config; engine unit tests and headless
+    /// clients that never swap leave it unset, which makes `set_model` fail with
+    /// "model switching disabled" rather than silently no-op.
+    pub fn with_model_switching(mut self, resolver: ModelSwitchResolver) -> Self {
+        self.model_switch = Some(resolver);
+        self
+    }
+
+    /// Read the current agent spec. Cheap: clones the `Arc` under a read lock.
+    fn spec(&self) -> Arc<dyn Agent> {
+        self.spec.read().expect("agent spec lock poisoned").clone()
+    }
+
+    /// Hot-swap the live model, taking effect on the next LLM call.
+    ///
+    /// Resolves a fresh spec via the runner's model-switch resolver (the caller
+    /// supplies the target model id, e.g. `opencode/deepseek-v4-flash-free`),
+    /// validates that the target provider is registered, then swaps the spec
+    /// behind the lock. Fails if switching was never enabled or the provider is
+    /// unknown.
+    pub async fn set_model(&self, id: &str) -> anyhow::Result<()> {
+        let next = (self
+            .model_switch
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("model switching disabled"))?)(id)?;
+        anyhow::ensure!(
+            self.llm_providers.get(next.provider_id()).is_some(),
+            "unknown provider for model '{id}': {}",
+            next.provider_id()
+        );
+        *self.spec.write().expect("agent spec lock poisoned") = next;
+        tracing::info!(model = id, "switched active model");
+        Ok(())
     }
 
     /// Clones the drive-channel sender so a background task can report back.
@@ -534,21 +588,21 @@ impl<H: HistoryStore> AgentRunner<H> {
 
     fn validate_configuration(&self) -> Result<()> {
         anyhow::ensure!(
-            self.spec.max_turns() > 0,
+            self.spec().max_turns() > 0,
             "agent '{}' must allow at least one turn",
-            self.spec.name()
+            self.spec().name()
         );
         anyhow::ensure!(
-            self.llm_providers.get(self.spec.provider_id()).is_some(),
+            self.llm_providers.get(self.spec().provider_id()).is_some(),
             "unknown provider: {}",
-            self.spec.provider_id()
+            self.spec().provider_id()
         );
-        if let ToolFilter::Subset(names) = self.spec.allowed_tools() {
+        if let ToolFilter::Subset(names) = self.spec().allowed_tools() {
             for name in names {
                 anyhow::ensure!(
                     self.tools.get(&name).is_some(),
                     "agent '{}' allows unregistered tool '{}'",
-                    self.spec.name(),
+                    self.spec().name(),
                     name
                 );
             }
@@ -569,9 +623,9 @@ impl<H: HistoryStore> AgentRunner<H> {
                 call.id.as_str()
             );
             anyhow::ensure!(
-                self.spec.allowed_tools().is_allowed(&call.name),
+                self.spec().allowed_tools().is_allowed(&call.name),
                 "agent '{}' cannot use tool '{}'",
-                self.spec.name(),
+                self.spec().name(),
                 call.name
             );
         }
@@ -600,7 +654,7 @@ impl<H: HistoryStore> AgentRunner<H> {
     /// `max_turns` (turn-depth guard).
     ///
     /// Tool filtering: when `LlmCompleted { calls, .. }` arrives, `run_loop`
-    /// filters `calls` through `self.spec.allowed_tools().is_allowed(name)`.
+    /// filters `calls` through `self.spec().allowed_tools().is_allowed(name)`.
     /// - If all calls are allowed: proceed to `ExecutingTools`, spawn each.
     /// - If any call is disallowed: emit `AgentEvent::Error`, transition to
     ///   `Faulted("agent '{name}' cannot use tool '{tool}'")`. The agent
@@ -631,11 +685,11 @@ impl<H: HistoryStore> AgentRunner<H> {
     {
         tracing::info!(
             "--- BOOTING THE AGENT ACTOR LOOP ({}) ---",
-            self.spec.name()
+            self.spec().name()
         );
         self.validate_configuration()?;
 
-        let max_turns = self.spec.max_turns();
+        let max_turns = self.spec().max_turns();
         let mut turns = 0usize;
         // The live FSM state, bootstrapped from the store.
         let persisted_state = self.history_store.get_state(session_id).await?;
@@ -698,11 +752,11 @@ impl<H: HistoryStore> AgentRunner<H> {
             if let AgentInput::LlmCompleted { calls, .. } = &input
                 && let Some(call) = calls
                     .iter()
-                    .find(|call| !self.spec.allowed_tools().is_allowed(&call.name))
+                    .find(|call| !self.spec().allowed_tools().is_allowed(&call.name))
             {
                 let message = format!(
                     "agent '{}' cannot use tool '{}'",
-                    self.spec.name(),
+                    self.spec().name(),
                     call.name
                 );
                 self.emit(AgentEvent::Error(message.clone())).await?;
@@ -935,16 +989,16 @@ impl<H: HistoryStore> AgentRunner<H> {
             let outcome = async {
                 let provider = this
                     .llm_providers
-                    .get(this.spec.provider_id())
-                    .with_context(|| format!("unknown provider: {}", this.spec.provider_id()))?;
+                    .get(this.spec().provider_id())
+                    .with_context(|| format!("unknown provider: {}", this.spec().provider_id()))?;
                 let mut history = this.history_store.load_history(&session_id).await?;
-                trim_history(&mut history, this.spec.max_history_bytes());
+                trim_history(&mut history, this.spec().max_history_bytes());
                 history.insert(
                     0,
                     Message {
                         role: Role::System,
                         content: system_message(
-                            this.spec.system_prompt(),
+                            this.spec().system_prompt(),
                             &this.execution_context.workspace_root,
                         ),
                         tool_call_id: None,
@@ -1091,7 +1145,7 @@ impl<H: HistoryStore> AgentRunner<H> {
     /// the outcome back on the input channel.
     ///
     /// `run_loop` guarantees that only allowed tool calls reach this method
-    /// (filtered via `self.spec.allowed_tools().is_allowed(name)` before
+    /// (filtered via `self.spec().allowed_tools().is_allowed(name)` before
     /// spawning). No permission check is performed here.
     ///
     /// Behaviour:

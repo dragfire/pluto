@@ -5,7 +5,8 @@ use unicode_width::UnicodeWidthStr;
 use crate::theme::Theme;
 use crate::ui::command::{
     self, CommandId, CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem,
-    EXPAND_COMMAND, LAYOUT_COMMAND, ParsedArgument, QUIT_COMMAND, THEME_SELECT_COMMAND,
+    EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_SELECT_COMMAND, ParsedArgument, QUIT_COMMAND,
+    THEME_SELECT_COMMAND,
 };
 use crate::ui::components::text::{styled, wrap_text};
 use crate::ui::components::{Behavior, View, ViewContext};
@@ -167,6 +168,7 @@ enum BuiltInCommand {
     Theme,
     Expand,
     Quit,
+    Model,
 }
 
 enum DispatchPlan {
@@ -174,6 +176,7 @@ enum DispatchPlan {
     Theme(String),
     Expand(Option<usize>),
     Quit,
+    Model(String),
 }
 
 impl std::fmt::Display for DispatchError {
@@ -201,6 +204,7 @@ pub fn dispatch(
         THEME_SELECT_COMMAND => BuiltInCommand::Theme,
         EXPAND_COMMAND => BuiltInCommand::Expand,
         QUIT_COMMAND => BuiltInCommand::Quit,
+        MODEL_SELECT_COMMAND => BuiltInCommand::Model,
         _ => return Err(DispatchError::UnknownCommand(invocation.command().clone())),
     };
     let plan = match kind {
@@ -244,6 +248,14 @@ pub fn dispatch(
             }
             DispatchPlan::Quit
         }
+        BuiltInCommand::Model => {
+            let [ParsedArgument::Enum(id)] = invocation.arguments() else {
+                return Err(DispatchError::InvalidInvocation(
+                    "model requires one value".into(),
+                ));
+            };
+            DispatchPlan::Model(id.to_string())
+        }
     };
 
     let effects = match plan {
@@ -275,6 +287,13 @@ pub fn dispatch(
             screen.clear_input_and_dismiss();
             vec![UiEffect::Quit]
         }
+        DispatchPlan::Model(id) => {
+            screen.clear_input_and_dismiss();
+            // Mirror `Theme`: reflect the choice on the model now, then hand the
+            // runner swap + config persistence to the runtime.
+            screen.set_model(id.clone());
+            vec![UiEffect::SetModel { id }, UiEffect::PersistPreferences]
+        }
     };
     Ok(effects)
 }
@@ -285,14 +304,55 @@ mod tests {
     use crate::theme::{Theme, ThemeCatalog};
     use crate::ui::command::{
         ArgumentSchema, CommandDescriptor, CommandId, CommandInvocation, CommandOrigin,
-        CommandPath, CommandRegistryBuilder, GroupDescriptor, GroupId, PluginId, builtin_registry,
-        test_registry,
+        CommandPath, CommandRegistryBuilder, GroupDescriptor, GroupId, MODEL_SELECT_COMMAND,
+        ParsedArgument, PluginId, builtin_registry, test_registry,
     };
     use crate::ui::contract::{Key, Reducer, UiEffect, UiEvent};
     use crate::ui::model::Screen;
     use crate::ui::state::UiState;
     use crate::ui::view::Region;
     use std::sync::Arc;
+
+    #[test]
+    fn dispatch_model_sets_screen_and_emits_switch_effect() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let catalog = ThemeCatalog::load(root);
+        let mut models = std::collections::BTreeMap::new();
+        models.insert(
+            "opencode/deepseek-v4-flash-free".to_string(),
+            pluto_engine::config::ModelConfig {
+                provider: "opencode".to_string(),
+                model: "deepseek-v4-flash-free".to_string(),
+                max_context_size: Some(200_000),
+            },
+        );
+        let registry = Arc::new(builtin_registry(&catalog, &models).unwrap());
+        let mut screen = Screen::new();
+        let effects = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(
+                CommandId::new(MODEL_SELECT_COMMAND).unwrap(),
+                vec![ParsedArgument::Enum(Arc::from(
+                    "opencode/deepseek-v4-flash-free",
+                ))],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            effects,
+            vec![
+                UiEffect::SetModel {
+                    id: "opencode/deepseek-v4-flash-free".into()
+                },
+                UiEffect::PersistPreferences
+            ]
+        );
+        assert_eq!(screen.model, "opencode/deepseek-v4-flash-free");
+        assert!(screen.input_chars().is_empty());
+    }
 
     #[test]
     fn selected_no_argument_commands_precede_raw_parse() {
@@ -463,7 +523,7 @@ mod tests {
     fn empty_catalog_keeps_startup_registry_valid_without_theme_command() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("missing-theme-root");
         let catalog = ThemeCatalog::load(root);
-        let registry = builtin_registry(&catalog).unwrap();
+        let registry = builtin_registry(&catalog, &std::collections::BTreeMap::new()).unwrap();
         assert!(
             registry
                 .command_by_str(super::THEME_SELECT_COMMAND)

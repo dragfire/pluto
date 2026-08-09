@@ -106,6 +106,7 @@ pub async fn run() -> Result<()> {
         tools,
         ExecutionContext::with_policy(env::current_dir()?, policy),
         spec,
+        model_switch_resolver(&config),
     );
 
     // Resolved after the store is open, since both listing and "latest" need it.
@@ -138,8 +139,37 @@ pub async fn run() -> Result<()> {
         mock_mode,
         resumed,
         context_limit,
+        model: active_model,
+        models: config.models,
     })
     .await
+}
+
+/// Build the resolver that re-derives an `Arc<dyn Agent>` from a model id,
+/// enabling `AgentRunner::set_model` to hot-swap mid-session.
+///
+/// It must close over the pieces `resolve_agent` needs that aren't otherwise
+/// reachable from inside the runner: the active agent's name and the configured
+/// agent specs. Every catalog id is already registered in `LlmProviderRegistry`,
+/// so the swapped spec's provider resolves.
+///
+/// Your job: return an `Arc<dyn Fn(&str) -> anyhow::Result<Arc<dyn Agent>> +
+/// Send + Sync>` that owns `config.agent.active.clone()` and
+/// `config.agents.clone()` and, given a model id, produces
+/// `Arc::new(resolve_agent(&name, id, &agents)?)`.
+pub(super) fn model_switch_resolver(
+    config: &EngineConfig,
+) -> pluto_engine::agent::ModelSwitchResolver {
+    // Resolve the spec for the selected catalog id: same call `resolve_agent`
+    // used at bootstrap, just with the target provider swapped in. `resolve_agent`
+    // validates the agent name and configured specs; every catalog id is already
+    // a registered provider, so re-validating the id is the runner's job.
+    let name = config.agent.active.clone();
+    let agents = config.agents.clone();
+    Arc::new(move |id: &str| {
+        let spec = resolve_agent(&name, id, &agents)?;
+        Ok(Arc::new(spec))
+    })
 }
 
 /// How long to wait for a provider's model catalog. Startup is blocked on this,

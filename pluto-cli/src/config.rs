@@ -89,16 +89,31 @@ impl CliConfig {
         Ok(config)
     }
 
-    /// Persist the `[ui]` mode/layout and the `[theme]` name back to `path`,
-    /// preserving every other key in the file (the same config.toml is shared
-    /// with engine config). Missing sections are created; a missing file fails.
-    pub fn persist_ui(path: &str, mode: &str, layout: &str, theme: &str) -> Result<()> {
+    /// Persist the `[ui]` mode/layout, the `[theme]` name, and the active model
+    /// (`default_model`) back to `path`, preserving every other key in the file
+    /// (the same config.toml is shared with engine config). Missing sections are
+    /// created; a missing file fails. `default_model` is optional: `None` leaves
+    /// the existing value untouched rather than clearing it.
+    pub fn persist_ui(
+        path: &str,
+        mode: &str,
+        layout: &str,
+        theme: &str,
+        default_model: Option<&str>,
+    ) -> Result<()> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file at {path}"))?;
         let mut doc: toml::Value = toml::from_str(&content)
             .with_context(|| format!("Failed to parse config file at {path}"))?;
 
         let table = doc.as_table_mut().context("config root must be a table")?;
+
+        if let Some(model) = default_model {
+            table.insert(
+                "default_model".to_string(),
+                toml::Value::String(model.to_string()),
+            );
+        }
 
         let ui = table
             .entry("ui")
@@ -142,7 +157,7 @@ mod tests {
         )
         .unwrap();
 
-        CliConfig::persist_ui(path.to_str().unwrap(), "plan", "zen", "light").unwrap();
+        CliConfig::persist_ui(path.to_str().unwrap(), "plan", "zen", "light", None).unwrap();
 
         let content = fs::read_to_string(&path).unwrap();
         assert!(
@@ -212,7 +227,7 @@ max_context_size = 262144
         )
         .unwrap();
 
-        CliConfig::persist_ui(path.to_str().unwrap(), "build", "zen", "dark").unwrap();
+        CliConfig::persist_ui(path.to_str().unwrap(), "build", "zen", "dark", None).unwrap();
 
         let engine = pluto_engine::config::EngineConfig::load(path.to_str().unwrap()).unwrap();
         assert_eq!(engine.active_model(), "opencode/deepseek-v4-flash-free");
@@ -228,6 +243,54 @@ max_context_size = 262144
         // The toggle still landed.
         let parsed: CliConfig = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed.ui.layout, "zen");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `default_model` is written at the top level and survives the round-trip
+    /// through `EngineConfig::load`, alongside the untouched `[models]` catalog.
+    #[test]
+    fn persist_ui_writes_default_model_and_preserves_catalog() {
+        let dir =
+            std::env::temp_dir().join(format!("pluto-config-defaultmodel-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pluto.toml");
+        fs::write(
+            &path,
+            r#"default_model = "opencode/deepseek-v4-flash-free"
+
+[agent]
+active = "build"
+active_provider = "opencode"
+
+[providers]
+
+[models."opencode/deepseek-v4-flash-free"]
+provider = "opencode"
+model = "deepseek-v4-flash-free"
+max_context_size = 200000
+"#,
+        )
+        .unwrap();
+
+        // Switch to a different model; the catalog must be preserved.
+        CliConfig::persist_ui(
+            path.to_str().unwrap(),
+            "build",
+            "zen",
+            "dark",
+            Some("openrouter/ling-tiny-free"),
+        )
+        .unwrap();
+
+        let engine = pluto_engine::config::EngineConfig::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(engine.active_model(), "openrouter/ling-tiny-free");
+        assert_eq!(engine.models.len(), 1);
+        assert!(
+            engine
+                .models
+                .contains_key("opencode/deepseek-v4-flash-free")
+        );
 
         fs::remove_dir_all(&dir).ok();
     }

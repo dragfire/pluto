@@ -255,7 +255,7 @@ pub fn run_resize_profiler() -> Result<()> {
         );
     }
     let catalog = crate::theme::ThemeCatalog::load(std::env::current_dir()?);
-    let registry = builtin_registry(&catalog)?;
+    let registry = builtin_registry(&catalog, &std::collections::BTreeMap::new())?;
     let resize = profile_production_resize_workload(&registry, 10_100, 10_000)?;
     println!(
         "source-backed resize: previews={} preview={:.1}ms reflow-layout={:.1}ms \

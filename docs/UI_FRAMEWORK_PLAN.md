@@ -451,7 +451,14 @@ Add dedicated tests for:
 - caret at the right edge;
 - input wrapping at terminal boundaries.
 
-## Phase 7: Add a small widget system
+## Phase 7: Add a small widget system — superseded
+
+**Status: superseded by the component layer.** Phases 8–9 were implemented
+directly against `ui::components` (`View` renders into a `ViewContext`,
+`Behavior` returns effects from a pure transition), which covers what this
+phase was reaching for without a second, competing widget tree. The
+speculative `ui::widget` module has been deleted; the sketch below is kept for
+historical context only.
 
 Begin with a small compositional widget model rather than a large trait
 hierarchy.
@@ -495,6 +502,26 @@ pub trait Component {
 
 Use this initially for the input editor, palette, lists, and modal
 confirmations. Static transcript rendering can remain a regular view function.
+
+### The intent stream, considered and dropped
+
+An earlier draft put a `UiIntent` enum between `UiEvent` and model mutations:
+the reducer would translate keys into semantic units (`Submit`, `PaletteUp`,
+`CompleteSelected`, …) and act on those. It was declared in `contract.rs`, no
+producer was ever written, and it has now been deleted.
+
+The reason it never landed: intents want to be component-independent, but the
+drafted variants were not — a third of them named the widget they belonged to
+(`PaletteUp`, `PaletteDismiss`, `CompleteSelected`). Adding history navigation
+would have produced `HistoryUp` beside `PaletteUp`, both meaning "up arrow, in
+a particular mode". That is a keymap with extra indirection, not a semantic
+layer. Per-component key handling — `state.rs` for global chords, each
+`Behavior` impl for its own keys — keeps mode-dependent meaning (`Tab`
+completes in the palette, not elsewhere) local and free.
+
+Revisit only if configurable keybindings land, and note that the natural shape
+for those is a `(mode, key) -> action` keymap resolved *before* dispatch, with
+components keeping their behavior — not a flat global intent enum.
 
 ## Phase 8: Migrate the current UI into components
 

@@ -421,7 +421,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap();
-        let studio = fs::read_to_string(root.join("pluto-theme-studio.html")).unwrap();
+        let studio = fs::read_to_string(root.join("docs").join("pluto-theme-studio.html")).unwrap();
         let start = studio.find("const PALETTE_JSON = String.raw`").unwrap()
             + "const PALETTE_JSON = String.raw`".len();
         let json = &studio[start..start + studio[start..].find('`').unwrap()];

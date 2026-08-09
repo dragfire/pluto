@@ -16,7 +16,6 @@ pub mod term;
 pub mod test_utils;
 pub mod toolview;
 pub mod view;
-pub mod widget;
 
 #[cfg(test)]
 mod regression_seeds {

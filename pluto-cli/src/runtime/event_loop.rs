@@ -5,6 +5,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use pluto_engine::agent::{AgentEvent, AgentRunner};
+use pluto_engine::config::ModelConfig;
 use pluto_engine::store::{HistoryStore, SessionSummary, SqliteStore};
 
 use super::effects::{ExecuteContext, ExecutionOutcome};
@@ -35,6 +36,10 @@ pub(super) struct RunAppArgs<'a, H: HistoryStore + Send + Sync + 'static> {
     pub(super) resumed: Vec<pluto_engine::store::Message>,
     /// Context window the status meter counts against, in tokens.
     pub(super) context_limit: u32,
+    /// The active model id, shown in the status line and persisted on switch.
+    pub(super) model: String,
+    /// The configured model catalog (`[models]`), used to build `/model`.
+    pub(super) models: std::collections::BTreeMap<String, ModelConfig>,
 }
 
 enum UiMessage {
@@ -70,15 +75,18 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
         mock_mode,
         resumed,
         context_limit,
+        model,
+        models,
     } = args;
 
     let mut state = UiState::new(Arc::new(
-        builtin_registry(&catalog).map_err(|error| anyhow::anyhow!(error))?,
+        builtin_registry(&catalog, &models).map_err(|error| anyhow::anyhow!(error))?,
     ));
     state.apply_config(
         Mode::from_label(&cli_config.ui.mode),
         UiLayout::from_label(&cli_config.ui.layout),
     );
+    state.set_model(model);
     state.set_context_limit(context_limit);
     if !resumed.is_empty() {
         state.restore_transcript(&resumed, super::bootstrap::RESUMED_BLOCKS_SHOWN);

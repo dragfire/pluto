@@ -4,9 +4,11 @@
 //! same process-lifetime snapshot, while execution remains a separate
 //! built-in dispatch concern.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+
+use pluto_engine::config::ModelConfig;
 
 use crate::theme::ThemeCatalog;
 
@@ -14,6 +16,7 @@ pub const QUIT_COMMAND: &str = "pluto.ui.quit";
 pub const EXPAND_COMMAND: &str = "pluto.ui.expand";
 pub const LAYOUT_COMMAND: &str = "pluto.ui.layout";
 pub const THEME_SELECT_COMMAND: &str = "pluto.theme.select";
+pub const MODEL_SELECT_COMMAND: &str = "pluto.model.select";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PluginId(Arc<str>);
@@ -200,6 +203,31 @@ impl EnumValue {
     }
     pub fn aliases(&self) -> &[Arc<str>] {
         &self.aliases
+    }
+
+    /// Build a catalog-model entry whose canonical is a `provider/model` id
+    /// (e.g. `opencode/deepseek-v4-flash-free`).
+    ///
+    /// `EnumValue::new` uses [`valid_segment`], which rejects `/` because a
+    /// slash is the path delimiter; a model id breaks that rule by design, so
+    /// this constructor relaxes it. The read accessors are unchanged.
+    ///
+    /// Your job: construct the value with `canonical = id`, `display = id`, and
+    /// no aliases — but keep the other validation rules from `valid_segment`
+    /// (`!empty` and no whitespace), so a malformed catalog id still fails
+    /// loudly at registry build time.
+    pub fn model_id(id: impl AsRef<str>) -> Result<Self, RegistryError> {
+        let id = id.as_ref();
+        // The only difference from `valid_segment` is allowing `/` (the
+        // `provider/model` delimiter); `!empty` and no-whitespace are retained.
+        if id.is_empty() || id.chars().any(|c| c.is_whitespace()) {
+            return Err(RegistryError::InvalidEnumValue(Arc::from(id)));
+        }
+        Ok(Self {
+            canonical: Arc::from(id),
+            display: Arc::from(id),
+            aliases: Vec::new(),
+        })
     }
 }
 
@@ -576,7 +604,10 @@ impl CommandRegistry {
     }
 }
 
-pub fn builtin_registry(catalog: &ThemeCatalog) -> Result<CommandRegistry, RegistryError> {
+pub fn builtin_registry(
+    catalog: &ThemeCatalog,
+    models: &BTreeMap<String, ModelConfig>,
+) -> Result<CommandRegistry, RegistryError> {
     let theme_values = catalog
         .entries()
         .map(|entry| {
@@ -587,6 +618,12 @@ pub fn builtin_registry(catalog: &ThemeCatalog) -> Result<CommandRegistry, Regis
             };
             EnumValue::new(entry.slug(), entry.display_name(), aliases)
         })
+        .collect::<Result<Vec<_>, _>>()?;
+    // One entry per catalog id, keyed `provider/model`, so iteration is already
+    // grouped by provider prefix — the "flat id list, grouped in place".
+    let model_values = models
+        .keys()
+        .map(EnumValue::model_id)
         .collect::<Result<Vec<_>, _>>()?;
     let enum_values = |values: &[(&str, &str)]| {
         values
@@ -611,6 +648,14 @@ pub fn builtin_registry(catalog: &ThemeCatalog) -> Result<CommandRegistry, Regis
             ["theme"],
             "choose a theme",
             ArgumentSchema::Enum(EnumSchema::new(theme_values)?),
+        )?);
+    }
+    if !model_values.is_empty() {
+        builder.register_command(command(
+            MODEL_SELECT_COMMAND,
+            ["model"],
+            "choose a model",
+            ArgumentSchema::Enum(EnumSchema::new(model_values)?),
         )?);
     }
     builder
@@ -666,9 +711,6 @@ pub fn parse(
     if tokens.is_empty() {
         return Err(CommandParseError::EmptyCommand);
     }
-    if tokens.iter().any(|token| token.contains('/')) {
-        return Err(CommandParseError::MalformedPath);
-    }
     let mut selected = None;
     for length in (1..=tokens.len()).rev() {
         let path = &tokens[..length];
@@ -680,6 +722,14 @@ pub fn parse(
     let Some((command, consumed)) = selected else {
         return Err(CommandParseError::UnknownCommand(tokens.join(" ")));
     };
+    // `/` is legal in an enum argument (a `provider/model` id), so it is only
+    // rejected here — inside the matched command's path — never in the trailing
+    // argument. Registered paths cannot contain `/` by construction, so this
+    // guard is mostly documentary; without the old blanket check, an argument
+    // like `opencode/deepseek-v4-flash-free` parses and resolves normally.
+    if tokens[..consumed].iter().any(|token| token.contains('/')) {
+        return Err(CommandParseError::MalformedPath);
+    }
     let args = &tokens[consumed..];
     let arguments = match command.schema() {
         ArgumentSchema::None => {
@@ -766,11 +816,14 @@ fn validate_group_origin(id: &GroupId, origin: &CommandOrigin) -> Result<(), Reg
 #[cfg(test)]
 pub fn test_registry() -> Arc<CommandRegistry> {
     Arc::new(
-        builtin_registry(&ThemeCatalog::load(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .expect("workspace root"),
-        ))
+        builtin_registry(
+            &ThemeCatalog::load(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .expect("workspace root"),
+            ),
+            &BTreeMap::new(),
+        )
         .expect("test registry"),
     )
 }
@@ -945,6 +998,69 @@ mod tests {
                 .as_ref(),
             "dark"
         );
+    }
+
+    /// The catalog feeds one `/model` entry per provider/model id, and `parse`
+    /// accepts the `/`-bearing id as a normal enum argument. Pins both the "flat
+    /// id list, grouped in place" presentation and the relaxed path rule.
+    #[test]
+    fn model_command_builds_from_catalog_and_parses_provider_qualified_ids() {
+        let mut models = std::collections::BTreeMap::new();
+        models.insert(
+            "opencode/deepseek-v4-flash-free".to_string(),
+            ModelConfig {
+                provider: "opencode".to_string(),
+                model: "deepseek-v4-flash-free".to_string(),
+                max_context_size: Some(200_000),
+            },
+        );
+        models.insert(
+            "openrouter/ling-tiny-free".to_string(),
+            ModelConfig {
+                provider: "openrouter".to_string(),
+                model: "inclusionai/ling-3.0-tiny:free".to_string(),
+                max_context_size: Some(262_144),
+            },
+        );
+        let catalog = ThemeCatalog::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("workspace root"),
+        );
+        let registry = builtin_registry(&catalog, &models).unwrap();
+
+        // Models appear in catalog order (already `provider/model`-sorted), so
+        // same-provider ids are adjacent instead of interleaved.
+        let command = registry.command_by_str(MODEL_SELECT_COMMAND).unwrap();
+        let ArgumentSchema::Enum(schema) = command.schema() else {
+            panic!("model command must be an enum");
+        };
+        let ids: Vec<&str> = schema.values().iter().map(|v| v.canonical()).collect();
+        assert_eq!(
+            ids,
+            [
+                "opencode/deepseek-v4-flash-free",
+                "openrouter/ling-tiny-free"
+            ]
+        );
+
+        // The provider/model id is a legal argument now that `/` is only
+        // rejected inside the command path.
+        let invocation = parse(&registry, "/model openrouter/ling-tiny-free").unwrap();
+        assert_eq!(
+            invocation.arguments(),
+            &[ParsedArgument::Enum(Arc::from("openrouter/ling-tiny-free"))]
+        );
+    }
+
+    /// A slash in the command *path* (not an argument) is still malformed.
+    #[test]
+    fn parser_still_rejects_slash_in_a_path_position() {
+        let registry = test_registry();
+        assert!(matches!(
+            parse(&registry, "/theme/dark"),
+            Err(CommandParseError::UnknownCommand(_))
+        ));
     }
 
     #[test]

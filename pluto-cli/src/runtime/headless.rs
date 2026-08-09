@@ -213,7 +213,14 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         providers,
         tools,
         ExecutionContext::with_policy(workspace, policy),
-        spec,
+        spec.clone(),
+        // Headless never switches models; the resolver just answers with the
+        // single spec this client was launched with, keeping the call compiling.
+        {
+            let spec = spec;
+            Arc::new(move |_id: &str| Ok(Arc::clone(&spec) as Arc<dyn Agent>))
+                as pluto_engine::agent::ModelSwitchResolver
+        },
     );
     let runner = runtime_session.runner;
     let mut event_rx = runtime_session.event_rx;

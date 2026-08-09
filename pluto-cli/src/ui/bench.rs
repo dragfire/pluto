@@ -22,9 +22,10 @@ use crate::ui::view;
 pub fn benchmark_registry() -> Arc<CommandRegistry> {
     let package_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     Arc::new(
-        crate::ui::command::builtin_registry(&ThemeCatalog::load(
-            package_root.parent().unwrap_or(package_root),
-        ))
+        crate::ui::command::builtin_registry(
+            &ThemeCatalog::load(package_root.parent().unwrap_or(package_root)),
+            &std::collections::BTreeMap::new(),
+        )
         .expect("bundled benchmark registry"),
     )
 }

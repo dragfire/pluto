@@ -566,6 +566,27 @@ mod tests {
         assert!(status.contains("out 42"), "status: {status}");
     }
 
+    /// Once a model is set, the status line reports it between the layout and the
+    /// context meter; an unset model stays quiet so model-less screens are
+    /// byte-identical to before the feature existed.
+    #[test]
+    fn status_line_reports_the_active_model_when_set() {
+        let mut screen = Screen::new();
+        screen.set_model("opencode/deepseek-v4-flash-free".into());
+
+        let with_model =
+            lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
+        assert!(
+            with_model.contains("opencode/deepseek-v4-flash-free"),
+            "status: {with_model}"
+        );
+        assert!(with_model.contains("model"), "status: {with_model}");
+
+        screen.set_model(String::new());
+        let without = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
+        assert!(!without.contains("model"), "status: {without}");
+    }
+
     /// Each status segment carries its own theme ink rather than the whole
     /// line in a single color: `[mode]` in `status`, the metrics in their
     /// accent slots, structural labels and the limit in `muted`.

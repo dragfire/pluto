@@ -1,5 +1,5 @@
-//! UI framework contracts: the event boundary, user intent, application
-//! effects, and the `Reducer` shape (UI_FRAMEWORK_PLAN.md, Phase 1).
+//! UI framework contracts: the event boundary, application effects, and the
+//! `Reducer` shape (UI_FRAMEWORK_PLAN.md, Phase 1).
 //!
 //! The controller owns the boundary. It translates raw terminal/engine events
 //! and `control::UiCommand` bridge messages into `UiEvent`, feeds the `Reducer`,
@@ -74,31 +74,6 @@ pub enum Key {
     Noop,
 }
 
-/// User intent, the smallest semantic unit the model can act on. The reducer
-/// maps `UiEvent` to a stream of these.
-///
-/// The intent stream is the phase-gated restructure of key handling: the
-/// reducer still maps events straight to dictionary mutations today, so no
-/// producer constructs these yet.
-#[allow(dead_code)] // TODO(framework): intent-stream reduction
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UiIntent {
-    InsertChar(char),
-    DeleteBackward,
-    Submit,
-    Cancel,
-    PaletteUp,
-    PaletteDown,
-    PaletteDismiss,
-    CompleteSelected,
-    ToggleMode,
-    CycleLayout,
-    ExpandLatestTool,
-    Quit,
-    /// No model-actionable intent (e.g. key repeats) — the reducer ignores it.
-    Noop,
-}
-
 /// A side effect the UI wants the controller (or application) to perform.
 /// These are strictly separate from UI dictionary mutations; the reducer
 /// returns them, the controller executes them.
@@ -111,6 +86,11 @@ pub enum UiEffect {
         slug: String,
     },
     SetLayout(UiLayout),
+    /// Hot-swap the live model to the given catalog id. `PersistPreferences`
+    /// is expected alongside, to write it back as `default_model`.
+    SetModel {
+        id: String,
+    },
     PersistPreferences,
     Quit,
 }

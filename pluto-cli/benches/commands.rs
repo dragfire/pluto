@@ -16,9 +16,10 @@ const SIZE: (u16, u16) = (120, 40);
 fn production_registry() -> Arc<CommandRegistry> {
     let package_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     Arc::new(
-        builtin_registry(&pluto_cli::theme::ThemeCatalog::load(
-            package_root.parent().unwrap_or(package_root),
-        ))
+        builtin_registry(
+            &pluto_cli::theme::ThemeCatalog::load(package_root.parent().unwrap_or(package_root)),
+            &std::collections::BTreeMap::new(),
+        )
         .expect("bundled command registry"),
     )
 }

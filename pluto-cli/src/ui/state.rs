@@ -75,6 +75,12 @@ impl UiState {
         self.model.set_context_limit(tokens);
     }
 
+    /// Record the active model id (status line + `default_model` persistence).
+    /// Bootstrap-time write; `/model` dispatches go through the reducer instead.
+    pub fn set_model(&mut self, id: String) {
+        self.model.set_model(id);
+    }
+
     /// Seed a resumed session's transcript onto a fresh model. Like
     /// `apply_config`, a bootstrap-time write that happens before any reducer
     /// transition — not a reducer path, and never called once the loop runs.

@@ -18,18 +18,22 @@ pub fn assemble(
     tools: ToolRegistry,
     execution_context: ExecutionContext,
     agent: Arc<dyn Agent>,
+    model_switch: pluto_engine::agent::ModelSwitchResolver,
 ) -> RuntimeSession {
     let (event_tx, event_rx) = mpsc::channel(1_024);
     let (input_tx, input_rx) = mpsc::channel(256);
-    let runner = Arc::new(AgentRunner::new(
-        store,
-        providers,
-        tools,
-        execution_context,
-        event_tx,
-        input_tx,
-        agent,
-    ));
+    let runner = Arc::new(
+        AgentRunner::new(
+            store,
+            providers,
+            tools,
+            execution_context,
+            event_tx,
+            input_tx,
+            agent,
+        )
+        .with_model_switching(model_switch),
+    );
 
     RuntimeSession {
         runner,

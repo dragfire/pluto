@@ -79,6 +79,15 @@ impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
                 ExecutionOutcome::Continue
             }
             UiEffect::SetLayout(_) => ExecutionOutcome::Continue,
+            UiEffect::SetModel { id } => {
+                // Best-effort, like `SetTheme`: a failed swap is logged, not
+                // fatal, and the status line keeps the requested model (the
+                // effect already landed on `screen.model` before this ran).
+                if let Err(error) = self.runner.set_model(&id).await {
+                    tracing::warn!(model = %id, %error, "model switch rejected");
+                }
+                ExecutionOutcome::Continue
+            }
             UiEffect::PersistPreferences => {
                 persist_ui_config(screen, self.active_theme);
                 ExecutionOutcome::Continue
@@ -109,6 +118,7 @@ fn persist_ui_config(screen: &Screen, selection: &ThemeSelection) {
         screen.mode.label(),
         screen.layout.label(),
         theme_name,
+        (!screen.model.is_empty()).then_some(screen.model.as_str()),
     ) {
         tracing::warn!(%error, "failed to persist UI config");
     }

@@ -413,6 +413,10 @@ pub struct Screen {
     pub input_tokens: u32,
     pub output_tokens: u32,
     pub mode: Mode,
+    /// The active model id (e.g. `opencode/deepseek-v4-flash-free`), surfaced in
+    /// the status line and written back as `default_model` on switch. Empty when
+    /// none is set (unit-test screens). Purely display/session state.
+    pub model: String,
     pub layout: UiLayout,
     pub context_limit: u32,
     pub tick: usize,
@@ -453,6 +457,7 @@ impl Screen {
             input_tokens: 0,
             output_tokens: 0,
             mode: Mode::Build,
+            model: String::new(),
             layout: UiLayout::Transcript,
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
@@ -978,6 +983,13 @@ impl Screen {
 
     pub fn cycle_layout(&mut self) {
         self.layout = self.layout.cycle();
+    }
+
+    /// Record the active model id (see `.model`). Called at bootstrap and by
+    /// `/model` dispatch; the string shown in the status line and later persisted
+    /// as `default_model`.
+    pub fn set_model(&mut self, id: String) {
+        self.model = id;
     }
 
     pub fn tick(&mut self) {
