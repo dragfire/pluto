@@ -774,6 +774,15 @@ impl<H: HistoryStore> AgentRunner<H> {
                 // same `record_prompt` path a frontend without a live loop
                 // uses, so every accepted prompt is persisted exactly once.
                 tools_dispatched_this_turn = false;
+                // `max_turns` is a per-operation budget, not a session-lifetime
+                // one: reset the counters here, at the single point where a
+                // *new, accepted* operation begins. This is deliberately not
+                // done on every transition into `Faulted` — only on an accepted
+                // prompt that follows one. A fault that resets itself for free
+                // (without a real new prompt behind it) would let a looping
+                // failure defeat the limit permanently.
+                turns = 0;
+                calls_dispatched = 0;
                 self.record_prompt(session_id, text).await?;
             }
 

@@ -1215,6 +1215,331 @@ tools = "maybe"
         loop_handle.abort();
     }
 
+    /// A provider whose response to each successive `stream()` call is drawn
+    /// from a pre-scripted queue, one entry per call. Lets a single test drive
+    /// several distinct operations (e.g. "loop forever" then "answer once")
+    /// through the same session, which `MockProvider` (single fixed script,
+    /// consumed once) and `LoopingProvider` (same behavior forever) can't do.
+    struct ScriptedProvider {
+        scripts: Mutex<std::collections::VecDeque<Vec<StreamEvent>>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(scripts: Vec<Vec<StreamEvent>>) -> Self {
+            Self {
+                scripts: Mutex::new(scripts.into_iter().collect()),
+            }
+        }
+    }
+
+    impl Named for ScriptedProvider {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for ScriptedProvider {
+        async fn stream(
+            &self,
+            _history: &[Message],
+            _tools: &[serde_json::Value],
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
+            // Once the script is exhausted, keep answering with a plain
+            // end-turn so a test that over-sends prompts fails loudly on an
+            // assertion instead of hanging forever waiting on a dead stream.
+            let events = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| {
+                vec![StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                    usage: None,
+                }]
+            });
+            Ok(Box::pin(stream! {
+                for event in events {
+                    yield Ok(event);
+                }
+            }))
+        }
+    }
+
+    /// Loops with tool calls for its first `threshold` invocations (to drive
+    /// an operation past a small `max_turns`), then answers plainly forever
+    /// after — so one long-lived `run_loop` actor can be driven through a
+    /// fault and a subsequent, genuinely-answerable recovery prompt without
+    /// restarting the actor or swapping providers mid-session.
+    struct FaultThenRecoverProvider {
+        call_number: AtomicUsize,
+        threshold: usize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for FaultThenRecoverProvider {
+        async fn stream(
+            &self,
+            _history: &[Message],
+            _tools: &[serde_json::Value],
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
+            let number = self.call_number.fetch_add(1, Ordering::Relaxed);
+            if number < self.threshold {
+                Ok(Box::pin(stream! {
+                    yield Ok(StreamEvent::ToolCalls(vec![ToolCall {
+                        id: format!("call-{number}").into(),
+                        name: "repeat".to_string(),
+                        args: "{}".to_string(),
+                    }]));
+                    yield Ok(StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                        usage: None,
+                    });
+                }))
+            } else {
+                Ok(Box::pin(stream! {
+                    yield Ok(StreamEvent::TextChunk("recovered".to_string()));
+                    yield Ok(StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                        usage: None,
+                    });
+                }))
+            }
+        }
+    }
+
+    impl Named for FaultThenRecoverProvider {
+        fn name(&self) -> &'static str {
+            "fault-then-recover"
+        }
+    }
+
+    fn text_turn(text: &str) -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::TextChunk(text.to_string()),
+            StreamEvent::Done {
+                stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                usage: None,
+            },
+        ]
+    }
+
+    /// `max_turns` must be a per-operation budget, not a session-lifetime
+    /// one: several sequential prompts, each far under `max_turns`, must all
+    /// succeed. Before the fix, `turns` was declared once outside the input
+    /// loop and only ever incremented, so this session would fault partway
+    /// through even though no single prompt came close to the limit.
+    #[tokio::test]
+    async fn multi_prompt_budget_is_per_operation_not_session_lifetime() {
+        let store = Arc::new(MockStore::new());
+        let mut providers: LlmProviderRegistry = Registry::new();
+        // max_turns = 2; five prompts each take exactly one LLM round-trip.
+        // Session-lifetime accounting would exhaust the budget on the third
+        // prompt; per-operation accounting must let all five through.
+        let scripts = (0..5).map(|i| text_turn(&format!("reply {i}"))).collect();
+        providers.add(Arc::new(ScriptedProvider::new(scripts)));
+        let mut tools: ToolRegistry = Registry::new();
+        tools.add(Arc::new(DelayedTool {
+            name: "repeat",
+            delay: Duration::ZERO,
+        }));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (input_tx, input_rx) = mpsc::channel(256);
+        let runner = Arc::new(AgentRunner::new(
+            store,
+            providers,
+            tools,
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            event_tx,
+            input_tx.clone(),
+            Arc::new(AgentSpec {
+                name: "limited".to_string(),
+                provider: "scripted".to_string(),
+                system_prompt: "test".to_string(),
+                tools: ToolFilter::All,
+                max_turns: 2,
+                max_history_bytes: None,
+            }),
+        ));
+        let session_id = "multi-prompt".to_string();
+        let loop_runner = Arc::clone(&runner);
+        let sid = session_id.clone();
+        let loop_handle = tokio::spawn(async move { loop_runner.run_loop(&sid, input_rx).await });
+
+        for i in 0..5 {
+            input_tx
+                .send(AgentInput::Prompt(format!("prompt {i}")))
+                .await
+                .unwrap();
+            // Drain events until this turn's Idle-returning completion.
+            let settled = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    match event_rx.recv().await.unwrap() {
+                        AgentEvent::Error(message) => panic!("unexpected fault: {message}"),
+                        AgentEvent::TurnComplete => break,
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+            assert!(settled.is_ok(), "prompt {i} did not settle in time");
+            assert_eq!(
+                runner.state(&session_id).await.unwrap(),
+                AgentState::Idle,
+                "prompt {i} left the session in an unexpected state"
+            );
+        }
+
+        loop_handle.abort();
+    }
+
+    /// A session driven past `max_turns` within a single operation faults,
+    /// and a subsequent prompt recovers and completes normally rather than
+    /// re-faulting immediately. Before the fix, the unreset `turns` counter
+    /// was already at (or past) `max_turns` the moment the recovery prompt
+    /// entered `AwaitingLlm`, so the session faulted again without the new
+    /// operation ever getting a turn.
+    #[tokio::test]
+    async fn fault_recovery_gets_a_fresh_budget() {
+        // One long-lived actor, one `run_loop` invocation, so `turns` is the
+        // exact in-process counter under test — not reset for free by
+        // spawning a new task. `max_turns` = 2 and the provider loops with
+        // tool calls for its first 2 stream() calls, guaranteeing a fault on
+        // the first prompt; every call after that answers plainly, so the
+        // second (recovery) prompt only succeeds if the loop actually gave
+        // it a fresh budget rather than treating it as already exhausted.
+        let store = Arc::new(MockStore::new());
+        let mut providers: LlmProviderRegistry = Registry::new();
+        providers.add(Arc::new(FaultThenRecoverProvider {
+            call_number: AtomicUsize::new(0),
+            threshold: 2,
+        }));
+        let mut tools: ToolRegistry = Registry::new();
+        tools.add(Arc::new(DelayedTool {
+            name: "repeat",
+            delay: Duration::ZERO,
+        }));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (input_tx, input_rx) = mpsc::channel(256);
+        let runner = Arc::new(AgentRunner::new(
+            store,
+            providers,
+            tools,
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            event_tx,
+            input_tx.clone(),
+            Arc::new(AgentSpec {
+                name: "limited".to_string(),
+                provider: "fault-then-recover".to_string(),
+                system_prompt: "test".to_string(),
+                tools: ToolFilter::All,
+                max_turns: 2,
+                max_history_bytes: None,
+            }),
+        ));
+        let session_id = "recovers".to_string();
+        let loop_runner = Arc::clone(&runner);
+        let sid = session_id.clone();
+        let loop_handle = tokio::spawn(async move { loop_runner.run_loop(&sid, input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("loop forever".to_string()))
+            .await
+            .unwrap();
+        let fault = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let AgentEvent::Error(message) = event_rx.recv().await.unwrap() {
+                    break message;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(fault.contains("maximum turn limit"));
+        assert!(matches!(
+            runner.state(&session_id).await.unwrap(),
+            AgentState::Faulted(_)
+        ));
+
+        // Same actor, same input channel: a recovery prompt on the already-
+        // faulted session.
+        input_tx
+            .send(AgentInput::Prompt("try again".to_string()))
+            .await
+            .unwrap();
+        let recovered = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::Error(message) => panic!("re-faulted on recovery: {message}"),
+                    AgentEvent::TurnComplete => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(recovered.is_ok(), "recovery prompt did not settle in time");
+        assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
+
+        loop_handle.abort();
+    }
+
+    /// A single operation that genuinely exceeds `max_turns` still faults.
+    /// This is the safety-limit half of the per-operation-reset fix: the
+    /// reset happens once, at the accepted prompt, and does not fire again
+    /// inside the same operation just because turns keep accumulating.
+    #[tokio::test]
+    async fn single_operation_exceeding_max_turns_still_faults() {
+        let store = Arc::new(MockStore::new());
+        let mut providers: LlmProviderRegistry = Registry::new();
+        providers.add(Arc::new(LoopingProvider {
+            call_number: AtomicUsize::new(0),
+        }));
+        let mut tools: ToolRegistry = Registry::new();
+        tools.add(Arc::new(DelayedTool {
+            name: "repeat",
+            delay: Duration::ZERO,
+        }));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (input_tx, input_rx) = mpsc::channel(256);
+        let runner = Arc::new(AgentRunner::new(
+            store,
+            providers,
+            tools,
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            event_tx,
+            input_tx.clone(),
+            Arc::new(AgentSpec {
+                name: "limited".to_string(),
+                provider: "looping".to_string(),
+                system_prompt: "test".to_string(),
+                tools: ToolFilter::All,
+                max_turns: 3,
+                max_history_bytes: None,
+            }),
+        ));
+        let session_id = "single-op-overflow".to_string();
+        let loop_runner = Arc::clone(&runner);
+        let sid = session_id.clone();
+        let loop_handle = tokio::spawn(async move { loop_runner.run_loop(&sid, input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("loop forever".to_string()))
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let AgentEvent::Error(message) = event_rx.recv().await.unwrap() {
+                    break message;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(error.contains("maximum turn limit"));
+        assert!(matches!(
+            runner.state(&session_id).await.unwrap(),
+            AgentState::Faulted(message) if message.contains("maximum turn limit")
+        ));
+
+        loop_handle.abort();
+    }
+
     /// Concurrent tool completion (two ToolCompleted in a row).
     #[tokio::test]
     async fn concurrent_tool_completion() {
