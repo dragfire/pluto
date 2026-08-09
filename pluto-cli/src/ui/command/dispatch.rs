@@ -1,4 +1,4 @@
-//! Prompt submission and built-in command execution.
+//! Crate-private controller logic for prompt submission and built-in commands.
 
 use std::fmt;
 
@@ -64,7 +64,7 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DispatchError {
+pub(crate) enum DispatchError {
     UnknownCommand(CommandId),
     UnsupportedOrigin(CommandOrigin),
     InvalidInvocation(String),
@@ -95,7 +95,7 @@ impl fmt::Display for DispatchError {
 
 impl std::error::Error for DispatchError {}
 
-pub fn dispatch(
+pub(crate) fn dispatch(
     registry: &CommandRegistry,
     screen: &mut Screen,
     invocation: CommandInvocation,

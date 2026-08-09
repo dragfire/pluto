@@ -149,8 +149,8 @@ Separable from the rest of this document if you want a tighter diff.
 ## Files
 
 **Modified** — `pluto-cli/src/runtime/headless.rs` (`RunArgs`/`parse_args` gain four fields;
-`run_inner` reads the prompt from either source, builds `ToolsConfig.enabled` from `--tools`, reads
-the system prompt from `--system-prompt-file`); `Cargo.toml` (members: drop `repomap`, add
+`run_inner` reads the prompt from either source, builds a custom-agent tool filter from `--tools`,
+reads the system prompt from `--system-prompt-file`); `Cargo.toml` (members: drop `repomap`, add
 `pluto-bench`); `pluto-engine/Cargo.toml` and `pluto-cli/Cargo.toml` (drop the `repomap` dep).
 
 **Added** — `pluto-bench/` (deps: `serde`, `serde_json`, `toml`, `anyhow`, `chrono`, `tempfile`;

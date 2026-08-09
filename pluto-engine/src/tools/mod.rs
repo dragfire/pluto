@@ -10,7 +10,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 use thiserror::Error;
 
-use crate::config::ToolsConfig;
 use crate::providers::ToolCall;
 use crate::registry::{Named, Registry};
 
@@ -39,7 +38,13 @@ pub type ToolRegistry = Registry<dyn Tool>;
 
 impl ToolRegistry {
     pub fn schemas(&self) -> Vec<serde_json::Value> {
+        self.schemas_matching(|_| true)
+    }
+
+    /// Return schemas for tools accepted by `allowed`.
+    pub fn schemas_matching(&self, allowed: impl Fn(&str) -> bool) -> Vec<serde_json::Value> {
         self.items()
+            .filter(|(_, tool)| allowed(tool.name()))
             .map(|(_, tool)| {
                 serde_json::json!({
                     "type": "function",
@@ -68,9 +73,14 @@ impl ToolRegistry {
     }
 }
 
-pub fn build_registry(config: &ToolsConfig) -> ToolRegistry {
+/// Build the complete registry of tools compiled into Pluto.
+///
+/// Agent-level filters decide which of these tools an agent may use. Keeping
+/// registration independent of configuration ensures built-in agent behavior
+/// cannot be weakened by a local config file.
+pub fn build_registry() -> ToolRegistry {
     let mut reg: ToolRegistry = Registry::new();
-    let all_tools: Vec<Arc<dyn Tool>> = vec![
+    let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(fs::ReadFileTool),
         Arc::new(fs::ListDirectoryTool),
         Arc::new(fs::WriteFileTool),
@@ -79,16 +89,8 @@ pub fn build_registry(config: &ToolsConfig) -> ToolRegistry {
         Arc::new(bash::BashTool),
     ];
 
-    for tool in all_tools {
-        if config.enabled.contains(&tool.name().to_string()) {
-            reg.add(tool);
-        }
-    }
-
-    for configured_name in &config.enabled {
-        if !reg.values().any(|t| t.name() == configured_name) {
-            tracing::warn!("Unknown tool requested in config: {}", configured_name);
-        }
+    for tool in tools {
+        reg.add(tool);
     }
 
     reg
@@ -100,17 +102,7 @@ mod tests {
 
     #[test]
     fn registry_exposes_edit_file_and_has_no_list_dir_compatibility_alias() {
-        let registry = build_registry(&ToolsConfig {
-            enabled: vec![
-                "read_file".into(),
-                "write_file".into(),
-                "edit_file".into(),
-                "bash".into(),
-                "list_directory".into(),
-                "list_dir".into(),
-            ],
-            ..ToolsConfig::default()
-        });
+        let registry = build_registry();
         let names: Vec<_> = registry
             .schemas()
             .into_iter()
@@ -121,5 +113,20 @@ mod tests {
         // The tool the removed `list_dir` was replaced by is spelled in full;
         // the old name stays unknown rather than quietly aliasing to it.
         assert!(!names.iter().any(|name| name == "list_dir"));
+    }
+
+    #[test]
+    fn schema_filter_hides_tools_an_agent_cannot_use() {
+        let registry = build_registry();
+        let schemas = registry.schemas_matching(|name| {
+            matches!(name, "read_file" | "list_directory" | "search_files")
+        });
+        let mut names = schemas
+            .iter()
+            .map(|schema| schema["function"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+
+        assert_eq!(names, vec!["list_directory", "read_file", "search_files"]);
     }
 }

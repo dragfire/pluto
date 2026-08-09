@@ -84,7 +84,7 @@ pub async fn run() -> Result<()> {
     )
     .await;
 
-    let tools = tools::build_registry(&config.tools);
+    let tools = tools::build_registry();
     let spec: Arc<dyn Agent> = Arc::new(resolve_agent(
         &config.agent.active,
         &active_model,

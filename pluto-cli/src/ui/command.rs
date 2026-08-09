@@ -1,10 +1,10 @@
 //! The runtime command domain.
 //!
 //! The registry is deliberately data-only. Parsing and completion borrow the
-//! same process-lifetime snapshot; [`dispatch`] owns prompt submission and
-//! built-in command execution as a separate use-case layer.
+//! same process-lifetime snapshot. Prompt submission and built-in command
+//! execution live in the crate-private controller/use-case layer.
 
-pub mod dispatch;
+pub(crate) mod dispatch;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;

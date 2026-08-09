@@ -124,7 +124,7 @@ pub struct GoogleConfig {
     pub model: String,
 }
 
-/// Which tools are available and the limits they run under.
+/// Limits applied when tools execute.
 ///
 /// The limits live here rather than only on `[runtime]` because every entry
 /// point needs them: the interactive TUI previously fell back to
@@ -132,8 +132,6 @@ pub struct GoogleConfig {
 /// and truncated ordinary source files mid-read.
 #[derive(Debug, Deserialize)]
 pub struct ToolsConfig {
-    #[serde(default)]
-    pub enabled: Vec<String>,
     /// Ceiling on a single tool's returned output.
     #[serde(default = "default_tool_output_bytes")]
     pub max_output_bytes: usize,
@@ -163,7 +161,6 @@ fn default_tool_command_timeout() -> u64 {
 impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
-            enabled: Vec::new(),
             max_output_bytes: default_tool_output_bytes(),
             max_file_bytes: default_tool_file_bytes(),
             command_timeout_secs: default_tool_command_timeout(),
@@ -236,13 +233,11 @@ mod tests {
             active_provider = "lmstudio"
             [providers]
             [tools]
-            enabled = ["read_file"]
             max_output_bytes = 4096
             command_timeout_secs = 30
             "#,
         )
         .unwrap();
-        assert_eq!(config.tools.enabled, vec!["read_file".to_string()]);
         assert_eq!(config.tools.max_output_bytes, 4096);
         assert_eq!(config.tools.command_timeout_secs, 30);
         // Unset fields keep their default rather than zeroing.

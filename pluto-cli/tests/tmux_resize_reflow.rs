@@ -16,6 +16,8 @@ static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
 
 struct TmuxServer {
     socket: String,
+    // Kept alive for the lifetime of the Pluto process running in tmux.
+    _home: IsolatedHome,
     /// `@n`, the window's own id. Targets are taken from tmux rather than
     /// written as `pluto:0`, because a window's *index* depends on the
     /// `base-index` option — a developer with `base-index 1` set has no window
@@ -27,7 +29,15 @@ struct TmuxServer {
 }
 
 impl TmuxServer {
-    fn start(command: &str) -> Result<Self, String> {
+    fn start(workspace: &Path, binary: &Path, fixture: &Path) -> Result<Self, String> {
+        let home = IsolatedHome::new();
+        let command = format!(
+            "cd {} && HOME={} {} --mock-playback {}; pluto_status=$?; sleep 3; exit $pluto_status",
+            shell_quote(workspace),
+            shell_quote(home.path()),
+            shell_quote(binary),
+            shell_quote(fixture),
+        );
         let socket = format!(
             "pluto-resize-{}-{}",
             std::process::id(),
@@ -35,6 +45,7 @@ impl TmuxServer {
         );
         let mut server = Self {
             socket,
+            _home: home,
             window: String::new(),
             pane: String::new(),
         };
@@ -47,7 +58,7 @@ impl TmuxServer {
             "100",
             "-y",
             "30",
-            command,
+            &command,
         ])?;
         // Ids, not indices: see the field docs. Asked for once, after the
         // session exists, and used for every target from here on.
@@ -201,19 +212,8 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
     // alternate screen goes with it and the capture is empty, so this test
     // used to be racing a shutdown it could not see.
     let fixture = package.join("fixtures/resize-reflow.jsonl");
-    // Reflow behavior must not depend on the developer's persisted layout or
-    // history-row cap. The other tmux scenarios already isolate HOME because
-    // they mutate config; this read-only scenario needs the same isolation so
-    // its transcript-content assertions remain deterministic.
-    let home = IsolatedHome::new();
-    let command = format!(
-        "cd {} && HOME={} {} --mock-playback {}; pluto_status=$?; sleep 3; exit $pluto_status",
-        shell_quote(workspace),
-        shell_quote(home.path()),
-        shell_quote(binary),
-        shell_quote(&fixture),
-    );
-    let server = TmuxServer::start(&command).expect("start isolated tmux server");
+    let server =
+        TmuxServer::start(workspace, binary, &fixture).expect("start isolated tmux server");
 
     // Wait on the app, not the clock. Under a parallel workspace run, process
     // start and every tmux round trip stretch far enough that a fixed sleep
@@ -292,9 +292,8 @@ fn tmux_available() -> bool {
 
 /// A `HOME` of its own, holding the minimum config `bootstrap::run` demands.
 ///
-/// `/theme` persists the chosen theme to `~/.pluto/config.toml`. Run against
-/// the real `HOME`, this test would rewrite the developer's own settings, so
-/// it brings a home directory with it.
+/// Every tmux scenario uses this home so persisted layout, theme, model, and
+/// resize-reflow settings cannot affect the frame or be changed by the test.
 struct IsolatedHome {
     root: tempfile::TempDir,
 }
@@ -375,18 +374,11 @@ fn theme_switch_repaints_cemented_native_history() {
     // The same never-quitting fixture the resize test uses: playback must
     // outlive the switch, or the alternate screen goes with the process.
     let fixture = package.join("fixtures/resize-reflow.jsonl");
-    let home = IsolatedHome::new();
     // Themes resolve relative to the working directory, so the workspace root
     // is not incidental here — from anywhere else the catalog is empty and
     // every switch is rejected.
-    let command = format!(
-        "cd {} && HOME={} {} --mock-playback {}; pluto_status=$?; sleep 3; exit $pluto_status",
-        shell_quote(workspace),
-        shell_quote(home.path()),
-        shell_quote(binary),
-        shell_quote(&fixture),
-    );
-    let server = TmuxServer::start(&command).expect("start isolated tmux server");
+    let server =
+        TmuxServer::start(workspace, binary, &fixture).expect("start isolated tmux server");
 
     let started = server.capture_until(Duration::from_secs(15), |capture| {
         capture.contains(TURN_ONE[3])
@@ -453,15 +445,8 @@ fn model_switch_closes_the_palette_without_a_blank_band() {
         .expect("pluto-cli package has a workspace parent");
     let binary = Path::new(env!("CARGO_BIN_EXE_pluto-cli"));
     let fixture = package.join("fixtures/resize-reflow.jsonl");
-    let home = IsolatedHome::new();
-    let command = format!(
-        "cd {} && HOME={} {} --mock-playback {}; pluto_status=$?; sleep 3; exit $pluto_status",
-        shell_quote(workspace),
-        shell_quote(home.path()),
-        shell_quote(binary),
-        shell_quote(&fixture),
-    );
-    let server = TmuxServer::start(&command).expect("start isolated tmux server");
+    let server =
+        TmuxServer::start(workspace, binary, &fixture).expect("start isolated tmux server");
     let started = server.capture_until(Duration::from_secs(15), |capture| {
         capture.contains(TURN_ONE[3])
     });

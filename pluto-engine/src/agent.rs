@@ -32,7 +32,7 @@ pub enum ToolFilter {
     All,
     /// Agent may use only the named tools.
     Subset(Vec<String>),
-    /// Agent may not use any tools (e.g. a planning agent).
+    /// Agent may not use any tools.
     None,
 }
 
@@ -211,13 +211,17 @@ impl AgentSpec {
         }
     }
 
-    /// Built-in "plan" agent — planning-only, no tool execution.
+    /// Built-in "plan" agent — repository inspection without mutation.
     pub fn plan() -> Self {
         Self {
             name: "plan".to_string(),
             provider: "openrouter".to_string(),
             system_prompt: "You are a software architecture planner. Analyze the request and produce a concrete implementation plan without modifying the workspace.".to_string(),
-            tools: ToolFilter::None,
+            tools: ToolFilter::Subset(vec![
+                "read_file".to_string(),
+                "list_directory".to_string(),
+                "search_files".to_string(),
+            ]),
             max_turns: default_max_turns(),
             max_history_bytes: default_max_history_bytes(),
         }
@@ -1006,7 +1010,10 @@ impl<H: HistoryStore> AgentRunner<H> {
                         reasoning: None,
                     },
                 );
-                let schemas = this.tools.schemas();
+                let allowed_tools = this.spec().allowed_tools();
+                let schemas = this
+                    .tools
+                    .schemas_matching(|name| allowed_tools.is_allowed(name));
                 let mut stream = provider.stream(&history, &schemas).await?;
                 let mut assistant_text = String::new();
                 let mut reasoning_text = String::new();

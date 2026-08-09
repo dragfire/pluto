@@ -1,8 +1,9 @@
 # Pluto Tools Reference
 
-Built-in tools are registered by `pluto_engine::tools::build_registry` from the
-names in `[tools].enabled`. Unknown names, including the removed `list_dir`
-(superseded by `list_directory`), are invalid and produce a warning.
+All built-in tools are registered by `pluto_engine::tools::build_registry`.
+Built-in agents have code-defined access: `build` receives every tool, while
+`plan` receives the read-only inspection tools. Custom agents select tools with
+their `tools = "all" | "none" | [...]` setting.
 
 ## `read_file`
 
@@ -72,7 +73,7 @@ mutation targets are revalidated immediately before persistence.
 
 ```toml
 [tools]
-enabled = ["read_file", "write_file", "edit_file", "bash"]
+max_output_bytes = 65536
 
 [runtime]
 max_file_bytes = 16777216

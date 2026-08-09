@@ -188,6 +188,15 @@ fn resolves_built_in_and_custom_agents() {
     let build = resolve_agent("build", "configured-provider", &[]).unwrap();
     assert_eq!(build.provider, "configured-provider");
     assert_eq!(build.tools, ToolFilter::All);
+    let plan = resolve_agent("plan", "configured-provider", &[]).unwrap();
+    assert_eq!(
+        plan.tools,
+        ToolFilter::Subset(vec![
+            "read_file".to_string(),
+            "list_directory".to_string(),
+            "search_files".to_string(),
+        ])
+    );
 
     let custom = AgentSpec {
         name: "review".to_string(),

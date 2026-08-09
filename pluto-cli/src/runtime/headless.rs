@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 use pluto_engine::agent::{Agent, AgentEvent, AgentSpec, ToolFilter, ToolStatus};
-use pluto_engine::config::{EngineConfig, OpenAiRuntimeConfig, ToolsConfig};
+use pluto_engine::config::{EngineConfig, OpenAiRuntimeConfig};
 use pluto_engine::providers::{LlmProviderRegistry, openai::OpenAiCompatibleProvider};
 use pluto_engine::registry::Registry;
 use pluto_engine::store::SqliteStore;
@@ -181,19 +181,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
             "openai-compatible",
         )),
     );
-    let tools = pluto_engine::tools::build_registry(&ToolsConfig {
-        enabled: vec![
-            "read_file".to_string(),
-            "list_directory".to_string(),
-            "write_file".to_string(),
-            "edit_file".to_string(),
-            "search_files".to_string(),
-            "bash".to_string(),
-        ],
-        // Only tool selection is taken from here; this path's limits come from
-        // the `[runtime]` section below.
-        ..ToolsConfig::default()
-    });
+    let tools = pluto_engine::tools::build_registry();
     let policy = ExecutionPolicy::new(
         Duration::from_secs(runtime.command_timeout_secs),
         runtime.max_output_bytes,

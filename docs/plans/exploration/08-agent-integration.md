@@ -56,7 +56,7 @@ struct ExploreSearchArgs {
 ### Registration
 
 Add to the `all_tools` vec in `pluto-engine/src/tools/mod.rs:73`. Gating already exists: a tool only
-registers if `config.tools.enabled` contains its name (`:83`).
+registers every compiled-in tool; each agent's `ToolFilter` controls access.
 
 **They are absent from the default `enabled` list until 09 passes.** That is the dark-launch
 mechanism, and it costs nothing to build because it already exists. `headless.rs` hardcodes its own
