@@ -150,7 +150,12 @@ pub fn credential_environment(config: &ProvidersConfig) -> Vec<String> {
 
 /// Point an OpenAI-compatible base URL at its chat-completions endpoint, so a
 /// config may give either form.
-fn chat_completions_url(base_url: &str) -> String {
+///
+/// Public because every entry point has to agree on it. `pluto run` built its
+/// provider from the raw value instead, so the same `base_url` that worked in
+/// the TUI produced a 404 from a bare API root — and the 404 arrived as an HTML
+/// page, which is not a diagnosis.
+pub fn chat_completions_url(base_url: &str) -> String {
     if base_url.ends_with("/chat/completions") {
         base_url.to_string()
     } else {

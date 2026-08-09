@@ -9,7 +9,9 @@ use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 use pluto_engine::agent::{Agent, AgentEvent, AgentSpec, ToolFilter, ToolStatus};
 use pluto_engine::config::{EngineConfig, OpenAiRuntimeConfig};
-use pluto_engine::providers::{LlmProviderRegistry, openai::OpenAiCompatibleProvider};
+use pluto_engine::providers::{
+    LlmProviderRegistry, chat_completions_url, openai::OpenAiCompatibleProvider,
+};
 use pluto_engine::registry::Registry;
 use pluto_engine::store::SqliteStore;
 use pluto_engine::tools::{ExecutionContext, ExecutionPolicy};
@@ -176,7 +178,11 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         runtime.provider_id.clone(),
         Arc::new(OpenAiCompatibleProvider::new(
             reqwest::Client::new(),
-            runtime.base_url.clone(),
+            // Normalized the same way the TUI normalizes it. `--base-url` and
+            // the `base_url` config key mean an API root everywhere else, and
+            // taking the raw value here made the identical setting work in one
+            // entry point and 404 in the other.
+            chat_completions_url(&runtime.base_url),
             runtime.model.clone(),
             api_key,
             "openai-compatible",
@@ -420,6 +426,38 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// An API root must reach the same endpoint here as it does in the TUI.
+    /// Passing the resolved `base_url` straight to the provider made an
+    /// identical `[providers.*]` entry work interactively and 404 under
+    /// `pluto run` — and the 404 came back as an HTML page, so the failure
+    /// named nothing.
+    #[test]
+    fn a_bare_api_root_reaches_chat_completions() {
+        let resolved = |base: &str| {
+            let args = RunArgs {
+                base_url: Some(base.to_string()),
+                model: Some("m".to_string()),
+                ..RunArgs::default()
+            };
+            chat_completions_url(&resolve_runtime(&args, None).unwrap().base_url)
+        };
+
+        assert_eq!(
+            resolved("https://opencode.ai/zen/v1"),
+            "https://opencode.ai/zen/v1/chat/completions"
+        );
+        // A trailing slash is the same root.
+        assert_eq!(
+            resolved("https://opencode.ai/zen/v1/"),
+            "https://opencode.ai/zen/v1/chat/completions"
+        );
+        // Already-complete URLs are left alone, so existing scripts keep working.
+        assert_eq!(
+            resolved("https://opencode.ai/zen/v1/chat/completions"),
+            "https://opencode.ai/zen/v1/chat/completions"
+        );
+    }
 
     #[test]
     fn cli_values_override_runtime_configuration() {
