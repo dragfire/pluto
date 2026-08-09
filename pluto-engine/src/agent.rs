@@ -884,9 +884,7 @@ impl<H: HistoryStore> AgentRunner<H> {
             let mut approval_host_calls = HashSet::new();
             if let AgentInput::LlmCompleted { calls, .. } = &input {
                 let requirements = calls.iter().try_for_each(|call| {
-                    if self
-                        .tools
-                        .execution_requirement(call, &self.execution_context)?
+                    if self.tools.execution_requirement(call)?
                         == crate::tools::ExecutionRequirement::HostApproval
                     {
                         approval_host_calls.insert(call.id.clone());
