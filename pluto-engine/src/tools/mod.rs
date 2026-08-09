@@ -2,6 +2,7 @@ pub mod bash;
 pub mod context;
 pub mod diff;
 pub mod fs;
+mod runner;
 pub mod search;
 
 use std::sync::Arc;
@@ -104,7 +105,11 @@ impl From<String> for ToolOutput {
 pub trait Tool: Named + Send + Sync {
     fn description(&self) -> &'static str;
     fn schema(&self) -> serde_json::Value;
-    fn execution_requirement(&self, _raw_args: &str) -> Result<ExecutionRequirement> {
+    fn execution_requirement(
+        &self,
+        _raw_args: &str,
+        _ctx: &ExecutionContext,
+    ) -> Result<ExecutionRequirement> {
         Ok(ExecutionRequirement::Sandboxed)
     }
     async fn execute(
@@ -150,7 +155,7 @@ impl ToolRegistry {
     ) -> std::result::Result<ToolOutput, ToolError> {
         match self.get(&call.name) {
             Some(tool) => {
-                let requirement = tool.execution_requirement(&call.args)?;
+                let requirement = tool.execution_requirement(&call.args, ctx)?;
                 if requirement == ExecutionRequirement::HostApproval {
                     match grant.0 {
                         GrantKind::HostApproved => {}
@@ -171,10 +176,11 @@ impl ToolRegistry {
     pub fn execution_requirement(
         &self,
         call: &ToolCall,
+        ctx: &ExecutionContext,
     ) -> std::result::Result<ExecutionRequirement, ToolError> {
         match self.get(&call.name) {
             Some(tool) => tool
-                .execution_requirement(&call.args)
+                .execution_requirement(&call.args, ctx)
                 .map_err(ToolError::from),
             None => Err(ToolError::UnknownTool(call.name.clone())),
         }

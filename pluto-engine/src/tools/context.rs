@@ -6,12 +6,13 @@ use std::time::Duration;
 
 const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
-/// An external process that provides the sandbox/container security boundary.
+/// An optional external process that overrides Pluto's native command runner.
 ///
 /// Pluto writes one JSON request to the runner's stdin. The runner's stdout,
 /// stderr, and exit status are treated as those of the sandboxed command. This
-/// keeps Docker, Podman, local VMs, and platform-specific sandboxes out of the
-/// engine while preserving an argv boundary (no configuration shell parsing).
+/// keeps Docker, Podman, and local VMs out of the engine while preserving an
+/// argv boundary (no configuration shell parsing). When absent, Pluto selects
+/// a supported native backend or requests approval before host execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalRunnerConfig {
     executable: PathBuf,

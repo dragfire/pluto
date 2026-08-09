@@ -150,8 +150,8 @@ pub struct ToolsConfig {
     /// How long a `bash` command may run before its process group is killed.
     #[serde(default = "default_tool_command_timeout")]
     pub command_timeout_secs: u64,
-    /// External executable implementing `pluto.external-runner/v1`.
-    /// Without one, sandboxed bash calls fail closed.
+    /// Optional override implementing `pluto.external-runner/v1`.
+    /// When absent, Pluto selects its native runner.
     #[serde(default)]
     pub sandbox_runner: Option<SandboxRunnerConfig>,
 }

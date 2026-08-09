@@ -64,15 +64,23 @@ non-UTF-8 input, special files, and oversized results fail without mutation.
 
 ## `bash`
 
-Runs a command through the configured external sandbox runner by default.
-`execution = "host"` requests host execution and pauses the interactive agent
-until the user allows that exact tool-call batch once or denies it. There is no
-automatic sandbox-to-host fallback. Headless mode has no trusted approval
-channel and therefore denies every host request.
+Runs a command through Pluto's native workspace runner by default. On macOS,
+the current backend uses Seatbelt via the system `sandbox-exec`: persistent
+writes are limited to the workspace, host files remain readable so installed
+toolchains work, the OS temporary directory is writable scratch space, and
+network access is denied. These are explicit capabilities—not a claim that the
+command cannot observe anything outside the workspace.
 
-The runner is an argv-configured executable, not a shell template. Pluto starts
-it in the workspace, removes configured provider credentials from its process
-environment, and writes one JSON object to stdin:
+On a platform without a supported native backend, the same call enters the
+host-approval flow instead of running unrestricted. `execution = "host"`
+requests that flow explicitly. The interactive agent pauses until the user
+allows the exact tool-call batch once or denies it. Headless mode has no trusted
+approval channel and therefore denies every host request.
+
+An external runner is an optional override for stronger isolation or another
+container/runtime backend. It is an argv-configured executable, not a shell
+template. Pluto starts it in the workspace, removes configured provider
+credentials from its process environment, and writes one JSON object to stdin:
 
 ```json
 {"protocol":"pluto.external-runner/v1","workspace":"/absolute/workspace","command":"cargo test"}
@@ -85,8 +93,8 @@ runner remains responsible for terminating descendants inside its boundary. A
 runner may wrap Docker, Podman, a VM, or a platform-native sandbox;
 the protocol deliberately does not make the engine depend on one backend.
 
-Without `[tools.sandbox_runner]`, sandboxed bash calls fail closed and explain
-that no runner is configured.
+Without `[tools.sandbox_runner]`, the native backend is used; this configuration
+does not introduce a Docker, Podman, image-download, or daemon dependency.
 
 ## Runtime limits
 
