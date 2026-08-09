@@ -440,6 +440,34 @@ mod tests {
         assert!(again.contains("unchanged"), "{again}");
     }
 
+    /// The other half of the deadlock guard. When a trim elides the earlier
+    /// read, the runner tells the ledger to forget the path; the next read must
+    /// then return content, not a digest pointing at output that is gone.
+    #[tokio::test]
+    async fn forgetting_a_read_makes_the_next_one_return_content() {
+        let (root, ctx) = context(4096, 4096);
+        let path = root.path().join("text.txt");
+        fs::write(&path, "one\ntwo\n").unwrap();
+        let read = |args: serde_json::Value| async { execute(&ReadFileTool, args, &ctx).await };
+
+        read(serde_json::json!({"absolute_path": path}))
+            .await
+            .unwrap();
+        assert!(
+            read(serde_json::json!({"absolute_path": path}))
+                .await
+                .unwrap()
+                .contains("unchanged")
+        );
+
+        ctx.forget_read(path.to_str().unwrap());
+
+        let after = read(serde_json::json!({"absolute_path": path}))
+            .await
+            .unwrap();
+        assert_eq!(after, "one\ntwo\n");
+    }
+
     /// The escape hatch has to actually work, or the model has no way back to
     /// content it genuinely needs in front of it.
     #[tokio::test]

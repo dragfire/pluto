@@ -1001,6 +1001,13 @@ impl<H: HistoryStore> AgentRunner<H> {
                 let mut history = this.history_store.load_history(&session_id).await?;
                 let budget = this.spec().max_history_bytes();
                 let trim = trim_history(&mut history, budget);
+                // The elided read is no longer in the conversation, so the
+                // ledger must stop answering for it — otherwise the stub says
+                // "re-run the call" and the re-run says "unchanged, the earlier
+                // read still stands", with no way back to the file.
+                for path in &trim.elided_reads {
+                    this.execution_context.forget_read(path);
+                }
                 if trim.touched() > this.trim_reported.swap(trim.touched(), Ordering::Relaxed) {
                     // Silent trimming is what made a runaway session look like a
                     // model problem: the agent kept re-reading files it had
@@ -1424,18 +1431,28 @@ fn message_bytes(message: &Message) -> usize {
 /// Kept apart because they mean different things to a user: an elided tool
 /// result can be re-fetched by re-running the call, while a dropped message is
 /// gone from the request for good.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct TrimOutcome {
     /// Messages removed from the request entirely.
     dropped: usize,
     /// Tool results whose content was replaced by a stub.
     elided: usize,
+    /// `absolute_path` arguments of the `read_file` calls whose results were
+    /// elided.
+    ///
+    /// The session read ledger has to forget these. Otherwise the two halves of
+    /// this optimisation deadlock: the trim replaces a read with a stub saying
+    /// "re-run the call if you need it", the ledger answers that re-run with
+    /// "unchanged, the earlier read still stands" — and the earlier read is the
+    /// stub. The model would have no way back to the file short of guessing at
+    /// `force`.
+    elided_reads: Vec<String>,
 }
 
 impl TrimOutcome {
     /// Messages the trim touched at all — the signal for "has the boundary
     /// moved since last time", which is what gates the user-facing notice.
-    fn touched(self) -> usize {
+    fn touched(&self) -> usize {
         self.dropped + self.elided
     }
 }
@@ -1449,12 +1466,14 @@ const RETAINED_TOOL_RESULTS: usize = 10;
 
 /// What one elision pass achieved. A named pair, because `(usize, usize)` of
 /// bytes and messages is two same-typed fields waiting to be swapped.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Elision {
     /// Bytes removed from the request.
     reclaimed: usize,
     /// Tool results replaced by a stub.
     elided: usize,
+    /// Paths whose `read_file` results were among them.
+    elided_reads: Vec<String>,
 }
 
 /// The share of the budget the retained working set may occupy.
@@ -1497,10 +1516,15 @@ fn retention_cutoff(history: &[Message], elidable: &[usize], budget: usize) -> u
 fn elide_oldest_tool_results(history: &mut [Message], target: usize, budget: usize) -> Elision {
     // Owned, because the stubs are written back into the same slice these names
     // were read from.
-    let names: HashMap<String, String> = history
+    let calls: HashMap<String, (String, String)> = history
         .iter()
         .flat_map(|message| message.tool_calls.iter())
-        .map(|call| (call.id.as_str().to_string(), call.name.clone()))
+        .map(|call| {
+            (
+                call.id.as_str().to_string(),
+                (call.name.clone(), call.args.clone()),
+            )
+        })
         .collect();
 
     let elidable = history
@@ -1513,16 +1537,17 @@ fn elide_oldest_tool_results(history: &mut [Message], target: usize, budget: usi
 
     let mut reclaimed = 0usize;
     let mut elided = 0usize;
+    let mut elided_reads = Vec::new();
     for &index in &elidable[..cutoff] {
         if reclaimed >= target {
             break;
         }
         let before = message_bytes(&history[index]);
-        let tool = history[index]
+        let call = history[index]
             .tool_call_id
             .as_deref()
-            .and_then(|id| names.get(id))
-            .map_or("a tool", String::as_str);
+            .and_then(|id| calls.get(id));
+        let tool = call.map_or("a tool", |(name, _)| name.as_str());
         let stub = format!(
             "[{before} bytes of {tool} output elided to fit the request budget. \
              Re-run the call if you still need it.]"
@@ -1532,11 +1557,37 @@ fn elide_oldest_tool_results(history: &mut [Message], target: usize, budget: usi
         if stub.len() >= history[index].content.len() {
             continue;
         }
+        if let Some((name, args)) = call
+            && name == READ_FILE_TOOL
+            && let Some(path) = read_file_path(args)
+        {
+            elided_reads.push(path);
+        }
         history[index].content = stub;
         reclaimed += before - message_bytes(&history[index]);
         elided += 1;
     }
-    Elision { reclaimed, elided }
+    Elision {
+        reclaimed,
+        elided,
+        elided_reads,
+    }
+}
+
+/// The tool whose elided results must be forgotten by the read ledger.
+const READ_FILE_TOOL: &str = "read_file";
+
+/// The `absolute_path` a `read_file` call asked for.
+///
+/// Best-effort by design: unparseable arguments mean the ledger keeps an entry
+/// it might have dropped, which costs a re-read that answers with a digest. The
+/// alternative — failing the trim — would cost the whole request.
+fn read_file_path(args: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(args)
+        .ok()?
+        .get("absolute_path")?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// Trim `history` to fit `budget`, keeping the exchange well-formed and the task
@@ -1610,7 +1661,11 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOutcome {
     let target = (total - budget).div_ceil(chunk) * chunk;
 
     // Stage 1: reclaim from re-derivable tool output, keeping every message.
-    let Elision { reclaimed, elided } = elide_oldest_tool_results(history, target, budget);
+    let Elision {
+        reclaimed,
+        elided,
+        elided_reads,
+    } = elide_oldest_tool_results(history, target, budget);
     if reclaimed >= target {
         tracing::debug!(
             elided,
@@ -1618,7 +1673,11 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOutcome {
             budget,
             "elided old tool results to fit the request budget"
         );
-        return TrimOutcome { dropped: 0, elided };
+        return TrimOutcome {
+            dropped: 0,
+            elided,
+            elided_reads,
+        };
     }
 
     // Stage 2: eliding everything eligible was not enough — a conversation of
@@ -1636,7 +1695,11 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOutcome {
         start -= 1;
     }
     if start == 0 {
-        return TrimOutcome { dropped: 0, elided };
+        return TrimOutcome {
+            dropped: 0,
+            elided,
+            elided_reads,
+        };
     }
 
     let pinned = pinned_prompts(history, start);
@@ -1654,7 +1717,11 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOutcome {
         budget,
         "trimmed conversation history to fit the request budget"
     );
-    TrimOutcome { dropped, elided }
+    TrimOutcome {
+        dropped,
+        elided,
+        elided_reads,
+    }
 }
 
 /// The user messages before `start` that must survive the drop: the session's
@@ -1993,6 +2060,51 @@ mod history_tests {
         assert_eq!(reasoning, 40, "every reasoning trace survived");
         let total: usize = history.iter().map(message_bytes).sum();
         assert!(total <= 32 * 1024, "still over budget: {total}");
+    }
+
+    /// The two halves of this optimisation must not deadlock. Eliding a
+    /// `read_file` result removes it from the conversation, so the read ledger
+    /// has to forget the path — otherwise the stub says "re-run the call" and
+    /// the re-run says "unchanged, the earlier read still stands", and the
+    /// model has no way back to a file it can still see referenced.
+    #[test]
+    fn eliding_a_read_reports_its_path_so_the_ledger_can_forget_it() {
+        let mut history = vec![message(Role::User, "task")];
+        for index in 0..40 {
+            let mut reading = call(&format!("c{index}"));
+            reading.tool_calls[0].args = format!(r#"{{"absolute_path":"src/file{index}.rs"}}"#);
+            history.push(reading);
+            history.push(result(&format!("c{index}"), &"x".repeat(4096)));
+        }
+        let trim = trim_history(&mut history, 32 * 1024);
+
+        assert!(trim.elided > 0, "nothing was elided");
+        assert_eq!(
+            trim.elided_reads.len(),
+            trim.elided,
+            "every elided read should report its path"
+        );
+        assert!(trim.elided_reads.contains(&"src/file0.rs".to_string()));
+        // The retained newest reads are not forgotten: their content is still
+        // in the conversation, so the ledger should keep answering for them.
+        assert!(!trim.elided_reads.contains(&"src/file39.rs".to_string()));
+    }
+
+    /// Only `read_file` results feed the ledger, so only they are reported.
+    #[test]
+    fn eliding_another_tool_reports_no_path() {
+        let mut history = vec![message(Role::User, "task")];
+        for index in 0..40 {
+            let mut running = call(&format!("c{index}"));
+            running.tool_calls[0].name = "bash".to_string();
+            running.tool_calls[0].args = r#"{"command":"ls"}"#.to_string();
+            history.push(running);
+            history.push(result(&format!("c{index}"), &"x".repeat(4096)));
+        }
+        let trim = trim_history(&mut history, 32 * 1024);
+
+        assert!(trim.elided > 0, "nothing was elided");
+        assert!(trim.elided_reads.is_empty(), "{:?}", trim.elided_reads);
     }
 
     /// The stub names the tool, so the model can judge whether re-running the

@@ -133,6 +133,25 @@ impl ExecutionContext {
             .insert(path.to_path_buf(), ReadRecord { digest, lines });
     }
 
+    /// Drop what the ledger knows about `raw_path`, so the next read returns
+    /// content rather than a digest.
+    ///
+    /// Called when the earlier read has left the conversation — a trim elided
+    /// it — at which point "unchanged since you read it" is no longer a useful
+    /// answer, because the model can no longer see what it read.
+    pub fn forget_read(&self, raw_path: &str) {
+        match self.resolve_existing(raw_path) {
+            Ok(path) => {
+                self.ledger().remove(&path);
+            }
+            // A path that no longer resolves cannot be read either, so its
+            // ledger entry is unreachable rather than wrong.
+            Err(error) => {
+                tracing::debug!(%raw_path, %error, "not forgetting an unresolvable read");
+            }
+        }
+    }
+
     /// The ledger is a cache, so a panic in another thread must not take reads
     /// down with it — recover the guard rather than propagating the poison.
     fn ledger(&self) -> MutexGuard<'_, HashMap<PathBuf, ReadRecord>> {
