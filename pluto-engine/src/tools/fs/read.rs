@@ -56,11 +56,16 @@ impl Named for ReadFileTool {
 #[async_trait]
 impl Tool for ReadFileTool {
     fn description(&self) -> &'static str {
-        "Reads a regular UTF-8 file. Call with only absolute_path to read the whole file — \
-         this is the normal usage and is safe at any size, because an oversized read returns \
-         a prefix plus a next_line cursor to resume from. Use start_line/end_line only to \
-         resume a truncated read or to re-read a known region of a large file; do not \
-         paginate through a file you could read in one call."
+        "Reads a regular UTF-8 file. Call with only absolute_path to read the whole file; \
+         this is safe at any size, because an oversized read returns a prefix plus a \
+         next_line cursor to resume from. Read whole when you need the whole file — a \
+         file you are about to edit, or one small enough to hold in view. When you want \
+         one definition or one region of a large file, search_files for it first and then \
+         read a range around the hit: one extra call costs far less than the file. Do not \
+         paginate through a file you could read in one call. Re-reading a file this \
+         session already read, unchanged since, answers with its digest instead of the \
+         content — the earlier read still stands; pass force: true if you need the text \
+         in front of you again."
     }
 
     fn schema(&self) -> serde_json::Value {

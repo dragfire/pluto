@@ -8,13 +8,22 @@ their `tools = "all" | "none" | [...]` setting.
 ## `read_file`
 
 Reads regular UTF-8 files inside the workspace. `absolute_path` is required.
-Optional `start_line` and `line_count` are positive integers;
-`include_line_numbers` and `include_metadata` default to `false`.
+Optional `start_line` and `end_line` are positive, one-based and inclusive;
+`include_line_numbers`, `include_metadata`, and `force` default to `false`.
 
-An untruncated default read preserves the exact legacy file contents. Advanced
-or truncated reads contain complete lines only and end with JSON metadata that
+An untruncated default read preserves the exact file contents. Ranged or
+truncated reads contain complete lines only and end with JSON metadata that
 reports the SHA-256 digest, total and returned line ranges, truncation, and the
-next line. Use pagination when a file exceeds the configured output budget.
+next line. Use `start_line`/`end_line` when a file exceeds the configured output
+budget, or to look at one region of a large file.
+
+A whole-file read is recorded in a per-session ledger keyed by canonical path.
+Reading the same path again while its digest is unchanged returns a short notice
+naming the digest and line count rather than the content, on the grounds that
+the earlier read is still in the conversation; `force: true` returns the content
+anyway. Ranged and truncated reads are outside the ledger entirely — they
+neither answer from it nor record into it, because a window says nothing about
+the rest of the file.
 
 ## `list_directory`
 
