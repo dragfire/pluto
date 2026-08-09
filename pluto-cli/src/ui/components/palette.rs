@@ -15,7 +15,18 @@ pub struct PaletteView;
 
 impl View for PaletteView {
     fn render(&self, ctx: &mut ViewContext) {
-        for row in render_palette(ctx.screen, ctx.registry, ctx.width, ctx.theme) {
+        let rows = render_palette(ctx.screen, ctx.registry, ctx.width, ctx.theme);
+        if rows.is_empty() {
+            return;
+        }
+        // Palette choices are a live control surface, not continuation text.
+        // Give them one row of air after durable transcript content, while the
+        // composer itself remains attached to the palette footer.
+        if matches!(ctx.lines.last(), Some(line) if line.region == Region::Cement) {
+            ctx.push_plain(Region::Palette, "", None);
+        }
+        ctx.push_line(palette_top_rule(ctx.width, ctx.theme));
+        for row in rows {
             ctx.push_line(row);
         }
     }
@@ -72,6 +83,17 @@ fn render_palette(
     }
     lines.push(palette_footer(max_width, theme));
     lines
+}
+
+/// Visually separates the command chooser from the durable transcript without
+/// enclosing it in a box; the composer remains directly below the palette.
+fn palette_top_rule(width: u16, theme: &Theme) -> RenderLine {
+    RenderLine {
+        region: Region::Palette,
+        spans: vec![styled(&"─".repeat(usize::from(width.max(1))), theme.muted)],
+        cement_id: None,
+        attributes: Attributes::default(),
+    }
 }
 
 fn palette_footer(width: usize, theme: &Theme) -> RenderLine {

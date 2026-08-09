@@ -8,4 +8,5 @@ expression: "text.join(\"\\n\")"
   … +4 lines · ctrl+o to expand
 
 ✓ Listed    pluto-cli/src/ui — 2 entries
+
 ›

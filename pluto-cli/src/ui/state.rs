@@ -81,6 +81,14 @@ impl UiState {
         self.model.set_model(id);
     }
 
+    /// Cement session identity after bootstrap preferences and before resume.
+    pub fn start_session(&mut self, session_id: &str) -> anyhow::Result<()> {
+        let tips = crate::ui::header_tips::HeaderTips::bundled().map_err(anyhow::Error::msg)?;
+        self.model
+            .start_session(session_id, tips.for_session(session_id));
+        Ok(())
+    }
+
     /// Seed a resumed session's transcript onto a fresh model. Like
     /// `apply_config`, a bootstrap-time write that happens before any reducer
     /// transition — not a reducer path, and never called once the loop runs.

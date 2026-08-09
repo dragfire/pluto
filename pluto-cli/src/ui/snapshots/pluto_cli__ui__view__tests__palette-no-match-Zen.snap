@@ -2,6 +2,7 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
+────────────────────────────────────────────────────────────────────────────────
 ▸ expand  expand tool output
 ↑↓ move  →/Enter open  ← back  Tab complete  Esc close
 › /expand

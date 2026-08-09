@@ -311,6 +311,7 @@ pub fn dispatch(
             // Mirror `Theme`: reflect the choice on the model now, then hand the
             // runner swap + config persistence to the runtime.
             screen.set_model(id.clone());
+            screen.cement_session_metadata_update();
             vec![UiEffect::SetModel { id }, UiEffect::PersistPreferences]
         }
     };

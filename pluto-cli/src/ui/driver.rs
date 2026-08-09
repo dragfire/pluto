@@ -181,14 +181,32 @@ impl<B: Backend> NewDriver<B> {
     ) -> Result<(), B::Error> {
         let live = live_lines(frame);
         let old_area = self.viewport.area();
-        let clipped = if purge {
+        let mut clipped = if purge {
             self.viewport
                 .layout_after_purge(frame.viewport, live.len(), history.len())
         } else {
             self.viewport
                 .layout(frame.viewport, live.len(), history.len())
         };
-        let area = self.viewport.area();
+        let mut area = self.viewport.area();
+        // A palette close can shrink the live region by several rows while a
+        // model-change event adds only one or two cement rows. The ordinary
+        // anchor reserves that entire vacated band, producing visible blanks
+        // between the durable event and the composer. Fill the new cement at
+        // the old live top, then place the remaining live rows immediately
+        // after it; no native history is replayed or discarded.
+        let inline_rows = if purge {
+            0
+        } else {
+            cement_inline_rows(history.len(), area.y, old_area.y)
+        };
+        let compact_top = old_area.y.saturating_add(inline_rows as u16);
+        if inline_rows > 0 && compact_top < area.y {
+            clipped =
+                self.viewport
+                    .reclaim_vacated_live_rows(frame.viewport, live.len(), compact_top);
+            area = self.viewport.area();
+        }
 
         self.transaction(|this| {
             if purge {
@@ -241,11 +259,6 @@ impl<B: Backend> NewDriver<B> {
             // into that vacated band in place (no scroll) so no eviction can
             // emit blank rows, and only scroll for the remaining lines, whose
             // evictions are genuine cement in scroll order.
-            let inline_rows = if purge {
-                0
-            } else {
-                cement_inline_rows(history.len(), area.y, old_area.y)
-            };
             for (index, line) in history.iter().take(inline_rows).enumerate() {
                 this.backend.command(TerminalCommand::MoveTo {
                     column: 0,

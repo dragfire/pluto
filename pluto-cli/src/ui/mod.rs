@@ -6,6 +6,7 @@ pub mod contract;
 pub mod driver;
 pub mod frame;
 pub mod geometry;
+mod header_tips;
 pub mod markdown;
 pub mod model;
 pub mod profile;
@@ -27,6 +28,88 @@ mod regression_seeds {
     use crate::ui::render::{RenderFrame, RenderIntent};
     use crate::ui::term::{TermOp, VirtualTerminal};
     use crate::ui::view;
+
+    #[test]
+    fn durable_model_change_stays_adjacent_to_the_composer() {
+        let size = Size::new(80, 12);
+        let mut screen = Screen::new();
+        screen.set_model("before".to_string());
+        screen.start_session("session", "tip");
+        for index in 0..12 {
+            screen.input = format!("history {index}");
+            screen.submit_input();
+            screen.cement_live();
+        }
+        let compiler = FrameCompiler::new(Theme::dark());
+        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+        let initial = compiler.compile_layout(
+            view::normalize(&mut screen, compiler.theme(), size.width - 1, size.height),
+            size,
+        );
+        driver.render(&initial, &RenderFrame::default()).unwrap();
+
+        screen.set_model("after".to_string());
+        screen.cement_session_metadata_update();
+        let changed = compiler.compile_layout(
+            view::normalize(&mut screen, compiler.theme(), size.width - 1, size.height),
+            size,
+        );
+        driver.render(&changed, &initial).unwrap();
+        let visible = driver.backend().visible_lines();
+        let update = visible
+            .iter()
+            .position(|row| row.contains("Model changed to after"))
+            .expect("model-change record should remain visible");
+        let input = visible[update + 1..]
+            .iter()
+            .position(|row| row.starts_with('╭'))
+            .map(|offset| update + 1 + offset)
+            .expect("composer top border should remain visible");
+        assert_eq!(
+            input,
+            update + 1,
+            "a compact durable update must not leave a blank band: {visible:?}"
+        );
+    }
+
+    #[test]
+    fn palette_close_does_not_leave_a_gap_before_the_composer() {
+        let size = Size::new(80, 16);
+        let mut screen = Screen::new();
+        screen.start_session("session", "tip");
+        screen.set_input("/");
+        let compiler = FrameCompiler::new(Theme::dark());
+        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+        let initial = compiler.compile_layout(
+            view::normalize(&mut screen, compiler.theme(), size.width - 1, size.height),
+            size,
+        );
+        driver.render(&initial, &RenderFrame::default()).unwrap();
+
+        screen.clear_input_and_dismiss();
+        screen.set_model("after".to_string());
+        screen.cement_session_metadata_update();
+        let changed = compiler.compile_layout(
+            view::normalize(&mut screen, compiler.theme(), size.width - 1, size.height),
+            size,
+        );
+        driver.render(&changed, &initial).unwrap();
+        let visible = driver.backend().visible_lines();
+        let update = visible
+            .iter()
+            .position(|row| row.contains("Model changed to after"))
+            .expect("model-change record should remain visible");
+        let input = visible[update + 1..]
+            .iter()
+            .position(|row| row.starts_with('╭'))
+            .map(|offset| update + 1 + offset)
+            .expect("composer top border should remain visible");
+        assert_eq!(
+            input,
+            update + 1,
+            "closed palette rows leaked between the update and composer: {visible:?}"
+        );
+    }
 
     /// Repeated shrink/grow while the spinner advances must rebuild canonical
     /// history and leave one bottom-aligned live footer.

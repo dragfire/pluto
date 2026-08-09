@@ -2,6 +2,7 @@
 //! view over `Screen::cemented` / `Screen::live`; no behavior.
 
 use crate::theme::Theme;
+use crate::ui::components::header::{render_session_header, render_session_update};
 use crate::ui::components::text::{
     styled, styled_bold, themed_wrapped, trim_trailing_blank_rows, wrap_styled, wrap_text,
 };
@@ -217,6 +218,12 @@ pub(crate) fn render_cemented_item(
     truncated_ordinal: Option<usize>,
 ) -> Vec<Row> {
     match &item.content {
+        LiveContent::SessionHeader {
+            session_id,
+            model,
+            tip,
+        } => render_session_header(session_id, model, tip, width, theme),
+        LiveContent::SessionUpdate(message) => render_session_update(message, width, theme),
         LiveContent::ToolComplete { output, .. } => {
             render_tool(item, output, width, theme, layout, truncated_ordinal)
         }
@@ -588,12 +595,25 @@ pub(crate) fn render_item(
     layout: UiLayout,
 ) -> Vec<Row> {
     match item {
+        // Session records are cement-only. Keeping them out of the live
+        // renderer makes that invariant explicit.
+        LiveContent::SessionHeader { .. } | LiveContent::SessionUpdate { .. } => Vec::new(),
         LiveContent::Empty => Vec::new(),
-        LiveContent::Spinner { label } => rows(themed_wrapped(
-            &format!("{} {}…", SPINNER_FRAMES[tick % SPINNER_FRAMES.len()], label),
-            width,
-            theme.assistant,
-        )),
+        LiveContent::Spinner { label } => {
+            // Zen deliberately keeps the wait label still. A tick redraw of a
+            // single line is conspicuous in its sparse layout, especially on
+            // terminals that do not honor synchronized updates.
+            let marker = if matches!(layout, UiLayout::Zen) {
+                "·"
+            } else {
+                SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]
+            };
+            rows(themed_wrapped(
+                &format!("{marker} {label}…"),
+                width,
+                theme.assistant,
+            ))
+        }
         // Markdown arrives as semantic rows of styled spans, themed and wrapped
         // in one pass (`ui::markdown`) — not as opaque pre-styled ANSI.
         LiveContent::Markdown(source) => markdown::render(source, width, theme),
@@ -624,8 +644,9 @@ pub(crate) fn render_item(
 
 #[cfg(test)]
 mod tests {
-    use super::{group_headline_spans, pad};
+    use super::{group_headline_spans, pad, render_item};
     use crate::theme::Theme;
+    use crate::ui::model::{LiveContent, UiLayout};
 
     /// The verb gets its own accent but keeps the count and the trailing pad on
     /// the same width budget `pad` reserves, so a split never shifts the targets
@@ -648,5 +669,20 @@ mod tests {
         let concat: String = spans.iter().map(|s| s.text()).collect();
         assert_eq!(concat, pad("Read 1 file", 10));
         assert_eq!(concat, "Read 1 file  ");
+    }
+
+    #[test]
+    fn zen_keeps_the_thinking_label_static_across_ticks() {
+        let spinner = LiveContent::Spinner {
+            label: "Thinking".to_string(),
+        };
+        let theme = Theme::dark();
+        let zen_initial = render_item(&spinner, 80, 0, &theme, UiLayout::Zen);
+        let zen_next = render_item(&spinner, 80, 1, &theme, UiLayout::Zen);
+        assert_eq!(zen_initial, zen_next);
+
+        let transcript_initial = render_item(&spinner, 80, 0, &theme, UiLayout::Transcript);
+        let transcript_next = render_item(&spinner, 80, 1, &theme, UiLayout::Transcript);
+        assert_ne!(transcript_initial, transcript_next);
     }
 }

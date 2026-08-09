@@ -12,6 +12,7 @@
 //! Transcript and status are stateless views (no behavior); input and palette
 //! pair a behavior with a view.
 
+pub mod header;
 pub mod input;
 pub mod palette;
 pub mod status;

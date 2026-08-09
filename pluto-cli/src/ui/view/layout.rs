@@ -57,7 +57,21 @@ fn layout_impl(
     // The palette is part of the live tail, so its rows naturally contribute
     // to caret derivation and repaint height.
     PaletteView.render(&mut ctx);
-    if screen.layout.shows_input_chrome() && !ctx.cement_live_separator {
+    let compact_session_update = matches!(
+        screen.cemented.last().map(|item| &item.content),
+        Some(crate::ui::model::LiveContent::SessionUpdate(_))
+    );
+    let palette_visible = screen.palette().is_some_and(|palette| !palette.dismissed);
+    // Transcript's input box supplies its own visual boundary. Zen has no
+    // chrome, so its ordinary composer needs one spacer; an open palette is
+    // already the composer's visual boundary and stays attached to it.
+    let zen_input_spacer = !palette_visible && !screen.layout.shows_input_chrome();
+    if (screen.layout.shows_input_chrome()
+        && !ctx.cement_live_separator
+        && !compact_session_update
+        && !palette_visible)
+        || zen_input_spacer
+    {
         ctx.push_plain(Region::InputChrome, "", None);
     }
     InputView.render(&mut ctx);

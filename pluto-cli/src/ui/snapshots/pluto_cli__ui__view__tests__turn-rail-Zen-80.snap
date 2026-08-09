@@ -9,5 +9,6 @@ expression: "text.join(\"\\n\")"
 ╰ ✓ bash      cargo test                                                       2
     … +6 lines · ctrl+o to expand
 
-⠋ Thinking…
+· Thinking…
+
 ›

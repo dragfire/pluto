@@ -69,6 +69,15 @@ pub enum LiveContent {
     /// "finished but displayed nothing" state it exists to prevent.
     Notice(String),
     Echo(String),
+    /// The durable first record of a terminal session. It is cemented before
+    /// resumed history so resize replay can retain identity and orientation.
+    SessionHeader {
+        session_id: String,
+        model: String,
+        tip: String,
+    },
+    /// A compact, append-only notification for a session preference change.
+    SessionUpdate(String),
 }
 
 /// One call folded into a [`LiveContent::ToolGroup`]. No `status`: only
@@ -801,6 +810,7 @@ impl Screen {
             false
         } else {
             self.layout = layout;
+            self.cement_session_update(format!("Layout changed to {}", layout.label()));
             true
         }
     }
@@ -907,10 +917,11 @@ impl Screen {
 
     pub fn toggle_mode(&mut self) {
         self.mode = self.mode.toggle();
+        self.cement_session_update(format!("Mode changed to {}", self.mode.label()));
     }
 
     pub fn cycle_layout(&mut self) {
-        self.layout = self.layout.cycle();
+        self.set_layout(self.layout.cycle());
     }
 
     /// Record the active model id (see `.model`). Called at bootstrap and by
@@ -918,6 +929,39 @@ impl Screen {
     /// as `default_model`.
     pub fn set_model(&mut self, id: String) {
         self.model = id;
+    }
+
+    /// Bootstrap the header after preferences are applied and before restored
+    /// history. A session gets exactly one root header.
+    pub fn start_session(&mut self, session_id: impl Into<String>, tip: impl Into<String>) {
+        if self
+            .cemented
+            .iter()
+            .any(|item| matches!(item.content, LiveContent::SessionHeader { .. }))
+        {
+            return;
+        }
+        self.cement(LiveContent::SessionHeader {
+            session_id: session_id.into(),
+            model: self.model.clone(),
+            tip: tip.into(),
+        });
+    }
+
+    /// Record `/model` after the new id has been accepted by the reducer.
+    pub(crate) fn cement_session_metadata_update(&mut self) {
+        self.cement_session_update(format!("Model changed to {}", self.model));
+    }
+
+    fn cement_session_update(&mut self, message: String) {
+        if !self
+            .cemented
+            .iter()
+            .any(|item| matches!(item.content, LiveContent::SessionHeader { .. }))
+        {
+            return;
+        }
+        self.cement(LiveContent::SessionUpdate(message));
     }
 
     pub fn tick(&mut self) {
@@ -1049,6 +1093,7 @@ mod tests {
         paragraph_boundary,
     };
     use pluto_engine::agent::{AgentEvent, ToolStatus};
+    use pluto_engine::store::{Message as StoredMessage, Role};
 
     #[test]
     fn layout_cycles_transcript_zen() {
@@ -1075,6 +1120,44 @@ mod tests {
         assert_eq!(screen.mode, Mode::Plan);
         screen.toggle_mode();
         assert_eq!(screen.mode, Mode::Build);
+    }
+
+    #[test]
+    fn session_header_precedes_history_and_transitions_append_compact_updates() {
+        let mut screen = Screen::new();
+        screen.set_model("provider/initial".to_string());
+        screen.start_session("session-id", "stable tip");
+        screen.restore(
+            &[StoredMessage {
+                role: Role::User,
+                content: "restored".to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+            }],
+            1,
+        );
+        screen.set_model("provider/next".to_string());
+        screen.cement_session_metadata_update();
+        screen.toggle_mode();
+        screen.set_layout(UiLayout::Zen);
+        assert!(matches!(
+            screen.cemented[0].content,
+            LiveContent::SessionHeader { .. }
+        ));
+        assert!(matches!(screen.cemented[1].content, LiveContent::Echo(_)));
+        assert!(matches!(
+            screen.cemented[2].content,
+            LiveContent::SessionUpdate(_)
+        ));
+        assert!(matches!(
+            screen.cemented[3].content,
+            LiveContent::SessionUpdate(_)
+        ));
+        assert!(matches!(
+            screen.cemented[4].content,
+            LiveContent::SessionUpdate(_)
+        ));
     }
 
     #[test]

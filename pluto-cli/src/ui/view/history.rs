@@ -3,7 +3,7 @@
 use crate::theme::Theme;
 use crate::ui::components::transcript::{render_cemented_block, render_item};
 use crate::ui::frame::EmissionState;
-use crate::ui::model::Screen;
+use crate::ui::model::{LiveContent, Screen};
 use crate::ui::render::{Attributes, Span};
 
 use super::{Region, RenderLine};
@@ -36,8 +36,17 @@ pub fn render_history_tail(
     let mut newer_continues_rail = false;
     let mut latest_rows = 0usize;
     let latest_id = screen.cemented.last().map(|item| item.id);
+    let initial_header = screen
+        .cemented
+        .iter()
+        .find(|item| matches!(item.content, LiveContent::SessionHeader { .. }));
 
     for item in screen.cemented.iter().rev() {
+        // The root header is orientation, not ordinary transcript tail. Replay
+        // it once before the newest bounded suffix regardless of its age.
+        if initial_header.is_some_and(|header| header.id == item.id) {
+            continue;
+        }
         let ordinal = item.content.is_expandable_tool().then(|| {
             let ordinal = truncated_ordinal;
             truncated_ordinal = truncated_ordinal.saturating_sub(1);
@@ -78,11 +87,38 @@ pub fn render_history_tail(
     }
 
     blocks.reverse();
-    let mut lines = blocks.into_iter().flatten().collect::<Vec<_>>();
+    let mut lines = initial_header.map_or_else(Vec::new, |item| {
+        render_cemented_block(item, width, screen.tick, theme, screen.layout, None)
+            .into_iter()
+            .map(|spans| RenderLine {
+                region: Region::Cement,
+                spans,
+                cement_id: Some(item.id),
+                attributes: Attributes::default(),
+            })
+            .collect()
+    });
+    let has_tail = !blocks.is_empty();
+    let header_rows = lines.len() + usize::from(!lines.is_empty() && has_tail);
+    if !lines.is_empty() && has_tail {
+        let header_id = initial_header.map(|item| item.id);
+        lines.push(RenderLine {
+            region: Region::Cement,
+            spans: vec![Span::plain("")],
+            cement_id: header_id,
+            attributes: Attributes::default(),
+        });
+    }
+    lines.extend(blocks.into_iter().flatten());
     if let Some(limit) = max_rows
         && lines.len() > limit
     {
-        lines.drain(..lines.len() - limit);
+        // The cap applies to the replayable transcript suffix, never to the
+        // initial header or the separator that makes it a distinct block.
+        let tail_rows = lines.len().saturating_sub(header_rows);
+        if tail_rows > limit {
+            lines.drain(header_rows..header_rows + tail_rows - limit);
+        }
     }
     let emission = latest_id.map_or_else(Default::default, |id| EmissionState {
         emitted_cement: id,

@@ -2,10 +2,10 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
+────────────────────
 ▸ zen         distr…
   transcript  full …
 ↑↓ move  →/Enter op…
-
 ╭──────────────────╮
 │ › /layout        │
 ╰──────────────────╯

@@ -96,6 +96,131 @@ mod tests {
     }
 
     #[test]
+    fn history_tail_keeps_the_initial_header_before_a_bounded_suffix() {
+        let mut screen = Screen::new();
+        screen.start_session("7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa", "stable tip");
+        screen.cemented.push(CementedItem::new(
+            2,
+            LiveContent::Echo("old transcript".to_string()),
+        ));
+        screen.cemented.push(CementedItem::new(
+            3,
+            LiveContent::Echo("new transcript".to_string()),
+        ));
+        let (lines, _, _) = render_history_tail(&screen, 80, &Theme::dark(), Some(1));
+        let text = lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("PLUTO"));
+        assert!(text.contains("new transcript"));
+        assert!(!text.contains("old transcript"));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.cement_id == Some(1))
+                .count(),
+            6
+        );
+    }
+
+    #[test]
+    fn initial_header_renders_in_both_layouts_while_zen_keeps_no_footer() {
+        for layout_kind in [UiLayout::Transcript, UiLayout::Zen] {
+            let mut screen = Screen::new();
+            screen.layout = layout_kind;
+            screen.set_model("provider/model".to_string());
+            screen.start_session("session-id", "stable tip");
+            let frame = layout(&screen, 80, 24, &Theme::dark());
+            let text = frame
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("PLUTO"));
+            assert!(text.contains("provider/model"));
+            assert!(text.contains("stable tip"));
+            assert_eq!(
+                frame.lines.iter().any(|line| line.region == Region::Status),
+                layout_kind.shows_status()
+            );
+        }
+    }
+
+    #[test]
+    fn durable_model_change_has_one_separator_after_the_previous_response() {
+        let mut screen = Screen::new();
+        screen.start_session("session-id", "stable tip");
+        screen.on_text_chunk("Hello! How can I assist you today?".to_string());
+        screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
+        screen.set_model("opencode/deepseek-v4-flash-free".to_string());
+        screen.cement_session_metadata_update();
+        let lines = layout(&screen, 80, 24, &Theme::dark())
+            .lines
+            .into_iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>();
+        let response = lines
+            .iter()
+            .position(|line| line.contains("Hello! How can I assist"))
+            .unwrap();
+        let update = lines
+            .iter()
+            .position(|line| line.contains("Model changed to"))
+            .unwrap();
+        assert_eq!(update, response + 2);
+        assert!(lines[response + 1].is_empty());
+    }
+
+    #[test]
+    fn palette_spacing_keeps_the_zen_composer_attached_to_an_open_palette() {
+        let mut screen = Screen::new();
+        screen.start_session("session-id", "stable tip");
+        screen.set_input("/");
+        let frame = layout(&screen, 80, 24, &Theme::dark());
+        let last_cement = frame
+            .lines
+            .iter()
+            .rposition(|line| line.region == Region::Cement)
+            .unwrap();
+        assert_eq!(frame.lines[last_cement + 1].region, Region::Palette);
+        assert!(frame.lines[last_cement + 1].plain_text().is_empty());
+        assert_eq!(frame.lines[last_cement + 2].plain_text(), "─".repeat(80),);
+        let footer = frame
+            .lines
+            .iter()
+            .rposition(|line| line.plain_text().starts_with("↑↓ move"))
+            .unwrap();
+        assert_eq!(frame.lines[footer + 1].region, Region::InputChrome);
+        assert!(frame.lines[footer + 1].plain_text().starts_with('╭'));
+
+        screen.layout = UiLayout::Zen;
+        let zen = layout(&screen, 80, 24, &Theme::dark());
+        let footer = zen
+            .lines
+            .iter()
+            .rposition(|line| line.plain_text().starts_with("↑↓ move"))
+            .unwrap();
+        assert_eq!(zen.lines[footer + 1].region, Region::InputContent);
+        assert!(zen.lines[footer + 1].plain_text().starts_with('›'));
+
+        screen.set_input("");
+        let zen_without_palette = layout(&screen, 80, 24, &Theme::dark());
+        let input = zen_without_palette
+            .lines
+            .iter()
+            .rposition(|line| line.region == Region::InputContent)
+            .unwrap();
+        assert_eq!(
+            zen_without_palette.lines[input - 1].region,
+            Region::InputChrome
+        );
+        assert!(zen_without_palette.lines[input - 1].plain_text().is_empty());
+    }
+
+    #[test]
     fn wraps_wide_characters_by_display_width() {
         let lines = wrap_text("界界a", 4);
         assert_eq!(lines, vec!["界界", "a"]);

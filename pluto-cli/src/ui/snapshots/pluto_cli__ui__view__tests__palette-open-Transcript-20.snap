@@ -2,12 +2,12 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
+────────────────────
 ▸ theme   choose a …
   layout  choose a …
   expand  expand to…
   quit    exit pluto
 ↑↓ move  →/Enter op…
-
 ╭──────────────────╮
 │ › /              │
 ╰──────────────────╯

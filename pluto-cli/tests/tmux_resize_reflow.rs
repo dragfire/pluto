@@ -310,6 +310,11 @@ max_context_size = 200000
 model = "mock"
 provider = "mock"
 
+[models."mock/alternate"]
+max_context_size = 200000
+model = "alternate"
+provider = "mock"
+
 [providers.mock]
 api_key_env = "DUMMY_KEY"
 base_url = "http://localhost:1/v1"
@@ -424,4 +429,67 @@ fn theme_switch_repaints_cemented_native_history() {
         borders_balanced(&plain),
         "partial border after the theme repaint:\n{plain}"
     );
+}
+
+/// Selecting `/model` closes a multi-row palette and appends a durable event.
+/// Those former palette rows must be cleared rather than left as a blank band
+/// before the composer.
+#[test]
+fn model_switch_closes_the_palette_without_a_blank_band() {
+    if !tmux_available() {
+        eprintln!("skipping tmux model-switch regression: tmux is unavailable");
+        return;
+    }
+
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = package
+        .parent()
+        .expect("pluto-cli package has a workspace parent");
+    let binary = Path::new(env!("CARGO_BIN_EXE_pluto-cli"));
+    let fixture = package.join("fixtures/resize-reflow.jsonl");
+    let home = IsolatedHome::new();
+    let command = format!(
+        "cd {} && HOME={} {} --mock-playback {}; pluto_status=$?; sleep 3; exit $pluto_status",
+        shell_quote(workspace),
+        shell_quote(home.path()),
+        shell_quote(binary),
+        shell_quote(&fixture),
+    );
+    let server = TmuxServer::start(&command).expect("start isolated tmux server");
+    let started = server.capture_until(Duration::from_secs(15), |capture| {
+        capture.contains(TURN_ONE[3])
+    });
+    assert!(
+        started.contains(TURN_ONE[3]),
+        "pluto did not start:\n{started}"
+    );
+
+    server
+        .run_checked(&[
+            "send-keys",
+            "-t",
+            &server.pane,
+            "/model mock/alternate",
+            "Enter",
+        ])
+        .expect("type model command");
+    let capture = server.capture_until(Duration::from_secs(10), |capture| {
+        capture.contains("Model changed to mock/alternate")
+    });
+    let lines = capture.lines().collect::<Vec<_>>();
+    let update = lines
+        .iter()
+        .position(|line| line.contains("Model changed to mock/alternate"))
+        .expect("model-change record was not rendered");
+    let following = lines[update + 1..]
+        .iter()
+        .position(|line| !line.trim().is_empty())
+        .map(|offset| update + 1 + offset)
+        .expect("streaming transcript was not rendered after model change");
+    assert_eq!(
+        following,
+        update + 2,
+        "the durable model record owns exactly one separator before the live transcript:\n{capture}"
+    );
+    assert!(lines[update + 1].trim().is_empty());
 }

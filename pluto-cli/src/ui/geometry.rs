@@ -122,6 +122,21 @@ impl InlineViewport {
         self.layout_from_anchor(size, live_rows)
     }
 
+    /// Reclaim rows vacated when a live region (notably a command palette)
+    /// closes at the same time new cement is appended. The normal cumulative
+    /// anchor reserves the whole old live height; after the new cement fills
+    /// only part of it, placing the remaining live rows at that anchor leaves
+    /// a blank band in the terminal. This changes placement only — the
+    /// canonical cement cursor remains monotonic for later appends.
+    pub fn reclaim_vacated_live_rows(&mut self, size: Size, live_rows: usize, top: u16) -> usize {
+        let height = size.height.max(1);
+        let top = top.min(height.saturating_sub(1));
+        let visible = (live_rows as u16).min(height.saturating_sub(top));
+        self.area = Rect::new(0, top, size.width, visible);
+        self.last_screen_size = size;
+        live_rows.saturating_sub(visible as usize)
+    }
+
     pub fn record_cursor(&mut self, cursor: Position) {
         self.last_cursor = cursor;
     }

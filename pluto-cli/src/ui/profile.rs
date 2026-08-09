@@ -88,6 +88,13 @@ pub fn profile_production_resize_workload(
     let final_size = Size::new(100, 30);
     let compiler = FrameCompiler::new(Theme::dark());
     let mut screen = Screen::new();
+    // Production sessions always begin with a durable header, which must be
+    // included in the resize-replay workload because it is deliberately kept
+    // outside the bounded tail.
+    screen.start_session(
+        "profile-session-0000-0000-0000-000000000000",
+        "profile session tip",
+    );
     for index in 0..history_items {
         screen.input = format!("canonical profile history {index}");
         screen.submit_input();
@@ -403,7 +410,9 @@ mod tests {
         assert_eq!(metrics.settled_rebuild_count, 1);
         assert_eq!(metrics.post_consolidation_rebuild_count, 1);
         assert_eq!(metrics.purge_count, 2);
-        assert!(metrics.history_rows_formatted <= 80);
+        // Two capped tails plus the six-row root header retained outside each
+        // cap (including its separator before replayed transcript).
+        assert!(metrics.history_rows_formatted <= 92);
         assert_eq!(
             metrics.history_rows_formatted,
             metrics.history_rows_replayed

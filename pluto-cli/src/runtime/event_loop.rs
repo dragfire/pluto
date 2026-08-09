@@ -88,6 +88,7 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     );
     state.set_model(model);
     state.set_context_limit(context_limit);
+    state.start_session(session_id)?;
     if !resumed.is_empty() {
         state.restore_transcript(&resumed, super::bootstrap::RESUMED_BLOCKS_SHOWN);
     }
