@@ -122,8 +122,13 @@ const LMSTUDIO_KEY_ENV: &str = "DUMMY_KEY";
 const OPENCODE_KEY_ENV: &str = "OPENCODE_API_KEY";
 
 /// Default endpoints for the providers that have a fixed public one.
+///
+/// All three are API roots, normalized by [`chat_completions_url`] at
+/// construction — never the completions URL itself, so there is one form to
+/// reason about and one place that appends the path.
 const OPENCODE_BASE_URL: &str = "https://opencode.ai/zen/v1";
 const LMSTUDIO_BASE_URL: &str = "http://localhost:1234/v1";
+const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
 /// The credential variables the configured providers read.
 ///

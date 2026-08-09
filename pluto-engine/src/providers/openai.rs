@@ -13,7 +13,11 @@ use crate::{
 
 pub struct OpenAiCompatibleProvider {
     client: reqwest::Client,
-    base_url: String,
+    /// The chat-completions URL, not the API root. Constructors normalize a
+    /// configured base URL into one (`providers::chat_completions_url`); this
+    /// field was called `base_url`, and the openrouter constructor read that
+    /// name literally and posted to the API root.
+    endpoint: String,
     model: String,
     api_key: String,
     name: &'static str,
@@ -22,18 +26,23 @@ pub struct OpenAiCompatibleProvider {
 impl OpenAiCompatibleProvider {
     pub fn new(
         client: reqwest::Client,
-        base_url: String,
+        endpoint: String,
         model: String,
         api_key: String,
         name: &'static str,
     ) -> Self {
         Self {
             client,
-            base_url,
+            endpoint,
             model,
             api_key,
             name,
         }
+    }
+
+    /// The chat-completions URL this provider posts to.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 }
 
@@ -267,11 +276,11 @@ impl LlmProvider for OpenAiCompatibleProvider {
             payload["parallel_tool_calls"] = serde_json::json!(true);
         }
 
-        tracing::debug!(url = %self.base_url, model = %self.model, provider = %self.name, "Sending stream request");
+        tracing::debug!(url = %self.endpoint, model = %self.model, provider = %self.name, "Sending stream request");
 
         let response = self
             .client
-            .post(&self.base_url)
+            .post(&self.endpoint)
             .bearer_auth(&self.api_key)
             .json(&payload)
             .send()
@@ -300,7 +309,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
     async fn context_length(&self) -> Option<u32> {
         let response = self
             .client
-            .get(models_url(&self.base_url))
+            .get(models_url(&self.endpoint))
             .bearer_auth(&self.api_key)
             .send()
             .await
