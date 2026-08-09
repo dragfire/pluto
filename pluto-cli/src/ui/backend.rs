@@ -82,9 +82,8 @@ pub enum TerminalCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClearMode {
     FromCursorDown,
-    /// Mirror of the legacy surgical `ClearLine`: the new driver only does
-    /// full redraws (`FromCursorDown`), so single-line clears are not emitted.
-    #[allow(dead_code)] // TODO(framework): surgical/in-place emission in the new driver
+    /// Erase a row before a surgical in-place rewrite, preventing stale tail
+    /// cells when the replacement is shorter.
     CurrentLine,
 }
 

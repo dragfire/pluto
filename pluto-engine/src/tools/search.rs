@@ -106,8 +106,7 @@ struct SearchResult {
     next_after: Option<String>,
 }
 
-/// A position in the sorted walk, used as the resume cursor. `line` is 0 for a
-/// `files_only` result, whose unit is the file rather than the line.
+/// A position in the sorted walk, used as the resume cursor.
 struct Cursor {
     path: String,
     line: usize,
@@ -201,7 +200,7 @@ fn search_files(
         if hits.is_empty() {
             continue;
         }
-        files_matched += 1;
+        let mut file_reported = false;
 
         for (line, text) in hits {
             if resume.as_ref().is_some_and(|at| at.covers(&display, line)) {
@@ -226,6 +225,10 @@ fn search_files(
             rendered_bytes += cost;
             rendered.push(entry);
             matches += 1;
+            if !file_reported {
+                files_matched += 1;
+                file_reported = true;
+            }
             next_after = Some(format!("{display}:{line}"));
         }
     }
@@ -459,6 +462,47 @@ mod tests {
             !hits(&second).contains(&format!("many.txt:{resumed_from}:")),
             "{second}"
         );
+    }
+
+    #[tokio::test]
+    async fn files_only_pagination_reports_each_file_once_and_counts_retained_paths() {
+        let root = TempDir::new().unwrap();
+        for index in 0..32 {
+            std::fs::write(root.path().join(format!("file-{index:02}.txt")), "needle\n").unwrap();
+        }
+        let policy = ExecutionPolicy::new(Duration::from_secs(5), 256, Vec::new())
+            .unwrap()
+            .with_max_file_bytes(1024 * 1024)
+            .unwrap();
+        let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
+
+        let mut after: Option<String> = None;
+        let mut reported = std::collections::BTreeSet::new();
+        loop {
+            let mut args = serde_json::json!({"pattern": "needle", "files_only": true});
+            if let Some(cursor) = &after {
+                args["after"] = serde_json::Value::String(cursor.clone());
+            }
+            let output = search(&ctx, args).await.unwrap();
+            let result = parsed(&output);
+            let page = result["matches"].as_array().unwrap();
+            assert_eq!(
+                result["files_matched"].as_u64().unwrap() as usize,
+                page.len(),
+                "files_matched must describe paths retained in this page: {output}"
+            );
+            for path in page {
+                assert!(
+                    reported.insert(path.as_str().unwrap().to_owned()),
+                    "files_only re-reported a path: {output}"
+                );
+            }
+            if !result["truncated"].as_bool().unwrap() {
+                break;
+            }
+            after = Some(result["next_after"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(reported.len(), 32);
     }
 
     #[tokio::test]

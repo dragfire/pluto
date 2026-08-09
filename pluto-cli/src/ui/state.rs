@@ -1,10 +1,10 @@
 //! The UI reducer and its encapsulated state (UI_FRAMEWORK_PLAN.md, Phase 2).
 //!
-//! `UiState` owns the mutable UI model with private fields and implements the
-//! `Reducer` contract: it maps `UiEvent`s (keys, agent events, ticks, bridge
-//! commands) onto the model and returns the `UiEffect`s the controller must
-//! perform. State mutations live here and nowhere else; rendering reads the
-//! model, it never mutates it.
+//! `UiState` owns the mutable UI model and implements the `Reducer` contract:
+//! it maps `UiEvent`s (keys, agent events, ticks, bridge commands) onto the
+//! model and returns the `UiEffect`s the controller must perform. Reducer
+//! branches may delegate a transition to a component or `Screen` intent method;
+//! rendering reads the model and never mutates it.
 
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ use crate::ui::view;
 pub struct UiState {
     registry: Arc<CommandRegistry>,
     // Encapsulated: rendering reads via `screen()`, tests via `screen_mut()`,
-    // and the reducer mutates through intent methods.
+    // and reducer dispatch delegates mutations through intent methods.
     model: Screen,
     /// Last known terminal size (relayed from UI events for the renderer).
     size: (u16, u16),

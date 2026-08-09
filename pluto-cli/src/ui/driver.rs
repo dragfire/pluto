@@ -1,8 +1,8 @@
 //! The new-pipeline driver (`NewDriver`): renders a compiled `RenderFrame`
 //! onto any `Backend` — the production `CrosstermBackend`, or the
-//! `VirtualTerminal` model under test. This is a plain full redraw (rewind →
-//! clear down → emit append++live_tail → park), with scrollback planned by the
-//! watermark in `frame::plan_scrollback`.
+//! `VirtualTerminal` model under test. It uses a surgical in-place update when
+//! the live block is stable, otherwise a full redraw or explicit reflow, with
+//! scrollback planned by the watermark in `frame::plan_scrollback`.
 
 use crate::ui::backend::{Backend, ClearMode, TerminalCommand};
 use crate::ui::frame::{EmissionState, complete_emission_state, plan_scrollback};
@@ -10,8 +10,8 @@ use crate::ui::geometry::{InlineViewport, Position, Size};
 use crate::ui::render::{Region, RenderFrame, RenderIntent, RenderLine, encode_line};
 
 /// Renders a compiled frame onto any `Backend` through the new pipeline. This
-/// is a plain full redraw (rewind → clear down → emit append++live_tail →
-/// park).
+/// selects a surgical in-place update when the live block is stable; otherwise
+/// it redraws (rewind → clear down → emit append++live_tail → park).
 ///
 /// The driver is generic over the terminal boundary: line content goes through
 /// `Backend::write` (one structured `RenderLine` per body row, advanced with
@@ -533,7 +533,7 @@ fn cement_inline_rows(history_len: usize, area_y: u16, old_area_y: u16) -> usize
 #[cfg(test)]
 mod tests {
     use super::NewDriver;
-    use crate::ui::backend::{Backend, TerminalCommand, test::TestBackend};
+    use crate::ui::backend::{Backend, ClearMode, TerminalCommand, test::TestBackend};
     use crate::ui::geometry::Size;
     use crate::ui::render::{Region, RenderFrame, RenderLine};
     use crate::ui::term::VirtualTerminal;
@@ -575,6 +575,51 @@ mod tests {
             backend.commands.last(),
             Some(&TerminalCommand::EndSynchronizedUpdate)
         );
+    }
+
+    /// An ordinary same-height update takes the surgical path: it rewrites
+    /// only the changed row and clears that row before writing it, instead of
+    /// clearing the remainder of the terminal.
+    #[test]
+    fn stable_live_update_uses_surgical_current_line_repaint() {
+        let size = Size::new(80, 24);
+        let initial = RenderFrame {
+            lines: vec![
+                RenderLine::new(Region::Live, "unchanged"),
+                RenderLine::new(Region::Live, "before"),
+            ],
+            cursor: Some(crate::ui::render::CursorTarget {
+                rows_up: 0,
+                column: 0,
+            }),
+            viewport: size,
+        };
+        let updated = RenderFrame {
+            lines: vec![
+                RenderLine::new(Region::Live, "unchanged"),
+                RenderLine::new(Region::Live, "after"),
+            ],
+            ..initial.clone()
+        };
+        let mut driver = NewDriver::new(TestBackend::new());
+        driver.render(&initial, &RenderFrame::default()).unwrap();
+        let command_count = driver.backend().commands.len();
+        let write_count = driver.backend().lines.len();
+
+        driver.render(&updated, &initial).unwrap();
+
+        let commands = &driver.backend().commands[command_count..];
+        let writes = &driver.backend().lines[write_count..];
+        assert!(
+            commands.contains(&TerminalCommand::Clear(ClearMode::CurrentLine)),
+            "surgical update did not clear its changed row: {commands:?}"
+        );
+        assert!(
+            !commands.contains(&TerminalCommand::Clear(ClearMode::FromCursorDown)),
+            "surgical update fell back to a full redraw: {commands:?}"
+        );
+        assert_eq!(writes.len(), 1, "surgical update rewrote unchanged rows");
+        assert_eq!(writes[0].spans[0].text(), "after");
     }
 
     /// Resize emits new cement IDs once but never replays cement that was
