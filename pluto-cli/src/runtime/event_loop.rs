@@ -287,22 +287,45 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     let raw_mode_result = crossterm::terminal::disable_raw_mode();
     // Printed before the error is propagated: a run that ended badly is exactly
     // when getting back into the session matters most.
-    if let Some(hint) = resume_hint(
+    let hint = resume_hint(
         &db.list_sessions().await.unwrap_or_default(),
         session_id,
         mocked,
-    ) {
-        // Step past the rest of the frame first: the caret sits inside the
-        // composer, so printing where it stands writes over the box's own
-        // bottom border. The extra row lands the hint on the first row after
-        // the frame — no blank of our own, since the terminal already leaves
-        // one there.
-        let clearance = "\n".repeat(renderer.rows_below_cursor() as usize + 1);
-        println!("{clearance}{hint}");
-    }
+    );
+    // Always printed, hint or none — see `exit_epilogue`. Ends in a newline, so
+    // the line-buffered stdout flushes it without an explicit flush.
+    print!(
+        "{}",
+        exit_epilogue(renderer.rows_below_cursor(), hint.as_deref())
+    );
     result?;
     raw_mode_result?;
     Ok(())
+}
+
+/// What the process prints once the UI is down: enough newlines to step past
+/// the rest of the frame, then the resume hint when there is one.
+///
+/// The newlines are unconditional, and that is the whole point. The caret is
+/// parked *inside* the composer, several rows above the bottom of the frame, so
+/// a process that exits where it stands hands the shell a cursor mid-row: zsh
+/// marks the unterminated line with a reverse-video `%` and then starts its
+/// prompt on the next row — which is the composer's bottom border. The border
+/// looks like it was never drawn. Emitting the clearance whether or not there
+/// is a hint costs one row and leaves the frame intact behind a prompt that
+/// starts below it.
+///
+/// The mock runs are how this surfaced: `resume_hint` returns `None` for them
+/// (`mocked`), so playback was the one exit path that printed nothing at all.
+fn exit_epilogue(rows_below_cursor: u16, hint: Option<&str>) -> String {
+    // One past the last frame row, since the terminal leaves no blank of its
+    // own between the frame and whatever the shell prints next.
+    let mut epilogue = "\n".repeat(rows_below_cursor as usize + 1);
+    if let Some(hint) = hint {
+        epilogue.push_str(hint);
+        epilogue.push('\n');
+    }
+    epilogue
 }
 
 /// The parting line telling the user how to reopen this session, or `None` when
@@ -537,7 +560,7 @@ fn translate_key(key: crossterm::event::KeyEvent) -> Key {
 
 #[cfg(test)]
 mod tests {
-    use super::{RESIZE_FOLLOWUP_DELAY, RESIZE_PREVIEW_INTERVAL, resume_hint};
+    use super::{RESIZE_FOLLOWUP_DELAY, RESIZE_PREVIEW_INTERVAL, exit_epilogue, resume_hint};
     use std::time::Duration;
     use pluto_engine::store::SessionSummary;
 
@@ -569,6 +592,26 @@ mod tests {
         );
         assert_eq!(resume_hint(&sessions, "current", true), None);
         assert_eq!(resume_hint(&sessions, "unknown", false), None);
+    }
+
+    /// The caret exits parked inside the composer. Whatever the shell prints
+    /// next has to land below the frame, or it overwrites the composer's bottom
+    /// border — and an unterminated final line earns zsh's reverse-video `%`.
+    #[test]
+    fn the_exit_epilogue_always_steps_past_the_frame() {
+        // Two rows below the caret (bottom border, status line) plus the row
+        // the shell prompt gets to itself.
+        let bare = exit_epilogue(2, None);
+        assert_eq!(bare, "\n\n\n");
+
+        // A hint rides after the same clearance, and terminates its own line.
+        let hinted = exit_epilogue(2, Some("\nresume: pluto --resume abc"));
+        assert!(hinted.starts_with("\n\n\n"), "{hinted:?}");
+        assert!(hinted.ends_with("--resume abc\n"), "{hinted:?}");
+
+        // Even with the caret already on the frame's last row, the line the
+        // process leaves behind is terminated.
+        assert_eq!(exit_epilogue(0, None), "\n");
     }
 
     #[test]

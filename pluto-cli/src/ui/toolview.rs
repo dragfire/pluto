@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use crate::theme::Theme;
 use crate::ui::components::text::{styled, wrap_text};
-use crate::ui::geometry::str_width;
+use crate::ui::geometry::{char_width, str_width};
 use crate::ui::markdown::Row;
 
 /// Body lines rendered for an ordinary tool result before truncation.
@@ -31,6 +31,26 @@ pub const MAX_DIFF_BODY_LINES: usize = 16;
 /// rather than a record of a change. Zero: the headline's line count says what
 /// those rows would, and the content stays one `ctrl+o` away.
 pub const MAX_CREATE_BODY_LINES: usize = 0;
+
+/// Display columns a cemented call's target keeps before it is elided.
+///
+/// A `bash` call is named by its command (see [`call_verb`]), and a command is
+/// the one target with no natural length bound — a piped `grep` with four flags
+/// wrapped over five rows and buried the result it introduced. 120 columns is
+/// two rows at any width from ~66 up, which is the shape a tool row is supposed
+/// to have: a headline you scan, not a paragraph you read.
+///
+/// The cut is on the *source* string, not on wrapped rows, deliberately: the
+/// `#n` ordinal and `/expand <n>` numbering come from a width-free model
+/// (`LiveContent::is_expandable_tool`), so a row-count cut would make the set of
+/// expandable blocks change under a resize. Below ~66 columns a long command
+/// still takes three rows; the alternative was ordinals that renumber when the
+/// terminal moves.
+///
+/// Only the *cemented* form elides. `render_expanded_tool` and the live spinner
+/// row both build their text from an unelided [`call_target`], so the full
+/// command is always one `ctrl+o` away and always visible while it runs.
+pub(crate) const MAX_TARGET_COLUMNS: u16 = 120;
 
 /// Tools whose result is the `mutation_report` JSON from `pluto-engine`'s fs
 /// tools. Anything else is treated as opaque output.
@@ -365,6 +385,11 @@ pub(crate) struct ToolView {
     body: Body,
     /// How many body lines render before the expand hint.
     budget: usize,
+    /// Whether the cemented headline drops part of its target (see
+    /// [`MAX_TARGET_COLUMNS`]). A second, independent reason this block shows
+    /// less than it holds — a two-line `bash` result whose command was cut is
+    /// still expandable.
+    target_elided: bool,
 }
 
 impl ToolView {
@@ -378,8 +403,16 @@ impl ToolView {
         self.body.len()
     }
 
+    /// Whether this block shows less than it holds, by either route: a body
+    /// over budget, or a headline whose target was elided.
     pub fn is_truncated(&self) -> bool {
-        self.len() > self.budget
+        self.len() > self.budget || self.target_elided
+    }
+
+    /// Body lines the render budget hides. Zero when the body fits and only the
+    /// headline was cut, which is why the expand hint has two wordings.
+    pub fn hidden_lines(&self) -> usize {
+        self.len().saturating_sub(self.budget)
     }
 
     /// The headline with its detail appended, for the callers that render a
@@ -593,6 +626,10 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
                 detail: None,
                 body: Body::Diff(mutation_rows(&report)),
                 budget: mutation_budget(&report),
+                // A mutation headline is a unit the renderer prints whole (see
+                // `is_mutation`), and a path plus a line stat has a length the
+                // filesystem already bounds. Nothing to elide.
+                target_elided: false,
             }
         }
         None => {
@@ -609,6 +646,11 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
                 detail,
                 body: Body::Opaque(body),
                 budget: MAX_TOOL_BODY_LINES,
+                // `headline` itself stays whole: it is what the *expanded*
+                // block prints. The elision lives in the spans the cemented
+                // renderer builds from `call_target`, and this flag is what
+                // tells that block it is holding something back.
+                target_elided: call_target(name, args).is_elided(),
             }
         }
     }
@@ -658,7 +700,8 @@ fn is_hunk_header(line: &str) -> bool {
     line.starts_with('@')
 }
 
-/// Whether this result renders more body lines than its budget.
+/// Whether this call shows less than it holds: a body over its budget, or a
+/// target the cemented headline had to elide.
 ///
 /// Kept cheap — no body allocation — because it runs for every cemented item on
 /// every frame (expand-ordinal numbering in `TranscriptView`, `/expand`
@@ -668,9 +711,17 @@ fn is_hunk_header(line: &str) -> bool {
 /// same lines. A listing counts its rows rather than its serialized length, and
 /// a create counts against a zero budget, or the `/expand` ordinals would
 /// number tools the renderer did not truncate.
-pub(crate) fn is_truncated(name: &str, output: &str) -> bool {
+pub(crate) fn is_truncated(name: &str, args: &str, output: &str) -> bool {
     if let Some(report) = mutation_report(name, output) {
         return mutation_body_lines(&report) > mutation_budget(&report);
+    }
+    // The target is carried *inside* `args` — a JSON string value, or the raw
+    // payload when there is nothing to parse — and JSON escaping only ever
+    // makes the encoding wider than the value. So args within the column budget
+    // cannot hold a target that exceeds it, and the common call skips the parse
+    // this predicate would otherwise do on every cemented row, every frame.
+    if str_width(args) > MAX_TARGET_COLUMNS && call_target(name, args).is_elided() {
+        return true;
     }
     match listing_result(name, output).and_then(ListingResult::rows) {
         Some((rows, ..)) => rows.len() > MAX_TOOL_BODY_LINES,
@@ -717,6 +768,95 @@ impl CallTarget {
     pub(crate) fn short(&self) -> String {
         format!("{}{}", self.name, self.scope)
     }
+
+    /// The target as a cemented row shows it: the whole thing cut to
+    /// [`MAX_TARGET_COLUMNS`].
+    ///
+    /// The three parts are charged in the order they are worth keeping. `scope`
+    /// is a short qualifier and is never cut. `name` — the identifying part,
+    /// and the one that grows without bound — takes what is left. The directory
+    /// gets the remainder and loses its *front*, since the columns nearest the
+    /// basename are the ones that place it: `…/ui/components/mod.rs` still says
+    /// where the file is, while a path cut at the other end says only that it
+    /// started at the root.
+    pub(crate) fn elided(&self) -> CallTarget {
+        let (name, _) = elide(&self.name, self.name_budget());
+        let (directory, _) = elide_front(&self.directory, self.directory_budget(&name));
+        CallTarget {
+            directory,
+            name,
+            scope: self.scope.clone(),
+        }
+    }
+
+    /// Whether [`CallTarget::elided`] drops text from this target. The
+    /// width-free half of the truncation predicate (see [`is_truncated`]).
+    pub(crate) fn is_elided(&self) -> bool {
+        let (name, cut) = elide(&self.name, self.name_budget());
+        cut || str_width(&self.directory) > self.directory_budget(&name)
+    }
+
+    /// Columns left for `name` once the scope it carries is paid for.
+    fn name_budget(&self) -> u16 {
+        MAX_TARGET_COLUMNS.saturating_sub(str_width(&self.scope))
+    }
+
+    /// Columns left for the directory once the parts it introduces are paid
+    /// for. Takes the already-elided `name`, so a cut basename hands its
+    /// savings back to the path rather than stranding them.
+    fn directory_budget(&self, name: &str) -> u16 {
+        self.name_budget().saturating_sub(str_width(name))
+    }
+}
+
+/// `text` cut to `columns` display columns, `…` standing in for what was
+/// dropped. The flag says whether anything was.
+///
+/// Cuts on a character boundary and charges each character its display width,
+/// so a target of CJK or emoji lands on the same column as an ASCII one instead
+/// of overrunning the row it was supposed to fit.
+fn elide(text: &str, columns: u16) -> (String, bool) {
+    if str_width(text) <= columns {
+        return (text.to_owned(), false);
+    }
+    // The ellipsis occupies the last column of the budget.
+    let budget = columns.saturating_sub(1);
+    let mut cut = String::new();
+    let mut used = 0u16;
+    for character in text.chars() {
+        let width = char_width(character);
+        if used + width > budget {
+            break;
+        }
+        cut.push(character);
+        used += width;
+    }
+    cut.push('…');
+    (cut, true)
+}
+
+/// [`elide`] from the other end: the *tail* of `text` kept, `…` standing in for
+/// the front. For a path, where the columns next to the basename are the ones
+/// that place it.
+fn elide_front(text: &str, columns: u16) -> (String, bool) {
+    if str_width(text) <= columns {
+        return (text.to_owned(), false);
+    }
+    let budget = columns.saturating_sub(1);
+    let mut kept = String::new();
+    let mut used = 0u16;
+    for character in text.chars().rev() {
+        let width = char_width(character);
+        if used + width > budget {
+            break;
+        }
+        kept.push(character);
+        used += width;
+    }
+    // Built back-to-front, so the kept tail comes out reversed.
+    let mut cut = String::from('…');
+    cut.extend(kept.chars().rev());
+    (cut, true)
 }
 
 /// The one field of `args` that identifies a call — the path it touches, the
@@ -1005,9 +1145,9 @@ mod tests {
             .map(|i| format!("+line{i}\n"))
             .collect();
         let output = report(diff.trim_end(), false);
-        assert!(!is_truncated("edit_file", &output));
+        assert!(!is_truncated("edit_file", "{}", &output));
         // The same line count as plain output would already be truncated.
-        assert!(is_truncated("bash", diff.trim_end()));
+        assert!(is_truncated("bash", "{}", diff.trim_end()));
     }
 
     #[test]
@@ -1138,6 +1278,62 @@ mod tests {
         );
     }
 
+    /// A command is the one target with no natural length bound, and a cemented
+    /// row is a headline rather than a paragraph.
+    #[test]
+    fn a_long_command_is_elided_to_the_column_budget() {
+        let command = "cargo test -p pluto-cli -- ".to_owned() + &"filter".repeat(40);
+        let args = format!(r#"{{"command":"{command}"}}"#);
+        let target = call_target("bash", &args);
+
+        assert!(target.is_elided());
+        let elided = target.elided();
+        assert_eq!(str_width(&elided.text()), MAX_TARGET_COLUMNS);
+        assert!(elided.name.ends_with('…'));
+        assert!(elided.name.starts_with("cargo test -p pluto-cli -- "));
+
+        // The full command survives in the headline the *expanded* block
+        // prints; only the cemented spans are cut.
+        let view = tool_view("bash", &args, "done");
+        assert!(view.headline.contains(&command));
+        assert!(view.is_truncated());
+    }
+
+    /// The budget is on the whole target, not on the part that happens to grow:
+    /// a long directory may not push the row past the column limit.
+    #[test]
+    fn a_paths_directory_is_charged_against_the_same_budget() {
+        let path = format!("/{}/main.rs", "deep".repeat(40));
+        let args = format!(r#"{{"absolute_path":"{path}"}}"#);
+        let elided = call_target("read_file", &args).elided();
+
+        assert!(str_width(&elided.text()) <= MAX_TARGET_COLUMNS);
+        assert!(elided.directory.ends_with('/'));
+    }
+
+    /// A target inside the budget is passed through untouched — no stray `…`,
+    /// and no `#n` ordinal on a call that hides nothing.
+    #[test]
+    fn a_short_target_is_left_whole() {
+        let args = r#"{"command":"cargo test"}"#;
+        let target = call_target("bash", args);
+
+        assert!(!target.is_elided());
+        assert_eq!(target.elided().text(), "cargo test");
+        assert!(!is_truncated("bash", args, "one\ntwo"));
+    }
+
+    /// Wide characters are charged their real width, or a CJK command would
+    /// overrun the row the budget exists to bound.
+    #[test]
+    fn elision_charges_each_character_its_display_width() {
+        let (cut, elided) = elide(&"日".repeat(40), 10);
+
+        assert!(elided);
+        assert_eq!(str_width(&cut), 9, "four wide chars plus the ellipsis");
+        assert_eq!(cut, "日日日日…");
+    }
+
     /// The cheap predicate and the laid-out view must never disagree, or the
     /// `#n` expand ordinals would number tools the renderer did not truncate.
     #[test]
@@ -1145,30 +1341,35 @@ mod tests {
         let long_diff: String = (0..MAX_DIFF_BODY_LINES + 1)
             .map(|i| format!("+l{i}\n"))
             .collect();
+        let long_command = format!(r#"{{"command":"{}"}}"#, "e".repeat(200));
         let cases = [
-            ("bash", "one\ntwo".to_string()),
-            ("bash", (0..9).map(|i| format!("l{i}\n")).collect()),
-            ("edit_file", report("@@ -1 +1 @@\n+x", false)),
-            ("edit_file", report(long_diff.trim_end(), false)),
-            ("edit_file", "not a report".to_string()),
+            ("bash", "{}", "one\ntwo".to_string()),
+            ("bash", "{}", (0..9).map(|i| format!("l{i}\n")).collect()),
+            // A headline elision is the second route to truncation, and the
+            // one the body length cannot see: two lines of output, still
+            // expandable.
+            ("bash", long_command.as_str(), "one\ntwo".to_string()),
+            ("edit_file", "{}", report("@@ -1 +1 @@\n+x", false)),
+            ("edit_file", "{}", report(long_diff.trim_end(), false)),
+            ("edit_file", "{}", "not a report".to_string()),
             // A create truncates at the first body line, so the cheap
             // predicate has to know about the zero budget too.
-            ("write_file", created("@@ -1,0 +1,1 @@\n+only")),
-            ("write_file", created("")),
+            ("write_file", "{}", created("@@ -1,0 +1,1 @@\n+only")),
+            ("write_file", "{}", created("")),
             // A listing counts its rows, not the length of the object
             // that carries them.
-            ("list_directory", listing(&["a", "b"])),
-            ("list_directory", listing(&["a", "b", "c", "d"])),
+            ("list_directory", "{}", listing(&["a", "b"])),
+            ("list_directory", "{}", listing(&["a", "b", "c", "d"])),
             // Three rows sit exactly at the budget; an envelope counted as
             // text would push this over it.
-            ("list_directory", listing(&["a", "b", "c"])),
-            ("list_directory", "not a listing at all".to_string()),
+            ("list_directory", "{}", listing(&["a", "b", "c"])),
+            ("list_directory", "{}", "not a listing at all".to_string()),
         ];
-        for (name, output) in cases {
+        for (name, args, output) in cases {
             assert_eq!(
-                is_truncated(name, &output),
-                tool_view(name, "{}", &output).is_truncated(),
-                "{name} / {output}"
+                is_truncated(name, args, &output),
+                tool_view(name, args, &output).is_truncated(),
+                "{name} / {args} / {output}"
             );
         }
     }

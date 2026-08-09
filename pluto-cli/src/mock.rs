@@ -236,6 +236,7 @@ pub const ALL_FIXTURES: &[&str] = &[
     "multi-turn-research.jsonl",
     "review-session.jsonl",
     "markdown-rendering.jsonl",
+    "long-headlines.jsonl",
     "stress-mix.jsonl",
 ];
 
@@ -745,6 +746,36 @@ mod tests {
             assert!(fixture.len() > 5, "{file} too short");
             assert!(!fixture.is_empty());
         }
+    }
+
+    /// `long-headlines.jsonl` exists to drive `toolview`'s target elision: a
+    /// command past `MAX_TARGET_COLUMNS`, a deep path whose *directory* is the
+    /// part that overruns, a scoped search, a failed call, and a short command
+    /// for contrast. Shortening any of them would leave the fixture parsing
+    /// happily while covering nothing, so the property it was written for is
+    /// asserted rather than left to a reader's eye.
+    #[test]
+    fn the_long_headline_fixture_overruns_the_column_budget() {
+        let path = Path::new(FIXTURES_DIR).join("long-headlines.jsonl");
+        let fixture = load_fixture(&path).unwrap();
+        let targets: Vec<bool> = fixture
+            .iter()
+            .filter_map(|line| match &line.action {
+                FixtureAction::ToolStarted { name, args, .. } => {
+                    Some(crate::ui::toolview::call_target(name, args).is_elided())
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            targets.iter().filter(|elided| **elided).count() >= 4,
+            "fixture no longer drives the elision path: {targets:?}"
+        );
+        assert!(
+            targets.contains(&false),
+            "fixture lost its un-elided contrast row: {targets:?}"
+        );
     }
 
     #[test]

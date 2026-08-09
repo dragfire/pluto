@@ -33,6 +33,12 @@ pub fn benchmark_registry() -> Arc<CommandRegistry> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workload {
     Keystroke,
+    /// A keystroke into a composer already holding a pasted multi-row prompt.
+    /// The box wraps to several rows, so every frame re-wraps the prompt and
+    /// re-derives the caret from the last of them (`render_input_box`,
+    /// `view::derive_caret`) — and the live region is that many rows taller to
+    /// repaint. `Keystroke` is the same path over a single row.
+    WrappedComposer,
     StreamingMarkdown,
     ToolOutput,
     LargeToolCancellation,
@@ -60,6 +66,13 @@ pub enum Workload {
     /// body ends (`toolview::summary_body`, called per cemented item by the
     /// truncation predicate) and lifts the JSON tail into the headline.
     DirectoryListing,
+    /// A `bash` result whose command runs past `toolview::MAX_TARGET_COLUMNS`:
+    /// the headline-elision path, where every frame both parses the args to
+    /// find the target (`toolview::is_truncated`, per cemented item, for the
+    /// expand ordinals) and cuts it to the column budget
+    /// (`CallTarget::elided`, per rendered row). `ToolOutput` covers the same
+    /// renderer with a short command, so the pair isolates what the cut costs.
+    LongCommand,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +97,19 @@ impl RenderCase {
                 screen.on_text_chunk("A stable live answer above the input.".repeat(4));
                 screen.input = "hello worl".to_string();
                 screen.input.push('d');
+            }
+            Workload::WrappedComposer => {
+                screen.on_text_chunk("A stable live answer above the input.".repeat(4));
+                // Explicit newlines and a long unbroken token: the two ways a
+                // composer grows past one row.
+                screen.input = concat!(
+                    "rewrite the caret derivation so it follows the last row:\n",
+                    "  - the composer owns the wrap\n",
+                    "  - the view only clamps to the viewport\n",
+                    "see pluto-cli/src/ui/components/input.rs::render_input_box",
+                )
+                .to_string();
+                screen.input.push('!');
             }
             Workload::StreamingMarkdown => {
                 screen.input = "render markdown".to_string();
@@ -238,6 +264,23 @@ impl RenderCase {
                     id: "bench-listing".into(),
                     name: "list_directory".into(),
                     output: directory_listing(),
+                    status: ToolStatus::Ok,
+                });
+            }
+            Workload::LongCommand => {
+                let args = format!(r#"{{"command":"{}"}}"#, long_command());
+                screen.on_event(AgentEvent::ToolStarted {
+                    id: "bench-long-command".into(),
+                    name: "bash".into(),
+                    args: args.clone(),
+                });
+                screen.on_event(AgentEvent::ToolResult {
+                    id: "bench-long-command".into(),
+                    name: "bash".into(),
+                    // Two lines: inside the body budget, so the row is
+                    // truncated by the headline alone — the case the body-only
+                    // predicate used to miss.
+                    output: "src/ui/view.rs:60\nsrc/ui/model.rs:212".into(),
                     status: ToolStatus::Ok,
                 });
             }
@@ -505,6 +548,19 @@ fn directory_listing() -> String {
         "entries": entries, "directories": 0, "files": 80, "truncated": false
     })
     .to_string()
+}
+
+/// A shell command past `toolview::MAX_TARGET_COLUMNS`, shaped like the ones
+/// that motivated the cut: a `cd`, a pipeline, and enough paths that the
+/// interesting flag sits well past the column budget.
+fn long_command() -> String {
+    let paths: Vec<String> = (0..8)
+        .map(|module| format!("pluto-cli/src/ui/component_{module}.rs"))
+        .collect();
+    format!(
+        "cd /workspace/pluto && grep -n 'fn render' {} | head -40",
+        paths.join(" ")
+    )
 }
 
 fn mutation_report() -> String {

@@ -291,7 +291,10 @@ pub(crate) fn render_tool(
     let label = verb.or_else(|| (!toolview::is_mutation(name)).then_some(name));
     match label {
         Some(label) => {
-            let target = toolview::call_target(name, args);
+            // Elided, not whole: a cemented row is a headline, and an unbounded
+            // `bash` command wraps over the result it introduces. The full
+            // command stays in the `ToolExpanded` companion.
+            let target = toolview::call_target(name, args).elided();
             // A real verb (`Read`, `Listed`) pops in the tool accent; a bare
             // name (`bash`) stays muted, its command being the thing worth
             // reading in that row.
@@ -323,8 +326,17 @@ pub(crate) fn render_tool(
     if truncated {
         // The hint renders in BOTH layouts: zen hides the body but still needs
         // to signal that output exists and how to reach it. One muted line.
-        let hidden = view.len() - view.budget();
-        let hint = format!("  … +{hidden} lines · ctrl+o to expand");
+        //
+        // Two wordings, because there are two things `ctrl+o` can be holding.
+        // A body within its budget whose headline was elided hides no lines at
+        // all — `+0 lines` would be a hint that denies there is anything to
+        // expand, and the subtraction that produced it would underflow.
+        let hidden = view.hidden_lines();
+        let hint = if hidden == 0 {
+            "  … call truncated · ctrl+o to expand".to_owned()
+        } else {
+            format!("  … +{hidden} lines · ctrl+o to expand")
+        };
         body.extend(self::rows(themed_wrapped(&hint, width, theme.muted)));
     } else {
         body = trim_trailing_blank_rows(body);

@@ -20,7 +20,7 @@ pub struct InputView;
 impl View for InputView {
     fn render(&self, ctx: &mut ViewContext) {
         let layout = ctx.screen.layout;
-        let (input_lines, prefix_width) =
+        let (input_lines, caret_column) =
             render_input_box(&ctx.screen.input, ctx.width, ctx.theme, layout);
         let input_len = input_lines.len();
         for (index, row) in input_lines.into_iter().enumerate() {
@@ -32,17 +32,23 @@ impl View for InputView {
             };
             ctx.push(region, row, None);
         }
-        ctx.input_prefix_width = prefix_width;
+        ctx.input_caret_column = caret_column;
     }
 }
 
-/// Lay out the composer: its rows, and the display width of the prefix before
-/// the typed text (the caret anchor).
+/// Lay out the composer: its rows, and the column the caret sits at on the last
+/// of them.
 ///
 /// The box is chrome and takes `theme.muted`; only what the user typed carries
 /// `theme.user`. Border and content are separate spans on the same row, which
 /// is what lets the two colors coexist without splitting the row into
 /// separately-positioned pieces.
+///
+/// The caret column is returned from here, and only from here, because the wrap
+/// is what decides it. A composer holding one short line puts the caret at
+/// `border + "› " + input`; one holding a wrapped or pasted multi-row prompt
+/// puts it after the *last* row, which has no `› ` of its own and bears no
+/// relation to the total width of the input.
 fn render_input_box(
     input: &str,
     width: u16,
@@ -51,18 +57,21 @@ fn render_input_box(
 ) -> (Vec<Vec<Span>>, usize) {
     let prompt = format!("› {input}");
     if !layout.shows_input_chrome() {
-        let prefix_width = UnicodeWidthStr::width("› ");
+        let content = wrap_text(&prompt, width);
+        let caret_column = last_row_width(&content);
         return (
-            wrap_text(&prompt, width)
+            content
                 .into_iter()
                 .map(|line| vec![styled(&line, theme.user)])
                 .collect(),
-            prefix_width,
+            caret_column,
         );
     }
     let width = width.max(4) as usize;
     let inner = width.saturating_sub(4);
     let content = wrap_text(&prompt, inner as u16);
+    let border_width = UnicodeWidthStr::width("│ ");
+    let caret_column = border_width + last_row_width(&content);
     let rule = "─".repeat(inner + 2);
     let mut lines = vec![vec![styled(&format!("╭{rule}╮"), theme.muted)]];
     for line in content {
@@ -74,7 +83,17 @@ fn render_input_box(
         ]);
     }
     lines.push(vec![styled(&format!("╰{rule}╯"), theme.muted)]);
-    (lines, UnicodeWidthStr::width("│ › "))
+    (lines, caret_column)
+}
+
+/// Display width of the last composer row — where the next character lands.
+///
+/// `wrap_text` always yields at least one row (an empty input wraps to `› `),
+/// so the zero here is defensive rather than reachable.
+fn last_row_width(content: &[String]) -> usize {
+    content
+        .last()
+        .map_or(0, |line| UnicodeWidthStr::width(line.as_str()))
 }
 
 pub struct InputBehavior;

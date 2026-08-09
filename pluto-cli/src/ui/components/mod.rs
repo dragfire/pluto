@@ -34,10 +34,15 @@ pub struct ViewContext<'a> {
     pub theme: &'a Theme,
     /// Output accumulator, appended to in region order.
     pub lines: Vec<RenderLine>,
-    /// Render-out from the input view: the display width of the prompt prefix
-    /// before the typed text, consumed by `view::layout` for structural caret
-    /// derivation. Unused by every other view.
-    pub input_prefix_width: usize,
+    /// Render-out from the input view: the column the caret sits at on the last
+    /// composer row, consumed by `view::layout` for structural caret derivation.
+    /// Unused by every other view.
+    ///
+    /// The *column*, not the prefix width it used to be. Only the input view
+    /// knows how the prompt wrapped, and the caret belongs after the last
+    /// wrapped row — not after the whole string, which is a column that does
+    /// not exist once the input spans more than one row.
+    pub input_caret_column: usize,
     /// Whether the transcript emitted a cement-owned separator before live
     /// content. Transcript layout uses this to avoid adding a second spacer
     /// above the input box.
@@ -57,7 +62,7 @@ impl<'a> ViewContext<'a> {
             width,
             theme,
             lines: Vec::new(),
-            input_prefix_width: 0,
+            input_caret_column: 0,
             cement_live_separator: false,
         }
     }

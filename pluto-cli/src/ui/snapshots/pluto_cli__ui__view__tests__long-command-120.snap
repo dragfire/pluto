@@ -1,0 +1,14 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+✓ bash      cd /workspace/pluto && grep -n 'fn render' src/ui/component_0.rs src/ui/component_1.rs 
+src/ui/component_2.rs src/ui/com…
+  src/ui/view.rs:60
+  src/ui/model.rs:212
+  … call truncated · ctrl+o to expand
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ›                                                                                                                    │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+[build] transcript  ctx 0/200k  in 0  out 0

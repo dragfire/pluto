@@ -83,15 +83,19 @@ impl LiveContent {
     /// ordinal and an expand hint. The single definition used by `/expand`
     /// selection, ordinal numbering, and the renderer.
     ///
-    /// Two ways to hold back content: a completed tool whose body exceeds its
-    /// render budget, and a group, which hides the bodies of every call it
-    /// folded. A group needs no predicate — it is never smaller than
-    /// `toolview::GROUP_MIN`, so it always hides at least three outputs.
+    /// Three ways to hold back content: a completed tool whose body exceeds its
+    /// render budget, one whose headline elided a long target (a `bash` command
+    /// past `toolview::MAX_TARGET_COLUMNS`), and a group, which hides the bodies
+    /// of every call it folded. A group needs no predicate — it is never smaller
+    /// than `toolview::GROUP_MIN`, so it always hides at least three outputs.
+    ///
+    /// Both tool routes are width-free, which is the invariant that keeps
+    /// `/expand <n>` numbering stable across a resize.
     pub(crate) fn is_expandable_tool(&self) -> bool {
         match self {
-            LiveContent::ToolComplete { name, output, .. } => {
-                crate::ui::toolview::is_truncated(name, output)
-            }
+            LiveContent::ToolComplete {
+                name, args, output, ..
+            } => crate::ui::toolview::is_truncated(name, args, output),
             LiveContent::ToolGroup { .. } => true,
             _ => false,
         }

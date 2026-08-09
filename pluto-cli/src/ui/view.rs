@@ -4,8 +4,6 @@
 //! produces is the single source of truth for the caret, `live_height`, and
 //! the repaint rewind.
 
-use unicode_width::UnicodeWidthStr;
-
 use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
 use crate::ui::components::input::InputView;
@@ -114,20 +112,14 @@ fn layout_impl(
         StatusView.render(&mut ctx);
     }
 
-    let input_prefix_width = ctx.input_prefix_width;
+    let input_caret_column = ctx.input_caret_column;
     let lines = ctx.lines;
     let live_height = lines
         .iter()
         .filter(|line| line.region != Region::Cement)
         .count();
 
-    let caret = derive_caret(
-        &lines,
-        live_height,
-        input_prefix_width,
-        &screen.input,
-        width,
-    );
+    let caret = derive_caret(&lines, live_height, input_caret_column, width);
 
     let term_height = term_height.max(1) as usize;
     // cement_live: when live (uncemented) content is present and the live
@@ -279,13 +271,18 @@ pub fn normalize_live_with_registry(
 
 /// Derive the caret position from the flat line list. It sits on the LAST
 /// `InputContent` line; `rows_up` is that line's distance to the body's last
-/// line, `col` is the prompt-prefix width plus the typed input width, clamped
-/// to the viewport. Returns `None` when no content line exists (defensive).
+/// line, and `col` is the column the composer reported for that row, clamped to
+/// the viewport. Returns `None` when no content line exists (defensive).
+///
+/// The column arrives measured rather than being recomputed here. Deriving it
+/// from the whole input string is what put the caret in the bottom-right corner
+/// of a wrapped or pasted multi-row composer: the total width of the input is
+/// not a column on the last row, and clamping it to the viewport turned that
+/// into the right edge while typing kept working underneath.
 fn derive_caret(
     lines: &[RenderLine],
     live_height: usize,
-    prefix_width: usize,
-    input: &str,
+    caret_column: usize,
     width: u16,
 ) -> Option<Caret> {
     let caret_idx = lines
@@ -300,9 +297,7 @@ fn derive_caret(
     let rows_up = live_height.saturating_sub(live_before_incl) as u16;
 
     let cols = width.max(4) as usize;
-    let col = (prefix_width + UnicodeWidthStr::width(input))
-        .min(cols)
-        .min(cols.saturating_sub(1)) as u16;
+    let col = caret_column.min(cols.saturating_sub(1)) as u16;
     Some(Caret { rows_up, col })
 }
 
@@ -997,6 +992,57 @@ mod tests {
         assert_eq!(row_text(&rows[0]), "✓ edit_file(src/main.rs) +3 -1");
     }
 
+    /// The caret follows the text on the composer's LAST row. Deriving it from
+    /// the whole input parked it in the bottom-right corner of the box the
+    /// moment the prompt wrapped or a paste brought newlines with it — the
+    /// clamp to the viewport turned an impossible column into the right edge,
+    /// while typing kept working underneath it.
+    #[test]
+    fn the_caret_follows_the_last_composer_row_when_the_prompt_wraps() {
+        let theme = Theme::dark();
+        let caret_of = |input: &str, ui_layout: UiLayout, width: u16| {
+            let mut screen = Screen::new();
+            screen.layout = ui_layout;
+            screen.input = input.to_string();
+            layout(&screen, width, 40, &theme).caret.expect("a caret")
+        };
+
+        // A 40-column box leaves 36 inner columns. An unbroken 60-character
+        // token cannot share a row with the `› ` marker, so the wrap is
+        // `› ` / 36 / 24 — and the caret follows that last 24, two columns in
+        // from the border.
+        let wrapped = caret_of(&"x".repeat(60), UiLayout::Transcript, 40);
+        assert_eq!(
+            wrapped.col,
+            2 + 24,
+            "caret sits after the wrapped remainder"
+        );
+
+        // A pasted multi-row prompt: the caret belongs after `gamma`, not at
+        // the accumulated width of all three rows.
+        let pasted = caret_of("alpha\nbeta\ngamma", UiLayout::Transcript, 40);
+        assert_eq!(pasted.col, 2 + "gamma".len() as u16);
+
+        // A trailing newline leaves an empty last row, and the caret opens it.
+        let trailing = caret_of("alpha\n", UiLayout::Transcript, 40);
+        assert_eq!(trailing.col, 2);
+
+        // The single-row case is unchanged: `│ › ` is four columns.
+        let short = caret_of("hi", UiLayout::Transcript, 40);
+        assert_eq!(short.col, 4 + 2);
+        assert_eq!(caret_of("", UiLayout::Transcript, 40).col, 4);
+
+        // Zen has no border to pay for, so the row width *is* the column.
+        let zen = caret_of("alpha\nbeta", UiLayout::Zen, 40);
+        assert_eq!(zen.col, "beta".len() as u16);
+
+        // Whatever the input, the caret stays inside the viewport.
+        for width in [4u16, 8, 20, 40] {
+            let caret = caret_of(&"y".repeat(400), UiLayout::Transcript, width);
+            assert!(caret.col < width.max(4), "{width}: {}", caret.col);
+        }
+    }
+
     /// The expand ordinal is a handle, not content: it is right-aligned out of
     /// the reading path, and it yields entirely rather than colliding with a
     /// headline or wrapping the row it labels.
@@ -1446,6 +1492,88 @@ mod tests {
                 let name = format!("expand-{ui_layout:?}-{width}");
                 insta::assert_snapshot!(name, text.join("\n"));
             }
+        }
+    }
+
+    /// A `bash` command past the column budget is a headline, not a paragraph:
+    /// the cemented row cuts it to two rows and earns an expand handle even
+    /// though its two lines of output fit the body budget. The full command
+    /// lives in the expansion.
+    #[test]
+    fn golden_long_command_elides_to_a_two_row_headline() {
+        let command = format!(
+            "cd /workspace/pluto && grep -n 'fn render' {} | head -40",
+            (0..8)
+                .map(|module| format!("src/ui/component_{module}.rs"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let args = format!(r#"{{"command":"{command}"}}"#);
+        let output = "src/ui/view.rs:60\nsrc/ui/model.rs:212";
+
+        let truncated_item = CementedItem::new(
+            1,
+            LiveContent::ToolComplete {
+                name: "bash".to_string(),
+                args: args.clone(),
+                output: output.to_string(),
+                status: ToolStatus::Ok,
+            },
+        );
+        let expanded_item = CementedItem::new(
+            2,
+            LiveContent::ToolExpanded {
+                name: "bash".to_string(),
+                args: args.clone(),
+                output: output.to_string(),
+            },
+        );
+
+        let mut screen = Screen::new();
+        screen.cemented.push(truncated_item.clone());
+        let frame = layout(&screen, 120, 40, &Theme::dark());
+        let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
+        let joined = text.join("\n");
+
+        // Two rows of headline before the two-space-indented body — the shape
+        // the cut exists to guarantee at a standard width.
+        let headline_rows = text
+            .iter()
+            .skip_while(|row| !row.starts_with("✓ "))
+            .take_while(|row| !row.starts_with("  "))
+            .count();
+        assert_eq!(headline_rows, 2, "{joined}");
+        assert!(joined.contains('…'), "{joined}");
+        assert!(!joined.contains("head -40"), "{joined}");
+        // The body fits its budget, so the hint may not claim hidden lines —
+        // but the row is still expandable, and still numbered.
+        assert!(joined.contains("call truncated · ctrl+o"), "{joined}");
+        assert!(!joined.contains("+0 lines"), "{joined}");
+        // `/expand 1` and `ctrl+o` reach it. The right-margin `#n` does not
+        // render: `push_ordinal` yields on a headline this wide rather than
+        // push it around, which is why the hint names `ctrl+o` and not a
+        // number.
+        assert!(truncated_item.content.is_expandable_tool(), "{joined}");
+
+        let mut expanded_screen = Screen::new();
+        expanded_screen.cemented.push(expanded_item);
+        let frame = layout(&expanded_screen, 120, 40, &Theme::dark());
+        let expanded: String = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("");
+        // Wrapping breaks the command across rows, so the expansion is checked
+        // for the tail the cemented row dropped rather than the whole string.
+        assert!(expanded.contains("head -40"), "{expanded}");
+
+        for width in [20u16, 40u16, 120u16] {
+            let mut screen = Screen::new();
+            screen.cemented.push(truncated_item.clone());
+            let frame = layout(&screen, width, 40, &Theme::dark());
+            let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
+            insta::assert_snapshot!(format!("long-command-{width}"), text.join("\n"));
         }
     }
 
