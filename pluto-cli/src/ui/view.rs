@@ -1,305 +1,40 @@
-//! Pure screen layout. This module converts model values into rows and never
-//! performs terminal I/O or cursor movement. `layout` composes the region
-//! components (transcript, palette, input, status); the flat line list it
-//! produces is the single source of truth for the caret, `live_height`, and
-//! the repaint rewind.
+//! Render-frame facade. Layout composition and bounded history replay live in
+//! submodules; callers continue to use the established view API.
 
-use crate::theme::Theme;
-use crate::ui::command::CommandRegistry;
-use crate::ui::components::input::InputView;
-use crate::ui::components::palette::PaletteView;
-use crate::ui::components::status::StatusView;
-use crate::ui::components::transcript::TranscriptView;
-use crate::ui::components::{View, ViewContext};
-use crate::ui::model::Screen;
+mod history;
+mod layout;
 
-// Compat re-exports: text helpers and item renderers live in `components` now;
-// kept here so the layout-adjacent and terminal string-stripping unit tests
-// keep resolving (`view::strip_ansi` strips terminal rows, not `RenderLine`s).
-// `Region` is the single `render::Region` (the old per-file duplicate is gone);
-// `RenderLine` backs `Frame::lines`.
 #[cfg(test)]
 pub use crate::ui::components::text::strip_ansi;
 #[cfg(test)]
 pub(crate) use crate::ui::components::text::wrap_text;
 #[cfg(test)]
 pub(crate) use crate::ui::components::transcript::{render_item, render_tool};
-pub use crate::ui::render::Region;
-pub use crate::ui::render::RenderLine;
+pub use crate::ui::render::{Region, RenderLine};
 
-/// The layout of the current screen. `lines` is an ordered list of
-/// `cement ++ live ++ input ++ status`. In main-buffer mode the `Cement` lines
-/// are appended into the terminal's natural scrollback, and only the non-Cement
-/// ("live") tail is redrawn each frame. Lines are structured `RenderLine`s
-/// (region-tagged spans of text+style); the `FrameCompiler` pipeline consumes
-/// this flat list.
+/// The layout of the current screen.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Frame {
     pub lines: Vec<RenderLine>,
     pub cement_live: bool,
-    /// Count of non-Cement lines (the redrawn live region).
     pub live_height: usize,
-    /// Where to place the terminal cursor after drawing (the input caret),
-    /// derived structurally from `lines`.
     pub caret: Option<Caret>,
 }
 
 /// Terminal cursor position for the input caret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caret {
-    /// Distance (in terminal rows) from the caret line up to the last line of
-    /// the redrawn body. This is what `repaint` round-trips through `prev`.
     pub rows_up: u16,
     pub col: u16,
 }
 
+pub use history::render_history_tail;
 #[cfg(test)]
-pub fn layout(screen: &Screen, width: u16, term_height: u16, theme: &Theme) -> Frame {
-    let registry = crate::ui::command::test_registry();
-    layout_with_registry(screen, width, term_height, theme, &registry)
-}
-
-pub fn layout_with_registry(
-    screen: &Screen,
-    width: u16,
-    term_height: u16,
-    theme: &Theme,
-    registry: &CommandRegistry,
-) -> Frame {
-    layout_impl(screen, width, term_height, theme, registry, true)
-}
-
-pub fn layout_live_with_registry(
-    screen: &Screen,
-    width: u16,
-    term_height: u16,
-    theme: &Theme,
-    registry: &CommandRegistry,
-) -> Frame {
-    layout_impl(screen, width, term_height, theme, registry, false)
-}
-
-fn layout_impl(
-    screen: &Screen,
-    width: u16,
-    term_height: u16,
-    theme: &Theme,
-    registry: &CommandRegistry,
-    include_history: bool,
-) -> Frame {
-    let width = width.max(1);
-    let mut ctx = ViewContext::new(screen, registry, width, theme);
-
-    if include_history {
-        TranscriptView.render(&mut ctx);
-    } else {
-        TranscriptView::render_live_only(&mut ctx);
-    }
-
-    // Slash-command dropdown: slice of the live region inserted before the
-    // input. One candidate per row (single terminal line by definition), so
-    // caret math (`derive_caret`) picks it up unchanged via line positions.
-    PaletteView.render(&mut ctx);
-
-    // Breathing room above the input box (chrome, so it never affects the
-    // caret). Zen stays lean: no spacer, no box.
-    if screen.layout.shows_input_chrome() && !ctx.cement_live_separator {
-        ctx.push_plain(Region::InputChrome, "", None);
-    }
-    InputView.render(&mut ctx);
-
-    if screen.layout.shows_status() {
-        StatusView.render(&mut ctx);
-    }
-
-    let input_caret_column = ctx.input_caret_column;
-    let lines = ctx.lines;
-    let live_height = lines
-        .iter()
-        .filter(|line| line.region != Region::Cement)
-        .count();
-
-    let caret = derive_caret(&lines, live_height, input_caret_column, width);
-
-    let term_height = term_height.max(1) as usize;
-    // cement_live: when live (uncemented) content is present and the live
-    // region overflows the terminal, the renderer cements it so it scrolls
-    // into scrollback instead of growing the redraw region.
-    let has_live = lines.iter().any(|l| l.region == Region::Live);
-    let cement_live = has_live && live_height > term_height;
-
-    Frame {
-        lines,
-        cement_live,
-        live_height,
-        caret,
-    }
-}
-
-/// Render the newest canonical cement rows needed for resize replay.
-///
-/// Items are formatted newest-to-oldest, then restored to chronological
-/// order. The cap trims only emitted rows; `Screen` remains untouched.
-pub fn render_history_tail(
-    screen: &Screen,
-    width: u16,
-    theme: &Theme,
-    max_rows: Option<usize>,
-) -> (Vec<RenderLine>, crate::ui::frame::EmissionState, usize) {
-    use crate::ui::components::transcript::{render_cemented_block, render_item};
-    use crate::ui::render::{Attributes, Span};
-
-    let truncated_total = screen
-        .cemented
-        .iter()
-        .filter(|item| item.content.is_expandable_tool())
-        .count();
-    // In-flight tool rows are part of the live region, so history that ends
-    // above them still needs its separator. Held results count too: a batch
-    // whose calls have all resolved but not yet cemented still shows its
-    // collapsed spinner row, with `running` already empty.
-    let live_visible = !screen.running.is_empty()
-        || screen.has_held_results()
-        || !render_item(&screen.live, width, screen.tick, theme, screen.layout).is_empty();
-    let mut truncated_ordinal = truncated_total;
-    let mut blocks = Vec::new();
-    let mut rows = 0usize;
-    let mut formatted_items = 0usize;
-    let mut newer_visible = live_visible;
-    // Whether the block already formatted (the newer one) sits inside a turn
-    // rail, in which case no separator may come between them — the same rule
-    // `TranscriptView` applies walking the other way.
-    let mut newer_continues_rail = false;
-    let mut latest_rows = 0usize;
-    let latest_id = screen.cemented.last().map(|item| item.id);
-
-    for item in screen.cemented.iter().rev() {
-        let ordinal = item.content.is_expandable_tool().then(|| {
-            let ordinal = truncated_ordinal;
-            truncated_ordinal = truncated_ordinal.saturating_sub(1);
-            ordinal
-        });
-        let spans = render_cemented_block(item, width, screen.tick, theme, screen.layout, ordinal);
-        formatted_items += 1;
-        let mut block = spans
-            .into_iter()
-            .map(|row| RenderLine {
-                region: Region::Cement,
-                spans: row,
-                cement_id: Some(item.id),
-                attributes: Attributes::default(),
-            })
-            .collect::<Vec<_>>();
-        if !block.is_empty() && newer_visible && !newer_continues_rail {
-            block.push(RenderLine {
-                region: Region::Cement,
-                spans: vec![Span::plain("")],
-                cement_id: Some(item.id),
-                attributes: Attributes::default(),
-            });
-        }
-        if latest_id == Some(item.id) {
-            latest_rows = block.len();
-        }
-        if block.is_empty() {
-            continue;
-        }
-        newer_visible = true;
-        newer_continues_rail = item.continues_rail();
-        rows += block.len();
-        blocks.push(block);
-        if max_rows.is_some_and(|limit| rows >= limit) {
-            break;
-        }
-    }
-
-    blocks.reverse();
-    let mut lines = blocks.into_iter().flatten().collect::<Vec<_>>();
-    if let Some(limit) = max_rows
-        && lines.len() > limit
-    {
-        lines.drain(..lines.len() - limit);
-    }
-    let emission = latest_id.map_or_else(Default::default, |id| crate::ui::frame::EmissionState {
-        emitted_cement: id,
-        emitted_rows: latest_rows,
-    });
-    (lines, emission, formatted_items)
-}
-
-/// Normalize `screen` into a render-ready frame: lay it out, and when the live
-/// region overflows the terminal apply the `cement_live` transition ONCE, then
-/// re-lay-out. This is the single render-time mutation point on the model —
-/// components lay out and emit from the result without further mutation. The
-/// controller must call this before rendering BOTH pipelines so they operate
-/// on the same normalized model.
-#[cfg(test)]
-pub fn normalize(screen: &mut Screen, theme: &Theme, width: u16, term_height: u16) -> Frame {
-    let registry = crate::ui::command::test_registry();
-    normalize_with_registry(screen, theme, width, term_height, &registry)
-}
-
-pub fn normalize_with_registry(
-    screen: &mut Screen,
-    theme: &Theme,
-    width: u16,
-    term_height: u16,
-    registry: &CommandRegistry,
-) -> Frame {
-    let mut next = layout_with_registry(screen, width, term_height, theme, registry);
-    if next.cement_live {
-        screen.cement_live_prefix();
-        next = layout_with_registry(screen, width, term_height, theme, registry);
-    }
-    next
-}
-
-pub fn normalize_live_with_registry(
-    screen: &mut Screen,
-    theme: &Theme,
-    width: u16,
-    term_height: u16,
-    registry: &CommandRegistry,
-) -> Frame {
-    let mut next = layout_live_with_registry(screen, width, term_height, theme, registry);
-    if next.cement_live {
-        screen.cement_live_prefix();
-        next = layout_live_with_registry(screen, width, term_height, theme, registry);
-    }
-    next
-}
-
-/// Derive the caret position from the flat line list. It sits on the LAST
-/// `InputContent` line; `rows_up` is that line's distance to the body's last
-/// line, and `col` is the column the composer reported for that row, clamped to
-/// the viewport. Returns `None` when no content line exists (defensive).
-///
-/// The column arrives measured rather than being recomputed here. Deriving it
-/// from the whole input string is what put the caret in the bottom-right corner
-/// of a wrapped or pasted multi-row composer: the total width of the input is
-/// not a column on the last row, and clamping it to the viewport turned that
-/// into the right edge while typing kept working underneath.
-fn derive_caret(
-    lines: &[RenderLine],
-    live_height: usize,
-    caret_column: usize,
-    width: u16,
-) -> Option<Caret> {
-    let caret_idx = lines
-        .iter()
-        .rposition(|l| l.region == Region::InputContent)?;
-    // Number of non-Cement lines before and including the caret line.
-    let live_before_incl = lines[..=caret_idx]
-        .iter()
-        .filter(|l| l.region != Region::Cement)
-        .count();
-    // rows_up: distance from the caret line up to the last body line.
-    let rows_up = live_height.saturating_sub(live_before_incl) as u16;
-
-    let cols = width.max(4) as usize;
-    let col = caret_column.min(cols.saturating_sub(1)) as u16;
-    Some(Caret { rows_up, col })
-}
+pub use layout::{layout, normalize};
+pub use layout::{
+    layout_live_with_registry, layout_with_registry, normalize_live_with_registry,
+    normalize_with_registry,
+};
 
 #[cfg(test)]
 mod tests {
