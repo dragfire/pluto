@@ -56,6 +56,32 @@ struct ThemeFileColors {
     muted: String,
 }
 
+/// Luminance below which a palette is treated as light — i.e. as ink meant for
+/// a pale background. Kept in step with `scripts/theme_contrast.py`, which uses
+/// the same rule to pick the reference background it corrects against.
+const LIGHT_LUMINANCE_MAX: f64 = 0.35;
+
+/// WCAG 2.x relative luminance.
+///
+/// Theme colors are always `Color::Rgb` — every constructor routes through
+/// [`rgb`] or [`parse_hex`]. A terminal-palette variant carries no resolvable
+/// luminance (its actual color is the emulator's business), so it reports 0.0
+/// and classifies dark, which is the product default.
+fn relative_luminance(color: Color) -> f64 {
+    let Color::Rgb { r, g, b } = color else {
+        return 0.0;
+    };
+    let channel = |value: u8| {
+        let value = f64::from(value) / 255.0;
+        if value <= 0.03928 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+}
+
 const fn rgb(hex: u32) -> Color {
     Color::Rgb {
         r: (hex >> 16) as u8,
@@ -80,6 +106,11 @@ impl Theme {
     }
 
     /// Kanagawa wave (default dark theme).
+    ///
+    /// Must stay byte-equal to `themes/kanagawa-wave.json` — this is the
+    /// startup fallback when the catalog cannot resolve a theme, so any drift
+    /// shows a palette no `/theme` selection can reproduce.
+    /// `fallbacks_match_the_bundled_kanagawa_assets` enforces it.
     pub fn dark() -> Self {
         Self {
             // The person's own words read as ordinary text, in the same ink as
@@ -87,27 +118,40 @@ impl Theme {
             // second color spent on that is a color not available for meaning.
             user: rgb(0xDCD7BA),        // fuji white
             assistant: rgb(0xDCD7BA),   // fuji white
-            reasoning: rgb(0x957FB8),   // spring violet
-            tool_call: rgb(0xE6C384),   // ronin yellow
+            reasoning: rgb(0xA6936A),   // ronin yellow, dimmed
+            tool_call: rgb(0x957FB8),   // spring violet
             tool_result: rgb(0x98BB6C), // spring green
-            error: rgb(0xE82424),       // samurai red
-            status: rgb(0x727169),      // fuji gray
-            muted: rgb(0x727169),
+            error: rgb(0xF53530),       // samurai red, lifted to AA
+            status: rgb(0x7FB4CA),      // wave aqua
+            muted: rgb(0x838279),       // fuji gray, lifted to AA
         }
     }
 
-    /// Kanagawa lotus (light theme).
+    /// Kanagawa lotus (light theme). Mirrors `themes/kanagawa-lotus.json`; see
+    /// [`Theme::dark`] for why the duplication is test-enforced.
     pub fn light() -> Self {
         Self {
             user: rgb(0x545464),        // lotus ink
             assistant: rgb(0x545464),   // lotus ink
-            reasoning: rgb(0x624C83),   // lotus violet
-            tool_call: rgb(0xCC6D00),   // lotus orange
-            tool_result: rgb(0x6F894E), // lotus green
+            reasoning: rgb(0x6D5E47),   // lotus brown, darkened to AA
+            tool_call: rgb(0x624C83),   // lotus violet
+            tool_result: rgb(0x617B40), // lotus green, darkened to AA
             error: rgb(0xC84053),       // lotus red
-            status: rgb(0x8A8980),      // lotus gray
-            muted: rgb(0x8A8980),
+            status: rgb(0x486964),      // lotus teal, darkened to AA
+            muted: rgb(0x78776E),       // lotus gray, darkened to AA
         }
+    }
+
+    /// Classify the palette as light or dark from the relative luminance of
+    /// `user`, the body-text ink.
+    ///
+    /// Derived rather than declared in the JSON schema: it needs no asset
+    /// change, cannot disagree with the colors it describes, and works for
+    /// user-supplied `--theme-file` palettes that never see this repo. The
+    /// bundled catalog separates with wide margin — the two light themes sit
+    /// below 0.10 and all eleven dark ones above 0.44.
+    pub fn is_light(&self) -> bool {
+        relative_luminance(self.user) < LIGHT_LUMINANCE_MAX
     }
 
     /// Load the stable Theme Studio interchange format. Preview-only colors and
@@ -314,6 +358,13 @@ mod tests {
     use crossterm::style::Color;
     use std::fs;
 
+    /// The workspace root, which is where `themes/` and `docs/` live.
+    fn repo_root() -> &'static std::path::Path {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crate manifest dir always has a workspace parent")
+    }
+
     fn temp_theme_path(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
             "pluto-theme-{label}-{}-{}.json",
@@ -400,9 +451,7 @@ mod tests {
 
     #[test]
     fn all_bundled_assets_are_valid_and_catalogued() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap();
+        let root = repo_root();
         let catalog = ThemeCatalog::load(root);
         assert_eq!(catalog.slugs().count(), BUNDLED_THEME_SLUGS.len());
         for slug in BUNDLED_THEME_SLUGS {
@@ -416,11 +465,103 @@ mod tests {
         }
     }
 
+    /// `Theme::dark`/`light` duplicate two shipped assets so startup has a
+    /// palette before any file is read. Duplication is only safe while it is
+    /// enforced, so this test is what makes the hardcoding acceptable.
+    #[test]
+    fn fallbacks_match_the_bundled_kanagawa_assets() {
+        let catalog = ThemeCatalog::load(repo_root());
+        for (slug, fallback) in [
+            ("kanagawa-wave", Theme::dark()),
+            ("kanagawa-lotus", Theme::light()),
+        ] {
+            let loaded = catalog
+                .resolve(ThemeSelection::Bundled(slug.into()))
+                .unwrap();
+            assert_eq!(loaded.theme, fallback, "{slug} drifted from its asset");
+        }
+    }
+
+    #[test]
+    fn variant_classification_splits_the_catalog_with_margin() {
+        let catalog = ThemeCatalog::load(repo_root());
+        let light = catalog
+            .entries()
+            .filter(|entry| entry.theme().is_light())
+            .map(|entry| entry.slug().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(light, vec!["catppuccin-latte", "kanagawa-lotus"]);
+
+        // No palette sits near the 0.35 threshold, so the rule is not a coin
+        // flip for any bundled theme. The tightest margin is One Dark at 0.44.
+        for entry in catalog.entries() {
+            let luminance = super::relative_luminance(entry.theme().user);
+            let (low, high) = if entry.theme().is_light() {
+                (0.0, 0.15)
+            } else {
+                (0.40, 1.0)
+            };
+            assert!(
+                (low..=high).contains(&luminance),
+                "{} sits too close to the light/dark boundary ({luminance})",
+                entry.slug()
+            );
+        }
+    }
+
+    /// Every role in every bundled theme clears WCAG AA against the background
+    /// its variant implies. `scripts/theme_contrast.py --write` is what fixes a
+    /// failure here; do not hand-edit the hex.
+    #[test]
+    fn every_bundled_role_meets_wcag_aa() {
+        const AA: f64 = 4.5;
+        let catalog = ThemeCatalog::load(repo_root());
+        for entry in catalog.entries() {
+            let theme = entry.theme();
+            let background = if theme.is_light() {
+                Color::Rgb {
+                    r: 0xFF,
+                    g: 0xFF,
+                    b: 0xFF,
+                }
+            } else {
+                Color::Rgb {
+                    r: 0x1A,
+                    g: 0x1A,
+                    b: 0x1A,
+                }
+            };
+            for (role, color) in [
+                ("user", theme.user),
+                ("assistant", theme.assistant),
+                ("reasoning", theme.reasoning),
+                ("tool_call", theme.tool_call),
+                ("tool_result", theme.tool_result),
+                ("error", theme.error),
+                ("status", theme.status),
+                ("muted", theme.muted),
+            ] {
+                let ratio = contrast_ratio(color, background);
+                assert!(
+                    ratio >= AA,
+                    "{} {role} is {ratio:.2}:1, below {AA}:1",
+                    entry.slug()
+                );
+            }
+        }
+    }
+
+    fn contrast_ratio(first: Color, second: Color) -> f64 {
+        let (first, second) = (
+            super::relative_luminance(first),
+            super::relative_luminance(second),
+        );
+        (first.max(second) + 0.05) / (first.min(second) + 0.05)
+    }
+
     #[test]
     fn studio_embedded_palettes_match_shipped_assets() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap();
+        let root = repo_root();
         let studio = fs::read_to_string(root.join("docs").join("pluto-theme-studio.html")).unwrap();
         let start = studio.find("const PALETTE_JSON = String.raw`").unwrap()
             + "const PALETTE_JSON = String.raw`".len();
@@ -445,6 +586,34 @@ mod tests {
             )
             .unwrap();
             assert_eq!(palette, asset);
+        }
+    }
+
+    /// The statusline studio embeds the same palettes in its own slug-keyed JS
+    /// literal. A design tool showing colors the product does not ship is worse
+    /// than no tool, so it is held to the assets too.
+    /// `scripts/theme_contrast.py --write` regenerates it.
+    #[test]
+    fn statusline_studio_palettes_match_shipped_assets() {
+        let root = repo_root();
+        let studio =
+            fs::read_to_string(root.join("docs").join("pluto-statusline-studio.html")).unwrap();
+        for slug in BUNDLED_THEME_SLUGS {
+            let asset: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(root.join("themes").join(format!("{slug}.json"))).unwrap(),
+            )
+            .unwrap();
+            let line = studio
+                .lines()
+                .find(|line| line.trim_start().starts_with(&format!("\"{slug}\":")))
+                .unwrap_or_else(|| panic!("{slug} is missing from the statusline studio"));
+            for (role, value) in asset["colors"].as_object().unwrap() {
+                let expected = format!("{role}:\"{}\"", value.as_str().unwrap());
+                assert!(
+                    line.contains(&expected),
+                    "statusline studio {slug} {role} is stale; expected {expected}"
+                );
+            }
         }
     }
 
