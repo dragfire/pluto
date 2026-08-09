@@ -344,18 +344,13 @@ pub enum LlmPhase {
 /// Inputs that drive the FSM forward, consumed by `AgentRunner::run_loop` on
 /// the `input_rx` channel.
 ///
-/// Two categories (D9):
-/// - **External** (`Prompt`, `CancelRequested`): sent by frontends via
-///   `AgentRunner::prompt()` / `AgentRunner::cancel()`. Frontends never
-///   construct internal variants.
-/// - **Internal** (`StreamingStarted`, `ReasoningStarted`, `LlmCompleted`,
-///   `LlmFailed`, `LlmCancelled`, `ToolCompleted`, `ToolFailed`): sent
-///   only by background tasks via the private `input_tx` channel.
+/// Split into external and internal variants (D9, marked in the body below):
+/// a frontend reaches only the external ones through `AgentRunner`, since the
+/// internal ones are reports from background tasks and a frontend that could
+/// forge them could drive the FSM into a state no real turn produces.
 ///
-/// `TextChunk`/`ReasoningChunk` are NOT here — they're `AgentEvent`s
-/// (rendering channel), not `AgentInput`s (control flow). `spawn_llm_task`
-/// sends `AgentEvent::TextChunk` per token but `AgentInput::StreamingStarted`
-/// only on phase switches (D10).
+/// `TextChunk`/`ReasoningChunk` are deliberately absent — they are `AgentEvent`s
+/// on the rendering channel, not control flow (D10).
 #[derive(Debug, Clone)]
 pub enum AgentInput {
     // ── External (frontend → engine via AgentRunner::prompt() / AgentRunner::cancel()) ──
@@ -667,24 +662,13 @@ impl<H: HistoryStore> AgentRunner<H> {
     /// state transitions via `transition`, persists each transition (D2), and
     /// spawns background `tokio::task`s for LLM streaming and tool execution.
     ///
-    /// Reads `self.spec` for: `provider_id` (LLM selection), `system_prompt`
-    /// (injected into every LLM call), `allowed_tools` (filters tool calls
-    /// **before** spawning — disallowed calls never reach `spawn_tool_task`),
-    /// `max_turns` (turn-depth guard).
-    ///
-    /// Tool filtering: when `LlmCompleted { calls, .. }` arrives, `run_loop`
-    /// filters `calls` through `self.spec().allowed_tools().is_allowed(name)`.
-    /// - If all calls are allowed: proceed to `ExecutingTools`, spawn each.
-    /// - If any call is disallowed: emit `AgentEvent::Error`, transition to
-    ///   `Faulted("agent '{name}' cannot use tool '{tool}'")`. The agent
-    ///   never enters `ExecutingTools` with disallowed tools.
+    /// `allowed_tools` is enforced here rather than inside `spawn_tool_task`,
+    /// and the whole batch is rejected if any one call is disallowed: the agent
+    /// never enters `ExecutingTools` holding a call it may not run, so there is
+    /// no partially-permitted turn to reason about.
     ///
     /// Takes `self: Arc<Self>` so it can clone the `Arc` into each spawned
-    /// background task (`spawn_llm_task`, `spawn_tool_task`).
-    ///
-    /// The loop also maintains a `HashMap<ToolCallId, JoinHandle>` mirroring
-    /// `ExecutingTools.pending` for hard-abort on `CancelRequested`, and a
-    /// `CancellationToken` for the live LLM task.
+    /// background task.
     ///
     /// OPEN ITEM (crash recovery): a bootstrapped `AwaitingLlm` or
     /// `ExecutingTools` state has no live task behind it — the events that
@@ -958,41 +942,20 @@ impl<H: HistoryStore> AgentRunner<H> {
     }
 
     // -----------------------------------------------------------------------
-    // Background task wrappers (Phase 3)
+    // Background task wrappers
     // -----------------------------------------------------------------------
 
-    /// Spawns a background task that streams from the active LLM provider,
-    /// accumulates assistant text, and reports the outcome back on the input
-    /// channel.
+    /// Spawns a background task that streams from the active LLM provider and
+    /// reports the outcome back on the input channel.
     ///
-    /// Behaviour:
-    /// - Keeps a local `String` accumulator for assistant text and reasoning
-    ///   text (the engine state carries NO text — D10), and a local
-    ///   `LlmPhase` to detect phase switches.
-    /// - On first `TextChunk`: emits `AgentEvent::TextChunk(s)` on `event_tx`
-    ///   AND sends `AgentInput::StreamingStarted` on `input_tx`.
-    /// - On subsequent `TextChunk`s: emits `AgentEvent::TextChunk(s)` only
-    ///   (NO `AgentInput` — not a control-flow event). Pushes to accumulator.
-    /// - On first `ReasoningChunk`: emits `AgentEvent::ReasoningChunk(s)` AND
-    ///   sends `AgentInput::ReasoningStarted`.
-    /// - On subsequent `ReasoningChunk`s: `AgentEvent` only. Pushes to accumulator.
-    /// - On reason→assistant switch: saves reasoning text, sends
-    ///   `AgentInput::StreamingStarted` (phase update to `Streaming`).
-    /// - On assistant→reason switch (models may interleave): sends
-    ///   `AgentInput::ReasoningStarted` (phase update to `Reasoning`).
-    /// - Emits `AgentEvent::StreamUsage` directly on `event_tx`.
-    /// - On normal completion: saves accumulated text to store as assistant
-    ///   message, sends `AgentInput::LlmCompleted` (carrying the `stop_reason`
-    ///   from `Done`, or `None` when the stream just closed, plus whether any
-    ///   assistant text was produced).
-    /// - On stream error: saves any accumulated partial text, sends
-    ///   `AgentInput::LlmFailed(msg)`.
-    /// - On cancellation (the `cancel_token` is fired by `run_loop` on
-    ///   `CancelRequested`): saves accumulated partial text and sends
-    ///   `AgentInput::LlmCancelled` (no payload — D4).
+    /// The accumulated text lives in this task's locals, never in the FSM state
+    /// (D10), so every exit — completion, stream error, cancellation — has to
+    /// save what it has before it returns, or the partial turn is lost.
     ///
-    /// The returned `JoinHandle` is stored by `run_loop` so the task can be
-    /// awaited or detached as needed.
+    /// The two channels are not parallel: `event_tx` carries every chunk for
+    /// rendering, while `input_tx` gets a `StreamingStarted`/`ReasoningStarted`
+    /// only when the phase actually switches. A chunk is not a control-flow
+    /// event, and sending one per token would persist a state write per token.
     fn spawn_llm_task(
         self: &Arc<Self>,
         session_id: &str,
@@ -1183,18 +1146,13 @@ impl<H: HistoryStore> AgentRunner<H> {
     /// (filtered via `self.spec().allowed_tools().is_allowed(name)` before
     /// spawning). No permission check is performed here.
     ///
-    /// Behaviour:
-    /// - Emits `AgentEvent::ToolStarted` immediately.
-    /// - Calls `self.tools.execute_call(call, &self.execution_context)`.
-    /// - On `Ok(output)`: emits `AgentEvent::ToolResult`, saves the tool
-    ///   message to the store, sends `AgentInput::ToolCompleted { id, result }`.
-    /// - On `Err(e)`: emits `AgentEvent::ToolResult` with the error string,
-    ///   saves a tool message with the error content, sends
-    ///   `AgentInput::ToolFailed { id, error }`.
+    /// A failed call is not a failed turn: the error is saved as the tool
+    /// message the model will read, so it can correct itself on the next turn
+    /// rather than the FSM faulting the session.
     ///
-    /// Multiple `spawn_tool_task` calls run concurrently — the whole point of
-    /// the refactor. `run_loop` stores each `JoinHandle` in a
-    /// `HashMap<String, JoinHandle>` keyed by `call.id` for hard-abort.
+    /// The calls of one turn run concurrently. `run_loop` keeps each
+    /// `JoinHandle` keyed by `call.id` so `CancelRequested` can abort them
+    /// without waiting for a tool that may never return.
     fn spawn_tool_task(
         self: &Arc<Self>,
         session_id: &str,
