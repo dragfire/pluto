@@ -3,7 +3,7 @@
 
 use crate::ui::components::text::{styled, wrap_styled};
 use crate::ui::components::{View, ViewContext};
-use crate::ui::view::Region;
+use crate::ui::render::Region;
 
 /// Renders the status line:
 /// `[mode] layout  ctx used/limit  in N  out N  model <id>`, one ink per segment

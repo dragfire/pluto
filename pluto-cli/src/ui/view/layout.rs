@@ -62,16 +62,12 @@ fn layout_impl(
         Some(crate::ui::model::LiveContent::SessionUpdate(_))
     );
     let palette_visible = screen.palette().is_some_and(|palette| !palette.dismissed);
-    // Transcript's input box supplies its own visual boundary. Zen has no
-    // chrome, so its ordinary composer needs one spacer; an open palette is
-    // already the composer's visual boundary and stays attached to it.
-    let zen_input_spacer = !palette_visible && !screen.layout.shows_input_chrome();
-    if (screen.layout.shows_input_chrome()
-        && !ctx.cement_live_separator
-        && !compact_session_update
-        && !palette_visible)
-        || zen_input_spacer
-    {
+    if needs_input_spacer(
+        screen.layout.shows_input_chrome(),
+        ctx.cement_live_separator,
+        compact_session_update,
+        palette_visible,
+    ) {
         ctx.push_plain(Region::InputChrome, "", None);
     }
     InputView.render(&mut ctx);
@@ -95,6 +91,26 @@ fn layout_impl(
         live_height,
         caret,
     }
+}
+
+/// Whether composition needs a blank boundary before the composer.
+///
+/// This stays in the compositor because the answer depends on output from the
+/// transcript, palette, and input regions. An open palette is already the
+/// boundary; transcript chrome and compact session updates provide their own.
+fn needs_input_spacer(
+    shows_input_chrome: bool,
+    cement_live_separator: bool,
+    compact_session_update: bool,
+    palette_visible: bool,
+) -> bool {
+    if palette_visible {
+        return false;
+    }
+    if !shows_input_chrome {
+        return true;
+    }
+    !cement_live_separator && !compact_session_update
 }
 
 /// Normalize a full frame, applying the overflow cement transition at most
@@ -154,4 +170,27 @@ fn derive_caret(
     let columns = width.max(4) as usize;
     let col = caret_column.min(columns.saturating_sub(1)) as u16;
     Some(Caret { rows_up, col })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_input_spacer;
+
+    #[test]
+    fn input_spacer_policy_accounts_for_every_region_boundary() {
+        for (name, chrome, cement_separator, compact_update, palette, expected) in [
+            ("ordinary transcript", true, false, false, false, true),
+            ("cement boundary", true, true, false, false, false),
+            ("compact update", true, false, true, false, false),
+            ("transcript palette", true, false, false, true, false),
+            ("ordinary zen", false, false, false, false, true),
+            ("zen palette", false, false, false, true, false),
+        ] {
+            assert_eq!(
+                needs_input_spacer(chrome, cement_separator, compact_update, palette),
+                expected,
+                "{name}"
+            );
+        }
+    }
 }

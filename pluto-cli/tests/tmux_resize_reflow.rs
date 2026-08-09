@@ -201,9 +201,15 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
     // alternate screen goes with it and the capture is empty, so this test
     // used to be racing a shutdown it could not see.
     let fixture = package.join("fixtures/resize-reflow.jsonl");
+    // Reflow behavior must not depend on the developer's persisted layout or
+    // history-row cap. The other tmux scenarios already isolate HOME because
+    // they mutate config; this read-only scenario needs the same isolation so
+    // its transcript-content assertions remain deterministic.
+    let home = IsolatedHome::new();
     let command = format!(
-        "cd {} && {} --mock-playback {}; pluto_status=$?; sleep 3; exit $pluto_status",
+        "cd {} && HOME={} {} --mock-playback {}; pluto_status=$?; sleep 3; exit $pluto_status",
         shell_quote(workspace),
+        shell_quote(home.path()),
         shell_quote(binary),
         shell_quote(&fixture),
     );

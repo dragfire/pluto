@@ -1,19 +1,15 @@
-//! Prompt input rendering and slash-command dispatch.
+//! Prompt input rendering and behavior.
 
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
-use crate::ui::command::{
-    self, CommandId, CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem,
-    EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_SELECT_COMMAND, ParsedArgument, QUIT_COMMAND,
-    THEME_SELECT_COMMAND,
-};
+use crate::ui::command::CommandRegistry;
+use crate::ui::command::dispatch::submit;
 use crate::ui::components::text::{styled, wrap_text};
 use crate::ui::components::{Behavior, View, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model::{Screen, UiLayout};
-use crate::ui::render::Span;
-use crate::ui::view::Region;
+use crate::ui::render::{Region, Span};
 
 pub struct InputView;
 
@@ -99,12 +95,7 @@ fn last_row_width(content: &[String]) -> usize {
 pub struct InputBehavior;
 
 impl Behavior for InputBehavior {
-    fn handle(
-        &mut self,
-        key: Key,
-        screen: &mut Screen,
-        registry: &CommandRegistry,
-    ) -> Vec<UiEffect> {
+    fn handle(&self, key: Key, screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiEffect> {
         match key {
             Key::Char(character) => {
                 screen.push_char_with_registry(character, registry);
@@ -114,265 +105,24 @@ impl Behavior for InputBehavior {
                 screen.pop_char_with_registry(registry);
                 Vec::new()
             }
-            Key::Enter => reduce_enter(screen, registry),
+            Key::Enter => submit(screen, registry),
             _ => Vec::new(),
         }
     }
 }
 
-fn reduce_enter(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiEffect> {
-    if let Some(item) = screen.palette_selected_item(registry) {
-        match item {
-            CompletionItem::Group(_) => {
-                screen.palette_enter_with_registry(registry);
-                return Vec::new();
-            }
-            CompletionItem::Command(command) => {
-                if screen.palette_enter_with_registry(registry) {
-                    return Vec::new();
-                }
-                return dispatch(
-                    registry,
-                    screen,
-                    CommandInvocation::new(command, Vec::new()),
-                )
-                .unwrap_or_else(|error| {
-                    screen.set_command_error(command::CommandParseError::InvalidArgument(
-                        error.to_string(),
-                    ));
-                    Vec::new()
-                });
-            }
-            CompletionItem::ArgumentValue { command, value } => {
-                let descriptor = registry
-                    .command(&command)
-                    .expect("completion command exists");
-                screen.set_input_with_registry(
-                    format!("{} {}", descriptor.path().display(), value),
-                    registry,
-                );
-            }
-        }
-    }
-
-    if !screen.input.starts_with('/') {
-        return screen
-            .submit_input()
-            .map_or_else(Vec::new, |input| vec![UiEffect::SubmitPrompt(input)]);
-    }
-    match command::parse(registry, screen.input_chars()) {
-        Ok(invocation) => dispatch(registry, screen, invocation).unwrap_or_else(|error| {
-            screen.set_command_error(command::CommandParseError::InvalidArgument(
-                error.to_string(),
-            ));
-            Vec::new()
-        }),
-        Err(error) => {
-            screen.set_command_error(error);
-            Vec::new()
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DispatchError {
-    UnknownCommand(CommandId),
-    UnsupportedOrigin(CommandOrigin),
-    InvalidInvocation(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BuiltInCommand {
-    Layout,
-    Theme,
-    Expand,
-    Quit,
-    Model,
-}
-
-enum DispatchPlan {
-    Layout(UiLayout),
-    Theme(String),
-    Expand(Option<usize>),
-    Quit,
-    Model(String),
-}
-
-impl std::fmt::Display for DispatchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-impl std::error::Error for DispatchError {}
-
-pub fn dispatch(
-    registry: &CommandRegistry,
-    screen: &mut Screen,
-    invocation: CommandInvocation,
-) -> Result<Vec<UiEffect>, DispatchError> {
-    let descriptor = registry
-        .command(invocation.command())
-        .ok_or_else(|| DispatchError::UnknownCommand(invocation.command().clone()))?;
-    if !matches!(descriptor.origin(), CommandOrigin::BuiltIn) {
-        return Err(DispatchError::UnsupportedOrigin(
-            descriptor.origin().clone(),
-        ));
-    }
-    let kind = match invocation.command().as_str() {
-        LAYOUT_COMMAND => BuiltInCommand::Layout,
-        THEME_SELECT_COMMAND => BuiltInCommand::Theme,
-        EXPAND_COMMAND => BuiltInCommand::Expand,
-        QUIT_COMMAND => BuiltInCommand::Quit,
-        MODEL_SELECT_COMMAND => BuiltInCommand::Model,
-        _ => return Err(DispatchError::UnknownCommand(invocation.command().clone())),
-    };
-    let plan = match kind {
-        BuiltInCommand::Layout => {
-            let [ParsedArgument::Enum(value)] = invocation.arguments() else {
-                return Err(DispatchError::InvalidInvocation(
-                    "layout requires one value".into(),
-                ));
-            };
-            let Some(layout) = UiLayout::from_label(value) else {
-                return Err(DispatchError::InvalidInvocation(value.to_string()));
-            };
-            DispatchPlan::Layout(layout)
-        }
-        BuiltInCommand::Theme => {
-            let [ParsedArgument::Enum(value)] = invocation.arguments() else {
-                return Err(DispatchError::InvalidInvocation(
-                    "theme requires one value".into(),
-                ));
-            };
-            DispatchPlan::Theme(value.to_string())
-        }
-        BuiltInCommand::Expand => match invocation.arguments() {
-            [] => DispatchPlan::Expand(None),
-            [ParsedArgument::Unsigned(value)] => {
-                DispatchPlan::Expand(Some(usize::try_from(*value).map_err(|_| {
-                    DispatchError::InvalidInvocation("expand ordinal overflows usize".into())
-                })?))
-            }
-            _ => {
-                return Err(DispatchError::InvalidInvocation(
-                    "expand accepts at most one integer".into(),
-                ));
-            }
-        },
-        BuiltInCommand::Quit => {
-            if !invocation.arguments().is_empty() {
-                return Err(DispatchError::InvalidInvocation(
-                    "quit accepts no arguments".into(),
-                ));
-            }
-            DispatchPlan::Quit
-        }
-        BuiltInCommand::Model => {
-            let [ParsedArgument::Enum(id)] = invocation.arguments() else {
-                return Err(DispatchError::InvalidInvocation(
-                    "model requires one value".into(),
-                ));
-            };
-            DispatchPlan::Model(id.to_string())
-        }
-    };
-
-    let effects = match plan {
-        DispatchPlan::Layout(layout) => {
-            screen.clear_input_and_dismiss();
-            if screen.set_layout(layout) {
-                vec![UiEffect::SetLayout(layout), UiEffect::PersistPreferences]
-            } else {
-                Vec::new()
-            }
-        }
-        DispatchPlan::Theme(slug) => {
-            screen.clear_input_and_dismiss();
-            vec![UiEffect::SetTheme { slug }, UiEffect::PersistPreferences]
-        }
-        DispatchPlan::Expand(ordinal) => {
-            screen.clear_input_and_dismiss();
-            match ordinal {
-                Some(value) => {
-                    screen.expand_tool(value);
-                }
-                None => {
-                    screen.expand_latest();
-                }
-            }
-            Vec::new()
-        }
-        DispatchPlan::Quit => {
-            screen.clear_input_and_dismiss();
-            vec![UiEffect::Quit]
-        }
-        DispatchPlan::Model(id) => {
-            screen.clear_input_and_dismiss();
-            // Mirror `Theme`: reflect the choice on the model now, then hand the
-            // runner swap + config persistence to the runtime.
-            screen.set_model(id.clone());
-            screen.cement_session_metadata_update();
-            vec![UiEffect::SetModel { id }, UiEffect::PersistPreferences]
-        }
-    };
-    Ok(effects)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{DispatchError, dispatch};
-    use crate::theme::{Theme, ThemeCatalog};
+    use crate::theme::Theme;
     use crate::ui::command::{
-        ArgumentSchema, CommandDescriptor, CommandId, CommandInvocation, CommandOrigin,
-        CommandPath, CommandRegistryBuilder, GroupDescriptor, GroupId, MODEL_SELECT_COMMAND,
-        ParsedArgument, PluginId, builtin_registry, test_registry,
+        ArgumentSchema, CommandDescriptor, CommandId, CommandOrigin, CommandPath,
+        CommandRegistryBuilder, GroupDescriptor, GroupId, test_registry,
     };
     use crate::ui::contract::{Key, Reducer, UiEffect, UiEvent};
     use crate::ui::model::Screen;
+    use crate::ui::render::Region;
     use crate::ui::state::UiState;
-    use crate::ui::view::Region;
     use std::sync::Arc;
-
-    #[test]
-    fn dispatch_model_sets_screen_and_emits_switch_effect() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("workspace root");
-        let catalog = ThemeCatalog::load(root);
-        let mut models = std::collections::BTreeMap::new();
-        models.insert(
-            "opencode/deepseek-v4-flash-free".to_string(),
-            pluto_engine::config::ModelConfig {
-                provider: "opencode".to_string(),
-                model: "deepseek-v4-flash-free".to_string(),
-                max_context_size: Some(200_000),
-            },
-        );
-        let registry = Arc::new(builtin_registry(&catalog, &models).unwrap());
-        let mut screen = Screen::new();
-        let effects = dispatch(
-            &registry,
-            &mut screen,
-            CommandInvocation::new(
-                CommandId::new(MODEL_SELECT_COMMAND).unwrap(),
-                vec![ParsedArgument::Enum(Arc::from(
-                    "opencode/deepseek-v4-flash-free",
-                ))],
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            effects,
-            vec![
-                UiEffect::SetModel {
-                    id: "opencode/deepseek-v4-flash-free".into()
-                },
-                UiEffect::PersistPreferences
-            ]
-        );
-        assert_eq!(screen.model, "opencode/deepseek-v4-flash-free");
-        assert!(screen.input_chars().is_empty());
-    }
 
     #[test]
     fn selected_no_argument_commands_precede_raw_parse() {
@@ -502,53 +252,5 @@ mod tests {
         assert!(screen.input_chars().split_whitespace().count() < 3);
         let parsed = crate::ui::command::parse(&registry, "/plugin git commit").unwrap();
         assert_eq!(parsed.command().as_str(), "pluto.test.commit");
-    }
-
-    #[test]
-    fn unsupported_and_invalid_dispatches_are_atomic() {
-        let registry = test_registry();
-        let mut screen = Screen::new();
-        screen.input = "/layout".into();
-        let layout = CommandId::new(super::LAYOUT_COMMAND).unwrap();
-        let invalid = CommandInvocation::new(layout, Vec::new());
-        assert!(matches!(
-            dispatch(&registry, &mut screen, invalid),
-            Err(DispatchError::InvalidInvocation(_))
-        ));
-        assert_eq!(screen.input_chars(), "/layout");
-
-        let plugin = PluginId::new("acme").unwrap();
-        let descriptor = CommandDescriptor::new(
-            CommandId::new("plugin.acme.run").unwrap(),
-            CommandPath::new(["run"]).unwrap(),
-            "plugin command",
-            ArgumentSchema::None,
-            CommandOrigin::Plugin(plugin),
-        )
-        .unwrap();
-        let plugin_registry = CommandRegistryBuilder::new()
-            .command(descriptor)
-            .build()
-            .unwrap();
-        let invocation = CommandInvocation::new(CommandId::new("plugin.acme.run").unwrap(), vec![]);
-        screen.input = "/run".into();
-        assert!(matches!(
-            dispatch(&plugin_registry, &mut screen, invocation),
-            Err(DispatchError::UnsupportedOrigin(_))
-        ));
-        assert_eq!(screen.input_chars(), "/run");
-    }
-
-    #[test]
-    fn empty_catalog_keeps_startup_registry_valid_without_theme_command() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("missing-theme-root");
-        let catalog = ThemeCatalog::load(root);
-        let registry = builtin_registry(&catalog, &std::collections::BTreeMap::new()).unwrap();
-        assert!(
-            registry
-                .command_by_str(super::THEME_SELECT_COMMAND)
-                .is_none()
-        );
-        assert!(registry.command_by_str(super::QUIT_COMMAND).is_some());
     }
 }

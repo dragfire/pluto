@@ -8,8 +8,7 @@ use crate::ui::components::text::{split_at_width, styled, truncate_plain};
 use crate::ui::components::{Behavior, View, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model::Screen;
-use crate::ui::render::{Attributes, RenderLine};
-use crate::ui::view::Region;
+use crate::ui::render::{Attributes, Region, RenderLine};
 
 pub struct PaletteView;
 
@@ -151,12 +150,7 @@ fn palette_row(
 pub struct PaletteBehavior;
 
 impl Behavior for PaletteBehavior {
-    fn handle(
-        &mut self,
-        key: Key,
-        screen: &mut Screen,
-        registry: &CommandRegistry,
-    ) -> Vec<UiEffect> {
+    fn handle(&self, key: Key, screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiEffect> {
         match key {
             Key::Up => screen.palette_up_with_registry(registry),
             Key::Down => screen.palette_down_with_registry(registry),

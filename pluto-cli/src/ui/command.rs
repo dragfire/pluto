@@ -1,8 +1,10 @@
-//! The immutable runtime command domain.
+//! The runtime command domain.
 //!
-//! The registry is deliberately data-only.  Parsing and completion borrow the
-//! same process-lifetime snapshot, while execution remains a separate
-//! built-in dispatch concern.
+//! The registry is deliberately data-only. Parsing and completion borrow the
+//! same process-lifetime snapshot; [`dispatch`] owns prompt submission and
+//! built-in command execution as a separate use-case layer.
+
+pub mod dispatch;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;

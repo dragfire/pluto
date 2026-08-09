@@ -1,5 +1,5 @@
-//! Component layer over centralized `Screen` state (component-extraction
-//! milestone). A component pairs behavior with a view for one region:
+//! Region views over centralized `Screen` state, plus behavior for the two
+//! interactive regions and shared text-rendering helpers.
 //!
 //! - `Behavior` handles events as pure transitions over `Screen` — it may only
 //!   mutate `Screen` through its own methods, and returns the effects the
@@ -10,9 +10,9 @@
 //!   and mutates only the context — never UI state.
 //!
 //! Transcript and status are stateless views (no behavior); input and palette
-//! pair a behavior with a view.
+//! pair a behavior with a view. The two behaviors are dispatched explicitly by
+//! `UiState`; this module deliberately has no registry or dynamic dispatch.
 
-pub mod header;
 pub mod input;
 pub mod palette;
 pub mod status;
@@ -106,10 +106,5 @@ pub trait View {
 /// centralized state: `screen` is mutated only through `Screen`'s own methods,
 /// and the returned effects are performed by the controller.
 pub trait Behavior {
-    fn handle(
-        &mut self,
-        key: Key,
-        screen: &mut Screen,
-        registry: &CommandRegistry,
-    ) -> Vec<UiEffect>;
+    fn handle(&self, key: Key, screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiEffect>;
 }
