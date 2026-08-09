@@ -1,0 +1,288 @@
+//! Agent-event transitions for [`Screen`].
+//!
+//! Keeping these transitions separate from the composer and presentation state
+//! makes the stream/tool lifecycle explicit without broadening `Screen`'s API.
+
+use std::collections::{HashMap, HashSet};
+
+use pluto_engine::agent::{AgentEvent, ToolBatchCall, ToolStatus};
+
+use super::{LiveContent, LiveToolRow, Rail, RunningTool, Screen, SettledTool, ToolGroupMember};
+
+impl Screen {
+    pub fn cancel(&mut self) {
+        self.flush_batch();
+        self.live = LiveContent::Empty;
+        self.busy = false;
+    }
+
+    /// Whether a batch is holding resolved calls that have not cemented yet.
+    pub(crate) fn has_held_results(&self) -> bool {
+        !self.settled.is_empty()
+    }
+
+    /// The in-flight tool rows, in dispatch order, collapsed by the same rule
+    /// the batch flush uses.
+    pub(crate) fn live_tool_rows(&self) -> Vec<LiveToolRow> {
+        let mut calls: Vec<(u64, &str, &str)> = self
+            .running
+            .iter()
+            .map(|tool| (tool.seq, tool.name.as_str(), tool.args.as_str()))
+            .chain(
+                self.settled
+                    .iter()
+                    .map(|tool| (tool.seq, tool.name.as_str(), tool.args.as_str())),
+            )
+            .collect();
+        calls.sort_by_key(|&(seq, _, _)| seq);
+
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for &(_, name, _) in &calls {
+            if crate::ui::toolview::is_groupable(name) {
+                *counts.entry(name).or_default() += 1;
+            }
+        }
+
+        let mut rows = Vec::new();
+        let mut emitted: HashSet<&str> = HashSet::new();
+        for &(_, name, args) in &calls {
+            let count = counts.get(name).copied().unwrap_or(0);
+            if count < crate::ui::toolview::GROUP_MIN {
+                rows.push(LiveToolRow::Individual {
+                    name: name.to_string(),
+                    args: args.to_string(),
+                });
+            } else if emitted.insert(name) {
+                rows.push(LiveToolRow::Group {
+                    name: name.to_string(),
+                    count,
+                });
+            }
+        }
+        rows
+    }
+
+    pub fn on_event(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::TextChunk(chunk) => self.on_text_chunk(chunk),
+            AgentEvent::ReasoningChunk(chunk) => self.on_reasoning_chunk(chunk),
+            AgentEvent::ToolBatch { calls } => self.on_tool_batch(&calls),
+            AgentEvent::ToolStarted { id, name, args } => self.on_tool_started(id, name, args),
+            AgentEvent::ToolResult {
+                id,
+                name,
+                output,
+                status,
+            } => self.on_tool_result(&id, name, output, status),
+            AgentEvent::StreamUsage {
+                input_tokens,
+                output_tokens,
+            } => self.on_usage(input_tokens, output_tokens),
+            AgentEvent::TurnComplete | AgentEvent::TurnCancelled => self.on_turn_complete(),
+            AgentEvent::Error(message) => self.on_error(message),
+            AgentEvent::Notice(message) => self.on_notice(message),
+        }
+    }
+
+    pub fn on_text_chunk(&mut self, chunk: String) {
+        match &mut self.live {
+            LiveContent::Markdown(text) => text.push_str(&chunk),
+            _ if chunk.trim().is_empty() => {}
+            _ => {
+                self.cement_live();
+                self.live = LiveContent::Markdown(chunk);
+            }
+        }
+        self.busy = true;
+    }
+
+    pub fn on_reasoning_chunk(&mut self, chunk: String) {
+        match &mut self.live {
+            LiveContent::Reasoning(text) => text.push_str(&chunk),
+            _ => {
+                self.cement_live();
+                self.live = LiveContent::Reasoning(chunk);
+            }
+        }
+        self.busy = true;
+    }
+
+    /// Open a batch whenever it dispatched more than one call. Holding results
+    /// preserves dispatch ordering and lets cemented turn rails be decided once
+    /// the complete roster is known.
+    pub fn on_tool_batch(&mut self, calls: &[ToolBatchCall]) {
+        self.batch = (calls.len() > 1).then(|| calls.iter().map(|call| call.id.clone()).collect());
+        self.busy = true;
+    }
+
+    pub fn on_tool_started(&mut self, id: String, name: String, args: String) {
+        self.cement_live();
+        self.live = LiveContent::Empty;
+        let seq = self.next_tool_seq;
+        self.next_tool_seq += 1;
+        self.running.push(RunningTool {
+            id,
+            name,
+            args,
+            seq,
+        });
+        self.busy = true;
+    }
+
+    /// Resolve a dispatch by its engine id, retaining its original name and
+    /// arguments even when concurrently dispatched calls settle out of order.
+    pub fn on_tool_result(&mut self, id: &str, name: String, output: String, status: ToolStatus) {
+        let dispatched = self
+            .running
+            .iter()
+            .position(|tool| tool.id == id)
+            .map(|index| self.running.remove(index));
+        if self
+            .batch
+            .as_ref()
+            .is_some_and(|roster| roster.contains(id))
+        {
+            let (seq, name, args, groupable) = match dispatched {
+                Some(tool) => (tool.seq, tool.name, tool.args, true),
+                None => (u64::MAX, name, String::new(), false),
+            };
+            self.settled.push(SettledTool {
+                seq,
+                name,
+                args,
+                output,
+                status,
+                groupable,
+            });
+            if self
+                .batch
+                .as_ref()
+                .is_some_and(|roster| roster.len() == self.settled.len())
+            {
+                self.flush_batch();
+            }
+            self.busy = true;
+            return;
+        }
+        let (name, args) = match dispatched {
+            Some(tool) => (tool.name, tool.args),
+            None => (name, String::new()),
+        };
+        self.cement_live();
+        self.cement(LiveContent::ToolComplete {
+            name,
+            args,
+            output,
+            status,
+        });
+        self.settle_live();
+        self.busy = true;
+    }
+
+    /// Cement a held batch in dispatch order, grouping successful compatible
+    /// calls and adding a rail only when multiple blocks remain.
+    fn flush_batch(&mut self) {
+        self.batch = None;
+        if self.settled.is_empty() {
+            return;
+        }
+        let mut settled = std::mem::take(&mut self.settled);
+        settled.sort_by_key(|tool| tool.seq);
+        self.cement_live();
+
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for tool in &settled {
+            if tool.groupable && tool.status == ToolStatus::Ok {
+                *counts.entry(tool.name.as_str()).or_default() += 1;
+            }
+        }
+        let collapsed: HashSet<&str> = counts
+            .iter()
+            .filter(|&(_, &count)| count >= crate::ui::toolview::GROUP_MIN)
+            .map(|(&name, _)| name)
+            .collect();
+
+        let mut blocks = Vec::new();
+        let mut emitted: HashSet<&str> = HashSet::new();
+        for tool in &settled {
+            let joins_group = tool.groupable
+                && tool.status == ToolStatus::Ok
+                && collapsed.contains(tool.name.as_str());
+            if !joins_group {
+                blocks.push(LiveContent::ToolComplete {
+                    name: tool.name.clone(),
+                    args: tool.args.clone(),
+                    output: tool.output.clone(),
+                    status: tool.status,
+                });
+            } else if emitted.insert(tool.name.as_str()) {
+                blocks.push(LiveContent::ToolGroup {
+                    name: tool.name.clone(),
+                    members: settled
+                        .iter()
+                        .filter(|member| {
+                            member.name == tool.name
+                                && member.groupable
+                                && member.status == ToolStatus::Ok
+                        })
+                        .map(|member| ToolGroupMember {
+                            args: member.args.clone(),
+                            output: member.output.clone(),
+                        })
+                        .collect(),
+                });
+            }
+        }
+        let last = blocks.len().saturating_sub(1);
+        let railed = blocks.len() > 1;
+        for (index, block) in blocks.into_iter().enumerate() {
+            let rail = railed.then_some(match index {
+                0 => Rail::Opening {
+                    calls: settled.len(),
+                },
+                index if index == last => Rail::Closing,
+                _ => Rail::Inside,
+            });
+            self.cement_railed(block, rail);
+        }
+        self.settle_live();
+    }
+
+    fn settle_live(&mut self) {
+        self.live = if self.running.is_empty() && self.settled.is_empty() {
+            LiveContent::Spinner {
+                label: "Thinking".to_string(),
+            }
+        } else {
+            LiveContent::Empty
+        };
+    }
+
+    pub fn on_turn_complete(&mut self) {
+        self.flush_batch();
+        self.cement_live();
+        self.running.clear();
+        self.live = LiveContent::Empty;
+        self.busy = false;
+    }
+
+    pub fn on_error(&mut self, message: String) {
+        self.flush_batch();
+        self.cement_live();
+        self.live = LiveContent::Error(message);
+        self.busy = false;
+    }
+
+    pub fn on_notice(&mut self, message: String) {
+        self.flush_batch();
+        self.cement_live();
+        self.cement(LiveContent::Notice(message));
+        self.busy = false;
+    }
+
+    pub fn on_usage(&mut self, input_tokens: u32, output_tokens: u32) {
+        self.context_tokens = input_tokens;
+        self.input_tokens = self.input_tokens.saturating_add(input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(output_tokens);
+    }
+}
