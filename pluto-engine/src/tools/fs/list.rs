@@ -65,7 +65,12 @@ impl Tool for ListDirectoryTool {
         serde_json::to_value(schemars::schema_for!(ListDirectoryArgs)).unwrap()
     }
 
-    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<ToolOutput> {
+    async fn execute(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+        _grant: crate::tools::ExecutionGrant,
+    ) -> Result<ToolOutput> {
         let args: ListDirectoryArgs = serde_json::from_str(raw_args)?;
         let depth = args.max_depth.unwrap_or(1);
         ensure!(depth > 0, "max_depth must be at least 1");

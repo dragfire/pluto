@@ -14,8 +14,8 @@ use futures::Stream;
 use tokio::sync::mpsc;
 
 use pluto_engine::agent::{
-    Agent, AgentEvent, AgentInput, AgentRunner, AgentSpec, AgentState, LlmPhase, ToolFilter,
-    resolve_agent, transition,
+    Agent, AgentEvent, AgentInput, AgentRunner, AgentSpec, AgentState, ApprovalDecision, LlmPhase,
+    ToolFilter, resolve_agent, transition,
 };
 use pluto_engine::providers::{LlmProvider, StreamEvent, TokenUsage, ToolCall, ToolCallId};
 use pluto_engine::registry::Named;
@@ -122,7 +122,12 @@ impl Tool for MockTool {
         serde_json::json!({"type": "object", "properties": {}})
     }
 
-    async fn execute(&self, _raw_args: &str, _ctx: &ExecutionContext) -> Result<ToolOutput> {
+    async fn execute(
+        &self,
+        _raw_args: &str,
+        _ctx: &ExecutionContext,
+        _grant: pluto_engine::tools::ExecutionGrant,
+    ) -> Result<ToolOutput> {
         self.result
             .lock()
             .unwrap()
@@ -411,6 +416,52 @@ mod transition_awaiting_llm {
     }
 }
 
+mod transition_awaiting_approval {
+    use super::*;
+
+    fn state() -> AgentState {
+        AgentState::AwaitingApproval {
+            request_id: "host-1".into(),
+            calls: vec![ToolCall {
+                id: "host-1".into(),
+                name: "bash".to_string(),
+                args: r#"{"command":"open .","execution":"host"}"#.to_string(),
+            }],
+            host_calls: HashSet::from([ToolCallId::from("host-1")]),
+        }
+    }
+
+    #[test]
+    fn matching_resolution_dispatches_the_retained_calls() {
+        let next = transition(
+            state(),
+            &AgentInput::ApprovalResolved {
+                request_id: "host-1".into(),
+                decision: ApprovalDecision::AllowOnce,
+            },
+        );
+        assert_eq!(
+            next,
+            AgentState::ExecutingTools {
+                pending: HashSet::from([ToolCallId::from("host-1")]),
+            }
+        );
+    }
+
+    #[test]
+    fn stale_resolution_cannot_authorize_a_different_request() {
+        let original = state();
+        let next = transition(
+            original.clone(),
+            &AgentInput::ApprovalResolved {
+                request_id: "stale".into(),
+                decision: ApprovalDecision::AllowOnce,
+            },
+        );
+        assert_eq!(next, original);
+    }
+}
+
 mod transition_executing_tools {
     use super::*;
 
@@ -673,7 +724,12 @@ mod run_loop_integration {
             serde_json::json!({"type": "object"})
         }
 
-        async fn execute(&self, _raw_args: &str, _ctx: &ExecutionContext) -> Result<ToolOutput> {
+        async fn execute(
+            &self,
+            _raw_args: &str,
+            _ctx: &ExecutionContext,
+            _grant: pluto_engine::tools::ExecutionGrant,
+        ) -> Result<ToolOutput> {
             tokio::time::sleep(self.delay).await;
             Ok(self.name.to_string().into())
         }

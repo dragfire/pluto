@@ -49,7 +49,7 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 │    mod.rs      — Tool trait, ToolRegistry (schemas + execute_call)     │
 │    context.rs  — ExecutionContext: workspace_root, ExecutionPolicy,    │
 │                   read ledger; path confinement lives here             │
-│    bash.rs     — BashTool: unrestricted `sh -c`, substring blacklist   │
+│    bash.rs     — BashTool: external runner or approved host shell      │
 │    fs/         — ReadFile, WriteFile, EditFile, ListDirectory          │
 │    search.rs   — SearchFilesTool                                      │
 │    diff.rs     — diff rendering helper for edit_file output            │
@@ -77,33 +77,30 @@ A `repomap` crate exists at the workspace root (`repomap/src/lib.rs`, `RepoMap::
 
 ## Agent state machine (verified: `pluto-engine/src/agent.rs:308`)
 
-The real `AgentState` enum has exactly four variants:
+The real `AgentState` enum has five variants:
 
 ```text
-       Prompt                                  calls.is_empty()
-  ┌──────────────┐                         ┌───────────────────┐
-  │              ▼                         ▼                    │
-┌─────┐   ┌─────────────┐   LlmCompleted(calls) not empty  ┌──────────────┐
-│Idle │──▶│ AwaitingLlm │──────────────────────────────────▶│ExecutingTools│
-└─────┘   │(phase:      │                                   │(pending: set │
-   ▲      │ Connecting/ │◀──────────────────────────────────│ of call ids) │
-   │      │ Streaming/  │   pending empties (all tools done) └──────┬───────┘
-   │      │ Reasoning)  │                                           │
-   │      └──────┬──────┘                                CancelRequested
-   │             │ LlmFailed                                        │
-   │             ▼                                                  ▼
-   │        ┌─────────┐                                          Idle
-   │ Prompt │Faulted  │
-   └────────│(message)│
-            └─────────┘
+Idle --Prompt--> AwaitingLlm --no calls--> Idle
+                    │
+                    ├--sandbox-only calls--> ExecutingTools --batch done--┐
+                    │                                                     │
+                    ├--host-bound calls--> AwaitingApproval --decision--┤
+                    │                                                     │
+                    └--failure--> Faulted --Prompt------------------------┤
+                                                                          ▼
+                                                                   AwaitingLlm
+
+CancelRequested returns an approval/tool operation to Idle; LLM cancellation
+returns to Idle after the streaming task preserves any partial response.
 ```
 
 - `Idle` — no turn in progress.
 - `AwaitingLlm { phase }` — an LLM stream is in flight (`spawn_llm_task`); `phase` is a data field (`Connecting` / `Streaming` / `Reasoning`), not a separate state — this collapsed a former three-state `Thinking`/`Streaming`/`Reasoning` split because the transition arms were identical (see the doc comment above `AgentState` in `agent.rs`).
+- `AwaitingApproval { request_id, calls, host_calls }` — the exact tool-call batch is persisted while the TUI asks whether its host-bound calls may run once. A stale response with another request id is ignored.
 - `ExecutingTools { pending }` — one or more tool calls running concurrently; `pending` is the set of call IDs not yet reported back.
 - `Faulted(String)` — recoverable failure (network error, max-turns exhaustion, unknown provider, a tool call outside the agent's `ToolFilter`). A `Prompt` while `Faulted` starts a fresh turn.
 
-There is **no `AwaitingToolConfirmation` state and no `Thinking`/`Finished` state** — those never existed in this codebase; the old document invented a five-state machine that does not match `transition()` (`agent.rs:1285`).
+There is no generic confirmation state for every tool and no separate `Thinking`/`Finished` state. Approval is deliberately narrower: only a tool declaring `ExecutionRequirement::HostApproval` enters `AwaitingApproval`.
 
 Pure transition logic lives in the standalone `transition(state, input) -> state` function (`agent.rs:1285`), performing no I/O. `AgentRunner::run_loop` (`agent.rs:715`) drives it: it receives `AgentInput` on an mpsc channel, calls `transition`, persists the new state to `HistoryStore` only when the state's *variant* changes (not on `phase` changes within `AwaitingLlm`), and reacts to the previous/next state pair to spawn background tasks or emit `AgentEvent`s.
 
@@ -111,22 +108,18 @@ Pure transition logic lives in the standalone `transition(state, input) -> state
 
 When `LlmCompleted` carries a non-empty `calls` list, `run_loop` emits one `AgentEvent::ToolBatch` announcing the whole batch, then calls `self.spawn_tool_task(...)` **once per call** (`agent.rs`, the `AwaitingLlm -> ExecutingTools` arm), each producing its own `tokio::task::JoinHandle` stored in a `HashMap<ToolCallId, JoinHandle>`. This is not `futures::join_all` — the old document's claim was wrong on the specific primitive. The practical difference matters: because each call is an independently-tracked task, `CancelRequested` can `.abort()` each handle individually (`run_loop`'s `ExecutingTools` cancel arm), rather than needing the whole joined future to resolve.
 
-Each `spawn_tool_task` (`agent.rs:1200`) emits `ToolStarted`, calls `ToolRegistry::execute_call`, emits `ToolResult`, persists the result as a `Role::Tool` message, and reports `ToolCompleted`/`ToolFailed` back on the input channel. **No permission or confirmation check happens here** — the doc comment on `spawn_tool_task` states explicitly: "`run_loop` guarantees that only allowed tool calls reach this method... No permission check is performed here." The only gate before a tool call is spawned is the `ToolFilter` check performed earlier in `run_loop`, on `LlmCompleted`, against the agent's static `allowed_tools()`.
+Each `spawn_tool_task` emits `ToolStarted`, calls `ToolRegistry::execute_call` with an unforgeable-in-downstream-crates `ExecutionGrant`, emits `ToolResult`, persists the result as a `Role::Tool` message, and reports `ToolCompleted`/`ToolFailed` back on the input channel. `run_loop` first applies the static `ToolFilter`, then asks each tool for its execution requirement. A batch containing host-bound calls is retained in `AwaitingApproval`; only a matching `ApprovalResolved` can construct the crate-private host grant and dispatch it.
 
 ## Security posture — read this before assuming isolation
 
-**There is no `SecurityManager`, no `PermissionProfile`, no per-argument override system, and no `Workspace Trust` concept anywhere in this codebase.** A search for `SecurityManager` over `pluto-engine` and `pluto-cli` returns nothing. The old document described a human-confirmation gate (`AwaitingToolConfirmation`) that has never existed. The actual gates are:
+There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-trust mode. The actual gates are:
 
 1. **`ToolFilter`** (`agent.rs`, `pub enum ToolFilter { All, Subset(Vec<String>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
 2. **`ExecutionContext` path confinement** (`tools/context.rs`) — real and enforced for every filesystem tool. `resolve_existing` and `resolve_write_target` both canonicalize the target (`std::fs::canonicalize`), reject paths containing `..` components before that, and then require the canonical result to `starts_with(&self.workspace_root)` (`ensure_in_workspace`). All four fs tools route through this: `read.rs:87`, `edit.rs:54`, `list.rs:74` call `resolve_existing`; `write.rs:69` calls `resolve_write_target`. This is genuine sandboxing for filesystem access — it is the one place the old document's confidence was earned.
-3. **`bash`'s sandbox is not a sandbox** (`tools/bash.rs`). It runs the command with `sh -c <command>`, `current_dir` set to the workspace root, with:
-   - a **hardcoded substring blacklist** (`"sudo "`, `"su "`, `"mkfs"`, `"passwd"`, `"rm -rf /"`, `"chown -R"`) checked with `.contains()` — trivially bypassed (`rm -rf /*`, quoting, absolute paths elsewhere on disk, `bash -c` obfuscation, etc. all pass);
-   - a **timeout** (`ExecutionPolicy::command_timeout`, default 15s, configurable via `[tools] command_timeout_secs`) that kills the process group on expiry;
-   - **provider credential env vars stripped** (`ExecutionPolicy::excluded_environment`, populated from `providers::credential_environment`) so the subprocess cannot echo back the API key this process authenticates with.
-   Beyond that, the shell is unrestricted: it can read, write, or delete anything the host OS permissions allow the running user to touch, anywhere on the filesystem, and can reach the network. There is no chroot, container, namespace, or seccomp filter. `current_dir` is a starting point, not a boundary — `cd /; rm -rf something-outside-workspace` runs exactly as typed. `BashTool::description()` currently reads `"Executes a bash command in a sandboxed shell process..."`; that description is accurate only in the narrow sense that stdin/stdout are piped and a process group is used for cleanup — it is not sandboxed against destructive or exfiltrating commands. (If a concurrent change has updated this description string, take that text as authoritative over the wording quoted here; the behavior to verify against is what matters — no invocation authorization, no path/command restriction beyond the blacklist.)
-4. **No invocation-time authorization step of any kind.** Once a tool call passes the static `ToolFilter`, it runs. There is no confirmation prompt, no risk scoring, no diff-preview-then-approve step for `write_file`/`edit_file`/`bash`. Compare this to what the old document claimed (`AwaitingToolConfirmation`, argument-level overrides) — none of it is implemented. **Planned/not implemented**: an approval step ahead of tool execution is a plausible future addition, not something a reader should assume exists today.
+3. **External sandbox runner** (`tools/bash.rs`, `tools/context.rs`) — `bash` defaults to `execution = "sandboxed"` and sends a versioned JSON request to the configured `[tools.sandbox_runner]` executable. The runner is the isolation boundary and may wrap a container, VM, or platform-native sandbox. Pluto supplies no permissive fallback: a missing runner is an error.
+4. **One-call host approval** — `execution = "host"` enters `AwaitingApproval`. The TUI shows the exact arguments and accepts allow-once or deny. Denial becomes a tool error so the model can recover. Headless mode has no trusted human channel and always denies. Host execution still strips provider credentials and enforces timeout/output limits, but otherwise has the user's OS authority.
 
-Net posture: filesystem tools are confined to the workspace; `bash` is not confined at all beyond a weak blacklist and a timeout; nothing asks the user (or any policy engine) before either kind of tool runs.
+Net posture: filesystem tools are confined to the workspace; ordinary shell calls cross an externally configured isolation boundary; host shell authority is possible only after an interactive, request-scoped approval. The external runner remains responsible for the strength of its own isolation and cleanup of descendants.
 
 ## Data flow: interactive turn (pluto-cli TUI)
 
@@ -174,7 +167,7 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## Data flow: headless (`pluto run`)
 
-`pluto-cli/src/runtime/headless.rs` builds the same `AgentRunner` via `runtime::session::assemble` (same `ExecutionContext`, same `ToolRegistry`, same FSM) but replaces the terminal frontend with a JSONL event sink (`EventRecord`, schema `pluto.events/v1`) written to a file or stdout, and reads the prompt from a file rather than an interactive loop. There is no separate security model for headless mode — it goes through the identical `ExecutionContext`/`ToolFilter` gates described above.
+`pluto-cli/src/runtime/headless.rs` builds the same `AgentRunner` via `runtime::session::assemble` (same `ExecutionContext`, `ToolRegistry`, and FSM) but replaces the terminal frontend with a JSONL event sink and reads the prompt from a file. It uses the configured external runner for sandboxed calls. Because it has no authenticated human interaction channel, it records and denies `ApprovalRequested` rather than silently authorizing host execution.
 
 ## History trimming and the read ledger
 
@@ -198,4 +191,4 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## What this document does not claim
 
-Anything not stated above as verified should not be assumed. In particular: no tool-invocation approval workflow, no argument-level permission overrides, no workspace trust levels, no sandboxing for `bash` beyond the blacklist/timeout/env-stripping described, and no cross-process resume for a persisted in-flight FSM state.
+Anything not stated above as verified should not be assumed. In particular: there are no remembered approvals, argument-pattern policies, workspace trust levels, bundled container backend, or cross-process resume of an in-flight operation. Approval is allow-once for an exact retained batch, and isolation is only as strong as the configured external runner.

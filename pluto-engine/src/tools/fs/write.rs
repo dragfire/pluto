@@ -59,7 +59,12 @@ impl Tool for WriteFileTool {
         serde_json::to_value(schemars::schema_for!(WriteFileArgs)).unwrap()
     }
 
-    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<ToolOutput> {
+    async fn execute(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+        _grant: crate::tools::ExecutionGrant,
+    ) -> Result<ToolOutput> {
         let args: WriteFileArgs = serde_json::from_str(raw_args)?;
         ensure!(
             !matches!(args.mode, WriteMode::Create) || args.expected_sha256.is_none(),

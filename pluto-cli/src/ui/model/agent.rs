@@ -101,6 +101,18 @@ impl Screen {
         match event {
             AgentEvent::TextChunk(chunk) => self.on_text_chunk(chunk),
             AgentEvent::ReasoningChunk(chunk) => self.on_reasoning_chunk(chunk),
+            AgentEvent::ApprovalRequested { request_id, calls } => {
+                self.cement_live();
+                let commands = calls
+                    .iter()
+                    .map(|call| format!("{}: {}", call.name, call.args))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.live = LiveContent::Echo(format!(
+                    "Host execution requested:\n{commands}\n[y] allow once  [n] deny"
+                ));
+                self.pending_approval = Some(request_id);
+            }
             AgentEvent::ToolBatch { calls } => self.on_tool_batch(&calls),
             AgentEvent::ToolStarted { id, name, args } => self.on_tool_started(id, name, args),
             AgentEvent::ToolResult {
@@ -299,6 +311,7 @@ impl Screen {
         self.running.clear();
         self.live = LiveContent::Empty;
         self.busy = BusyState::Idle;
+        self.pending_approval = None;
     }
 
     pub fn on_error(&mut self, message: String) {
@@ -306,6 +319,7 @@ impl Screen {
         self.cement_live();
         self.live = LiveContent::Error(message);
         self.busy = BusyState::Idle;
+        self.pending_approval = None;
     }
 
     pub fn on_notice(&mut self, message: String) {

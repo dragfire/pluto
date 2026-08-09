@@ -6,12 +6,44 @@ use std::time::Duration;
 
 const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
+/// An external process that provides the sandbox/container security boundary.
+///
+/// Pluto writes one JSON request to the runner's stdin. The runner's stdout,
+/// stderr, and exit status are treated as those of the sandboxed command. This
+/// keeps Docker, Podman, local VMs, and platform-specific sandboxes out of the
+/// engine while preserving an argv boundary (no configuration shell parsing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalRunnerConfig {
+    executable: PathBuf,
+    args: Vec<String>,
+}
+
+impl ExternalRunnerConfig {
+    pub fn new(executable: impl Into<PathBuf>, args: Vec<String>) -> Result<Self> {
+        let executable = executable.into();
+        anyhow::ensure!(
+            !executable.as_os_str().is_empty(),
+            "runner executable is empty"
+        );
+        Ok(Self { executable, args })
+    }
+
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutionPolicy {
     command_timeout: Duration,
     max_output_bytes: usize,
     max_file_bytes: usize,
     excluded_environment: Vec<String>,
+    external_runner: Option<ExternalRunnerConfig>,
 }
 
 impl ExecutionPolicy {
@@ -33,6 +65,7 @@ impl ExecutionPolicy {
             max_output_bytes,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             excluded_environment,
+            external_runner: None,
         })
     }
 
@@ -57,6 +90,15 @@ impl ExecutionPolicy {
     pub fn excluded_environment(&self) -> &[String] {
         &self.excluded_environment
     }
+
+    pub fn with_external_runner(mut self, runner: ExternalRunnerConfig) -> Self {
+        self.external_runner = Some(runner);
+        self
+    }
+
+    pub fn external_runner(&self) -> Option<&ExternalRunnerConfig> {
+        self.external_runner.as_ref()
+    }
 }
 
 impl Default for ExecutionPolicy {
@@ -66,6 +108,7 @@ impl Default for ExecutionPolicy {
             max_output_bytes: 4_096,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             excluded_environment: Vec::new(),
+            external_runner: None,
         }
     }
 }

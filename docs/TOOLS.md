@@ -64,10 +64,29 @@ non-UTF-8 input, special files, and oversized results fail without mutation.
 
 ## `bash`
 
-Runs a shell command with bounded stdout/stderr and the configured timeout.
-Provider credentials are removed from its environment. Use `ls`, `find`, or
-`rg --files` for directory inspection. Bash follows its own security model and
-does not use the editor tools' workspace path resolver.
+Runs a command through the configured external sandbox runner by default.
+`execution = "host"` requests host execution and pauses the interactive agent
+until the user allows that exact tool-call batch once or denies it. There is no
+automatic sandbox-to-host fallback. Headless mode has no trusted approval
+channel and therefore denies every host request.
+
+The runner is an argv-configured executable, not a shell template. Pluto starts
+it in the workspace, removes configured provider credentials from its process
+environment, and writes one JSON object to stdin:
+
+```json
+{"protocol":"pluto.external-runner/v1","workspace":"/absolute/workspace","command":"cargo test"}
+```
+
+The runner must execute the command inside its container or sandbox. Its
+stdout, stderr, and exit status become the tool result. Pluto independently
+enforces its output and wall-clock limits and kills the runner on timeout. The
+runner remains responsible for terminating descendants inside its boundary. A
+runner may wrap Docker, Podman, a VM, or a platform-native sandbox;
+the protocol deliberately does not make the engine depend on one backend.
+
+Without `[tools.sandbox_runner]`, sandboxed bash calls fail closed and explain
+that no runner is configured.
 
 ## Runtime limits
 
@@ -83,6 +102,11 @@ mutation targets are revalidated immediately before persistence.
 ```toml
 [tools]
 max_output_bytes = 65536
+command_timeout_secs = 120
+
+[tools.sandbox_runner]
+executable = "/path/to/pluto-sandbox-runner"
+args = ["--profile", "coding-agent"]
 
 [runtime]
 max_file_bytes = 16777216

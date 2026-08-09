@@ -15,7 +15,7 @@ use pluto_engine::agent::{
 use pluto_engine::config::EngineConfig;
 use pluto_engine::providers;
 use pluto_engine::store::{HistoryStore, SqliteStore};
-use pluto_engine::tools::{self, ExecutionContext, ExecutionPolicy};
+use pluto_engine::tools::{self, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
 
 use super::event_loop::{RunAppArgs, run_app};
 use super::session;
@@ -97,12 +97,18 @@ pub async fn run() -> Result<()> {
     // whose 4 KiB output budget is sized for tests and truncated ordinary
     // source files mid-read, and whose empty exclusion list left the provider
     // credential readable by every `bash` command.
-    let policy = ExecutionPolicy::new(
+    let mut policy = ExecutionPolicy::new(
         Duration::from_secs(config.tools.command_timeout_secs),
         config.tools.max_output_bytes,
         providers::credential_environment(&config.providers, &config.models),
     )?
     .with_max_file_bytes(config.tools.max_file_bytes)?;
+    if let Some(runner) = &config.tools.sandbox_runner {
+        policy = policy.with_external_runner(ExternalRunnerConfig::new(
+            &runner.executable,
+            runner.args.clone(),
+        )?);
+    }
     let runtime_session = session::assemble(
         Arc::clone(&db),
         llm_providers,

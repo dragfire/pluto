@@ -72,7 +72,12 @@ impl Tool for SearchFilesTool {
         serde_json::to_value(schemars::schema_for!(SearchFilesArgs)).unwrap()
     }
 
-    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<ToolOutput> {
+    async fn execute(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+        _grant: crate::tools::ExecutionGrant,
+    ) -> Result<ToolOutput> {
         let args: SearchFilesArgs = serde_json::from_str(raw_args)?;
         ensure!(!args.pattern.is_empty(), "pattern must not be empty");
         let root = match &args.path {
@@ -345,7 +350,11 @@ mod tests {
 
     async fn search(ctx: &ExecutionContext, args: serde_json::Value) -> Result<String> {
         SearchFilesTool
-            .execute(&args.to_string(), ctx)
+            .execute(
+                &args.to_string(),
+                ctx,
+                crate::tools::ExecutionGrant::sandboxed(),
+            )
             .await
             .map(|output| output.content)
     }

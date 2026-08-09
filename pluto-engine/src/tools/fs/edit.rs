@@ -43,7 +43,12 @@ impl Tool for EditFileTool {
         serde_json::to_value(schemars::schema_for!(EditFileArgs)).unwrap()
     }
 
-    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<ToolOutput> {
+    async fn execute(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+        _grant: crate::tools::ExecutionGrant,
+    ) -> Result<ToolOutput> {
         let args: EditFileArgs = serde_json::from_str(raw_args)?;
         ensure!(!args.old_text.is_empty(), "old_text must not be empty");
         ensure!(

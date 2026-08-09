@@ -70,6 +70,13 @@ impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
                 self.runner.cancel().await?;
                 ExecutionOutcome::Continue
             }
+            UiEffect::ResolveApproval {
+                request_id,
+                decision,
+            } => {
+                self.runner.resolve_approval(request_id, decision).await?;
+                ExecutionOutcome::Continue
+            }
             UiEffect::SetTheme { slug } => {
                 if let Ok(loaded) = self.catalog.resolve(ThemeSelection::Bundled(slug.clone())) {
                     self.renderer.set_theme(loaded.theme);

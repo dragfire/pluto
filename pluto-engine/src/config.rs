@@ -139,7 +139,7 @@ pub struct GoogleConfig {
 /// point needs them: the interactive TUI previously fell back to
 /// `ExecutionPolicy::default()`, whose 4 KiB output budget is sized for tests
 /// and truncated ordinary source files mid-read.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ToolsConfig {
     /// Ceiling on a single tool's returned output.
     #[serde(default = "default_tool_output_bytes")]
@@ -150,6 +150,17 @@ pub struct ToolsConfig {
     /// How long a `bash` command may run before its process group is killed.
     #[serde(default = "default_tool_command_timeout")]
     pub command_timeout_secs: u64,
+    /// External executable implementing `pluto.external-runner/v1`.
+    /// Without one, sandboxed bash calls fail closed.
+    #[serde(default)]
+    pub sandbox_runner: Option<SandboxRunnerConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SandboxRunnerConfig {
+    pub executable: String,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 fn default_tool_output_bytes() -> usize {
@@ -173,6 +184,7 @@ impl Default for ToolsConfig {
             max_output_bytes: default_tool_output_bytes(),
             max_file_bytes: default_tool_file_bytes(),
             command_timeout_secs: default_tool_command_timeout(),
+            sandbox_runner: None,
         }
     }
 }
@@ -228,6 +240,7 @@ mod tests {
             assert_eq!(tools.max_output_bytes, 64 * 1024);
             assert_eq!(tools.max_file_bytes, 16 * 1024 * 1024);
             assert_eq!(tools.command_timeout_secs, 120);
+            assert!(tools.sandbox_runner.is_none());
             // Comfortably past the 4 KiB that caused the paging, and accepted
             // by the policy constructor rather than rejected as too small.
             assert!(tools.max_output_bytes > 16 * 1024);
@@ -251,6 +264,24 @@ mod tests {
         assert_eq!(config.tools.command_timeout_secs, 30);
         // Unset fields keep their default rather than zeroing.
         assert_eq!(config.tools.max_file_bytes, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn sandbox_runner_is_an_argv_boundary_not_a_shell_template() {
+        let config: EngineConfig = toml::from_str(
+            r#"
+            [agent]
+            active_provider = "lmstudio"
+            [providers]
+            [tools.sandbox_runner]
+            executable = "podman"
+            args = ["run", "--rm", "pluto-runner"]
+            "#,
+        )
+        .unwrap();
+        let runner = config.tools.sandbox_runner.unwrap();
+        assert_eq!(runner.executable, "podman");
+        assert_eq!(runner.args, ["run", "--rm", "pluto-runner"]);
     }
 
     /// The catalog is how one endpoint offers several models: entries share a

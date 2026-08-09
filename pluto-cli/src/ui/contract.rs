@@ -91,6 +91,10 @@ pub enum UiEffect {
     /// submission/record the runner is responsible for.
     SubmitPrompt(String),
     CancelAgent,
+    ResolveApproval {
+        request_id: String,
+        decision: pluto_engine::agent::ApprovalDecision,
+    },
     /// Apply a bundled theme slug; the application layer resolves it.
     SetTheme {
         slug: String,

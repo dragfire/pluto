@@ -13,7 +13,43 @@ use thiserror::Error;
 use crate::providers::ToolCall;
 use crate::registry::{Named, Registry};
 
-pub use context::{ExecutionContext, ExecutionPolicy};
+pub use context::{ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExecutionRequirement {
+    #[default]
+    Sandboxed,
+    HostApproval,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExecutionGrant(GrantKind);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GrantKind {
+    #[default]
+    Sandboxed,
+    HostApproved,
+    HostDenied,
+}
+
+impl ExecutionGrant {
+    pub fn sandboxed() -> Self {
+        Self(GrantKind::Sandboxed)
+    }
+
+    pub(crate) fn host_approved() -> Self {
+        Self(GrantKind::HostApproved)
+    }
+
+    pub(crate) fn host_denied() -> Self {
+        Self(GrantKind::HostDenied)
+    }
+
+    pub(crate) fn is_host_approved(self) -> bool {
+        self.0 == GrantKind::HostApproved
+    }
+}
 
 /// Errors produced by the tool registry during `execute_call`.
 ///
@@ -25,6 +61,10 @@ pub enum ToolError {
     UnknownTool(String),
     #[error(transparent)]
     Execution(#[from] anyhow::Error),
+    #[error("host execution was not approved")]
+    HostApprovalRequired,
+    #[error("user denied host execution")]
+    HostApprovalDenied,
 }
 
 /// A re-fetchable artifact a tool's result reflects.
@@ -64,7 +104,15 @@ impl From<String> for ToolOutput {
 pub trait Tool: Named + Send + Sync {
     fn description(&self) -> &'static str;
     fn schema(&self) -> serde_json::Value;
-    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<ToolOutput>;
+    fn execution_requirement(&self, _raw_args: &str) -> Result<ExecutionRequirement> {
+        Ok(ExecutionRequirement::Sandboxed)
+    }
+    async fn execute(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+        grant: ExecutionGrant,
+    ) -> Result<ToolOutput>;
 }
 
 pub type ToolRegistry = Registry<dyn Tool>;
@@ -98,9 +146,36 @@ impl ToolRegistry {
         &self,
         call: &ToolCall,
         ctx: &ExecutionContext,
+        grant: ExecutionGrant,
     ) -> std::result::Result<ToolOutput, ToolError> {
         match self.get(&call.name) {
-            Some(tool) => tool.execute(&call.args, ctx).await.map_err(ToolError::from),
+            Some(tool) => {
+                let requirement = tool.execution_requirement(&call.args)?;
+                if requirement == ExecutionRequirement::HostApproval {
+                    match grant.0 {
+                        GrantKind::HostApproved => {}
+                        GrantKind::HostDenied => return Err(ToolError::HostApprovalDenied),
+                        GrantKind::Sandboxed => {
+                            return Err(ToolError::HostApprovalRequired);
+                        }
+                    }
+                }
+                tool.execute(&call.args, ctx, grant)
+                    .await
+                    .map_err(ToolError::from)
+            }
+            None => Err(ToolError::UnknownTool(call.name.clone())),
+        }
+    }
+
+    pub fn execution_requirement(
+        &self,
+        call: &ToolCall,
+    ) -> std::result::Result<ExecutionRequirement, ToolError> {
+        match self.get(&call.name) {
+            Some(tool) => tool
+                .execution_requirement(&call.args)
+                .map_err(ToolError::from),
             None => Err(ToolError::UnknownTool(call.name.clone())),
         }
     }
@@ -161,5 +236,21 @@ mod tests {
         names.sort_unstable();
 
         assert_eq!(names, vec!["list_directory", "read_file", "search_files"]);
+    }
+
+    #[tokio::test]
+    async fn registry_rejects_host_bash_without_an_approval_grant() {
+        let workspace = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+        let call = ToolCall {
+            id: "host-1".into(),
+            name: "bash".to_string(),
+            args: r#"{"command":"printf should-not-run","execution":"host"}"#.to_string(),
+        };
+        let error = build_registry()
+            .execute_call(&call, &context, ExecutionGrant::sandboxed())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ToolError::HostApprovalRequired));
     }
 }

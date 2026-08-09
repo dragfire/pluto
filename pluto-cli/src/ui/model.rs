@@ -549,6 +549,7 @@ pub struct Screen {
     pub context_limit: u32,
     pub tick: usize,
     busy: BusyState,
+    pending_approval: Option<String>,
     /// Open slash-command palette. The invariant "open iff input starts with
     /// `/`" is maintained centrally by `refresh_palette` (called from
     /// `push_char`/`pop_char`) plus explicit dismissal in `submit_input`.
@@ -590,11 +591,21 @@ impl Screen {
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
             busy: BusyState::Idle,
+            pending_approval: None,
             palette: None,
             command_error: None,
             expanded_items: HashSet::new(),
             next_cement_id: 1,
         }
+    }
+
+    pub fn pending_approval(&self) -> Option<&str> {
+        self.pending_approval.as_deref()
+    }
+
+    pub fn clear_pending_approval(&mut self) {
+        self.pending_approval = None;
+        self.live = LiveContent::Empty;
     }
 
     /// Set the context meter's denominator, resolved at bootstrap from config

@@ -7,12 +7,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
-use pluto_engine::agent::{Agent, AgentEvent, AgentSpec, ToolFilter, ToolStatus};
+use pluto_engine::agent::{Agent, AgentEvent, AgentSpec, ApprovalDecision, ToolFilter, ToolStatus};
 use pluto_engine::config::{EngineConfig, OpenAiRuntimeConfig};
 use pluto_engine::providers::{LlmProviderRegistry, openai_compatible};
 use pluto_engine::registry::Registry;
 use pluto_engine::store::SqliteStore;
-use pluto_engine::tools::{ExecutionContext, ExecutionPolicy};
+use pluto_engine::tools::{ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
 
 use super::session;
 use crate::paths::{config_path, migrate_workspace_config};
@@ -45,6 +45,7 @@ struct ResolvedRuntime {
     command_timeout_secs: u64,
     max_output_bytes: usize,
     max_file_bytes: usize,
+    sandbox_runner: Option<pluto_engine::config::SandboxRunnerConfig>,
 }
 
 #[derive(Serialize)]
@@ -80,6 +81,10 @@ enum EventData {
         name: String,
         output: String,
         status: &'static str,
+    },
+    ApprovalDenied {
+        request_id: String,
+        calls: usize,
     },
     Usage {
         input_tokens: u32,
@@ -150,7 +155,9 @@ pub async fn run(raw_args: &[String]) -> i32 {
 async fn run_inner(raw_args: &[String]) -> Result<i32> {
     let args = parse_args(raw_args)?;
     let config = load_optional_config()?;
-    let runtime = resolve_runtime(&args, config.runtime)?;
+    let sandbox_runner = config.tools.sandbox_runner.clone();
+    let mut runtime = resolve_runtime(&args, config.runtime)?;
+    runtime.sandbox_runner = sandbox_runner;
     let prompt_file = required_path(args.prompt_file, "--prompt-file")?;
     let workspace = required_path(args.workspace, "--workspace")?;
     let state_dir = required_path(args.state_dir, "--state-dir")?;
@@ -189,12 +196,18 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         )),
     );
     let tools = pluto_engine::tools::build_registry();
-    let policy = ExecutionPolicy::new(
+    let mut policy = ExecutionPolicy::new(
         Duration::from_secs(runtime.command_timeout_secs),
         runtime.max_output_bytes,
         vec![runtime.api_key_env.clone()],
     )?
     .with_max_file_bytes(runtime.max_file_bytes)?;
+    if let Some(sandbox_runner) = &runtime.sandbox_runner {
+        policy = policy.with_external_runner(ExternalRunnerConfig::new(
+            &sandbox_runner.executable,
+            sandbox_runner.args.clone(),
+        )?);
+    }
     let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
         name: "build".to_string(),
         provider: runtime.provider_id.clone(),
@@ -263,6 +276,18 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         recorder.record(EventData::AssistantDelta { content })?;
                     }
                     AgentEvent::ReasoningChunk(_) => {}
+                    AgentEvent::ApprovalRequested { request_id, calls } => {
+                        // Headless mode has no authenticated human interaction
+                        // channel. Fail closed and return tool errors to the
+                        // model instead of inventing an implicit approval flag.
+                        recorder.record(EventData::ApprovalDenied {
+                            request_id: request_id.clone(),
+                            calls: calls.len(),
+                        })?;
+                        runner
+                            .resolve_approval(request_id, ApprovalDecision::Deny)
+                            .await?;
+                    }
                     // The roster only exists to let the TUI group calls it has
                     // not seen start yet. The JSONL already carries every call
                     // individually as `ToolStarted`, so recording it would add
@@ -396,6 +421,7 @@ fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Resul
             .unwrap_or(config.command_timeout_secs),
         max_output_bytes: args.max_output_bytes.unwrap_or(config.max_output_bytes),
         max_file_bytes: args.max_file_bytes.unwrap_or(config.max_file_bytes),
+        sandbox_runner: None,
     };
     if resolved.model.is_empty() {
         bail!("model is required via --model or [runtime].model");

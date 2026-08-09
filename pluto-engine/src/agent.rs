@@ -312,6 +312,14 @@ pub enum AgentState {
     Idle,
     /// An LLM stream is in flight. A background `spawn_llm_task` is running.
     AwaitingLlm { phase: LlmPhase },
+    /// Tool calls are paused before dispatch because at least one requested
+    /// host execution. The complete batch is retained so an approval cannot
+    /// be applied to different arguments than the user reviewed.
+    AwaitingApproval {
+        request_id: ToolCallId,
+        calls: Vec<ToolCall>,
+        host_calls: HashSet<ToolCallId>,
+    },
     /// One or more tool calls are running concurrently. `pending` is the set
     /// of tool-call IDs that have not yet reported back via `ToolCompleted` or
     /// `ToolFailed`. The `run_loop` mirrors this set with a `HashMap<String,
@@ -364,6 +372,10 @@ pub enum AgentInput {
     /// terminates the actor after its in-flight work has been cancelled and
     /// joined, so a frontend can supervise the actor to a defined end.
     ShutdownRequested,
+    ApprovalResolved {
+        request_id: ToolCallId,
+        decision: ApprovalDecision,
+    },
 
     // ── Internal (background tasks → run_loop via private input_tx) ──
     /// Assistant tokens started arriving. Updates `AwaitingLlm.phase` to
@@ -417,6 +429,19 @@ pub enum ToolStatus {
     Err,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    AllowOnce,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalCall {
+    pub id: String,
+    pub name: String,
+    pub args: String,
+}
+
 /// One call of a dispatched batch, as announced by [`AgentEvent::ToolBatch`].
 /// Name and id only: the arguments arrive with the call's own `ToolStarted`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,6 +454,10 @@ pub struct ToolBatchCall {
 pub enum AgentEvent {
     TextChunk(String),
     ReasoningChunk(String),
+    ApprovalRequested {
+        request_id: String,
+        calls: Vec<ApprovalCall>,
+    },
     /// The full roster of a batch, emitted once before any of its calls start.
     ///
     /// `ToolStarted` is emitted from inside each spawned task, so a fast call
@@ -629,6 +658,20 @@ impl<H: HistoryStore> AgentRunner<H> {
         Ok(())
     }
 
+    pub async fn resolve_approval(
+        &self,
+        request_id: impl Into<ToolCallId>,
+        decision: ApprovalDecision,
+    ) -> Result<()> {
+        self.input_tx
+            .send(AgentInput::ApprovalResolved {
+                request_id: request_id.into(),
+                decision,
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn emit(&self, event: AgentEvent) -> Result<()> {
         tracing::debug!("emit: {:?}", event);
         self.event_tx.send(event).await?;
@@ -742,7 +785,9 @@ impl<H: HistoryStore> AgentRunner<H> {
         // The live FSM state, bootstrapped from the store.
         let persisted_state = self.history_store.get_state(session_id).await?;
         let mut state = match persisted_state {
-            AgentState::AwaitingLlm { .. } | AgentState::ExecutingTools { .. } => {
+            AgentState::AwaitingLlm { .. }
+            | AgentState::AwaitingApproval { .. }
+            | AgentState::ExecutingTools { .. } => {
                 let recovered = AgentState::Faulted(
                     "recovered interrupted operation from a previous process".to_string(),
                 );
@@ -836,6 +881,22 @@ impl<H: HistoryStore> AgentRunner<H> {
                 input = AgentInput::LlmFailed(message);
             }
 
+            let mut approval_host_calls = HashSet::new();
+            if let AgentInput::LlmCompleted { calls, .. } = &input {
+                let requirements = calls.iter().try_for_each(|call| {
+                    if self.tools.execution_requirement(call)?
+                        == crate::tools::ExecutionRequirement::HostApproval
+                    {
+                        approval_host_calls.insert(call.id.clone());
+                    }
+                    Ok::<_, crate::tools::ToolError>(())
+                });
+                if let Err(error) = requirements {
+                    input = AgentInput::LlmFailed(error.to_string());
+                    approval_host_calls.clear();
+                }
+            }
+
             match (&state, &input) {
                 (AgentState::AwaitingLlm { .. }, AgentInput::CancelRequested) => {
                     if let Some(token) = &llm_cancel {
@@ -851,6 +912,21 @@ impl<H: HistoryStore> AgentRunner<H> {
             }
 
             let mut next = transition(state.clone(), &input);
+            if let (AgentState::AwaitingLlm { .. }, AgentInput::LlmCompleted { calls, .. }) =
+                (&previous, &input)
+                && !approval_host_calls.is_empty()
+            {
+                let request_id = calls
+                    .iter()
+                    .find(|call| approval_host_calls.contains(&call.id))
+                    .map(|call| call.id.clone())
+                    .ok_or_else(|| anyhow::anyhow!("approval set lost its originating call"))?;
+                next = AgentState::AwaitingApproval {
+                    request_id,
+                    calls: calls.clone(),
+                    host_calls: approval_host_calls,
+                };
+            }
 
             let entering_llm = !matches!(previous, AgentState::AwaitingLlm { .. })
                 && matches!(next, AgentState::AwaitingLlm { .. });
@@ -938,6 +1014,76 @@ impl<H: HistoryStore> AgentRunner<H> {
                         let handle = AbortOnDropHandle::new(self.spawn_tool_task(
                             session_id,
                             call.clone(),
+                            crate::tools::ExecutionGrant::sandboxed(),
+                            self.input_tx(),
+                        ));
+                        tool_handles.insert(call.id.clone(), handle);
+                    }
+                    tools_dispatched_this_turn = true;
+                }
+                (
+                    AgentState::AwaitingLlm { .. },
+                    AgentState::AwaitingApproval {
+                        request_id,
+                        calls,
+                        host_calls,
+                    },
+                    AgentInput::LlmCompleted { .. },
+                ) => {
+                    self.emit(AgentEvent::ApprovalRequested {
+                        request_id: request_id.as_str().to_string(),
+                        calls: calls
+                            .iter()
+                            .filter(|call| host_calls.contains(&call.id))
+                            .map(|call| ApprovalCall {
+                                id: call.id.as_str().to_string(),
+                                name: call.name.clone(),
+                                args: call.args.clone(),
+                            })
+                            .collect(),
+                    })
+                    .await?;
+                }
+                (
+                    AgentState::AwaitingApproval {
+                        request_id,
+                        calls,
+                        host_calls,
+                    },
+                    AgentState::ExecutingTools { .. },
+                    AgentInput::ApprovalResolved {
+                        request_id: resolved_id,
+                        decision,
+                    },
+                ) if request_id == resolved_id => {
+                    self.emit(AgentEvent::ToolBatch {
+                        calls: calls
+                            .iter()
+                            .map(|call| ToolBatchCall {
+                                id: call.id.as_str().to_string(),
+                                name: call.name.clone(),
+                            })
+                            .collect(),
+                    })
+                    .await?;
+                    calls_dispatched += calls.len();
+                    for call in calls {
+                        let grant = if host_calls.contains(&call.id) {
+                            match decision {
+                                ApprovalDecision::AllowOnce => {
+                                    crate::tools::ExecutionGrant::host_approved()
+                                }
+                                ApprovalDecision::Deny => {
+                                    crate::tools::ExecutionGrant::host_denied()
+                                }
+                            }
+                        } else {
+                            crate::tools::ExecutionGrant::sandboxed()
+                        };
+                        let handle = AbortOnDropHandle::new(self.spawn_tool_task(
+                            session_id,
+                            call.clone(),
+                            grant,
                             self.input_tx(),
                         ));
                         tool_handles.insert(call.id.clone(), handle);
@@ -1241,6 +1387,7 @@ impl<H: HistoryStore> AgentRunner<H> {
         self: &Arc<Self>,
         session_id: &str,
         call: ToolCall,
+        grant: crate::tools::ExecutionGrant,
         input_tx: mpsc::Sender<AgentInput>,
     ) -> tokio::task::JoinHandle<Result<()>>
     where
@@ -1260,7 +1407,7 @@ impl<H: HistoryStore> AgentRunner<H> {
 
             let result = this
                 .tools
-                .execute_call(&call, &this.execution_context)
+                .execute_call(&call, &this.execution_context, grant)
                 .await;
             let (output, status, input) = match result {
                 Ok(output) => {
@@ -1367,6 +1514,25 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             AgentInput::LlmFailed(message) => AgentState::Faulted(message.clone()),
             AgentInput::LlmCancelled => AgentState::Idle,
             _ => AgentState::AwaitingLlm { phase },
+        },
+
+        AgentState::AwaitingApproval {
+            request_id,
+            calls,
+            host_calls,
+        } => match input {
+            AgentInput::ApprovalResolved {
+                request_id: resolved_id,
+                ..
+            } if *resolved_id == request_id => AgentState::ExecutingTools {
+                pending: calls.iter().map(|call| call.id.clone()).collect(),
+            },
+            AgentInput::CancelRequested => AgentState::Idle,
+            _ => AgentState::AwaitingApproval {
+                request_id,
+                calls,
+                host_calls,
+            },
         },
 
         // ---- ExecutingTools ---------------------------------------------

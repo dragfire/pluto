@@ -1,15 +1,33 @@
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
 
 use crate::registry::Named;
-use crate::tools::{ExecutionContext, Tool, ToolOutput};
+use crate::tools::{ExecutionContext, ExecutionGrant, ExecutionRequirement, Tool, ToolOutput};
 
 #[derive(Deserialize, JsonSchema)]
 struct BashArgs {
     command: String,
+    #[serde(default)]
+    execution: BashExecution,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum BashExecution {
+    #[default]
+    Sandboxed,
+    Host,
+}
+
+#[derive(Serialize)]
+struct RunnerRequest<'a> {
+    protocol: &'static str,
+    workspace: &'a std::path::Path,
+    command: &'a str,
 }
 
 pub struct BashTool;
@@ -23,17 +41,12 @@ impl Named for BashTool {
 #[async_trait]
 impl Tool for BashTool {
     fn description(&self) -> &'static str {
-        "Executes a shell command via `sh -c` with the same OS-level privileges as the \
-         host process, working directory set to the workspace root. This is NOT a \
-         sandbox: the command can read, write, and execute anything the host user \
-         account can reach, including files outside the workspace and the network. A \
-         short substring blacklist rejects a few obviously destructive commands (e.g. \
-         sudo, rm -rf /) but this is not a security boundary and is trivially \
-         bypassed; do not rely on it for isolation. A configured set of environment \
-         variables is stripped from the child's environment. Execution is bounded by \
-         a wall-clock timeout, after which the process group is killed. Combined \
-         stdout/stderr are truncated (head and tail preserved) once they exceed the \
-         configured output limit."
+        "Executes a command in the configured external sandbox runner by default. Set \
+         `execution` to `host` only when the sandbox cannot perform the operation; Pluto \
+         will pause and ask the user to approve that exact call. Host execution has the \
+         user's OS privileges and is never inferred as a fallback. A configured set of \
+         environment variables is stripped, execution is time-bounded, and output is \
+         bounded with its head and tail preserved."
     }
 
     fn schema(&self) -> serde_json::Value {
@@ -41,24 +54,52 @@ impl Tool for BashTool {
         serde_json::to_value(&schema).unwrap()
     }
 
-    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<ToolOutput> {
+    fn execution_requirement(&self, raw_args: &str) -> Result<ExecutionRequirement> {
         let args: BashArgs = serde_json::from_str(raw_args)?;
+        Ok(match args.execution {
+            BashExecution::Sandboxed => ExecutionRequirement::Sandboxed,
+            BashExecution::Host => ExecutionRequirement::HostApproval,
+        })
+    }
 
-        // Layer 1: Command Blacklist
-        let dangerous_commands = ["sudo ", "su ", "mkfs", "passwd", "rm -rf /", "chown -R"];
-        for bad_cmd in dangerous_commands.iter() {
-            if args.command.contains(bad_cmd) {
-                return Err(anyhow::anyhow!(
-                    "Security Error: Command containing '{}' is blacklisted.",
-                    bad_cmd
-                ));
+    async fn execute(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+        grant: ExecutionGrant,
+    ) -> Result<ToolOutput> {
+        let args: BashArgs = serde_json::from_str(raw_args)?;
+        let mut command = match args.execution {
+            BashExecution::Sandboxed => {
+                let runner = ctx.policy().external_runner().context(
+                    "sandbox execution is unavailable: configure [tools.sandbox_runner]; \
+                     do not silently fall back to host execution",
+                )?;
+                let mut command = tokio::process::Command::new(runner.executable());
+                command.args(runner.args()).stdin(Stdio::piped());
+                command
             }
-        }
-
-        let mut command = tokio::process::Command::new("sh");
+            BashExecution::Host => {
+                anyhow::ensure!(
+                    grant.is_host_approved(),
+                    "host execution requires explicit user approval"
+                );
+                #[cfg(unix)]
+                let command = {
+                    let mut command = tokio::process::Command::new("sh");
+                    command.arg("-c").arg(&args.command);
+                    command
+                };
+                #[cfg(windows)]
+                let mut command = {
+                    let mut command = tokio::process::Command::new("cmd.exe");
+                    command.arg("/C").arg(&args.command);
+                    command
+                };
+                command
+            }
+        };
         command
-            .arg("-c")
-            .arg(&args.command)
             .current_dir(&ctx.workspace_root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -70,6 +111,26 @@ impl Tool for BashTool {
         command.process_group(0);
 
         let mut child = command.spawn().context("Failed to spawn bash process")?;
+        if matches!(args.execution, BashExecution::Sandboxed) {
+            let request = RunnerRequest {
+                protocol: "pluto.external-runner/v1",
+                workspace: &ctx.workspace_root,
+                command: &args.command,
+            };
+            let payload = serde_json::to_vec(&request).context("serialize sandbox request")?;
+            let mut stdin = child
+                .stdin
+                .take()
+                .context("sandbox runner missing stdin pipe")?;
+            stdin
+                .write_all(&payload)
+                .await
+                .context("write request to sandbox runner")?;
+            stdin
+                .shutdown()
+                .await
+                .context("close sandbox runner stdin")?;
+        }
         #[cfg(unix)]
         let process_group = ProcessGroupGuard(child.id());
 
@@ -352,19 +413,74 @@ mod tests {
     }
 
     #[test]
-    fn description_does_not_claim_sandboxing() {
-        // Regression test: the description is read by the model deciding what
-        // authority it has. It must not assert isolation the tool does not
-        // provide.
+    fn description_explains_sandbox_default_and_host_approval() {
         let description = BashTool.description();
-        assert!(
-            !description.to_lowercase().contains("sandboxed"),
-            "description falsely claims sandboxing: {description}"
+        assert!(description.contains("external sandbox runner"));
+        assert!(description.contains("approve that exact call"));
+        assert!(description.contains("never inferred as a fallback"));
+    }
+
+    #[test]
+    fn sandbox_is_the_default_and_host_is_explicit() {
+        assert_eq!(
+            BashTool
+                .execution_requirement(r#"{"command":"pwd"}"#)
+                .unwrap(),
+            ExecutionRequirement::Sandboxed
         );
-        assert!(
-            description.contains("NOT a sandbox"),
-            "description must explicitly disclaim sandboxing: {description}"
+        assert_eq!(
+            BashTool
+                .execution_requirement(r#"{"command":"pwd","execution":"host"}"#)
+                .unwrap(),
+            ExecutionRequirement::HostApproval
         );
+    }
+
+    #[tokio::test]
+    async fn sandbox_fails_closed_without_a_runner() {
+        let workspace = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+        let error = BashTool
+            .execute(
+                r#"{"command":"pwd"}"#,
+                &context,
+                ExecutionGrant::sandboxed(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("do not silently fall back"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_runner_receives_the_versioned_request_on_stdin() {
+        let workspace = tempfile::tempdir().unwrap();
+        let policy = ExecutionPolicy::new(Duration::from_secs(2), 4_096, Vec::new())
+            .unwrap()
+            .with_external_runner(
+                crate::tools::ExternalRunnerConfig::new(
+                    "sh",
+                    vec![
+                        "-c".to_string(),
+                        "IFS= read -r request; printf '%s' \"$request\"".to_string(),
+                    ],
+                )
+                .unwrap(),
+            );
+        let context = ExecutionContext::with_policy(workspace.path().to_path_buf(), policy);
+        let output = BashTool
+            .execute(
+                r#"{"command":"cargo test"}"#,
+                &context,
+                ExecutionGrant::sandboxed(),
+            )
+            .await
+            .unwrap()
+            .content;
+
+        assert!(output.contains(r#""protocol":"pluto.external-runner/v1""#));
+        assert!(output.contains(r#""command":"cargo test""#));
+        assert!(output.contains(&workspace.path().display().to_string()));
     }
 
     #[tokio::test]
@@ -385,8 +501,9 @@ mod tests {
         let command = format!("printf '%s:%s' \"${visible_name}\" \"${{{secret_name}-unset}}\"");
         let output = BashTool
             .execute(
-                &serde_json::json!({"command": command}).to_string(),
+                &serde_json::json!({"command": command, "execution": "host"}).to_string(),
                 &context,
+                ExecutionGrant::host_approved(),
             )
             .await
             .unwrap()
@@ -416,8 +533,9 @@ mod tests {
         let command = "yes a | head -c 20000000 | tr -d '\\n'";
         let output = BashTool
             .execute(
-                &serde_json::json!({"command": command}).to_string(),
+                &serde_json::json!({"command": command, "execution": "host"}).to_string(),
                 &context,
+                ExecutionGrant::host_approved(),
             )
             .await
             .unwrap()

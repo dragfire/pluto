@@ -2,7 +2,13 @@
 
 ## Status
 
-Proposed. This is a read-only architectural review and refactoring plan; no implementation changes were made as part of it.
+Partially implemented. Findings and line references below describe the reviewed
+snapshot, not necessarily the current tree. Subsequent commits removed the
+panicking Google provider, made `max_turns` per operation, supervised runtime
+shutdown, reconciled UI cancellation, consolidated provider construction, and
+implemented the shell/approval boundary described in the two security
+findings. Unresolved recommendations remain proposed; consult
+`docs/ARCHITECTURE.md` for current behavior.
 
 ## Executive assessment
 

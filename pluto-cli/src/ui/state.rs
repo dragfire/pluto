@@ -194,6 +194,30 @@ impl UiState {
     /// the effects its transition implies; they are concatenated in dispatch
     /// order (input first, then palette).
     fn reduce_key(&mut self, key: Key) -> Effects {
+        if let Some(request_id) = self.model.pending_approval().map(str::to_owned) {
+            if key == Key::Ctrl('c') {
+                self.model.clear_pending_approval();
+                self.model.begin_cancel();
+                return vec![UiEffect::CancelAgent];
+            }
+            let decision = match key {
+                Key::Char('y') | Key::Char('Y') => {
+                    Some(pluto_engine::agent::ApprovalDecision::AllowOnce)
+                }
+                Key::Char('n') | Key::Char('N') | Key::Esc => {
+                    Some(pluto_engine::agent::ApprovalDecision::Deny)
+                }
+                _ => None,
+            };
+            if let Some(decision) = decision {
+                self.model.clear_pending_approval();
+                return vec![UiEffect::ResolveApproval {
+                    request_id,
+                    decision,
+                }];
+            }
+            return Vec::new();
+        }
         match key {
             Key::Ctrl('c') => {
                 if self.model.is_cancelling() {
@@ -275,7 +299,31 @@ mod tests {
     use crate::ui::command::test_registry;
     use crate::ui::contract::{Key, PromptDispatch, Reducer, UiCommand, UiEffect, UiEvent};
     use crate::ui::model::{CementedItem, LiveContent};
-    use pluto_engine::agent::{AgentEvent, ToolStatus};
+    use pluto_engine::agent::{AgentEvent, ApprovalCall, ApprovalDecision, ToolStatus};
+
+    #[test]
+    fn approval_prompt_captures_keys_and_emits_a_scoped_decision() {
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::Agent(AgentEvent::ApprovalRequested {
+            request_id: "call-7".to_string(),
+            calls: vec![ApprovalCall {
+                id: "call-7".to_string(),
+                name: "bash".to_string(),
+                args: r#"{"command":"open browser","execution":"host"}"#.to_string(),
+            }],
+        }));
+
+        assert!(matches!(state.screen().live, LiveContent::Echo(_)));
+        assert!(state.reduce(UiEvent::Key(Key::Char('x'))).is_empty());
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Char('y'))),
+            vec![UiEffect::ResolveApproval {
+                request_id: "call-7".to_string(),
+                decision: ApprovalDecision::AllowOnce,
+            }]
+        );
+        assert_eq!(state.screen().pending_approval(), None);
+    }
 
     #[test]
     fn submit_returns_submit_prompt_effect() {

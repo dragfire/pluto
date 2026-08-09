@@ -186,9 +186,13 @@ pub(crate) mod tests {
         args: serde_json::Value,
         ctx: &ExecutionContext,
     ) -> Result<String> {
-        tool.execute(&args.to_string(), ctx)
-            .await
-            .map(|output| output.content)
+        tool.execute(
+            &args.to_string(),
+            ctx,
+            crate::tools::ExecutionGrant::sandboxed(),
+        )
+        .await
+        .map(|output| output.content)
     }
 
     #[tokio::test]
@@ -253,8 +257,12 @@ pub(crate) mod tests {
         let first_args = args("-one");
         let second_args = args("-two");
         let (first, second) = tokio::join!(
-            WriteFileTool.execute(&first_args, &ctx),
-            WriteFileTool.execute(&second_args, &ctx)
+            WriteFileTool.execute(&first_args, &ctx, crate::tools::ExecutionGrant::sandboxed()),
+            WriteFileTool.execute(
+                &second_args,
+                &ctx,
+                crate::tools::ExecutionGrant::sandboxed()
+            )
         );
         assert_ne!(first.is_ok(), second.is_ok());
     }
