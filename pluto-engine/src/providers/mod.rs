@@ -153,6 +153,13 @@ pub struct UnknownProviderKind {
 }
 
 impl ProviderKind {
+    /// Every closed variant, for callers that need to check "does this
+    /// config configure kind X" across all of them rather than one at a
+    /// time — see `credential_environment`'s exhaustiveness test.
+    pub fn all() -> [ProviderKind; PROVIDER_KINDS.len()] {
+        PROVIDER_KINDS
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ProviderKind::Openrouter => "openrouter",
@@ -258,20 +265,46 @@ impl TryFrom<&str> for ProviderKind {
     }
 }
 
-/// The credential variables the configured providers read.
+/// Whether `kind` can actually be constructed by this config — either
+/// through its bare `[providers.<kind>]` section or through a `[models.*]`
+/// catalog entry naming it.
+///
+/// This is the single place that has to know about both ways a provider
+/// becomes live. [`credential_environment`] and [`build_registry`] /
+/// [`register_catalog`] must never independently decide "is this provider
+/// configured" — a config that constructs a provider through one path but
+/// is judged unconfigured by the other is exactly how a credential goes
+/// unexcluded while still being read.
+fn provider_kind_is_configured(
+    config: &ProvidersConfig,
+    models: &BTreeMap<String, ModelConfig>,
+    kind: ProviderKind,
+) -> bool {
+    endpoint_config(config, kind).is_some()
+        || models.values().any(|entry| entry.provider == kind.as_str())
+}
+
+/// The credential variables the configured providers read — from a bare
+/// `[providers.x]` section *or* from a `[models.*]` catalog entry naming the
+/// provider, since [`register_catalog`] builds a provider from either.
 ///
 /// Tools run with these removed from their environment, so a shell command
-/// cannot echo back the key this process authenticates with.
-pub fn credential_environment(config: &ProvidersConfig) -> Vec<String> {
-    let configured = [
-        (config.openrouter.is_some(), ProviderKind::Openrouter),
-        (config.lmstudio.is_some(), ProviderKind::Lmstudio),
-        (config.opencode.is_some(), ProviderKind::Opencode),
-    ];
-    configured
+/// cannot echo back the key this process authenticates with. Derived by
+/// filtering the closed [`PROVIDER_KINDS`] list through
+/// [`provider_kind_is_configured`] rather than building two separate
+/// "configured" lists (bare vs. catalog) and unioning them — iterating the
+/// exhaustive kind list once means a new `ProviderKind` variant is
+/// automatically covered here the moment `provider_kind_is_configured`
+/// handles it, and the result can never contain a duplicate, since each kind
+/// appears in `PROVIDER_KINDS` exactly once.
+pub fn credential_environment(
+    config: &ProvidersConfig,
+    models: &BTreeMap<String, ModelConfig>,
+) -> Vec<String> {
+    PROVIDER_KINDS
         .into_iter()
-        .filter(|(present, _)| *present)
-        .map(|(_, kind)| kind.credential_env().to_string())
+        .filter(|kind| provider_kind_is_configured(config, models, *kind))
+        .map(|kind| kind.credential_env().to_string())
         .collect()
 }
 

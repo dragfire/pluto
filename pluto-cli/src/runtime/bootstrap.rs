@@ -100,7 +100,7 @@ pub async fn run() -> Result<()> {
     let policy = ExecutionPolicy::new(
         Duration::from_secs(config.tools.command_timeout_secs),
         config.tools.max_output_bytes,
-        providers::credential_environment(&config.providers),
+        providers::credential_environment(&config.providers, &config.models),
     )?
     .with_max_file_bytes(config.tools.max_file_bytes)?;
     let runtime_session = session::assemble(

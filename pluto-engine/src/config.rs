@@ -324,7 +324,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let excluded = providers::credential_environment(&config.providers);
+        let excluded = providers::credential_environment(&config.providers, &config.models);
         assert!(excluded.contains(&"DUMMY_KEY".to_string()), "{excluded:?}");
         assert!(
             excluded.contains(&"OPENROUTER_API_KEY".to_string()),
@@ -372,10 +372,95 @@ mod tests {
             "#,
         )
         .unwrap();
-        let excluded = providers::credential_environment(&config.providers);
+        let excluded = providers::credential_environment(&config.providers, &config.models);
         assert!(
             excluded.contains(&"OPENCODE_API_KEY".to_string()),
             "{excluded:?}"
         );
+    }
+
+    /// A provider named *only* through the `[models.*]` catalog — no bare
+    /// `[providers.opencode]` section at all — still gets its provider built
+    /// by `register_catalog`, so its credential must still land in the
+    /// exclusion list. This is the reproduction for the credential-exposure
+    /// bug: `credential_environment` used to inspect only the bare sections,
+    /// so a catalog-only provider's key stayed readable by `bash`.
+    #[test]
+    fn catalog_only_provider_credential_is_excluded_from_the_tool_environment() {
+        let config: EngineConfig = toml::from_str(
+            r#"
+            [agent]
+            active_provider = "opencode"
+
+            [providers]
+
+            [models."cat/model"]
+            model = "m"
+            provider = "opencode"
+            "#,
+        )
+        .unwrap();
+        let excluded = providers::credential_environment(&config.providers, &config.models);
+        assert!(
+            excluded.contains(&"OPENCODE_API_KEY".to_string()),
+            "{excluded:?}"
+        );
+    }
+
+    /// A provider named through *both* a bare `[providers.x]` section and a
+    /// `[models.*]` catalog entry must contribute its credential exactly
+    /// once — the two "is this provider configured" checks must not each
+    /// add their own copy of the same variable.
+    #[test]
+    fn provider_named_in_both_bare_section_and_catalog_is_excluded_exactly_once() {
+        let config: EngineConfig = toml::from_str(
+            r#"
+            [agent]
+            active_provider = "opencode"
+            [providers.opencode]
+            model = "deepseek-v4-flash-free"
+
+            [models."cat/model"]
+            model = "m"
+            provider = "opencode"
+            "#,
+        )
+        .unwrap();
+        let excluded = providers::credential_environment(&config.providers, &config.models);
+        let occurrences = excluded
+            .iter()
+            .filter(|var| *var == "OPENCODE_API_KEY")
+            .count();
+        assert_eq!(occurrences, 1, "{excluded:?}");
+    }
+
+    /// Every closed `ProviderKind` variant's credential must be reachable
+    /// through the exclusion list when that variant is the *only* thing a
+    /// config configures — named solely through the catalog, with no bare
+    /// section at all. This is the guard against the actual failure mode:
+    /// a new `ProviderKind` variant added to `providers::mod` without its
+    /// credential being covered by `credential_environment`, silently
+    /// leaving a new provider's key readable by tools.
+    #[test]
+    fn every_provider_kind_credential_is_excluded_when_named_only_through_the_catalog() {
+        for kind in providers::ProviderKind::all() {
+            let mut models = BTreeMap::new();
+            models.insert(
+                "cat/model".to_string(),
+                ModelConfig {
+                    provider: kind.as_str().to_string(),
+                    model: "m".to_string(),
+                    max_context_size: None,
+                },
+            );
+            let providers_config = ProvidersConfig::default();
+            let excluded = providers::credential_environment(&providers_config, &models);
+            assert!(
+                excluded.contains(&kind.credential_env().to_string()),
+                "provider kind {kind:?} named only via the catalog did not have its \
+                 credential ({}) excluded: {excluded:?}",
+                kind.credential_env()
+            );
+        }
     }
 }
