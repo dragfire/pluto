@@ -98,6 +98,14 @@ pub fn render_history_tail(
             })
             .collect()
     });
+    // The root header is rendered outside the reverse tail walk so a bounded
+    // replay always retains session orientation. When it is the only cemented
+    // block (a fresh session or `/clear`), it is also the latest block and its
+    // rows must advance the emission watermark. Leaving `latest_rows` at zero
+    // makes the next ordinary update append the header a second time.
+    if initial_header.is_some_and(|header| latest_id == Some(header.id)) {
+        latest_rows = lines.len();
+    }
     let has_tail = !blocks.is_empty();
     let header_rows = lines.len() + usize::from(!lines.is_empty() && has_tail);
     if !lines.is_empty() && has_tail {

@@ -397,11 +397,18 @@ fn theme_switch_repaints_cemented_native_history() {
     );
 
     server
-        .run_checked(&["send-keys", "-t", &server.pane, "/theme dracula", "Enter"])
-        .expect("type the theme command");
+        .run_checked(&[
+            "send-keys",
+            "-t",
+            &server.pane,
+            "/theme dracula",
+            "Enter",
+            "x",
+        ])
+        .expect("submit the theme command and immediately start typing");
 
     let after = server.capture_pane_until(true, Duration::from_secs(10), |capture| {
-        capture.contains(&dracula) && !capture.contains(&wave)
+        capture.contains(&dracula) && !capture.contains(&wave) && capture.contains("│ › x")
     });
     assert!(
         after.contains(&dracula),
@@ -411,6 +418,12 @@ fn theme_switch_repaints_cemented_native_history() {
     assert!(
         !after.contains(&wave),
         "part of the transcript is still painted in the previous palette:\n{after}"
+    );
+
+    assert_eq!(
+        occurrences(&after, "PLUTO"),
+        1,
+        "session header was duplicated by input immediately after the theme switch:\n{after}"
     );
 
     // A repaint that loses or duplicates history is not a repaint. Compare the

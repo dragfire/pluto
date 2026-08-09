@@ -32,6 +32,64 @@ mod regression_seeds {
     use crate::ui::view;
 
     #[test]
+    fn theme_reflow_of_a_fresh_session_does_not_append_the_header_on_typing() {
+        let size = Size::new(100, 24);
+        let mut screen = Screen::new();
+        screen.start_session("session", "tip");
+        let mut compiler = FrameCompiler::new(Theme::dark());
+        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+
+        let initial = compiler.compile_layout(
+            view::normalize(
+                &mut screen,
+                compiler.theme(),
+                inline_content_width(size.width).expect("fixture has content width"),
+                size.height,
+            ),
+            size,
+        );
+        driver.render(&initial, &RenderFrame::default()).unwrap();
+
+        compiler.set_theme(Theme::light());
+        let width = inline_content_width(size.width).expect("fixture has content width");
+        let mut live = view::normalize_live_with_registry(
+            &mut screen,
+            compiler.theme(),
+            width,
+            size.height,
+            &test_registry(),
+        );
+        let (mut history, emission, _) =
+            view::render_history_tail(&screen, width, compiler.theme(), Some(10_000));
+        history.append(&mut live.lines);
+        live.lines = history;
+        let repainted = compiler.compile_layout(live, size);
+        driver
+            .render_reflow_with_emission(&repainted, emission)
+            .unwrap();
+
+        screen.set_input("x");
+        let typed = compiler.compile_layout(
+            view::normalize(&mut screen, compiler.theme(), width, size.height),
+            size,
+        );
+        driver.render(&typed, &repainted).unwrap();
+
+        let terminal = driver
+            .backend()
+            .scrollback_lines()
+            .into_iter()
+            .chain(driver.backend().visible_lines())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            terminal.matches("PLUTO").count(),
+            1,
+            "typing after a theme reflow appended the root header: {terminal:?}"
+        );
+    }
+
+    #[test]
     fn durable_model_change_stays_adjacent_to_the_composer() {
         let size = Size::new(80, 12);
         let mut screen = Screen::new();
