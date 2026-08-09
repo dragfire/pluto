@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::mem::discriminant;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
@@ -130,6 +131,11 @@ pub trait Agent: Send + Sync {
     /// Approximate ceiling on conversation bytes per request. Defaulted so an
     /// agent that predates history trimming still gets a bounded prompt rather
     /// than one that grows until the provider silently truncates the task.
+    ///
+    /// Implementors serving a known model should size this with
+    /// [`history_budget_bytes`] instead of accepting the default: the default is
+    /// a floor for "window unknown", and leaving a large-window model on it
+    /// throws away most of the conversation on every call.
     fn max_history_bytes(&self) -> usize {
         DEFAULT_MAX_HISTORY_BYTES
     }
@@ -158,14 +164,17 @@ pub struct AgentSpec {
     pub tools: ToolFilter,
     #[serde(default = "default_max_turns")]
     pub max_turns: usize,
-    /// Set this to match the serving model's context window; the default suits
-    /// roughly a 32k-token model.
-    #[serde(default = "default_max_history_bytes")]
-    pub max_history_bytes: usize,
-}
-
-fn default_max_history_bytes() -> usize {
-    DEFAULT_MAX_HISTORY_BYTES
+    /// Conversation bytes per request, or `None` to size it from the serving
+    /// model's context window.
+    ///
+    /// Optional rather than defaulted because the two states are not the same
+    /// decision: a number here is a deliberate cap the caller wants honoured,
+    /// while `None` means "nobody said", which is what lets the bootstrap derive
+    /// a budget from the model's declared window ([`history_budget_bytes`]). A
+    /// serde default collapsed both into one value, and every large-window model
+    /// silently ran on the small-model floor.
+    #[serde(default)]
+    pub max_history_bytes: Option<usize>,
 }
 
 fn default_max_turns() -> usize {
@@ -194,7 +203,7 @@ impl Agent for AgentSpec {
     }
 
     fn max_history_bytes(&self) -> usize {
-        self.max_history_bytes
+        self.max_history_bytes.unwrap_or(DEFAULT_MAX_HISTORY_BYTES)
     }
 }
 
@@ -207,7 +216,7 @@ impl AgentSpec {
             system_prompt: "You are an expert software engineer. Inspect the workspace, use the available tools when needed, and make precise, production-grade changes.".to_string(),
             tools: ToolFilter::All,
             max_turns: default_max_turns(),
-            max_history_bytes: default_max_history_bytes(),
+            max_history_bytes: None,
         }
     }
 
@@ -223,7 +232,7 @@ impl AgentSpec {
                 "search_files".to_string(),
             ]),
             max_turns: default_max_turns(),
-            max_history_bytes: default_max_history_bytes(),
+            max_history_bytes: None,
         }
     }
 }
@@ -487,6 +496,11 @@ pub struct AgentRunner<H: HistoryStore> {
     /// `set_model`. `None` disables switching (unit tests; headless clients
     /// that never swap). See `AgentRunner::with_model_switching`.
     model_switch: Option<ModelSwitchResolver>,
+    /// Messages the last trim dropped, so the user is told once per boundary
+    /// move rather than once per turn. History is re-trimmed from scratch on
+    /// every call, so the same drop reports itself again and again; only a
+    /// growing count means more of the conversation just went away.
+    trim_reported: AtomicUsize,
 }
 
 impl<H: HistoryStore> AgentRunner<H> {
@@ -508,6 +522,7 @@ impl<H: HistoryStore> AgentRunner<H> {
             input_tx,
             spec: RwLock::new(spec),
             model_switch: None,
+            trim_reported: AtomicUsize::new(0),
         }
     }
 
@@ -996,7 +1011,20 @@ impl<H: HistoryStore> AgentRunner<H> {
                     .get(this.spec().provider_id())
                     .with_context(|| format!("unknown provider: {}", this.spec().provider_id()))?;
                 let mut history = this.history_store.load_history(&session_id).await?;
-                trim_history(&mut history, this.spec().max_history_bytes());
+                let budget = this.spec().max_history_bytes();
+                let dropped = trim_history(&mut history, budget);
+                if dropped > this.trim_reported.swap(dropped, Ordering::Relaxed) {
+                    // Silent trimming is what made a runaway session look like a
+                    // model problem: the agent kept re-reading files it had
+                    // already read, because the evidence had been dropped out
+                    // from under it and nothing said so.
+                    this.event_tx
+                        .send(AgentEvent::Notice(format!(
+                            "dropped {dropped} earlier messages to fit the {} KB request budget",
+                            budget / 1024
+                        )))
+                        .await?;
+                }
                 history.insert(
                     0,
                     Message {
@@ -1332,10 +1360,52 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
 /// the model's own vocabulary; code runs roughly three to four bytes per token,
 /// so this is on the order of 32–40k tokens.
 ///
-/// Tune it to the model actually serving the session: a local model loaded with
-/// a 32k window silently discards whatever does not fit, and what it discards
-/// is the oldest messages — the task.
+/// It is a floor for when the serving model's window is unknown, not a target.
+/// Callers that know the window should call [`history_budget_bytes`]: a local
+/// model loaded with a 32k window silently discards whatever does not fit, and
+/// what it discards is the oldest messages — the task.
 pub const DEFAULT_MAX_HISTORY_BYTES: usize = 128 * 1024;
+
+/// Bytes of prompt per token, for turning a model's advertised window into a
+/// byte budget without its tokenizer. Code and JSON tokenize denser than prose;
+/// three is the low end of the observed 3–4 range, so the estimate errs toward
+/// sending less than the window rather than overflowing it.
+pub const BYTES_PER_TOKEN: usize = 3;
+
+/// Share of the window the conversation may occupy. The remainder covers what
+/// the budget does not count: the system message, the tool schemas (which grow
+/// with the registry, not the conversation), and the completion itself.
+const HISTORY_WINDOW_PERCENT: usize = 70;
+
+/// Ceiling on a *derived* budget. A catalog entry advertising a million tokens
+/// would otherwise make every turn a multi-megabyte billed request, which is a
+/// surprise nobody asked for by writing down their model's real window. An
+/// explicit `max_history_bytes` is honoured above this — the clamp constrains an
+/// inference, not a decision.
+pub const MAX_DERIVED_HISTORY_BYTES: usize = 1024 * 1024;
+
+/// The conversation byte budget for a model advertising `context_tokens`.
+///
+/// Sizing this from the real window is the difference between an agent that
+/// remembers reading a file and one that reads it twenty-eight times: every
+/// trim drops the evidence of its own earlier work, so a budget far below the
+/// window turns exploration into a loop.
+pub fn history_budget_bytes(context_tokens: u32) -> usize {
+    let usable = (context_tokens as usize / 100) * HISTORY_WINDOW_PERCENT;
+    usable
+        .saturating_mul(BYTES_PER_TOKEN)
+        .clamp(DEFAULT_MAX_HISTORY_BYTES, MAX_DERIVED_HISTORY_BYTES)
+}
+
+/// [`history_budget_bytes`] expressed back in tokens — the point at which the
+/// conversation starts being dropped, which is the honest denominator for a
+/// context meter. The model's raw window is not: a meter against it reads 3%
+/// full while the engine discards most of every request.
+pub fn history_budget_tokens(context_tokens: u32) -> u32 {
+    (history_budget_bytes(context_tokens) / BYTES_PER_TOKEN)
+        .try_into()
+        .unwrap_or(u32::MAX)
+}
 
 /// Bytes a message contributes to the request.
 fn message_bytes(message: &Message) -> usize {
@@ -1373,16 +1443,23 @@ fn message_bytes(message: &Message) -> usize {
 ///   prompt prefix stays byte-identical across the calls between trims and the
 ///   server's prompt cache can reuse it.
 ///
-/// - The newest user message survives regardless of budget. It is the task, and
-///   tool output must never be able to push it out.
+/// - The opening and newest user messages survive regardless of budget. The
+///   opening one is the task; the newest is the latest instruction. Pinning only
+///   the newest lost real briefs to conversational interjections — a session
+///   that answered "hey" mid-exploration had its actual task evicted and the
+///   agent asked what to work on. Nothing between them is pinned: replacing the
+///   task mid-session is a separate feature, not something to infer here.
 /// - The window may not begin with a tool result, whose `tool_call_id` would
 ///   reference an assistant message that is gone — providers reject that. The
 ///   start rewinds onto the assistant that issued the call rather than dropping
 ///   the result.
-fn trim_history(history: &mut Vec<Message>, budget: usize) {
+///
+/// Returns how many messages were actually dropped, so the caller can tell the
+/// user their conversation is being cut rather than letting it happen silently.
+fn trim_history(history: &mut Vec<Message>, budget: usize) -> usize {
     let total: usize = history.iter().map(message_bytes).sum();
     if total <= budget || history.is_empty() {
-        return;
+        return 0;
     }
 
     // How many bytes of the *oldest* end to drop, rounded up to a whole chunk.
@@ -1414,18 +1491,16 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) {
         start -= 1;
     }
     if start == 0 {
-        return;
+        return 0;
     }
 
-    let task = history
-        .iter()
-        .rposition(|message| message.role == Role::User)
-        .filter(|task| *task < start)
-        .map(|task| history[task].clone());
-    let dropped = start;
+    let pinned = pinned_prompts(history, start);
+    let dropped = start - pinned.len();
     history.drain(..start);
-    if let Some(task) = task {
-        history.insert(0, task);
+    // Front insertion keeps the pinned prefix byte-identical between trims, so
+    // it costs the prompt cache nothing — see the chunking rationale above.
+    for (offset, prompt) in pinned.into_iter().enumerate() {
+        history.insert(offset, prompt);
     }
     tracing::debug!(
         dropped,
@@ -1433,6 +1508,25 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) {
         budget,
         "trimmed conversation history to fit the request budget"
     );
+    dropped
+}
+
+/// The user messages before `start` that must survive the drop: the session's
+/// opening prompt and the most recent one, in original order and deduplicated
+/// when a single message is both.
+fn pinned_prompts(history: &[Message], start: usize) -> Vec<Message> {
+    let is_user = |index: &usize| history[*index].role == Role::User;
+    let dropping = &history[..start];
+    let first = (0..start).find(is_user);
+    let last = (0..start).rev().find(is_user);
+
+    match (first, last) {
+        (Some(first), Some(last)) if first != last => {
+            vec![dropping[first].clone(), dropping[last].clone()]
+        }
+        (Some(only), _) => vec![dropping[only].clone()],
+        _ => Vec::new(),
+    }
 }
 
 /// The agent's system prompt plus the two things it cannot discover on its own:
@@ -1520,7 +1614,10 @@ mod system_message_tests {
 
 #[cfg(test)]
 mod history_tests {
-    use super::{DEFAULT_MAX_HISTORY_BYTES, message_bytes, trim_history};
+    use super::{
+        BYTES_PER_TOKEN, DEFAULT_MAX_HISTORY_BYTES, MAX_DERIVED_HISTORY_BYTES,
+        history_budget_bytes, history_budget_tokens, message_bytes, trim_history,
+    };
     use crate::providers::{ToolCall, ToolCallId};
     use crate::store::{Message, Role};
 
@@ -1651,6 +1748,114 @@ mod history_tests {
                 step + 1
             );
         }
+    }
+
+    /// The regression this whole change exists for. A session answered "hey"
+    /// mid-exploration; that interjection became the pinned "task", the real
+    /// brief was evicted, and the agent asked what to work on — then spent a
+    /// hundred more turns re-reading files it had already read.
+    #[test]
+    fn an_interjection_does_not_displace_the_opening_task() {
+        let mut history = vec![message(Role::User, "add a /clear built-in command")];
+        for index in 0..20 {
+            history.push(call(&format!("c{index}")));
+            history.push(result(&format!("c{index}"), &"x".repeat(4096)));
+        }
+        history.push(message(Role::User, "hey"));
+        for index in 20..40 {
+            history.push(call(&format!("c{index}")));
+            history.push(result(&format!("c{index}"), &"x".repeat(4096)));
+        }
+        let dropped = trim_history(&mut history, 32 * 1024);
+
+        assert!(dropped > 0, "history was actually trimmed");
+        assert_eq!(history[0].content, "add a /clear built-in command");
+        assert_eq!(history[1].content, "hey");
+    }
+
+    /// Both pins are the same message when the session has had exactly one
+    /// prompt: it must appear once, not twice.
+    #[test]
+    fn a_single_prompt_is_pinned_once() {
+        let mut history = vec![message(Role::User, "the only task")];
+        for index in 0..40 {
+            history.push(call(&format!("c{index}")));
+            history.push(result(&format!("c{index}"), &"x".repeat(4096)));
+        }
+        trim_history(&mut history, 32 * 1024);
+
+        let prompts = history
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .count();
+        assert_eq!(prompts, 1);
+    }
+
+    /// A prompt still inside the retained window is not also copied to the
+    /// front; it would appear twice in the request.
+    #[test]
+    fn a_prompt_inside_the_window_is_not_duplicated() {
+        let mut history = vec![message(Role::User, "opening task")];
+        for index in 0..40 {
+            history.push(call(&format!("c{index}")));
+            history.push(result(&format!("c{index}"), &"x".repeat(4096)));
+        }
+        history.push(message(Role::User, "still recent"));
+        trim_history(&mut history, 32 * 1024);
+
+        let recent = history
+            .iter()
+            .filter(|message| message.content == "still recent")
+            .count();
+        assert_eq!(recent, 1);
+    }
+
+    /// The count drives a user-facing notice, so it must report messages
+    /// actually removed — the pinned prompts are re-inserted, not dropped.
+    #[test]
+    fn the_dropped_count_excludes_pinned_prompts() {
+        let mut history = vec![message(Role::User, "task")];
+        for index in 0..40 {
+            history.push(call(&format!("c{index}")));
+            history.push(result(&format!("c{index}"), &"x".repeat(4096)));
+        }
+        let before = history.len();
+        let dropped = trim_history(&mut history, 32 * 1024);
+        assert_eq!(dropped, before - history.len());
+    }
+
+    #[test]
+    fn a_history_within_budget_drops_nothing() {
+        let mut history = vec![message(Role::User, "task")];
+        assert_eq!(trim_history(&mut history, DEFAULT_MAX_HISTORY_BYTES), 0);
+    }
+
+    #[test]
+    fn the_budget_tracks_the_window_between_its_clamps() {
+        // A small window cannot push the budget below the floor.
+        assert_eq!(history_budget_bytes(8_000), DEFAULT_MAX_HISTORY_BYTES);
+        assert_eq!(history_budget_bytes(0), DEFAULT_MAX_HISTORY_BYTES);
+        // A huge one cannot push it past the derived ceiling.
+        assert_eq!(history_budget_bytes(1_000_000), MAX_DERIVED_HISTORY_BYTES);
+        assert_eq!(history_budget_bytes(u32::MAX), MAX_DERIVED_HISTORY_BYTES);
+
+        // In between it follows the window, and leaves room for the system
+        // message, the tool schemas, and the completion.
+        let window = 200_000u32;
+        let budget = history_budget_bytes(window);
+        assert!(budget > DEFAULT_MAX_HISTORY_BYTES && budget < MAX_DERIVED_HISTORY_BYTES);
+        assert!(
+            budget < window as usize * BYTES_PER_TOKEN,
+            "no headroom left"
+        );
+    }
+
+    #[test]
+    fn the_meter_denominator_is_the_budget_not_the_window() {
+        // The bug this replaced: a 1M window meter that never left 3%.
+        let tokens = history_budget_tokens(1_000_000);
+        assert_eq!(tokens as usize, MAX_DERIVED_HISTORY_BYTES / BYTES_PER_TOKEN);
+        assert!(tokens < 1_000_000);
     }
 
     #[test]

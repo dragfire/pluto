@@ -9,7 +9,9 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use pluto_engine::agent::{Agent, resolve_agent};
+use pluto_engine::agent::{
+    Agent, AgentSpec, history_budget_bytes, history_budget_tokens, resolve_agent,
+};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::providers;
 use pluto_engine::store::{HistoryStore, SqliteStore};
@@ -85,11 +87,10 @@ pub async fn run() -> Result<()> {
     .await;
 
     let tools = tools::build_registry();
-    let spec: Arc<dyn Agent> = Arc::new(resolve_agent(
-        &config.agent.active,
-        &active_model,
-        &config.agents,
-    )?);
+    let spec: Arc<dyn Agent> = Arc::new(sized_agent(
+        resolve_agent(&config.agent.active, &active_model, &config.agents)?,
+        context_limit,
+    ));
     // Built from config rather than taken from `ExecutionPolicy::default()`,
     // whose 4 KiB output budget is sized for tests and truncated ordinary
     // source files mid-read, and whose empty exclusion list left the provider
@@ -106,7 +107,7 @@ pub async fn run() -> Result<()> {
         tools,
         ExecutionContext::with_policy(env::current_dir()?, policy),
         spec,
-        model_switch_resolver(&config),
+        model_switch_resolver(&config, context_limit),
     );
 
     // Resolved after the store is open, since both listing and "latest" need it.
@@ -138,11 +139,29 @@ pub async fn run() -> Result<()> {
         catalog,
         mock_mode,
         resumed,
-        context_limit,
+        // The meter counts against the point where history starts being dropped,
+        // not the model's raw window. Against the window a runaway session read
+        // `24.2k/1M` — three percent full — while the engine was discarding most
+        // of every request.
+        context_limit: history_budget_tokens(context_limit),
         model: active_model,
         models: config.models,
     })
     .await
+}
+
+/// Give a spec a history budget matched to the window it will be talking to,
+/// unless its author already chose one.
+///
+/// An explicit `[[agents]] max_history_bytes` is a decision and is left alone. A
+/// `None` means nobody said, and the engine's floor (sized for a 32k model) is
+/// the wrong guess for anything larger: it made a million-token model run on a
+/// thirty-two-thousand-token prompt and re-read the same file twenty-eight
+/// times.
+fn sized_agent(mut spec: AgentSpec, context_tokens: u32) -> AgentSpec {
+    spec.max_history_bytes
+        .get_or_insert_with(|| history_budget_bytes(context_tokens));
+    spec
 }
 
 /// Build the resolver that re-derives an `Arc<dyn Agent>` from a model id,
@@ -159,6 +178,7 @@ pub async fn run() -> Result<()> {
 /// `Arc::new(resolve_agent(&name, id, &agents)?)`.
 pub(super) fn model_switch_resolver(
     config: &EngineConfig,
+    fallback_tokens: u32,
 ) -> pluto_engine::agent::ModelSwitchResolver {
     // Resolve the spec for the selected catalog id: same call `resolve_agent`
     // used at bootstrap, just with the target provider swapped in. `resolve_agent`
@@ -166,9 +186,19 @@ pub(super) fn model_switch_resolver(
     // a registered provider, so re-validating the id is the runner's job.
     let name = config.agent.active.clone();
     let agents = config.agents.clone();
+    // The budget has to be re-derived per target, or a switch down to a small
+    // model keeps the previous model's window and overflows it — the same class
+    // of mismatch this sizing exists to remove. Only the catalog is consulted:
+    // the resolver is synchronous, so the provider round-trip `resolve_context_limit`
+    // can make at startup is not available here, and startup's answer stands in.
+    let models = config.models.clone();
     Arc::new(move |id: &str| {
         let spec = resolve_agent(&name, id, &agents)?;
-        Ok(Arc::new(spec))
+        let window = models
+            .get(id)
+            .and_then(|entry| entry.max_context_size)
+            .unwrap_or(fallback_tokens);
+        Ok(Arc::new(sized_agent(spec, window)))
     })
 }
 
