@@ -50,6 +50,11 @@ pub enum Workload {
     /// multi-hunk unified diff walked for its line numbers and rendered over a
     /// gutter (`toolview::ToolView::rows`) rather than as opaque output.
     FileMutation,
+    /// A `/theme` switch over a settled multi-screen transcript. The swap
+    /// invalidates every cemented row, so it purges the terminal and replays
+    /// history from the model — the same cost shape as a resize, but with no
+    /// size change and no preview frames to amortize it.
+    ThemeSwitch,
     /// A `list_directory` result: the summary-carrying path, where every frame
     /// scans the output for the `--- summary ---` separator to find where the
     /// body ends (`toolview::summary_body`, called per cemented item by the
@@ -176,6 +181,40 @@ impl RenderCase {
                     screen.on_event(batch_read_result(index));
                 }
             }
+            Workload::ThemeSwitch => {
+                // Settled history only: nothing is live, because the cost this
+                // workload exists to measure is the replay of cemented rows.
+                // Every turn carries the roles a palette swap actually
+                // recolors — prompt, reasoning, a tool headline and its muted
+                // body — so the repaint walks the same render paths a real
+                // transcript does, not a wall of plain text.
+                for turn in 0..THEME_SWITCH_TURNS {
+                    screen.input = format!("theme switch history turn {turn}");
+                    screen.submit_input();
+                    screen.cement_live();
+                    screen.on_event(AgentEvent::ReasoningChunk(format!(
+                        "Weighing the options for step {turn} before acting.\n"
+                    )));
+                    screen.on_event(AgentEvent::ToolStarted {
+                        id: format!("theme-switch-{turn}"),
+                        name: "read_file".into(),
+                        args: format!("{{\"path\": \"src/module_{turn}.rs\"}}"),
+                    });
+                    screen.on_event(AgentEvent::ToolResult {
+                        id: format!("theme-switch-{turn}"),
+                        name: "read_file".into(),
+                        output: (0..6)
+                            .map(|line| format!("module {turn} source line {line:02}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        status: ToolStatus::Ok,
+                    });
+                    screen.on_text_chunk(format!(
+                        "Turn {turn} answer: the file defines the expected symbol.\n"
+                    ));
+                    screen.on_event(AgentEvent::TurnComplete);
+                }
+            }
             Workload::FileMutation => {
                 screen.on_event(AgentEvent::ToolStarted {
                     id: "bench-mutation".into(),
@@ -257,6 +296,9 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
     }
     if case.workload == Workload::ToolBatch {
         return new_tool_batch_cycle(case);
+    }
+    if case.workload == Workload::ThemeSwitch {
+        return new_theme_switch_cycle(case);
     }
     let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = NewDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
@@ -368,6 +410,52 @@ fn new_resize_cycle(mut case: RenderCase) -> usize {
     driver
         .render_reflow_with_emission(&consolidated, emission)
         .expect("virtual new post-stream reflow");
+    driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
+}
+
+/// Turns of settled history for [`Workload::ThemeSwitch`]. Each turn cements
+/// four blocks, so this is a transcript several screens deep at every benchmark
+/// size — enough that the replay dominates the measurement — while staying far
+/// under `resize_reflow_max_rows`, where the cap, not the theme swap, would
+/// decide how much is redrawn.
+const THEME_SWITCH_TURNS: usize = 150;
+
+/// Repaint an entire settled transcript under a new palette, the way
+/// `ActiveRenderer::set_theme` does: swap the compiler's theme, then take the
+/// immediate-reflow path it schedules. There is no preview stage and no size
+/// change — a theme swap has neither.
+fn new_theme_switch_cycle(mut case: RenderCase) -> usize {
+    let mut compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = NewDriver::with_viewport(
+        VirtualTerminal::new(case.size.width, case.size.height),
+        case.size,
+        Position::new(0, 0),
+        Some(10_000),
+    );
+
+    // Establish the pre-switch terminal state through the ordinary append path,
+    // so the replay measured below is genuinely revising rows already emitted.
+    let content_width = crate::ui::geometry::inline_content_width(case.size.width)
+        .expect("benchmark widths have an inline content column");
+    let settled = view::normalize_with_registry(
+        &mut case.screen,
+        compiler.theme(),
+        content_width,
+        case.size.height,
+        &case.registry,
+    );
+    let settled = compiler.compile_layout(settled, case.size);
+    driver
+        .render(&settled, &RenderFrame::default())
+        .expect("virtual new pre-switch append");
+
+    compiler.set_theme(Theme::light());
+    let (repainted, emission) =
+        reflow_layout(&mut case.screen, &compiler, &case.registry, case.size);
+    let repainted = compiler.compile_layout(repainted, case.size);
+    driver
+        .render_reflow_with_emission(&repainted, emission)
+        .expect("virtual new theme repaint");
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
 }
 

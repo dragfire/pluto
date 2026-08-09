@@ -246,6 +246,84 @@ pub fn profile_large_cement_append_workload(
     Ok(metrics)
 }
 
+#[derive(Debug, Default)]
+pub struct ThemeSwitchMetrics {
+    pub append_payload_bytes: usize,
+    pub repaint_payload_bytes: usize,
+    pub history_rows_replayed: usize,
+    pub purge_count: usize,
+    pub repaint_layout_duration: std::time::Duration,
+}
+
+/// Profile what a `/theme` switch costs the terminal.
+///
+/// `ActiveRenderer::set_theme` schedules an immediate reflow because cement is
+/// emit-once and an append-only `Update` cannot revise it. That makes a theme
+/// swap a purge-and-replay of the whole transcript, so the volume is worth
+/// measuring rather than assuming: `append_payload_bytes` is what building the
+/// transcript cost, `repaint_payload_bytes` what re-issuing it under a new
+/// palette costs.
+///
+/// Same injected dependencies and public paths as production: `CountingBackend`
+/// over `FrameCompiler::set_theme` and `render_reflow_with_emission`, with no
+/// test-only helpers.
+pub fn profile_theme_switch_workload(
+    registry: &CommandRegistry,
+    history_items: usize,
+    cap: usize,
+) -> Result<ThemeSwitchMetrics> {
+    let size = Size::new(100, 30);
+    let content_width = crate::ui::geometry::inline_content_width(size.width)
+        .context("theme profile width is too narrow")?;
+    let mut compiler = FrameCompiler::new(Theme::dark());
+    let mut screen = Screen::new();
+    for index in 0..history_items {
+        screen.input = format!("canonical theme profile history {index}");
+        screen.submit_input();
+        screen.cement_live();
+    }
+
+    let mut driver = NewDriver::new(CountingBackend::new(size.width, size.height));
+    let mut metrics = ThemeSwitchMetrics::default();
+
+    let layout = view::normalize_with_registry(
+        &mut screen,
+        compiler.theme(),
+        content_width,
+        size.height,
+        registry,
+    );
+    let frame = compiler.compile_layout(layout, size);
+    driver
+        .render(&frame, &RenderFrame::default())
+        .context("production pre-switch append failed")?;
+    metrics.append_payload_bytes = driver.backend_mut().take_work().payload_bytes;
+
+    compiler.set_theme(Theme::light());
+    let started = Instant::now();
+    let mut live = view::normalize_live_with_registry(
+        &mut screen,
+        compiler.theme(),
+        content_width,
+        size.height,
+        registry,
+    );
+    let (mut history, emission, _) =
+        view::render_history_tail(&screen, content_width, compiler.theme(), Some(cap));
+    metrics.history_rows_replayed = history.len();
+    history.append(&mut live.lines);
+    live.lines = history;
+    let repainted = compiler.compile_layout(live, size);
+    metrics.repaint_layout_duration = started.elapsed();
+    driver
+        .render_reflow_with_emission(&repainted, emission)
+        .context("production theme repaint failed")?;
+    let work = driver.backend_mut().take_work();
+    metrics.repaint_payload_bytes = work.payload_bytes;
+    metrics.purge_count = work.purge_count;
+    Ok(metrics)
+}
+
 /// Profile the production resize-reflow workload and print a one-line summary.
 /// Intended for `pluto --profile-resize`.
 pub fn run_resize_profiler() -> Result<()> {
@@ -270,13 +348,42 @@ pub fn run_resize_profiler() -> Result<()> {
         resize.settled_rebuild_count,
         resize.post_consolidation_rebuild_count,
     );
+    let theme = profile_theme_switch_workload(&registry, 10_100, 10_000)?;
+    println!(
+        "source-backed theme switch: repaint-layout={:.1}ms replayed-rows={} \
+         append-bytes={} repaint-bytes={} purges={}",
+        theme.repaint_layout_duration.as_secs_f64() * 1e3,
+        theme.history_rows_replayed,
+        theme.append_payload_bytes,
+        theme.repaint_payload_bytes,
+        theme.purge_count,
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{profile_large_cement_append_workload, profile_production_resize_workload};
+    use super::{
+        profile_large_cement_append_workload, profile_production_resize_workload,
+        profile_theme_switch_workload,
+    };
     use crate::ui::command::test_registry;
+
+    #[test]
+    fn theme_switch_profile_records_a_full_purge_and_replay() {
+        let metrics = profile_theme_switch_workload(&test_registry(), 100, 40).unwrap();
+        // One purge: the swap replays history rather than appending to it.
+        assert_eq!(metrics.purge_count, 1);
+        assert!(metrics.history_rows_replayed > 0);
+        assert!(metrics.append_payload_bytes > 0);
+        // The repaint re-issues every replayed row with its palette, so its
+        // payload scales with the replay depth (the cap here, not the full
+        // history) rather than with what actually changed.
+        assert!(
+            metrics.repaint_payload_bytes > metrics.history_rows_replayed * 20,
+            "theme repaint looks too cheap to be a real replay: {metrics:?}"
+        );
+    }
 
     #[test]
     fn append_profile_records_frames_and_work() {

@@ -23,6 +23,7 @@ fn main() {
         (Workload::ToolBatch, "tool-batch"),
         (Workload::FileMutation, "file-mutation"),
         (Workload::DirectoryListing, "directory-listing"),
+        (Workload::ThemeSwitch, "theme-switch"),
     ] {
         let new_label = format!("new/{name}/standard");
         measure_case(&new_label, workload, new_end_to_end, Arc::clone(&registry));
