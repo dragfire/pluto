@@ -51,6 +51,10 @@
 - Be concise. No preamble or padding.
 - Tables for comparisons, ASCII for architecture, code blocks for code.
 
+## Commit Messages
+- Use a conventional, scoped subject: `type(scope): concise change`.
+- Follow it with a blank line and concise bullets covering the meaningful changes and preserved invariants.
+
 ## Documentation
 - Plans for shipped work belong in `docs/plans/done/`. A plan that no longer describes the future gets a `## Status` block saying so, or gets deleted.
 - Do not leave a doc asserting something the code contradicts. A stale doc is worse than a missing one.
