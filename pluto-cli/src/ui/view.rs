@@ -284,7 +284,7 @@ mod tests {
         let mut screen = Screen::new();
         let contents = [
             LiveContent::Echo("question".to_string()),
-            LiveContent::Reasoning("thought".to_string()),
+            LiveContent::Reasoning("thought".into()),
             LiveContent::Markdown("answer".to_string()),
             tool_content(ToolStatus::Ok),
             LiveContent::ToolExpanded {
@@ -391,7 +391,7 @@ mod tests {
         ));
         screen.cemented.push(CementedItem::new(
             2,
-            LiveContent::Reasoning("hidden".to_string()),
+            LiveContent::Reasoning("hidden".into()),
         ));
         screen.cemented.push(CementedItem::new(
             3,
@@ -500,25 +500,103 @@ mod tests {
     }
 
     #[test]
-    fn zen_hides_reasoning() {
+    fn zen_shows_only_a_live_completed_reasoning_headline() {
         let theme = Theme::dark();
-        let hidden = render_item(
-            &LiveContent::Reasoning("think".to_string()),
+        let waiting = render_item(
+            &LiveContent::Reasoning("think".into()),
             40,
             0,
             &theme,
             UiLayout::Zen,
         );
-        assert!(hidden.is_empty());
+        assert_eq!(row_text(&waiting[0]), "· Thinking…");
+
+        let headline = render_item(
+            &LiveContent::Reasoning("Inspecting state. ".into()),
+            40,
+            0,
+            &theme,
+            UiLayout::Zen,
+        );
+        assert_eq!(headline.len(), 1);
+        assert_eq!(row_text(&headline[0]), "∴ Inspecting state.");
 
         let shown = render_item(
-            &LiveContent::Reasoning("think".to_string()),
+            &LiveContent::Reasoning("think".into()),
             40,
             0,
             &theme,
             UiLayout::Transcript,
         );
         assert!(!shown.is_empty());
+    }
+
+    #[test]
+    fn zen_reasoning_headline_truncates_by_display_width_without_wrapping() {
+        let theme = Theme::dark();
+        let rows = render_item(
+            &LiveContent::Reasoning("日本語の状態を詳しく確認しています。 ".into()),
+            12,
+            0,
+            &theme,
+            UiLayout::Zen,
+        );
+        assert_eq!(rows.len(), 1);
+        assert!(row_text(&rows[0]).ends_with('…'));
+        assert!(UnicodeWidthStr::width(row_text(&rows[0]).as_str()) <= 12);
+    }
+
+    #[test]
+    fn zen_headline_updates_only_at_boundaries_and_layout_switch_restores_full_reasoning() {
+        let mut screen = Screen::new();
+        screen.layout = UiLayout::Zen;
+        screen.on_reasoning_chunk("First sentence. Second".to_string());
+
+        let zen = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Live);
+        assert_eq!(zen, vec!["∴ First sentence."]);
+        assert!(!zen.join(" ").contains("Second"));
+
+        screen.on_reasoning_chunk(" sentence! ".to_string());
+        let updated = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Live);
+        assert_eq!(updated, vec!["∴ Second sentence!"]);
+
+        screen.layout = UiLayout::Transcript;
+        let transcript = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Live).join(" ");
+        assert!(transcript.contains("First sentence. Second sentence!"));
+    }
+
+    #[test]
+    fn zen_headline_is_replaced_by_answer_tool_cancel_and_completion_transitions() {
+        let mut screen = Screen::new();
+        screen.layout = UiLayout::Zen;
+        screen.on_reasoning_chunk("Inspecting. ".to_string());
+        screen.on_text_chunk("Answer".to_string());
+        let answer = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Live).join(" ");
+        assert!(answer.contains("Answer"));
+        assert!(!answer.contains("Inspecting"));
+
+        screen.on_reasoning_chunk("Calling a tool. ".to_string());
+        screen.on_tool_started("id".to_string(), "bash".to_string(), "pwd".to_string());
+        let tool = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Live).join(" ");
+        assert!(tool.contains("pwd"));
+        assert!(!tool.contains("Calling a tool"));
+
+        screen.cancel();
+        assert!(
+            !lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Live)
+                .join(" ")
+                .contains('∴')
+        );
+
+        screen.on_reasoning_chunk("Finishing. ".to_string());
+        screen.on_turn_complete();
+        let completed = layout(&screen, 80, 20, &Theme::dark());
+        assert!(
+            !completed
+                .lines
+                .iter()
+                .any(|line| line.plain_text().contains("Finishing"))
+        );
     }
 
     /// An empty-turn notice renders as a muted remark, in both layouts: like
@@ -555,7 +633,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let rows = render_item(
-            &LiveContent::Reasoning(text),
+            &LiveContent::Reasoning(text.into()),
             40,
             0,
             &theme,
@@ -577,7 +655,7 @@ mod tests {
             .map(|n| format!("line{n}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let item = CementedItem::new(1, LiveContent::Reasoning(text.clone()));
+        let item = CementedItem::new(1, LiveContent::Reasoning(text.clone().into()));
         let rows: Vec<String> =
             render_cemented_item(&item, 40, 0, &theme, UiLayout::Transcript, None)
                 .iter()
@@ -618,7 +696,7 @@ mod tests {
         use crate::ui::components::transcript::render_cemented_item;
 
         let theme = Theme::dark();
-        let live = LiveContent::Reasoning("thinking".to_string());
+        let live = LiveContent::Reasoning("thinking".into());
         let markers: Vec<String> = (0..8)
             .map(|tick| {
                 let rows = render_item(&live, 40, tick, &theme, UiLayout::Transcript);
@@ -1153,7 +1231,7 @@ mod tests {
         ));
         screen.cemented.push(CementedItem::new(
             3,
-            LiveContent::Reasoning("reasoning text".to_string()),
+            LiveContent::Reasoning("reasoning text".into()),
         ));
         screen
             .cemented

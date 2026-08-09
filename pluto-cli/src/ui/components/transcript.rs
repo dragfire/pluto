@@ -4,7 +4,8 @@
 use crate::theme::Theme;
 use crate::ui::components::header::{render_session_header, render_session_update};
 use crate::ui::components::text::{
-    styled, styled_bold, themed_wrapped, trim_trailing_blank_rows, wrap_styled, wrap_text,
+    styled, styled_bold, themed_wrapped, trim_trailing_blank_rows, truncate_plain, wrap_styled,
+    wrap_text,
 };
 use crate::ui::components::{View, ViewContext};
 use crate::ui::geometry::str_width;
@@ -239,9 +240,12 @@ pub(crate) fn render_cemented_item(
         // Cemented reasoning is settled text: the marker stops animating, and
         // a clipped window earns its `ctrl+o` hint (offered only once thinking
         // is done — the hint would be a moving target mid-stream).
-        LiveContent::Reasoning(text) if layout.shows_reasoning() => {
-            render_reasoning(text, width, theme, None, true)
+        LiveContent::Reasoning(reasoning) if layout.shows_reasoning() => {
+            render_reasoning(reasoning.text(), width, theme, None, true)
         }
+        // The zen headline is volatile status. Settled reasoning stays hidden
+        // unless the user explicitly expands it.
+        LiveContent::Reasoning(_) => Vec::new(),
         _ => render_item(&item.content, width, tick, theme, layout),
     }
 }
@@ -617,8 +621,16 @@ pub(crate) fn render_item(
         // Markdown arrives as semantic rows of styled spans, themed and wrapped
         // in one pass (`ui::markdown`) — not as opaque pre-styled ANSI.
         LiveContent::Markdown(source) => markdown::render(source, width, theme),
-        LiveContent::Reasoning(text) if !layout.shows_reasoning() => Vec::new(),
-        LiveContent::Reasoning(text) => render_reasoning(text, width, theme, Some(tick), false),
+        LiveContent::Reasoning(reasoning) if matches!(layout, UiLayout::Zen) => reasoning
+            .headline()
+            .map(|headline| {
+                let line = truncate_plain(&format!("∴ {headline}"), width as usize);
+                vec![vec![styled(&line, theme.reasoning)]]
+            })
+            .unwrap_or_else(|| rows(themed_wrapped("· Thinking…", width, theme.assistant))),
+        LiveContent::Reasoning(reasoning) => {
+            render_reasoning(reasoning.text(), width, theme, Some(tick), false)
+        }
         // Expanded on request, so it renders in both layouts — same override
         // `ToolExpanded` makes.
         LiveContent::ReasoningExpanded(text) => render_expanded_reasoning(text, width, theme),

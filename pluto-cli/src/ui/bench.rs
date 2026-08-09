@@ -171,9 +171,14 @@ impl RenderCase {
                 }
                 screen.input = "resize while streaming".to_string();
                 screen.submit_input();
+                // A completed first line ensures Resize exercises zen's cached
+                // one-row headline as well as transcript's full reasoning
+                // window through the same production rendering path.
                 screen.on_event(AgentEvent::ReasoningChunk(
-                    "## Active reasoning\n\nA markdown paragraph that is deliberately reflowed \
-                     across terminal widths. "
+                    "## Inspecting active reasoning during resize\n".to_string(),
+                ));
+                screen.on_event(AgentEvent::ReasoningChunk(
+                    "A markdown paragraph that is deliberately reflowed across terminal widths. "
                         .repeat(30),
                 ));
             }

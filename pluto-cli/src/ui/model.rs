@@ -15,7 +15,7 @@ pub enum LiveContent {
         label: String,
     },
     Markdown(String),
-    Reasoning(String),
+    Reasoning(ReasoningState),
     ToolComplete {
         name: String,
         args: String,
@@ -89,6 +89,94 @@ pub struct ToolGroupMember {
     pub(crate) output: String,
 }
 
+/// Incrementally derived presentation state for an unstructured reasoning
+/// stream. The parser advances only when chunks arrive; ordinary render ticks
+/// read the cached headline without rescanning the full thought.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasoningState {
+    text: String,
+    headline: Option<String>,
+    scan_position: usize,
+    candidate_start: usize,
+}
+
+impl ReasoningState {
+    pub(crate) fn new(chunk: String) -> Self {
+        let mut state = Self {
+            text: String::new(),
+            headline: None,
+            scan_position: 0,
+            candidate_start: 0,
+        };
+        state.push_str(&chunk);
+        state
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn headline(&self) -> Option<&str> {
+        self.headline.as_deref()
+    }
+
+    pub(crate) fn push_str(&mut self, chunk: &str) {
+        self.text.push_str(chunk);
+        while self.scan_position < self.text.len() {
+            let current = self.text[self.scan_position..]
+                .chars()
+                .next()
+                .expect("scan position is a character boundary");
+            let next = self.scan_position + current.len_utf8();
+
+            if current == '\n' {
+                self.commit(self.candidate_start, self.scan_position);
+                self.candidate_start = next;
+            } else if current.is_whitespace() {
+                let candidate = self.text[self.candidate_start..self.scan_position].trim_end();
+                if matches!(candidate.chars().next_back(), Some('.' | '!' | '?')) {
+                    self.commit(self.candidate_start, self.scan_position);
+                    self.candidate_start = next;
+                }
+            }
+            self.scan_position = next;
+        }
+    }
+
+    fn commit(&mut self, start: usize, end: usize) {
+        let normalized = normalize_headline(&self.text[start..end]);
+        if !normalized.is_empty() {
+            self.headline = Some(normalized);
+        }
+    }
+}
+
+impl From<String> for ReasoningState {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for ReasoningState {
+    fn from(value: &str) -> Self {
+        Self::new(value.to_string())
+    }
+}
+
+fn normalize_headline(source: &str) -> String {
+    let normalized = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut headline = normalized.as_str();
+    while let Some((marker, rest)) = headline.split_once(' ') {
+        let markdown_marker = marker.chars().all(|character| character == '#')
+            || matches!(marker, "-" | "*" | "+" | ">");
+        if !markdown_marker {
+            break;
+        }
+        headline = rest.trim_start();
+    }
+    headline.to_string()
+}
+
 impl LiveContent {
     /// Whether this block shows less than it holds, and so carries a `#n`
     /// ordinal and an expand hint. The single definition used by `/expand`
@@ -121,8 +209,8 @@ impl LiveContent {
     /// width" — never a thought silently stuck behind a key that does nothing.
     pub(crate) fn is_clippable_reasoning(&self) -> bool {
         match self {
-            LiveContent::Reasoning(text) => {
-                crate::ui::components::transcript::reasoning_may_clip(text)
+            LiveContent::Reasoning(reasoning) => {
+                crate::ui::components::transcript::reasoning_may_clip(reasoning.text())
             }
             _ => false,
         }
@@ -145,7 +233,9 @@ fn expansion_of(content: &LiveContent) -> Option<LiveContent> {
             name: name.clone(),
             members: members.clone(),
         }),
-        LiveContent::Reasoning(text) => Some(LiveContent::ReasoningExpanded(text.clone())),
+        LiveContent::Reasoning(reasoning) => {
+            Some(LiveContent::ReasoningExpanded(reasoning.text().to_string()))
+        }
         _ => None,
     }
 }
@@ -1089,11 +1179,42 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::{
-        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Rail, Screen, UiLayout,
-        paragraph_boundary,
+        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Rail, ReasoningState, Screen,
+        UiLayout, paragraph_boundary,
     };
     use pluto_engine::agent::{AgentEvent, ToolStatus};
     use pluto_engine::store::{Message as StoredMessage, Role};
+
+    #[test]
+    fn reasoning_headline_waits_for_a_chunk_split_sentence_boundary() {
+        let mut reasoning = ReasoningState::new("Inspecting the UI state.".to_string());
+        assert_eq!(reasoning.headline(), None);
+        reasoning.push_str(" transitions continue");
+        assert_eq!(reasoning.headline(), Some("Inspecting the UI state."));
+    }
+
+    #[test]
+    fn reasoning_headline_uses_latest_complete_sentence_and_keeps_incomplete_tail() {
+        let mut reasoning =
+            ReasoningState::new("First observation. Second conclusion! unfinished".to_string());
+        assert_eq!(reasoning.headline(), Some("Second conclusion!"));
+        reasoning.push_str(" tail");
+        assert_eq!(reasoning.headline(), Some("Second conclusion!"));
+        reasoning.push_str("? ");
+        assert_eq!(reasoning.headline(), Some("unfinished tail?"));
+    }
+
+    #[test]
+    fn reasoning_headline_normalizes_lines_markdown_and_unicode() {
+        let reasoning = ReasoningState::new(
+            "##   Inspecting   日本語 state\n- Checking café output\n".to_string(),
+        );
+        assert_eq!(reasoning.headline(), Some("Checking café output"));
+        assert_eq!(
+            reasoning.text(),
+            "##   Inspecting   日本語 state\n- Checking café output\n"
+        );
+    }
 
     #[test]
     fn layout_cycles_transcript_zen() {
@@ -1166,7 +1287,7 @@ mod tests {
         screen.on_text_chunk("answer".to_string());
         screen.on_reasoning_chunk("reason".to_string());
 
-        assert_eq!(screen.live, LiveContent::Reasoning("reason".to_string()));
+        assert_eq!(screen.live, LiveContent::Reasoning("reason".into()));
         assert_eq!(
             screen.cemented[0].content,
             LiveContent::Markdown("answer".to_string())
@@ -1180,13 +1301,13 @@ mod tests {
         screen.on_text_chunk("    \n\t\n  \n".to_string());
 
         assert!(screen.cemented.is_empty());
-        assert_eq!(screen.live, LiveContent::Reasoning("reasoning".to_string()));
+        assert_eq!(screen.live, LiveContent::Reasoning("reasoning".into()));
 
         screen.on_text_chunk("A real answer starts here.".to_string());
         assert_eq!(screen.cemented.len(), 1);
         assert_eq!(
             screen.cemented[0].content,
-            LiveContent::Reasoning("reasoning".to_string())
+            LiveContent::Reasoning("reasoning".into())
         );
         assert_eq!(
             screen.live,
@@ -1227,7 +1348,7 @@ mod tests {
         assert_eq!(screen.cemented.len(), 2);
         assert_eq!(
             screen.cemented[0].content,
-            LiveContent::Reasoning("thinking…".to_string())
+            LiveContent::Reasoning("thinking…".into())
         );
         assert_eq!(
             screen.cemented[1].content,
@@ -1586,13 +1707,13 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let mut screen = Screen::new();
-        screen.cemented.push(CementedItem::new(
-            1,
-            LiveContent::Reasoning("brief".to_string()),
-        ));
         screen
             .cemented
-            .push(CementedItem::new(2, LiveContent::Reasoning(long.clone())));
+            .push(CementedItem::new(1, LiveContent::Reasoning("brief".into())));
+        screen.cemented.push(CementedItem::new(
+            2,
+            LiveContent::Reasoning(long.clone().into()),
+        ));
 
         assert!(screen.expand_latest());
         assert_eq!(
@@ -1614,9 +1735,10 @@ mod tests {
         screen
             .cemented
             .push(truncated_tool(1, &long_tool_output("older")));
-        screen
-            .cemented
-            .push(CementedItem::new(2, LiveContent::Reasoning(long.clone())));
+        screen.cemented.push(CementedItem::new(
+            2,
+            LiveContent::Reasoning(long.clone().into()),
+        ));
 
         assert!(screen.expand_latest());
         assert_eq!(

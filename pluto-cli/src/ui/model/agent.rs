@@ -98,10 +98,10 @@ impl Screen {
 
     pub fn on_reasoning_chunk(&mut self, chunk: String) {
         match &mut self.live {
-            LiveContent::Reasoning(text) => text.push_str(&chunk),
+            LiveContent::Reasoning(reasoning) => reasoning.push_str(&chunk),
             _ => {
                 self.cement_live();
-                self.live = LiveContent::Reasoning(chunk);
+                self.live = LiveContent::Reasoning(super::ReasoningState::new(chunk));
             }
         }
         self.busy = true;
