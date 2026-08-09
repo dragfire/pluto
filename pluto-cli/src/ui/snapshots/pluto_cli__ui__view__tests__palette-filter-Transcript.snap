@@ -2,7 +2,7 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
-▸ dracula  Dracula
+▸ dracula  Dracula · dark
 ↑↓ move  →/Enter open  ← back  Tab complete  Esc close
 
 ╭──────────────────────────────────────────────────────────────────────────────╮

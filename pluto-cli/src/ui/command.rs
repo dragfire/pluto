@@ -608,15 +608,33 @@ pub fn builtin_registry(
     catalog: &ThemeCatalog,
     models: &BTreeMap<String, ModelConfig>,
 ) -> Result<CommandRegistry, RegistryError> {
-    let theme_values = catalog
-        .entries()
+    // `entries()` is slug-ordered, so light and dark palettes interleave in the
+    // picker. Partition by variant instead of adding section headers the flat
+    // palette list cannot render — the same "flat id list, grouped in place"
+    // treatment models get below. `sort_by_key` is stable, so slug order
+    // survives inside each group.
+    let mut theme_entries = catalog.entries().collect::<Vec<_>>();
+    theme_entries.sort_by_key(|entry| entry.theme().is_light());
+    let theme_values = theme_entries
+        .into_iter()
         .map(|entry| {
             let aliases = match entry.slug() {
                 "kanagawa-wave" => vec!["dark"],
                 "kanagawa-lotus" => vec!["light"],
                 _ => Vec::new(),
             };
-            EnumValue::new(entry.slug(), entry.display_name(), aliases)
+            // The suffix is what tells a reader where one group ends, since
+            // `item_summary` renders `display()` and nothing else.
+            let variant = if entry.theme().is_light() {
+                "light"
+            } else {
+                "dark"
+            };
+            EnumValue::new(
+                entry.slug(),
+                format!("{} · {}", entry.display_name(), variant),
+                aliases,
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
     // One entry per catalog id, keyed `provider/model`, so iteration is already
