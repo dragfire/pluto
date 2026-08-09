@@ -23,7 +23,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::Named;
-use crate::tools::{ExecutionContext, Tool};
+use crate::tools::{ExecutionContext, Tool, ToolOutput};
 
 #[derive(Deserialize, JsonSchema)]
 struct SearchFilesArgs {
@@ -72,7 +72,7 @@ impl Tool for SearchFilesTool {
         serde_json::to_value(schemars::schema_for!(SearchFilesArgs)).unwrap()
     }
 
-    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<String> {
+    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<ToolOutput> {
         let args: SearchFilesArgs = serde_json::from_str(raw_args)?;
         ensure!(!args.pattern.is_empty(), "pattern must not be empty");
         let root = match &args.path {
@@ -81,9 +81,12 @@ impl Tool for SearchFilesTool {
         };
         let output_limit = ctx.policy().max_output_bytes();
         let file_limit = ctx.policy().max_file_bytes();
-        tokio::task::spawn_blocking(move || search_files(root, args, output_limit, file_limit))
-            .await
-            .context("search_files worker failed")?
+        let output = tokio::task::spawn_blocking(move || {
+            search_files(root, args, output_limit, file_limit)
+        })
+        .await
+        .context("search_files worker failed")??;
+        Ok(output.into())
     }
 }
 
@@ -342,7 +345,10 @@ mod tests {
     }
 
     async fn search(ctx: &ExecutionContext, args: serde_json::Value) -> Result<String> {
-        SearchFilesTool.execute(&args.to_string(), ctx).await
+        SearchFilesTool
+            .execute(&args.to_string(), ctx)
+            .await
+            .map(|output| output.content)
     }
 
     fn parsed(output: &str) -> serde_json::Value {

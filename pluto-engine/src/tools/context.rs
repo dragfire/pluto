@@ -88,11 +88,22 @@ pub struct ReadRecord {
 /// accumulate across calls.
 type ReadLedger = Arc<Mutex<HashMap<PathBuf, ReadRecord>>>;
 
+/// Tool-call ids whose result carries a re-fetchable artifact, keyed by the
+/// id the provider assigned the call that produced it.
+///
+/// Populated by the runner right after a tool executes (from
+/// `ToolOutput::metadata`), and consulted when a history trim elides a tool
+/// result: the trim only ever learns *which call* it removed, never what the
+/// call was for, so this is what lets `forget_call` turn a bare id into a
+/// ledger entry to drop.
+type ArtifactLedger = Arc<Mutex<HashMap<String, String>>>;
+
 #[derive(Debug)]
 pub struct ExecutionContext {
     pub workspace_root: PathBuf,
     policy: ExecutionPolicy,
     read_ledger: ReadLedger,
+    artifact_ledger: ArtifactLedger,
 }
 
 impl ExecutionContext {
@@ -115,6 +126,7 @@ impl ExecutionContext {
             workspace_root,
             policy,
             read_ledger: ReadLedger::default(),
+            artifact_ledger: ArtifactLedger::default(),
         }
     }
 
@@ -157,6 +169,36 @@ impl ExecutionContext {
     fn ledger(&self) -> MutexGuard<'_, HashMap<PathBuf, ReadRecord>> {
         self.read_ledger.lock().unwrap_or_else(|poisoned| {
             tracing::warn!("read ledger lock was poisoned; continuing with its contents");
+            poisoned.into_inner()
+        })
+    }
+
+    /// Record that `call_id`'s result reflects `artifact_path`, so that if a
+    /// later trim elides that result, [`Self::forget_call`] has something to
+    /// act on.
+    pub fn record_artifact(&self, call_id: &str, artifact_path: &str) {
+        self.artifacts()
+            .insert(call_id.to_string(), artifact_path.to_string());
+    }
+
+    /// Forget whatever `call_id`'s result established in the read ledger, if
+    /// anything did.
+    ///
+    /// A no-op for a call that never recorded an artifact — which is most
+    /// calls, and every call to a tool that doesn't deal in re-fetchable
+    /// paths at all. This is the other half of the deadlock guard described
+    /// on [`Self::forget_read`]: a trim reports *which calls* it elided by
+    /// id, never what kind of call they were, and this is where that id is
+    /// turned into the path-keyed forget.
+    pub fn forget_call(&self, call_id: &str) {
+        if let Some(path) = self.artifacts().remove(call_id) {
+            self.forget_read(&path);
+        }
+    }
+
+    fn artifacts(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        self.artifact_ledger.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!("artifact ledger lock was poisoned; continuing with its contents");
             poisoned.into_inner()
         })
     }
@@ -246,6 +288,46 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let ctx = ExecutionContext::with_test_policy(temp_dir.path().to_path_buf());
         (temp_dir, ctx)
+    }
+
+    /// The deadlock guard, exercised end to end through the structured path: a
+    /// tool records an artifact for its call id, the runner's forget acts only
+    /// on the id, and the ledger ends up forgotten without anyone re-parsing
+    /// the call that produced it.
+    #[test]
+    fn forget_call_forgets_the_read_ledger_entry_its_call_id_recorded() {
+        let (dir, ctx) = setup_sandbox();
+        let path = fs::canonicalize(dir.path()).unwrap().join("test.txt");
+        File::create(&path).unwrap();
+
+        ctx.note_read(&path, "digest".to_string(), 3);
+        assert!(ctx.previous_read(&path).is_some());
+
+        ctx.record_artifact("call-1", path.to_str().unwrap());
+        ctx.forget_call("call-1");
+
+        assert!(
+            ctx.previous_read(&path).is_none(),
+            "forgetting the call did not forget the ledger entry"
+        );
+    }
+
+    /// A call that never recorded an artifact — the common case, covering
+    /// tools like `bash` that carry no re-fetchable identity — must not panic
+    /// or disturb any ledger entry when it is forgotten.
+    #[test]
+    fn forget_call_is_a_no_op_when_the_call_never_recorded_an_artifact() {
+        let (dir, ctx) = setup_sandbox();
+        let path = fs::canonicalize(dir.path()).unwrap().join("test.txt");
+        File::create(&path).unwrap();
+        ctx.note_read(&path, "digest".to_string(), 3);
+
+        ctx.forget_call("call-with-no-artifact");
+
+        assert!(
+            ctx.previous_read(&path).is_some(),
+            "an unrelated ledger entry was disturbed"
+        );
     }
 
     #[test]

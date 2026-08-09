@@ -1007,53 +1007,35 @@ impl<H: HistoryStore> AgentRunner<H> {
                     .llm_providers
                     .get(this.spec().provider_id())
                     .with_context(|| format!("unknown provider: {}", this.spec().provider_id()))?;
-                let mut history = this.history_store.load_history(&session_id).await?;
-                let budget = this.spec().max_history_bytes();
-                let trim = trim_history(&mut history, budget);
-                // The elided read is no longer in the conversation, so the
-                // ledger must stop answering for it — otherwise the stub says
-                // "re-run the call" and the re-run says "unchanged, the earlier
-                // read still stands", with no way back to the file.
-                for path in &trim.elided_reads {
-                    this.execution_context.forget_read(path);
+                let history = this.history_store.load_history(&session_id).await?;
+                let spec = this.spec();
+                let budget = spec.max_history_bytes();
+                let assembler = ContextAssembler {
+                    system_prompt: spec.system_prompt(),
+                    workspace_root: &this.execution_context.workspace_root,
+                    budget,
+                };
+                let prepared = assembler.assemble(history);
+                // The elided calls are no longer in the conversation, so
+                // whatever they established has to stop being answered for —
+                // otherwise a stub says "re-run the call" and the re-run
+                // answers from state the model can no longer see. Which calls
+                // that matters for is a tools-layer question; the runner only
+                // ever hands over an id.
+                for call_id in &prepared.invalidated_calls {
+                    this.execution_context.forget_call(call_id);
                 }
-                if trim.touched() > this.trim_reported.swap(trim.touched(), Ordering::Relaxed) {
+                if prepared.touched() > this.trim_reported.swap(prepared.touched(), Ordering::Relaxed)
+                {
                     // Silent trimming is what made a runaway session look like a
                     // model problem: the agent kept re-reading files it had
                     // already read, because the evidence had been dropped out
                     // from under it and nothing said so.
-                    //
-                    // Elided and dropped are reported separately because the
-                    // remedies differ: an elided result can be re-fetched, a
-                    // dropped message cannot.
-                    let budget_kb = budget / 1024;
-                    let notice = match (trim.elided, trim.dropped) {
-                        (elided, 0) => format!(
-                            "elided {elided} earlier tool results to fit the {budget_kb} KB request budget"
-                        ),
-                        (0, dropped) => format!(
-                            "dropped {dropped} earlier messages to fit the {budget_kb} KB request budget"
-                        ),
-                        (elided, dropped) => format!(
-                            "elided {elided} earlier tool results and dropped {dropped} messages \
-                             to fit the {budget_kb} KB request budget"
-                        ),
-                    };
-                    this.event_tx.send(AgentEvent::Notice(notice)).await?;
+                    this.event_tx
+                        .send(AgentEvent::Notice(prepared.notice(budget)))
+                        .await?;
                 }
-                history.insert(
-                    0,
-                    Message {
-                        role: Role::System,
-                        content: system_message(
-                            this.spec().system_prompt(),
-                            &this.execution_context.workspace_root,
-                        ),
-                        tool_call_id: None,
-                        tool_calls: Vec::new(),
-                        reasoning: None,
-                    },
-                );
+                let history = prepared.messages;
                 let allowed_tools = this.spec().allowed_tools();
                 let schemas = this
                     .tools
@@ -1232,14 +1214,24 @@ impl<H: HistoryStore> AgentRunner<H> {
                 .execute_call(&call, &this.execution_context)
                 .await;
             let (output, status, input) = match result {
-                Ok(output) => (
-                    output.clone(),
-                    ToolStatus::Ok,
-                    AgentInput::ToolCompleted {
-                        id: id.clone(),
-                        result: output,
-                    },
-                ),
+                Ok(output) => {
+                    // Recorded before the content is unpacked below: the
+                    // artifact ledger is keyed by call id, not by anything
+                    // the runner derives from `call` itself, so a tool that
+                    // never sets metadata costs nothing here.
+                    if let Some(metadata) = &output.metadata {
+                        this.execution_context
+                            .record_artifact(id.as_str(), &metadata.artifact_path);
+                    }
+                    (
+                        output.content.clone(),
+                        ToolStatus::Ok,
+                        AgentInput::ToolCompleted {
+                            id: id.clone(),
+                            result: output.content,
+                        },
+                    )
+                }
                 Err(error) => {
                     let error = error.to_string();
                     (
@@ -1435,6 +1427,83 @@ fn message_bytes(message: &Message) -> usize {
         + FRAMING
 }
 
+/// Loads, trims, and frames a session's history into a request-ready prompt.
+///
+/// Pulled out of `spawn_llm_task`, which had grown to load history, trim it,
+/// decide on a user notice, and prepend the system message all in one place —
+/// none of which depends on the provider stream that follows, and none of
+/// which needs to know a single tool's argument shape. `assemble` is
+/// deliberately synchronous and I/O-free (the load happens before it, in
+/// `spawn_llm_task`) so the trimming policy stays exactly as unit-testable as
+/// it was before this was pulled out.
+struct ContextAssembler<'a> {
+    system_prompt: &'a str,
+    workspace_root: &'a std::path::Path,
+    budget: usize,
+}
+
+impl ContextAssembler<'_> {
+    fn assemble(&self, mut history: Vec<Message>) -> PreparedContext {
+        let trim = trim_history(&mut history, self.budget);
+        history.insert(
+            0,
+            Message {
+                role: Role::System,
+                content: system_message(self.system_prompt, self.workspace_root),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+            },
+        );
+        PreparedContext {
+            messages: history,
+            elided: trim.elided,
+            dropped: trim.dropped,
+            invalidated_calls: trim.elided_tool_calls,
+        }
+    }
+}
+
+/// What assembling a turn's request produced.
+///
+/// `invalidated_calls` carries tool-call ids only — never a tool name, never a
+/// parsed argument — because the assembler doesn't know what any tool did.
+/// Whether an id is actionable is entirely up to whoever interprets it (here,
+/// `ExecutionContext::forget_call`).
+struct PreparedContext {
+    messages: Vec<Message>,
+    elided: usize,
+    dropped: usize,
+    invalidated_calls: Vec<String>,
+}
+
+impl PreparedContext {
+    /// Messages the assembly touched at all — the signal for "has the
+    /// boundary moved since last time", which is what gates the user-facing
+    /// notice.
+    fn touched(&self) -> usize {
+        self.elided + self.dropped
+    }
+
+    /// Elided and dropped are reported separately because the remedies
+    /// differ: an elided result can be re-fetched, a dropped message cannot.
+    fn notice(&self, budget: usize) -> String {
+        let budget_kb = budget / 1024;
+        match (self.elided, self.dropped) {
+            (elided, 0) => format!(
+                "elided {elided} earlier tool results to fit the {budget_kb} KB request budget"
+            ),
+            (0, dropped) => format!(
+                "dropped {dropped} earlier messages to fit the {budget_kb} KB request budget"
+            ),
+            (elided, dropped) => format!(
+                "elided {elided} earlier tool results and dropped {dropped} messages \
+                 to fit the {budget_kb} KB request budget"
+            ),
+        }
+    }
+}
+
 /// What a trim removed, split by how recoverable the loss is.
 ///
 /// Kept apart because they mean different things to a user: an elided tool
@@ -1446,24 +1515,15 @@ struct TrimOutcome {
     dropped: usize,
     /// Tool results whose content was replaced by a stub.
     elided: usize,
-    /// `absolute_path` arguments of the `read_file` calls whose results were
-    /// elided.
+    /// `tool_call_id`s of every elided tool result that had one.
     ///
-    /// The session read ledger has to forget these. Otherwise the two halves of
-    /// this optimisation deadlock: the trim replaces a read with a stub saying
-    /// "re-run the call if you need it", the ledger answers that re-run with
-    /// "unchanged, the earlier read still stands" — and the earlier read is the
-    /// stub. The model would have no way back to the file short of guessing at
-    /// `force`.
-    elided_reads: Vec<String>,
-}
-
-impl TrimOutcome {
-    /// Messages the trim touched at all — the signal for "has the boundary
-    /// moved since last time", which is what gates the user-facing notice.
-    fn touched(&self) -> usize {
-        self.dropped + self.elided
-    }
+    /// Not filtered by tool identity — `trim_history` has no idea what any
+    /// tool does, and must not need to. It's on the caller to look each id up
+    /// against whatever a tool actually recorded (see
+    /// `ExecutionContext::forget_call`); an id nothing recorded for is simply
+    /// not actionable, which is what keeps eliding a `bash` result free of any
+    /// `read_file`-shaped bookkeeping.
+    elided_tool_calls: Vec<String>,
 }
 
 /// How many of the newest tool results keep their content no matter what.
@@ -1481,8 +1541,9 @@ struct Elision {
     reclaimed: usize,
     /// Tool results replaced by a stub.
     elided: usize,
-    /// Paths whose `read_file` results were among them.
-    elided_reads: Vec<String>,
+    /// `tool_call_id`s of the elided results, for whoever wants to check
+    /// whether any of them recorded something worth forgetting.
+    elided_tool_calls: Vec<String>,
 }
 
 /// The share of the budget the retained working set may occupy.
@@ -1525,15 +1586,10 @@ fn retention_cutoff(history: &[Message], elidable: &[usize], budget: usize) -> u
 fn elide_oldest_tool_results(history: &mut [Message], target: usize, budget: usize) -> Elision {
     // Owned, because the stubs are written back into the same slice these names
     // were read from.
-    let calls: HashMap<String, (String, String)> = history
+    let calls: HashMap<String, String> = history
         .iter()
         .flat_map(|message| message.tool_calls.iter())
-        .map(|call| {
-            (
-                call.id.as_str().to_string(),
-                (call.name.clone(), call.args.clone()),
-            )
-        })
+        .map(|call| (call.id.as_str().to_string(), call.name.clone()))
         .collect();
 
     let elidable = history
@@ -1546,17 +1602,16 @@ fn elide_oldest_tool_results(history: &mut [Message], target: usize, budget: usi
 
     let mut reclaimed = 0usize;
     let mut elided = 0usize;
-    let mut elided_reads = Vec::new();
+    let mut elided_tool_calls = Vec::new();
     for &index in &elidable[..cutoff] {
         if reclaimed >= target {
             break;
         }
         let before = message_bytes(&history[index]);
-        let call = history[index]
-            .tool_call_id
-            .as_deref()
-            .and_then(|id| calls.get(id));
-        let tool = call.map_or("a tool", |(name, _)| name.as_str());
+        let call_id = history[index].tool_call_id.as_deref();
+        let tool = call_id
+            .and_then(|id| calls.get(id))
+            .map_or("a tool", String::as_str);
         let stub = format!(
             "[{before} bytes of {tool} output elided to fit the request budget. \
              Re-run the call if you still need it.]"
@@ -1566,11 +1621,8 @@ fn elide_oldest_tool_results(history: &mut [Message], target: usize, budget: usi
         if stub.len() >= history[index].content.len() {
             continue;
         }
-        if let Some((name, args)) = call
-            && name == READ_FILE_TOOL
-            && let Some(path) = read_file_path(args)
-        {
-            elided_reads.push(path);
+        if let Some(id) = call_id {
+            elided_tool_calls.push(id.to_string());
         }
         history[index].content = stub;
         reclaimed += before - message_bytes(&history[index]);
@@ -1579,24 +1631,8 @@ fn elide_oldest_tool_results(history: &mut [Message], target: usize, budget: usi
     Elision {
         reclaimed,
         elided,
-        elided_reads,
+        elided_tool_calls,
     }
-}
-
-/// The tool whose elided results must be forgotten by the read ledger.
-const READ_FILE_TOOL: &str = "read_file";
-
-/// The `absolute_path` a `read_file` call asked for.
-///
-/// Best-effort by design: unparseable arguments mean the ledger keeps an entry
-/// it might have dropped, which costs a re-read that answers with a digest. The
-/// alternative — failing the trim — would cost the whole request.
-fn read_file_path(args: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(args)
-        .ok()?
-        .get("absolute_path")?
-        .as_str()
-        .map(str::to_string)
 }
 
 /// Trim `history` to fit `budget`, keeping the exchange well-formed and the task
@@ -1673,7 +1709,7 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOutcome {
     let Elision {
         reclaimed,
         elided,
-        elided_reads,
+        elided_tool_calls,
     } = elide_oldest_tool_results(history, target, budget);
     if reclaimed >= target {
         tracing::debug!(
@@ -1685,7 +1721,7 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOutcome {
         return TrimOutcome {
             dropped: 0,
             elided,
-            elided_reads,
+            elided_tool_calls,
         };
     }
 
@@ -1707,7 +1743,7 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOutcome {
         return TrimOutcome {
             dropped: 0,
             elided,
-            elided_reads,
+            elided_tool_calls,
         };
     }
 
@@ -1729,7 +1765,7 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOutcome {
     TrimOutcome {
         dropped,
         elided,
-        elided_reads,
+        elided_tool_calls,
     }
 }
 
@@ -1900,7 +1936,7 @@ mod history_tests {
 
         assert_eq!(history[0].role, Role::User);
         assert_eq!(history[0].content, "add an outline tool");
-        assert!(trim.touched() > 0, "history was actually trimmed");
+        assert!(trim.dropped + trim.elided > 0, "history was actually trimmed");
         let total: usize = history.iter().map(message_bytes).sum();
         assert!(total <= 32 * 1024, "still over budget: {total}");
         // The newest exchange is kept, so the model sees what it just did.
@@ -1997,7 +2033,7 @@ mod history_tests {
         }
         let trim = trim_history(&mut history, 32 * 1024);
 
-        assert!(trim.touched() > 0, "history was actually trimmed");
+        assert!(trim.dropped + trim.elided > 0, "history was actually trimmed");
         // Elision reclaims this without dropping anything, so both prompts
         // survive where they were rather than by being re-pinned to the front.
         // The stage-2 pinning that produced the original regression is covered
@@ -2073,9 +2109,18 @@ mod history_tests {
 
     /// The two halves of this optimisation must not deadlock. Eliding a
     /// `read_file` result removes it from the conversation, so the read ledger
-    /// has to forget the path — otherwise the stub says "re-run the call" and
-    /// the re-run says "unchanged, the earlier read still stands", and the
-    /// model has no way back to a file it can still see referenced.
+    /// has to forget what it recorded — otherwise the stub says "re-run the
+    /// call" and the re-run says "unchanged, the earlier read still stands",
+    /// and the model has no way back to a file it can still see referenced.
+    ///
+    /// `trim_history` no longer knows what `read_file` is, so what it reports
+    /// is the elided calls' *ids* — every one of them, regardless of tool.
+    /// Whether an id is actually forgettable is decided one layer up, by
+    /// `ExecutionContext::forget_call` against whatever a tool chose to
+    /// record for it (see `forget_call_forgets_the_read_ledger_entry_its_call_id_recorded`
+    /// and `forget_call_is_a_no_op_when_the_call_never_recorded_an_artifact`
+    /// in `tools::context::tests`, which cover that half of the deadlock
+    /// guard end to end).
     #[test]
     fn eliding_a_read_reports_its_path_so_the_ledger_can_forget_it() {
         let mut history = vec![message(Role::User, "task")];
@@ -2089,19 +2134,22 @@ mod history_tests {
 
         assert!(trim.elided > 0, "nothing was elided");
         assert_eq!(
-            trim.elided_reads.len(),
+            trim.elided_tool_calls.len(),
             trim.elided,
-            "every elided read should report its path"
+            "every elided result should report its call id"
         );
-        assert!(trim.elided_reads.contains(&"src/file0.rs".to_string()));
+        assert!(trim.elided_tool_calls.contains(&"c0".to_string()));
         // The retained newest reads are not forgotten: their content is still
-        // in the conversation, so the ledger should keep answering for them.
-        assert!(!trim.elided_reads.contains(&"src/file39.rs".to_string()));
+        // in the conversation, so nothing about them is reported as elided.
+        assert!(!trim.elided_tool_calls.contains(&"c39".to_string()));
     }
 
-    /// Only `read_file` results feed the ledger, so only they are reported.
+    /// `trim_history` reports every elided call's id, not just `read_file`'s —
+    /// it has no way to tell them apart, and must not need one. A `bash`
+    /// elision costs nothing beyond an id that `ExecutionContext::forget_call`
+    /// will find nothing recorded for.
     #[test]
-    fn eliding_another_tool_reports_no_path() {
+    fn eliding_any_tool_reports_its_call_id() {
         let mut history = vec![message(Role::User, "task")];
         for index in 0..40 {
             let mut running = call(&format!("c{index}"));
@@ -2113,7 +2161,8 @@ mod history_tests {
         let trim = trim_history(&mut history, 32 * 1024);
 
         assert!(trim.elided > 0, "nothing was elided");
-        assert!(trim.elided_reads.is_empty(), "{:?}", trim.elided_reads);
+        assert_eq!(trim.elided_tool_calls.len(), trim.elided);
+        assert!(trim.elided_tool_calls.contains(&"c0".to_string()));
     }
 
     /// The stub names the tool, so the model can judge whether re-running the

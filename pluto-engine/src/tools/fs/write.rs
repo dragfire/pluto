@@ -13,7 +13,7 @@ use crate::tools::fs::{
     atomic_persist, check_expected_digest, mutation_lock, mutation_report, revalidate_target,
     validate_digest,
 };
-use crate::tools::{ExecutionContext, Tool};
+use crate::tools::{ExecutionContext, Tool, ToolOutput};
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -59,7 +59,7 @@ impl Tool for WriteFileTool {
         serde_json::to_value(schemars::schema_for!(WriteFileArgs)).unwrap()
     }
 
-    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<String> {
+    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<ToolOutput> {
         let args: WriteFileArgs = serde_json::from_str(raw_args)?;
         ensure!(
             !matches!(args.mode, WriteMode::Create) || args.expected_sha256.is_none(),
@@ -69,9 +69,11 @@ impl Tool for WriteFileTool {
         let target = ctx.resolve_write_target(&args.absolute_path)?;
         let workspace = ctx.workspace_root.clone();
         let max_file_bytes = ctx.policy().max_file_bytes();
-        tokio::task::spawn_blocking(move || write_file(target, workspace, args, max_file_bytes))
-            .await
-            .context("write_file worker failed")?
+        let output =
+            tokio::task::spawn_blocking(move || write_file(target, workspace, args, max_file_bytes))
+                .await
+                .context("write_file worker failed")??;
+        Ok(output.into())
     }
 }
 

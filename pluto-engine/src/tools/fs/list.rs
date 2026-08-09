@@ -20,7 +20,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::registry::Named;
-use crate::tools::{ExecutionContext, Tool};
+use crate::tools::{ExecutionContext, Tool, ToolOutput};
 
 /// Depth ceiling. Beyond this a listing stops being a listing — it is a
 /// `search_files` query with no pattern, at the price of the whole tree.
@@ -65,7 +65,7 @@ impl Tool for ListDirectoryTool {
         serde_json::to_value(schemars::schema_for!(ListDirectoryArgs)).unwrap()
     }
 
-    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<String> {
+    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<ToolOutput> {
         let args: ListDirectoryArgs = serde_json::from_str(raw_args)?;
         let depth = args.max_depth.unwrap_or(1);
         ensure!(depth > 0, "max_depth must be at least 1");
@@ -75,9 +75,11 @@ impl Tool for ListDirectoryTool {
             None => ctx.workspace_root.clone(),
         };
         let output_limit = ctx.policy().max_output_bytes();
-        tokio::task::spawn_blocking(move || list_directory(root, args, depth, output_limit))
-            .await
-            .context("list_directory worker failed")?
+        let output =
+            tokio::task::spawn_blocking(move || list_directory(root, args, depth, output_limit))
+                .await
+                .context("list_directory worker failed")??;
+        Ok(output.into())
     }
 }
 

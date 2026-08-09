@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::process::Stdio;
 
 use crate::registry::Named;
-use crate::tools::{ExecutionContext, Tool};
+use crate::tools::{ExecutionContext, Tool, ToolOutput};
 
 #[derive(Deserialize, JsonSchema)]
 struct BashArgs {
@@ -41,7 +41,7 @@ impl Tool for BashTool {
         serde_json::to_value(&schema).unwrap()
     }
 
-    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<String> {
+    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<ToolOutput> {
         let args: BashArgs = serde_json::from_str(raw_args)?;
 
         // Layer 1: Command Blacklist
@@ -132,7 +132,7 @@ impl Tool for BashTool {
             status, stdout_report, stderr_report
         );
         if status.success() {
-            Ok(report)
+            Ok(report.into())
         } else {
             Err(anyhow!(report))
         }
@@ -389,7 +389,8 @@ mod tests {
                 &context,
             )
             .await
-            .unwrap();
+            .unwrap()
+            .content;
         assert!(output.contains("visible:"));
         assert!(!output.contains("secret"));
         unsafe {
@@ -419,7 +420,8 @@ mod tests {
                 &context,
             )
             .await
-            .unwrap();
+            .unwrap()
+            .content;
         assert!(output.contains("OMITTED"));
         // Report overhead (labels, truncation marker) stays small and
         // roughly proportional to max_output_bytes, not to the 20 MB emitted.

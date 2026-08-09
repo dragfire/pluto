@@ -27,11 +27,44 @@ pub enum ToolError {
     Execution(#[from] anyhow::Error),
 }
 
+/// A re-fetchable artifact a tool's result reflects.
+///
+/// Only `read_file` populates this today: the on-disk path a whole-file read
+/// returned. It exists so a later trim of the conversation can tell the
+/// session read ledger to forget the path *without re-parsing the call's JSON
+/// arguments* — the agent runtime has no business knowing what shape any
+/// tool's arguments take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolResultMetadata {
+    pub artifact_path: String,
+}
+
+/// A tool's result: the text a provider sees, plus whatever re-fetchable
+/// identity the tool that produced it chose to attach.
+///
+/// Most tools never set `metadata` — `bash`, `search_files`, and
+/// `list_directory` return output nothing else can re-derive by path, so
+/// there is nothing to record.
+#[derive(Clone, Debug, Default)]
+pub struct ToolOutput {
+    pub content: String,
+    pub metadata: Option<ToolResultMetadata>,
+}
+
+impl From<String> for ToolOutput {
+    fn from(content: String) -> Self {
+        Self {
+            content,
+            metadata: None,
+        }
+    }
+}
+
 #[async_trait]
 pub trait Tool: Named + Send + Sync {
     fn description(&self) -> &'static str;
     fn schema(&self) -> serde_json::Value;
-    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<String>;
+    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<ToolOutput>;
 }
 
 pub type ToolRegistry = Registry<dyn Tool>;
@@ -58,14 +91,14 @@ impl ToolRegistry {
             .collect()
     }
 
-    /// Executes a single tool call, returning the tool's output string on
-    /// success or a `ToolError` on failure (unknown tool or tool execution
-    /// error). The caller (spawn_tool_task) maps `Err` to `AgentInput::ToolFailed`.
+    /// Executes a single tool call, returning the tool's output on success or
+    /// a `ToolError` on failure (unknown tool or tool execution error). The
+    /// caller (spawn_tool_task) maps `Err` to `AgentInput::ToolFailed`.
     pub async fn execute_call(
         &self,
         call: &ToolCall,
         ctx: &ExecutionContext,
-    ) -> std::result::Result<String, ToolError> {
+    ) -> std::result::Result<ToolOutput, ToolError> {
         match self.get(&call.name) {
             Some(tool) => tool.execute(&call.args, ctx).await.map_err(ToolError::from),
             None => Err(ToolError::UnknownTool(call.name.clone())),

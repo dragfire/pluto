@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::registry::Named;
-use crate::tools::{ExecutionContext, Tool};
+use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
 
 #[derive(Deserialize, JsonSchema)]
 struct ReadFileArgs {
@@ -72,7 +72,7 @@ impl Tool for ReadFileTool {
         serde_json::to_value(schemars::schema_for!(ReadFileArgs)).unwrap()
     }
 
-    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<String> {
+    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<ToolOutput> {
         let args: ReadFileArgs = serde_json::from_str(raw_args)?;
         if let Some(start) = args.start_line {
             ensure!(start > 0, "start_line must be a positive one-based integer");
@@ -97,8 +97,15 @@ impl Tool for ReadFileTool {
         // Only a complete, unranged read identifies the file well enough to
         // answer a later one. A window says nothing about the rest.
         let Some(identity) = outcome.whole_file else {
-            return Ok(outcome.rendered);
+            return Ok(outcome.rendered.into());
         };
+        // Both branches below are whole-file reads that touch the ledger, so
+        // both attach the artifact: a later trim that elides either result
+        // must be able to tell the ledger to forget this path, or the ledger
+        // keeps answering for a stub the model can no longer see.
+        let metadata = Some(ToolResultMetadata {
+            artifact_path: path.display().to_string(),
+        });
         if !forced
             && let Some(previous) = ctx.previous_read(&path)
             && previous.digest == identity.digest
@@ -106,18 +113,24 @@ impl Tool for ReadFileTool {
             // The bytes are already in the conversation. Resending them is how
             // half of a session's read volume came to be re-reads of files it
             // had been shown and lost to a trim.
-            return Ok(format!(
-                "{} is unchanged since this session last read it \
-                 (sha256 {}, {} lines), so its content is omitted — the earlier read still \
-                 stands. Pass force: true to read it again, or use start_line/end_line to \
-                 look at a specific region.",
-                path.display(),
-                &identity.digest[..12],
-                identity.lines,
-            ));
+            return Ok(ToolOutput {
+                content: format!(
+                    "{} is unchanged since this session last read it \
+                     (sha256 {}, {} lines), so its content is omitted — the earlier read still \
+                     stands. Pass force: true to read it again, or use start_line/end_line to \
+                     look at a specific region.",
+                    path.display(),
+                    &identity.digest[..12],
+                    identity.lines,
+                ),
+                metadata,
+            });
         }
         ctx.note_read(&path, identity.digest, identity.lines);
-        Ok(outcome.rendered)
+        Ok(ToolOutput {
+            content: outcome.rendered,
+            metadata,
+        })
     }
 }
 

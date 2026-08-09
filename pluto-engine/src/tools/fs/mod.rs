@@ -186,7 +186,9 @@ pub(crate) mod tests {
         args: serde_json::Value,
         ctx: &ExecutionContext,
     ) -> Result<String> {
-        tool.execute(&args.to_string(), ctx).await
+        tool.execute(&args.to_string(), ctx)
+            .await
+            .map(|output| output.content)
     }
 
     #[tokio::test]

@@ -20,7 +20,7 @@ use pluto_engine::agent::{
 use pluto_engine::providers::{LlmProvider, StreamEvent, TokenUsage, ToolCall, ToolCallId};
 use pluto_engine::registry::Named;
 use pluto_engine::store::{HistoryStore, Message};
-use pluto_engine::tools::{ExecutionContext, Tool, ToolRegistry};
+use pluto_engine::tools::{ExecutionContext, Tool, ToolOutput, ToolRegistry};
 
 // ---------------------------------------------------------------------------
 // Mock Provider
@@ -122,12 +122,13 @@ impl Tool for MockTool {
         serde_json::json!({"type": "object", "properties": {}})
     }
 
-    async fn execute(&self, _raw_args: &str, _ctx: &ExecutionContext) -> Result<String> {
+    async fn execute(&self, _raw_args: &str, _ctx: &ExecutionContext) -> Result<ToolOutput> {
         self.result
             .lock()
             .unwrap()
             .take()
             .expect("mock tool execute called twice")
+            .map(Into::into)
     }
 }
 
@@ -672,9 +673,9 @@ mod run_loop_integration {
             serde_json::json!({"type": "object"})
         }
 
-        async fn execute(&self, _raw_args: &str, _ctx: &ExecutionContext) -> Result<String> {
+        async fn execute(&self, _raw_args: &str, _ctx: &ExecutionContext) -> Result<ToolOutput> {
             tokio::time::sleep(self.delay).await;
-            Ok(self.name.to_string())
+            Ok(self.name.to_string().into())
         }
     }
 

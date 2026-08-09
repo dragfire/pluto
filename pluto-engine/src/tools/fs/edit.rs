@@ -13,7 +13,7 @@ use crate::tools::fs::{
     atomic_persist, check_expected_digest, mutation_lock, mutation_report, revalidate_target,
     validate_digest,
 };
-use crate::tools::{ExecutionContext, Tool};
+use crate::tools::{ExecutionContext, Tool, ToolOutput};
 
 pub struct EditFileTool;
 
@@ -43,7 +43,7 @@ impl Tool for EditFileTool {
         serde_json::to_value(schemars::schema_for!(EditFileArgs)).unwrap()
     }
 
-    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<String> {
+    async fn execute(&self, raw_args: &str, ctx: &ExecutionContext) -> Result<ToolOutput> {
         let args: EditFileArgs = serde_json::from_str(raw_args)?;
         ensure!(!args.old_text.is_empty(), "old_text must not be empty");
         ensure!(
@@ -54,9 +54,11 @@ impl Tool for EditFileTool {
         let target = ctx.resolve_existing(&args.absolute_path)?;
         let workspace = ctx.workspace_root.clone();
         let max_file_bytes = ctx.policy().max_file_bytes();
-        tokio::task::spawn_blocking(move || edit_file(target, workspace, args, max_file_bytes))
-            .await
-            .context("edit_file worker failed")?
+        let output =
+            tokio::task::spawn_blocking(move || edit_file(target, workspace, args, max_file_bytes))
+                .await
+                .context("edit_file worker failed")??;
+        Ok(output.into())
     }
 }
 
