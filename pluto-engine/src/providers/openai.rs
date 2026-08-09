@@ -180,6 +180,7 @@ impl SseStreamParser for OpenAiParser {
 /// without a live endpoint. This is the shape a provider rejects the whole
 /// request over, and the reasoning replay it does was learned exactly that way.
 fn encode_messages(history: &[Message]) -> Vec<serde_json::Value> {
+    let thinking_session = history.iter().any(|msg| msg.reasoning.is_some());
     history
         .iter()
         .map(|msg| {
@@ -197,9 +198,23 @@ fn encode_messages(history: &[Message]) -> Vec<serde_json::Value> {
             // thinking mode is sent its own reasoning back with the turn it
             // belongs to — DeepSeek rejects the whole request without it, and
             // an endpoint that does not know the field ignores it.
+            //
+            // Once any turn in the history carries reasoning the session is
+            // established as thinking-mode, and DeepSeek then demands the key on
+            // *every* assistant message. It emits no reasoning on some
+            // tool-call-only turns, so those are sent back as `""` rather than
+            // omitted: one bare assistant row anywhere in the replayed window
+            // 400s the session for good ("the `reasoning_content` in the
+            // thinking mode must be passed back to the API"), fine for a while
+            // and then never again. A history with no reasoning anywhere still
+            // sends no key at all — an empty string is itself a claim about a
+            // thinking turn, and a provider that never thinks must never see it.
             if let Some(reasoning) = &msg.reasoning {
                 json["reasoning"] = serde_json::json!(reasoning);
                 json["reasoning_content"] = serde_json::json!(reasoning);
+            } else if thinking_session && matches!(msg.role, Role::Assistant) {
+                json["reasoning"] = serde_json::json!("");
+                json["reasoning_content"] = serde_json::json!("");
             }
             if !msg.tool_calls.is_empty() {
                 json["tool_calls"] = serde_json::Value::Array(
@@ -349,6 +364,41 @@ mod tests {
         // itself a claim about a thinking turn.
         assert!(encoded[0].get("reasoning").is_none());
         assert!(encoded[0].get("reasoning_content").is_none());
+    }
+
+    /// A thinking model does not think on every turn — 9 of 51 assistant rows
+    /// in the session that first hit this were tool-call-only with no reasoning.
+    /// DeepSeek still wants the key on them, and one bare row anywhere in the
+    /// window 400s every later request in the session.
+    #[test]
+    fn an_established_thinking_session_sends_empty_reasoning_on_the_turns_without_any() {
+        let encoded = encode_messages(&[
+            message(Role::User, "find it", None),
+            message(Role::Assistant, "thinking about it", Some("weighing it")),
+            message(Role::Assistant, "", None),
+        ]);
+        assert_eq!(encoded[2]["reasoning"], "");
+        assert_eq!(encoded[2]["reasoning_content"], "");
+        // Only the assistant speaks reasoning. The user's own turn carrying the
+        // field would assert the person had thought in the model's sense.
+        assert!(encoded[0].get("reasoning").is_none());
+        assert!(encoded[0].get("reasoning_content").is_none());
+    }
+
+    /// The fallback is self-limiting: a provider that never returns reasoning
+    /// never sees the field, so OpenAI, local servers, and non-thinking models
+    /// are not handed a claim that the turn was a thinking one.
+    #[test]
+    fn a_session_that_never_produced_reasoning_sends_no_reasoning_key_at_all() {
+        let encoded = encode_messages(&[
+            message(Role::Assistant, "found it", None),
+            message(Role::User, "again", None),
+            message(Role::Assistant, "found it again", None),
+        ]);
+        for msg in &encoded {
+            assert!(msg.get("reasoning").is_none());
+            assert!(msg.get("reasoning_content").is_none());
+        }
     }
 
     /// Providers are configured by their completions endpoint; the catalog is
