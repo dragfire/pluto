@@ -2295,3 +2295,10 @@ mod history_tests {
         assert!(message_bytes(&heavy) > 1000);
     }
 }
+
+/// Offline before/after measurement of the trim and the read ledger, replayed
+/// against a real session database. Test-only: it exists to check the claims
+/// this module makes, not to run in production.
+#[cfg(test)]
+#[path = "agent_replay.rs"]
+mod replay;
