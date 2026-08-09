@@ -1000,18 +1000,30 @@ impl<H: HistoryStore> AgentRunner<H> {
                     .with_context(|| format!("unknown provider: {}", this.spec().provider_id()))?;
                 let mut history = this.history_store.load_history(&session_id).await?;
                 let budget = this.spec().max_history_bytes();
-                let dropped = trim_history(&mut history, budget);
-                if dropped > this.trim_reported.swap(dropped, Ordering::Relaxed) {
+                let trim = trim_history(&mut history, budget);
+                if trim.touched() > this.trim_reported.swap(trim.touched(), Ordering::Relaxed) {
                     // Silent trimming is what made a runaway session look like a
                     // model problem: the agent kept re-reading files it had
                     // already read, because the evidence had been dropped out
                     // from under it and nothing said so.
-                    this.event_tx
-                        .send(AgentEvent::Notice(format!(
-                            "dropped {dropped} earlier messages to fit the {} KB request budget",
-                            budget / 1024
-                        )))
-                        .await?;
+                    //
+                    // Elided and dropped are reported separately because the
+                    // remedies differ: an elided result can be re-fetched, a
+                    // dropped message cannot.
+                    let budget_kb = budget / 1024;
+                    let notice = match (trim.elided, trim.dropped) {
+                        (elided, 0) => format!(
+                            "elided {elided} earlier tool results to fit the {budget_kb} KB request budget"
+                        ),
+                        (0, dropped) => format!(
+                            "dropped {dropped} earlier messages to fit the {budget_kb} KB request budget"
+                        ),
+                        (elided, dropped) => format!(
+                            "elided {elided} earlier tool results and dropped {dropped} messages \
+                             to fit the {budget_kb} KB request budget"
+                        ),
+                    };
+                    this.event_tx.send(AgentEvent::Notice(notice)).await?;
                 }
                 history.insert(
                     0,
@@ -1407,8 +1419,128 @@ fn message_bytes(message: &Message) -> usize {
         + FRAMING
 }
 
-/// Trim `history` to the newest messages fitting `budget`, keeping the exchange
-/// well-formed and the task intact.
+/// What a trim removed, split by how recoverable the loss is.
+///
+/// Kept apart because they mean different things to a user: an elided tool
+/// result can be re-fetched by re-running the call, while a dropped message is
+/// gone from the request for good.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct TrimOutcome {
+    /// Messages removed from the request entirely.
+    dropped: usize,
+    /// Tool results whose content was replaced by a stub.
+    elided: usize,
+}
+
+impl TrimOutcome {
+    /// Messages the trim touched at all — the signal for "has the boundary
+    /// moved since last time", which is what gates the user-facing notice.
+    fn touched(self) -> usize {
+        self.dropped + self.elided
+    }
+}
+
+/// How many of the newest tool results keep their content no matter what.
+///
+/// The working set is almost always recent. Eliding it would re-create at small
+/// scale exactly the re-read loop elision exists to break: the model reaches for
+/// the file it just read, finds a stub, and reads it again.
+const RETAINED_TOOL_RESULTS: usize = 10;
+
+/// What one elision pass achieved. A named pair, because `(usize, usize)` of
+/// bytes and messages is two same-typed fields waiting to be swapped.
+#[derive(Clone, Copy, Debug, Default)]
+struct Elision {
+    /// Bytes removed from the request.
+    reclaimed: usize,
+    /// Tool results replaced by a stub.
+    elided: usize,
+}
+
+/// The share of the budget the retained working set may occupy.
+///
+/// A count alone is not a bound: ten 64 KB reads are 640 KB, which on a small
+/// budget is more than the whole request. Retention that cannot fit the budget
+/// makes elision unable to reach its target, and the drop path then removes the
+/// stubs anyway — losing the reasoning trail *and* the output.
+const RETAINED_TOOL_RESULT_BUDGET_SHARE: usize = 4;
+
+/// Index into `elidable` of the first tool result that keeps its content: the
+/// newest few, bounded by both count and bytes.
+fn retention_cutoff(history: &[Message], elidable: &[usize], budget: usize) -> usize {
+    let ceiling = budget / RETAINED_TOOL_RESULT_BUDGET_SHARE;
+    let mut retained_bytes = 0usize;
+    let mut retained = 0usize;
+    for &index in elidable.iter().rev() {
+        let bytes = message_bytes(&history[index]);
+        if retained == RETAINED_TOOL_RESULTS || retained_bytes + bytes > ceiling {
+            break;
+        }
+        retained_bytes += bytes;
+        retained += 1;
+    }
+    elidable.len() - retained
+}
+
+/// Replace the oldest tool results with a stub naming what produced them, and
+/// report how many bytes that reclaimed.
+///
+/// Tool results are 98.7% of conversation bytes in practice (measured across a
+/// 5.8 MB session database) and are the one part of a conversation that is
+/// re-derivable: the file is still on disk, the command can be re-run. Assistant
+/// reasoning is the irreplaceable part and is 1.2% of the bytes. Eliding the
+/// former to preserve the latter is the whole trade.
+///
+/// The stub names the tool because the call it answers may itself be far above
+/// the model's attention; "a `read_file` result was here" is what lets the model
+/// decide whether it needs to re-run it, rather than re-running blindly.
+fn elide_oldest_tool_results(history: &mut [Message], target: usize, budget: usize) -> Elision {
+    // Owned, because the stubs are written back into the same slice these names
+    // were read from.
+    let names: HashMap<String, String> = history
+        .iter()
+        .flat_map(|message| message.tool_calls.iter())
+        .map(|call| (call.id.as_str().to_string(), call.name.clone()))
+        .collect();
+
+    let elidable = history
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role == Role::Tool)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let cutoff = retention_cutoff(history, &elidable, budget);
+
+    let mut reclaimed = 0usize;
+    let mut elided = 0usize;
+    for &index in &elidable[..cutoff] {
+        if reclaimed >= target {
+            break;
+        }
+        let before = message_bytes(&history[index]);
+        let tool = history[index]
+            .tool_call_id
+            .as_deref()
+            .and_then(|id| names.get(id))
+            .map_or("a tool", String::as_str);
+        let stub = format!(
+            "[{before} bytes of {tool} output elided to fit the request budget. \
+             Re-run the call if you still need it.]"
+        );
+        // A stub longer than what it replaces would grow the request. Rare, but
+        // a one-byte tool result is not a reason to make the history bigger.
+        if stub.len() >= history[index].content.len() {
+            continue;
+        }
+        history[index].content = stub;
+        reclaimed += before - message_bytes(&history[index]);
+        elided += 1;
+    }
+    Elision { reclaimed, elided }
+}
+
+/// Trim `history` to fit `budget`, keeping the exchange well-formed and the task
+/// intact.
 ///
 /// History was previously sent whole and unbounded, so a long exploration grew
 /// the request until it exceeded the model's real window. What a provider drops
@@ -1416,6 +1548,16 @@ fn message_bytes(message: &Message) -> usize {
 /// leaving a model surrounded by tool output with no idea what it was asked
 /// for. One local run confabulated an entirely different task from the source
 /// still in view.
+///
+/// Reclaims space in two stages, cheapest first:
+///
+/// 1. Elide the oldest tool results in place ([`elide_oldest_tool_results`]).
+///    This keeps every message, so the assistant's reasoning and the shape of
+///    the conversation survive — the agent still knows it read a file and what
+///    it concluded, which is the difference between resuming work and starting
+///    it again.
+/// 2. Only if eliding every eligible result still leaves the request over
+///    budget, drop whole messages from the front as before.
 ///
 /// Dropping, not summarising: a summary costs a model call on every request and
 /// can invent detail, and this must be cheap and predictable.
@@ -1437,12 +1579,12 @@ fn message_bytes(message: &Message) -> usize {
 ///   start rewinds onto the assistant that issued the call rather than dropping
 ///   the result.
 ///
-/// Returns how many messages were actually dropped, so the caller can tell the
-/// user their conversation is being cut rather than letting it happen silently.
-fn trim_history(history: &mut Vec<Message>, budget: usize) -> usize {
+/// Reports what it removed, so the caller can tell the user their conversation
+/// is being cut rather than letting it happen silently.
+fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOutcome {
     let total: usize = history.iter().map(message_bytes).sum();
     if total <= budget || history.is_empty() {
-        return 0;
+        return TrimOutcome::default();
     }
 
     // How many bytes of the *oldest* end to drop, rounded up to a whole chunk.
@@ -1458,10 +1600,30 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) -> usize {
     // With chunked drops the boundary holds until another chunk's worth of
     // conversation has accumulated, so the prefix is stable across the calls in
     // between and only misses once per trim.
+    //
+    // The divisor stays at 2. Shrinking it to reclaim space more gently is
+    // tempting and wrong: at `budget / 8` the target advances after three
+    // ordinary appends, which is exactly the per-call prefix change this
+    // chunking exists to prevent — `the_window_start_holds_still_while_messages_are_appended`
+    // fails on it. Elision, not a finer chunk, is what makes the reclaim gentle.
     let chunk = (budget / 2).max(1);
     let target = (total - budget).div_ceil(chunk) * chunk;
 
-    let mut dropped_bytes = 0usize;
+    // Stage 1: reclaim from re-derivable tool output, keeping every message.
+    let Elision { reclaimed, elided } = elide_oldest_tool_results(history, target, budget);
+    if reclaimed >= target {
+        tracing::debug!(
+            elided,
+            reclaimed,
+            budget,
+            "elided old tool results to fit the request budget"
+        );
+        return TrimOutcome { dropped: 0, elided };
+    }
+
+    // Stage 2: eliding everything eligible was not enough — a conversation of
+    // reasoning and prompts alone can still overflow. Drop from the front.
+    let mut dropped_bytes = reclaimed;
     let mut start = 0usize;
     while start < history.len() && dropped_bytes < target {
         dropped_bytes += message_bytes(&history[start]);
@@ -1474,7 +1636,7 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) -> usize {
         start -= 1;
     }
     if start == 0 {
-        return 0;
+        return TrimOutcome { dropped: 0, elided };
     }
 
     let pinned = pinned_prompts(history, start);
@@ -1487,11 +1649,12 @@ fn trim_history(history: &mut Vec<Message>, budget: usize) -> usize {
     }
     tracing::debug!(
         dropped,
+        elided,
         remaining = history.len(),
         budget,
         "trimmed conversation history to fit the request budget"
     );
-    dropped
+    TrimOutcome { dropped, elided }
 }
 
 /// The user messages before `start` that must survive the drop: the session's
@@ -1599,6 +1762,7 @@ mod system_message_tests {
 mod history_tests {
     use super::{
         BYTES_PER_TOKEN, DEFAULT_MAX_HISTORY_BYTES, MAX_DERIVED_HISTORY_BYTES,
+        RETAINED_TOOL_RESULT_BUDGET_SHARE, RETAINED_TOOL_RESULTS, TrimOutcome,
         history_budget_bytes, history_budget_tokens, message_bytes, trim_history,
     };
     use crate::providers::{ToolCall, ToolCallId};
@@ -1656,13 +1820,19 @@ mod history_tests {
             history.push(call(&format!("c{index}")));
             history.push(result(&format!("c{index}"), &"x".repeat(4096)));
         }
-        trim_history(&mut history, 32 * 1024);
+        let trim = trim_history(&mut history, 32 * 1024);
 
         assert_eq!(history[0].role, Role::User);
         assert_eq!(history[0].content, "add an outline tool");
-        assert!(history.len() < 81, "history was actually trimmed");
+        assert!(trim.touched() > 0, "history was actually trimmed");
+        let total: usize = history.iter().map(message_bytes).sum();
+        assert!(total <= 32 * 1024, "still over budget: {total}");
         // The newest exchange is kept, so the model sees what it just did.
         assert_eq!(history.last().unwrap().role, Role::Tool);
+        assert!(
+            history.last().unwrap().content.starts_with("xxxx"),
+            "the newest result was elided"
+        );
     }
 
     /// A window starting on a tool result orphans it: its `tool_call_id` names
@@ -1749,11 +1919,169 @@ mod history_tests {
             history.push(call(&format!("c{index}")));
             history.push(result(&format!("c{index}"), &"x".repeat(4096)));
         }
-        let dropped = trim_history(&mut history, 32 * 1024);
+        let trim = trim_history(&mut history, 32 * 1024);
 
-        assert!(dropped > 0, "history was actually trimmed");
+        assert!(trim.touched() > 0, "history was actually trimmed");
+        // Elision reclaims this without dropping anything, so both prompts
+        // survive where they were rather than by being re-pinned to the front.
+        // The stage-2 pinning that produced the original regression is covered
+        // by `the_opening_task_is_pinned_when_messages_must_be_dropped`.
+        let prompts: Vec<&str> = history
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(prompts, ["add a /clear built-in command", "hey"]);
+    }
+
+    /// The same regression against the drop path. A history of assistant
+    /// reasoning has no tool results to elide, so stage 2 runs and the pinning
+    /// logic is what has to keep the brief alive.
+    #[test]
+    fn the_opening_task_is_pinned_when_messages_must_be_dropped() {
+        let mut history = vec![message(Role::User, "add a /clear built-in command")];
+        for index in 0..40 {
+            history.push(message(
+                Role::Assistant,
+                &format!("step {index}: {}", "x".repeat(2048)),
+            ));
+        }
+        history.push(message(Role::User, "hey"));
+        for index in 40..80 {
+            history.push(message(
+                Role::Assistant,
+                &format!("step {index}: {}", "x".repeat(2048)),
+            ));
+        }
+        let trim = trim_history(&mut history, 32 * 1024);
+
+        assert!(trim.dropped > 0, "the drop path did not run");
+        assert_eq!(trim.elided, 0, "there was nothing elidable");
         assert_eq!(history[0].content, "add a /clear built-in command");
         assert_eq!(history[1].content, "hey");
+    }
+
+    /// The measurement this stage exists for: tool results were 98.7% of the
+    /// bytes across a real 5.8 MB session database, and 50% of the bytes
+    /// `read_file` ever returned re-read a path already read in that session,
+    /// because the trim had dropped the evidence. Eliding the output keeps the
+    /// reasoning — the agent still knows it read the file.
+    #[test]
+    fn eliding_tool_output_keeps_every_message_and_the_reasoning() {
+        let mut history = vec![message(Role::User, "add an outline tool")];
+        for index in 0..40 {
+            let mut thinking = message(Role::Assistant, "");
+            thinking.reasoning = Some(format!("I should look at file {index}"));
+            history.push(thinking);
+            history.push(call(&format!("c{index}")));
+            history.push(result(&format!("c{index}"), &"x".repeat(4096)));
+        }
+        let before = history.len();
+        let trim = trim_history(&mut history, 32 * 1024);
+
+        assert!(trim.elided > 0, "nothing was elided");
+        assert_eq!(trim.dropped, 0, "elision alone should have sufficed");
+        assert_eq!(history.len(), before, "no message was removed");
+        assert_eq!(
+            history[0].content, "add an outline tool",
+            "the task is still first"
+        );
+        let reasoning = history
+            .iter()
+            .filter(|message| message.reasoning.is_some())
+            .count();
+        assert_eq!(reasoning, 40, "every reasoning trace survived");
+        let total: usize = history.iter().map(message_bytes).sum();
+        assert!(total <= 32 * 1024, "still over budget: {total}");
+    }
+
+    /// The stub names the tool, so the model can judge whether re-running the
+    /// call is worth a round-trip instead of re-running it blindly.
+    #[test]
+    fn an_elided_result_says_what_produced_it() {
+        let mut history = vec![message(Role::User, "task")];
+        for index in 0..40 {
+            history.push(call(&format!("c{index}")));
+            history.push(result(&format!("c{index}"), &"x".repeat(4096)));
+        }
+        trim_history(&mut history, 32 * 1024);
+
+        let stub = history
+            .iter()
+            .find(|message| message.role == Role::Tool && message.content.starts_with('['))
+            .expect("a result was elided");
+        assert!(stub.content.contains("read_file"), "stub: {}", stub.content);
+        assert!(stub.content.contains("elided"), "stub: {}", stub.content);
+        // The id must survive, or the result orphans the call that issued it.
+        assert!(stub.tool_call_id.is_some());
+    }
+
+    /// The newest results are the working set. Eliding them would send the
+    /// model straight back to re-reading what it just read — the loop this is
+    /// meant to break.
+    #[test]
+    fn the_newest_tool_results_keep_their_content() {
+        // A budget roomy enough that the count, not the byte ceiling, is what
+        // bounds retention.
+        let budget = 256 * 1024;
+        let mut history = vec![message(Role::User, "task")];
+        for index in 0..100 {
+            history.push(call(&format!("c{index}")));
+            history.push(result(&format!("c{index}"), &"x".repeat(4096)));
+        }
+        trim_history(&mut history, budget);
+
+        let intact = history
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .rev()
+            .take(RETAINED_TOOL_RESULTS)
+            .filter(|message| message.content.starts_with("xxxx"))
+            .count();
+        assert_eq!(intact, RETAINED_TOOL_RESULTS);
+    }
+
+    /// The byte ceiling, not the count. Ten 64 KB reads would be 640 KB of
+    /// "working set" — more than the entire request on a small budget, which
+    /// would leave elision unable to reach its target and hand the job back to
+    /// the drop path.
+    #[test]
+    fn retention_never_exceeds_its_share_of_the_budget() {
+        let budget = 64 * 1024;
+        let mut history = vec![message(Role::User, "task")];
+        for index in 0..30 {
+            history.push(call(&format!("c{index}")));
+            history.push(result(&format!("c{index}"), &"x".repeat(64 * 1024)));
+        }
+        let trim = trim_history(&mut history, budget);
+
+        assert_eq!(trim.dropped, 0, "elision should have sufficed");
+        let retained: usize = history
+            .iter()
+            .filter(|message| message.role == Role::Tool && message.content.starts_with("xxxx"))
+            .map(message_bytes)
+            .sum();
+        assert!(
+            retained <= budget / RETAINED_TOOL_RESULT_BUDGET_SHARE,
+            "retained {retained} bytes of a {budget} byte budget"
+        );
+    }
+
+    /// Elision must not make the request bigger. A tool result shorter than the
+    /// stub that would replace it is left alone.
+    #[test]
+    fn a_tiny_result_is_not_replaced_by_a_longer_stub() {
+        let mut history = vec![message(Role::User, "task")];
+        for index in 0..40 {
+            history.push(call(&format!("c{index}")));
+            history.push(result(&format!("c{index}"), "ok"));
+            history.push(message(Role::Assistant, &"y".repeat(4096)));
+        }
+        trim_history(&mut history, 8 * 1024);
+
+        for message in history.iter().filter(|m| m.role == Role::Tool) {
+            assert_eq!(message.content, "ok", "a 2-byte result was rewritten");
+        }
     }
 
     /// Both pins are the same message when the session has had exactly one
@@ -1799,18 +2127,24 @@ mod history_tests {
     fn the_dropped_count_excludes_pinned_prompts() {
         let mut history = vec![message(Role::User, "task")];
         for index in 0..40 {
-            history.push(call(&format!("c{index}")));
-            history.push(result(&format!("c{index}"), &"x".repeat(4096)));
+            history.push(message(
+                Role::Assistant,
+                &format!("step {index}: {}", "x".repeat(2048)),
+            ));
         }
         let before = history.len();
-        let dropped = trim_history(&mut history, 32 * 1024);
-        assert_eq!(dropped, before - history.len());
+        let trim = trim_history(&mut history, 32 * 1024);
+        assert!(trim.dropped > 0, "the drop path did not run");
+        assert_eq!(trim.dropped, before - history.len());
     }
 
     #[test]
     fn a_history_within_budget_drops_nothing() {
         let mut history = vec![message(Role::User, "task")];
-        assert_eq!(trim_history(&mut history, DEFAULT_MAX_HISTORY_BYTES), 0);
+        assert_eq!(
+            trim_history(&mut history, DEFAULT_MAX_HISTORY_BYTES),
+            TrimOutcome::default()
+        );
     }
 
     #[test]
