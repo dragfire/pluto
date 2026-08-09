@@ -53,9 +53,15 @@ To confidently announce Pluto on Reddit/HN without getting ridiculed for glaring
 
 ### 3. TUI & CLI Polish
 
-Ratatui migration follows a layered architecture — each sprint ships independently and unlocks the next layer via `pluto.toml` feature flags.
+The TUI shipped on a **custom reducer/frame/renderer stack over `crossterm`**, not on `ratatui` —
+`ratatui` is not a dependency of any crate here. The layered framing below survives because the
+remaining sprints describe *features*, which are renderer-independent; the "Ratatui migration"
+label did not survive contact with the implementation. See `pluto-cli/src/ui/ARCHITECTURE.md`.
 
-- [ ] **Sprint 1 — Core (Layer 0)**: Replace `rustyline` REPL with a `ratatui` event loop. `crossterm` for input. `tokio::select!` multiplexes keypresses and `AgentEvent` channel. Same UX as today but fully rendered. Includes graceful `Ctrl+C` shutdown.
+- [x] **Sprint 1 — Core (Layer 0)**: Shipped, differently. `crossterm` for input, `tokio::select!`
+      multiplexing keypresses against the `AgentEvent` channel, fully rendered output, and
+      `Ctrl+C` cancellation (`ui/state.rs`). Rendering is Pluto's own `Frame`/`RenderLine`
+      pipeline rather than `ratatui` widgets.
 - [ ] **Sprint 2 — Sidebar (Layer 1)**: Add optional sidebar panel (`sidebar = true` in `pluto.toml`) with live tool tracker + token usage bars. Corresponds to Design B.
 - [ ] **Sprint 3 — Conversation Style (Layer 2)**: Alternative message renderer with role labels and message blocks (`style = "conversation"`). Corresponds to Design C.
 - [ ] **Sprint 4 — Multi-Tab Worktree (Layer 3)**: Tab bar + `TabSession` + `WorktreeManager`. Gated behind `tabs = true`. Requires `WorktreeManager` to land first. Corresponds to Design D.
@@ -69,6 +75,8 @@ Ratatui migration follows a layered architecture — each sprint ships independe
 ## Future Ideas
 
 - [ ] `RepoMapTool` — make repo map an on-demand tool instead of static system prompt.
-- [ ] `pluto-cli` polish — `.pluto_history` file, graceful Ctrl+C, error recovery.
+- [ ] `pluto-cli` polish — `.pluto_history` file, error recovery. (Graceful `Ctrl+C` is done; the
+      cancellation path is being upgraded from "UI clears busy immediately" to an acknowledged
+      `Busy -> Cancelling -> Idle` protocol — see `docs/plans/ARCHITECTURE_CODE_QUALITY_REVIEW.md`.)
 - [ ] Web UI frontend consuming the `pluto-server` SSE stream.
 - [ ] **DAG YAML Orchestration**: Elevate the engine to parse a `pipeline.yaml` DAG graph, deterministically routing execution between specialized agents across a shared `SqliteStore` blackboard (a Rust-native declarative alternative to LangGraph).
