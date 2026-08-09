@@ -278,15 +278,19 @@ pub async fn build_registry(
         )));
     }
 
-    // `google` is accepted by config parsing (`ProvidersConfig::google`) so a
-    // config file with a stray `[providers.google]` section gets a clear,
-    // actionable error here rather than a silently ignored section or, worse,
-    // a registered provider whose `stream` panics on first use. There is no
-    // working `GoogleProvider` to construct — fail loudly instead.
+    // `google` parses (`ProvidersConfig::google`) but there is no working
+    // `GoogleProvider` to construct, so the section is skipped rather than
+    // registered — registering it is what made the first use panic.
+    //
+    // A warning, not a `bail!`: an unreferenced `[providers.google]` section is
+    // dead configuration, and refusing to start over it breaks sessions that
+    // never asked for google. The case that *is* fatal — a catalog entry whose
+    // `provider = "google"`, i.e. someone actually trying to use it — is
+    // rejected in `register_catalog` above, at the point of use.
     if config.google.is_some() {
-        anyhow::bail!(
+        tracing::warn!(
             "[providers.google] is configured but the google provider is not implemented; \
-             remove [providers.google] from your config"
+             the section is ignored. Remove it from your config to silence this."
         );
     }
 
@@ -427,12 +431,17 @@ mod catalog_tests {
 
     /// Regression for the defect this module exists to prevent: `google` was
     /// accepted by `[providers.google]`, registered as a usable provider, and
-    /// its `stream` was `unimplemented!()` — selecting it panicked the
-    /// process on the first message, not at startup. `build_registry` must
-    /// now fail fast, before a session ever starts, with an error that names
-    /// the offending section.
+    /// its `stream` was `unimplemented!()` — selecting it panicked the process
+    /// on the first message.
+    ///
+    /// The section must not produce a registered provider. It must also not
+    /// stop the registry building: a stale, unreferenced `[providers.google]`
+    /// is dead configuration, and a real config in the wild had one while
+    /// using an entirely different default model. Refusing to start over it
+    /// would break sessions that never asked for google — the fatal case is a
+    /// catalog entry naming it, covered below.
     #[tokio::test]
-    async fn configuring_google_fails_registry_build_with_a_clear_error_instead_of_registering() {
+    async fn a_stray_google_section_is_ignored_rather_than_registered_or_fatal() {
         let config = ProvidersConfig {
             google: Some(GoogleConfig {
                 model: "gemini-2.0-flash".to_string(),
@@ -440,12 +449,13 @@ mod catalog_tests {
             ..Default::default()
         };
 
-        let error = match build_registry(&config, &BTreeMap::new()).await {
-            Ok(_) => panic!("expected build_registry to reject [providers.google]"),
-            Err(err) => err.to_string(),
-        };
-        assert!(error.contains("google"), "{error}");
-        assert!(error.contains("not implemented"), "{error}");
+        let registry = build_registry(&config, &BTreeMap::new())
+            .await
+            .expect("a stray [providers.google] must not stop the registry building");
+        assert!(
+            registry.get("google").is_none(),
+            "google must not be registered; registering it is what panicked"
+        );
     }
 
     /// A catalog entry naming `provider = "google"` gets the same fail-fast
