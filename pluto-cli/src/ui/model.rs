@@ -1043,6 +1043,28 @@ impl Screen {
         self.cement_session_update(format!("Model changed to {}", self.model));
     }
 
+    /// `/clear`: drop the visible transcript, keeping only the durable session
+    /// header. The session stays anchored — resumed history and later
+    /// `cement_session_update` notes still stack under the same root header —
+    /// and `model` (a `Screen` field, not a cemented block) survives untouched.
+    ///
+    /// The live region is deliberately preserved: an in-flight turn keeps
+    /// streaming, and its output cements onto the freshly cleared transcript
+    /// when it settles. The idle "session preserves itself" invariant only
+    /// concerns durable scrollback, not the active region.
+    ///
+    /// `next_cement_id` is NOT reset. Cement ids index `expanded_items`
+    /// (expansion companions) and feed the renderer's emit-once watermark,
+    /// which compares ids monotonically; recycling a cleared id could re-append
+    /// stale rows. Ids keep increasing instead, which is also why the stale
+    /// `expanded_items` entries are dropped here — their items are gone for
+    /// good.
+    pub(crate) fn clear_transcript(&mut self) {
+        self.cemented
+            .retain(|item| matches!(item.content, LiveContent::SessionHeader { .. }));
+        self.expanded_items.clear();
+    }
+
     fn cement_session_update(&mut self, message: String) {
         if !self
             .cemented
@@ -1277,6 +1299,81 @@ mod tests {
         ));
         assert!(matches!(
             screen.cemented[4].content,
+            LiveContent::SessionUpdate(_)
+        ));
+    }
+
+    #[test]
+    fn clear_transcript_keeps_the_session_header_and_model_only() {
+        let mut screen = Screen::new();
+        screen.set_model("provider/kept".to_string());
+        screen.start_session("session-id", "stable tip");
+        screen
+            .cemented
+            .push(truncated_tool(2, &long_tool_output("first")));
+        screen.cemented.push(CementedItem::new(
+            3,
+            LiveContent::Echo("a whole conversation".to_string()),
+        ));
+        // Make `expand_latest` track an id so the clear's cleanup is observable.
+        assert!(screen.expand_latest(), "tool is truncated enough to expand");
+        assert_eq!(screen.cemented.len(), 4, "header + tool + echo + expansion");
+
+        let id_before = screen.next_cement_id;
+        screen.clear_transcript();
+
+        assert_eq!(screen.cemented.len(), 1, "only the session header survives");
+        assert!(matches!(
+            screen.cemented[0].content,
+            LiveContent::SessionHeader { .. }
+        ));
+        assert_eq!(
+            screen.model, "provider/kept",
+            "model is session state, not transcript"
+        );
+        assert_eq!(
+            screen.next_cement_id, id_before,
+            "cement ids stay monotonic so the emit-once watermark never regresses"
+        );
+        // Expansions reference cleared ids; dropping them keeps future
+        // `expand_latest` walks clean even though ids keep increasing.
+        assert!(
+            !screen.expand_latest(),
+            "no expandable block survives a clear"
+        );
+        assert_eq!(screen.cemented.len(), 1);
+    }
+
+    #[test]
+    fn clear_transcript_without_a_header_drops_everything() {
+        let mut screen = Screen::new();
+        screen.cemented.push(CementedItem::new(
+            1,
+            LiveContent::Echo("no session ever started".to_string()),
+        ));
+        screen.set_model("provider/kept".to_string());
+
+        screen.clear_transcript();
+
+        assert!(screen.cemented.is_empty());
+        assert_eq!(screen.model, "provider/kept");
+    }
+
+    #[test]
+    fn a_cleared_transcript_still_stacks_session_updates() {
+        let mut screen = Screen::new();
+        screen.set_model("provider/kept".to_string());
+        screen.start_session("session-id", "stable tip");
+        screen
+            .cemented
+            .push(CementedItem::new(2, LiveContent::Echo("old".to_string())));
+        screen.clear_transcript();
+
+        // The surviving header keeps `cement_session_update` working, so the
+        // session continues to narrate itself after the clear.
+        screen.cement_session_metadata_update();
+        assert!(matches!(
+            screen.cemented.last().unwrap().content,
             LiveContent::SessionUpdate(_)
         ));
     }
@@ -1624,7 +1721,7 @@ mod tests {
         let registry = crate::ui::command::test_registry();
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 4);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 5);
         assert!(screen.palette_enter_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/theme ");
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 13);

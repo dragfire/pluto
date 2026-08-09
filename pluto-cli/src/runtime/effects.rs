@@ -88,6 +88,16 @@ impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
                 }
                 ExecutionOutcome::Continue
             }
+            UiEffect::ClearTranscript => {
+                // The reducer already reduced `screen` to its session header.
+                // Nothing external to do — but the terminal still holds the old
+                // cement rows, and the ordinary append-only Update path can
+                // never reclaim them (emit-once watermark, scrollback planned
+                // monotonically). Force the reflow/purge path, the only render
+                // that rewrites the screen from the model.
+                self.renderer.request_transcript_clear();
+                ExecutionOutcome::Continue
+            }
             UiEffect::PersistPreferences => {
                 persist_ui_config(screen, self.active_theme);
                 ExecutionOutcome::Continue

@@ -15,6 +15,7 @@ use pluto_engine::config::ModelConfig;
 use crate::theme::ThemeCatalog;
 
 pub const QUIT_COMMAND: &str = "pluto.ui.quit";
+pub const CLEAR_COMMAND: &str = "pluto.ui.clear";
 pub const EXPAND_COMMAND: &str = "pluto.ui.expand";
 pub const LAYOUT_COMMAND: &str = "pluto.ui.layout";
 pub const THEME_SELECT_COMMAND: &str = "pluto.theme.select";
@@ -700,6 +701,12 @@ pub fn builtin_registry(
             "exit pluto",
             ArgumentSchema::None,
         )?)
+        .command(command(
+            CLEAR_COMMAND,
+            ["clear"],
+            "clear the transcript",
+            ArgumentSchema::None,
+        )?)
         .build()
 }
 
@@ -988,7 +995,7 @@ mod tests {
     #[test]
     fn builtins_are_catalog_backed_and_deterministic() {
         let registry = test_registry();
-        assert_eq!(registry.commands().len(), 4);
+        assert_eq!(registry.commands().len(), 5);
         assert_eq!(registry.commands()[0].path().display(), "/theme");
         let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
         let ArgumentSchema::Enum(values) = theme.schema() else {
@@ -1219,6 +1226,19 @@ mod tests {
         assert!(matches!(
             parse(&registry, "/expand 9"),
             Ok(CommandInvocation { .. })
+        ));
+    }
+
+    #[test]
+    fn clear_parses_without_arguments_like_quit() {
+        let registry = test_registry();
+        assert!(registry.command_by_str(CLEAR_COMMAND).is_some());
+        let invocation = parse(&registry, "/clear").unwrap();
+        assert_eq!(invocation.command().as_str(), CLEAR_COMMAND);
+        assert!(invocation.arguments().is_empty());
+        assert!(matches!(
+            parse(&registry, "/clear extra"),
+            Err(CommandParseError::ExtraArguments)
         ));
     }
 }

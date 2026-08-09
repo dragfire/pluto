@@ -3,8 +3,9 @@
 use std::fmt;
 
 use super::{
-    CommandId, CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem, EXPAND_COMMAND,
-    LAYOUT_COMMAND, MODEL_SELECT_COMMAND, ParsedArgument, QUIT_COMMAND, THEME_SELECT_COMMAND,
+    CLEAR_COMMAND, CommandId, CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem,
+    EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_SELECT_COMMAND, ParsedArgument, QUIT_COMMAND,
+    THEME_SELECT_COMMAND,
 };
 use crate::ui::contract::UiEffect;
 use crate::ui::model::{Screen, UiLayout};
@@ -77,6 +78,7 @@ enum BuiltInCommand {
     Expand,
     Quit,
     Model,
+    Clear,
 }
 
 enum DispatchPlan {
@@ -85,6 +87,7 @@ enum DispatchPlan {
     Expand(Option<usize>),
     Quit,
     Model(String),
+    Clear,
 }
 
 impl fmt::Display for DispatchError {
@@ -114,6 +117,7 @@ pub(crate) fn dispatch(
         EXPAND_COMMAND => BuiltInCommand::Expand,
         QUIT_COMMAND => BuiltInCommand::Quit,
         MODEL_SELECT_COMMAND => BuiltInCommand::Model,
+        CLEAR_COMMAND => BuiltInCommand::Clear,
         _ => return Err(DispatchError::UnknownCommand(invocation.command().clone())),
     };
     let plan = match kind {
@@ -165,6 +169,14 @@ pub(crate) fn dispatch(
             };
             DispatchPlan::Model(id.to_string())
         }
+        BuiltInCommand::Clear => {
+            if !invocation.arguments().is_empty() {
+                return Err(DispatchError::InvalidInvocation(
+                    "clear accepts no arguments".into(),
+                ));
+            }
+            DispatchPlan::Clear
+        }
     };
 
     let effects = match plan {
@@ -200,6 +212,13 @@ pub(crate) fn dispatch(
             screen.cement_session_metadata_update();
             vec![UiEffect::SetModel { id }, UiEffect::PersistPreferences]
         }
+        DispatchPlan::Clear => {
+            screen.clear_input_and_dismiss();
+            // The reducer drops the transcript but keeps the session header;
+            // the runtime's `ClearTranscript` effect replays only what remains.
+            screen.clear_transcript();
+            vec![UiEffect::ClearTranscript]
+        }
     };
     Ok(effects)
 }
@@ -211,12 +230,12 @@ mod tests {
     use super::{DispatchError, dispatch};
     use crate::theme::ThemeCatalog;
     use crate::ui::command::{
-        ArgumentSchema, CommandDescriptor, CommandId, CommandInvocation, CommandOrigin,
-        CommandPath, CommandRegistryBuilder, MODEL_SELECT_COMMAND, ParsedArgument, PluginId,
-        builtin_registry, test_registry,
+        ArgumentSchema, CLEAR_COMMAND, CommandDescriptor, CommandId, CommandInvocation,
+        CommandOrigin, CommandPath, CommandRegistryBuilder, MODEL_SELECT_COMMAND, ParsedArgument,
+        PluginId, builtin_registry, test_registry,
     };
     use crate::ui::contract::UiEffect;
-    use crate::ui::model::Screen;
+    use crate::ui::model::{LiveContent, Screen};
 
     #[test]
     fn dispatch_model_sets_screen_and_emits_switch_effect() {
@@ -305,5 +324,57 @@ mod tests {
                 .is_none()
         );
         assert!(registry.command_by_str(super::QUIT_COMMAND).is_some());
+    }
+
+    #[test]
+    fn dispatch_clear_keeps_the_header_and_emits_clear_effect() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.set_model("opencode/deepseek-v4-flash-free".to_string());
+        screen.start_session("session-id", "stable tip");
+        screen.cemented.push(crate::ui::model::CementedItem::new(
+            2,
+            LiveContent::Echo("old conversation".to_string()),
+        ));
+        screen.input = "/clear".into();
+
+        let effects = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(CommandId::new(CLEAR_COMMAND).unwrap(), vec![]),
+        )
+        .unwrap();
+
+        assert_eq!(effects, vec![UiEffect::ClearTranscript]);
+        assert_eq!(screen.cemented.len(), 1, "only the session header survives");
+        assert!(matches!(
+            screen.cemented[0].content,
+            LiveContent::SessionHeader { .. }
+        ));
+        assert_eq!(
+            screen.model, "opencode/deepseek-v4-flash-free",
+            "the model is preserved"
+        );
+        assert!(
+            screen.input_chars().is_empty(),
+            "the command line is consumed"
+        );
+    }
+
+    #[test]
+    fn clear_dispatch_rejects_arguments_atomically() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.input = "/clear extra".into();
+        let invocation = CommandInvocation::new(
+            CommandId::new(CLEAR_COMMAND).unwrap(),
+            vec![ParsedArgument::Unsigned(7)],
+        );
+        assert!(matches!(
+            dispatch(&registry, &mut screen, invocation),
+            Err(DispatchError::InvalidInvocation(_))
+        ));
+        assert_eq!(screen.input_chars(), "/clear extra");
+        assert!(screen.cemented.is_empty());
     }
 }

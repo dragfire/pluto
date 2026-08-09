@@ -91,6 +91,12 @@ pub enum UiEffect {
     SetModel {
         id: String,
     },
+    /// `/clear`: the reducer has already dropped the visible transcript from
+    /// the model, keeping only the durable session header (the session's id,
+    /// model, and tip stay anchored). The executor re-renders the whole screen
+    /// from the cleared model through the purge path — the only mechanism that
+    /// removes rows already written to terminal scrollback.
+    ClearTranscript,
     PersistPreferences,
     Quit,
 }

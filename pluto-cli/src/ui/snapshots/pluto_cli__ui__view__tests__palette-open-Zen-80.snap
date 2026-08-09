@@ -7,5 +7,6 @@ expression: "text.join(\"\\n\")"
   layout  choose a layout
   expand  expand tool output
   quit    exit pluto
+  clear   clear the transcript
 ↑↓ move  →/Enter open  ← back  Tab complete  Esc close
 › /

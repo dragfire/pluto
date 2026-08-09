@@ -140,6 +140,15 @@ impl ActiveRenderer {
         self.reflow.schedule_immediate_reflow();
     }
 
+    /// `/clear` (reducer already reduced the model). Same reasoning as
+    /// `set_theme`: clearing visible rows that already reached terminal
+    /// scrollback needs the purge render, so schedule the immediate reflow and
+    /// let the loop's reflow deadline suppress the ordinary incremental Update
+    /// that would otherwise run first (see `LoopTimer::None if ...`).
+    pub(super) fn request_transcript_clear(&mut self) {
+        self.reflow.schedule_immediate_reflow();
+    }
+
     /// Record a pending resize. No terminal I/O occurs until the next render.
     pub(super) fn observe_resize(
         &mut self,
@@ -342,5 +351,27 @@ mod resize_state_tests {
         state.mark_reflowed(Size::new(80, 20));
         assert!(std::mem::take(&mut state.followup_recheck_pending));
         assert!(!std::mem::take(&mut state.followup_recheck_pending));
+    }
+
+    /// `/clear` goes through the same immediate-reflow trigger as `set_theme`,
+    /// so the loop's reflow deadline (and its suppression of the ordinary
+    /// incremental Update) covers the purge render. Construction performs no
+    /// terminal I/O — the backend is a buffered stdout wrapper.
+    #[test]
+    fn requesting_a_transcript_clear_schedules_the_immediate_reflow() {
+        use super::ActiveRenderer;
+        use crate::theme::Theme;
+        use crate::ui::geometry::Position;
+
+        let mut renderer =
+            ActiveRenderer::new(Theme::dark(), 80, 24, Position::new(0, 0), Some(10_000));
+        let before = Instant::now();
+        assert!(!renderer.reflow_due(before));
+        assert!(!renderer.resize_pending());
+
+        renderer.request_transcript_clear();
+
+        assert!(renderer.resize_pending());
+        assert!(renderer.reflow_due(Instant::now()));
     }
 }

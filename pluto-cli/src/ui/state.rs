@@ -308,6 +308,40 @@ mod tests {
     }
 
     #[test]
+    fn clear_command_emits_clear_effect_and_drops_the_transcript() {
+        let mut state = UiState::new(crate::ui::command::test_registry());
+        state
+            .screen_mut()
+            .set_model("opencode/deepseek-v4-flash-free".to_string());
+        state.screen_mut().start_session("session-id", "stable tip");
+        state
+            .screen_mut()
+            .cemented
+            .push(crate::ui::model::CementedItem::new(
+                2,
+                crate::ui::model::LiveContent::Echo("old conversation".to_string()),
+            ));
+        for c in "/clear".chars() {
+            state.screen_mut().push_char(c);
+        }
+
+        let effects = state.reduce(UiEvent::Key(Key::Enter));
+
+        assert_eq!(effects, vec![UiEffect::ClearTranscript]);
+        assert_eq!(state.screen().cemented.len(), 1);
+        assert!(matches!(
+            state.screen().cemented[0].content,
+            crate::ui::model::LiveContent::SessionHeader { .. }
+        ));
+        assert_eq!(
+            state.screen().model,
+            "opencode/deepseek-v4-flash-free",
+            "the model survives the clear"
+        );
+        assert!(state.screen().input_chars().is_empty());
+    }
+
+    #[test]
     fn palette_keys_navigate_without_unrelated_effects() {
         let mut state = UiState::new(crate::ui::command::test_registry());
         state.screen_mut().set_input("/");
