@@ -81,11 +81,10 @@ impl Tool for SearchFilesTool {
         };
         let output_limit = ctx.policy().max_output_bytes();
         let file_limit = ctx.policy().max_file_bytes();
-        let output = tokio::task::spawn_blocking(move || {
-            search_files(root, args, output_limit, file_limit)
-        })
-        .await
-        .context("search_files worker failed")??;
+        let output =
+            tokio::task::spawn_blocking(move || search_files(root, args, output_limit, file_limit))
+                .await
+                .context("search_files worker failed")??;
         Ok(output.into())
     }
 }

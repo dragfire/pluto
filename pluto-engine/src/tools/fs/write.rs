@@ -69,10 +69,11 @@ impl Tool for WriteFileTool {
         let target = ctx.resolve_write_target(&args.absolute_path)?;
         let workspace = ctx.workspace_root.clone();
         let max_file_bytes = ctx.policy().max_file_bytes();
-        let output =
-            tokio::task::spawn_blocking(move || write_file(target, workspace, args, max_file_bytes))
-                .await
-                .context("write_file worker failed")??;
+        let output = tokio::task::spawn_blocking(move || {
+            write_file(target, workspace, args, max_file_bytes)
+        })
+        .await
+        .context("write_file worker failed")??;
         Ok(output.into())
     }
 }

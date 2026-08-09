@@ -287,7 +287,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                     }
                     AgentEvent::TurnComplete => {
                         recorder.record(EventData::Terminal { status: "completed" })?;
-                        loop_handle.abort();
+                        shutdown_actor(&runner, &mut loop_handle).await;
                         let mut stdout = std::io::stdout().lock();
                         stdout.write_all(final_text.as_bytes())?;
                         stdout.flush()?;
@@ -295,7 +295,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                     }
                     AgentEvent::TurnCancelled => {
                         recorder.record(EventData::Terminal { status: "cancelled" })?;
-                        loop_handle.abort();
+                        shutdown_actor(&runner, &mut loop_handle).await;
                         return Ok(130);
                     }
                     // An empty reply is still a completed turn in headless
@@ -304,7 +304,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                     AgentEvent::Notice(message) => {
                         eprintln!("pluto: {message}");
                         recorder.record(EventData::Terminal { status: "completed" })?;
-                        loop_handle.abort();
+                        shutdown_actor(&runner, &mut loop_handle).await;
                         let mut stdout = std::io::stdout().lock();
                         stdout.write_all(final_text.as_bytes())?;
                         stdout.flush()?;
@@ -314,12 +314,27 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         eprintln!("pluto agent: {message}");
                         recorder.record(EventData::Error { message })?;
                         recorder.record(EventData::Terminal { status: "faulted" })?;
-                        loop_handle.abort();
+                        shutdown_actor(&runner, &mut loop_handle).await;
                         return Ok(2);
                     }
                 }
             }
         }
+    }
+}
+
+async fn shutdown_actor(
+    runner: &Arc<pluto_engine::agent::AgentRunner<SqliteStore>>,
+    handle: &mut tokio::task::JoinHandle<Result<()>>,
+) {
+    if let Err(error) = runner.shutdown().await {
+        tracing::debug!(%error, "headless actor was already unavailable during shutdown");
+    }
+    if tokio::time::timeout(session::SHUTDOWN_JOIN_TIMEOUT, &mut *handle)
+        .await
+        .is_err()
+    {
+        handle.abort();
     }
 }
 

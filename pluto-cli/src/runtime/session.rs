@@ -13,14 +13,10 @@ use pluto_engine::tools::{ExecutionContext, ToolRegistry};
 /// notice cancellation and return before `RuntimeSession::shutdown` escalates
 /// to `JoinHandle::abort`.
 ///
-/// The bound is short by design, not generous: `abort()` only takes effect at
-/// the task's next `.await` point, and by the time the bound elapses the
-/// actor loop (see `AgentRunner::run_loop`) has already processed the
-/// `CancelRequested` this shutdown sent — a purely in-process, synchronous
-/// step (aborting its own tool/LLM `JoinHandle`s) with no I/O in the way. The
-/// bound exists to give the scheduler a turn to run that step, not to wait out
-/// a slow operation; a tool that ignores cancellation and keeps writing is the
-/// engine's `CancelRequested` handling aborting it directly, not this bound.
+/// The actor receives `ShutdownRequested`, which cancels and joins its own
+/// child tasks before returning. The timeout is an escalation for a wedged
+/// provider, store, or task; engine child handles abort on drop, so escalating
+/// cannot detach work that outlives the session.
 pub(super) const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Which path a task's shutdown took.
@@ -162,29 +158,20 @@ impl RuntimeSession {
     /// flight or not, and safe to call more than once (a second call simply
     /// reports an empty set of tasks, since the first drained them).
     ///
-    /// Semantics chosen for quit: cancel first, don't wait for an in-flight
-    /// turn to finish. The user asked to leave; making them wait for a model
-    /// response first would turn a keypress into a hang. `runner.cancel()`
-    /// reuses the exact `CancelRequested` protocol Ctrl-C already drives
-    /// mid-turn (see `AgentEvent::TurnCancelled` / `BusyState::Cancelling` in
-    /// `ui::model`) rather than inventing a second cancellation path.
+    /// Semantics chosen for quit: stop the actor rather than merely cancelling
+    /// its current operation. The actor cancels and joins its own child tasks,
+    /// preserving any partial assistant response the LLM task can save before
+    /// it returns.
     ///
-    /// After that signal, every owned task gets `SHUTDOWN_JOIN_TIMEOUT` to
-    /// return before this escalates to `abort()`. The actor loop's task is
-    /// never selected against the cancel signal directly — only bounded-timed
-    /// out and then `abort()`-ed — because `run_loop`'s own `CancelRequested`
-    /// handling is what aborts its in-flight tool/LLM tasks; racing a
-    /// `select!` against that future would risk dropping it mid-turn, before
-    /// that cleanup ran, orphaning a tool still writing. Letting the bound
-    /// elapse first, then hard-aborting, means the abort only ever lands on
-    /// the loop while it is parked on `input_rx.recv().await` — after its own
-    /// cleanup already ran.
+    /// Every owned task gets `SHUTDOWN_JOIN_TIMEOUT` to return before this
+    /// escalates to `abort()`. The engine wraps its child handles in
+    /// abort-on-drop ownership, so even escalation cannot orphan them.
     pub async fn shutdown(&mut self) -> ShutdownReport {
-        // Best-effort: a turn that is already idle has nothing to cancel, and
-        // a loop whose task already died has no receiver left to hear this —
-        // either way there is nothing further shutdown can do about it, and
-        // the join/abort below still runs.
-        let _ = self.runner.cancel().await;
+        // Best-effort: a loop whose task already died has no receiver left to
+        // hear this. The join/abort below still observes its outcome.
+        if let Err(error) = self.runner.shutdown().await {
+            tracing::debug!(%error, "agent actor was already unavailable during shutdown");
+        }
         // No receivers is not an error here — a headless-style caller that
         // never subscribed still gets its tasks joined/aborted below.
         let _ = self.cancel_tx.send(true);

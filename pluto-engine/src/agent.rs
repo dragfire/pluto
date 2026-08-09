@@ -9,6 +9,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::providers::{LlmProviderRegistry, StopReason, StreamEvent, ToolCall, ToolCallId};
 use crate::store::{HistoryStore, Message, Role};
@@ -359,6 +360,10 @@ pub enum AgentInput {
     Prompt(String),
     /// The frontend requested to cancel the current operation.
     CancelRequested,
+    /// The owning runtime is shutting down. Unlike cancellation, shutdown
+    /// terminates the actor after its in-flight work has been cancelled and
+    /// joined, so a frontend can supervise the actor to a defined end.
+    ShutdownRequested,
 
     // ── Internal (background tasks → run_loop via private input_tx) ──
     /// Assistant tokens started arriving. Updates `AwaitingLlm.phase` to
@@ -618,6 +623,12 @@ impl<H: HistoryStore> AgentRunner<H> {
         Ok(())
     }
 
+    /// Request cancellation of in-flight work and termination of the actor.
+    pub async fn shutdown(&self) -> Result<()> {
+        self.input_tx.send(AgentInput::ShutdownRequested).await?;
+        Ok(())
+    }
+
     pub async fn emit(&self, event: AgentEvent) -> Result<()> {
         tracing::debug!("emit: {:?}", event);
         self.event_tx.send(event).await?;
@@ -747,11 +758,10 @@ impl<H: HistoryStore> AgentRunner<H> {
             state => state,
         };
         // Mirror of ExecutingTools.pending -> JoinHandles, for hard-abort.
-        let mut tool_handles: HashMap<ToolCallId, tokio::task::JoinHandle<Result<()>>> =
-            HashMap::new();
+        let mut tool_handles: HashMap<ToolCallId, AbortOnDropHandle<Result<()>>> = HashMap::new();
         // CancellationToken for the live LLM task, if any.
         let mut llm_cancel: Option<CancellationToken> = None;
-        let mut llm_handle: Option<tokio::task::JoinHandle<Result<()>>> = None;
+        let mut llm_handle: Option<AbortOnDropHandle<Result<()>>> = None;
         // Whether the current turn has dispatched tool calls. Reset when a turn
         // begins; an empty final LLM call that follows tool work must not be
         // flagged (see the `Idle` arm below).
@@ -765,6 +775,32 @@ impl<H: HistoryStore> AgentRunner<H> {
 
         while let Some(mut input) = input_rx.recv().await {
             let previous = state.clone();
+
+            if matches!(input, AgentInput::ShutdownRequested) {
+                if let Some(token) = llm_cancel.take() {
+                    token.cancel();
+                }
+                if let Some(mut handle) = llm_handle.take()
+                    && let Err(error) = (&mut handle).await
+                    && !error.is_cancelled()
+                {
+                    tracing::warn!(%error, "LLM task failed while shutting down");
+                }
+                for (id, handle) in tool_handles.drain() {
+                    handle.abort();
+                    if let Err(error) = handle.await
+                        && !error.is_cancelled()
+                    {
+                        tracing::warn!(tool_call_id = %id.as_str(), %error, "tool task failed while shutting down");
+                    }
+                }
+                if !matches!(state, AgentState::Idle) {
+                    self.history_store
+                        .update_state(session_id, AgentState::Idle)
+                        .await?;
+                }
+                break;
+            }
 
             if let AgentInput::Prompt(text) = &input
                 && matches!(state, AgentState::Idle | AgentState::Faulted(_))
@@ -868,8 +904,11 @@ impl<H: HistoryStore> AgentRunner<H> {
                     | AgentInput::ToolFailed { .. },
                 ) if entering_llm => {
                     let token = CancellationToken::new();
-                    llm_handle =
-                        Some(self.spawn_llm_task(session_id, self.input_tx(), token.clone()));
+                    llm_handle = Some(AbortOnDropHandle::new(self.spawn_llm_task(
+                        session_id,
+                        self.input_tx(),
+                        token.clone(),
+                    )));
                     llm_cancel = Some(token);
                 }
                 (
@@ -896,8 +935,11 @@ impl<H: HistoryStore> AgentRunner<H> {
                     );
                     calls_dispatched += calls.len();
                     for call in calls {
-                        let handle =
-                            self.spawn_tool_task(session_id, call.clone(), self.input_tx());
+                        let handle = AbortOnDropHandle::new(self.spawn_tool_task(
+                            session_id,
+                            call.clone(),
+                            self.input_tx(),
+                        ));
                         tool_handles.insert(call.id.clone(), handle);
                     }
                     tools_dispatched_this_turn = true;
@@ -1040,11 +1082,18 @@ impl<H: HistoryStore> AgentRunner<H> {
                 let schemas = this
                     .tools
                     .schemas_matching(|name| allowed_tools.is_allowed(name));
-                let mut stream = provider.stream(&history, &schemas).await?;
                 let mut assistant_text = String::new();
                 let mut reasoning_text = String::new();
                 let mut calls = Vec::new();
                 let mut phase = LlmPhase::Connecting;
+                let mut stream = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        input_tx.send(AgentInput::LlmCancelled).await?;
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    stream = provider.stream(&history, &schemas) => stream?,
+                };
 
                 loop {
                     tokio::select! {
@@ -1936,7 +1985,10 @@ mod history_tests {
 
         assert_eq!(history[0].role, Role::User);
         assert_eq!(history[0].content, "add an outline tool");
-        assert!(trim.dropped + trim.elided > 0, "history was actually trimmed");
+        assert!(
+            trim.dropped + trim.elided > 0,
+            "history was actually trimmed"
+        );
         let total: usize = history.iter().map(message_bytes).sum();
         assert!(total <= 32 * 1024, "still over budget: {total}");
         // The newest exchange is kept, so the model sees what it just did.
@@ -2033,7 +2085,10 @@ mod history_tests {
         }
         let trim = trim_history(&mut history, 32 * 1024);
 
-        assert!(trim.dropped + trim.elided > 0, "history was actually trimmed");
+        assert!(
+            trim.dropped + trim.elided > 0,
+            "history was actually trimmed"
+        );
         // Elision reclaims this without dropping anything, so both prompts
         // survive where they were rather than by being re-pinned to the front.
         // The stage-2 pinning that produced the original regression is covered

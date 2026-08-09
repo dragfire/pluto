@@ -1102,6 +1102,61 @@ tools = "maybe"
         loop_handle.abort();
     }
 
+    /// Runtime shutdown is stronger than turn cancellation: it preserves the
+    /// partial assistant response, restores a recoverable idle state, and
+    /// terminates the actor instead of leaving it parked on its input channel.
+    #[tokio::test]
+    async fn shutdown_cancels_in_flight_llm_and_joins_actor() {
+        let provider = MockProvider::blocking(
+            "mock",
+            vec![StreamEvent::TextChunk("partial before shutdown".into())],
+        );
+        let (runner, _input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+        let session_id = "test-shutdown".to_string();
+
+        let runner_clone = Arc::clone(&runner);
+        let sid = session_id.clone();
+        let loop_handle = tokio::spawn(async move { runner_clone.run_loop(&sid, input_rx).await });
+
+        runner.prompt("hi".into()).await.unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv())
+            .await
+            .expect("partial response did not arrive")
+            .expect("event channel closed");
+        assert!(matches!(event, AgentEvent::TextChunk(_)));
+
+        runner.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(500), loop_handle)
+            .await
+            .expect("actor did not terminate after shutdown")
+            .expect("actor task panicked")
+            .expect("actor loop failed");
+
+        assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
+        let history = runner.history(&session_id).await.unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|message| message.content == "partial before shutdown")
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_terminates_an_idle_actor() {
+        let provider = MockProvider::new("mock", vec![]);
+        let (runner, _input_tx, input_rx, _event_rx) = build_mock_runner(provider, vec![]);
+        let runner_clone = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { runner_clone.run_loop("idle-shutdown", input_rx).await });
+
+        runner.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(500), loop_handle)
+            .await
+            .expect("idle actor did not terminate after shutdown")
+            .expect("actor task panicked")
+            .expect("actor loop failed");
+    }
+
     /// The lost-prompt defect, at the actor-loop level: a `Prompt` sent while
     /// `CancelRequested` is still in flight (the engine has not yet reached
     /// `Idle`/emitted `TurnCancelled`) must be dropped, not silently start a
