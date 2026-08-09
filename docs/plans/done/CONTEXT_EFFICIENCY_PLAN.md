@@ -2,9 +2,11 @@
 
 ## Status
 
-Phase 1 implemented. Phases 2-3 not started.
+All three phases implemented, plus a fix for a trap the two of them created together. The
+before-and-after token measurement described under Verification has **not** been run — it needs real
+sessions against this build, and it is the remaining work.
 
-Two corrections from implementing Phase 1:
+Four things the code corrected in the plan as written:
 
 - **The chunk reduction was wrong and is dropped.** At `budget / 8` the trim target advances after
   three ordinary appends, which is the per-call prefix change the chunking exists to prevent;
@@ -15,6 +17,14 @@ Two corrections from implementing Phase 1:
   unable to reach its target, and the drop path then removes the stubs anyway, losing the reasoning
   trail *and* the output. Retention is now bounded by both `RETAINED_TOOL_RESULTS` and
   `budget / RETAINED_TOOL_RESULT_BUDGET_SHARE`.
+- **Phases 1 and 2 deadlocked.** Eliding a `read_file` result leaves a stub saying "re-run the call";
+  the ledger answered that re-run with "unchanged, the earlier read still stands" — pointing at the
+  stub. `trim_history` now reports the paths whose reads it elided and the runner clears them from
+  the ledger. Two features that are each correct alone can compose into a trap; the guard is
+  `eliding_a_read_reports_its_path_so_the_ledger_can_forget_it`.
+- **The ledger belongs on `ExecutionContext`, not keyed by turn.** The plan proposed recording
+  `last_read_turn`. The turn number is not reachable from a tool, and it is not what matters — the
+  digest is. The record is `path -> (sha256, lines)`.
 
 ## Context
 
@@ -77,7 +87,7 @@ working set is almost always recent, and eliding it would re-create the loop at 
 Files: `pluto-engine/src/agent.rs` (`trim_history`, `message_bytes`, and the tests at 1639-1720 —
 in particular the prefix-stability proptest, which must still pass unchanged).
 
-## Phase 2 — A session read ledger
+## Phase 2 — A session read ledger — DONE
 
 Track, per session, `path -> (sha256, line_count, last_read_turn)` for every `read_file`. On a repeat
 read of an unchanged path, return the digest and a pointer to the earlier turn instead of the bytes:
@@ -96,7 +106,7 @@ elides the content, the ledger keeps the agent from blindly re-pulling it.
 
 Files: `pluto-engine/src/tools/context.rs` (ledger on `ExecutionContext`), `tools/fs/read.rs`.
 
-## Phase 3 — Bias reads toward ranges
+## Phase 3 — Bias reads toward ranges — DONE
 
 76% of reads are whole-file, and `read.rs:53-58` explicitly asks for that. Once Phases 1-2 land, soften
 it: keep whole-file reads correct and safe, but stop calling them the default for large files. Suggest
