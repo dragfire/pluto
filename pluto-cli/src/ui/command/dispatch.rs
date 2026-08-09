@@ -235,7 +235,7 @@ mod tests {
         PluginId, builtin_registry, test_registry,
     };
     use crate::ui::contract::UiEffect;
-    use crate::ui::model::{LiveContent, Screen};
+    use crate::ui::model::{CementedItem, LiveContent, Screen};
 
     #[test]
     fn dispatch_model_sets_screen_and_emits_switch_effect() {
@@ -332,7 +332,7 @@ mod tests {
         let mut screen = Screen::new();
         screen.set_model("opencode/deepseek-v4-flash-free".to_string());
         screen.start_session("session-id", "stable tip");
-        screen.cemented.push(crate::ui::model::CementedItem::new(
+        screen.cemented.push(CementedItem::new(
             2,
             LiveContent::Echo("old conversation".to_string()),
         ));

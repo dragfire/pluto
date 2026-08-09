@@ -212,7 +212,11 @@ impl<W: Write> Backend for CrosstermBackend<W> {
 #[cfg(test)]
 mod encoder_tests {
     use super::{Backend, ClearMode, CrosstermBackend, TerminalCommand};
+    use crate::theme::Theme;
     use crate::ui::driver::NewDriver;
+    use crate::ui::frame::FrameCompiler;
+    use crate::ui::geometry::Size;
+    use crate::ui::model::Screen;
     use crate::ui::render::{Region, RenderFrame, RenderLine};
 
     fn encoded(ops: &[TerminalCommand], line: Option<&RenderLine>) -> String {
@@ -280,7 +284,7 @@ mod encoder_tests {
                 RenderLine::new(Region::Live, "gamma"),
             ],
             cursor: None,
-            viewport: crate::ui::geometry::Size::new(40, 3),
+            viewport: Size::new(40, 3),
         };
         driver.render(&frame, &RenderFrame::default()).unwrap();
 
@@ -340,10 +344,10 @@ mod encoder_tests {
     fn inline_frame_never_sets_vt100_soft_wrap_or_enters_alternate_screen() {
         let width = 20;
         let height = 12;
-        let compiler = crate::ui::frame::FrameCompiler::new(crate::theme::Theme::dark());
-        let mut screen = crate::ui::model::Screen::new();
+        let compiler = FrameCompiler::new(Theme::dark());
+        let mut screen = Screen::new();
         screen.input = "wide live input".to_string();
-        let frame = compiler.compile(&screen, crate::ui::geometry::Size::new(width, height));
+        let frame = compiler.compile(&screen, Size::new(width, height));
         assert!(
             frame.lines.iter().all(|line| line.display_width() < width),
             "inline frame reached the terminal's final column: {:?}",

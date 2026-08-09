@@ -5,6 +5,7 @@
 //! module and the UI module — keeps `main.rs`'s event loop from naming any
 //! mock-specific type.
 
+use crate::ui::contract;
 use crate::ui::contract::PromptDispatch;
 
 /// An intent a driver sends into the UI loop.
@@ -21,7 +22,7 @@ pub enum UiCommand {
     Quit,
 }
 
-impl From<UiCommand> for crate::ui::contract::UiCommand {
+impl From<UiCommand> for contract::UiCommand {
     fn from(command: UiCommand) -> Self {
         match command {
             UiCommand::Prompt { text, dispatch } => Self::Prompt { text, dispatch },

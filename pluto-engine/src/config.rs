@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
+
+use crate::agent::AgentSpec;
 use std::collections::BTreeMap;
 use std::fs;
 
@@ -23,7 +25,7 @@ pub struct EngineConfig {
     #[serde(default)]
     pub tools: ToolsConfig,
     #[serde(default)]
-    pub agents: Vec<crate::agent::AgentSpec>,
+    pub agents: Vec<AgentSpec>,
     pub log_level: Option<String>,
     #[serde(default)]
     pub runtime: Option<OpenAiRuntimeConfig>,

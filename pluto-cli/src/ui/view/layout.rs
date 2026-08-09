@@ -7,13 +7,16 @@ use crate::ui::components::palette::PaletteView;
 use crate::ui::components::status::StatusView;
 use crate::ui::components::transcript::TranscriptView;
 use crate::ui::components::{View, ViewContext};
-use crate::ui::model::Screen;
+use crate::ui::model::{LiveContent, Screen};
+
+#[cfg(test)]
+use crate::ui::command::test_registry;
 
 use super::{Caret, Frame, Region, RenderLine};
 
 #[cfg(test)]
 pub fn layout(screen: &Screen, width: u16, term_height: u16, theme: &Theme) -> Frame {
-    let registry = crate::ui::command::test_registry();
+    let registry = test_registry();
     layout_with_registry(screen, width, term_height, theme, &registry)
 }
 
@@ -59,7 +62,7 @@ fn layout_impl(
     PaletteView.render(&mut ctx);
     let compact_session_update = matches!(
         screen.cemented.last().map(|item| &item.content),
-        Some(crate::ui::model::LiveContent::SessionUpdate(_))
+        Some(LiveContent::SessionUpdate(_))
     );
     let palette_visible = screen.palette().is_some_and(|palette| !palette.dismissed);
     if needs_input_spacer(
@@ -117,7 +120,7 @@ fn needs_input_spacer(
 /// once before the final layout pass.
 #[cfg(test)]
 pub fn normalize(screen: &mut Screen, theme: &Theme, width: u16, term_height: u16) -> Frame {
-    let registry = crate::ui::command::test_registry();
+    let registry = test_registry();
     normalize_with_registry(screen, theme, width, term_height, &registry)
 }
 

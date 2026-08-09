@@ -3,8 +3,7 @@
 //! Replaces `AgentRunner::run_loop` on the channel boundary: it consumes
 //! `AgentInput`s and emits canned `AgentEvent` sequences, so the CLI's event
 //! loop, live-region rendering, cementing, spinner, and cancel path can be
-//! developed without providers, API keys, a real DB, or the engine FSM
-//! (whose `transition`/`spawn_*` bodies are still `todo!()` scaffolding).
+//! exercised deterministically — without providers, API keys, or a real DB.
 //!
 //! The mock honors the same channel contract as the real engine:
 //! - Events are emitted via `AgentRunner::emit` (the real `event_tx`).
@@ -596,15 +595,14 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
 /// The mock actor loop. Drop-in replacement for the `run_loop` spawn in
 /// `run_app`: same inputs, same event channel (via `runner.emit`).
 ///
-/// Behaviour:
-/// - On `Prompt`: look up the next script (round-robin counter), then emit
-///   its events one by one with `CHUNK_DELAY` sleeps between them.
-/// - Cancellation must be responsive *between* chunks: use
-///   `tokio::select!` on `input_rx.recv()` vs `sleep(CHUNK_DELAY)` per
-///   step, so `CancelRequested` aborts the script within one delay.
-/// - A `Prompt` arriving while a script is playing is ignored (matches the
-///   real FSM, which drops prompts in non-idle states).
-/// - Exits when `input_rx` closes (channel dropped on shutdown).
+/// The per-chunk `CHUNK_DELAY` is awaited through a `select!` against the input
+/// channel rather than slept through, so `CancelRequested` lands within one
+/// delay instead of after the whole script — cancel latency is one of the
+/// things these fixtures exist to exercise.
+///
+/// A `Prompt` arriving mid-script is dropped, matching the real FSM's
+/// non-idle behaviour; a mock that queued it would test a path that does not
+/// exist.
 pub async fn mock_engine<H: HistoryStore>(
     runner: Arc<AgentRunner<H>>,
     mut input_rx: mpsc::Receiver<AgentInput>,
@@ -679,6 +677,7 @@ mod tests {
         ALL_FIXTURES, FIXTURES_DIR, FixtureAction, MockMode, MockScript, events_for,
         load_all_fixtures, load_fixture, parse_fixture, parse_mode, segments,
     };
+    use crate::ui::toolview::call_target;
     use std::path::Path;
     use pluto_engine::agent::AgentEvent;
 
@@ -762,7 +761,7 @@ mod tests {
             .iter()
             .filter_map(|line| match &line.action {
                 FixtureAction::ToolStarted { name, args, .. } => {
-                    Some(crate::ui::toolview::call_target(name, args).is_elided())
+                    Some(call_target(name, args).is_elided())
                 }
                 _ => None,
             })

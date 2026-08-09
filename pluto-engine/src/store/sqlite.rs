@@ -273,6 +273,7 @@ impl HistoryStore for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::SqliteStore;
+    use crate::agent::AgentState;
     use crate::store::HistoryStore;
 
     #[tokio::test]
@@ -281,7 +282,7 @@ mod tests {
 
         assert!(store.get_state("session").await.is_ok());
         store
-            .update_state("session", crate::agent::AgentState::Idle)
+            .update_state("session", AgentState::Idle)
             .await
             .unwrap();
         assert!(store.get_state("session").await.is_ok());

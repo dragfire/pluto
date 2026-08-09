@@ -6,8 +6,10 @@
 
 use crate::ui::backend::{Backend, ClearMode, TerminalCommand};
 use crate::ui::frame::{EmissionState, complete_emission_state, plan_scrollback};
-use crate::ui::geometry::{InlineViewport, Position, Size};
-use crate::ui::render::{Region, RenderFrame, RenderIntent, RenderLine, encode_line};
+use crate::ui::geometry::{InlineViewport, Position, Rect, Size};
+use crate::ui::render::{
+    CursorTarget, Region, RenderFrame, RenderIntent, RenderLine, ScrollbackPlan, encode_line,
+};
 
 /// Renders a compiled frame onto any `Backend` through the new pipeline. This
 /// selects a surgical in-place update when the live block is stable; otherwise
@@ -141,7 +143,7 @@ impl<B: Backend> NewDriver<B> {
         // `render_explicit` placed the block itself through `layout`, and
         // recording over that would forget the placement.
         if relative {
-            let cursor = frame.cursor.unwrap_or(crate::ui::render::CursorTarget {
+            let cursor = frame.cursor.unwrap_or(CursorTarget {
                 rows_up: 0,
                 column: 0,
             });
@@ -380,7 +382,7 @@ impl<B: Backend> NewDriver<B> {
                 Position::new(cursor.column, area.y.saturating_add(visible_row as u16))
             },
         );
-        let position = crate::ui::geometry::Rect::new(
+        let position = Rect::new(
             0,
             0,
             frame.viewport.width.max(1),
@@ -399,7 +401,7 @@ impl<B: Backend> NewDriver<B> {
         &mut self,
         frame: &RenderFrame,
         prev: &RenderFrame,
-        plan: &crate::ui::render::ScrollbackPlan,
+        plan: &ScrollbackPlan,
     ) -> Result<(), B::Error> {
         // Precondition: the body fits the viewport. This path advances with
         // `NewLine` outside any scroll region, so an over-tall body would scroll
@@ -545,10 +547,11 @@ fn cement_inline_rows(history_len: usize, area_y: u16, old_area_y: u16) -> usize
 }
 #[cfg(test)]
 mod tests {
-    use super::NewDriver;
+    use super::{NewDriver, complete_emission_state};
     use crate::ui::backend::{Backend, ClearMode, TerminalCommand, test::TestBackend};
+    use crate::ui::geometry::Position;
     use crate::ui::geometry::Size;
-    use crate::ui::render::{Region, RenderFrame, RenderLine};
+    use crate::ui::render::{CursorTarget, Region, RenderFrame, RenderLine};
     use crate::ui::term::VirtualTerminal;
 
     /// Three body lines emit exactly two `NewLine` commands — one between each
@@ -564,7 +567,7 @@ mod tests {
                 RenderLine::new(Region::Live, "gamma"),
             ],
             cursor: None,
-            viewport: crate::ui::geometry::Size::new(80, 24),
+            viewport: Size::new(80, 24),
         };
         let mut driver = NewDriver::new(TestBackend::new());
         driver.render(&frame, &RenderFrame::default()).unwrap();
@@ -601,7 +604,7 @@ mod tests {
                 RenderLine::new(Region::Live, "unchanged"),
                 RenderLine::new(Region::Live, "before"),
             ],
-            cursor: Some(crate::ui::render::CursorTarget {
+            cursor: Some(CursorTarget {
                 rows_up: 0,
                 column: 0,
             }),
@@ -646,14 +649,14 @@ mod tests {
             }
         }
 
-        let size = crate::ui::geometry::Size::new(40, 3);
+        let size = Size::new(40, 3);
         let initial = RenderFrame {
             lines: vec![
                 line(Region::Cement, "old-visible", Some(1)),
                 line(Region::Live, "live-1", None),
                 line(Region::Live, "live-2", None),
             ],
-            cursor: Some(crate::ui::render::CursorTarget {
+            cursor: Some(CursorTarget {
                 rows_up: 0,
                 column: 0,
             }),
@@ -671,7 +674,7 @@ mod tests {
                 line(Region::Live, "live-1", None),
                 line(Region::Live, "live-2", None),
             ],
-            cursor: Some(crate::ui::render::CursorTarget {
+            cursor: Some(CursorTarget {
                 rows_up: 0,
                 column: 0,
             }),
@@ -762,7 +765,7 @@ mod tests {
                 RenderLine::new(Region::Live, "composer"),
                 RenderLine::new(Region::Status, "status"),
             ],
-            cursor: Some(crate::ui::render::CursorTarget {
+            cursor: Some(CursorTarget {
                 rows_up: 1,
                 column: 2,
             }),
@@ -776,11 +779,11 @@ mod tests {
         let mut successful = NewDriver::with_viewport(
             FailingBackend::default(),
             frame.viewport,
-            crate::ui::geometry::Position::new(0, 0),
+            Position::new(0, 0),
             Some(10_000),
         );
         successful
-            .render_reflow_with_emission(&frame, crate::ui::frame::complete_emission_state(&frame))
+            .render_reflow_with_emission(&frame, complete_emission_state(&frame))
             .unwrap();
         let boundary_count = successful.backend().boundaries.len();
 
@@ -788,14 +791,11 @@ mod tests {
             let mut driver = NewDriver::with_viewport(
                 FailingBackend::failing_at(fail_at),
                 frame.viewport,
-                crate::ui::geometry::Position::new(0, 0),
+                Position::new(0, 0),
                 Some(10_000),
             );
             let error = driver
-                .render_reflow_with_emission(
-                    &frame,
-                    crate::ui::frame::complete_emission_state(&frame),
-                )
+                .render_reflow_with_emission(&frame, complete_emission_state(&frame))
                 .unwrap_err();
             assert_eq!(error.to_string(), format!("injected-{fail_at}"));
 

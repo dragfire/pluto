@@ -115,13 +115,14 @@ impl Behavior for InputBehavior {
 mod tests {
     use crate::theme::Theme;
     use crate::ui::command::{
-        ArgumentSchema, CommandDescriptor, CommandId, CommandOrigin, CommandPath,
-        CommandRegistryBuilder, GroupDescriptor, GroupId, test_registry,
+        ArgumentSchema, CommandDescriptor, CommandId, CommandOrigin, CommandParseError,
+        CommandPath, CommandRegistryBuilder, GroupDescriptor, GroupId, parse, test_registry,
     };
     use crate::ui::contract::{Key, Reducer, UiEffect, UiEvent};
     use crate::ui::model::Screen;
     use crate::ui::render::Region;
     use crate::ui::state::UiState;
+    use crate::ui::view::layout_with_registry;
     use std::sync::Arc;
 
     #[test]
@@ -191,11 +192,8 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.set_input_with_registry("/unknown", &registry);
-        screen.set_command_error(crate::ui::command::CommandParseError::UnknownCommand(
-            "unknown".into(),
-        ));
-        let frame =
-            crate::ui::view::layout_with_registry(&screen, 80, 24, &Theme::dark(), &registry);
+        screen.set_command_error(CommandParseError::UnknownCommand("unknown".into()));
+        let frame = layout_with_registry(&screen, 80, 24, &Theme::dark(), &registry);
         let palette = frame
             .lines
             .iter()
@@ -250,7 +248,7 @@ mod tests {
         assert_eq!(screen.input_chars(), "/plugin git ");
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 1);
         assert!(screen.input_chars().split_whitespace().count() < 3);
-        let parsed = crate::ui::command::parse(&registry, "/plugin git commit").unwrap();
+        let parsed = parse(&registry, "/plugin git commit").unwrap();
         assert_eq!(parsed.command().as_str(), "pluto.test.commit");
     }
 }

@@ -7,14 +7,15 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemeCatalog};
 use crate::ui::backend::{Backend, TerminalCommand};
 use crate::ui::command::{CommandRegistry, builtin_registry};
-use crate::ui::driver::NewDriver;
-use crate::ui::frame::FrameCompiler;
-use crate::ui::geometry::Size;
+use crate::ui::driver::{NewDriver, live_count};
+use crate::ui::frame::{EmissionState, FrameCompiler, plan_scrollback};
+use crate::ui::geometry::{Size, inline_content_width};
 use crate::ui::model::Screen;
 use crate::ui::render::{RenderFrame, RenderIntent, RenderLine, encode_line};
+use crate::ui::term::VirtualTerminal;
 use crate::ui::view;
 
 #[derive(Debug, Default)]
@@ -26,14 +27,14 @@ struct Work {
 
 #[derive(Debug)]
 struct CountingBackend {
-    terminal: crate::ui::term::VirtualTerminal,
+    terminal: VirtualTerminal,
     work: Work,
 }
 
 impl CountingBackend {
     fn new(width: u16, height: u16) -> Self {
         Self {
-            terminal: crate::ui::term::VirtualTerminal::new(width, height),
+            terminal: VirtualTerminal::new(width, height),
             work: Work::default(),
         }
     }
@@ -121,8 +122,8 @@ pub fn profile_production_resize_workload(
             .resize(size.width, size.height);
         driver.on_resize();
         let started = Instant::now();
-        let content_width = crate::ui::geometry::inline_content_width(size.width)
-            .context("resize profile width is too narrow")?;
+        let content_width =
+            inline_content_width(size.width).context("resize profile width is too narrow")?;
         let layout = view::layout_live_with_registry(
             &screen,
             content_width,
@@ -147,8 +148,8 @@ pub fn profile_production_resize_workload(
             screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
         }
         let started = Instant::now();
-        let content_width = crate::ui::geometry::inline_content_width(final_size.width)
-            .context("resize profile width is too narrow")?;
+        let content_width =
+            inline_content_width(final_size.width).context("resize profile width is too narrow")?;
         let mut live = view::normalize_live_with_registry(
             &mut screen,
             compiler.theme(),
@@ -205,12 +206,12 @@ pub fn profile_large_cement_append_workload(
 ) -> Result<LargeCementAppendMetrics> {
     let size = Size::new(120, 40);
     let compiler = FrameCompiler::new(Theme::dark());
-    let content_width = crate::ui::geometry::inline_content_width(size.width)
-        .context("append profile width is too narrow")?;
+    let content_width =
+        inline_content_width(size.width).context("append profile width is too narrow")?;
     let mut screen = Screen::new();
     let mut driver = NewDriver::new(CountingBackend::new(size.width, size.height));
     let mut previous = RenderFrame::default();
-    let mut emission = crate::ui::frame::EmissionState::default();
+    let mut emission = EmissionState::default();
     let mut metrics = LargeCementAppendMetrics::default();
 
     for turn in 0..turns {
@@ -235,8 +236,8 @@ pub fn profile_large_cement_append_workload(
                 registry,
             );
             let frame = compiler.compile_layout(layout, size);
-            let plan = crate::ui::frame::plan_scrollback(&frame, &mut emission);
-            if plan.append.len() > crate::ui::driver::live_count(&frame) {
+            let plan = plan_scrollback(&frame, &mut emission);
+            if plan.append.len() > live_count(&frame) {
                 metrics.discontinuity_frames += 1;
             }
             driver
@@ -280,8 +281,8 @@ pub fn profile_theme_switch_workload(
     cap: usize,
 ) -> Result<ThemeSwitchMetrics> {
     let size = Size::new(100, 30);
-    let content_width = crate::ui::geometry::inline_content_width(size.width)
-        .context("theme profile width is too narrow")?;
+    let content_width =
+        inline_content_width(size.width).context("theme profile width is too narrow")?;
     let mut compiler = FrameCompiler::new(Theme::dark());
     let mut screen = Screen::new();
     for index in 0..history_items {
@@ -339,7 +340,7 @@ pub fn run_resize_profiler() -> Result<()> {
             "warning: debug build timings are diagnostic only; use `cargo run --release -p pluto-cli -- --profile-resize`"
         );
     }
-    let catalog = crate::theme::ThemeCatalog::load(std::env::current_dir()?);
+    let catalog = ThemeCatalog::load(std::env::current_dir()?);
     let registry = builtin_registry(&catalog, &std::collections::BTreeMap::new())?;
     let resize = profile_production_resize_workload(&registry, 10_100, 10_000)?;
     println!(

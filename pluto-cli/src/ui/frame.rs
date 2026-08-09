@@ -26,10 +26,14 @@
 
 use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
-use crate::ui::geometry::Size;
+use crate::ui::geometry::{Size, inline_content_width};
 use crate::ui::model::Screen;
 use crate::ui::render::{CursorTarget, Region, RenderFrame, RenderLine, ScrollbackPlan};
+
 use crate::ui::view;
+
+#[cfg(test)]
+use crate::ui::command::test_registry;
 
 /// Turns a `Screen` + terminal `Size` into a complete, structured `RenderFrame`.
 ///
@@ -64,7 +68,7 @@ impl FrameCompiler {
     /// compile step).
     #[cfg(test)]
     pub fn compile(&self, screen: &Screen, size: Size) -> RenderFrame {
-        let registry = crate::ui::command::test_registry();
+        let registry = test_registry();
         self.compile_with_registry(screen, size, &registry)
     }
 
@@ -74,7 +78,7 @@ impl FrameCompiler {
         size: Size,
         registry: &CommandRegistry,
     ) -> RenderFrame {
-        let Some(content_width) = crate::ui::geometry::inline_content_width(size.width) else {
+        let Some(content_width) = inline_content_width(size.width) else {
             return RenderFrame {
                 viewport: size,
                 ..RenderFrame::default()
@@ -121,7 +125,7 @@ pub fn plan_scrollback(frame: &RenderFrame, state: &mut EmissionState) -> Scroll
     let mut final_state = *state;
     for line in &frame.lines {
         match line.region {
-            crate::ui::render::Region::Cement => {
+            Region::Cement => {
                 let id = line.cement_id.unwrap_or(0);
                 if current_id != Some(id) {
                     current_id = Some(id);

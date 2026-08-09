@@ -19,10 +19,12 @@ use pluto_engine::tools::{self, ExecutionContext, ExecutionPolicy};
 
 use super::event_loop::{RunAppArgs, run_app};
 use super::session;
-use crate::config::CliConfig;
+use crate::config::{CliConfig, ResumeTarget, resume_arg, sessions_arg};
 use crate::mock;
+use crate::paths::{config_path, db_path, migrate_workspace_config, pluto_home};
 use crate::theme::{Theme, ThemeCatalog, ThemeSelection, selection_from_config, theme_file_arg};
 use crate::ui;
+use crate::ui::model::DEFAULT_CONTEXT_LIMIT;
 
 pub async fn run() -> Result<()> {
     dotenv().ok();
@@ -39,10 +41,10 @@ pub async fn run() -> Result<()> {
     let mock_mode = mock::parse_mode(&args)?;
     let project_dirs = directories::ProjectDirs::from("", "", "pluto")
         .expect("Failed to determine application directories");
-    let pluto_home = crate::paths::pluto_home().context("Failed to resolve ~/.pluto")?;
+    let pluto_home = pluto_home().context("Failed to resolve ~/.pluto")?;
     std::fs::create_dir_all(&pluto_home).context("Failed to create ~/.pluto")?;
-    let config_path = crate::paths::config_path()?;
-    if crate::paths::migrate_workspace_config()? {
+    let config_path = config_path()?;
+    if migrate_workspace_config()? {
         tracing::info!("migrated workspace pluto.toml to ~/.pluto/config.toml");
     }
     let config = EngineConfig::load(config_path.to_str().unwrap())
@@ -57,11 +59,11 @@ pub async fn run() -> Result<()> {
     let db = if mock_mode.is_some() {
         Arc::new(SqliteStore::connect(":memory:").await?)
     } else {
-        let db_path = crate::paths::db_path()?;
+        let db_path = db_path()?;
         Arc::new(SqliteStore::connect(db_path.to_str().unwrap()).await?)
     };
 
-    if crate::config::sessions_arg(&args) {
+    if sessions_arg(&args) {
         return print_sessions(&db).await;
     }
 
@@ -111,7 +113,7 @@ pub async fn run() -> Result<()> {
     );
 
     // Resolved after the store is open, since both listing and "latest" need it.
-    let (session_id, resumed) = match crate::config::resume_arg(&args)? {
+    let (session_id, resumed) = match resume_arg(&args)? {
         Some(target) => {
             let id = resolve_session(db.as_ref(), target).await?;
             let history = db.load_history(&id).await?;
@@ -171,11 +173,6 @@ fn sized_agent(mut spec: AgentSpec, context_tokens: u32) -> AgentSpec {
 /// reachable from inside the runner: the active agent's name and the configured
 /// agent specs. Every catalog id is already registered in `LlmProviderRegistry`,
 /// so the swapped spec's provider resolves.
-///
-/// Your job: return an `Arc<dyn Fn(&str) -> anyhow::Result<Arc<dyn Agent>> +
-/// Send + Sync>` that owns `config.agent.active.clone()` and
-/// `config.agents.clone()` and, given a model id, produces
-/// `Arc::new(resolve_agent(&name, id, &agents)?)`.
 pub(super) fn model_switch_resolver(
     config: &EngineConfig,
     fallback_tokens: u32,
@@ -228,7 +225,7 @@ async fn resolve_context_limit(
         return configured;
     }
     let Some(provider) = providers.get(active_provider) else {
-        return crate::ui::model::DEFAULT_CONTEXT_LIMIT;
+        return DEFAULT_CONTEXT_LIMIT;
     };
     let reported = tokio::time::timeout(CONTEXT_LOOKUP_TIMEOUT, provider.context_length())
         .await
@@ -248,7 +245,7 @@ fn choose_context_limit(configured: Option<u32>, reported: Option<u32>) -> u32 {
     configured
         .or(reported)
         .filter(|limit| *limit > 0)
-        .unwrap_or(crate::ui::model::DEFAULT_CONTEXT_LIMIT)
+        .unwrap_or(DEFAULT_CONTEXT_LIMIT)
 }
 
 /// Number of transcript blocks replayed when resuming.
@@ -260,8 +257,7 @@ fn choose_context_limit(configured: Option<u32>, reported: Option<u32>) -> u32 {
 pub(super) const RESUMED_BLOCKS_SHOWN: usize = 12;
 
 /// Turn a `--resume` target into a concrete session id.
-async fn resolve_session(db: &SqliteStore, target: crate::config::ResumeTarget) -> Result<String> {
-    use crate::config::ResumeTarget;
+async fn resolve_session(db: &SqliteStore, target: ResumeTarget) -> Result<String> {
     let sessions = db.list_sessions().await?;
     match target {
         ResumeTarget::Latest => sessions
@@ -374,8 +370,7 @@ fn init_tracing(logs_dir: impl AsRef<Path>, filter: &str, enable_console: bool) 
 
 #[cfg(test)]
 mod tests {
-    use super::choose_context_limit;
-    use crate::ui::model::DEFAULT_CONTEXT_LIMIT;
+    use super::{DEFAULT_CONTEXT_LIMIT, choose_context_limit};
 
     /// Configuration outranks the provider: a number someone wrote down is a
     /// decision, not a guess. Absent both, the meter keeps its default rather

@@ -5,10 +5,10 @@ use std::sync::Arc;
 use pluto_engine::agent::{AgentEvent, ToolBatchCall, ToolStatus};
 
 use crate::theme::{Theme, ThemeCatalog};
-use crate::ui::command::CommandRegistry;
+use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::driver::NewDriver;
 use crate::ui::frame::{EmissionState, FrameCompiler, plan_scrollback};
-use crate::ui::geometry::{Position, Size};
+use crate::ui::geometry::{Position, Size, inline_content_width};
 use crate::ui::model::{Screen, UiLayout};
 use crate::ui::render::{RenderFrame, RenderIntent};
 use crate::ui::term::VirtualTerminal;
@@ -22,7 +22,7 @@ use crate::ui::view;
 pub fn benchmark_registry() -> Arc<CommandRegistry> {
     let package_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     Arc::new(
-        crate::ui::command::builtin_registry(
+        builtin_registry(
             &ThemeCatalog::load(package_root.parent().unwrap_or(package_root)),
             &std::collections::BTreeMap::new(),
         )
@@ -300,7 +300,7 @@ impl RenderCase {
 }
 
 pub fn normalize(case: &mut RenderCase) -> usize {
-    let width = crate::ui::geometry::inline_content_width(case.size.width)
+    let width = inline_content_width(case.size.width)
         .expect("benchmark widths have an inline content column");
     let frame = view::normalize_with_registry(
         &mut case.screen,
@@ -314,7 +314,7 @@ pub fn normalize(case: &mut RenderCase) -> usize {
 
 pub fn normalized_layout(case: &RenderCase) -> view::Frame {
     let compiler = FrameCompiler::new(Theme::dark());
-    let width = crate::ui::geometry::inline_content_width(case.size.width)
+    let width = inline_content_width(case.size.width)
         .expect("benchmark widths have an inline content column");
     view::layout_with_registry(
         &case.screen,
@@ -351,7 +351,7 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
     let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = NewDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
     let previous = RenderFrame::default();
-    let content_width = crate::ui::geometry::inline_content_width(case.size.width)
+    let content_width = inline_content_width(case.size.width)
         .expect("benchmark widths have an inline content column");
     let normalized = view::normalize_with_registry(
         &mut case.screen,
@@ -373,8 +373,8 @@ fn reflow_layout(
     registry: &CommandRegistry,
     size: Size,
 ) -> (view::Frame, EmissionState) {
-    let content_width = crate::ui::geometry::inline_content_width(size.width)
-        .expect("benchmark widths have an inline content column");
+    let content_width =
+        inline_content_width(size.width).expect("benchmark widths have an inline content column");
     let mut live = view::normalize_live_with_registry(
         screen,
         compiler.theme(),
@@ -395,8 +395,8 @@ fn resize_preview(
     registry: &CommandRegistry,
     size: Size,
 ) -> RenderFrame {
-    let content_width = crate::ui::geometry::inline_content_width(size.width)
-        .expect("benchmark widths have an inline content column");
+    let content_width =
+        inline_content_width(size.width).expect("benchmark widths have an inline content column");
     let layout = view::layout_live_with_registry(
         screen,
         content_width,
@@ -483,7 +483,7 @@ fn new_theme_switch_cycle(mut case: RenderCase) -> usize {
 
     // Establish the pre-switch terminal state through the ordinary append path,
     // so the replay measured below is genuinely revising rows already emitted.
-    let content_width = crate::ui::geometry::inline_content_width(case.size.width)
+    let content_width = inline_content_width(case.size.width)
         .expect("benchmark widths have an inline content column");
     let settled = view::normalize_with_registry(
         &mut case.screen,
@@ -612,7 +612,7 @@ fn tall_answer(turn: usize) -> String {
 fn new_tool_batch_cycle(mut case: RenderCase) -> usize {
     let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = NewDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
-    let content_width = crate::ui::geometry::inline_content_width(case.size.width)
+    let content_width = inline_content_width(case.size.width)
         .expect("benchmark widths have an inline content column");
     let mut previous = RenderFrame::default();
 
@@ -656,7 +656,7 @@ fn new_tool_batch_cycle(mut case: RenderCase) -> usize {
 fn new_large_cement_append_cycle(mut case: RenderCase) -> usize {
     let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = NewDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
-    let content_width = crate::ui::geometry::inline_content_width(case.size.width)
+    let content_width = inline_content_width(case.size.width)
         .expect("benchmark widths have an inline content column");
     let mut previous = RenderFrame::default();
 

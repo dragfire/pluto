@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use pluto_engine::agent::{AgentEvent, ToolBatchCall, ToolStatus};
 
+use crate::ui::toolview::{GROUP_MIN, is_groupable};
+
 use super::{LiveContent, LiveToolRow, Rail, RunningTool, Screen, SettledTool, ToolGroupMember};
 
 impl Screen {
@@ -38,7 +40,7 @@ impl Screen {
 
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for &(_, name, _) in &calls {
-            if crate::ui::toolview::is_groupable(name) {
+            if is_groupable(name) {
                 *counts.entry(name).or_default() += 1;
             }
         }
@@ -47,7 +49,7 @@ impl Screen {
         let mut emitted: HashSet<&str> = HashSet::new();
         for &(_, name, args) in &calls {
             let count = counts.get(name).copied().unwrap_or(0);
-            if count < crate::ui::toolview::GROUP_MIN {
+            if count < GROUP_MIN {
                 rows.push(LiveToolRow::Individual {
                     name: name.to_string(),
                     args: args.to_string(),
@@ -198,7 +200,7 @@ impl Screen {
         }
         let collapsed: HashSet<&str> = counts
             .iter()
-            .filter(|&(_, &count)| count >= crate::ui::toolview::GROUP_MIN)
+            .filter(|&(_, &count)| count >= GROUP_MIN)
             .map(|(&name, _)| name)
             .collect();
 

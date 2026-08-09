@@ -758,10 +758,10 @@ mod tests {
 
     /// `(text, foreground, bold)` per span of a row — what the redesign is
     /// actually about, and invisible to `row_text`.
-    fn inks(row: &[crate::ui::render::Span]) -> Vec<(String, Option<Color>, bool)> {
+    fn inks(row: &[Span]) -> Vec<(String, Option<Color>, bool)> {
         row.iter()
             .map(|span| match span {
-                crate::ui::render::Span::Styled { text, style } => {
+                Span::Styled { text, style } => {
                     (text.clone(), style.foreground, style.attributes.bold)
                 }
                 other => (other.text().to_string(), None, false),

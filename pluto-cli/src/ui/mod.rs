@@ -21,12 +21,14 @@ pub mod view;
 #[cfg(test)]
 mod regression_seeds {
     use crate::theme::Theme;
+    use crate::ui::command::test_registry;
     use crate::ui::driver::NewDriver;
     use crate::ui::frame::FrameCompiler;
-    use crate::ui::geometry::Size;
+    use crate::ui::geometry::{Size, inline_content_width};
     use crate::ui::model::Screen;
     use crate::ui::render::{RenderFrame, RenderIntent};
     use crate::ui::term::{TermOp, VirtualTerminal};
+    use crate::ui::test_utils::norm;
     use crate::ui::view;
 
     #[test]
@@ -122,8 +124,8 @@ mod regression_seeds {
         screen.submit_input();
         let compiler = FrameCompiler::new(Theme::dark());
         let mut driver = NewDriver::new(VirtualTerminal::new(initial_width, height));
-        let initial_content_width = crate::ui::geometry::inline_content_width(initial_width)
-            .expect("fixture has usable inline width");
+        let initial_content_width =
+            inline_content_width(initial_width).expect("fixture has usable inline width");
         let initial = view::normalize(&mut screen, compiler.theme(), initial_content_width, height);
         let mut previous = compiler.compile_layout(initial, Size::new(initial_width, height));
         driver.render(&previous, &RenderFrame::default()).unwrap();
@@ -136,8 +138,8 @@ mod regression_seeds {
 
             driver.on_resize();
             driver.on_resize();
-            let content_width = crate::ui::geometry::inline_content_width(width)
-                .expect("fixture has usable inline width");
+            let content_width =
+                inline_content_width(width).expect("fixture has usable inline width");
             let next = view::normalize(&mut screen, compiler.theme(), content_width, height);
             let next = compiler.compile_layout(next, Size::new(width, height));
             driver.render(&next, &previous).unwrap();
@@ -162,7 +164,7 @@ mod regression_seeds {
                 .chain(driver.backend().visible_lines())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let transcript = crate::ui::test_utils::norm(&transcript);
+            let transcript = norm(&transcript);
             assert_eq!(
                 transcript.matches("uniquecementedresizeprompt").count(),
                 1,
@@ -215,7 +217,7 @@ mod regression_seeds {
     fn rapid_resize_stream_then_finish_replays_each_logical_block_once() {
         let theme = Theme::dark();
         let compiler = FrameCompiler::new(theme);
-        let registry = crate::ui::command::test_registry();
+        let registry = test_registry();
         let mut screen = Screen::new();
         screen.input = "unique prompt echo".into();
         screen.submit_input();
@@ -232,7 +234,7 @@ mod regression_seeds {
         ] {
             driver.backend_mut().resize(size.width, size.height);
             driver.on_resize();
-            let width = crate::ui::geometry::inline_content_width(size.width).unwrap();
+            let width = inline_content_width(size.width).unwrap();
             let preview = view::layout_live_with_registry(
                 &screen,
                 width,
@@ -253,7 +255,7 @@ mod regression_seeds {
         }
 
         let size = Size::new(80, 20);
-        let width = crate::ui::geometry::inline_content_width(size.width).unwrap();
+        let width = inline_content_width(size.width).unwrap();
         let mut live = view::normalize_live_with_registry(
             &mut screen,
             compiler.theme(),
@@ -284,7 +286,7 @@ mod regression_seeds {
         let canonical = history
             .iter()
             .filter(|line| !line.plain_text().is_empty())
-            .map(|line| crate::ui::test_utils::norm(&line.plain_text()))
+            .map(|line| norm(&line.plain_text()))
             .collect::<Vec<_>>();
         history.append(&mut live.lines);
         live.lines = history;
@@ -298,7 +300,7 @@ mod regression_seeds {
             .scrollback_lines()
             .into_iter()
             .chain(driver.backend().visible_lines())
-            .map(|line| crate::ui::test_utils::norm(&line))
+            .map(|line| norm(&line))
             .collect::<Vec<_>>();
         for line in canonical {
             assert_eq!(
@@ -341,9 +343,9 @@ mod regression_seeds {
     fn large_turn_complete_append_leaks_no_blank_rows_into_scrollback() {
         let theme = Theme::dark();
         let compiler = FrameCompiler::new(theme);
-        let registry = crate::ui::command::test_registry();
+        let registry = test_registry();
         let size = Size::new(80, 40);
-        let width = crate::ui::geometry::inline_content_width(size.width).unwrap();
+        let width = inline_content_width(size.width).unwrap();
 
         let mut screen = Screen::new();
         let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
@@ -393,7 +395,7 @@ mod regression_seeds {
             .backend()
             .scrollback_lines()
             .iter()
-            .map(|line| crate::ui::test_utils::norm(line))
+            .map(|line| norm(line))
             .collect::<Vec<_>>();
 
         // The leak's signature is a *run* of blank rows (~the old live
@@ -439,7 +441,7 @@ mod regression_seeds {
                     .backend()
                     .visible_lines()
                     .iter()
-                    .map(|line| crate::ui::test_utils::norm(line)),
+                    .map(|line| norm(line)),
             )
             .collect::<Vec<_>>();
         for (turn, prompt) in [
@@ -474,8 +476,8 @@ mod regression_seeds {
         mut after_frame: impl FnMut(usize, &NewDriver<VirtualTerminal>),
     ) -> NewDriver<VirtualTerminal> {
         let compiler = FrameCompiler::new(Theme::dark());
-        let registry = crate::ui::command::test_registry();
-        let width = crate::ui::geometry::inline_content_width(size.width).unwrap();
+        let registry = test_registry();
+        let width = inline_content_width(size.width).unwrap();
         let mut screen = Screen::new();
         let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
         let mut previous = RenderFrame::default();
@@ -512,7 +514,7 @@ mod regression_seeds {
             .backend()
             .scrollback_lines()
             .iter()
-            .map(|line| crate::ui::test_utils::norm(line))
+            .map(|line| norm(line))
             .collect()
     }
 
@@ -573,7 +575,7 @@ mod regression_seeds {
                     .backend()
                     .visible_lines()
                     .iter()
-                    .map(|line| crate::ui::test_utils::norm(line)),
+                    .map(|line| norm(line)),
             )
             .collect::<Vec<_>>();
         for index in 0..rows {

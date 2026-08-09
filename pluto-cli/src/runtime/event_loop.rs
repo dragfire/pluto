@@ -15,8 +15,12 @@ use crate::control;
 use crate::mock;
 use crate::theme::{Theme, ThemeCatalog, ThemeSelection};
 use crate::ui::command::builtin_registry;
-use crate::ui::contract::{Key, PromptDispatch, Reducer, TICK_INTERVAL, UiCommand, UiEvent};
+use crate::ui::contract::{
+    Key, PromptDispatch, Reducer, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
+};
+use crate::ui::geometry::{Position, Size, inline_content_width};
 use crate::ui::model::{Mode, UiLayout};
+use crate::ui::render::RenderIntent;
 use crate::ui::state::UiState;
 
 /// Dependencies for the interactive UI loop.
@@ -109,15 +113,10 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
         initial_theme,
         width,
         height,
-        crate::ui::geometry::Position::new(initial_cursor_col, initial_cursor_row),
+        Position::new(initial_cursor_col, initial_cursor_row),
         cli_config.ui.resize_reflow_row_limit(),
     );
-    if let Err(error) = renderer.render(
-        &mut state,
-        width,
-        height,
-        crate::ui::render::RenderIntent::Update,
-    ) {
+    if let Err(error) = renderer.render(&mut state, width, height, RenderIntent::Update) {
         let _ = crossterm::terminal::disable_raw_mode();
         return Err(error);
     }
@@ -212,12 +211,7 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
             match timer {
                 LoopTimer::Preview if renderer.preview_due(std::time::Instant::now()) => {
                     let (width, height) = state.size();
-                    renderer.render(
-                        &mut state,
-                        width,
-                        height,
-                        crate::ui::render::RenderIntent::ResizePreview,
-                    )?;
+                    renderer.render(&mut state, width, height, RenderIntent::ResizePreview)?;
                     renderer.mark_previewed();
                 }
                 LoopTimer::Reflow if renderer.reflow_due(std::time::Instant::now()) => {
@@ -235,7 +229,7 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                         );
                         continue;
                     }
-                    if crate::ui::geometry::inline_content_width(reported.0).is_none() {
+                    if inline_content_width(reported.0).is_none() {
                         renderer.postpone_reflow(std::time::Instant::now());
                         continue;
                     }
@@ -243,9 +237,9 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                         &mut state,
                         reported.0,
                         reported.1,
-                        crate::ui::render::RenderIntent::ResizeReflow,
+                        RenderIntent::ResizeReflow,
                     )?;
-                    renderer.mark_reflowed(crate::ui::geometry::Size::new(reported.0, reported.1));
+                    renderer.mark_reflowed(Size::new(reported.0, reported.1));
                     if renderer.take_followup_recheck() {
                         followup_recheck_at =
                             Some(tokio::time::Instant::now() + RESIZE_FOLLOWUP_DELAY);
@@ -254,9 +248,7 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                 LoopTimer::FollowupRecheck => {
                     followup_recheck_at = None;
                     let reported = crossterm::terminal::size().unwrap_or_else(|_| state.size());
-                    if renderer.last_reflowed_size()
-                        != Some(crate::ui::geometry::Size::new(reported.0, reported.1))
-                    {
+                    if renderer.last_reflowed_size() != Some(Size::new(reported.0, reported.1)) {
                         let _ = state.reduce(UiEvent::Resize {
                             width: reported.0,
                             height: reported.1,
@@ -271,12 +263,7 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                 }
                 LoopTimer::None if needs_draw && !renderer.resize_pending() => {
                     let (width, height) = state.size();
-                    renderer.render(
-                        &mut state,
-                        width,
-                        height,
-                        crate::ui::render::RenderIntent::Update,
-                    )?;
+                    renderer.render(&mut state, width, height, RenderIntent::Update)?;
                 }
                 LoopTimer::None | LoopTimer::Preview | LoopTimer::Reflow => {}
             }
@@ -516,7 +503,7 @@ async fn handle_ui_message<H: HistoryStore + Send + Sync + 'static>(
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_effects<H: HistoryStore + Send + Sync + 'static>(
-    effects: Vec<crate::ui::contract::UiEffect>,
+    effects: Vec<UiEffect>,
     dispatch: PromptDispatch,
     state: &UiState,
     runner: &Arc<AgentRunner<H>>,

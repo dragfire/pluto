@@ -15,6 +15,7 @@ use pluto_engine::store::SqliteStore;
 use pluto_engine::tools::{ExecutionContext, ExecutionPolicy};
 
 use super::session;
+use crate::paths::{config_path, migrate_workspace_config};
 
 const EVENT_SCHEMA: &str = "pluto.events/v1";
 
@@ -385,8 +386,8 @@ fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Resul
 }
 
 fn load_optional_config() -> Result<EngineConfig> {
-    crate::paths::migrate_workspace_config()?;
-    let config_path = crate::paths::config_path()?;
+    migrate_workspace_config()?;
+    let config_path = config_path()?;
     if config_path.exists() {
         EngineConfig::load(config_path.to_str().unwrap())
     } else {

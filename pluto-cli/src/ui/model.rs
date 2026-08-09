@@ -1,8 +1,13 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ui::command::{
-    CommandId, CommandParseError, CommandPath, CommandRegistry, CompletionItem,
+    ArgumentSchema, CommandId, CommandParseError, CommandPath, CommandRegistry, CompletionItem,
 };
+use crate::ui::components::transcript::reasoning_may_clip;
+use crate::ui::toolview::is_truncated;
+
+#[cfg(test)]
+use crate::ui::command::test_registry;
 use pluto_engine::agent::ToolStatus;
 use pluto_engine::store::{Message as StoredMessage, Role};
 
@@ -194,7 +199,7 @@ impl LiveContent {
         match self {
             LiveContent::ToolComplete {
                 name, args, output, ..
-            } => crate::ui::toolview::is_truncated(name, args, output),
+            } => is_truncated(name, args, output),
             LiveContent::ToolGroup { .. } => true,
             _ => false,
         }
@@ -209,9 +214,7 @@ impl LiveContent {
     /// width" — never a thought silently stuck behind a key that does nothing.
     pub(crate) fn is_clippable_reasoning(&self) -> bool {
         match self {
-            LiveContent::Reasoning(reasoning) => {
-                crate::ui::components::transcript::reasoning_may_clip(reasoning.text())
-            }
+            LiveContent::Reasoning(reasoning) => reasoning_may_clip(reasoning.text()),
             _ => false,
         }
     }
@@ -642,7 +645,7 @@ impl Screen {
 
     #[cfg(test)]
     pub fn push_char(&mut self, c: char) {
-        let registry = crate::ui::command::test_registry();
+        let registry = test_registry();
         self.push_char_with_registry(c, &registry);
     }
 
@@ -653,7 +656,7 @@ impl Screen {
 
     #[cfg(test)]
     pub fn pop_char(&mut self) {
-        let registry = crate::ui::command::test_registry();
+        let registry = test_registry();
         self.pop_char_with_registry(&registry);
     }
 
@@ -666,7 +669,7 @@ impl Screen {
     /// entry point for completing a command or injecting text (paste/controller).
     #[cfg(test)]
     pub fn set_input(&mut self, input: impl Into<String>) {
-        let registry = crate::ui::command::test_registry();
+        let registry = test_registry();
         self.set_input_with_registry(input, &registry);
     }
 
@@ -703,7 +706,7 @@ impl Screen {
     /// matched against root names or submenu leaf slugs.
     #[cfg(test)]
     pub fn palette_candidates(&self) -> Vec<CompletionItem> {
-        let registry = crate::ui::command::test_registry();
+        let registry = test_registry();
         self.palette_candidates_with_registry(&registry)
     }
 
@@ -736,7 +739,7 @@ impl Screen {
     /// Move the palette selection up (wrap-around). No-op when closed.
     #[cfg(test)]
     pub fn palette_up(&mut self) {
-        let registry = crate::ui::command::test_registry();
+        let registry = test_registry();
         self.palette_up_with_registry(&registry);
     }
 
@@ -762,7 +765,7 @@ impl Screen {
     /// Move the palette selection down (wrap-around). No-op when closed.
     #[cfg(test)]
     pub fn palette_down(&mut self) {
-        let registry = crate::ui::command::test_registry();
+        let registry = test_registry();
         self.palette_down_with_registry(&registry);
     }
 
@@ -803,7 +806,7 @@ impl Screen {
 
     #[cfg(test)]
     pub fn palette_enter(&mut self) -> bool {
-        let registry = crate::ui::command::test_registry();
+        let registry = test_registry();
         self.palette_enter_with_registry(&registry)
     }
 
@@ -829,10 +832,7 @@ impl Screen {
                 let descriptor = registry
                     .command(&command)
                     .expect("completion command exists");
-                if matches!(
-                    descriptor.schema(),
-                    crate::ui::command::ArgumentSchema::Enum(_)
-                ) {
+                if matches!(descriptor.schema(), ArgumentSchema::Enum(_)) {
                     self.input = format!("{} ", descriptor.path().display());
                     self.palette = Some(PaletteState {
                         path: descriptor.path().clone(),
@@ -853,7 +853,7 @@ impl Screen {
 
     #[cfg(test)]
     pub fn palette_left(&mut self) -> bool {
-        let registry = crate::ui::command::test_registry();
+        let registry = test_registry();
         self.palette_left_with_registry(&registry)
     }
 
@@ -923,10 +923,8 @@ impl Screen {
                 command.path().starts_with(&words[..length])
                     && command.path().segment_count() == length
             }) {
-                if matches!(
-                    command.schema(),
-                    crate::ui::command::ArgumentSchema::Enum(_)
-                ) && (trailing_space || words.len() > length)
+                if matches!(command.schema(), ArgumentSchema::Enum(_))
+                    && (trailing_space || words.len() > length)
                 {
                     desired_path = command.path().clone();
                     argument_command = Some(command.id().clone());
@@ -1204,6 +1202,7 @@ mod tests {
         CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Rail, ReasoningState, Screen,
         UiLayout, paragraph_boundary,
     };
+    use crate::ui::command::test_registry;
     use pluto_engine::agent::{AgentEvent, ToolStatus};
     use pluto_engine::store::{Message as StoredMessage, Role};
 
@@ -1718,7 +1717,7 @@ mod tests {
 
     #[test]
     fn palette_state_is_registry_backed() {
-        let registry = crate::ui::command::test_registry();
+        let registry = test_registry();
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 5);

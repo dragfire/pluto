@@ -6,6 +6,7 @@ use pluto_engine::store::{HistoryStore, Message, Role, SqliteStore};
 
 use super::renderer::ActiveRenderer;
 use crate::config::CliConfig;
+use crate::paths::config_path;
 use crate::theme::{ThemeCatalog, ThemeSelection};
 use crate::ui::contract::{PromptDispatch, UiEffect};
 use crate::ui::model::Screen;
@@ -120,7 +121,7 @@ fn persist_ui_config(screen: &Screen, selection: &ThemeSelection) {
     let ThemeSelection::Bundled(theme_name) = selection else {
         return;
     };
-    let Ok(config_path) = crate::paths::config_path() else {
+    let Ok(config_path) = config_path() else {
         return;
     };
     if let Err(error) = CliConfig::persist_ui(

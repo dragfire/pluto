@@ -950,6 +950,7 @@ fn diff_color(line: &str, theme: &Theme) -> crossterm::style::Color {
 mod tests {
     use super::*;
     use crate::ui::components::text::row_text;
+    use crate::ui::render::Span;
 
     /// The body's rendered rows as plain text, gutter included.
     fn body(view: &ToolView, width: u16) -> Vec<String> {
@@ -991,8 +992,8 @@ mod tests {
 
         let theme = Theme::dark();
         let rendered = view.rows(view.len(), 40, &theme);
-        let color = |span: &crate::ui::render::Span| match span {
-            crate::ui::render::Span::Styled { style, .. } => style.foreground.unwrap(),
+        let color = |span: &Span| match span {
+            Span::Styled { style, .. } => style.foreground.unwrap(),
             other => panic!("expected styled span, got {other:?}"),
         };
         // Every row is a muted gutter span followed by the line in its own ink:

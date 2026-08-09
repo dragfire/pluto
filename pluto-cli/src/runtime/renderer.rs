@@ -6,7 +6,7 @@ use crate::theme::Theme;
 use crate::ui::backend::CrosstermBackend;
 use crate::ui::driver::NewDriver;
 use crate::ui::frame::FrameCompiler;
-use crate::ui::geometry::Size;
+use crate::ui::geometry::{Position, Size, inline_content_width};
 use crate::ui::render::{RenderFrame, RenderIntent};
 use crate::ui::state::UiState;
 
@@ -110,7 +110,7 @@ impl ActiveRenderer {
         theme: Theme,
         width: u16,
         height: u16,
-        initial_cursor: crate::ui::geometry::Position,
+        initial_cursor: Position,
         resize_reflow_max_rows: Option<usize>,
     ) -> Self {
         let size = Size::new(width, height);
@@ -222,7 +222,7 @@ impl ActiveRenderer {
         height: u16,
         intent: RenderIntent,
     ) -> Result<()> {
-        if crate::ui::geometry::inline_content_width(width).is_none() {
+        if inline_content_width(width).is_none() {
             return Ok(());
         }
 
