@@ -1,3 +1,10 @@
+//! Native-history rebuild regressions, driven through a real terminal.
+//!
+//! Cemented transcript rows live in the terminal's own scrollback and are
+//! emitted exactly once, so every rebuild — a resize reflow, a theme swap —
+//! has to purge and replay them. Nothing below the driver can observe whether
+//! that actually happened, which is why these tests run tmux.
+
 #![cfg(unix)]
 
 use std::path::Path;
@@ -87,12 +94,23 @@ impl TmuxServer {
         Ok(output)
     }
 
-    /// The pane's full native history, scrollback included.
-    fn capture(&self) -> String {
+    /// The pane's full native history, scrollback included. With `escapes`,
+    /// tmux re-emits the SGR sequences it captured, which is the only way to
+    /// see what color a row was actually painted in.
+    fn capture_pane(&self, escapes: bool) -> String {
+        let mut args = vec!["capture-pane", "-p"];
+        if escapes {
+            args.push("-e");
+        }
+        args.extend_from_slice(&["-t", &self.pane, "-S", "-10000"]);
         let output = self
-            .run_checked(&["capture-pane", "-p", "-t", &self.pane, "-S", "-10000"])
+            .run_checked(&args)
             .expect("capture tmux native history");
         String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn capture(&self) -> String {
+        self.capture_pane(false)
     }
 
     /// Capture until `settled` accepts what it sees, or `timeout` elapses.
@@ -101,9 +119,18 @@ impl TmuxServer {
     /// to the caller's own assertions, which say what was actually wrong with
     /// the frame — a bare "timed out" would describe nothing.
     fn capture_until(&self, timeout: Duration, settled: impl Fn(&str) -> bool) -> String {
+        self.capture_pane_until(false, timeout, settled)
+    }
+
+    fn capture_pane_until(
+        &self,
+        escapes: bool,
+        timeout: Duration,
+        settled: impl Fn(&str) -> bool,
+    ) -> String {
         let deadline = Instant::now() + timeout;
         loop {
-            let capture = self.capture();
+            let capture = self.capture_pane(escapes);
             if settled(&capture) || Instant::now() >= deadline {
                 return capture;
             }
@@ -158,10 +185,7 @@ fn occurrences(haystack: &str, needle: &str) -> usize {
 
 #[test]
 fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
-    if !matches!(
-        Command::new("tmux").arg("-V").output(),
-        Ok(output) if output.status.success()
-    ) {
+    if !tmux_available() {
         eprintln!("skipping tmux resize regression: tmux is unavailable");
         return;
     }
@@ -249,5 +273,155 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
     assert!(
         borders_balanced(&capture),
         "partial border from an intermediate width:\n{capture}"
+    );
+}
+
+/// Whether tmux is usable here; both tests skip rather than fail without it.
+fn tmux_available() -> bool {
+    matches!(
+        Command::new("tmux").arg("-V").output(),
+        Ok(output) if output.status.success()
+    )
+}
+
+/// A `HOME` of its own, holding the minimum config `bootstrap::run` demands.
+///
+/// `/theme` persists the chosen theme to `~/.pluto/config.toml`. Run against
+/// the real `HOME`, this test would rewrite the developer's own settings, so
+/// it brings a home directory with it.
+struct IsolatedHome {
+    root: tempfile::TempDir,
+}
+
+impl IsolatedHome {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("temp home");
+        let pluto = root.path().join(".pluto");
+        std::fs::create_dir_all(&pluto).expect("temp ~/.pluto");
+        std::fs::write(
+            pluto.join("config.toml"),
+            r#"default_model = "mock/mock"
+
+[agent]
+active_provider = "mock"
+
+[models."mock/mock"]
+max_context_size = 200000
+model = "mock"
+provider = "mock"
+
+[providers.mock]
+api_key_env = "DUMMY_KEY"
+base_url = "http://localhost:1/v1"
+model = "mock"
+type = "openai"
+"#,
+        )
+        .expect("temp config");
+        Self { root }
+    }
+
+    fn path(&self) -> &Path {
+        self.root.path()
+    }
+}
+
+/// The SGR foreground sequence tmux reports for a theme role, e.g.
+/// `38;2;149;127;184`. Read from the shipped asset rather than written as a
+/// literal, so correcting a palette does not silently invalidate this test.
+fn role_sequence(
+    slug: &str,
+    role: fn(&pluto_cli::theme::Theme) -> crossterm::style::Color,
+) -> String {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("pluto-cli package has a workspace parent");
+    let catalog = pluto_cli::theme::ThemeCatalog::load(workspace);
+    let loaded = catalog
+        .resolve(pluto_cli::theme::ThemeSelection::Bundled(slug.into()))
+        .unwrap_or_else(|error| panic!("bundled theme {slug} must resolve: {error}"));
+    let crossterm::style::Color::Rgb { r, g, b } = role(&loaded.theme) else {
+        panic!("theme assets are always 24-bit colors");
+    };
+    format!("38;2;{r};{g};{b}")
+}
+
+/// `/theme` must recolor the transcript already in scrollback, not just the
+/// live region and chrome. Cement is emit-once, so the switch only lands if
+/// `ActiveRenderer::set_theme` schedules the reflow that purges and replays it.
+#[test]
+fn theme_switch_repaints_cemented_native_history() {
+    if !tmux_available() {
+        eprintln!("skipping tmux theme regression: tmux is unavailable");
+        return;
+    }
+
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = package
+        .parent()
+        .expect("pluto-cli package has a workspace parent");
+    let binary = Path::new(env!("CARGO_BIN_EXE_pluto-cli"));
+    // The same never-quitting fixture the resize test uses: playback must
+    // outlive the switch, or the alternate screen goes with the process.
+    let fixture = package.join("fixtures/resize-reflow.jsonl");
+    let home = IsolatedHome::new();
+    // Themes resolve relative to the working directory, so the workspace root
+    // is not incidental here — from anywhere else the catalog is empty and
+    // every switch is rejected.
+    let command = format!(
+        "cd {} && HOME={} {} --mock-playback {}; pluto_status=$?; sleep 3; exit $pluto_status",
+        shell_quote(workspace),
+        shell_quote(home.path()),
+        shell_quote(binary),
+        shell_quote(&fixture),
+    );
+    let server = TmuxServer::start(&command).expect("start isolated tmux server");
+
+    let started = server.capture_until(Duration::from_secs(15), |capture| {
+        capture.contains(TURN_ONE[3])
+    });
+    assert!(
+        started.contains(TURN_ONE[3]),
+        "pluto never cemented its first turn:\n{started}"
+    );
+
+    let before = server.capture_pane(true);
+    let wave = role_sequence("kanagawa-wave", |theme| theme.tool_call);
+    let dracula = role_sequence("dracula", |theme| theme.tool_call);
+    assert!(
+        before.contains(&wave),
+        "expected the default palette's tool-call color ({wave}) before the switch"
+    );
+
+    server
+        .run_checked(&["send-keys", "-t", &server.pane, "/theme dracula", "Enter"])
+        .expect("type the theme command");
+
+    let after = server.capture_pane_until(true, Duration::from_secs(10), |capture| {
+        capture.contains(&dracula) && !capture.contains(&wave)
+    });
+    assert!(
+        after.contains(&dracula),
+        "the tool headline kept its old color after /theme; \
+         cemented rows were never repainted:\n{after}"
+    );
+    assert!(
+        !after.contains(&wave),
+        "part of the transcript is still painted in the previous palette:\n{after}"
+    );
+
+    // A repaint that loses or duplicates history is not a repaint. Compare the
+    // text, which the switch must leave exactly as it was.
+    let plain = server.capture();
+    for unique in TURN_ONE {
+        assert_eq!(
+            occurrences(&plain, unique),
+            1,
+            "{unique:?} was lost or duplicated by the theme repaint:\n{plain}"
+        );
+    }
+    assert!(
+        borders_balanced(&plain),
+        "partial border after the theme repaint:\n{plain}"
     );
 }

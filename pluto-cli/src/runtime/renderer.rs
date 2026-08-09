@@ -130,6 +130,14 @@ impl ActiveRenderer {
 
     pub(super) fn set_theme(&mut self, theme: Theme) {
         self.compiler.set_theme(theme);
+        // A theme swap invalidates every cemented row, but cement is emit-once
+        // (`FrameCompiler::plan_scrollback` gates on a monotonic watermark), so
+        // an append-only `Update` can never revise what is already in
+        // scrollback. The reflow path is the only mechanism that rebuilds
+        // history from the model, and it already re-renders with whatever theme
+        // is installed. Not routed through `observe_resize`, which early-returns
+        // when the size is unchanged — exactly the theme-switch case.
+        self.reflow.schedule_immediate_reflow();
     }
 
     /// Record a pending resize. No terminal I/O occurs until the next render.
@@ -311,6 +319,21 @@ mod resize_state_tests {
         assert_eq!(state.last_observed_size, Some(final_size));
         assert_eq!(state.last_reflowed_size, Some(Size::new(80, 20)));
         assert!(state.pending_until.is_some());
+    }
+
+    /// Pins the Change-1 trigger without building an `ActiveRenderer`, which
+    /// would need a live terminal: `set_theme`'s whole contribution is this
+    /// call, and the event loop keys off `pending_until` alone.
+    #[test]
+    fn an_immediate_reflow_is_due_at_once() {
+        let mut state = TranscriptReflowState::new();
+        let now = Instant::now();
+        assert!(!state.reflow_due(now));
+
+        state.schedule_immediate_reflow();
+
+        assert!(state.pending_until.is_some());
+        assert!(state.reflow_due(Instant::now()));
     }
 
     #[test]
