@@ -2,11 +2,14 @@
 
 ## Status
 
-All three phases implemented, plus a fix for a trap the two of them created together, and an
-offline replay harness that was not in the plan. The code is done; the verification is not. The
-post-change ratios under Verification -> Outstanding still need sessions run against this build —
-the replay corpus cannot substitute, because it records behaviour under the algorithm being
-replaced.
+All three phases implemented, plus a fix for a trap the two of them created together, an offline
+replay harness, and a 12-run live A/B — neither of the last two in the plan.
+
+The mechanism is verified in production: the old build drops messages where the new build elides
+tool results, 3 runs against 3. **The savings are not verified**, and one part of the original pitch
+is refuted — input tokens *per call* went up, not down, because elision retains what dropping threw
+away. Total-token savings remain unmeasured: at n=3 the variance between runs of one build swamped
+the difference between builds. See Verification.
 
 Four things the code corrected in the plan as written:
 
@@ -137,18 +140,56 @@ Files: `pluto-engine/src/tools/fs/read.rs` (description only).
   provider-reported prompt count for the last call (`pluto-cli/src/ui/model.rs:501-504`), derived
   from nothing this plan touched. No renderer change, and none was needed.
 
+### Live A/B, 12 headless runs — mechanism confirmed, savings not
+
+Run with `pluto run` against `opencode/deepseek-v4-flash-free`: two builds (`c15ff2d`, before
+elision and the ledger, vs `HEAD`), two tasks (read-only exploration, small code change), three runs
+each, interleaved, isolated workspace and state dir per run, 128 KB budget.
+
+**Confirmed — the mechanism swapped in production, 3/3 against 3/3.** On the exploration task every
+old-build run reported `dropped 9..14 earlier messages`; every new-build run reported
+`elided 2..10 earlier tool results`. That is Phase 1 doing exactly what it was built to do, against a
+real model, not a fixture.
+
+**Confirmed — and it contradicts the original pitch.** Input tokens *per LLM call* went **up**:
+16,224 -> 19,303 (edit) and 16,667 -> 18,832 (explore). Elision retains stubs and reasoning where
+dropping retained nothing, so the request is slightly larger, exactly as the offline replay
+predicted. Elision buys retention, not smaller requests.
+
+**Not demonstrated — total token savings.** Between-run variance at the same build swamps the
+difference between builds:
+
+| Task | Old input tokens (per run) | New input tokens (per run) | Mean delta |
+| --- | --- | --- | --- |
+| explore | 99k / 186k / 115k | 72k / 161k / 124k | -10.6% |
+| edit | 265k / 291k / 190k | 322k / 399k / 32k | +0.9% |
+
+At n=3 with that spread, neither number means anything. Do not cite them.
+
+**Weak signal — repeat reads on the edit task** fell 19.7% -> 9.4% of whole-file reads (bytes
+7.3% -> 4.0%), but the ledger's own notice fired only **once** across all six new-build runs. Most of
+the difference is the model taking a different path, not the ledger short-circuiting a read.
+
+**Why it is underpowered, and what would fix it.** These sessions ran 20-41 messages; the corpus
+sessions that produced the 38% re-read rate ran up to 296. The re-read loop is a *long-session*
+phenomenon — a short task neither fills the budget repeatedly nor revisits files. The exploration
+task never re-read a file at all, on either build, so it could not exercise the ledger. A real answer
+needs tasks large enough to produce 100+ message sessions, and more than three samples.
+
 ### Outstanding
 
-The replay corpus cannot close these: it was recorded *under the old algorithm*, so its re-reads are
-already in the history. Each needs sessions actually run against this build, then the same queries
-re-run over a fresh database and compared with the baseline table above.
+A 12-run live A/B (above) confirmed the mechanism but did not close these: its sessions were too
+short — 20-41 messages against corpus sessions of up to 296 — to reproduce a phenomenon that only
+appears in long ones. Closing them needs tasks that produce 100+ message sessions and more than three
+samples per side.
 
 - Redundant `read_file` ratio (baseline 38% by the ledger's own rule) — target under 10%.
 - Re-read bytes as a share of `read_file` bytes (baseline 50%) — target under 15%.
 - Tool-result share of conversation bytes (baseline 98.7%) — expect a large drop after Phase 1.
-- Total input tokens for a fixed task. Use a scripted fixture so the comparison is honest, and run it
-  against a free or local model — the cheap version is one task at `git checkout aa508fd~1` and again
-  at HEAD, comparing `sum(length(content))` for the two session rows.
+- Total input tokens for a fixed task. Measured, inconclusive: between-run variance at one build
+  swamped the between-build difference at n=3. The harness for this exists — `scratchpad/ab/` pattern:
+  two builds via `git worktree`, `pluto run --state-dir` per run, token totals from the `usage`
+  records in `--events`. Re-run it with longer tasks rather than rebuilding it.
 
 Plus the existing gates:
 
