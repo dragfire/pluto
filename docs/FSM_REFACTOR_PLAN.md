@@ -2,7 +2,9 @@
 
 ## 0. Context
 
-This plan supersedes the sketch in `docs/FSM_REFACTOR.md`. It refactors `pluto-engine/src/agent.rs` from a synchronous `step_agent` loop into an event-driven actor model with pure state transitions and concurrent background tasks.
+This plan supersedes an earlier sketch (a 4-variant `AgentState` with
+`FsmInput`/`UserMessage` naming, since deleted — see git history for
+`docs/FSM_REFACTOR.md`). It refactors `pluto-engine/src/agent.rs` from a synchronous `step_agent` loop into an event-driven actor model with pure state transitions and concurrent background tasks.
 
 > **Amendment (D8 revised):** the original D8 split `Thinking` into three
 > unit variants (`Thinking`/`Streaming`/`Reasoning`). In review, the three
@@ -45,7 +47,7 @@ This plan supersedes the sketch in `docs/FSM_REFACTOR.md`. It refactors `pluto-e
 | Naming | `FsmInput` → `AgentInput`; `UserMessage` → `Prompt`; `AgentEvent` unchanged; `AgentState` gains `AwaitingLlm { phase: LlmPhase }` (D8, amended) |
 | Cancel mechanics | `CancellationToken` per LLM task + `LlmCancelled` variant (no payload — task saves partial text before sending) |
 | Phase ordering | CLI rewrite is the **last** phase |
-| CLI model | CLI is event-driven — receives `AgentEvent`s and renders directly. No `AgentPhase`, no parallel FSM. Frontends call `Agent::prompt()` / `Agent::cancel()` — they never see `AgentInput`. See `docs/UI_REFACTOR_PLAN.md`. |
+| CLI model | CLI is event-driven — receives `AgentEvent`s and renders directly. No `AgentPhase`, no parallel FSM. Frontends call `Agent::prompt()` / `Agent::cancel()` — they never see `AgentInput`. See `docs/plans/done/UI_REFACTOR_PLAN.md`. |
 
 ## 2. Target architecture
 
@@ -401,7 +403,7 @@ All phases ship as **scaffolding only** (`todo!()` bodies) per AGENTS.md, until 
 
 ### Phase 7 — CLI integration rewrite
 
-**This phase is now driven by `docs/UI_REFACTOR_PLAN.md`** — the CLI is event-driven, with no `AgentPhase` and no parallel FSM. This section summarizes the engine-side changes only.
+**This phase is now driven by `docs/plans/done/UI_REFACTOR_PLAN.md`** — the CLI is event-driven, with no `AgentPhase` and no parallel FSM. This section summarizes the engine-side changes only.
 
 - `run_loop` is spawned **once at startup** as a long-lived task (not per-turn).
 - Channel wiring:
@@ -418,7 +420,7 @@ All phases ship as **scaffolding only** (`todo!()` bodies) per AGENTS.md, until 
   2. **No `handle.abort()`** — `run_loop` handles cancellation via `CancellationToken`. Abort is only a forced fallback if `run_loop` itself wedges (remove after verification).
 - **No `AgentPhase`** — the CLI renders directly from `AgentEvent`s via the
   `Screen -> Frame -> TermOp -> TermSink` pipeline. See
-  `docs/UI_REFACTOR_PLAN.md` for the full CLI design.
+  `docs/plans/done/UI_REFACTOR_PLAN.md` for the full CLI design.
 - **No `AgentInput` import in CLI** — the CLI calls `runner.prompt()` / `runner.cancel()`. It never constructs or sends `AgentInput` variants.
 - Files: `pluto-cli/src/main.rs`, `pluto-cli/src/app.rs`, `pluto-cli/src/ui/`
 

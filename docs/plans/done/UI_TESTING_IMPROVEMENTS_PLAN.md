@@ -1,7 +1,7 @@
 # Plan: UI testing improvements (differential oracle, metamorphic invariants, goldens)
 
 Handoff plan for hardening the `pluto-cli` inline-UI test suite beyond the
-current proptest invariants. Follows `docs/UI_INLINE_REPAINT_PLAN.md` (already
+current proptest invariants. Follows `docs/plans/done/UI_INLINE_REPAINT_PLAN.md` (already
 implemented in commits `90c9cd2` and `5d45747`).
 
 ## Context for the implementing agent

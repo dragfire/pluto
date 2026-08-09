@@ -1805,7 +1805,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Tool expansion (docs/UI_TOOL_EXPAND_PLAN.md): truncation + append-only
+    // Tool expansion (docs/plans/done/UI_TOOL_EXPAND_PLAN.md): truncation + append-only
     // expansion. Expansion cements a new ToolExpanded item and never mutates
     // the truncated ToolComplete original.
     // -----------------------------------------------------------------------

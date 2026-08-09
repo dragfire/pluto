@@ -1,3 +1,0 @@
-# Project Summary
-
-This is a Rust workspace project focused on building a terminal user interface (TUI) application using the Ratatui library. The project consists of three main crates: `repomap` (likely for dependency or repository mapping), `pluto-engine` (the core logic/visualization engine), and `pluto-cli` (the command-line interface). Recent commits show the project is in active development with a focus on TUI migration, stream handling for real-time updates, theme support, and UI enhancements like scrolling and mouse interaction. The application appears to be a monitoring or visualization tool that displays dynamic data streams and provides an interactive terminal-based experience.

@@ -1334,7 +1334,7 @@ mod tests {
         }
     }
 
-    /// Tool expansion (docs/UI_TOOL_EXPAND_PLAN.md): a >`MAX_TOOL_BODY_LINES`
+    /// Tool expansion (docs/plans/done/UI_TOOL_EXPAND_PLAN.md): a >`MAX_TOOL_BODY_LINES`
     /// `ToolComplete` renders truncated with a `#n` ordinal + expand hint; a
     /// `ToolExpanded` item renders the full block in BOTH layouts.
     #[test]
@@ -1450,12 +1450,12 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Golden content snapshots (Step 4 of UI_TESTING_IMPROVEMENTS_PLAN.md).
+    // Golden content snapshots (Step 4 of docs/plans/done/UI_TESTING_IMPROVEMENTS_PLAN.md).
     // Review/update with `cargo insta review`; the committed `.snap` files are
     // the byte-level contract for glyphs, padding, wrapping, and styling.
     // -----------------------------------------------------------------------
 
-    /// Slash-command palette (docs/UI_SLASH_PALETTE_PLAN.md): bare `/` lists
+    /// Slash-command palette (docs/plans/done/UI_SLASH_PALETTE_PLAN.md): bare `/` lists
     /// all commands with the first row selected, a typed filter narrows to one
     /// candidate, and an unmatched prefix shows the "no matching command" row.
     /// Width 20 exercises truncation; palette rows must stay one line wide.
