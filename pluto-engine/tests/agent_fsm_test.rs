@@ -1101,6 +1101,78 @@ tools = "maybe"
         loop_handle.abort();
     }
 
+    /// The lost-prompt defect, at the actor-loop level: a `Prompt` sent while
+    /// `CancelRequested` is still in flight (the engine has not yet reached
+    /// `Idle`/emitted `TurnCancelled`) must be dropped, not silently start a
+    /// second turn interleaved with the first's teardown. This is the engine
+    /// half of the UI's `Busy -> Cancelling -> Idle` contract: the UI relies
+    /// on `transition`'s `AwaitingLlm` arm actually dropping a stray `Prompt`
+    /// (rather than queuing/starting it) to justify locking the composer
+    /// instead of queuing the new text itself.
+    #[tokio::test]
+    async fn prompt_during_cancellation_window_is_dropped_not_started() {
+        let provider = MockProvider::blocking(
+            "mock",
+            vec![
+                StreamEvent::TextChunk("partial".into()),
+                // No Done event — the stream only ends via cancellation.
+            ],
+        );
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+        let session_id = "test-cancel-then-prompt".to_string();
+
+        let runner_clone = Arc::clone(&runner);
+        let sid = session_id.clone();
+        let loop_handle = tokio::spawn(async move { runner_clone.run_loop(&sid, input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("hi".into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Back-to-back on the same channel, no gap: exactly the sequence the
+        // review called out — CancelRequested, then a new Prompt, before the
+        // engine has reported LlmCancelled/TurnCancelled.
+        input_tx.send(AgentInput::CancelRequested).await.unwrap();
+        input_tx
+            .send(AgentInput::Prompt("new request".into()))
+            .await
+            .unwrap();
+
+        let mut events = vec![];
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
+        {
+            events.push(event);
+        }
+
+        // The engine settles at Idle — not mid-way through a second turn it
+        // silently started for the dropped prompt.
+        assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
+
+        // Exactly one TurnCancelled: the dropped prompt did not trigger a
+        // second cancellation or a phantom completion.
+        let cancelled_count = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::TurnCancelled))
+            .count();
+        assert_eq!(cancelled_count, 1);
+
+        // The dropped prompt was never recorded — `record_prompt` only runs
+        // for a Prompt the FSM actually accepts (Idle/Faulted), and this one
+        // arrived in AwaitingLlm.
+        let history = runner.history(&session_id).await.unwrap();
+        assert!(history.iter().any(|message| message.content == "partial"));
+        assert!(
+            !history
+                .iter()
+                .any(|message| message.content == "new request")
+        );
+
+        loop_handle.abort();
+    }
+
     /// Faulted recovery: a Prompt after Faulted returns to AwaitingLlm.
     #[tokio::test]
     async fn faulted_recovery() {

@@ -9,13 +9,46 @@ use pluto_engine::agent::{AgentEvent, ToolBatchCall, ToolStatus};
 
 use crate::ui::toolview::{GROUP_MIN, is_groupable};
 
-use super::{LiveContent, LiveToolRow, Rail, RunningTool, Screen, SettledTool, ToolGroupMember};
+use super::{
+    BusyState, LiveContent, LiveToolRow, Rail, RunningTool, Screen, SettledTool, ToolGroupMember,
+};
 
 impl Screen {
+    /// Immediate cancel: flush whatever the turn already produced and go
+    /// straight to `Idle`. Used by the mock/fixture bridge (`UiCommand::Cancel`),
+    /// which reconciles a driver that has already cancelled its (synthetic,
+    /// single-threaded) runner — there is no live background task racing this
+    /// call, so there is nothing to wait for.
     pub fn cancel(&mut self) {
         self.flush_batch();
         self.live = LiveContent::Empty;
-        self.busy = false;
+        self.busy = BusyState::Idle;
+    }
+
+    /// Ctrl-C against a real, still-running engine: request cancellation
+    /// without declaring the turn over. The composer stays locked
+    /// (`Screen::is_cancelling`) until `AgentEvent::TurnCancelled` confirms
+    /// the actor loop actually reached `Idle` — the old task can still be
+    /// mid-flight (in-flight tool `JoinHandle`s, a not-yet-aborted LLM
+    /// stream) and could still emit events between now and then.
+    pub fn begin_cancel(&mut self) {
+        self.live = LiveContent::Spinner {
+            label: "Cancelling".to_string(),
+        };
+        self.busy = BusyState::Cancelling;
+    }
+
+    /// Report activity from the live turn (`Busy`), without downgrading a
+    /// `Cancelling` composer back to plain `Busy`. Once Ctrl-C has been
+    /// pressed, the old task's stray in-flight events (a text chunk already
+    /// queued before the cancellation token landed, a tool result racing the
+    /// abort) must not make the composer look re-armed — only
+    /// `AgentEvent::TurnCancelled` (via `on_turn_complete`) may clear
+    /// `Cancelling`.
+    fn mark_busy(&mut self) {
+        if !matches!(self.busy, BusyState::Cancelling) {
+            self.busy = BusyState::Busy;
+        }
     }
 
     /// Whether a batch is holding resolved calls that have not cemented yet.
@@ -95,7 +128,7 @@ impl Screen {
                 self.live = LiveContent::Markdown(chunk);
             }
         }
-        self.busy = true;
+        self.mark_busy();
     }
 
     pub fn on_reasoning_chunk(&mut self, chunk: String) {
@@ -106,7 +139,7 @@ impl Screen {
                 self.live = LiveContent::Reasoning(super::ReasoningState::new(chunk));
             }
         }
-        self.busy = true;
+        self.mark_busy();
     }
 
     /// Open a batch whenever it dispatched more than one call. Holding results
@@ -114,7 +147,7 @@ impl Screen {
     /// the complete roster is known.
     pub fn on_tool_batch(&mut self, calls: &[ToolBatchCall]) {
         self.batch = (calls.len() > 1).then(|| calls.iter().map(|call| call.id.clone()).collect());
-        self.busy = true;
+        self.mark_busy();
     }
 
     pub fn on_tool_started(&mut self, id: String, name: String, args: String) {
@@ -128,7 +161,7 @@ impl Screen {
             args,
             seq,
         });
-        self.busy = true;
+        self.mark_busy();
     }
 
     /// Resolve a dispatch by its engine id, retaining its original name and
@@ -163,7 +196,7 @@ impl Screen {
             {
                 self.flush_batch();
             }
-            self.busy = true;
+            self.mark_busy();
             return;
         }
         let (name, args) = match dispatched {
@@ -178,7 +211,7 @@ impl Screen {
             status,
         });
         self.settle_live();
-        self.busy = true;
+        self.mark_busy();
     }
 
     /// Cement a held batch in dispatch order, grouping successful compatible
@@ -265,21 +298,21 @@ impl Screen {
         self.cement_live();
         self.running.clear();
         self.live = LiveContent::Empty;
-        self.busy = false;
+        self.busy = BusyState::Idle;
     }
 
     pub fn on_error(&mut self, message: String) {
         self.flush_batch();
         self.cement_live();
         self.live = LiveContent::Error(message);
-        self.busy = false;
+        self.busy = BusyState::Idle;
     }
 
     pub fn on_notice(&mut self, message: String) {
         self.flush_batch();
         self.cement_live();
         self.cement(LiveContent::Notice(message));
-        self.busy = false;
+        self.busy = BusyState::Idle;
     }
 
     pub fn on_usage(&mut self, input_tokens: u32, output_tokens: u32) {

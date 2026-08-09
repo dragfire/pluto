@@ -196,8 +196,13 @@ impl UiState {
     fn reduce_key(&mut self, key: Key) -> Effects {
         match key {
             Key::Ctrl('c') => {
-                if self.model.is_busy() {
-                    self.model.cancel();
+                if self.model.is_cancelling() {
+                    // A cancel is already outstanding; a second Ctrl-C before
+                    // `TurnCancelled` lands has nothing new to ask the engine
+                    // for and must not re-arm the composer or double-cancel.
+                    Vec::new()
+                } else if self.model.is_busy() {
+                    self.model.begin_cancel();
                     vec![UiEffect::CancelAgent]
                 } else {
                     vec![UiEffect::Quit]
@@ -283,13 +288,119 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_cancels_when_busy() {
+    fn ctrl_c_starts_cancelling_without_declaring_idle() {
+        // Regression for the P1 defect: Ctrl-C used to clear `busy`
+        // immediately, so the UI looked idle/ready while the engine was
+        // still tearing down — and a prompt submitted in that window was
+        // silently dropped by the engine's FSM. It must now enter an
+        // explicit `Cancelling` state that stays busy (composer locked)
+        // until `AgentEvent::TurnCancelled` confirms the engine caught up.
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("x");
         state.screen_mut().submit_input(); // busy
         let effects = state.reduce(UiEvent::Key(Key::Ctrl('c')));
         assert_eq!(effects, vec![UiEffect::CancelAgent]);
+        assert!(
+            state.screen().is_busy(),
+            "cancelling must still read as busy, not idle"
+        );
+        assert!(state.screen().is_cancelling());
+    }
+
+    #[test]
+    fn cancelling_drops_a_submitted_prompt_and_locks_the_composer() {
+        // The lost-prompt bug: cancel, then submit immediately. Before the
+        // fix, `busy` was already false so the composer accepted the new
+        // text and emitted `SubmitPrompt`, which the engine's FSM would then
+        // silently drop (an `AwaitingLlm`/mid-cancel state ignores a stray
+        // `Prompt`). The honest fix is to never accept the submission in the
+        // first place: the composer must stay locked until the engine
+        // confirms it is actually ready.
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("first");
+        state.screen_mut().submit_input();
+        state.reduce(UiEvent::Key(Key::Ctrl('c')));
+        assert!(state.screen().is_cancelling());
+
+        state
+            .screen_mut()
+            .set_input("second, typed while cancelling");
+        let effects = state.reduce(UiEvent::Key(Key::Enter));
+
+        assert!(
+            effects.is_empty(),
+            "no SubmitPrompt effect must be emitted while cancelling"
+        );
+        assert_eq!(
+            state.screen().input_chars(),
+            "second, typed while cancelling",
+            "the composer must not silently clear text it refused to submit"
+        );
+        assert!(state.screen().is_cancelling());
+    }
+
+    #[test]
+    fn turn_cancelled_recovers_the_composer() {
+        // Recovery: once the engine confirms with `TurnCancelled`, the
+        // composer must accept submissions normally again.
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("x");
+        state.screen_mut().submit_input();
+        state.reduce(UiEvent::Key(Key::Ctrl('c')));
+        assert!(state.screen().is_cancelling());
+
+        state.reduce(UiEvent::Agent(AgentEvent::TurnCancelled));
         assert!(!state.screen().is_busy());
+        assert!(!state.screen().is_cancelling());
+
+        state.screen_mut().set_input("retry");
+        let effects = state.reduce(UiEvent::Key(Key::Enter));
+        assert_eq!(effects, vec![UiEffect::SubmitPrompt("retry".to_string())]);
+    }
+
+    #[test]
+    fn stray_events_while_cancelling_do_not_downgrade_to_busy() {
+        // The old task can still have events queued ahead of its own
+        // cancellation (a text chunk sent before the CancellationToken took
+        // effect, a tool result racing the abort). Those must not knock the
+        // composer from `Cancelling` back to plain `Busy` — only
+        // `TurnCancelled` may clear it, or a race between an in-flight chunk
+        // and the confirmation would silently re-arm submission early.
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("x");
+        state.screen_mut().submit_input();
+        state.reduce(UiEvent::Key(Key::Ctrl('c')));
+        assert!(state.screen().is_cancelling());
+
+        state.reduce(UiEvent::Agent(AgentEvent::TextChunk(
+            "tail end".to_string(),
+        )));
+        assert!(
+            state.screen().is_cancelling(),
+            "a stray in-flight chunk must not downgrade Cancelling to Busy"
+        );
+
+        let effects = state.reduce(UiEvent::Key(Key::Enter));
+        assert!(
+            effects.is_empty(),
+            "the composer must still refuse submission after the stray event"
+        );
+    }
+
+    #[test]
+    fn repeated_ctrl_c_while_cancelling_does_not_double_cancel() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("x");
+        state.screen_mut().submit_input();
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Ctrl('c'))),
+            vec![UiEffect::CancelAgent]
+        );
+        assert!(
+            state.reduce(UiEvent::Key(Key::Ctrl('c'))).is_empty(),
+            "a second Ctrl-C before TurnCancelled must not re-emit CancelAgent"
+        );
+        assert!(state.screen().is_cancelling());
     }
 
     #[test]

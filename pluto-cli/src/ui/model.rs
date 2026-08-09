@@ -495,6 +495,26 @@ pub struct PaletteState {
     pub dismissed: bool,
 }
 
+/// The composer's availability. A plain `bool` would let "accepting a
+/// submission while a cancel is outstanding" compile silently; this makes the
+/// three real states — nothing running, a turn running, a turn being torn
+/// down — explicit so the reducer can match on them instead of layering a
+/// second boolean guard on top of `busy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusyState {
+    /// No turn in progress; the composer accepts a submission.
+    Idle,
+    /// A turn is running; the composer is locked.
+    Busy,
+    /// Ctrl-C was pressed and the engine has been asked to stop, but it has
+    /// not yet confirmed (`AgentEvent::TurnCancelled`) — the old task may
+    /// still be mid-flight and could still emit events. The composer stays
+    /// locked here too: accepting a submission now would race the still-live
+    /// task and, per `transition`'s `AwaitingLlm` arm, get silently dropped
+    /// by the engine rather than started.
+    Cancelling,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Screen {
     pub live: LiveContent,
@@ -528,7 +548,7 @@ pub struct Screen {
     pub layout: UiLayout,
     pub context_limit: u32,
     pub tick: usize,
-    busy: bool,
+    busy: BusyState,
     /// Open slash-command palette. The invariant "open iff input starts with
     /// `/`" is maintained centrally by `refresh_palette` (called from
     /// `push_char`/`pop_char`) plus explicit dismissal in `submit_input`.
@@ -569,7 +589,7 @@ impl Screen {
             layout: UiLayout::Transcript,
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
-            busy: false,
+            busy: BusyState::Idle,
             palette: None,
             command_error: None,
             expanded_items: HashSet::new(),
@@ -985,7 +1005,11 @@ impl Screen {
     }
 
     pub fn submit_input(&mut self) -> Option<String> {
-        if self.input.is_empty() {
+        // Refuse outside `Idle`: a submission while `Busy` races the live
+        // turn and one while `Cancelling` races the still-live old task
+        // (`transition`'s `AwaitingLlm` arm silently drops an unexpected
+        // `Prompt`, so accepting it here would just lose it later).
+        if self.input.is_empty() || !matches!(self.busy, BusyState::Idle) {
             return None;
         }
 
@@ -995,12 +1019,20 @@ impl Screen {
         self.live = LiveContent::Spinner {
             label: "Thinking".to_string(),
         };
-        self.busy = true;
+        self.busy = BusyState::Busy;
         Some(input)
     }
 
     pub fn is_busy(&self) -> bool {
-        self.busy
+        !matches!(self.busy, BusyState::Idle)
+    }
+
+    /// Whether the engine has been asked to stop but has not yet confirmed —
+    /// distinct from plain `is_busy` so the composer can refuse a submission
+    /// specifically in this window (see `BusyState::Cancelling`) rather than
+    /// on every busy tick.
+    pub fn is_cancelling(&self) -> bool {
+        matches!(self.busy, BusyState::Cancelling)
     }
 
     pub fn toggle_mode(&mut self) {
@@ -1075,7 +1107,7 @@ impl Screen {
     }
 
     pub fn tick(&mut self) {
-        if self.busy {
+        if self.busy != BusyState::Idle {
             self.tick = self.tick.wrapping_add(1);
         }
     }
