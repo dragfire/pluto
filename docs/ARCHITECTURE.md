@@ -25,8 +25,8 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 │  ui/ (state.rs, contract.rs, command.rs, components/, view.rs,         │
 │       render.rs, frame.rs, backend.rs, driver.rs, term.rs)             │
 │       — reducer-based TUI: UiState::reduce(UiEvent) -> UiEffect,        │
-│         crossterm for terminal I/O and key events, termimad for        │
-│         markdown-to-ANSI rendering of assistant text only              │
+│         crossterm for terminal I/O and key events, pulldown-cmark      │
+│         (ui/markdown.rs) for markdown -> semantically styled rows      │
 └──────────────────────────────┬──────────────────────────────────────────┘
                                 │ AgentInput::Prompt / CancelRequested
                                 │ (mpsc channel)
@@ -190,7 +190,7 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## UI layer
 
-`pluto-cli/src/ui/` is a reducer-style TUI built directly on `crossterm` (terminal control, key events) — **not** `rustyline`. `UiState::reduce(UiEvent) -> UiEffect` is the single dispatcher; component behaviors (`InputBehavior`, `PaletteBehavior`, etc. in `components/`) mutate a centralized `Screen` and return `UiEffect`s that `runtime/effects.rs` executes against the runner, database, theme, or process. Rendering is a `Frame` of region-tagged `RenderLine`s (`Cement` / `Live` / `Palette` / `InputChrome` / `InputContent` / `Status`), composed in `view.rs` and turned into terminal bytes by `render.rs`/`frame.rs`/`backend.rs`. `termimad` is used, but narrowly: per `ui/ARCHITECTURE.md`, assistant markdown is rendered through it into an opaque `Span::RawAnsi` fragment — it is not used for line input or general terminal control, which is crossterm's job. See `pluto-cli/src/ui/ARCHITECTURE.md` for the full rendering pipeline; this document does not restate it.
+`pluto-cli/src/ui/` is a reducer-style TUI built directly on `crossterm` (terminal control, key events) — **not** `rustyline`. `UiState::reduce(UiEvent) -> UiEffect` is the single dispatcher; component behaviors (`InputBehavior`, `PaletteBehavior`, etc. in `components/`) mutate a centralized `Screen` and return `UiEffect`s that `runtime/effects.rs` executes against the runner, database, theme, or process. Rendering is a `Frame` of region-tagged `RenderLine`s (`Cement` / `Live` / `Palette` / `InputChrome` / `InputContent` / `Status`), composed in `view.rs` and turned into terminal bytes by `render.rs`/`frame.rs`/`backend.rs`. Assistant markdown is rendered by `ui/markdown.rs`, which walks a `pulldown-cmark` pull parser into rows of `Span`s carrying a semantic `Style` that the encoder turns into SGR bytes. `termimad` is **not** used and is not a dependency of any crate in the workspace — `pluto-cli/src/ui/ARCHITECTURE.md` and `docs/ROADMAP.md` still name it, and both are stale on this point. `Span::RawAnsi` survives for pre-styled fragments but is no longer how markdown arrives; `ui/markdown.rs` records why that changed. See `pluto-cli/src/ui/ARCHITECTURE.md` for the full rendering pipeline; this document does not restate it.
 
 ## Configuration
 
