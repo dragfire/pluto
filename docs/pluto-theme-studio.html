@@ -132,6 +132,7 @@
     .row.wrap { flex-wrap: wrap; }
     .grow { flex: 1; min-width: 0; }
     .hint { color: var(--muted-ui); font-size: 11px; }
+    .hint code { font-size: 11px; }
     .inline-error { min-height: 16px; color: var(--danger); font-size: 11px; }
     .segmented {
       display: inline-flex;
@@ -143,6 +144,16 @@
     }
     .segmented button { min-height: 27px; padding: 3px 9px; border: 0; background: transparent; }
     .segmented button[aria-pressed="true"] { background: var(--raised); box-shadow: 0 0 0 1px var(--border); }
+    .variant-tag {
+      padding: 1px 7px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      color: var(--muted-ui);
+      font-size: 10px;
+      font-weight: 750;
+      letter-spacing: .06em;
+      text-transform: uppercase;
+    }
     .color-list { display: grid; gap: 7px; }
     .color-row {
       display: grid;
@@ -156,23 +167,13 @@
     }
     .color-row.failure { border-color: color-mix(in srgb, var(--danger) 50%, transparent); }
     .color-row.hidden-by-filter { display: none; }
+    .color-row.background-row { background: color-mix(in srgb, var(--accent) 9%, transparent); }
     .color-label { min-width: 0; font-weight: 650; }
     .color-meta { grid-column: 1 / -1; display: flex; justify-content: space-between; gap: 8px; color: var(--muted-ui); font: 11px/1.25 ui-monospace, SFMono-Regular, Menlo, monospace; }
     .badge { font-family: inherit; font-weight: 750; }
     .badge.pass { color: var(--ok); }
     .badge.fail { color: var(--danger); }
-    .style-list { display: grid; gap: 8px; }
-    .style-card { padding: 0; background: color-mix(in srgb, var(--raised) 56%, transparent); border: 0; border-radius: 7px; }
-    .style-card > summary { padding: 8px; font-weight: 650; }
-    .style-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 7px; }
-    .style-head strong { font-size: 12px; }
-    .style-options { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 0 8px 8px; }
-    .check { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; }
-    .preview-only { color: var(--muted-ui); border-bottom: 1px dotted currentColor; }
-    .bg-control { display: inline-flex; align-items: center; gap: 4px; }
-    .bg-control input[type="color"]:disabled { opacity: .35; cursor: not-allowed; }
-    .mini { min-height: 25px; padding: 2px 7px; font-size: 11px; }
-    .workspace { min-width: 0; display: grid; grid-template-rows: auto minmax(380px, 1fr) minmax(220px, .58fr); gap: 10px; }
+    .workspace { min-width: 0; display: grid; grid-template-rows: minmax(380px, 1fr) minmax(200px, .5fr); gap: 10px; }
     .preview-toolbar, .code-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 11px; }
     .toolbar-group { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
     .preview-shell { min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
@@ -182,8 +183,6 @@
       min-width: 0;
       overflow: auto;
       padding: 16px;
-      background: #16161d;
-      color: #dcd7ba;
       scrollbar-width: thin;
     }
     .terminal + .terminal { border-left: 1px solid var(--border); }
@@ -197,10 +196,7 @@
     }
     .term-line { display: block; min-height: 1.38em; white-space: pre; }
     .role { display: block; }
-    .input-box .term-line { white-space: pre; }
-    .palette { margin-bottom: 0; }
     .palette-row { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .palette-empty { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .status-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .code-panel { min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
     pre {
@@ -226,7 +222,7 @@
       .theme-name { flex: 1; width: auto; }
       main { grid-template-columns: 1fr; }
       .controls { max-height: none; }
-      .workspace { grid-template-rows: auto minmax(520px, auto) minmax(300px, 480px); }
+      .workspace { grid-template-rows: minmax(520px, auto) minmax(260px, 420px); }
     }
     @media (max-width: 650px) {
       .terminal-grid.side { grid-template-columns: 1fr; }
@@ -249,20 +245,15 @@
     </select>
     <label class="sr-only" for="preset">Pluto color palette</label>
     <select id="preset" aria-label="Pluto color palette"></select>
+    <span id="variant-tag" class="variant-tag">dark</span>
     <div class="header-actions">
       <button id="apply-theme" class="primary" type="button">Apply</button>
       <details class="overflow-menu">
         <summary aria-label="More theme actions" title="More actions">•••</summary>
         <div class="overflow-popover" role="group" aria-label="Theme actions">
           <button id="reset-preset" type="button">Reset palette</button>
-          <button id="import-json" type="button">Import JSON</button>
-          <button id="export-json" type="button">Export JSON</button>
-          <button id="copy-json" type="button">Copy editor JSON</button>
-          <button id="download-json" type="button">Download editor JSON</button>
-          <button id="copy-compatible" type="button">Copy compatible Rust</button>
-          <button id="copy-full" type="button">Copy full Rust + styles</button>
-          <button id="copy-rust" type="button">Copy Rust</button>
-          <button id="download-rust" type="button">Download Rust</button>
+          <button id="import-json" type="button">Import editor JSON</button>
+          <button id="export-json" type="button">Export editor JSON</button>
           <button id="reset-all" class="danger" type="button">Reset everything</button>
         </div>
       </details>
@@ -275,16 +266,17 @@
       <details open>
         <summary>Palette and state</summary>
         <div class="section-body">
-          <p class="hint">Built-in palettes set only Pluto’s eight semantic colors. Preview backgrounds and editor chrome remain independent.</p>
+          <p class="hint">A theme is eight semantic colors. The terminal background below is preview-only — it is not part of the theme file, because the terminal owns it.</p>
           <div id="import-error" class="inline-error" role="status" aria-live="polite"></div>
-          <p id="apply-status" class="hint">Apply writes a runtime JSON file. For double-click/file mode, run <code>cargo run -p pluto-cli --bin pluto-theme-watch -- --theme-downloads ~/Downloads</code> to restart mock playback from new downloads.</p>
+          <p id="apply-status" class="hint">Apply writes a theme JSON file. For double-click/file mode, run <code>cargo run -p pluto-cli --bin pluto-theme-watch -- --theme-downloads ~/Downloads</code> to restart mock playback from new downloads.</p>
         </div>
       </details>
 
       <details open>
         <summary>Semantic colors</summary>
         <div class="section-body">
-          <label class="row" style="margin-bottom:9px">
+          <p class="hint" id="contrast-note"></p>
+          <label class="row" style="margin:9px 0">
             <input id="failure-filter" type="checkbox">
             Show only contrast failures
           </label>
@@ -292,40 +284,23 @@
         </div>
       </details>
 
-      <details>
-        <summary>Text styles</summary>
-        <div class="section-body">
-          <p class="hint">Italic and underline are preview only; unsupported by current Pluto Attributes.</p>
-          <div id="style-list" class="style-list"></div>
-        </div>
-      </details>
-
       <details open>
-        <summary>Slash-command preview</summary>
+        <summary>Preview state</summary>
         <div class="section-body">
           <div class="field">
-            <span class="sub-label">Palette state</span>
-            <div id="slash-state" class="segmented" role="group" aria-label="Slash-command preview state">
+            <span class="sub-label">Slash-command palette</span>
+            <div id="palette-state" class="segmented" role="group" aria-label="Slash-command palette state">
               <button type="button" data-value="hidden" aria-pressed="false">Hidden</button>
               <button type="button" data-value="results" aria-pressed="true">Open with results</button>
               <button type="button" data-value="empty" aria-pressed="false">No matches</button>
             </div>
           </div>
-          <label class="row" style="margin-bottom:9px">
-            <input id="selection-reverse" type="checkbox" checked>
-            Reverse video for selection
-          </label>
-          <div class="row">
-            <label for="selection-bg">Selected-row background</label>
-            <input id="selection-bg" type="color" value="#7e9cd8">
-            <input id="selection-bg-hex" type="text" value="#7E9CD8" maxlength="7" size="8" aria-label="Selected row background hex">
-          </div>
-          <div id="selection-bg-error" class="inline-error" role="status"></div>
+          <p class="hint">The selected row uses reverse video, the only attribute <code>PaletteView</code> sets today.</p>
         </div>
       </details>
     </aside>
 
-    <section class="workspace" aria-label="Preview and Rust output">
+    <section class="workspace" aria-label="Preview and theme JSON">
       <div class="panel preview-shell">
         <div class="preview-toolbar">
           <div class="toolbar-group">
@@ -351,9 +326,14 @@
 
       <div class="panel code-panel">
         <div class="code-toolbar">
-          <strong>Generated Rust</strong>
+          <strong>Theme JSON</strong>
+          <div class="toolbar-group">
+            <span class="hint" id="json-target"></span>
+            <button id="copy-json" type="button">Copy</button>
+            <button id="download-json" type="button">Download</button>
+          </div>
         </div>
-        <pre id="rust-preview" tabindex="0" aria-label="Generated Rust source"></pre>
+        <pre id="json-preview" tabindex="0" aria-label="Theme file JSON"></pre>
       </div>
     </section>
   </main>
@@ -363,12 +343,11 @@
     "use strict";
 
     const STORAGE_KEY = "pluto-theme-studio-state-v1";
+    // The eight roles `ThemeFileColors` deserializes, in the order the shipped
+    // assets write them.
     const SEMANTIC_ROLES = ["user", "assistant", "reasoning", "tool_call", "tool_result", "error", "status", "muted"];
     const COLOR_DEFS = [
-      ["app", "App background", false],
       ["terminal", "Terminal background", false],
-      ["surface", "Raised surface", false],
-      ["border", "Subtle border", false],
       ["user", "User", true],
       ["assistant", "Assistant", true],
       ["reasoning", "Reasoning", true],
@@ -378,27 +357,6 @@
       ["status", "Status", true],
       ["muted", "Muted", true]
     ];
-    const STYLE_DEFS = [
-      ["user_echo", "User echo", "user"],
-      ["assistant_answer", "Assistant answer", "assistant"],
-      ["reasoning", "Reasoning", "reasoning"],
-      ["tool_call", "Tool call", "tool_call"],
-      ["tool_result_header", "Tool result header", "tool_result"],
-      ["tool_result_body", "Tool result body", "muted"],
-      ["error", "Error", "error"],
-      ["input_prompt", "Input prompt", "user"],
-      ["input_border", "Input box border", "muted"],
-      ["status", "Status line", "status"],
-      ["command_name", "Slash-command marker and name", "user"],
-      ["command_description", "Slash-command description", "muted"],
-      ["command_selected", "Slash-command selected row", "user"]
-    ];
-    const PREVIEW_COLORS = {
-      app: "#16161D",
-      terminal: "#1F1F28",
-      surface: "#2A2A37",
-      border: "#54546D"
-    };
     const PALETTE_JSON = String.raw`[
       {"version":1,"name":"Kanagawa Wave","colors":{"user":"#DCD7BA","assistant":"#DCD7BA","reasoning":"#A6936A","tool_call":"#957FB8","tool_result":"#98BB6C","error":"#F53530","status":"#7FB4CA","muted":"#838279"}},
       {"version":1,"name":"Kanagawa Lotus","colors":{"user":"#545464","assistant":"#545464","reasoning":"#6D5E47","tool_call":"#624C83","tool_result":"#617B40","error":"#C84053","status":"#486964","muted":"#78776E"}},
@@ -415,99 +373,52 @@
       {"version":1,"name":"Ayu Mirage","colors":{"user":"#CCCAC2","assistant":"#CCCAC2","reasoning":"#919CAE","tool_call":"#D2A6FF","tool_result":"#AAD94C","error":"#F28779","status":"#FFCC66","muted":"#758394"}}
     ]`;
     const PALETTES = Object.fromEntries(JSON.parse(PALETTE_JSON).map(palette => [palette.name, palette]));
-    /*
-    const LEGACY_PALETTES = {
-      "Kanagawa Wave": themePalette("Kanagawa Wave", {
-        user: "#7E9CD8", assistant: "#DCD7BA", reasoning: "#A6936A", tool_call: "#957FB8",
-        tool_result: "#98BB6C", error: "#E82424", status: "#7FB4CA", muted: "#727169"
-      }),
-      "Kanagawa Lotus": themePalette("Kanagawa Lotus", {
-        user: "#4D699B", assistant: "#545464", reasoning: "#8A7B63", tool_call: "#624C83",
-        tool_result: "#6F894E", error: "#C84053", status: "#597B75", muted: "#8A8980"
-      }),
-      "Catppuccin Mocha": themePalette("Catppuccin Mocha", {
-        user: "#89B4FA", assistant: "#CDD6F4", reasoning: "#9399B2", tool_call: "#CBA6F7",
-        tool_result: "#A6E3A1", error: "#F38BA8", status: "#94E2D5", muted: "#6C7086"
-      }),
-      "Catppuccin Latte": themePalette("Catppuccin Latte", {
-        user: "#1E66F5", assistant: "#4C4F69", reasoning: "#7C7F93", tool_call: "#8839EF",
-        tool_result: "#40A02B", error: "#D20F39", status: "#179299", muted: "#8C8FA1"
-      }),
-      "Tokyo Night": themePalette("Tokyo Night", {
-        user: "#7AA2F7", assistant: "#C0CAF5", reasoning: "#737AA2", tool_call: "#BB9AF7",
-        tool_result: "#9ECE6A", error: "#F7768E", status: "#7DCFFF", muted: "#565F89"
-      }),
-      "Nord": themePalette("Nord", {
-        user: "#88C0D0", assistant: "#ECEFF4", reasoning: "#8F9AAF", tool_call: "#B48EAD",
-        tool_result: "#A3BE8C", error: "#BF616A", status: "#81A1C1", muted: "#7B88A1"
-      }),
-      "Gruvbox Dark": themePalette("Gruvbox Dark", {
-        user: "#83A598", assistant: "#EBDBB2", reasoning: "#A89984", tool_call: "#D3869B",
-        tool_result: "#B8BB26", error: "#FB4934", status: "#8EC07C", muted: "#928374"
-      }),
-      "Rosé Pine": themePalette("Rosé Pine", {
-        user: "#C4A7E7", assistant: "#E0DEF4", reasoning: "#908CAA", tool_call: "#EBBCBA",
-        tool_result: "#9CCFD8", error: "#EB6F92", status: "#31748F", muted: "#6E6A86"
-      }),
-      "Solarized Dark": themePalette("Solarized Dark", {
-        user: "#268BD2", assistant: "#EEE8D5", reasoning: "#839496", tool_call: "#6C71C4",
-        tool_result: "#859900", error: "#DC322F", status: "#2AA198", muted: "#657B83"
-      }),
-      "One Dark": themePalette("One Dark", {
-        user: "#61AFEF", assistant: "#ABB2BF", reasoning: "#7F848E", tool_call: "#C678DD",
-        tool_result: "#98C379", error: "#E06C75", status: "#56B6C2", muted: "#5C6370"
-      }),
-      "Dracula": themePalette("Dracula", {
-        user: "#8BE9FD", assistant: "#F8F8F2", reasoning: "#7A86B8", tool_call: "#BD93F9",
-        tool_result: "#50FA7B", error: "#FF5555", status: "#FFB86C", muted: "#6272A4"
-      }),
-      "Everforest": themePalette("Everforest", {
-        user: "#7FBBB3", assistant: "#D3C6AA", reasoning: "#859289", tool_call: "#D699B6",
-        tool_result: "#A7C080", error: "#E67E80", status: "#DBBC7F", muted: "#7A8478"
-      }),
-      "Ayu Mirage": themePalette("Ayu Mirage", {
-        user: "#73D0FF", assistant: "#CCCAC2", reasoning: "#707A8C", tool_call: "#D2A6FF",
-        tool_result: "#AAD94C", error: "#F28779", status: "#FFCC66", muted: "#6C7A8B"
-      })
+
+    // Each upstream theme's own canonical terminal background. Preview-only:
+    // the theme file carries no background, because the terminal emulator owns
+    // it. Kept here so a palette previews against the surface its authors drew
+    // it for — Catppuccin Latte on a dark ground told you nothing true.
+    const TERMINAL_BACKGROUNDS = {
+      "Kanagawa Wave": "#1F1F28",
+      "Kanagawa Lotus": "#F2ECBC",
+      "Catppuccin Mocha": "#1E1E2E",
+      "Catppuccin Latte": "#EFF1F5",
+      "Tokyo Night": "#1A1B26",
+      "Nord": "#2E3440",
+      "Gruvbox Dark": "#282828",
+      "Rosé Pine": "#191724",
+      "Solarized Dark": "#002B36",
+      "One Dark": "#282C34",
+      "Dracula": "#282A36",
+      "Everforest": "#2D353B",
+      "Ayu Mirage": "#1F2430"
     };
-    */
+
+    // Matches `Theme::is_light` in pluto-cli/src/theme.rs: the variant is read
+    // off the `user` ink, so a hand-built palette classifies the same way the
+    // product will classify it.
+    const LIGHT_LUMINANCE_MAX = .35;
+    const AA = 4.5;
 
     const $ = (selector, root = document) => root.querySelector(selector);
     const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
     const titleCase = value => value.replaceAll("_", " ").replace(/\b\w/g, char => char.toUpperCase());
-    const defaultStyle = () => ({ bold: false, dim: false, italic: false, underline: false, reverse: false, background: null });
-
-    function themePalette(name, colors) {
-      return { version: 1, name, colors };
-    }
 
     function paletteColors(name) {
       const palette = PALETTES[name] || PALETTES["Kanagawa Wave"];
-      return { ...PREVIEW_COLORS, ...palette.colors };
-    }
-
-    function defaultStyles(colors = paletteColors("Kanagawa Wave")) {
-      const styles = Object.fromEntries(STYLE_DEFS.map(([key]) => [key, defaultStyle()]));
-      styles.user_echo.bold = true;
-      styles.tool_result_header.bold = true;
-      styles.error.bold = true;
-      styles.input_prompt.bold = true;
-      styles.command_selected.reverse = true;
-      styles.command_selected.background = colors.terminal;
-      return styles;
+      return { terminal: TERMINAL_BACKGROUNDS[palette.name] || "#1F1F28", ...palette.colors };
     }
 
     function initialState() {
       return {
-        version: 3,
+        version: 4,
         name: "Kanagawa Wave",
         preset: "Kanagawa Wave",
         colors: paletteColors("Kanagawa Wave"),
-        styles: defaultStyles(paletteColors("Kanagawa Wave")),
         appearance: "dark",
         previewLayout: "transcript",
         terminalWidth: 80,
-        slashState: "results",
+        paletteState: "results",
         failureFilter: false
       };
     }
@@ -544,6 +455,10 @@
       return (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
     }
 
+    function isLight(colors = state.colors) {
+      return luminance(colors.user) < LIGHT_LUMINANCE_MAX;
+    }
+
     function escapeHtml(value) {
       return String(value).replace(/[&<>"']/g, char => ({
         "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;"
@@ -556,41 +471,36 @@
       if (typeof candidate.name === "string" && candidate.name.trim()) clean.name = candidate.name.slice(0, 80);
       const incomingPreset = candidate.preset === "Rose Pine" ? "Rosé Pine" : candidate.preset;
       if (incomingPreset === "Custom" || Object.hasOwn(PALETTES, incomingPreset)) clean.preset = incomingPreset;
-      if (candidate.colors && typeof candidate.colors === "object") {
+      // A bare theme file (version 1, `colors` at the root) imports as a
+      // palette: it is the format Apply writes, so it must round-trip.
+      const incomingColors = candidate.colors && typeof candidate.colors === "object" ? candidate.colors : null;
+      if (incomingColors) {
         if (candidate.preset === undefined) clean.preset = "Custom";
         for (const [key, , semantic] of COLOR_DEFS) {
-          if (candidate.colors[key] === undefined && !semantic) continue;
-          const value = normalizeHex(candidate.colors[key]);
+          if (incomingColors[key] === undefined && !semantic) continue;
+          const value = normalizeHex(incomingColors[key]);
           if (!value) throw new Error(`Invalid color for “${titleCase(key)}”. Use a six-digit hex value.`);
           clean.colors[key] = value;
         }
-      }
-      if (Number(candidate.version || 1) < 3 && candidate.preset !== undefined && clean.preset !== "Custom") {
-        Object.assign(clean.colors, PALETTES[clean.preset].colors);
-      }
-      if (candidate.styles && typeof candidate.styles === "object") {
-        for (const [key] of STYLE_DEFS) {
-          const incoming = candidate.styles[key];
-          if (!incoming || typeof incoming !== "object") continue;
-          for (const property of ["bold", "dim", "italic", "underline", "reverse"]) {
-            if (typeof incoming[property] === "boolean") clean.styles[key][property] = incoming[property];
-          }
-          if (incoming.background === null) clean.styles[key].background = null;
-          else if (incoming.background !== undefined) {
-            const background = normalizeHex(incoming.background);
-            if (!background) throw new Error(`Invalid background for style “${titleCase(key)}”.`);
-            clean.styles[key].background = background;
-          }
+        // Older states stored palettes that predate the WCAG AA pass; a named
+        // preset always re-reads from the shipped values.
+        if (Number(candidate.version || 1) < 4 && clean.preset !== "Custom") {
+          Object.assign(clean.colors, paletteColors(clean.preset));
+        } else if (incomingColors.terminal === undefined) {
+          // A bare theme file carries no background. Fall back to the flat
+          // reference the shipped palettes are corrected against, so an
+          // imported file's AA numbers agree with the repository's guard test
+          // instead of being judged on whatever ground was loaded before.
+          clean.colors.terminal = isLight(clean.colors) ? "#FFFFFF" : "#1A1A1A";
         }
       }
       if (["dark", "light"].includes(candidate.appearance)) clean.appearance = candidate.appearance;
       if (["transcript", "zen", "side"].includes(candidate.previewLayout)) clean.previewLayout = candidate.previewLayout;
       if ([20, 40, 80, 120].includes(Number(candidate.terminalWidth))) clean.terminalWidth = Number(candidate.terminalWidth);
-      if (["hidden", "results", "empty"].includes(candidate.slashState)) clean.slashState = candidate.slashState;
+      // `slashState` was this field's name before v4.
+      const paletteState = candidate.paletteState ?? candidate.slashState;
+      if (["hidden", "results", "empty"].includes(paletteState)) clean.paletteState = paletteState;
       if (typeof candidate.failureFilter === "boolean") clean.failureFilter = candidate.failureFilter;
-      if (typeof candidate.selectionReverse === "boolean") clean.styles.command_selected.reverse = candidate.selectionReverse;
-      const legacySelectionBackground = normalizeHex(candidate.selectionBackground);
-      if (legacySelectionBackground) clean.styles.command_selected.background = legacySelectionBackground;
       return clean;
     }
 
@@ -614,103 +524,89 @@
       $("#preset").value = "Custom";
     }
 
+    // Grouped dark-then-light, the order `/theme` lists them in since
+    // `builtin_registry` started sorting by variant. Within a group, the
+    // catalog's slug order.
     function renderPresetOptions() {
-      const groups = {
-        "Balanced": ["Kanagawa Wave", "Kanagawa Lotus", "Tokyo Night", "Nord", "One Dark"],
-        "Soft": ["Catppuccin Mocha", "Catppuccin Latte", "Rosé Pine", "Everforest"],
-        "High contrast": ["Dracula", "Ayu Mirage"],
-        "Warm": ["Gruvbox Dark", "Solarized Dark"]
-      };
-      $("#preset").innerHTML = Object.entries(groups).map(([label, names]) =>
-        `<optgroup label="${escapeHtml(label)}">${names.map(name =>
+      const names = Object.keys(PALETTES);
+      const groups = [
+        ["Dark", names.filter(name => !isLight(PALETTES[name].colors))],
+        ["Light", names.filter(name => isLight(PALETTES[name].colors))]
+      ];
+      $("#preset").innerHTML = groups.map(([label, members]) =>
+        `<optgroup label="${escapeHtml(label)}">${members.map(name =>
           `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`
         ).join("")}</optgroup>`
       ).join("") + '<option value="Custom">Custom</option>';
     }
 
+    function colorMeta(key, semantic) {
+      const value = state.colors[key];
+      const rgb = hexToRgb(value).join(", ");
+      if (!semantic) return `<span>rgb(${rgb})</span><span>preview only</span>`;
+      const ratio = contrastRatio(value, state.colors.terminal);
+      const passes = ratio >= AA;
+      return `<span>rgb(${rgb})</span><span>${ratio.toFixed(2)}:1 · <span class="badge ${passes ? "pass" : "fail"}">${passes ? "AA pass" : "AA fail"}</span></span>`;
+    }
+
+    function rowFails(key, semantic) {
+      return semantic && contrastRatio(state.colors[key], state.colors.terminal) < AA;
+    }
+
     function renderColorControls() {
-      const terminal = state.colors.terminal;
       $("#color-list").innerHTML = COLOR_DEFS.map(([key, label, semantic]) => {
         const value = state.colors[key];
-        const ratio = contrastRatio(value, terminal);
-        const passes = ratio >= 4.5;
-        const rgb = hexToRgb(value).join(", ");
-        const hide = state.failureFilter && (!semantic || passes);
-        return `<div class="color-row ${semantic && !passes ? "failure" : ""} ${hide ? "hidden-by-filter" : ""}" data-color-row="${key}">
+        const hide = state.failureFilter && (!semantic || !rowFails(key, semantic));
+        return `<div class="color-row ${semantic ? "" : "background-row"} ${rowFails(key, semantic) ? "failure" : ""} ${hide ? "hidden-by-filter" : ""}" data-color-row="${key}">
           <label class="color-label" for="color-${key}">${escapeHtml(label)}</label>
           <input id="color-${key}" type="color" value="${value}" data-color-picker="${key}" aria-label="${escapeHtml(label)} color picker">
           <input type="text" value="${value}" maxlength="7" data-color-hex="${key}" aria-label="${escapeHtml(label)} hexadecimal color">
-          <div class="color-meta">
-            <span>rgb(${rgb})</span>
-            ${semantic ? `<span>${ratio.toFixed(2)}:1 · <span class="badge ${passes ? "pass" : "fail"}">${passes ? "AA pass" : "AA fail"}</span></span>` : `<span>preview metadata</span>`}
-          </div>
+          <div class="color-meta">${colorMeta(key, semantic)}</div>
           <div class="inline-error" data-color-error="${key}"></div>
         </div>`;
       }).join("");
+      renderContrastNote();
     }
 
     // Keep native color pickers mounted while dragging; replacing one mid-input
     // interrupts continuous updates in some browsers.
     function refreshColorRows() {
-      const terminal = state.colors.terminal;
       for (const [key, , semantic] of COLOR_DEFS) {
         const row = $(`[data-color-row="${key}"]`);
         if (!row) continue;
         const value = state.colors[key];
-        const ratio = contrastRatio(value, terminal);
-        const passes = ratio >= 4.5;
         const picker = $(`[data-color-picker="${key}"]`, row);
         const hexInput = $(`[data-color-hex="${key}"]`, row);
-        const meta = $(".color-meta", row);
         if (picker && picker !== document.activeElement) picker.value = value;
         if (hexInput && hexInput !== document.activeElement) hexInput.value = value;
-        row.classList.toggle("failure", semantic && !passes);
-        row.classList.toggle("hidden-by-filter", state.failureFilter && (!semantic || passes));
-        meta.innerHTML = semantic
-          ? `<span>rgb(${hexToRgb(value).join(", ")})</span><span>${ratio.toFixed(2)}:1 · <span class="badge ${passes ? "pass" : "fail"}">${passes ? "AA pass" : "AA fail"}</span></span>`
-          : `<span>rgb(${hexToRgb(value).join(", ")})</span><span>preview metadata</span>`;
+        row.classList.toggle("failure", rowFails(key, semantic));
+        row.classList.toggle("hidden-by-filter", state.failureFilter && (!semantic || !rowFails(key, semantic)));
+        $(".color-meta", row).innerHTML = colorMeta(key, semantic);
       }
+      renderContrastNote();
     }
 
-    function renderStyleControls() {
-      $("#style-list").innerHTML = STYLE_DEFS.map(([key, label]) => {
-        const style = state.styles[key];
-        const background = style.background || state.colors.terminal;
-        return `<details class="style-card" data-style="${key}">
-          <summary>${escapeHtml(label)}</summary>
-          <div class="style-options">
-            ${styleCheckbox(key, "bold", "Bold", style.bold)}
-            ${styleCheckbox(key, "dim", "Dim", style.dim)}
-            ${styleCheckbox(key, "italic", "Italic", style.italic, true)}
-            ${styleCheckbox(key, "underline", "Underline", style.underline, true)}
-            ${styleCheckbox(key, "reverse", "Reverse", style.reverse)}
-            <span class="bg-control">
-              <label class="check"><input type="checkbox" data-style-bg-enable="${key}" ${style.background ? "checked" : ""}> Background</label>
-              <input type="color" value="${background}" data-style-bg="${key}" ${style.background ? "" : "disabled"} aria-label="${escapeHtml(label)} background">
-            </span>
-            <button class="mini" type="button" data-reset-style="${key}">Reset role</button>
-          </div>
-        </details>`;
-      }).join("");
-    }
-
-    function styleCheckbox(key, property, label, checked, previewOnly = false) {
-      return `<label class="check ${previewOnly ? "preview-only" : ""}" ${previewOnly ? 'title="Preview only; unsupported by current Pluto Attributes"' : ""}>
-        <input type="checkbox" data-style-property="${key}:${property}" ${checked ? "checked" : ""}> ${label}${previewOnly ? "*" : ""}
-      </label>`;
+    // The shipped palettes are corrected against a flat reference background,
+    // not each theme's own; say so, because a bundled theme can read "AA fail"
+    // here and still pass the repository's guard test.
+    function renderContrastNote() {
+      const reference = isLight() ? "#FFFFFF" : "#1A1A1A";
+      const failures = COLOR_DEFS.filter(([key, , semantic]) => rowFails(key, semantic)).length;
+      $("#contrast-note").innerHTML =
+        `Ratios are measured against the terminal background above. Bundled palettes are corrected to ${AA}:1 against a flat <code>${reference}</code> reference (<code>scripts/theme_contrast.py</code>), so a theme can fail here and still pass <code>every_bundled_role_meets_wcag_aa</code>.` +
+        (failures ? ` <strong>${failures} role${failures === 1 ? "" : "s"} below ${AA}:1 on this background.</strong>` : "");
     }
 
     function syncTopControls() {
       $("#theme-name").value = state.name;
       $("#appearance").value = state.appearance;
       $("#preset").value = state.preset;
+      $("#variant-tag").textContent = isLight() ? "light" : "dark";
       $("#terminal-width").value = String(state.terminalWidth);
       $("#failure-filter").checked = state.failureFilter;
-      $("#selection-reverse").checked = state.styles.command_selected.reverse;
-      $("#selection-bg").value = state.styles.command_selected.background || state.colors.terminal;
-      $("#selection-bg-hex").value = state.styles.command_selected.background || state.colors.terminal;
+      $("#json-target").textContent = `${themeFileName()}`;
       syncSegmented("#preview-layout", state.previewLayout);
-      syncSegmented("#slash-state", state.slashState);
+      syncSegmented("#palette-state", state.paletteState);
     }
 
     function syncSegmented(selector, value) {
@@ -732,26 +628,28 @@
       syncTopControls();
       applyAppearance();
       renderColorControls();
-      renderStyleControls();
       renderPreview();
-      renderRust();
+      renderJson();
       saveState();
     }
 
-    function cssForRole(styleKey, colorKey) {
-      const style = state.styles[styleKey];
-      const foreground = state.colors[colorKey];
-      const background = style.background;
-      const effectiveForeground = style.reverse ? (background || state.colors.terminal) : foreground;
-      const effectiveBackground = style.reverse ? foreground : background;
-      return [
-        `color:${effectiveForeground}`,
-        effectiveBackground ? `background-color:${effectiveBackground}` : "",
-        `font-weight:${style.bold ? "700" : "400"}`,
-        `opacity:${style.dim ? ".66" : "1"}`,
-        `font-style:${style.italic ? "italic" : "normal"}`,
-        `text-decoration:${style.underline ? "underline" : "none"}`
-      ].filter(Boolean).join(";");
+    // ---------------------------------------------------------------- preview
+    //
+    // Every row below mirrors what a `View` in pluto-cli/src/ui/components/
+    // actually emits — same glyphs, same per-span inks, same attributes. A
+    // preview that invents its own colors is worse than none: it would show a
+    // palette the product never draws.
+
+    function span(text, colorKey, bold = false) {
+      return `<span style="color:${state.colors[colorKey]}${bold ? ";font-weight:700" : ""}">${escapeHtml(text)}</span>`;
+    }
+
+    function row(...spans) {
+      return `<span class="term-line">${spans.join("")}</span>`;
+    }
+
+    function blank() {
+      return `<span class="term-line"> </span>`;
     }
 
     function wrapText(text, width, prefix = "", continuation = "") {
@@ -775,86 +673,132 @@
       return lines.map((line, index) => `${index === 0 ? prefix : continuation}${line}`);
     }
 
-    function line(text = "", className = "") {
-      return `<span class="term-line ${className}">${escapeHtml(text)}</span>`;
+    function wrappedBlock(text, colorKey, width, prefix = "", continuation = "", bold = false) {
+      return wrapText(text, width, prefix, continuation).map(line => row(span(line, colorKey, bold))).join("");
     }
 
-    function roleBlock(styleKey, colorKey, lines) {
-      return `<span class="role" style="${cssForRole(styleKey, colorKey)}">${lines.map(value => line(value)).join("")}</span>`;
+    // A verbed tool call, in `TranscriptView`'s four inks: status marker in
+    // `tool_result` (or `error` when it failed), the verb in bold `tool_call`,
+    // the target's directory in `muted`, and its basename in bold `assistant`.
+    function verbedTool(ok, verb, directory, basename) {
+      return row(
+        span(ok ? "✓ " : "✗ ", ok ? "tool_result" : "error"),
+        span(verb.padEnd(10), "tool_call", true),
+        span(directory, "muted"),
+        span(basename, "assistant", true)
+      );
     }
 
+    // A tool with no verb — `bash`, whose command is the thing worth reading.
+    // The name still takes the verb column so targets stay aligned, but it is
+    // muted rather than lit: only a real verb earns `tool_call`.
+    function rawTool(ok, name, command) {
+      return row(
+        span(ok ? "✓ " : "✗ ", ok ? "tool_result" : "error"),
+        span(name.padEnd(10), "muted"),
+        span(command, "assistant", true)
+      );
+    }
+
+    function toolBody(lines, hidden, width) {
+      const body = lines.map(line => row(span(`  ${line}`.slice(0, width), "muted"))).join("");
+      const hint = hidden ? row(span(`  … +${hidden} lines · ctrl+o to expand`, "muted")) : "";
+      return body + hint;
+    }
+
+    // `StatusView` paints one ink per segment; rendering the line in a single
+    // color hid that `tool_call`, `tool_result` and `reasoning` all appear in
+    // the chrome, not just in the transcript.
+    function statusLine() {
+      return `<span class="term-line status-line">${[
+        span("[build]", "status"),
+        span(" transcript", "muted"),
+        span("  ctx ", "muted"),
+        span("42", "tool_call"),
+        span("/200k", "muted"),
+        span("  in ", "muted"),
+        span("42", "tool_result"),
+        span("  out ", "muted"),
+        span("31", "reasoning"),
+        span("  model ", "muted"),
+        span("opencode/deepseek-v4-flash-free", "assistant")
+      ].join("")}</span>`;
+    }
+
+    // `PaletteView`: `▸ ` marker, name in `user`, summary in `muted`, and the
+    // selected row inverted — reverse video is the only attribute it sets.
     function paletteMarkup(width) {
-      if (state.slashState === "hidden") return "";
-      if (state.slashState === "empty") {
-        return `<span class="palette role" style="${cssForRole("command_description", "muted")}">${line("No matching commands", "palette-empty")}</span>`;
+      if (state.paletteState === "hidden") return "";
+      if (state.paletteState === "empty") {
+        return row(span("  no matching command", "muted")) + paletteFooter(width);
       }
       const commands = [
-        ["", "theme dark", "Switch color theme"],
-        ["▸ ", "layout zen", "Use minimal layout"],
-        ["", "expand", "Show full tool output"],
-        ["", "quit", "Exit Pluto"]
+        ["kanagawa-wave", "Kanagawa Wave · dark"],
+        ["catppuccin-mocha", "Catppuccin Mocha · dark"],
+        ["dracula", "Dracula · dark"],
+        ["kanagawa-lotus", "Kanagawa Lotus · light"]
       ];
-      const rows = commands.map(([marker, name, description], index) => {
-        const selected = index === 1;
-        const available = Math.max(1, width - marker.length - name.length - 3);
-        const clipped = description.length > available ? `${description.slice(0, Math.max(0, available - 1))}…` : description;
-        const selectionStyle = selected ? state.styles.command_selected : null;
-        const reverse = selected && selectionStyle.reverse;
-        const rowBackground = selected ? selectionStyle.background : null;
-        const foreground = reverse ? (rowBackground || state.colors.terminal) : state.colors.user;
-        const background = reverse ? state.colors.user : rowBackground;
-        const rowCss = selected ? `color:${foreground};background:${background || "transparent"};font-weight:${selectionStyle.bold ? "700" : "400"};opacity:${selectionStyle.dim ? ".66" : "1"};` : "";
-        const nameCss = selected ? "color:inherit" : cssForRole("command_name", "user");
-        const descriptionColor = reverse ? foreground : state.colors.muted;
-        const full = `${marker}${name}   ${clipped}`;
-        return `<span class="palette-row" style="${rowCss}" title="${escapeHtml(full)}"><span style="${nameCss}">${escapeHtml(marker + name)}</span><span style="color:${descriptionColor}">${escapeHtml(`   ${clipped}`)}</span></span>`;
+      const nameWidth = Math.max(...commands.map(([name]) => name.length));
+      const rows = commands.map(([name, summary], index) => {
+        const selected = index === 2;
+        const marker = selected ? "▸ " : "  ";
+        const nameSegment = `${marker}${name.padEnd(nameWidth)}  `;
+        if (selected) {
+          // Reverse video swaps ink and ground for the whole row, which is why
+          // the summary loses its `muted` ink when a row is selected.
+          const full = `${nameSegment}${summary}`.slice(0, width);
+          return `<span class="palette-row" style="color:${state.colors.terminal};background:${state.colors.user}">${escapeHtml(full)}</span>`;
+        }
+        const summaryRoom = Math.max(0, width - nameSegment.length);
+        return `<span class="palette-row">${span(nameSegment, "user")}${span(summary.slice(0, summaryRoom), "muted")}</span>`;
       }).join("");
-      return `<span class="palette">${rows}</span>`;
+      return rows + paletteFooter(width);
+    }
+
+    function paletteFooter(width) {
+      return row(span("↑↓ move  →/Enter open  ← back  Tab complete  Esc close".slice(0, width), "muted"));
+    }
+
+    function transcriptBlocks(width) {
+      const blocks = [
+        wrappedBlock("Explain why the renderer duplicated scrollback.", "user", width, "› ", "  "),
+        wrappedBlock("I need to compare cement watermarks against live redraw geometry.", "reasoning", width, "∴ ", "  "),
+        wrappedBlock("The renderer was appending cemented rows during a full redraw. The fix tracks emitted rows and redraws in place when the geometry is stable.", "assistant", width),
+        verbedTool(true, "Read", "pluto-cli/src/ui/", "view.rs") +
+          toolBody(["fn render_cemented_block(item, width, tick, theme) {"], 12, width),
+        rawTool(false, "bash", "cargo clippy") +
+          toolBody(["error: unused import `std::mem`"], 0, width)
+      ];
+      return blocks.join(blank());
+    }
+
+    function zenBlocks(width) {
+      const blocks = [
+        wrappedBlock("Explain why the renderer duplicated scrollback.", "user", width, "› ", "  "),
+        wrappedBlock("The renderer was appending cemented rows during a full redraw. The fix tracks emitted rows and redraws in place when the geometry is stable.", "assistant", width),
+        verbedTool(true, "Read", "pluto-cli/src/ui/", "view.rs"),
+        rawTool(false, "bash", "cargo clippy")
+      ];
+      return blocks.join(blank());
+    }
+
+    function inputBox(mode, width) {
+      const text = "explain the redraw invariant";
+      if (mode !== "transcript") return row(span(`› ${text}`, "user"));
+      const inner = Math.max(4, width - 2);
+      const content = `› ${text}`.slice(0, Math.max(0, inner - 2)).padEnd(Math.max(0, inner - 2));
+      return row(span(`╭${"─".repeat(inner)}╮`, "muted")) +
+        row(span("│ ", "muted"), span(content, "user"), span(" │", "muted")) +
+        row(span(`╰${"─".repeat(inner)}╯`, "muted"));
     }
 
     function terminalContent(mode) {
-      const width = state.terminalWidth;
-      const usable = Math.max(8, width);
-      const blocks = [];
-      blocks.push(roleBlock("user_echo", "user", wrapText("Explain why the renderer duplicated scrollback.", usable, "› ", "  ")));
-      if (mode === "transcript") {
-        blocks.push(roleBlock("reasoning", "reasoning", wrapText("I need to compare cement watermarks and live redraw geometry.", usable, "∴ ", "  ")));
-      }
-      blocks.push(roleBlock("assistant_answer", "assistant", [
-        ...wrapText("The renderer was appending committed rows during a full redraw. The fix tracks emitted rows and uses an in-place redraw when geometry is stable.", usable)
-      ]));
-      if (mode === "transcript") {
-        blocks.push(roleBlock("tool_call", "tool_call", wrapText("$ cargo test -p pluto-cli", usable)));
-        blocks.push(roleBlock("tool_result_header", "tool_result", wrapText("✓ cargo test -p pluto-cli", usable)));
-        blocks.push(roleBlock("tool_result_body", "muted", wrapText("146 passed; 0 failed; 1 ignored", usable, "  ", "  ")));
-        blocks.push(roleBlock("error", "error", wrapText("✗ cargo clippy", usable)));
-        blocks.push(roleBlock("tool_result_body", "muted", wrapText("warning treated as error: unused import", usable, "  ", "  ")));
-      } else {
-        blocks.push(roleBlock("tool_result_header", "tool_result", wrapText("✓ Tests passed (146 passed; 1 ignored)", usable)));
-        blocks.push(roleBlock("error", "error", wrapText("✗ Clippy failed: unused import", usable)));
-      }
-      const cemented = blocks.join(line());
-      const live = buildLiveRegion(mode, usable);
-      return `${cemented}${line()}${live}`;
-    }
-
-    function buildLiveRegion(mode, width) {
-      const palette = paletteMarkup(width);
-      const inputText = "explain the redraw invariant";
-      let input;
-      if (mode === "transcript") {
-        const innerWidth = Math.max(4, width - 2);
-        const top = `╭${"─".repeat(innerWidth)}╮`;
-        const bottom = `╰${"─".repeat(innerWidth)}╯`;
-        const content = `› ${inputText}`.slice(0, Math.max(0, innerWidth - 2)).padEnd(Math.max(0, innerWidth - 2));
-        input = `<span class="input-box role" style="${cssForRole("input_border", "muted")}">${line(top)}<span class="term-line">${escapeHtml("│ ")}<span style="${cssForRole("input_prompt", "user")}">${escapeHtml(content)}</span>${escapeHtml(" │")}</span>${line(bottom)}</span>`;
-      } else {
-        input = roleBlock("input_prompt", "user", wrapText(inputText, width, "› ", "  "));
-      }
-      const status = mode === "transcript"
-        ? `<span class="role status-line" style="${cssForRole("status", "status")}">${escapeHtml("[build] transcript  ctx 642/200000  in 642  out 318")}</span>`
-        : "";
-      return `${palette}${input}${status}`;
+      const width = Math.max(8, state.terminalWidth);
+      const history = mode === "transcript" ? transcriptBlocks(width) : zenBlocks(width);
+      // Zen drops the input border and the status line; the palette is a live
+      // region and survives in both.
+      const live = paletteMarkup(width) + inputBox(mode, width) + (mode === "transcript" ? statusLine() : "");
+      return `${history}${blank()}${live}`;
     }
 
     function terminalPane(mode) {
@@ -872,82 +816,36 @@
         : terminalPane(state.previewLayout);
     }
 
-    function rustName(name) {
-      let value = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9]+/g, "_");
-      value = value.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/^_+|_+$/g, "").toLowerCase();
-      if (!value) value = "custom_theme";
-      if (/^\d/.test(value)) value = `theme_${value}`;
-      const keywords = new Set(["as","break","const","continue","crate","else","enum","extern","false","fn","for","if","impl","in","let","loop","match","mod","move","mut","pub","ref","return","self","Self","static","struct","super","trait","true","type","unsafe","use","where","while","async","await","dyn"]);
-      if (keywords.has(value)) value += "_theme";
-      return value;
+    // ------------------------------------------------------------------- output
+
+    // The theme file itself — what `Theme::load_file` reads, what `--theme-file`
+    // takes, and what `themes/<slug>.json` contains. The terminal background is
+    // deliberately absent: it is not part of the schema.
+    function themeJson() {
+      return JSON.stringify({
+        version: 1,
+        name: state.name.trim() || "Custom Theme",
+        colors: Object.fromEntries(SEMANTIC_ROLES.map(key => [key, state.colors[key]]))
+      }, null, 2) + "\n";
     }
 
-    function rustHex(value) { return normalizeHex(value).slice(1); }
-    function rustBool(value) { return value ? "true" : "false"; }
-
-    function compatibleRust() {
-      return `use crossterm::style::Color;
-
-// Theme is the existing Pluto color type.
-// Terminal background belongs to the terminal/application preview and is not currently stored in Theme.
-const fn rgb(hex: u32) -> Color {
-    Color::Rgb {
-        r: (hex >> 16) as u8,
-        g: (hex >> 8) as u8,
-        b: hex as u8,
-    }
-}
-
-pub fn ${rustName(state.name)}() -> Theme {
-    Theme {
-${SEMANTIC_ROLES.map(key => `        ${key}: rgb(0x${rustHex(state.colors[key])}),`).join("\n")}
-    }
-}`;
+    function renderJson() {
+      $("#json-preview").textContent = themeJson();
+      $("#json-target").textContent = themeFileName();
     }
 
-    function styleRust(key, colorKey) {
-      const style = state.styles[key];
-      return `    Style {
-        foreground: Some(rgb(0x${rustHex(state.colors[colorKey])})),
-        background: ${style.background ? `Some(rgb(0x${rustHex(style.background)}))` : "None"},
-        attributes: Attributes {
-            reverse: ${rustBool(style.reverse)},
-            bold: ${rustBool(style.bold)},
-            dim: ${rustBool(style.dim)},
-        },
-    }`;
+    function themeSlug() {
+      const value = (state.name || "")
+        .normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^A-Za-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .toLowerCase();
+      return value || "custom-theme";
     }
 
-    function optionalRust() {
-      return `// Integration required: Pluto's current Theme stores colors only.
-// These Style values must be wired into the relevant render components.
-// Italic and underline preview settings are omitted because the current
-// Attributes type does not support them.
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlutoTextStyles {
-${STYLE_DEFS.map(([key]) => `    pub ${key}: Style,`).join("\n")}
-}
-
-pub fn ${rustName(state.name)}_text_styles() -> PlutoTextStyles {
-    PlutoTextStyles {
-${STYLE_DEFS.map(([key, , colorKey]) => `        ${key}: ${styleRust(key, colorKey).trimStart().replaceAll("\n", "\n        ")},`).join("\n")}
+    function themeFileName() {
+      return `${themeSlug()}.json`;
     }
-}`;
-    }
-
-    function fullRust() {
-      return `${compatibleRust()}
-
-// -----------------------------------------------------------------------------
-// OPTIONAL STYLE INTEGRATION SPEC
-// -----------------------------------------------------------------------------
-
-${optionalRust()}
-`;
-    }
-
-    function renderRust() { $("#rust-preview").textContent = fullRust(); }
 
     function toast(message, isError = false) {
       const element = document.createElement("div");
@@ -971,7 +869,7 @@ ${optionalRust()}
         }
         toast(successMessage);
       } catch {
-        toast("Copy failed. Select the code panel and copy manually.", true);
+        toast("Copy failed. Select the JSON panel and copy manually.", true);
       }
     }
 
@@ -991,19 +889,11 @@ ${optionalRust()}
       return JSON.stringify(state, null, 2) + "\n";
     }
 
-    function runtimeThemeJson() {
-      return JSON.stringify({
-        version: 1,
-        name: state.name.trim() || "Custom Theme",
-        colors: Object.fromEntries(SEMANTIC_ROLES.map(key => [key, state.colors[key]]))
-      }, null, 2) + "\n";
-    }
-
     async function applyRuntimeTheme() {
-      const filename = `pluto-runtime-theme-${sanitizedFileName()}.json`;
+      const filename = `pluto-runtime-theme-${themeSlug()}.json`;
       if (!("showSaveFilePicker" in window)) {
-        downloadText(runtimeThemeJson(), filename, "application/json");
-        $("#apply-status").textContent = "Runtime JSON downloaded. A watcher using --theme-downloads will apply it automatically.";
+        downloadText(themeJson(), filename, "application/json");
+        $("#apply-status").textContent = "Theme JSON downloaded. A watcher using --theme-downloads will apply it automatically.";
         return;
       }
       try {
@@ -1011,13 +901,13 @@ ${optionalRust()}
           runtimeThemeHandle = await window.showSaveFilePicker({
             suggestedName: filename,
             types: [{
-              description: "Pluto runtime theme",
+              description: "Pluto theme",
               accept: { "application/json": [".json"] }
             }]
           });
         }
         const writable = await runtimeThemeHandle.createWritable();
-        await writable.write(runtimeThemeJson());
+        await writable.write(themeJson());
         await writable.close();
         $("#apply-status").textContent = `Applied to ${runtimeThemeHandle.name}. The watcher will restart mock playback.`;
         toast(`Theme applied to ${runtimeThemeHandle.name}`);
@@ -1032,17 +922,12 @@ ${optionalRust()}
       }
     }
 
-    function sanitizedFileName() {
-      return rustName(state.name).replaceAll("_", "-");
-    }
-
     function resetPreset() {
       if (state.preset === "Custom") {
         toast("Custom has no built-in values to restore.", true);
         return;
       }
-      Object.assign(state.colors, PALETTES[state.preset].colors);
-          state.styles = defaultStyles(state.colors);
+      Object.assign(state.colors, paletteColors(state.preset));
       renderAll();
       toast(`Reset to ${state.preset}`);
     }
@@ -1050,7 +935,7 @@ ${optionalRust()}
     function bindEvents() {
       $("#theme-name").addEventListener("input", event => {
         state.name = event.target.value;
-        renderRust();
+        renderJson();
         saveState();
       });
       $("#appearance").addEventListener("change", event => {
@@ -1063,8 +948,7 @@ ${optionalRust()}
         state.preset = name;
         if (name !== "Custom") {
           state.name = name;
-          Object.assign(state.colors, PALETTES[name].colors);
-          state.styles.command_selected.background = state.colors.terminal;
+          Object.assign(state.colors, paletteColors(name));
         }
         renderAll();
       });
@@ -1076,8 +960,9 @@ ${optionalRust()}
         const hexInput = $(`[data-color-hex="${key}"]`);
         if (hexInput) hexInput.value = state.colors[key];
         refreshColorRows();
+        syncTopControls();
         renderPreview();
-        renderRust();
+        renderJson();
         saveState();
       });
       $("#color-list").addEventListener("change", event => {
@@ -1093,40 +978,10 @@ ${optionalRust()}
         state.colors[key] = normalized;
         setCustom();
         renderColorControls();
+        syncTopControls();
         renderPreview();
-        renderRust();
+        renderJson();
         saveState();
-      });
-      $("#style-list").addEventListener("change", event => {
-        const propertySpec = event.target.dataset.styleProperty;
-        if (propertySpec) {
-          const [key, property] = propertySpec.split(":");
-          state.styles[key][property] = event.target.checked;
-        }
-        const enableKey = event.target.dataset.styleBgEnable;
-        if (enableKey) state.styles[enableKey].background = event.target.checked ? state.colors.terminal : null;
-        const backgroundKey = event.target.dataset.styleBg;
-        if (backgroundKey) state.styles[backgroundKey].background = normalizeHex(event.target.value);
-        renderStyleControls();
-        if (propertySpec?.startsWith("command_selected:") || enableKey === "command_selected" || backgroundKey === "command_selected") syncTopControls();
-        renderPreview();
-        renderRust();
-        saveState();
-      });
-      $("#style-list").addEventListener("click", event => {
-        const key = event.target.dataset.resetStyle;
-        if (!key) return;
-        state.styles[key] = defaultStyle();
-        if (key === "command_selected") {
-          state.styles[key].reverse = true;
-          state.styles[key].background = state.colors.terminal;
-          syncTopControls();
-        }
-        renderStyleControls();
-        renderPreview();
-        renderRust();
-        saveState();
-        toast(`${titleCase(key)} style reset`);
       });
       $("#preview-layout").addEventListener("click", event => {
         const value = event.target.dataset.value;
@@ -1136,11 +991,11 @@ ${optionalRust()}
         renderPreview();
         saveState();
       });
-      $("#slash-state").addEventListener("click", event => {
+      $("#palette-state").addEventListener("click", event => {
         const value = event.target.dataset.value;
         if (!value) return;
-        state.slashState = value;
-        syncSegmented("#slash-state", value);
+        state.paletteState = value;
+        syncSegmented("#palette-state", value);
         renderPreview();
         saveState();
       });
@@ -1154,38 +1009,6 @@ ${optionalRust()}
         renderColorControls();
         saveState();
       });
-      $("#selection-reverse").addEventListener("change", event => {
-        state.styles.command_selected.reverse = event.target.checked;
-        renderStyleControls();
-        renderPreview();
-        renderRust();
-        saveState();
-      });
-      $("#selection-bg").addEventListener("input", event => {
-        state.styles.command_selected.background = normalizeHex(event.target.value);
-        $("#selection-bg-hex").value = state.styles.command_selected.background;
-        renderStyleControls();
-        renderPreview();
-        renderRust();
-        saveState();
-      });
-      $("#selection-bg-hex").addEventListener("change", event => {
-        const value = normalizeHex(event.target.value);
-        if (!value) {
-          event.target.setAttribute("aria-invalid", "true");
-          $("#selection-bg-error").textContent = "Use #RRGGBB.";
-          return;
-        }
-        event.target.removeAttribute("aria-invalid");
-        $("#selection-bg-error").textContent = "";
-        state.styles.command_selected.background = value;
-        $("#selection-bg").value = value;
-        event.target.value = value;
-        renderStyleControls();
-        renderPreview();
-        renderRust();
-        saveState();
-      });
       $("#reset-preset").addEventListener("click", resetPreset);
       $(".overflow-popover").addEventListener("click", event => {
         if (event.target.closest("button")) $(".overflow-menu").removeAttribute("open");
@@ -1195,14 +1018,10 @@ ${optionalRust()}
         renderAll();
         toast("Everything reset");
       });
-      $("#copy-json").addEventListener("click", () => copyText(exportState(), "JSON copied"));
-      $("#export-json").addEventListener("click", () => downloadText(exportState(), `pluto-theme-${sanitizedFileName()}.json`, "application/json"));
+      $("#copy-json").addEventListener("click", () => copyText(themeJson(), "Theme JSON copied"));
+      $("#download-json").addEventListener("click", () => downloadText(themeJson(), themeFileName(), "application/json"));
       $("#apply-theme").addEventListener("click", applyRuntimeTheme);
-      $("#download-json").addEventListener("click", () => downloadText(exportState(), `pluto-theme-${sanitizedFileName()}.json`, "application/json"));
-      $("#copy-rust").addEventListener("click", () => copyText(fullRust(), "Rust copied"));
-      $("#copy-full").addEventListener("click", () => copyText(fullRust(), "Full Theme and styles copied"));
-      $("#copy-compatible").addEventListener("click", () => copyText(compatibleRust() + "\n", "Compatible Theme copied"));
-      $("#download-rust").addEventListener("click", () => downloadText(fullRust(), `pluto-theme-${sanitizedFileName()}.rs`, "text/rust"));
+      $("#export-json").addEventListener("click", () => downloadText(exportState(), `pluto-studio-state-${themeSlug()}.json`, "application/json"));
       $("#import-json").addEventListener("click", () => $("#import-file").click());
       $("#import-file").addEventListener("change", async event => {
         const file = event.target.files[0];
