@@ -572,9 +572,43 @@ impl<H: HistoryStore> AgentRunner<H> {
     /// Send a prompt from any source (CLI, CI, web, test). Sends
     /// `AgentInput::Prompt(text)` on the internal channel. The engine doesn't
     /// know about "users" — a prompt is a neutral input.
+    ///
+    /// Persistence is separate from submission: who records the prompt depends
+    /// on who accepts it. With a live actor loop, `run_loop` records a prompt
+    /// that actually begins a turn. A frontend that submits without a live loop
+    /// behind it (the mock drivers replace the loop) calls [`record_prompt`]
+    /// itself. A frontend must record each prompt exactly once.
     pub async fn prompt(&self, text: String) -> Result<()> {
         self.input_tx.send(AgentInput::Prompt(text)).await?;
         Ok(())
+    }
+
+    /// Persist a user prompt in the session's history.
+    ///
+    /// The companion to [`prompt`] for callers that submitted without a live
+    /// actor loop (the mock drivers), or that need to replay a prompt into a
+    /// session without handing it to the FSM.
+    ///
+    /// This is the single *writer* of a user message, not a single policy for
+    /// when to write one — the two callers gate it differently, and the
+    /// difference is visible in a session's history. `run_loop` records only a
+    /// prompt the FSM actually accepts, so one arriving mid-turn is dropped
+    /// unrecorded. A loop-less frontend has no FSM to consult and records what
+    /// it submitted. A replayed fixture can therefore contain prompts a live
+    /// run would have discarded.
+    pub async fn record_prompt(&self, session_id: &str, text: &str) -> Result<()> {
+        self.history_store
+            .save_message(
+                session_id,
+                Message {
+                    role: Role::User,
+                    content: text.to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+            )
+            .await
     }
 
     /// Request cancellation of the current operation. Sends
@@ -736,20 +770,11 @@ impl<H: HistoryStore> AgentRunner<H> {
                 && matches!(state, AgentState::Idle | AgentState::Faulted(_))
             {
                 // A prompt in Idle (or recovering in Faulted) starts a fresh
-                // turn, whose tool usage is not yet known.
+                // turn, whose tool usage is not yet known. Recorded through the
+                // same `record_prompt` path a frontend without a live loop
+                // uses, so every accepted prompt is persisted exactly once.
                 tools_dispatched_this_turn = false;
-                self.history_store
-                    .save_message(
-                        session_id,
-                        Message {
-                            role: Role::User,
-                            content: text.clone(),
-                            tool_call_id: None,
-                            tool_calls: Vec::new(),
-                            reasoning: None,
-                        },
-                    )
-                    .await?;
+                self.record_prompt(session_id, text).await?;
             }
 
             if let AgentInput::LlmCompleted { calls, .. } = &input

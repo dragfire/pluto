@@ -17,7 +17,8 @@ use crate::ui::model::UiLayout;
 pub enum UiCommand {
     /// Submit a prompt. `dispatch` records whether the driver already sent the
     /// prompt to the agent runner (mock engines pre-submit, then forward the
-    /// command) or whether the UI's effect executor owns submission.
+    /// command) or whether the UI's effect executor owns submission. The
+    /// executor always acts through the `AgentRunner`, never a store.
     Prompt {
         text: String,
         dispatch: PromptDispatch,
@@ -26,14 +27,20 @@ pub enum UiCommand {
     Quit,
 }
 
-/// Whether the bridge already dispatched a `Prompt` to the agent runner. The
-/// provenance is explicit and typed (not a controller boolean) so the effect
-/// executor can avoid double-submitting when the driver pre-submits.
+/// Whether the bridge already dispatched a `Prompt` to the agent runner and
+/// recorded it. The provenance is explicit and typed (not a controller
+/// boolean) so the effect executor can avoid double-submitting when the driver
+/// pre-submits — the runner persists an accepted prompt exactly once, whether
+/// the actor loop records it or the driver records it via the runner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptDispatch {
-    /// The UI owns calling `runner.prompt` (direct user submit).
+    /// The UI owns calling `runner.prompt` (direct user submit). The runner's
+    /// actor loop accepts the prompt and records it as the turn begins.
     SubmitToRunner,
-    /// The driver already called `runner.prompt`; the UI persists only.
+    /// The driver already called `runner.prompt` and recorded the prompt; the
+    /// effect executor must not submit again. (The mock drivers replace the
+    /// actor loop, so the executor still completes the record step through
+    /// `AgentRunner::record_prompt`.)
     AlreadySubmitted,
 }
 
@@ -79,6 +86,9 @@ pub enum Key {
 /// returns them, the controller executes them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiEffect {
+    /// Submit the composer text as a user prompt. The executor hands it to the
+    /// agent runner — never to a store — and `PromptDispatch` decides which of
+    /// submission/record the runner is responsible for.
     SubmitPrompt(String),
     CancelAgent,
     /// Apply a bundled theme slug; the application layer resolves it.

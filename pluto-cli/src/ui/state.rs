@@ -238,7 +238,7 @@ impl UiState {
                 self.model
                     .set_input_with_registry(text.clone(), &self.registry);
                 // Same effects as the direct submit path so the controller can
-                // centralize `runner.prompt` + DB persist; the executor consults
+                // centralize `runner.prompt`; the executor consults
                 // `PromptDispatch` to avoid double-submitting when the driver
                 // (mock) already called `runner.prompt`.
                 match self.model.submit_input() {
@@ -472,10 +472,10 @@ mod tests {
     fn empty_bridge_prompt_emits_no_effect() {
         // Intentional contract (documented, not a fixture gap): an EMPTY bridge
         // prompt yields no `SubmitPrompt` effect. Because the executor only
-        // persists the DB message and calls `runner.prompt` in response to that
-        // effect, an empty prompt can never produce an empty DB message or a
-        // runner submission. The legacy bridge handler saved unconditionally;
-        // the reducer contract now guarantees no empty submission.
+        // acts (runner submission / prompt record) in response to that effect,
+        // an empty prompt can never reach the runner or the session history.
+        // The legacy bridge handler saved unconditionally; the reducer contract
+        // now guarantees no empty submission.
         let mut state = UiState::new(test_registry());
         let effects = state.reduce(UiEvent::Command(UiCommand::Prompt {
             text: String::new(),

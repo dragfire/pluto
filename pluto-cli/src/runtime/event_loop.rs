@@ -154,7 +154,6 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                         event,
                         &mut state,
                         &runner,
-                        db,
                         session_id,
                         &mut renderer,
                         &mut active_theme,
@@ -167,7 +166,6 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
                         message,
                         &mut state,
                         &runner,
-                        db,
                         session_id,
                         &mut renderer,
                         &mut active_theme,
@@ -417,7 +415,6 @@ async fn handle_terminal_event<H: HistoryStore + Send + Sync + 'static>(
     event: crossterm::event::Event,
     state: &mut UiState,
     runner: &Arc<AgentRunner<H>>,
-    db: &Arc<SqliteStore>,
     session_id: &str,
     renderer: &mut ActiveRenderer,
     active_theme: &mut ThemeSelection,
@@ -431,7 +428,6 @@ async fn handle_terminal_event<H: HistoryStore + Send + Sync + 'static>(
                 PromptDispatch::SubmitToRunner,
                 state,
                 runner,
-                db,
                 session_id,
                 renderer,
                 active_theme,
@@ -459,7 +455,6 @@ async fn handle_ui_message<H: HistoryStore + Send + Sync + 'static>(
     message: UiMessage,
     state: &mut UiState,
     runner: &Arc<AgentRunner<H>>,
-    db: &Arc<SqliteStore>,
     session_id: &str,
     renderer: &mut ActiveRenderer,
     active_theme: &mut ThemeSelection,
@@ -491,7 +486,6 @@ async fn handle_ui_message<H: HistoryStore + Send + Sync + 'static>(
         dispatch,
         state,
         runner,
-        db,
         session_id,
         renderer,
         active_theme,
@@ -507,13 +501,12 @@ async fn execute_effects<H: HistoryStore + Send + Sync + 'static>(
     dispatch: PromptDispatch,
     state: &UiState,
     runner: &Arc<AgentRunner<H>>,
-    db: &Arc<SqliteStore>,
     session_id: &str,
     renderer: &mut ActiveRenderer,
     active_theme: &mut ThemeSelection,
     catalog: &ThemeCatalog,
 ) -> Result<ExecutionOutcome> {
-    let mut context = ExecuteContext::new(runner, db, session_id, renderer, active_theme, catalog);
+    let mut context = ExecuteContext::new(runner, session_id, renderer, active_theme, catalog);
     let mut outcome = ExecutionOutcome::Continue;
     for effect in effects {
         if context.execute(effect, dispatch, state.screen()).await? == ExecutionOutcome::Quit {

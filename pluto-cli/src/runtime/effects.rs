@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use pluto_engine::agent::AgentRunner;
-use pluto_engine::store::{HistoryStore, Message, Role, SqliteStore};
+use pluto_engine::store::HistoryStore;
 
 use super::renderer::ActiveRenderer;
 use crate::config::CliConfig;
@@ -12,9 +12,13 @@ use crate::ui::contract::{PromptDispatch, UiEffect};
 use crate::ui::model::Screen;
 
 /// Mutable dependencies needed while executing a batch of reducer effects.
+///
+/// The executor talks to the engine only through the `AgentRunner` — never to
+/// a store directly. Prompt submission *and* prompt persistence live behind
+/// it; a concrete `SqliteStore` is a bootstrap/session concern and never
+/// crosses into the UI layer.
 pub(super) struct ExecuteContext<'a, H: HistoryStore + Send + Sync + 'static> {
     runner: &'a Arc<AgentRunner<H>>,
-    db: &'a Arc<SqliteStore>,
     session_id: &'a str,
     renderer: &'a mut ActiveRenderer,
     active_theme: &'a mut ThemeSelection,
@@ -24,7 +28,6 @@ pub(super) struct ExecuteContext<'a, H: HistoryStore + Send + Sync + 'static> {
 impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
     pub(super) fn new(
         runner: &'a Arc<AgentRunner<H>>,
-        db: &'a Arc<SqliteStore>,
         session_id: &'a str,
         renderer: &'a mut ActiveRenderer,
         active_theme: &'a mut ThemeSelection,
@@ -32,7 +35,6 @@ impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
     ) -> Self {
         Self {
             runner,
-            db,
             session_id,
             renderer,
             active_theme,
@@ -49,20 +51,18 @@ impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
         let outcome = match effect {
             UiEffect::SubmitPrompt(text) => {
                 if dispatch == PromptDispatch::SubmitToRunner {
+                    // Direct user submit: the runner's actor loop accepts the
+                    // prompt and records it (via `record_prompt`) as part of
+                    // beginning the turn.
                     self.runner.prompt(text).await?;
                 } else {
-                    self.db
-                        .save_message(
-                            self.session_id,
-                            Message {
-                                role: Role::User,
-                                content: text,
-                                tool_call_id: None,
-                                tool_calls: Vec::new(),
-                                reasoning: None,
-                            },
-                        )
-                        .await?;
+                    // The driver already called `runner.prompt` (the mock
+                    // drivers pre-submit). Those drivers replaced the actor
+                    // loop, so nothing there records the prompt — completing
+                    // that record step is the executor's one remaining job.
+                    // Through the runner, not a store, so the UI layer stays
+                    // store-free.
+                    self.runner.record_prompt(self.session_id, &text).await?;
                 }
                 ExecutionOutcome::Continue
             }

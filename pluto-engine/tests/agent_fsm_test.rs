@@ -1449,4 +1449,59 @@ tools = "maybe"
         assert_eq!(store.updates.load(Ordering::Relaxed), 1);
         loop_handle.abort();
     }
+
+    /// A prompt is persisted exactly once, and `record_prompt` is the only
+    /// method that writes one.
+    ///
+    /// The live-loop half of this invariant is covered by `full_turn_no_tools`,
+    /// which asserts a two-message history. These cover the *loop-less* half:
+    /// the mock drivers replace `run_loop` on the channel boundary, so nothing
+    /// consumes `AgentInput::Prompt` and no accept path records it — the
+    /// frontend calls `record_prompt` itself. A frontend that also wrote the
+    /// message directly to the store (as `pluto-cli` once did) would duplicate
+    /// it, which is what these tests exist to catch.
+    mod prompt_recording {
+        use super::*;
+
+        /// The mock topology: `input_rx` is held open by nobody, exactly as it
+        /// is when `mock::spawn` takes it instead of `run_loop`.
+        #[tokio::test]
+        async fn a_prompt_submitted_without_a_live_loop_is_recorded_once() {
+            let provider = MockProvider::new("mock", vec![]);
+            let (runner, input_tx, _input_rx, _event_rx) = build_mock_runner(provider, vec![]);
+
+            runner.prompt("hi".to_string()).await.unwrap();
+            runner.record_prompt("loopless", "hi").await.unwrap();
+
+            let history = runner.history("loopless").await.unwrap();
+            assert_eq!(history.len(), 1, "history: {history:?}");
+            assert!(matches!(history[0].role, pluto_engine::store::Role::User));
+            assert_eq!(history[0].content, "hi");
+            assert!(history[0].tool_calls.is_empty());
+            assert!(history[0].tool_call_id.is_none());
+            assert!(history[0].reasoning.is_none());
+
+            drop(input_tx);
+        }
+
+        /// Ordering is preserved across successive records, so a replayed
+        /// fixture reads back as the conversation it scripted.
+        #[tokio::test]
+        async fn successive_records_append_in_order() {
+            let provider = MockProvider::new("mock", vec![]);
+            let (runner, _input_tx, _input_rx, _event_rx) = build_mock_runner(provider, vec![]);
+
+            runner.record_prompt("ordered", "first").await.unwrap();
+            runner.record_prompt("ordered", "second").await.unwrap();
+
+            let contents: Vec<_> = runner
+                .history("ordered")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|message| message.content)
+                .collect();
+            assert_eq!(contents, ["first", "second"]);
+        }
+    }
 }
