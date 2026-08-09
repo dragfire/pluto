@@ -2,9 +2,11 @@
 
 ## Status
 
-All three phases implemented, plus a fix for a trap the two of them created together. The
-before-and-after token measurement described under Verification has **not** been run — it needs real
-sessions against this build, and it is the remaining work.
+All three phases implemented, plus a fix for a trap the two of them created together, and an
+offline replay harness that was not in the plan. The code is done; the verification is not. The
+post-change ratios under Verification -> Outstanding still need sessions run against this build —
+the replay corpus cannot substitute, because it records behaviour under the algorithm being
+replaced.
 
 Four things the code corrected in the plan as written:
 
@@ -28,7 +30,8 @@ Four things the code corrected in the plan as written:
 
 ## Context
 
-Measured over the 13 sessions in `~/.pluto/pluto.db` (5.8 MB of conversation):
+Measured over `~/.pluto/pluto.db` (5.8 MB of conversation across 34 sessions; an early query said 13
+because it dropped sessions its grouping missed):
 
 | Metric | Value |
 | --- | --- |
@@ -37,6 +40,7 @@ Measured over the 13 sessions in `~/.pluto/pluto.db` (5.8 MB of conversation):
 | Bytes returned by `read_file` | 4,959 KB |
 | ...that re-read a path already read in the same session | 2,491 KB (50%) |
 | `read_file` calls that were redundant repeats | 206 / 435 (47%) |
+| ...counted the way the ledger actually decides (same path *and* identical bytes) | 126 / 331 whole-file reads (38%) |
 | Reads issued whole-file (no `start_line`/`end_line`) | 331 / 435 (76%) |
 
 `pluto-cli/src/ui/model.rs` was read 28 times in session `72a32e10`; `pluto-cli/src/ui/command.rs`
@@ -120,13 +124,31 @@ Files: `pluto-engine/src/tools/fs/read.rs` (description only).
 
 ## Verification
 
-The database is the instrument. Re-run the measurement after each phase and compare against the
-baseline table above:
+### Done
 
-- Redundant `read_file` ratio (baseline 47%) — target under 10% after Phase 2.
+- The gates below, on every commit.
+- Offline replay against an anonymised corpus of the same sessions
+  (`src/agent_replay.rs`, `tests/corpus/`). At a 256 KB budget: messages lost 19,988 -> 1,045 (95%
+  fewer), reasoning traces carried into requests 5,950 -> 12,345, and 38% of whole-file reads
+  identified as unchanged repeats worth 1.9 MB. Request *size* barely moves (3-6%, negative at large
+  budgets) because both algorithms trim to the same budget — elision changes what the bytes are, not
+  how many.
+- The profiling-gate question about the status-line meter: `Screen::context_tokens` is the
+  provider-reported prompt count for the last call (`pluto-cli/src/ui/model.rs:501-504`), derived
+  from nothing this plan touched. No renderer change, and none was needed.
+
+### Outstanding
+
+The replay corpus cannot close these: it was recorded *under the old algorithm*, so its re-reads are
+already in the history. Each needs sessions actually run against this build, then the same queries
+re-run over a fresh database and compared with the baseline table above.
+
+- Redundant `read_file` ratio (baseline 38% by the ledger's own rule) — target under 10%.
 - Re-read bytes as a share of `read_file` bytes (baseline 50%) — target under 15%.
 - Tool-result share of conversation bytes (baseline 98.7%) — expect a large drop after Phase 1.
-- Total input tokens for a fixed task. Use a scripted fixture so the comparison is honest.
+- Total input tokens for a fixed task. Use a scripted fixture so the comparison is honest, and run it
+  against a free or local model — the cheap version is one task at `git checkout aa508fd~1` and again
+  at HEAD, comparing `sum(length(content))` for the two session rows.
 
 Plus the existing gates:
 
