@@ -205,7 +205,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         // to size a budget from; the conservative floor applies.
         max_history_bytes: None,
     });
-    let runtime_session = session::assemble(
+    let mut runtime_session = session::assemble(
         store,
         providers,
         tools,
@@ -219,9 +219,9 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                 as pluto_engine::agent::ModelSwitchResolver
         },
     );
-    let runner = runtime_session.runner;
-    let mut event_rx = runtime_session.event_rx;
-    let input_rx = runtime_session.input_rx;
+    let runner = Arc::clone(&runtime_session.runner);
+    let mut event_rx = runtime_session.take_event_rx()?;
+    let input_rx = runtime_session.take_input_rx()?;
     let session_id = uuid::Uuid::new_v4().to_string();
     let mut recorder = Recorder::create(&events_path, session_id.clone(), runtime)?;
     recorder.record(EventData::SessionStarted)?;

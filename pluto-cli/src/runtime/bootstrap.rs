@@ -130,11 +130,9 @@ pub async fn run() -> Result<()> {
         resolve_initial_theme(&args, &cli_config, &catalog, &config_path)?;
 
     run_app(RunAppArgs {
-        runner: runtime_session.runner,
+        runtime_session,
         session_id: &session_id,
         db: &db,
-        event_rx: runtime_session.event_rx,
-        input_rx: runtime_session.input_rx,
         cli_config: &cli_config,
         initial_theme,
         initial_selection,

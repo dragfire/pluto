@@ -3,13 +3,14 @@ use std::time::Duration;
 
 use anyhow::Result;
 use futures::StreamExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use pluto_engine::agent::{AgentEvent, AgentRunner};
 use pluto_engine::config::ModelConfig;
 use pluto_engine::store::{HistoryStore, SessionSummary, SqliteStore};
 
 use super::effects::{ExecuteContext, ExecutionOutcome};
 use super::renderer::ActiveRenderer;
+use super::session::RuntimeSession;
 use crate::config::CliConfig;
 use crate::control;
 use crate::mock;
@@ -24,12 +25,10 @@ use crate::ui::render::RenderIntent;
 use crate::ui::state::UiState;
 
 /// Dependencies for the interactive UI loop.
-pub(super) struct RunAppArgs<'a, H: HistoryStore + Send + Sync + 'static> {
-    pub(super) runner: Arc<AgentRunner<H>>,
+pub(super) struct RunAppArgs<'a> {
+    pub(super) runtime_session: RuntimeSession,
     pub(super) session_id: &'a str,
     pub(super) db: &'a Arc<SqliteStore>,
-    pub(super) event_rx: mpsc::Receiver<AgentEvent>,
-    pub(super) input_rx: mpsc::Receiver<pluto_engine::agent::AgentInput>,
     pub(super) cli_config: &'a CliConfig,
     pub(super) initial_theme: Theme,
     pub(super) initial_selection: ThemeSelection,
@@ -63,15 +62,11 @@ enum LoopTimer {
     FollowupRecheck,
 }
 
-pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
-    args: RunAppArgs<'_, H>,
-) -> Result<()> {
+pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     let RunAppArgs {
-        runner,
+        mut runtime_session,
         session_id,
         db,
-        event_rx,
-        input_rx,
         cli_config,
         initial_theme,
         initial_selection,
@@ -82,6 +77,9 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
         model,
         models,
     } = args;
+    let runner = Arc::clone(&runtime_session.runner);
+    let event_rx = runtime_session.take_event_rx()?;
+    let input_rx = runtime_session.take_input_rx()?;
 
     let mut state = UiState::new(Arc::new(
         builtin_registry(&catalog, &models).map_err(|error| anyhow::anyhow!(error))?,
@@ -124,15 +122,20 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     let mocked = mock_mode.is_some();
     let (ui_tx, mut ui_rx) = mpsc::channel::<UiMessage>(128);
     let (control_tx, control_rx) = mpsc::channel::<control::UiCommand>(16);
-    let _loop_task = spawn_agent_loop(
+    let cancel_signal = runtime_session.cancel_signal();
+    let loop_task = spawn_agent_loop(
         mock_mode,
         Arc::clone(&runner),
         session_id,
         input_rx,
         control_tx,
     );
-    spawn_message_bridge(event_rx, control_rx, ui_tx.clone());
-    spawn_tick_source(ui_tx.clone());
+    runtime_session.own_task("actor_loop", loop_task);
+    let bridge_task =
+        spawn_message_bridge(event_rx, control_rx, ui_tx.clone(), cancel_signal.clone());
+    runtime_session.own_task("event_bridge", bridge_task);
+    let tick_task = spawn_tick_source(ui_tx.clone(), cancel_signal);
+    runtime_session.own_task("tick_source", tick_task);
     drop(ui_tx);
 
     let result = async {
@@ -270,6 +273,35 @@ pub(super) async fn run_app<H: HistoryStore + Send + Sync + 'static>(
     }
     .await;
 
+    // Runs whether the loop above returned via `Quit` or an error: either way
+    // the actor/bridge/tick tasks this function spawned need a defined end
+    // rather than being torn down by whatever drops `runtime_session` next
+    // (today, the end of this function — tomorrow, wherever a caller happens
+    // to stop holding it).
+    let shutdown_report = runtime_session.shutdown().await;
+    if shutdown_report.all_clean() {
+        tracing::debug!(
+            tasks = shutdown_report.tasks.len(),
+            "runtime shut down cleanly"
+        );
+    } else {
+        for task in &shutdown_report.tasks {
+            match (&task.path, &task.failure) {
+                (super::session::ShutdownPath::Joined, None) => {
+                    tracing::debug!(task = task.name, "runtime task joined cleanly");
+                }
+                (path, failure) => {
+                    tracing::warn!(
+                        task = task.name,
+                        ?path,
+                        failure = failure.as_deref(),
+                        "runtime task did not join cleanly during shutdown"
+                    );
+                }
+            }
+        }
+    }
+
     let raw_mode_result = crossterm::terminal::disable_raw_mode();
     // Printed before the error is propagated: a run that ended badly is exactly
     // when getting back into the session matters most.
@@ -369,11 +401,20 @@ fn spawn_agent_loop<H: HistoryStore + Send + Sync + 'static>(
     }
 }
 
+/// Forwards agent events and control commands into the UI's message queue
+/// until either side closes, or `shutdown` fires `cancel`.
+///
+/// Selecting on `cancel` is safe here specifically because this task owns
+/// nothing that a mid-flight drop would orphan — it only relays messages
+/// between channels, none of which it created. Compare `spawn_agent_loop`,
+/// which deliberately does *not* race its work against `cancel` (see
+/// `RuntimeSession::shutdown`'s doc comment).
 fn spawn_message_bridge(
     mut event_rx: mpsc::Receiver<AgentEvent>,
     mut control_rx: mpsc::Receiver<control::UiCommand>,
     ui_tx: mpsc::Sender<UiMessage>,
-) {
+    mut cancel: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -392,22 +433,33 @@ fn spawn_message_bridge(
                         break;
                     }
                 }
+                _ = cancel.changed() => break,
                 else => break,
             }
         }
-    });
+    })
 }
 
-fn spawn_tick_source(ui_tx: mpsc::Sender<UiMessage>) {
+/// Ticks the UI clock until `shutdown` fires `cancel`. Nothing this task
+/// holds is unsafe to drop mid-tick, so it races `cancel` directly like
+/// `spawn_message_bridge`.
+fn spawn_tick_source(
+    ui_tx: mpsc::Sender<UiMessage>,
+    mut cancel: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(TICK_INTERVAL);
         loop {
-            interval.tick().await;
-            if ui_tx.send(UiMessage::Tick).await.is_err() {
-                break;
+            tokio::select! {
+                _ = interval.tick() => {
+                    if ui_tx.send(UiMessage::Tick).await.is_err() {
+                        break;
+                    }
+                }
+                _ = cancel.changed() => break,
             }
         }
-    });
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
