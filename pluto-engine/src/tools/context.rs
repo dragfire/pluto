@@ -1,5 +1,7 @@
 use anyhow::Result;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
@@ -68,9 +70,29 @@ impl Default for ExecutionPolicy {
     }
 }
 
+/// What an earlier `read_file` returned for a path.
+///
+/// Enough to answer a repeat read without resending the bytes: the digest says
+/// whether the file still holds what the model was shown, and the line count is
+/// what it would have used to pick a range.
+#[derive(Debug, Clone)]
+pub struct ReadRecord {
+    pub digest: String,
+    pub lines: usize,
+}
+
+/// Paths already read whole in this session, keyed by canonical path.
+///
+/// Shared rather than owned because tool calls run concurrently and each gets
+/// only `&ExecutionContext`; the ledger is the one piece of context that has to
+/// accumulate across calls.
+type ReadLedger = Arc<Mutex<HashMap<PathBuf, ReadRecord>>>;
+
+#[derive(Debug)]
 pub struct ExecutionContext {
     pub workspace_root: PathBuf,
     policy: ExecutionPolicy,
+    read_ledger: ReadLedger,
 }
 
 impl ExecutionContext {
@@ -92,11 +114,32 @@ impl ExecutionContext {
         Self {
             workspace_root,
             policy,
+            read_ledger: ReadLedger::default(),
         }
     }
 
     pub fn policy(&self) -> &ExecutionPolicy {
         &self.policy
+    }
+
+    /// What a previous whole-file read of `path` returned, if there was one.
+    pub fn previous_read(&self, path: &Path) -> Option<ReadRecord> {
+        self.ledger().get(path).cloned()
+    }
+
+    /// Record what a whole-file read of `path` returned.
+    pub fn note_read(&self, path: &Path, digest: String, lines: usize) {
+        self.ledger()
+            .insert(path.to_path_buf(), ReadRecord { digest, lines });
+    }
+
+    /// The ledger is a cache, so a panic in another thread must not take reads
+    /// down with it — recover the guard rather than propagating the poison.
+    fn ledger(&self) -> MutexGuard<'_, HashMap<PathBuf, ReadRecord>> {
+        self.read_ledger.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!("read ledger lock was poisoned; continuing with its contents");
+            poisoned.into_inner()
+        })
     }
 
     pub fn resolve_sandboxed(&self, raw: &str) -> Result<PathBuf> {
