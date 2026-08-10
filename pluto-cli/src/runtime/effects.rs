@@ -166,6 +166,13 @@ fn persist_ui_config(screen: &Screen, selection: &ThemeSelection, cli_state: &Cl
     let Ok(config_path) = config_path() else {
         return;
     };
+    // `persist_ui_with_statusline_ordered` takes `&str`; a non-UTF-8 config
+    // path cannot be written through it. Persistence is best-effort here (every
+    // other failure in this function is warned and swallowed), so this is too.
+    let Some(config_path) = config_path.to_str() else {
+        tracing::warn!("config path is not valid UTF-8; skipping UI config persist");
+        return;
+    };
     let statusline = screen.statusline.labels().collect::<Vec<_>>();
     let statusline_order = screen
         .statusline
@@ -173,7 +180,7 @@ fn persist_ui_config(screen: &Screen, selection: &ThemeSelection, cli_state: &Cl
         .map(StatusLine::label)
         .collect::<Vec<_>>();
     if let Err(error) = CliConfig::persist_ui_with_statusline_ordered(
-        config_path.to_str().unwrap(),
+        config_path,
         (!screen.agent.is_empty()).then_some(screen.agent.as_str()),
         screen.layout.label(),
         theme_name,

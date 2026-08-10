@@ -23,6 +23,21 @@ use crate::providers::{
 use crate::store::{HistoryStore, Message, Role};
 use crate::tools::{ExecutionContext, ToolRegistry};
 
+/// Smallest history budget an agent may declare.
+///
+/// 4 KiB is ~1365 tokens at [`crate::context::BYTES_PER_TOKEN`] — about what a
+/// system prompt plus one real user message costs. Below that, the two messages
+/// `trim_history` pins (the opening prompt and the newest one) already exceed
+/// the budget on the very first turn, so every subsequent turn is served a
+/// context that was trimmed to nothing useful. There is no error at request
+/// time either: trimming succeeds, the model just answers from an empty
+/// conversation. Rejecting at startup turns that silent uselessness into a
+/// message naming the agent and the number its author wrote.
+///
+/// Deliberately a floor only: a large explicit budget is the author's decision,
+/// and `MAX_DERIVED_HISTORY_BYTES` already caps the budgets this crate derives.
+const MIN_HISTORY_BYTES: usize = 4 * 1024;
+
 // ---------------------------------------------------------------------------
 // AgentRunner (the engine — infrastructure)
 // ---------------------------------------------------------------------------
@@ -376,6 +391,14 @@ impl<H: HistoryStore> AgentRunner<H> {
             return Err(AgentError::Configuration(format!(
                 "agent '{}' must allow at least one turn",
                 self.spec().name()
+            )));
+        }
+        if self.spec().max_history_bytes() < MIN_HISTORY_BYTES {
+            return Err(AgentError::Configuration(format!(
+                "agent '{}' sets max_history_bytes = {} which is below the {MIN_HISTORY_BYTES}-byte \
+                 minimum needed to assemble a request",
+                self.spec().name(),
+                self.spec().max_history_bytes()
             )));
         }
         if self.llm_providers.get(self.spec().provider_id()).is_none() {

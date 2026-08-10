@@ -825,6 +825,45 @@ mod run_loop_integration {
         (runner, input_tx, input_rx, event_rx)
     }
 
+    /// A budget too small to hold a system prompt plus one user message cannot
+    /// produce a working turn: trimming succeeds and the model is handed an
+    /// empty conversation, so the failure is silent rather than loud. Startup
+    /// validation is where it has to be caught, alongside `max_turns == 0`.
+    #[tokio::test]
+    async fn a_history_budget_below_one_exchange_is_rejected_at_startup() {
+        let store = Arc::new(MockStore::new());
+        let mut providers: LlmProviderRegistry = Registry::new();
+        providers.register("mock", Arc::new(MockProvider::new("mock", vec![])));
+        let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(256);
+        let (input_tx, input_rx) = mpsc::channel::<AgentInput>(256);
+        let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
+            name: "starved".to_string(),
+            provider: "mock".to_string(),
+            system_prompt: "You are a test agent.".to_string(),
+            tools: ToolFilter::All,
+            max_turns: 80,
+            max_history_bytes: Some(1),
+        });
+        let runner = Arc::new(AgentRunner::new(
+            store,
+            providers,
+            Registry::new(),
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            event_tx,
+            input_tx,
+            spec,
+        ));
+
+        let error = runner
+            .run_loop("starved-budget", input_rx)
+            .await
+            .expect_err("a one-byte history budget must not start");
+
+        let message = error.to_string();
+        assert!(message.contains("starved"), "{message}");
+        assert!(message.contains('1'), "{message}");
+    }
+
     #[test]
     fn tool_filter_all_allows_everything() {
         assert!(ToolFilter::All.is_allowed("bash"));

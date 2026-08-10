@@ -9,13 +9,17 @@ use std::fs;
 /// Failures at the engine configuration-loading boundary.
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("unable to read configuration {path}: {source}")]
+    // The messages name the path but not the source: `#[source]` already puts
+    // the underlying error in the chain, and interpolating it here as well made
+    // every caller that walks the chain (the CLI's `{error:#}`) print the whole
+    // TOML parse diagnostic twice.
+    #[error("unable to read configuration {path}")]
     Read {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("unable to parse configuration {path}: {source}")]
+    #[error("unable to parse configuration {path}")]
     Parse {
         path: PathBuf,
         #[source]

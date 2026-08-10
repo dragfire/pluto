@@ -46,26 +46,35 @@ pub async fn run() -> Result<()> {
     let enable_console = args.iter().any(|arg| arg == "--verbose");
     let mock_mode = mock::parse_mode(&args)?;
     let project_dirs = directories::ProjectDirs::from("", "", "pluto")
-        .expect("Failed to determine application directories");
+        .context("failed to determine application directories (no home directory)")?;
     let pluto_home = pluto_home().context("Failed to resolve ~/.pluto")?;
     std::fs::create_dir_all(&pluto_home).context("Failed to create ~/.pluto")?;
     let config_path = config_path()?;
     if migrate_workspace_config()? {
         tracing::info!("migrated workspace pluto.toml to ~/.pluto/config.toml");
     }
-    let config = EngineConfig::load(&config_path).expect("~/.pluto/config.toml failed to load");
+    // No path in this context line: `ConfigError` already names the file it
+    // failed on, and repeating it here printed the same long path twice in the
+    // one message the user actually reads.
+    let config = EngineConfig::load(&config_path).context("startup failed")?;
     let log_level_filter = config.log_level.as_deref().unwrap_or("pluto=debug");
     let _guard = init_tracing(
         project_dirs.data_dir().join("logs"),
         log_level_filter,
         enable_console,
-    );
+    )?;
 
     let db = if mock_mode.is_some() {
         Arc::new(SqliteStore::connect(":memory:").await?)
     } else {
         let db_path = db_path()?;
-        Arc::new(SqliteStore::connect(db_path.to_str().unwrap()).await?)
+        // `SqliteStore::connect` takes a `&str` because the value becomes a
+        // SQLite URL; a non-UTF-8 path has no representation there, so it is
+        // rejected with the path named rather than panicking on `unwrap`.
+        let db_path = db_path
+            .to_str()
+            .with_context(|| format!("database path is not valid UTF-8: {}", db_path.display()))?;
+        Arc::new(SqliteStore::connect(db_path).await?)
     };
 
     if sessions_arg(&args) {
@@ -454,7 +463,17 @@ async fn print_sessions(db: &SqliteStore) -> Result<()> {
 }
 
 fn load_cli_config(config_path: &Path) -> CliConfig {
-    match CliConfig::load(config_path.to_str().unwrap()) {
+    // `CliConfig::load` takes `&str`. A non-UTF-8 config path is unreadable by
+    // that API, and this function's contract is already "fall back to defaults
+    // and say why", so it degrades here on the same terms as a parse failure.
+    let Some(path) = config_path.to_str() else {
+        tracing::warn!(
+            path = %config_path.display(),
+            "config path is not valid UTF-8; using default theme"
+        );
+        return CliConfig::default();
+    };
+    match CliConfig::load(path) {
         Ok(config) => config,
         Err(error) => {
             tracing::warn!(%error, "unable to load ~/.pluto/config.toml; using default theme");
@@ -497,9 +516,18 @@ fn resolve_initial_theme(
     }
 }
 
-fn init_tracing(logs_dir: impl AsRef<Path>, filter: &str, enable_console: bool) -> WorkerGuard {
+/// Fails rather than degrading: this runs before any subscriber exists, so a
+/// warning here would have nowhere to go, and a missing log directory means the
+/// whole session's diagnostics are silently lost — the one thing a user needs
+/// when they come back to report what went wrong.
+fn init_tracing(
+    logs_dir: impl AsRef<Path>,
+    filter: &str,
+    enable_console: bool,
+) -> Result<WorkerGuard> {
     let logs_dir = logs_dir.as_ref();
-    std::fs::create_dir_all(logs_dir).expect("Failed to create log directory");
+    std::fs::create_dir_all(logs_dir)
+        .with_context(|| format!("failed to create log directory {}", logs_dir.display()))?;
     let file_appender = tracing_appender::rolling::never(logs_dir, "pluto.log");
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
     let file_layer = tracing_subscriber::fmt::layer()
@@ -519,7 +547,7 @@ fn init_tracing(logs_dir: impl AsRef<Path>, filter: &str, enable_console: bool) 
         .with(console_layer)
         .with(tracing_subscriber::EnvFilter::new(filter))
         .init();
-    guard
+    Ok(guard)
 }
 
 #[cfg(test)]
