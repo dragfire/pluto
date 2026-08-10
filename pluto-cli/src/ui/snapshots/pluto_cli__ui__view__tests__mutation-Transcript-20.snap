@@ -2,10 +2,9 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
-✓ 
-edit_file(pluto-cli/
-src/ui/toolview.rs) 
-+3 -2
+✓ edit_file(pluto-cl
+i/src/ui/toolview.rs
+) +3 -2
       @@ -8,4 +8,5 
       @@
     8  fn 
@@ -38,9 +37,8 @@ src/ui/toolview.rs)
       in 
       rows.iter() {
 
-✓ 
-write_file(src/palin
-drome.rs) +4
+✓ write_file(src/pal
+indrome.rs) +4
   … +4 lines · 
 ctrl+o to expand
 

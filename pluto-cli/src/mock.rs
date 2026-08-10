@@ -235,6 +235,7 @@ pub const ALL_FIXTURES: &[&str] = &[
     "multi-turn-research.jsonl",
     "review-session.jsonl",
     "markdown-rendering.jsonl",
+    "syntax-highlighting.jsonl",
     "long-headlines.jsonl",
     "stress-mix.jsonl",
 ];

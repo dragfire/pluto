@@ -120,7 +120,9 @@ impl RenderCase {
                 screen.input = "render markdown".to_string();
                 screen.submit_input();
                 screen.on_text_chunk(
-                    "## Report\n\n| backend | latency |\n|---|---:|\n| sqlite | 90µs |\n".repeat(8),
+                    "## Report\n\n| backend | latency |\n|---|---:|\n| sqlite | 90µs |\n"
+                        .repeat(8)
+                        + "\n```rust\nfn measure() -> Result<u64, Error> {\n    let value = 42;\n    Ok(value)\n}\n```\n",
                 );
             }
             Workload::ToolOutput => {

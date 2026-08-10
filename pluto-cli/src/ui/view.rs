@@ -846,6 +846,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_long_target_uses_the_headline_row_before_hard_wrapping() {
+        let theme = Theme::dark();
+        let item = completed(
+            "read_file",
+            r#"{"absolute_path":"/Users/devajitasem/dev/pluto/pluto-cli/src/ui/components/experimental/nested/deeply/vendored/registry/theme_registry_defaults.rs"}"#,
+            "",
+            ToolStatus::Ok,
+        );
+        let rows = render_tool(&item, "", 80, &theme, UiLayout::Transcript, None);
+        let first = row_text(&rows[0]);
+
+        assert!(first.starts_with("✓ Read      …"), "{first:?}");
+        assert!(rows.len() > 1, "long target did not wrap: {rows:?}");
+        assert!(
+            rows.iter()
+                .all(|row| { UnicodeWidthStr::width(row_text(row).as_str()) <= 80 })
+        );
+    }
+
     /// Every verb's arg starts at the same column, however long the verb is:
     /// `Read` and `Searched` both pad to the verb column, so a column of calls
     /// reads its targets straight down instead of stepping with the verb length.

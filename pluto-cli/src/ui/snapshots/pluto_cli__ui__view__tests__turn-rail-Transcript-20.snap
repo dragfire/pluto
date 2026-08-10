@@ -3,9 +3,8 @@ source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
 ╭─ 3 calls
-│ ✓ Read      
-│ pluto-cli/src/ui/v
-│ iew.rs
+│ ✓ Read      pluto-
+│ cli/src/ui/view.rs
 │   out0
 │ ✓ Searched  
 │ component in 

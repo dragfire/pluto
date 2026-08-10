@@ -16,11 +16,22 @@
 //! - Block prefixes (list bullets, quote gutters, nested indentation) are part
 //!   of the row, and the wrap width is reduced by them — never added after the
 //!   fact, which is how a "wrapped" line ends up one column too wide.
+//! - Fenced code is syntax-highlighted into the same semantic spans; unknown
+//!   fence labels retain the plain code style.
 //! - Code is hard-wrapped, never word-wrapped: its line structure is content.
 
+use crossterm::style::Color as TerminalColor;
 use pulldown_cmark::{
     BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
+use std::str::FromStr;
+use std::sync::OnceLock;
+use syntect::easy::HighlightLines;
+use syntect::highlighting::{
+    FontStyle, ScopeSelectors, Style as SyntectStyle, StyleModifier, Theme as SyntectTheme,
+    ThemeItem, ThemeSettings,
+};
+use syntect::parsing::{SyntaxReference, SyntaxSet};
 use unicode_width::UnicodeWidthChar;
 
 use crate::theme::Theme;
@@ -75,10 +86,15 @@ struct Renderer<'a> {
     /// Suppresses the blank separator row before the next block, so a list item
     /// does not open with an empty row under its own bullet.
     tight: bool,
-    /// Verbatim buffer for the fenced block being read, if any.
-    code: Option<String>,
+    /// Verbatim buffer and optional language for the fenced block being read.
+    code: Option<CodeBlock>,
     /// Cells of the table being built, and whether the current row is its head.
     table: Option<Table>,
+}
+
+struct CodeBlock {
+    language: Option<String>,
+    source: String,
 }
 
 #[derive(Default)]
@@ -227,7 +243,7 @@ impl<'a> Renderer<'a> {
                 // buffered verbatim instead of being tokenized into words.
                 Event::Text(text) if self.code.is_some() => {
                     if let Some(code) = &mut self.code {
-                        code.push_str(&text);
+                        code.source.push_str(&text);
                     }
                 }
                 Event::Text(text) => {
@@ -344,11 +360,15 @@ impl<'a> Renderer<'a> {
             }
             Tag::CodeBlock(kind) => {
                 self.separate();
-                if let CodeBlockKind::Fenced(language) = &kind
-                    && !language.is_empty()
-                {
+                let language = match &kind {
+                    CodeBlockKind::Fenced(language) if !language.is_empty() => {
+                        Some(language.to_string())
+                    }
+                    CodeBlockKind::Fenced(_) | CodeBlockKind::Indented => None,
+                };
+                if let Some(language) = &language {
                     self.emit(vec![Span::styled(
-                        language.to_string(),
+                        language.clone(),
                         Style {
                             foreground: Some(self.theme.muted),
                             ..Default::default()
@@ -360,7 +380,10 @@ impl<'a> Renderer<'a> {
                     foreground: Some(self.theme.tool_call),
                     ..Default::default()
                 });
-                self.code = Some(String::new());
+                self.code = Some(CodeBlock {
+                    language,
+                    source: String::new(),
+                });
             }
             Tag::List(first) => {
                 if self.lists.is_empty() {
@@ -486,14 +509,13 @@ impl<'a> Renderer<'a> {
     /// hard-wrapped when too wide, because a word-wrapped shell command or a
     /// re-flowed string literal is wrong in a way prose never is.
     fn flush_code(&mut self) {
-        let Some(text) = self.code.take() else {
+        let Some(code) = self.code.take() else {
             return;
         };
-        let style = self.body_style();
         let width = self.content_width() as usize;
-        for line in text.trim_end_matches('\n').split('\n') {
-            for chunk in hard_wrap(line, width) {
-                self.emit(vec![Span::styled(chunk, style)]);
+        for line in highlight_code(&code.source, code.language.as_deref(), self.theme) {
+            for chunk in hard_wrap_spans(&line, width) {
+                self.emit(chunk);
             }
         }
     }
@@ -676,6 +698,295 @@ fn split_words(text: &str) -> Vec<String> {
     out
 }
 
+static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+
+fn syntax_set() -> &'static SyntaxSet {
+    // `two-face` supplies the extra definitions absent from syntect's default
+    // bundle, notably TypeScript, TSX, TOML, and Dockerfile.
+    SYNTAX_SET.get_or_init(two_face::syntax::extra_newlines)
+}
+
+/// Resolve the token after the opening fence. Markdown producers commonly use
+/// aliases (`rs`, `py`, `sh`) instead of the syntax definition's canonical
+/// name, so normalize those before asking syntect. Unknown tokens deliberately
+/// fall back to the plain code style.
+fn syntax_for_language<'a>(set: &'a SyntaxSet, language: &str) -> Option<&'a SyntaxReference> {
+    let token = language
+        .split(|character: char| character.is_whitespace() || matches!(character, '{' | ','))
+        .find(|token| !token.is_empty())?
+        .trim_matches(|character: char| character == '.' || character == '#')
+        .to_ascii_lowercase();
+    let token = match token.as_str() {
+        "rs" => "rust",
+        "js" => "javascript",
+        "jsx" => "javascript",
+        "ts" => "typescript",
+        "tsx" => "typescriptreact",
+        "py" => "python",
+        "rb" => "ruby",
+        "sh" | "shell" => "bash",
+        "yml" => "yaml",
+        "md" => "markdown",
+        other => other,
+    };
+    set.find_syntax_by_token(token)
+}
+
+fn syntax_color(color: TerminalColor) -> syntect::highlighting::Color {
+    match color {
+        TerminalColor::Rgb { r, g, b } => syntect::highlighting::Color { r, g, b, a: 255 },
+        TerminalColor::AnsiValue(value) => syntect::highlighting::Color {
+            r: value,
+            g: value,
+            b: value,
+            a: 255,
+        },
+        TerminalColor::Black => syntect::highlighting::Color {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 255,
+        },
+        TerminalColor::DarkGrey => syntect::highlighting::Color {
+            r: 85,
+            g: 85,
+            b: 85,
+            a: 255,
+        },
+        TerminalColor::Red | TerminalColor::DarkRed => syntect::highlighting::Color {
+            r: 205,
+            g: 49,
+            b: 49,
+            a: 255,
+        },
+        TerminalColor::Green | TerminalColor::DarkGreen => syntect::highlighting::Color {
+            r: 13,
+            g: 188,
+            b: 121,
+            a: 255,
+        },
+        TerminalColor::Yellow | TerminalColor::DarkYellow => syntect::highlighting::Color {
+            r: 229,
+            g: 229,
+            b: 16,
+            a: 255,
+        },
+        TerminalColor::Blue | TerminalColor::DarkBlue => syntect::highlighting::Color {
+            r: 36,
+            g: 114,
+            b: 200,
+            a: 255,
+        },
+        TerminalColor::Magenta | TerminalColor::DarkMagenta => syntect::highlighting::Color {
+            r: 188,
+            g: 63,
+            b: 188,
+            a: 255,
+        },
+        TerminalColor::Cyan | TerminalColor::DarkCyan => syntect::highlighting::Color {
+            r: 17,
+            g: 168,
+            b: 205,
+            a: 255,
+        },
+        TerminalColor::White => syntect::highlighting::Color {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        },
+        TerminalColor::Grey => syntect::highlighting::Color {
+            r: 204,
+            g: 204,
+            b: 204,
+            a: 255,
+        },
+        TerminalColor::Reset => syntect::highlighting::Color {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        },
+    }
+}
+
+/// Build a small TextMate theme from Pluto's palette. Keeping this adapter at
+/// the boundary means syntax highlighting remains semantic and custom Pluto
+/// themes still control the resulting terminal colors.
+fn syntax_theme(theme: &Theme) -> SyntectTheme {
+    let scopes = [
+        ("comment", theme.muted, FontStyle::ITALIC),
+        (
+            "string | string.quoted",
+            theme.tool_result,
+            FontStyle::empty(),
+        ),
+        (
+            "constant.numeric | constant.language",
+            theme.reasoning,
+            FontStyle::empty(),
+        ),
+        ("keyword | storage", theme.status, FontStyle::BOLD),
+        (
+            "entity.name.function | support.function",
+            theme.assistant,
+            FontStyle::BOLD,
+        ),
+        (
+            "entity.name.type | support.type",
+            theme.tool_call,
+            FontStyle::BOLD,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(selector, color, font_style)| {
+        let scope = match ScopeSelectors::from_str(selector) {
+            Ok(scope) => scope,
+            Err(error) => {
+                tracing::error!(%error, selector, "invalid built-in syntax theme scope");
+                return None;
+            }
+        };
+        Some(ThemeItem {
+            scope,
+            style: StyleModifier {
+                foreground: Some(syntax_color(color)),
+                font_style: Some(font_style),
+                ..Default::default()
+            },
+        })
+    })
+    .collect();
+
+    SyntectTheme {
+        name: Some("Pluto".to_string()),
+        settings: ThemeSettings {
+            foreground: Some(syntax_color(theme.tool_call)),
+            ..Default::default()
+        },
+        scopes,
+        ..Default::default()
+    }
+}
+
+fn terminal_style(style: SyntectStyle) -> Style {
+    let font_style = style.font_style;
+    Style {
+        foreground: Some(TerminalColor::Rgb {
+            r: style.foreground.r,
+            g: style.foreground.g,
+            b: style.foreground.b,
+        }),
+        attributes: Attributes {
+            bold: font_style.contains(FontStyle::BOLD),
+            italic: font_style.contains(FontStyle::ITALIC),
+            underline: font_style.contains(FontStyle::UNDERLINE),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn merge_spans(spans: impl IntoIterator<Item = Span>) -> Row {
+    let mut row = Vec::new();
+    for span in spans {
+        if let Some(Span::Styled { text, style }) = row.last_mut()
+            && let Span::Styled {
+                text: next_text,
+                style: next_style,
+            } = &span
+            && *style == *next_style
+        {
+            text.push_str(next_text);
+            continue;
+        }
+        row.push(span);
+    }
+    row
+}
+
+/// Highlight each logical source line. The highlighter is intentionally kept
+/// alive across lines: multiline strings and comments depend on parser state.
+fn highlight_code(source: &str, language: Option<&str>, theme: &Theme) -> Vec<Row> {
+    let fallback = Style {
+        foreground: Some(theme.tool_call),
+        ..Default::default()
+    };
+    let source = source.trim_end_matches('\n');
+    let lines: Vec<&str> = if source.is_empty() {
+        vec![""]
+    } else {
+        source.split_inclusive('\n').collect()
+    };
+    let Some(language) = language else {
+        return lines
+            .into_iter()
+            .map(|line| vec![Span::styled(line.trim_end_matches(['\r', '\n']), fallback)])
+            .collect();
+    };
+    let Some(syntax) = syntax_for_language(syntax_set(), language) else {
+        return lines
+            .into_iter()
+            .map(|line| vec![Span::styled(line.trim_end_matches(['\r', '\n']), fallback)])
+            .collect();
+    };
+
+    let syntax_set = syntax_set();
+    let syntax_theme = syntax_theme(theme);
+    let mut highlighter = HighlightLines::new(syntax, &syntax_theme);
+    lines
+        .into_iter()
+        .map(|line| {
+            let highlighted = highlighter.highlight_line(line, syntax_set);
+            match highlighted {
+                Ok(ranges) => merge_spans(ranges.into_iter().filter_map(|(style, text)| {
+                    let text = text.trim_end_matches(['\r', '\n']);
+                    (!text.is_empty()).then(|| Span::styled(text, terminal_style(style)))
+                })),
+                Err(error) => {
+                    tracing::debug!(%error, language, "syntax highlighting failed; using plain code");
+                    vec![Span::styled(line.trim_end_matches(['\r', '\n']), fallback)]
+                }
+            }
+        })
+        .collect()
+}
+
+/// Hard-wrap a highlighted line without flattening its style runs. Display
+/// width is computed from terminal cells, not UTF-8 bytes or ANSI escapes.
+fn hard_wrap_spans(spans: &[Span], width: usize) -> Vec<Row> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut used = 0usize;
+    for span in spans {
+        let style = match span {
+            Span::Styled { style, .. } => *style,
+            _ => Style::default(),
+        };
+        for character in span.text().chars() {
+            let cell = UnicodeWidthChar::width(character).unwrap_or(0);
+            if used + cell > width && !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            let character = Span::styled(character.to_string(), style);
+            if let Some(Span::Styled { text, style: last }) = row.last_mut()
+                && *last == style
+            {
+                text.push_str(character.text());
+            } else {
+                row.push(character);
+            }
+            used += cell;
+        }
+    }
+    if rows.is_empty() || !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
 /// Break `text` into chunks of at most `width` display columns, on character
 /// boundaries.
 fn hard_wrap(text: &str, width: usize) -> Vec<String> {
@@ -812,7 +1123,7 @@ fn row_is_blank(row: &Row) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Row, render};
+    use super::{Row, render, syntax_for_language, syntax_set};
     use crate::theme::Theme;
     use crate::ui::render::{Span, Style};
 
@@ -898,6 +1209,53 @@ mod tests {
             text(&rows)
         );
         assert!(widths(&rows).iter().all(|width| *width <= 8));
+    }
+
+    #[test]
+    fn fenced_language_highlights_code_with_theme_colors() {
+        let theme = Theme::dark();
+        let rows = render(
+            "```rs\nfn main() { let answer = 42; println!(\"ok\"); }\n```",
+            80,
+            &theme,
+        );
+        assert_eq!(style_of(&rows, "fn").foreground, Some(theme.status));
+        assert_eq!(style_of(&rows, "42").foreground, Some(theme.reasoning));
+        assert_eq!(style_of(&rows, "ok").foreground, Some(theme.tool_result));
+    }
+
+    #[test]
+    fn fenced_highlighting_preserves_multiline_parser_state() {
+        let theme = Theme::dark();
+        let rows = render(
+            "```rust\n/* first line\n   second line */\nlet value = \"first\nsecond\";\n```",
+            80,
+            &theme,
+        );
+        assert_eq!(style_of(&rows, "second line").foreground, Some(theme.muted));
+        assert!(rows.iter().any(|row| {
+            row.iter().any(|span| {
+                span.text().contains("second")
+                    && matches!(span, Span::Styled { style, .. } if style.foreground == Some(theme.tool_result))
+            })
+        }));
+    }
+
+    #[test]
+    fn common_fixture_languages_resolve_to_syntaxes() {
+        for language in ["rust", "python", "typescript", "tsx"] {
+            assert!(
+                syntax_for_language(syntax_set(), language).is_some(),
+                "missing syntax definition for {language}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_fenced_language_keeps_plain_code_fallback() {
+        let theme = Theme::dark();
+        let rows = render("```not-a-language\nfn main() {}\n```", 80, &theme);
+        assert_eq!(style_of(&rows, "fn main").foreground, Some(theme.tool_call));
     }
 
     #[test]

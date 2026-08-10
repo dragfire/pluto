@@ -35,33 +35,18 @@ pub(crate) fn styled_bold(text: &str, color: Color) -> Span {
 
 /// Wrap a run of differently-inked spans to `width`, one row per wrapped line.
 ///
-/// Layered on [`wrap_text`] rather than wrapping the spans directly: a tool
-/// headline whose verb, directory and basename carry different ink has to break
-/// in exactly the places the single-ink helper would, or the same text would
-/// wrap differently depending on how many colors it happened to use. `wrap_text`
-/// keeps every byte of its input — the space it breaks on stays on the row above
-/// — so the inks can be re-applied by byte offset afterwards.
+/// Layered on [`wrap_text_long_tokens`] rather than wrapping the spans directly:
+/// a tool headline whose verb, directory and basename carry different ink has
+/// to break in exactly the same places regardless of how many colors it uses.
+/// The helper keeps every byte of its input — the space it breaks on stays on
+/// the row above — so the inks can be re-applied by byte offset afterwards.
 pub(crate) fn wrap_styled(spans: &[Span], width: u16) -> Vec<Vec<Span>> {
     let plain: String = spans.iter().map(Span::text).collect();
     let mut rows = Vec::new();
     let mut start = 0usize;
-    for line in wrap_text(&plain, width) {
+    for line in wrap_text_long_tokens(&plain, width) {
         let end = start + line.len();
-        let mut row: Vec<Span> = Vec::new();
-        let mut at = 0usize;
-        for span in spans {
-            let (span_start, span_end) = (at, at + span.text().len());
-            at = span_end;
-            let (from, to) = (span_start.max(start), span_end.min(end));
-            if from >= to {
-                continue;
-            }
-            let slice = &span.text()[from - span_start..to - span_start];
-            row.push(match span {
-                Span::Styled { style, .. } => Span::styled(slice, *style),
-                _ => Span::plain(slice),
-            });
-        }
+        let mut row = spans_in_range(spans, start, end);
         // A blank wrapped line still owns a row; an empty span list would make
         // it vanish and shift everything below it up one.
         if row.is_empty() {
@@ -71,6 +56,34 @@ pub(crate) fn wrap_styled(spans: &[Span], width: u16) -> Vec<Vec<Span>> {
         start = end;
     }
     rows
+}
+
+/// Reapply the original span styles to one byte range of the flattened text.
+/// The wrapper only splits at character boundaries, so each range is safe to
+/// slice back into its source span.
+fn spans_in_range(spans: &[Span], start: usize, end: usize) -> Vec<Span> {
+    let mut offset = 0usize;
+    let mut row = Vec::new();
+    for span in spans {
+        let span_start = offset;
+        let span_end = span_start + span.text().len();
+        offset = span_end;
+
+        let from = start.max(span_start);
+        let to = end.min(span_end);
+        if from < to {
+            row.push(span_slice(span, from - span_start, to - span_start));
+        }
+    }
+    row
+}
+
+fn span_slice(span: &Span, start: usize, end: usize) -> Span {
+    let text = &span.text()[start..end];
+    match span {
+        Span::Styled { style, .. } => Span::styled(text, *style),
+        Span::Plain(_) | Span::RawAnsi(_) => Span::plain(text),
+    }
 }
 
 /// Drop trailing rows whose display text is blank. Streamed text (reasoning,
@@ -100,6 +113,39 @@ pub(crate) fn themed_wrapped(text: &str, width: u16, color: Color) -> Vec<Span> 
 /// would overflow and hard-breaking mid-word otherwise. Each input source line
 /// wraps independently.
 pub(crate) fn wrap_text(text: &str, width: u16) -> Vec<String> {
+    wrap_text_inner(text, width, WrapMode::BreakWords)
+}
+
+/// Like [`wrap_text`], but a token longer than the frame consumes the room
+/// left on the current row before it is hard-wrapped. This is used for styled
+/// tool headlines, where moving a long path to a fresh row leaves a conspicuous
+/// gap between the verb and its argument.
+fn wrap_text_long_tokens(text: &str, width: u16) -> Vec<String> {
+    wrap_text_inner(text, width, WrapMode::ConsumeLongTokens)
+}
+
+#[derive(Clone, Copy)]
+enum WrapMode {
+    BreakWords,
+    ConsumeLongTokens,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenKind {
+    Whitespace,
+    Word,
+}
+
+#[derive(Clone, Copy)]
+enum BreakMode {
+    PreferWhitespace,
+    Hard,
+}
+
+/// Shared implementation for plain and styled wrapping. The mode changes only
+/// how an overlong non-whitespace token starts; ordinary words and whitespace
+/// always use the same whitespace-aware behavior.
+fn wrap_text_inner(text: &str, width: u16, mode: WrapMode) -> Vec<String> {
     let width = width.max(1) as usize;
     let mut lines = Vec::new();
 
@@ -109,32 +155,126 @@ pub(crate) fn wrap_text(text: &str, width: u16) -> Vec<String> {
             continue;
         }
 
-        let mut current = String::new();
-        let mut current_width = 0usize;
-        for character in source_line.chars() {
-            let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-            if current_width + character_width > width {
-                if let Some((index, _)) = current
-                    .char_indices()
-                    .rev()
-                    .find(|(_, character)| character.is_whitespace())
-                {
-                    let split_at = index + current[index..].chars().next().unwrap().len_utf8();
-                    let remainder = current.split_off(split_at);
-                    lines.push(std::mem::replace(&mut current, remainder));
-                    current_width = UnicodeWidthStr::width(current.as_str());
-                } else if current_width > 0 {
-                    lines.push(std::mem::take(&mut current));
-                    current_width = 0;
+        let mut state = WrapState::new(width);
+        match mode {
+            WrapMode::BreakWords => {
+                for character in source_line.chars() {
+                    state.push(character, BreakMode::PreferWhitespace);
                 }
             }
-            current.push(character);
-            current_width += character_width;
+            WrapMode::ConsumeLongTokens => {
+                for (token, kind) in token_slices(source_line) {
+                    let break_mode = match kind {
+                        TokenKind::Whitespace => BreakMode::PreferWhitespace,
+                        TokenKind::Word if UnicodeWidthStr::width(token) > width => BreakMode::Hard,
+                        TokenKind::Word => BreakMode::PreferWhitespace,
+                    };
+                    for character in token.chars() {
+                        state.push(character, break_mode);
+                    }
+                }
+            }
         }
-        lines.push(current);
+        lines.extend(state.finish());
     }
 
     lines
+}
+
+/// Split a non-empty source line into contiguous whitespace/word slices
+/// without allocating a new `String` for every token.
+fn token_slices(source_line: &str) -> Vec<(&str, TokenKind)> {
+    let mut characters = source_line.char_indices();
+    let Some((_, first)) = characters.next() else {
+        return Vec::new();
+    };
+
+    let mut slices = Vec::new();
+    let mut start = 0usize;
+    let mut kind = if first.is_whitespace() {
+        TokenKind::Whitespace
+    } else {
+        TokenKind::Word
+    };
+    for (index, character) in characters {
+        let character_kind = if character.is_whitespace() {
+            TokenKind::Whitespace
+        } else {
+            TokenKind::Word
+        };
+        if character_kind != kind {
+            slices.push((&source_line[start..index], kind));
+            start = index;
+            kind = character_kind;
+        }
+    }
+    slices.push((&source_line[start..], kind));
+    slices
+}
+
+struct WrapState {
+    width: usize,
+    current: String,
+    current_width: usize,
+    lines: Vec<String>,
+}
+
+impl WrapState {
+    fn new(width: usize) -> Self {
+        Self {
+            width,
+            current: String::new(),
+            current_width: 0,
+            lines: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, character: char, break_mode: BreakMode) {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if self.current_width + character_width > self.width {
+            let split_at_space = match break_mode {
+                BreakMode::PreferWhitespace => self.split_at_last_space(),
+                BreakMode::Hard => false,
+            };
+            if !split_at_space {
+                self.flush_current();
+            }
+        }
+        self.current.push(character);
+        self.current_width += character_width;
+    }
+
+    fn split_at_last_space(&mut self) -> bool {
+        let Some((index, _)) = self
+            .current
+            .char_indices()
+            .rev()
+            .find(|(_, character)| character.is_whitespace())
+        else {
+            return false;
+        };
+        let Some(split_character) = self.current[index..].chars().next() else {
+            return false;
+        };
+        let split_at = index + split_character.len_utf8();
+        let remainder = self.current.split_off(split_at);
+        self.lines
+            .push(std::mem::replace(&mut self.current, remainder));
+        self.current_width = UnicodeWidthStr::width(self.current.as_str());
+        true
+    }
+
+    fn flush_current(&mut self) {
+        if self.current_width > 0 {
+            self.lines.push(std::mem::take(&mut self.current));
+            self.current_width = 0;
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        self.lines.push(self.current);
+        self.lines
+    }
 }
 
 /// Truncate `text` to at most `max_width` display columns, appending `…` when

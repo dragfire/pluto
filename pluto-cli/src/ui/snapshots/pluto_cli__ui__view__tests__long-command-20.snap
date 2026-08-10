@@ -6,11 +6,9 @@ expression: "text.join(\"\\n\")"
 /workspace/pluto && 
 grep -n 'fn render' 
 src/ui/component_0.r
-s 
-src/ui/component_1.r
-s 
-src/ui/component_2.r
-s src/ui/com…
+s src/ui/component_1
+.rs src/ui/component
+_2.rs src/ui/com…
   src/ui/view.rs:60
   src/ui/model.rs:21
   2

@@ -104,7 +104,9 @@ pub fn profile_production_resize_workload(
     screen.input = "profile resize while streaming".into();
     screen.submit_input();
     screen.on_event(pluto_engine::agent::AgentEvent::ReasoningChunk(
-        "## Reasoning\n\nA streaming markdown paragraph with wide text 界. ".repeat(24),
+        "## Reasoning\n\nA streaming markdown paragraph with wide text 界. "
+            .repeat(24)
+            + "\n```rust\nfn resize_probe(width: u16) -> u16 {\n    width.saturating_sub(2)\n}\n```\n",
     ));
 
     let mut driver = NewDriver::new(CountingBackend::new(final_size.width, final_size.height));
