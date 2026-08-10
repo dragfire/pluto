@@ -910,6 +910,12 @@ impl Screen {
         self.input.clear();
     }
 
+    pub fn statusline_cancel(&mut self) {
+        self.statusline_draft = None;
+        self.palette = None;
+        self.input.clear();
+    }
+
     pub fn open_statusline_editor(&mut self) {
         self.statusline_draft = Some(self.statusline);
         self.input = "/statusline ".to_string();

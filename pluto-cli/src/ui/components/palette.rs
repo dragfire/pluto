@@ -200,6 +200,7 @@ impl Behavior for PaletteBehavior {
             Key::Down => screen.palette_down_with_registry(registry),
             Key::ShiftUp if screen.statusline_editor() => screen.statusline_reorder(-1),
             Key::ShiftDown if screen.statusline_editor() => screen.statusline_reorder(1),
+            Key::Esc if screen.statusline_editor() => screen.statusline_cancel(),
             Key::Esc => screen.palette_dismiss(),
             Key::Char(' ') if screen.statusline_editor() => screen.statusline_toggle(),
             Key::Enter if screen.statusline_editor() => {

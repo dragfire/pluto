@@ -965,6 +965,8 @@ mod tests {
         state.reduce(UiEvent::Key(Key::Char(' ')));
         assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
         assert!(!state.screen().statusline_editor());
+        assert!(state.screen().palette().is_none());
+        assert!(state.screen().input_chars().is_empty());
         assert!(
             state
                 .screen()
