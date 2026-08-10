@@ -20,6 +20,7 @@ pub const EXPAND_COMMAND: &str = "pluto.ui.expand";
 pub const LAYOUT_COMMAND: &str = "pluto.ui.layout";
 pub const THEME_SELECT_COMMAND: &str = "pluto.theme.select";
 pub const MODEL_SELECT_COMMAND: &str = "pluto.model.select";
+pub const STATUSLINE_COMMAND: &str = "pluto.ui.statusline";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PluginId(Arc<str>);
@@ -690,6 +691,12 @@ pub fn builtin_registry(
             ])?),
         )?)
         .command(command(
+            STATUSLINE_COMMAND,
+            ["statusline"],
+            "show or hide status-line segments",
+            ArgumentSchema::None,
+        )?)
+        .command(command(
             EXPAND_COMMAND,
             ["expand"],
             "expand tool output",
@@ -995,7 +1002,7 @@ mod tests {
     #[test]
     fn builtins_are_catalog_backed_and_deterministic() {
         let registry = test_registry();
-        assert_eq!(registry.commands().len(), 5);
+        assert_eq!(registry.commands().len(), 6);
         assert_eq!(registry.commands()[0].path().display(), "/theme");
         let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
         let ArgumentSchema::Enum(values) = theme.schema() else {

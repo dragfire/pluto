@@ -3,10 +3,11 @@ source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
 ────────────────────────────────────────────────────────────────────────────────
-▸ theme   choose a theme
-  layout  choose a layout
-  expand  expand tool output
-  quit    exit pluto
-  clear   clear the transcript
+▸ theme       choose a theme
+  layout      choose a layout
+  statusline  show or hide status-line segments
+  expand      expand tool output
+  quit        exit pluto
+  clear       clear the transcript
 ↑↓ move  →/Enter open  ← back  Tab complete  Esc close
 › /

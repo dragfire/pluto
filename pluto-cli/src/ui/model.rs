@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ui::command::{
     ArgumentSchema, CommandId, CommandParseError, CommandPath, CommandRegistry, CompletionItem,
-    MODEL_SELECT_COMMAND,
+    MODEL_SELECT_COMMAND, STATUSLINE_COMMAND,
 };
 use crate::ui::components::transcript::reasoning_may_clip;
 use crate::ui::toolview::is_truncated;
@@ -338,6 +338,121 @@ impl UiLayout {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusLine {
+    Mode,
+    Layout,
+    Context,
+    Input,
+    Output,
+    Model,
+}
+
+impl StatusLine {
+    pub const ALL: [Self; 6] = [
+        Self::Mode,
+        Self::Layout,
+        Self::Context,
+        Self::Input,
+        Self::Output,
+        Self::Model,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mode => "mode",
+            Self::Layout => "layout",
+            Self::Context => "context",
+            Self::Input => "input",
+            Self::Output => "output",
+            Self::Model => "model",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusLineConfig {
+    order: [StatusLine; 6],
+    visible: u8,
+}
+
+impl Default for StatusLineConfig {
+    fn default() -> Self {
+        Self {
+            order: StatusLine::ALL,
+            visible: (1 << StatusLine::ALL.len()) - 1,
+        }
+    }
+}
+
+impl StatusLineConfig {
+    pub fn from_labels(labels: Option<&[String]>) -> Self {
+        Self::from_labels_with_order(labels, None)
+    }
+
+    pub fn from_labels_with_order(
+        labels: Option<&[String]>,
+        configured_order: Option<&[String]>,
+    ) -> Self {
+        let Some(labels) = labels else {
+            return Self::default();
+        };
+        let mut order = Vec::with_capacity(StatusLine::ALL.len());
+        let source = configured_order.unwrap_or(labels);
+        for name in source {
+            if let Some(status) = StatusLine::ALL
+                .into_iter()
+                .find(|status| status.label() == name)
+                && !order.contains(&status)
+            {
+                order.push(status);
+            }
+        }
+        let missing = StatusLine::ALL
+            .into_iter()
+            .filter(|status| !order.contains(status))
+            .collect::<Vec<_>>();
+        order.extend(missing);
+        let mut config = Self {
+            order: order.try_into().unwrap_or(StatusLine::ALL),
+            visible: 0,
+        };
+        for status in StatusLine::ALL {
+            config.set(status, labels.iter().any(|label| label == status.label()));
+        }
+        config
+    }
+    pub fn is_visible(self, status: StatusLine) -> bool {
+        self.visible & (1 << status as u8) != 0
+    }
+    pub fn set(&mut self, status: StatusLine, visible: bool) {
+        let bit = 1 << status as u8;
+        if visible {
+            self.visible |= bit;
+        } else {
+            self.visible &= !bit;
+        }
+    }
+    pub fn labels(self) -> impl Iterator<Item = &'static str> {
+        self.order
+            .into_iter()
+            .filter(move |status| self.is_visible(*status))
+            .map(StatusLine::label)
+    }
+    pub fn order(self) -> impl Iterator<Item = StatusLine> {
+        self.order.into_iter()
+    }
+    fn at(self, index: usize) -> StatusLine {
+        self.order[index.min(self.order.len() - 1)]
+    }
+    fn move_entry(&mut self, index: &mut usize, delta: isize) {
+        let target = (*index as isize + delta).clamp(0, self.order.len() as isize - 1) as usize;
+        if target != *index {
+            self.order.swap(*index, target);
+            *index = target;
+        }
+    }
+}
+
 /// Default context window (tokens) used when no configured limit is supplied.
 pub const DEFAULT_CONTEXT_LIMIT: u32 = 200_000;
 
@@ -500,6 +615,7 @@ pub struct PaletteState {
     pub argument_command: Option<CommandId>,
     /// True when Esc explicitly hid the palette for the current input.
     pub dismissed: bool,
+    pub statusline_editor: bool,
 }
 
 /// The composer's availability. A plain `bool` would let "accepting a
@@ -557,6 +673,8 @@ pub struct Screen {
     overlay: Option<OverlayState>,
     pending_model_switch: Option<ModelSwitchIntent>,
     pub layout: UiLayout,
+    pub statusline: StatusLineConfig,
+    statusline_draft: Option<StatusLineConfig>,
     pub context_limit: u32,
     pub tick: usize,
     busy: BusyState,
@@ -610,6 +728,8 @@ impl Screen {
             overlay: None,
             pending_model_switch: None,
             layout: UiLayout::Transcript,
+            statusline: StatusLineConfig::default(),
+            statusline_draft: None,
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
             busy: BusyState::Idle,
@@ -754,6 +874,56 @@ impl Screen {
         self.palette.clone()
     }
 
+    pub fn statusline_editor(&self) -> bool {
+        self.palette
+            .as_ref()
+            .is_some_and(|palette| palette.statusline_editor && !palette.dismissed)
+    }
+    pub fn statusline_visible(&self, status: StatusLine) -> bool {
+        self.statusline_draft
+            .unwrap_or(self.statusline)
+            .is_visible(status)
+    }
+    pub fn statusline_toggle(&mut self) {
+        let selected = self.palette.as_ref().map_or(0, |palette| palette.selected);
+        let mut draft = self.statusline_draft.unwrap_or(self.statusline);
+        let status = draft.at(selected);
+        draft.set(status, !draft.is_visible(status));
+        self.statusline_draft = Some(draft);
+    }
+    pub fn statusline_reorder(&mut self, delta: isize) {
+        let Some(palette) = self.palette.as_mut() else {
+            return;
+        };
+        let mut draft = self.statusline_draft.unwrap_or(self.statusline);
+        draft.move_entry(&mut palette.selected, delta);
+        self.statusline_draft = Some(draft);
+    }
+    pub fn statusline_order(&self) -> impl Iterator<Item = StatusLine> {
+        self.statusline_draft.unwrap_or(self.statusline).order()
+    }
+    pub fn statusline_commit(&mut self) {
+        if let Some(draft) = self.statusline_draft.take() {
+            self.statusline = draft;
+        }
+        self.palette = None;
+        self.input.clear();
+    }
+
+    pub fn open_statusline_editor(&mut self) {
+        self.statusline_draft = Some(self.statusline);
+        self.input = "/statusline ".to_string();
+        self.palette = Some(PaletteState {
+            path: CommandPath::root(),
+            selected: 0,
+            selected_key: None,
+            index_hint: 0,
+            argument_command: None,
+            dismissed: false,
+            statusline_editor: true,
+        });
+    }
+
     /// The currently matching entries at the active group path, or `[]` when
     /// the palette is dismissed or nothing matches. The typed prefix is
     /// matched against root names or submenu leaf slugs.
@@ -797,6 +967,10 @@ impl Screen {
     }
 
     pub fn palette_up_with_registry(&mut self, registry: &CommandRegistry) {
+        if self.statusline_editor() {
+            self.palette_move(-1);
+            return;
+        }
         if self.palette.is_none() {
             return;
         }
@@ -823,6 +997,10 @@ impl Screen {
     }
 
     pub fn palette_down_with_registry(&mut self, registry: &CommandRegistry) {
+        if self.statusline_editor() {
+            self.palette_move(1);
+            return;
+        }
         if self.palette.is_none() {
             return;
         }
@@ -843,8 +1021,16 @@ impl Screen {
 
     /// Close the palette. No-op when already closed.
     pub fn palette_dismiss(&mut self) {
+        self.statusline_draft = None;
         if let Some(palette) = self.palette.as_mut() {
             palette.dismissed = true;
+        }
+    }
+
+    fn palette_move(&mut self, delta: isize) {
+        if let Some(palette) = self.palette.as_mut() {
+            palette.selected = (palette.selected as isize + delta)
+                .rem_euclid(StatusLine::ALL.len() as isize) as usize;
         }
     }
 
@@ -878,10 +1064,25 @@ impl Screen {
                     index_hint: 0,
                     argument_command: None,
                     dismissed: false,
+                    statusline_editor: false,
                 });
                 true
             }
             CompletionItem::Command(command) => {
+                if command.as_str() == STATUSLINE_COMMAND {
+                    self.statusline_draft = Some(self.statusline);
+                    self.input = "/statusline ".to_string();
+                    self.palette = Some(PaletteState {
+                        path: CommandPath::root(),
+                        selected: 0,
+                        selected_key: None,
+                        index_hint: 0,
+                        argument_command: None,
+                        dismissed: false,
+                        statusline_editor: true,
+                    });
+                    return true;
+                }
                 if command.as_str() == MODEL_SELECT_COMMAND {
                     self.open_model_picker();
                     return true;
@@ -898,6 +1099,7 @@ impl Screen {
                         index_hint: 0,
                         argument_command: Some(command),
                         dismissed: false,
+                        statusline_editor: false,
                     });
                     true
                 } else {
@@ -1027,6 +1229,7 @@ impl Screen {
                 index_hint: 0,
                 argument_command,
                 dismissed: false,
+                statusline_editor: false,
             });
             return;
         }
@@ -1927,7 +2130,7 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 5);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 6);
         assert!(screen.palette_enter_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/theme ");
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 13);

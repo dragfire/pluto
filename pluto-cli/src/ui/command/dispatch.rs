@@ -13,6 +13,10 @@ use crate::ui::model::{Screen, UiLayout};
 /// Submit the composer contents, resolving an active palette selection before
 /// parsing raw slash-command input.
 pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiEffect> {
+    if screen.input_chars() == "/statusline" {
+        screen.open_statusline_editor();
+        return Vec::new();
+    }
     if let Some(item) = screen.palette_selected_item(registry) {
         match item {
             CompletionItem::Group(_) => {

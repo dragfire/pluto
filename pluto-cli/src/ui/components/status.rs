@@ -3,7 +3,8 @@
 
 use crate::ui::components::text::{styled, wrap_styled};
 use crate::ui::components::{View, ViewContext};
-use crate::ui::render::Region;
+use crate::ui::model::StatusLine;
+use crate::ui::render::{Region, Span};
 
 /// Renders the status line:
 /// `[mode] layout  ctx used/limit  in N  out N  model <id>`, one ink per segment
@@ -20,28 +21,40 @@ impl View for StatusView {
         // concatenation is byte-identical to the old single-string format:
         // "[plan] transcript  ctx 100/200k  in 42  out 7". `wrap_styled`
         // keeps every byte when it wraps, so the borders stay preserved too.
-        let mut parts = vec![
-            styled(&format!("[{}]", screen.mode.label()), theme.status),
-            styled(&format!(" {}", screen.layout.label()), theme.muted),
-            styled("  ctx ", theme.muted),
-            styled(&compact(screen.context_tokens), theme.tool_call),
-            styled(&format!("/{}", compact(screen.context_limit)), theme.muted),
-            styled("  in ", theme.muted),
-            styled(&compact(screen.input_tokens), theme.tool_result),
-            styled("  out ", theme.muted),
-            styled(&compact(screen.output_tokens), theme.reasoning),
-        ];
-        // The active model id, when one is set, hangs off the right edge after
-        // the metrics. Kept behind `out N` so `transcript  ctx` stays contiguous
-        // (the native-history rebuild in `tests/tmux_resize_reflow.rs` keys off
-        // that adjacency), and so the measured token columns don't shift as the
-        // model id's width varies.
-        if !screen.model.is_empty() {
-            parts.push(styled("  model ", theme.muted));
-            parts.push(styled(&screen.model, theme.assistant));
-        }
+        let parts = screen
+            .statusline_order()
+            .filter(|status| screen.statusline_visible(*status))
+            .flat_map(|status| status.parts(screen, theme))
+            .collect::<Vec<_>>();
         for row in wrap_styled(&parts, ctx.width) {
             ctx.push(Region::Status, row, None);
+        }
+    }
+}
+
+impl StatusLine {
+    fn parts(self, screen: &crate::ui::model::Screen, theme: &crate::theme::Theme) -> Vec<Span> {
+        match self {
+            Self::Mode => vec![styled(&format!("[{}]", screen.mode.label()), theme.status)],
+            Self::Layout => vec![styled(&format!(" {}", screen.layout.label()), theme.muted)],
+            Self::Context => vec![
+                styled("  ctx ", theme.muted),
+                styled(&compact(screen.context_tokens), theme.tool_call),
+                styled(&format!("/{}", compact(screen.context_limit)), theme.muted),
+            ],
+            Self::Input => vec![
+                styled("  in ", theme.muted),
+                styled(&compact(screen.input_tokens), theme.tool_result),
+            ],
+            Self::Output => vec![
+                styled("  out ", theme.muted),
+                styled(&compact(screen.output_tokens), theme.reasoning),
+            ],
+            Self::Model if screen.model.is_empty() => Vec::new(),
+            Self::Model => vec![
+                styled("  model ", theme.muted),
+                styled(&screen.model, theme.assistant),
+            ],
         }
     }
 }
