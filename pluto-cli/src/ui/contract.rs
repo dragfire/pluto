@@ -73,6 +73,7 @@ pub enum Key {
     Enter,
     Esc,
     Tab,
+    BackTab,
     Up,
     Down,
     Left,

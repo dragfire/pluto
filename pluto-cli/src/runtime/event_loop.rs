@@ -589,6 +589,7 @@ fn translate_key(key: crossterm::event::KeyEvent) -> Key {
         KeyCode::Enter => Key::Enter,
         KeyCode::Esc => Key::Esc,
         KeyCode::Tab => Key::Tab,
+        KeyCode::BackTab => Key::BackTab,
         KeyCode::Up => Key::Up,
         KeyCode::Down => Key::Down,
         KeyCode::Left => Key::Left,
@@ -599,7 +600,11 @@ fn translate_key(key: crossterm::event::KeyEvent) -> Key {
 
 #[cfg(test)]
 mod tests {
-    use super::{RESIZE_FOLLOWUP_DELAY, RESIZE_PREVIEW_INTERVAL, exit_epilogue, resume_hint};
+    use super::{
+        RESIZE_FOLLOWUP_DELAY, RESIZE_PREVIEW_INTERVAL, exit_epilogue, resume_hint, translate_key,
+    };
+    use crate::ui::contract::Key;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::time::Duration;
     use pluto_engine::store::SessionSummary;
 
@@ -609,6 +614,14 @@ mod tests {
             messages,
             opening_prompt: "hello".to_string(),
         }
+    }
+
+    #[test]
+    fn backtab_is_preserved_at_the_terminal_boundary() {
+        assert_eq!(
+            translate_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            Key::BackTab
+        );
     }
 
     /// The exit hint names the session that was actually just used, and only

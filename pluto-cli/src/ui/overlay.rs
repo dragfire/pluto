@@ -74,6 +74,10 @@ impl OverlayState {
                     picker.next_provider();
                     OverlayAction::Noop
                 }
+                Key::BackTab => {
+                    picker.previous_provider();
+                    OverlayAction::Noop
+                }
                 Key::Backspace => {
                     picker.search_pop();
                     OverlayAction::Noop
@@ -102,4 +106,43 @@ fn model_switch_action(selection: crate::ui::model_picker::ModelSelection) -> Ov
         reasoning_effort: selection.reasoning_effort,
         persist: selection.persist,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pluto_engine::config::ModelDescriptor;
+
+    fn descriptor(id: &str, provider: &str) -> ModelDescriptor {
+        ModelDescriptor {
+            id: id.into(),
+            provider: provider.into(),
+            wire_model: id.into(),
+            display_name: None,
+            capabilities: Vec::new(),
+            support_efforts: Vec::new(),
+            max_context_size: None,
+            max_output_size: None,
+            reasoning_key: None,
+        }
+    }
+
+    #[test]
+    fn backtab_selects_the_previous_model_provider() {
+        let models = [
+            descriptor("opencode/model", "opencode"),
+            descriptor("openrouter/model", "openrouter"),
+        ]
+        .iter()
+        .map(crate::ui::model_picker::ModelChoice::from_descriptor)
+        .collect();
+        let mut overlay = OverlayState::model_picker(ModelPickerState::new(models, "", None));
+
+        assert_eq!(overlay.handle_key(Key::Tab), OverlayAction::Noop);
+        assert_eq!(overlay.handle_key(Key::Tab), OverlayAction::Noop);
+        assert_eq!(overlay.handle_key(Key::BackTab), OverlayAction::Noop);
+
+        let picker = overlay.model_picker_ref().expect("model picker");
+        assert_eq!(picker.providers()[picker.provider_index()], "opencode");
+    }
 }
