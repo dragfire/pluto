@@ -6,7 +6,9 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 
 use crate::registry::Named;
-use crate::tools::{ExecutionContext, ExecutionGrant, ExecutionRequirement, Tool, ToolOutput};
+use crate::tools::{
+    ApprovalReason, ExecutionContext, ExecutionGrant, ExecutionRequirement, Tool, ToolOutput,
+};
 
 #[derive(Deserialize, JsonSchema)]
 struct BashArgs {
@@ -28,6 +30,21 @@ struct RunnerRequest<'a> {
     protocol: &'static str,
     workspace: &'a std::path::Path,
     command: &'a str,
+}
+
+fn host_command(command: &str) -> tokio::process::Command {
+    #[cfg(unix)]
+    {
+        let mut process = tokio::process::Command::new("sh");
+        process.arg("-c").arg(command);
+        process
+    }
+    #[cfg(windows)]
+    {
+        let mut process = tokio::process::Command::new("cmd.exe");
+        process.arg("/C").arg(command);
+        process
+    }
 }
 
 pub struct BashTool;
@@ -54,11 +71,22 @@ impl Tool for BashTool {
         serde_json::to_value(&schema).unwrap()
     }
 
-    fn execution_requirement(&self, raw_args: &str) -> Result<ExecutionRequirement> {
+    fn execution_requirement(
+        &self,
+        raw_args: &str,
+        ctx: &ExecutionContext,
+    ) -> Result<ExecutionRequirement> {
         let args: BashArgs = serde_json::from_str(raw_args)?;
         Ok(match args.execution {
-            BashExecution::Sandboxed => ExecutionRequirement::Sandboxed,
-            BashExecution::Host => ExecutionRequirement::HostApproval,
+            BashExecution::Sandboxed if ctx.policy().external_runner().is_some() => {
+                ExecutionRequirement::Sandboxed
+            }
+            BashExecution::Sandboxed => {
+                ExecutionRequirement::HostApproval(ApprovalReason::SandboxUnavailable)
+            }
+            BashExecution::Host => {
+                ExecutionRequirement::HostApproval(ApprovalReason::ExplicitHostRequest)
+            }
         })
     }
 
@@ -69,34 +97,27 @@ impl Tool for BashTool {
         grant: ExecutionGrant,
     ) -> Result<ToolOutput> {
         let args: BashArgs = serde_json::from_str(raw_args)?;
-        let mut command = match args.execution {
-            BashExecution::Sandboxed => {
-                let runner = ctx.policy().external_runner().context(
-                    "sandbox execution is unavailable: configure [tools.sandbox_runner]; \
-                     do not silently fall back to host execution",
-                )?;
-                let mut command = tokio::process::Command::new(runner.executable());
-                command.args(runner.args()).stdin(Stdio::piped());
-                command
-            }
+        let (mut command, through_runner) = match args.execution {
+            BashExecution::Sandboxed => match ctx.policy().external_runner() {
+                Some(runner) => {
+                    let mut command = tokio::process::Command::new(runner.executable());
+                    command.args(runner.args()).stdin(Stdio::piped());
+                    (command, true)
+                }
+                None => {
+                    anyhow::ensure!(
+                        grant.is_host_approved(),
+                        "sandbox execution is unavailable: configure [tools.sandbox_runner] or approve host execution"
+                    );
+                    (host_command(&args.command), false)
+                }
+            },
             BashExecution::Host => {
                 anyhow::ensure!(
                     grant.is_host_approved(),
                     "host execution requires explicit user approval"
                 );
-                #[cfg(unix)]
-                let command = {
-                    let mut command = tokio::process::Command::new("sh");
-                    command.arg("-c").arg(&args.command);
-                    command
-                };
-                #[cfg(windows)]
-                let mut command = {
-                    let mut command = tokio::process::Command::new("cmd.exe");
-                    command.arg("/C").arg(&args.command);
-                    command
-                };
-                command
+                (host_command(&args.command), false)
             }
         };
         command
@@ -111,7 +132,7 @@ impl Tool for BashTool {
         command.process_group(0);
 
         let mut child = command.spawn().context("Failed to spawn bash process")?;
-        if matches!(args.execution, BashExecution::Sandboxed) {
+        if through_runner {
             let request = RunnerRequest {
                 protocol: "pluto.external-runner/v1",
                 workspace: &ctx.workspace_root,
@@ -422,22 +443,36 @@ mod tests {
 
     #[test]
     fn sandbox_is_the_default_and_host_is_explicit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
         assert_eq!(
             BashTool
-                .execution_requirement(r#"{"command":"pwd"}"#)
+                .execution_requirement(r#"{"command":"pwd"}"#, &context)
+                .unwrap(),
+            ExecutionRequirement::HostApproval(ApprovalReason::SandboxUnavailable)
+        );
+        let policy = ExecutionPolicy::new(Duration::from_secs(2), 4_096, Vec::new())
+            .unwrap()
+            .with_external_runner(
+                crate::tools::ExternalRunnerConfig::new("runner", Vec::new()).unwrap(),
+            );
+        let configured = ExecutionContext::with_policy(workspace.path().to_path_buf(), policy);
+        assert_eq!(
+            BashTool
+                .execution_requirement(r#"{"command":"pwd"}"#, &configured)
                 .unwrap(),
             ExecutionRequirement::Sandboxed
         );
         assert_eq!(
             BashTool
-                .execution_requirement(r#"{"command":"pwd","execution":"host"}"#)
+                .execution_requirement(r#"{"command":"pwd","execution":"host"}"#, &context,)
                 .unwrap(),
-            ExecutionRequirement::HostApproval
+            ExecutionRequirement::HostApproval(ApprovalReason::ExplicitHostRequest)
         );
     }
 
     #[tokio::test]
-    async fn sandbox_fails_closed_without_a_runner() {
+    async fn sandbox_requires_approval_without_a_runner() {
         let workspace = tempfile::tempdir().unwrap();
         let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
         let error = BashTool
@@ -448,7 +483,24 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("do not silently fall back"));
+        assert!(error.to_string().contains("approve host execution"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approved_sandboxed_call_runs_as_host_without_a_runner() {
+        let workspace = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+        let output = BashTool
+            .execute(
+                r#"{"command":"printf retained","execution":"sandboxed"}"#,
+                &context,
+                ExecutionGrant::host_approved(),
+            )
+            .await
+            .unwrap()
+            .content;
+        assert!(output.contains("retained"), "{output}");
     }
 
     #[cfg(unix)]

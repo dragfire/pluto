@@ -4,10 +4,11 @@ pub mod diff;
 pub mod fs;
 pub mod search;
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use anyhow::Result;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::providers::ToolCall;
@@ -15,17 +16,45 @@ use crate::registry::{Named, Registry};
 
 pub use context::{ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalReason {
+    /// The model explicitly requested execution with the host policy.
+    ExplicitHostRequest,
+    /// The model requested the default sandbox policy, but no backend can
+    /// provide that policy in this runtime.
+    SandboxUnavailable,
+}
+
+impl fmt::Display for ApprovalReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ExplicitHostRequest => formatter.write_str("host execution explicitly requested"),
+            Self::SandboxUnavailable => formatter.write_str("no sandbox runner is configured"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExecutionRequirement {
     #[default]
     Sandboxed,
-    HostApproval,
+    HostApproval(ApprovalReason),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+impl ExecutionRequirement {
+    pub fn approval_reason(self) -> Option<ApprovalReason> {
+        match self {
+            Self::Sandboxed => None,
+            Self::HostApproval(reason) => Some(reason),
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct ExecutionGrant(GrantKind);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 enum GrantKind {
     #[default]
     Sandboxed,
@@ -46,7 +75,7 @@ impl ExecutionGrant {
         Self(GrantKind::HostDenied)
     }
 
-    pub(crate) fn is_host_approved(self) -> bool {
+    pub(crate) fn is_host_approved(&self) -> bool {
         self.0 == GrantKind::HostApproved
     }
 }
@@ -104,7 +133,11 @@ impl From<String> for ToolOutput {
 pub trait Tool: Named + Send + Sync {
     fn description(&self) -> &'static str;
     fn schema(&self) -> serde_json::Value;
-    fn execution_requirement(&self, _raw_args: &str) -> Result<ExecutionRequirement> {
+    fn execution_requirement(
+        &self,
+        _raw_args: &str,
+        _ctx: &ExecutionContext,
+    ) -> Result<ExecutionRequirement> {
         Ok(ExecutionRequirement::Sandboxed)
     }
     async fn execute(
@@ -150,9 +183,9 @@ impl ToolRegistry {
     ) -> std::result::Result<ToolOutput, ToolError> {
         match self.get(&call.name) {
             Some(tool) => {
-                let requirement = tool.execution_requirement(&call.args)?;
-                if requirement == ExecutionRequirement::HostApproval {
-                    match grant.0 {
+                let requirement = tool.execution_requirement(&call.args, ctx)?;
+                if requirement.approval_reason().is_some() {
+                    match &grant.0 {
                         GrantKind::HostApproved => {}
                         GrantKind::HostDenied => return Err(ToolError::HostApprovalDenied),
                         GrantKind::Sandboxed => {
@@ -171,10 +204,11 @@ impl ToolRegistry {
     pub fn execution_requirement(
         &self,
         call: &ToolCall,
+        ctx: &ExecutionContext,
     ) -> std::result::Result<ExecutionRequirement, ToolError> {
         match self.get(&call.name) {
             Some(tool) => tool
-                .execution_requirement(&call.args)
+                .execution_requirement(&call.args, ctx)
                 .map_err(ToolError::from),
             None => Err(ToolError::UnknownTool(call.name.clone())),
         }

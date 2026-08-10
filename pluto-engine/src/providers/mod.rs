@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ModelConfig, OpenRouterConfig, ProvidersConfig};
+use crate::config::{ModelConfig, OpenRouterConfig, ProvidersConfig, ReasoningEffort};
 use crate::registry::{Named, Registry};
 use crate::store::Message;
 use std::collections::BTreeMap;
@@ -49,6 +49,14 @@ pub enum StopReason {
 pub struct TokenUsage {
     pub input_tokens: u32,
     pub output_tokens: u32,
+}
+
+/// Per-request controls that are intentionally separate from a provider's
+/// identity. A model picker may change reasoning effort without rebuilding the
+/// endpoint or losing the active conversation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LlmRequestOptions {
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -92,8 +100,12 @@ pub trait SseStreamParser: Send + 'static {
 #[async_trait]
 pub trait LlmProvider: Named + Send + Sync {
     // Returns a token stream
-    async fn stream(&self, history: &[Message], tools: &[serde_json::Value])
-    -> Result<TokenStream>;
+    async fn stream(
+        &self,
+        history: &[Message],
+        tools: &[serde_json::Value],
+        options: LlmRequestOptions,
+    ) -> Result<TokenStream>;
 
     /// Tokens this endpoint accepts for the model it is configured with, when
     /// the provider will say.
@@ -240,14 +252,41 @@ impl ProviderKind {
         base_url: Option<&str>,
         model: String,
     ) -> Result<Arc<dyn LlmProvider>> {
-        let key = self.resolve_key()?;
+        self.build_with_key(client, base_url, model, None)
+    }
+
+    pub(crate) fn build_with_key(
+        self,
+        client: &reqwest::Client,
+        base_url: Option<&str>,
+        model: String,
+        configured_key: Option<&str>,
+    ) -> Result<Arc<dyn LlmProvider>> {
+        self.build_with_key_and_reasoning(client, base_url, model, configured_key, None, false)
+    }
+
+    pub(crate) fn build_with_key_and_reasoning(
+        self,
+        client: &reqwest::Client,
+        base_url: Option<&str>,
+        model: String,
+        configured_key: Option<&str>,
+        reasoning_key: Option<String>,
+        reasoning_supported: bool,
+    ) -> Result<Arc<dyn LlmProvider>> {
+        let key = configured_key
+            .map(ToOwned::to_owned)
+            .map(Ok)
+            .unwrap_or_else(|| self.resolve_key())?;
         let base_url = base_url.unwrap_or_else(|| self.default_base_url());
-        Ok(Arc::new(openai_compatible(
+        Ok(Arc::new(openai_compatible_with_reasoning_key(
             client.clone(),
             base_url,
             model,
             key,
             self.as_str(),
+            reasoning_key,
+            reasoning_supported,
         )))
     }
 }
@@ -301,11 +340,18 @@ pub fn credential_environment(
     config: &ProvidersConfig,
     models: &BTreeMap<String, ModelConfig>,
 ) -> Vec<String> {
-    PROVIDER_KINDS
+    let mut names = PROVIDER_KINDS
         .into_iter()
         .filter(|kind| provider_kind_is_configured(config, models, *kind))
         .map(|kind| kind.credential_env().to_string())
-        .collect()
+        .collect::<Vec<_>>();
+    names.extend(
+        config
+            .additional
+            .iter()
+            .map(|(name, provider)| provider_key_env(name, provider)),
+    );
+    names
 }
 
 /// Point an OpenAI-compatible base URL at its chat-completions endpoint, so a
@@ -347,6 +393,37 @@ pub fn openai_compatible(
     )
 }
 
+pub fn openai_compatible_with_reasoning_key(
+    client: reqwest::Client,
+    base_url: &str,
+    model: String,
+    api_key: String,
+    name: &'static str,
+    reasoning_key: Option<String>,
+    reasoning_supported: bool,
+) -> openai::OpenAiCompatibleProvider {
+    openai::OpenAiCompatibleProvider::new(
+        client,
+        chat_completions_url(base_url),
+        model,
+        api_key,
+        name,
+    )
+    .with_reasoning_key(reasoning_key)
+    .with_reasoning_support(reasoning_supported)
+}
+
+fn model_supports_reasoning(model: &ModelConfig) -> bool {
+    !model.support_efforts.is_empty()
+        || model.capabilities.iter().any(|capability| {
+            matches!(
+                capability,
+                crate::config::ModelCapability::Thinking
+                    | crate::config::ModelCapability::AlwaysThinking
+            )
+        })
+}
+
 /// The `[providers.<kind>]` section matching a [`ProviderKind`], if the
 /// config has one — the source of a base URL override for the bare path.
 fn endpoint_config(config: &ProvidersConfig, kind: ProviderKind) -> Option<&OpenRouterConfig> {
@@ -355,6 +432,79 @@ fn endpoint_config(config: &ProvidersConfig, kind: ProviderKind) -> Option<&Open
         ProviderKind::Opencode => config.opencode.as_ref(),
         ProviderKind::Lmstudio => config.lmstudio.as_ref(),
     }
+}
+
+fn provider_key(name: &str, config: &OpenRouterConfig) -> Result<String> {
+    if let Some(key) = &config.api_key {
+        return Ok(key.clone());
+    }
+    let env_name = provider_key_env(name, config);
+    std::env::var(&env_name).with_context(|| format!("missing provider credential {env_name}"))
+}
+
+fn provider_key_env(name: &str, config: &OpenRouterConfig) -> String {
+    config
+        .api_key_env
+        .clone()
+        .unwrap_or_else(|| format!("{}_API_KEY", name.to_ascii_uppercase()))
+}
+
+fn register_additional_catalog(
+    registry: &mut LlmProviderRegistry,
+    client: &reqwest::Client,
+    config: &ProvidersConfig,
+    models: &BTreeMap<String, ModelConfig>,
+) -> Result<()> {
+    for (provider_name, provider_config) in &config.additional {
+        if provider_config.provider_type != "openai" {
+            anyhow::bail!(
+                "provider {provider_name:?} has unsupported type {:?}; only \"openai\" is implemented",
+                provider_config.provider_type
+            );
+        }
+        let key = provider_key(provider_name, provider_config)
+            .map_err(|error| anyhow::anyhow!("provider {provider_name:?}: {error}"))?;
+        let entries = models
+            .iter()
+            .filter(|(_, entry)| entry.provider == *provider_name)
+            .map(|(id, entry)| (id.clone(), entry.model.clone()))
+            .collect::<Vec<_>>();
+        if entries.is_empty() && !provider_config.model.is_empty() {
+            let provider = openai_compatible_with_reasoning_key(
+                client.clone(),
+                provider_config
+                    .base_url
+                    .as_deref()
+                    .context("missing base_url")?,
+                provider_config.model.clone(),
+                key.clone(),
+                "openai-compatible",
+                None,
+                false,
+            );
+            registry.register(provider_name.clone(), Arc::new(provider));
+            continue;
+        }
+        for (id, model) in entries {
+            let reasoning_key = models
+                .get(&id)
+                .and_then(|entry| entry.reasoning_key.clone());
+            let provider = openai_compatible_with_reasoning_key(
+                client.clone(),
+                provider_config
+                    .base_url
+                    .as_deref()
+                    .context("missing base_url")?,
+                model,
+                key.clone(),
+                "openai-compatible",
+                reasoning_key,
+                models.get(&id).is_some_and(model_supports_reasoning),
+            );
+            registry.register(id, Arc::new(provider));
+        }
+    }
+    Ok(())
 }
 
 /// Build one provider instance per catalog entry and register it under the
@@ -379,8 +529,11 @@ fn register_catalog(
         if entry.provider == "google" {
             anyhow::bail!(
                 "model {id:?} names provider \"google\", which is not implemented; \
-                 remove it from [models] or point it at a supported provider"
+                remove it from [models] or point it at a supported provider"
             );
+        }
+        if config.additional.contains_key(&entry.provider) {
+            continue;
         }
         // `anyhow::Error::to_string()` shows only the outermost context, not
         // the chain, so the underlying reason (unknown kind / missing
@@ -389,9 +542,18 @@ fn register_catalog(
         // anything that calls `.to_string()` instead of formatting with `{:#}`.
         let kind = ProviderKind::try_from(entry.provider.as_str())
             .map_err(|err| anyhow::anyhow!("model {id:?} names {err}"))?;
-        let base_url = endpoint_config(config, kind).and_then(|cfg| cfg.base_url.as_deref());
+        let endpoint = endpoint_config(config, kind);
+        let base_url = endpoint.and_then(|cfg| cfg.base_url.as_deref());
+        let configured_key = endpoint.and_then(|cfg| cfg.api_key.as_deref());
         let provider = kind
-            .build(client, base_url, entry.model.clone())
+            .build_with_key_and_reasoning(
+                client,
+                base_url,
+                entry.model.clone(),
+                configured_key,
+                entry.reasoning_key.clone(),
+                model_supports_reasoning(entry),
+            )
             .map_err(|err| anyhow::anyhow!("model {id:?} {err}"))?;
         registry.register(id.clone(), provider);
     }
@@ -407,16 +569,30 @@ pub async fn build_registry(
 
     if let Some(oc_cfg) = &config.opencode {
         let provider = ProviderKind::Opencode
-            .build(&client, oc_cfg.base_url.as_deref(), oc_cfg.model.clone())
+            .build_with_key(
+                &client,
+                oc_cfg.base_url.as_deref(),
+                oc_cfg.model.clone(),
+                oc_cfg.api_key.as_deref(),
+            )
             .context("Missing OPENCODE_API_KEY")?;
-        registry.add(provider);
+        if !oc_cfg.model.is_empty() {
+            registry.add(provider);
+        }
     }
 
     if let Some(or_cfg) = &config.openrouter {
         let provider = ProviderKind::Openrouter
-            .build(&client, or_cfg.base_url.as_deref(), or_cfg.model.clone())
+            .build_with_key(
+                &client,
+                or_cfg.base_url.as_deref(),
+                or_cfg.model.clone(),
+                or_cfg.api_key.as_deref(),
+            )
             .context("Missing OPENROUTER_API_KEY")?;
-        registry.add(provider);
+        if !or_cfg.model.is_empty() {
+            registry.add(provider);
+        }
     }
 
     // `google` parses (`ProvidersConfig::google`) but there is no working
@@ -443,12 +619,15 @@ pub async fn build_registry(
             lm_cfg.base_url.as_deref(),
             lm_cfg.model.clone(),
         )?;
-        registry.add(provider);
+        if !lm_cfg.model.is_empty() {
+            registry.add(provider);
+        }
     }
 
     // Registered last so a catalog id always wins over a bare provider name
     // that happens to collide with it.
     register_catalog(&mut registry, &client, config, models)?;
+    register_additional_catalog(&mut registry, &client, config, models)?;
 
     Ok(registry)
 }
@@ -468,6 +647,7 @@ mod catalog_tests {
                         provider: (*provider).to_string(),
                         model: (*model).to_string(),
                         max_context_size: None,
+                        ..Default::default()
                     },
                 )
             })
@@ -487,6 +667,7 @@ mod catalog_tests {
             lmstudio: Some(OpenRouterConfig {
                 model: "local-model".to_string(),
                 base_url: Some("http://localhost:1234/v1".to_string()),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -712,7 +893,9 @@ mod usable_registry_tests {
             // provider, instead of aborting the whole test binary the way an
             // unwound async panic otherwise would.
             let outcome = AssertUnwindSafe(async {
-                let mut stream = provider.stream(&history, &[]).await?;
+                let mut stream = provider
+                    .stream(&history, &[], LlmRequestOptions::default())
+                    .await?;
                 while let Some(event) = stream.next().await {
                     event?;
                 }
@@ -758,6 +941,7 @@ mod usable_registry_tests {
             lmstudio: Some(OpenRouterConfig {
                 model: "unused-here".to_string(),
                 base_url: Some(server.uri()),
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -781,6 +965,7 @@ mod usable_registry_tests {
                 provider: "lmstudio".to_string(),
                 model: "shared-model".to_string(),
                 max_context_size: None,
+                ..Default::default()
             },
         );
         let mut registry: LlmProviderRegistry = Registry::new();
@@ -796,11 +981,72 @@ mod usable_registry_tests {
         }];
 
         for provider in [bare, catalog_provider] {
-            let mut stream = provider.stream(&history, &[]).await.unwrap();
+            let mut stream = provider
+                .stream(&history, &[], LlmRequestOptions::default())
+                .await
+                .unwrap();
             while let Some(event) = stream.next().await {
                 event.unwrap();
             }
         }
         // `expect(2)` above is checked when `server` drops at end of scope.
+    }
+
+    #[tokio::test]
+    async fn additional_openai_provider_registers_catalog_models() {
+        let mut config = ProvidersConfig::default();
+        config.additional.insert(
+            "dragfire".to_string(),
+            OpenRouterConfig {
+                base_url: Some("https://example.test/v1".to_string()),
+                api_key: Some("test-key".to_string()),
+                ..Default::default()
+            },
+        );
+        let models = BTreeMap::from([(
+            "dragfire/gpt-5.4".to_string(),
+            ModelConfig {
+                provider: "dragfire".to_string(),
+                model: "gpt-5.4".to_string(),
+                ..Default::default()
+            },
+        )]);
+
+        let registry = build_registry(&config, &models).await.unwrap();
+        assert!(registry.get("dragfire/gpt-5.4").is_some());
+    }
+
+    #[tokio::test]
+    async fn additional_openai_provider_registers_its_bare_model_by_configured_name() {
+        let mut config = ProvidersConfig::default();
+        config.additional.insert(
+            "dragfire".to_string(),
+            OpenRouterConfig {
+                model: "gpt-5.4".to_string(),
+                base_url: Some("https://example.test/v1".to_string()),
+                api_key: Some("test-key".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let registry = build_registry(&config, &BTreeMap::new()).await.unwrap();
+        assert!(registry.get("dragfire").is_some());
+        assert!(registry.get("openai-compatible").is_none());
+    }
+
+    #[test]
+    fn additional_provider_default_credential_is_hidden_from_tools() {
+        let mut config = ProvidersConfig::default();
+        config.additional.insert(
+            "dragfire".to_string(),
+            OpenRouterConfig {
+                base_url: Some("https://example.test/v1".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            credential_environment(&config, &BTreeMap::new()),
+            vec!["DRAGFIRE_API_KEY"]
+        );
     }
 }

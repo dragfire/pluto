@@ -323,10 +323,25 @@ impl Default for ToolsConfig {
 impl EngineConfig {
     /// Return the public catalog representation used by frontends.
     pub fn model_descriptors(&self) -> BTreeMap<String, ModelDescriptor> {
-        self.models
+        let mut descriptors = self
+            .models
             .iter()
             .map(|(id, config)| (id.clone(), ModelDescriptor::from_config(id, config)))
-            .collect()
+            .collect::<BTreeMap<_, _>>();
+        for (id, provider, wire_model) in self.providers.selectable_bare_models() {
+            descriptors.entry(id.clone()).or_insert(ModelDescriptor {
+                id,
+                provider,
+                wire_model,
+                display_name: None,
+                capabilities: Vec::new(),
+                support_efforts: Vec::new(),
+                max_context_size: None,
+                max_output_size: None,
+                reasoning_key: None,
+            });
+        }
+        descriptors
     }
 
     /// The registry key the session talks to: the catalog id when one is set,
@@ -343,6 +358,27 @@ impl EngineConfig {
         let config: EngineConfig =
             toml::from_str(&content).context("Failed to parse TOML config")?;
         Ok(config)
+    }
+}
+
+impl ProvidersConfig {
+    fn selectable_bare_models(&self) -> impl Iterator<Item = (String, String, String)> + '_ {
+        let builtins = [
+            ("openrouter", self.openrouter.as_ref()),
+            ("opencode", self.opencode.as_ref()),
+            ("lmstudio", self.lmstudio.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(name, config)| {
+            let config = config.filter(|config| !config.model.is_empty())?;
+            Some((name.to_string(), name.to_string(), config.model.clone()))
+        });
+        let additional = self
+            .additional
+            .iter()
+            .filter(|(_, config)| !config.model.is_empty())
+            .map(|(name, config)| (name.clone(), name.clone(), config.model.clone()));
+        builtins.chain(additional)
     }
 }
 
@@ -533,6 +569,28 @@ mod tests {
                 reasoning_key: Some("reasoning_details".into()),
             }
         );
+    }
+
+    #[test]
+    fn model_descriptors_include_every_selectable_bare_provider() {
+        let config: EngineConfig = toml::from_str(
+            r#"
+            [agent]
+            active_provider = "dragfire"
+            [providers.opencode]
+            model = "built-in-model"
+            [providers.dragfire]
+            type = "openai"
+            model = "custom-model"
+            base_url = "https://example.test/v1"
+            api_key = "test-key"
+            "#,
+        )
+        .unwrap();
+
+        let descriptors = config.model_descriptors();
+        assert_eq!(descriptors["opencode"].wire_model, "built-in-model");
+        assert_eq!(descriptors["dragfire"].wire_model, "custom-model");
     }
 
     /// A config predating the catalog still resolves: no `[models]`, no

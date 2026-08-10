@@ -2,9 +2,11 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::{
+    config::ReasoningEffort,
     providers::{
-        LlmProvider, SseStreamParser, StopReason, StreamEvent, TokenStream, TokenUsage, ToolCall,
-        openai_types::{ModelCatalog, StreamChunk},
+        LlmProvider, LlmRequestOptions, SseStreamParser, StopReason, StreamEvent, TokenStream,
+        TokenUsage, ToolCall,
+        openai_types::{ChunkDelta, ModelCatalog, StreamChunk},
         utils::{ThinkSplitter, ToolCallAssembler, stream_sse},
     },
     registry::Named,
@@ -21,6 +23,8 @@ pub struct OpenAiCompatibleProvider {
     model: String,
     api_key: String,
     name: &'static str,
+    reasoning_key: Option<String>,
+    reasoning_supported: bool,
 }
 
 impl OpenAiCompatibleProvider {
@@ -37,7 +41,19 @@ impl OpenAiCompatibleProvider {
             model,
             api_key,
             name,
+            reasoning_key: None,
+            reasoning_supported: false,
         }
+    }
+
+    pub fn with_reasoning_key(mut self, reasoning_key: Option<String>) -> Self {
+        self.reasoning_key = reasoning_key;
+        self
+    }
+
+    pub fn with_reasoning_support(mut self, supported: bool) -> Self {
+        self.reasoning_supported = supported;
+        self
     }
 
     /// The chat-completions URL this provider posts to.
@@ -64,6 +80,7 @@ pub struct OpenAiParser {
     /// Separates inline `<think>…</think>` reasoning from visible content, for
     /// the endpoints that inline it instead of using `delta.reasoning`.
     think: ThinkSplitter,
+    reasoning_key: Option<String>,
 }
 
 impl Default for OpenAiParser {
@@ -79,7 +96,22 @@ impl OpenAiParser {
             last_usage: None,
             pending_stop: None,
             think: ThinkSplitter::new(),
+            reasoning_key: None,
         }
+    }
+
+    pub fn with_reasoning_key(mut self, reasoning_key: Option<String>) -> Self {
+        self.reasoning_key = reasoning_key;
+        self
+    }
+
+    fn reasoning_text(&self, delta: &ChunkDelta) -> Option<String> {
+        let value = delta.reasoning.as_ref().or_else(|| {
+            self.reasoning_key
+                .as_ref()
+                .and_then(|key| delta.extra.get(key))
+        })?;
+        value_to_text(value)
     }
 }
 
@@ -148,11 +180,11 @@ impl SseStreamParser for OpenAiParser {
         }
 
         // 3. Process reasoning chunk
-        if let Some(reasoning) = choice.delta.reasoning.as_ref()
+        if let Some(reasoning) = self.reasoning_text(&choice.delta)
             && !reasoning.is_empty()
         {
             tracing::debug!(reasoning = %reasoning, "ReasoningChunk");
-            events.push(StreamEvent::ReasoningChunk(reasoning.to_string()));
+            events.push(StreamEvent::ReasoningChunk(reasoning));
         }
 
         // 4. Finally, process text chunk. Routed through the splitter because
@@ -253,6 +285,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         &self,
         history: &[Message],
         tools: &[serde_json::Value],
+        options: LlmRequestOptions,
     ) -> Result<TokenStream> {
         let messages = encode_messages(history);
 
@@ -264,6 +297,8 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 "include_usage": true
             }
         });
+
+        apply_reasoning_options(&mut payload, self.name, self.reasoning_supported, options);
 
         if !tools.is_empty() {
             payload["tools"] = serde_json::json!(tools);
@@ -293,7 +328,10 @@ impl LlmProvider for OpenAiCompatibleProvider {
             tracing::error!(status = %status, body = %error_body, "OpenRouter streaming API error");
             anyhow::bail!("OpenRouter API error {}: {}", status, error_body);
         }
-        Ok(stream_sse(response, OpenAiParser::new()))
+        Ok(stream_sse(
+            response,
+            OpenAiParser::new().with_reasoning_key(self.reasoning_key.clone()),
+        ))
     }
 
     /// Read the context length out of the endpoint's own model catalog.
@@ -328,6 +366,40 @@ impl LlmProvider for OpenAiCompatibleProvider {
     }
 }
 
+fn apply_reasoning_options(
+    payload: &mut serde_json::Value,
+    provider_name: &str,
+    reasoning_supported: bool,
+    options: LlmRequestOptions,
+) {
+    if !reasoning_supported {
+        return;
+    }
+    let effort = options
+        .reasoning_effort
+        .map_or("none", ReasoningEffort::as_str);
+    if provider_name == "openrouter" {
+        payload["reasoning"] = serde_json::json!({ "effort": effort });
+    } else {
+        payload["reasoning_effort"] = serde_json::json!(effort);
+    }
+}
+
+fn value_to_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Array(values) => {
+            let text = values.iter().filter_map(value_to_text).collect::<String>();
+            (!text.is_empty()).then_some(text)
+        }
+        serde_json::Value::Object(object) => object
+            .get("text")
+            .and_then(value_to_text)
+            .or_else(|| object.get("reasoning").and_then(value_to_text)),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => None,
+    }
+}
+
 /// The catalog URL beside a chat-completions URL: `.../v1/chat/completions`
 /// becomes `.../v1/models`. Providers are configured by their completions
 /// endpoint, and this is the sibling every OpenAI-compatible server exposes.
@@ -342,8 +414,11 @@ fn models_url(base_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Message, OpenAiParser, Role, SseStreamParser, StreamEvent, encode_messages, models_url,
+        Message, OpenAiParser, Role, SseStreamParser, StreamEvent, apply_reasoning_options,
+        encode_messages, models_url,
     };
+    use crate::config::ReasoningEffort;
+    use crate::providers::LlmRequestOptions;
 
     fn message(role: Role, content: &str, reasoning: Option<&str>) -> Message {
         Message {
@@ -483,5 +558,55 @@ mod tests {
             .expect("Done must carry the usage from the trailing chunk");
         assert_eq!(usage.input_tokens, 1234);
         assert_eq!(usage.output_tokens, 56);
+    }
+
+    #[test]
+    fn configured_reasoning_key_is_extracted_from_compatible_streams() {
+        let mut parser =
+            OpenAiParser::new().with_reasoning_key(Some("reasoning_details".to_string()));
+        let events = parser
+            .parse_event(event(
+                r#"{"choices":[{"index":0,"delta":{"reasoning_details":"pondering"}}]}"#,
+            ))
+            .unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::ReasoningChunk(text)] if text == "pondering"
+        ));
+    }
+
+    #[test]
+    fn reasoning_effort_uses_the_provider_wire_format_and_off_is_explicit() {
+        let mut openrouter = serde_json::json!({});
+        apply_reasoning_options(
+            &mut openrouter,
+            "openrouter",
+            true,
+            LlmRequestOptions {
+                reasoning_effort: Some(ReasoningEffort::High),
+            },
+        );
+        assert_eq!(
+            openrouter,
+            serde_json::json!({ "reasoning": { "effort": "high" } })
+        );
+
+        let mut openai = serde_json::json!({});
+        apply_reasoning_options(
+            &mut openai,
+            "openai-compatible",
+            true,
+            LlmRequestOptions::default(),
+        );
+        assert_eq!(openai, serde_json::json!({ "reasoning_effort": "none" }));
+
+        let mut ordinary = serde_json::json!({});
+        apply_reasoning_options(
+            &mut ordinary,
+            "openai-compatible",
+            false,
+            LlmRequestOptions::default(),
+        );
+        assert_eq!(ordinary, serde_json::json!({}));
     }
 }
