@@ -48,10 +48,10 @@ the end-to-end pipelines have different orchestration and terminal work.
 `compile` starts from an already-normalized `view::Frame`; it measures only
 representation conversion, not layout.
 
-The exhaustive CLI profiler covers all seven bundled fixtures, Transcript and
-Zen layouts, widths `20/40/80/120/240`, and heights `8/12/24/40`. It records
-latency, backend calls, encoded payload bytes, written rows, visible cells,
-cursor, and scrollback after every event.
+The CLI profiler does not replay the JSONL fixtures in `pluto-cli/fixtures/` —
+those drive `--mock-playback` for visual review only. It builds its workloads
+programmatically against the production registry, so the numbers cannot drift
+when a fixture is edited.
 
 The report labels backend calls as `ops`. This is useful within one renderer
 across revisions, but it is not a cross-renderer work ratio: legacy can batch a
@@ -167,14 +167,14 @@ Run in release mode:
 cargo run --release -p pluto-cli -- --profile-renderers
 ```
 
-This mode exits before database, provider, tracing, and raw-terminal startup.
-It performs one warmup and five measured fixture replays for every geometry and
-layout. It prints per-geometry and per-event latency/volume comparisons plus
-normalization, compilation, and emission p95 values.
+`--profile-resize` is an alias for the same entry point. This mode exits before
+database, provider, tracing, and raw-terminal startup, then runs two
+source-backed workloads through the production registry: a resize and a theme
+switch, each over a large cemented history. It prints layout duration, rows
+formatted and replayed, payload bytes, purges, and rebuild counts for each.
 
-The command returns non-zero when visible cells, cursor, or scrollback diverge.
-Performance results from a divergent case are diagnostic only; correctness
-must be fixed before using those numbers to approve migration.
+Debug builds print a warning first: their timings are diagnostic only. Compare
+runs against each other, not against an absolute budget.
 
 ## CI policy
 

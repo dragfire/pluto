@@ -30,4 +30,13 @@
 {"at_ms":4330,"kind":"text_chunk","text":"The heading reflows cleanly even with wide glyphs; the rule collapses to a single line."}
 {"at_ms":4450,"kind":"stream_usage","input_tokens":38,"output_tokens":27}
 {"at_ms":4490,"kind":"turn_complete"}
-{"at_ms":4700,"kind":"quit"}
+{"at_ms":4700,"kind":"prompt","text":"Now walk the full heading ladder, H1 through H4, including one that has to wrap and one followed straight by body text."}
+{"at_ms":4780,"kind":"reasoning_chunk","text":"Headings carry rank by color and indent rather than by their source marks, so this needs every level side by side, a deep heading long enough to wrap, and a block right after one to prove the indent does not leak. "}
+{"at_ms":4900,"kind":"text_chunk","text":"# Renderer Overview\n\nThe compositor owns the frame; everything below is a detail of how a row gets there.\n\n"}
+{"at_ms":5060,"kind":"text_chunk","text":"## Key Patterns\n\n### Compositor-Style Rendering\n\nStateful rendering with history awareness, so cemented scrollback is never overwritten.\n\n"}
+{"at_ms":5240,"kind":"text_chunk","text":"### Effect-Centric Workflow\n\n#### Lazy Theming\n\nThemes resolve on demand from the catalog or the bundled palette, warning on fallback.\n\n"}
+{"at_ms":5420,"kind":"text_chunk","text":"### A deeper heading whose text runs long enough that it has to wrap across rows at ordinary terminal widths\n\nBody text directly under it, flush left, confirming the heading indent is popped.\n\n"}
+{"at_ms":5600,"kind":"text_chunk","text":"##### Fifth level\n\n###### Sixth level\n\nThe deepest levels share one flat indent step instead of scaling, so a narrow frame still fits them."}
+{"at_ms":5780,"kind":"stream_usage","input_tokens":66,"output_tokens":58}
+{"at_ms":5820,"kind":"turn_complete"}
+{"at_ms":6050,"kind":"quit"}

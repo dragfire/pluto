@@ -317,18 +317,22 @@ impl<'a> Renderer<'a> {
             Tag::Paragraph => self.separate(),
             Tag::Heading { level, .. } => {
                 self.separate();
+                // Rank is carried by color and indent, never by the source `#`
+                // marks: a heading that still shows its marks reads as markdown
+                // the renderer failed to render, next to bullets and rules that
+                // it does draw. H1 takes the accent; H2 sits at body ink; H3 and
+                // deeper step in by one flat indent — flat, because scaling it
+                // per level would push H5/H6 off a narrow frame for a
+                // distinction no reader tracks.
+                let accent = self.theme.status;
                 self.push_style(|style| {
                     style.attributes.bold = true;
+                    if level == HeadingLevel::H1 {
+                        style.foreground = Some(accent);
+                    }
                 });
-                // Only the deeper levels carry a visible rank: `#` marks would
-                // otherwise be noise on the one heading level models emit most.
-                if level > HeadingLevel::H2 {
-                    let hashes = "#".repeat(level as usize);
-                    let muted = Style {
-                        foreground: Some(self.theme.muted),
-                        ..Default::default()
-                    };
-                    self.push_text(&format!("{hashes} "), muted);
+                if heading_is_indented(level) {
+                    self.prefixes.push(vec![Span::plain("  ")]);
                 }
             }
             Tag::BlockQuote(kind) => {
@@ -440,10 +444,14 @@ impl<'a> Renderer<'a> {
 
     fn end(&mut self, tag: TagEnd) {
         match tag {
-            TagEnd::Paragraph | TagEnd::Heading(_) => {
+            TagEnd::Paragraph => self.flush_block(),
+            TagEnd::Heading(level) => {
                 self.flush_block();
-                if matches!(tag, TagEnd::Heading(_)) {
-                    self.styles.pop();
+                self.styles.pop();
+                // Must test the same predicate the start arm pushed on: an
+                // unbalanced prefix stack indents every block that follows.
+                if heading_is_indented(level) {
+                    self.prefixes.pop();
                 }
             }
             TagEnd::BlockQuote(_) => {
@@ -626,6 +634,13 @@ impl<'a> Renderer<'a> {
             self.emit(out);
         }
     }
+}
+
+/// Whether a heading of this level is drawn one indent step in. H1 and H2 are
+/// document-level and stay flush; H3 and deeper are subordinate and say so by
+/// position. Shared by the start and end arms so the prefix stack stays balanced.
+fn heading_is_indented(level: HeadingLevel) -> bool {
+    level > HeadingLevel::H2
 }
 
 /// Truncate a row to `width` display columns, splitting the span it lands in.
@@ -1304,12 +1319,56 @@ mod tests {
     }
 
     #[test]
-    fn headings_are_bold_and_deep_levels_carry_their_rank() {
+    fn headings_carry_their_rank_by_color_and_indent() {
         let theme = Theme::dark();
-        let rows = render("# Title\n\n### Deep", 40, &theme);
+        let rows = render("# Title\n\n## Section\n\n### Deep", 40, &theme);
+        let rendered = text(&rows);
+
         assert!(style_of(&rows, "Title").attributes.bold);
-        assert_eq!(text(&rows)[0], "Title");
-        assert_eq!(text(&rows)[2], "### Deep");
+        assert_eq!(style_of(&rows, "Title").foreground, Some(theme.status));
+        assert_eq!(rendered[0], "Title");
+
+        assert!(style_of(&rows, "Section").attributes.bold);
+        assert_eq!(rendered[2], "Section");
+
+        assert!(style_of(&rows, "Deep").attributes.bold);
+        assert_eq!(rendered[4], "  Deep");
+
+        assert!(
+            !rendered.iter().any(|row| row.contains('#')),
+            "source marks must never survive into the rendered rows: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn deep_headings_indent_every_row_and_leave_the_stack_balanced() {
+        let rows = render(
+            "### a heading long enough to wrap across rows\n\nbody",
+            14,
+            &Theme::dark(),
+        );
+        let rendered = text(&rows);
+        let heading_rows = rendered
+            .iter()
+            .take_while(|row| !row.is_empty())
+            .collect::<Vec<_>>();
+        assert!(heading_rows.len() > 1, "{rendered:?}");
+        assert!(
+            heading_rows.iter().all(|row| row.starts_with("  ")),
+            "{rendered:?}"
+        );
+        assert_eq!(
+            rendered.last().map(String::as_str),
+            Some("body"),
+            "the heading indent must not leak into the block after it: {rendered:?}"
+        );
+        assert!(widths(&rows).iter().all(|width| *width <= 14));
+    }
+
+    #[test]
+    fn deep_headings_never_overflow_a_narrow_frame() {
+        let rows = render("### Deep heading text", 4, &Theme::dark());
+        assert!(widths(&rows).iter().all(|width| *width <= 4), "{rows:?}");
     }
 
     #[test]

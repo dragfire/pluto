@@ -230,15 +230,27 @@ pub(crate) const FIXTURES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixt
 pub const ALL_FIXTURES: &[&str] = &[
     "complex.jsonl",
     "batch-reads.jsonl",
-    "cancel-and-recover.jsonl",
+    // `debug-and-fix` carries the long tool-driven session and `review-session`
+    // carries cancellation mid-dump; a third multi-turn research fixture and a
+    // standalone cancel fixture only replayed what these two already cover.
     "debug-and-fix.jsonl",
-    "multi-turn-research.jsonl",
     "review-session.jsonl",
     "markdown-rendering.jsonl",
     "syntax-highlighting.jsonl",
     "palette-showcase.jsonl",
     "long-headlines.jsonl",
     "stress-mix.jsonl",
+];
+
+/// Fixtures deliberately kept out of [`ALL_FIXTURES`], with the reason. The
+/// combined timeline requires every fixture but the last to end in `Quit`, so
+/// a fixture written *without* one cannot join it — but it still has to parse,
+/// which `every_fixture_file_is_accounted_for` enforces against this list.
+#[cfg(test)]
+const UNREGISTERED_FIXTURES: &[&str] = &[
+    // Ends without `Quit` on purpose: the tmux reflow tests need the alt
+    // screen to stay up after the last event so the capture can resize it.
+    "resize-reflow.jsonl",
 ];
 
 /// Load every bundled fixture and splice them into a single playable
@@ -676,9 +688,12 @@ pub fn spawn<H: HistoryStore + 'static>(
 #[cfg(test)]
 mod tests {
     use super::{
-        ALL_FIXTURES, FIXTURES_DIR, FixtureAction, MockMode, MockScript, events_for,
-        load_all_fixtures, load_fixture, parse_fixture, parse_mode, segments,
+        ALL_FIXTURES, FIXTURES_DIR, FixtureAction, MockMode, MockScript, UNREGISTERED_FIXTURES,
+        events_for, load_all_fixtures, load_fixture, parse_fixture, parse_mode, segments,
     };
+    use crate::theme::Theme;
+    use crate::ui::markdown;
+    use crate::ui::render::Span;
     use crate::ui::toolview::call_target;
     use std::path::Path;
     use pluto_engine::agent::AgentEvent;
@@ -777,6 +792,91 @@ mod tests {
             targets.contains(&false),
             "fixture lost its un-elided contrast row: {targets:?}"
         );
+    }
+
+    /// `markdown-rendering.jsonl` is the only fixture that walks the heading
+    /// ladder, and headings are the one block whose rank lives entirely in
+    /// style and indent — nothing in the text says which level a row was. A
+    /// fixture that quietly lost a level, or that regained a literal `#`,
+    /// would still parse and still look plausible in playback, so the coverage
+    /// is asserted here instead.
+    #[test]
+    fn the_markdown_fixture_walks_every_heading_level() {
+        let path = Path::new(FIXTURES_DIR).join("markdown-rendering.jsonl");
+        let fixture = load_fixture(&path).unwrap();
+        // Chunks accumulate per turn, exactly as the live region assembles
+        // them; concatenating across a turn boundary would glue one answer's
+        // last line onto the next answer's first heading.
+        let mut turns: Vec<String> = vec![String::new()];
+        for line in &fixture {
+            match &line.action {
+                FixtureAction::TextChunk { text } => {
+                    if let Some(turn) = turns.last_mut() {
+                        turn.push_str(text);
+                    }
+                }
+                FixtureAction::TurnComplete => turns.push(String::new()),
+                _ => {}
+            }
+        }
+        turns.retain(|turn| !turn.trim().is_empty());
+
+        for level in 1..=6 {
+            let mark = format!("{} ", "#".repeat(level));
+            assert!(
+                turns
+                    .iter()
+                    .any(|turn| turn.lines().any(|line| line.starts_with(&mark))),
+                "fixture no longer covers H{level}"
+            );
+        }
+
+        let rows: Vec<_> = turns
+            .iter()
+            .flat_map(|turn| markdown::render(turn, 60, &Theme::dark()))
+            .collect();
+        for row in &rows {
+            let text: String = row.iter().map(Span::text).collect();
+            assert!(
+                !text.contains('#'),
+                "heading marks must not survive rendering: {text:?}"
+            );
+        }
+        assert!(
+            rows.iter().any(|row| {
+                let text: String = row.iter().map(Span::text).collect();
+                text.starts_with("  ") && text.trim() == "Compositor-Style Rendering"
+            }),
+            "fixture lost the indented H3 the renderer change was written for"
+        );
+    }
+
+    /// Nothing globs the fixtures directory, so a file added there is dead
+    /// weight until someone appends it to `ALL_FIXTURES` — and `resize-reflow`
+    /// showed the other half of that: an unregistered fixture was never even
+    /// parse-checked. Every file must be in one list or the other.
+    #[test]
+    fn every_fixture_file_is_accounted_for() {
+        for entry in std::fs::read_dir(FIXTURES_DIR).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                ALL_FIXTURES.contains(&name.as_str())
+                    || UNREGISTERED_FIXTURES.contains(&name.as_str()),
+                "{name} is in fixtures/ but no list references it"
+            );
+            load_fixture(&path).unwrap_or_else(|error| panic!("{name} failed: {error}"));
+        }
+
+        for name in UNREGISTERED_FIXTURES {
+            assert!(
+                Path::new(FIXTURES_DIR).join(name).exists(),
+                "{name} is excluded from the timeline but no longer exists"
+            );
+        }
     }
 
     #[test]
