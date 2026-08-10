@@ -1,0 +1,20 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+◉ >_ ◉  PLUTO
+model    
+session  session-id
+────────────────────
+Tip: tip
+
+• Agent switch to 
+plan queued; 
+applies when this 
+turn ends
+╭──────────────────╮
+│ ›                │
+╰──────────────────╯
+[build →plan] 
+transcript  ctx 
+0/200k  in 0  out 0

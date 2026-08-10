@@ -227,12 +227,14 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         tools,
         ExecutionContext::with_policy(workspace, policy),
         spec.clone(),
-        // Headless never switches models; the resolver just answers with the
-        // single spec this client was launched with, keeping the call compiling.
+        // Headless never switches agents or models mid-run; the resolver just
+        // answers with the single spec this client was launched with, keeping
+        // the call compiling.
         {
             let spec = spec;
-            Arc::new(move |_id: &str| Ok(Arc::clone(&spec) as Arc<dyn Agent>))
-                as pluto_engine::agent::ModelSwitchResolver
+            Arc::new(move |_selection: &pluto_engine::agent::AgentSelection| {
+                Ok(Arc::clone(&spec) as Arc<dyn Agent>)
+            }) as pluto_engine::agent::SpecResolver
         },
     );
     let runner = Arc::clone(&runtime_session.runner);
@@ -327,8 +329,13 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         shutdown_actor(&runner, &mut loop_handle).await;
                         return Ok(130);
                     }
+                    // Headless is launched with one agent on one model and
+                    // never switches, so these cannot occur here.
                     AgentEvent::ModelSwitchAccepted { .. }
-                    | AgentEvent::ModelSwitchRejected { .. } => {}
+                    | AgentEvent::ModelSwitchRejected { .. }
+                    | AgentEvent::AgentSwitchAccepted { .. }
+                    | AgentEvent::AgentSwitchQueued { .. }
+                    | AgentEvent::AgentSwitchRejected { .. } => {}
                     // An empty reply is still a completed turn in headless
                     // terms (nothing to write), but it must not vanish without
                     // a trace — surface the reason on stderr, then finish.

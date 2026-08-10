@@ -13,6 +13,7 @@ use std::sync::Arc;
 use pluto_engine::config::ModelDescriptor;
 
 use crate::theme::ThemeCatalog;
+use crate::ui::agent_picker::AgentChoice;
 
 pub const QUIT_COMMAND: &str = "pluto.ui.quit";
 pub const CLEAR_COMMAND: &str = "pluto.ui.clear";
@@ -20,6 +21,7 @@ pub const EXPAND_COMMAND: &str = "pluto.ui.expand";
 pub const LAYOUT_COMMAND: &str = "pluto.ui.layout";
 pub const THEME_SELECT_COMMAND: &str = "pluto.theme.select";
 pub const MODEL_SELECT_COMMAND: &str = "pluto.model.select";
+pub const AGENT_SELECT_COMMAND: &str = "pluto.agent.select";
 pub const STATUSLINE_COMMAND: &str = "pluto.ui.statusline";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -611,6 +613,7 @@ impl CommandRegistry {
 pub fn builtin_registry(
     catalog: &ThemeCatalog,
     models: &BTreeMap<String, ModelDescriptor>,
+    agents: &[AgentChoice],
 ) -> Result<CommandRegistry, RegistryError> {
     // `entries()` is slug-ordered, so light and dark palettes interleave in the
     // picker. Partition by variant instead of adding section headers the flat
@@ -647,6 +650,21 @@ pub fn builtin_registry(
         .keys()
         .map(EnumValue::model_id)
         .collect::<Result<Vec<_>, _>>()?;
+    // Description as the display text, so `/agent ` reads as a menu rather than
+    // a list of bare names.
+    let agent_values = agents
+        .iter()
+        .map(|agent| {
+            EnumValue::new(
+                agent.name.as_str(),
+                agent
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| agent.name.clone()),
+                Vec::<&str>::new(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let enum_values = |values: &[(&str, &str)]| {
         values
             .iter()
@@ -678,6 +696,14 @@ pub fn builtin_registry(
             ["model"],
             "choose a model",
             ArgumentSchema::Enum(EnumSchema::new(model_values)?),
+        )?);
+    }
+    if !agent_values.is_empty() {
+        builder.register_command(command(
+            AGENT_SELECT_COMMAND,
+            ["agent"],
+            "choose an agent",
+            ArgumentSchema::Enum(EnumSchema::new(agent_values)?),
         )?);
     }
     builder
@@ -856,7 +882,11 @@ pub fn test_registry() -> Arc<CommandRegistry> {
                     .parent()
                     .expect("workspace root"),
             ),
+            // Models stay empty because an install with no `[models]` is a
+            // real state. Agents do not: the two built-ins always exist, so a
+            // fixture without them would test a palette production never has.
             &BTreeMap::new(),
+            &crate::ui::bench::bench_agents(),
         )
         .expect("test registry"),
     )
@@ -1002,7 +1032,7 @@ mod tests {
     #[test]
     fn builtins_are_catalog_backed_and_deterministic() {
         let registry = test_registry();
-        assert_eq!(registry.commands().len(), 6);
+        assert_eq!(registry.commands().len(), 7);
         assert_eq!(registry.commands()[0].path().display(), "/theme");
         let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
         let ArgumentSchema::Enum(values) = theme.schema() else {
@@ -1073,7 +1103,7 @@ mod tests {
                 .parent()
                 .expect("workspace root"),
         );
-        let registry = builtin_registry(&catalog, &models).unwrap();
+        let registry = builtin_registry(&catalog, &models, &[]).unwrap();
 
         // Models appear in catalog order (already `provider/model`-sorted), so
         // same-provider ids are adjacent instead of interleaved.

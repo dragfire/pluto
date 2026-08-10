@@ -86,7 +86,7 @@ pub fn assemble(
     tools: ToolRegistry,
     execution_context: ExecutionContext,
     agent: Arc<dyn Agent>,
-    model_switch: pluto_engine::agent::ModelSwitchResolver,
+    spec_resolver: pluto_engine::agent::SpecResolver,
 ) -> RuntimeSession {
     let (event_tx, event_rx) = mpsc::channel(1_024);
     let (input_tx, input_rx) = mpsc::channel(256);
@@ -100,7 +100,7 @@ pub fn assemble(
             input_tx,
             agent,
         )
-        .with_model_switching(model_switch),
+        .with_spec_resolver(spec_resolver),
     );
 
     RuntimeSession {

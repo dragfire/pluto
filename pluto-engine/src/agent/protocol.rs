@@ -1,0 +1,265 @@
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+
+use super::AgentError;
+use crate::config::ReasoningEffort;
+use crate::providers::{StopReason, ToolCall, ToolCallId};
+use crate::tools::ApprovalReason;
+
+// ---------------------------------------------------------------------------
+// Persistent FSM state
+// ---------------------------------------------------------------------------
+
+/// The persistent state of the agent FSM.
+///
+/// The LLM-busy period is a single state, `AwaitingLlm`, with a `phase`
+/// field marking what the stream is producing (D8, amended — the former
+/// `Thinking`/`Streaming`/`Reasoning` triad shared five of six transition
+/// arms, so it is one state with a phase marker, not three states):
+/// - `Connecting` — request sent, no tokens yet (spinner only)
+/// - `Streaming` — assistant tokens arriving
+/// - `Reasoning` — reasoning tokens arriving
+///
+/// The state carries **no accumulated text**. The text lives in
+/// `spawn_llm_task`'s local `String` accumulator and is saved to the DB as
+/// a message on completion/cancel (D10). `phase` exists for control flow
+/// and logging only; phase changes are not persisted (D2 persists on
+/// variant change) and are not recovery-critical.
+///
+/// Stored in the `agent_states` table as serde JSON. Persisted only when the
+/// state **variant** changes (D2) so a crash mid-turn leaves a recoverable
+/// record rather than a stuck `AwaitingLlm` row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AgentState {
+    /// No turn in progress. The agent is waiting for an `AgentInput::Prompt`
+    /// to begin a new turn.
+    Idle,
+    /// An LLM stream is in flight. A background `spawn_llm_task` is running.
+    AwaitingLlm { phase: LlmPhase },
+    /// Tool calls are paused before dispatch because at least one call needs
+    /// approval. The complete batch and each call's reason are retained so an
+    /// approval cannot be applied to different arguments than the user
+    /// reviewed.
+    AwaitingApproval {
+        request_id: ToolCallId,
+        calls: Vec<ToolCall>,
+        approval_reasons: HashMap<ToolCallId, ApprovalReason>,
+    },
+    /// One or more tool calls are running concurrently. `pending` is the set
+    /// of tool-call IDs that have not yet reported back via `ToolCompleted` or
+    /// `ToolFailed`. The `run_loop` mirrors this set with a `HashMap<String,
+    /// JoinHandle>` for hard-abort on `CancelRequested`.
+    ExecutingTools { pending: HashSet<ToolCallId> },
+    /// A recoverable failure (network error, max-turns overflow, unknown
+    /// provider). Recovery: `Faulted + Prompt -> AwaitingLlm` (D5). A late
+    /// `LlmFailed` arriving here is dropped — the first error is the root
+    /// cause and is kept.
+    Faulted(String),
+}
+
+/// Phase marker within `AgentState::AwaitingLlm` — what the in-flight LLM
+/// stream is currently producing. This is **data, not a state**:
+/// `StreamingStarted`/`ReasoningStarted` update this field on every
+/// reason↔assistant switch; they do not move the FSM to a new variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LlmPhase {
+    /// Request sent, no tokens yet (spinner only).
+    Connecting,
+    /// Assistant tokens are arriving.
+    Streaming,
+    /// Reasoning tokens are arriving.
+    Reasoning,
+}
+
+// ---------------------------------------------------------------------------
+// FSM inputs (drive channel)
+// ---------------------------------------------------------------------------
+
+/// Inputs that drive the FSM forward, consumed by `AgentRunner::run_loop` on
+/// the `input_rx` channel.
+///
+/// Split into external and internal variants (D9, marked in the body below):
+/// a frontend reaches only the external ones through `AgentRunner`, since the
+/// internal ones are reports from background tasks and a frontend that could
+/// forge them could drive the FSM into a state no real turn produces.
+///
+/// `TextChunk`/`ReasoningChunk` are deliberately absent — they are `AgentEvent`s
+/// on the rendering channel, not control flow (D10).
+#[derive(Debug)]
+pub enum AgentInput {
+    // ── External (frontend → engine via AgentRunner::prompt() / AgentRunner::cancel()) ──
+    /// A prompt from any source (CLI, CI, web, test). In `Idle` this begins a
+    /// turn; in `Faulted` this recovers; in other states it is dropped+logged.
+    Prompt(String),
+    /// The frontend requested to cancel the current operation.
+    CancelRequested,
+    /// The owning runtime is shutting down. Unlike cancellation, shutdown
+    /// terminates the actor after its in-flight work has been cancelled and
+    /// joined, so a frontend can supervise the actor to a defined end.
+    ShutdownRequested,
+    ApprovalResolved {
+        request_id: ToolCallId,
+        decision: ApprovalDecision,
+    },
+    /// The frontend asked to switch the active agent.
+    ///
+    /// State-neutral: `run_loop` intercepts it before the FSM runs, so it never
+    /// produces a transition. It travels on the input channel anyway because
+    /// only the loop knows whether a turn is in flight and can therefore decide
+    /// between applying it now and deferring it to the next `Idle`.
+    AgentSwitchRequested { agent: String },
+
+    // ── Internal (background tasks → run_loop via private input_tx) ──
+    /// Assistant tokens started arriving. Updates `AwaitingLlm.phase` to
+    /// `LlmPhase::Streaming`. Sent by `spawn_llm_task` on the first assistant
+    /// token AND on every reason→assistant switch; the token chunks
+    /// themselves are `AgentEvent`s only (D10).
+    StreamingStarted,
+    /// Reasoning tokens started arriving. Updates `AwaitingLlm.phase` to
+    /// `LlmPhase::Reasoning`. Sent by `spawn_llm_task` on the first reasoning
+    /// token AND on every assistant→reason switch.
+    ReasoningStarted,
+    /// LLM stream finished successfully. `calls` is the set of tool calls the
+    /// model requested (possibly empty, which ends the turn). `spawn_llm_task`
+    /// saves accumulated text before sending this.
+    LlmCompleted {
+        calls: Vec<ToolCall>,
+        /// How the stream ended: `Some(reason)` from a `Done` event, `None`
+        /// when the provider closed the stream without one — the connection
+        /// just went away. The two cannot be collapsed: an empty turn that
+        /// ended with a clean `EndTurn` is "no reply", while one whose stream
+        /// silently stopped is a failure, and both would otherwise read
+        /// identically as an empty live region.
+        stop_reason: Option<StopReason>,
+        /// Whether the turn produced any assistant text. Empty turns must not
+        /// pass as normal completions — a model that streams only reasoning
+        /// and stops leaves the UI looking hung — so `run_loop` uses this (not
+        /// whether a message was saved, which `save_assistant_turn` omits for
+        /// empty turns) to decide whether to call one out.
+        produced_text: bool,
+    },
+    /// LLM stream aborted with an unrecoverable error (network, parse, etc.).
+    LlmFailed(AgentError),
+    /// LLM stream was cancelled via `CancellationToken`. No payload — the
+    /// task saves accumulated partial text to history before sending this (D4).
+    LlmCancelled,
+    /// A background tool task finished successfully.
+    ToolCompleted { id: ToolCallId, result: String },
+    /// A background tool task failed.
+    ToolFailed { id: ToolCallId, error: String },
+}
+
+// ---------------------------------------------------------------------------
+// FSM outputs (UI event channel) — unchanged
+// ---------------------------------------------------------------------------
+
+/// Whether a tool call finished successfully or with an error, surfaced to the
+/// UI so tool summaries can be color-coded (ok/err).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStatus {
+    Ok,
+    Err,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    AllowOnce,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalCall {
+    pub id: String,
+    pub name: String,
+    pub args: String,
+    pub reason: ApprovalReason,
+}
+
+/// One call of a dispatched batch, as announced by [`AgentEvent::ToolBatch`].
+/// Name and id only: the arguments arrive with the call's own `ToolStarted`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolBatchCall {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentEvent {
+    TextChunk(String),
+    ReasoningChunk(String),
+    ApprovalRequested {
+        request_id: String,
+        calls: Vec<ApprovalCall>,
+    },
+    /// The full roster of a batch, emitted once before any of its calls start.
+    ///
+    /// `ToolStarted` is emitted from inside each spawned task, so a fast call
+    /// can resolve before a later sibling has even been polled — the set of
+    /// in-flight calls therefore empties transiently mid-batch, and a consumer
+    /// cannot infer the batch boundary by watching it. This roster is emitted
+    /// from `run_loop` itself, single-producer and strictly ahead of every
+    /// `ToolStarted`, so a consumer can tell when a batch is complete by
+    /// counting results against it.
+    ToolBatch {
+        calls: Vec<ToolBatchCall>,
+    },
+    ToolStarted {
+        id: String,
+        name: String,
+        args: String,
+    },
+    ToolResult {
+        id: String,
+        name: String,
+        output: String,
+        status: ToolStatus,
+    },
+    StreamUsage {
+        input_tokens: u32,
+        output_tokens: u32,
+    },
+    TurnComplete,
+    TurnCancelled,
+    /// The engine accepted a requested live model switch. Persistence policy is
+    /// deliberately absent; frontends decide whether the validated selection
+    /// should be written to their preferences.
+    ModelSwitchAccepted {
+        id: String,
+        reasoning_effort: Option<ReasoningEffort>,
+    },
+    /// The engine rejected a requested live model switch. The UI leaves its
+    /// current model unchanged and surfaces the reason as a notice.
+    ModelSwitchRejected {
+        id: String,
+        reason: String,
+    },
+    /// The engine switched the active agent. Emitted both for a switch applied
+    /// immediately and for a queued one that has now landed, so a frontend has
+    /// exactly one signal that the agent actually changed.
+    AgentSwitchAccepted {
+        agent: String,
+    },
+    /// The switch is valid but a turn is in flight, so it will be applied when
+    /// the turn ends.
+    ///
+    /// A distinct variant rather than silence: the user pressed a key and the
+    /// agent visibly did not change, and without this the only honest reading of
+    /// that is "the keystroke was dropped".
+    AgentSwitchQueued {
+        agent: String,
+    },
+    /// The engine rejected a requested agent switch (unknown agent, unknown
+    /// provider, switching disabled). The active agent is unchanged.
+    AgentSwitchRejected {
+        agent: String,
+        reason: String,
+    },
+    Error(String),
+    /// A turn completed but produced no reply: the model hit its token limit
+    /// before emitting text (`StopReason::MaxTokens`) or simply ended without
+    /// text (`StopReason::EndTurn`). Muted, not an error — the stream done,
+    /// there is just nothing to show, and an empty live region would otherwise
+    /// be indistinguishable from a hung UI.
+    Notice(String),
+}

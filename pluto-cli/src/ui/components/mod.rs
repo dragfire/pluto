@@ -13,6 +13,7 @@
 //! pair a behavior with a view. The two behaviors are dispatched explicitly by
 //! `UiState`; this module deliberately has no registry or dynamic dispatch.
 
+pub mod agent_picker;
 pub mod approval;
 pub mod input;
 pub mod model_picker;

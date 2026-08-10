@@ -3,9 +3,9 @@
 use std::fmt;
 
 use super::{
-    CLEAR_COMMAND, CommandId, CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem,
-    EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_SELECT_COMMAND, ParsedArgument, QUIT_COMMAND,
-    THEME_SELECT_COMMAND,
+    AGENT_SELECT_COMMAND, CLEAR_COMMAND, CommandId, CommandInvocation, CommandOrigin,
+    CommandRegistry, CompletionItem, EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_SELECT_COMMAND,
+    ParsedArgument, QUIT_COMMAND, THEME_SELECT_COMMAND,
 };
 use crate::ui::contract::UiEffect;
 use crate::ui::model::{Screen, UiLayout};
@@ -82,6 +82,7 @@ enum BuiltInCommand {
     Expand,
     Quit,
     Model,
+    Agent,
     Clear,
 }
 
@@ -91,6 +92,7 @@ enum DispatchPlan {
     Expand(Option<usize>),
     Quit,
     Model(String),
+    Agent(String),
     Clear,
 }
 
@@ -121,6 +123,7 @@ pub(crate) fn dispatch(
         EXPAND_COMMAND => BuiltInCommand::Expand,
         QUIT_COMMAND => BuiltInCommand::Quit,
         MODEL_SELECT_COMMAND => BuiltInCommand::Model,
+        AGENT_SELECT_COMMAND => BuiltInCommand::Agent,
         CLEAR_COMMAND => BuiltInCommand::Clear,
         _ => return Err(DispatchError::UnknownCommand(invocation.command().clone())),
     };
@@ -173,6 +176,14 @@ pub(crate) fn dispatch(
             };
             DispatchPlan::Model(id.to_string())
         }
+        BuiltInCommand::Agent => {
+            let [ParsedArgument::Enum(name)] = invocation.arguments() else {
+                return Err(DispatchError::InvalidInvocation(
+                    "agent requires one value".into(),
+                ));
+            };
+            DispatchPlan::Agent(name.to_string())
+        }
         BuiltInCommand::Clear => {
             if !invocation.arguments().is_empty() {
                 return Err(DispatchError::InvalidInvocation(
@@ -218,6 +229,15 @@ pub(crate) fn dispatch(
                 .into_iter()
                 .collect()
         }
+        DispatchPlan::Agent(name) => {
+            screen.clear_input_and_dismiss();
+            // Same rule as the model switch: the engine acknowledges before the
+            // screen moves. It may answer "queued" rather than "accepted".
+            screen
+                .request_agent_switch(name, true)
+                .into_iter()
+                .collect()
+        }
         DispatchPlan::Clear => {
             screen.clear_input_and_dismiss();
             // The reducer drops the transcript but keeps the session header;
@@ -236,12 +256,54 @@ mod tests {
     use super::{DispatchError, dispatch};
     use crate::theme::ThemeCatalog;
     use crate::ui::command::{
-        ArgumentSchema, CLEAR_COMMAND, CommandDescriptor, CommandId, CommandInvocation,
-        CommandOrigin, CommandPath, CommandRegistryBuilder, MODEL_SELECT_COMMAND, ParsedArgument,
-        PluginId, builtin_registry, test_registry,
+        AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, CommandDescriptor, CommandId,
+        CommandInvocation, CommandOrigin, CommandPath, CommandRegistryBuilder,
+        MODEL_SELECT_COMMAND, ParsedArgument, PluginId, builtin_registry, test_registry,
     };
     use crate::ui::contract::UiEffect;
     use crate::ui::model::{CementedItem, LiveContent, Screen};
+
+    /// `/agent <name>` must behave exactly like `/model`: ask the engine, and
+    /// leave the screen showing the old agent until the answer comes back.
+    #[test]
+    fn dispatch_agent_requests_switch_without_mutating_screen() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+
+        let effects = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(
+                CommandId::new(AGENT_SELECT_COMMAND).unwrap(),
+                vec![ParsedArgument::Enum(Arc::from("plan"))],
+            ),
+        )
+        .expect("agent dispatch");
+
+        assert_eq!(
+            effects,
+            vec![UiEffect::RequestAgentSwitch {
+                name: "plan".to_string(),
+                persist: true
+            }]
+        );
+        assert_eq!(screen.agent, "build");
+    }
+
+    #[test]
+    fn dispatch_agent_without_a_value_is_an_invalid_invocation() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+
+        let error = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(CommandId::new(AGENT_SELECT_COMMAND).unwrap(), Vec::new()),
+        )
+        .expect_err("agent requires a value");
+
+        assert!(matches!(error, DispatchError::InvalidInvocation(_)));
+    }
 
     #[test]
     fn dispatch_model_requests_switch_without_mutating_screen() {
@@ -264,7 +326,7 @@ mod tests {
                 reasoning_key: None,
             },
         );
-        let registry = Arc::new(builtin_registry(&catalog, &models).unwrap());
+        let registry = Arc::new(builtin_registry(&catalog, &models, &[]).unwrap());
         let mut screen = Screen::new();
         let effects = dispatch(
             &registry,
@@ -331,7 +393,7 @@ mod tests {
     fn empty_catalog_keeps_startup_registry_valid_without_theme_command() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("missing-theme-root");
         let catalog = ThemeCatalog::load(root);
-        let registry = builtin_registry(&catalog, &std::collections::BTreeMap::new()).unwrap();
+        let registry = builtin_registry(&catalog, &std::collections::BTreeMap::new(), &[]).unwrap();
         assert!(
             registry
                 .command_by_str(super::THEME_SELECT_COMMAND)

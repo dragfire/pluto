@@ -112,6 +112,13 @@ pub enum UiEffect {
         reasoning_effort: Option<pluto_engine::config::ReasoningEffort>,
         persist: bool,
     },
+    /// Request a live agent switch. Like the model switch, the reducer commits
+    /// nothing until the engine acknowledges — and the engine may answer
+    /// "queued" rather than "accepted" when a turn is in flight.
+    RequestAgentSwitch {
+        name: String,
+        persist: bool,
+    },
     /// `/clear`: the reducer has already dropped the visible transcript from
     /// the model, keeping only the durable session header (the session's id,
     /// model, and tip stay anchored). The executor re-renders the whole screen

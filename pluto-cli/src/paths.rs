@@ -19,6 +19,22 @@ pub fn db_path() -> Result<PathBuf> {
     Ok(pluto_home()?.join("pluto.db"))
 }
 
+/// Directory holding user-authored agent definitions, `~/.pluto/agents`.
+/// One `*.md` file per agent; see `docs/AGENTS_AUTHORING.md`.
+pub fn agents_dir() -> Result<PathBuf> {
+    Ok(pluto_home()?.join("agents"))
+}
+
+/// Path to the CLI's machine-written state, `~/.pluto/state.toml`.
+///
+/// Deliberately not `config.toml`: this file is rewritten on every model or
+/// agent switch, and the preference writer is not format-preserving, so folding
+/// churn like this into the hand-authored config would erase its comments and
+/// key order a few switches into a session.
+pub fn state_path() -> Result<PathBuf> {
+    Ok(pluto_home()?.join("state.toml"))
+}
+
 /// One-time upgrade from the old workspace-local layout: if the global config
 /// is absent but a legacy `pluto.toml` sits in the working directory, copy it
 /// into `~/.pluto/config.toml` so an upgrade doesn't silently drop the model

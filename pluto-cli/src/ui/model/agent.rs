@@ -122,7 +122,11 @@ impl Screen {
             // `UiState` consumes model-switch acknowledgements so the screen
             // can commit only after engine acceptance. Keep this lower-level
             // event mapper exhaustive for callers that feed it directly.
-            AgentEvent::ModelSwitchAccepted { .. } | AgentEvent::ModelSwitchRejected { .. } => {}
+            AgentEvent::ModelSwitchAccepted { .. }
+            | AgentEvent::ModelSwitchRejected { .. }
+            | AgentEvent::AgentSwitchAccepted { .. }
+            | AgentEvent::AgentSwitchQueued { .. }
+            | AgentEvent::AgentSwitchRejected { .. } => {}
             AgentEvent::Error(message) => self.on_error(message),
             AgentEvent::Notice(message) => self.on_notice(message),
         }

@@ -21,12 +21,27 @@ use crate::ui::view;
 /// Benchmarks may be launched from any working directory, so their fixture
 /// registry must resolve themes relative to the package rather than the
 /// caller's current directory.
+/// Representative agents for the fixture registry.
+///
+/// Not empty: `/agent` carries an enum schema sized by the catalog, and a
+/// benchmark that measured a zero-entry schema would report a palette cheaper
+/// than any real install's.
+pub fn bench_agents() -> Vec<crate::ui::agent_picker::AgentChoice> {
+    use crate::ui::agent_picker::AgentChoice;
+    vec![
+        AgentChoice::new("build", Some("Full-access coding agent".into()), "built-in"),
+        AgentChoice::new("plan", Some("Read-only planning agent".into()), "built-in"),
+        AgentChoice::new("reviewer", Some("Reviews a diff".into()), "file"),
+    ]
+}
+
 pub fn benchmark_registry() -> Arc<CommandRegistry> {
     let package_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     Arc::new(
         builtin_registry(
             &ThemeCatalog::load(package_root.parent().unwrap_or(package_root)),
             &std::collections::BTreeMap::new(),
+            &bench_agents(),
         )
         .expect("bundled benchmark registry"),
     )
@@ -70,6 +85,10 @@ pub enum Workload {
     /// Repeated navigation and repainting of the focused approval palette.
     /// The composer is intentionally absent for this workload, matching the
     /// production approval state rather than a normal palette-open screen.
+    /// The `/agent` overlay open over a transcript, with a filter typed into
+    /// it. Same inline live-region shape as `ModelPicker`, over the simpler
+    /// agent state.
+    AgentPicker,
     Approval,
     /// A `list_directory` result: the summary-carrying path, where every frame
     /// scans the output for the `--- summary ---` separator to find where the
@@ -281,6 +300,11 @@ impl RenderCase {
                 screen.set_model("provider/model-00".into());
                 screen.set_model_catalog(&models);
                 screen.open_model_picker();
+            }
+            Workload::AgentPicker => {
+                screen.set_agent_catalog(bench_agents());
+                screen.open_agent_picker();
+                screen.handle_overlay_key(crate::ui::contract::Key::Char('r'));
             }
             Workload::Approval => {
                 screen.on_event(AgentEvent::ApprovalRequested {
@@ -808,6 +832,59 @@ mod tests {
             Arc::clone(&registry),
         ));
         assert!(rows > 0);
+    }
+
+    #[test]
+    fn agent_picker_workload_exercises_inline_live_redraws() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::AgentPicker,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        ));
+        assert!(rows > 0);
+    }
+
+    /// Shift+Tab is evaluated on every keystroke dispatch, which makes it a new
+    /// recurring hot path. Driven through the production reducer so the
+    /// workload measures `reduce_key` -> `cycle_agent` -> effect vector, not a
+    /// direct call to the model.
+    #[test]
+    fn agent_cycling_runs_through_the_production_reducer() {
+        let registry = benchmark_registry();
+        use crate::ui::contract::Reducer;
+        let mut state = crate::ui::state::UiState::new(registry);
+        state.set_agent_catalog(super::bench_agents());
+
+        let mut requested = 0usize;
+        for _ in 0..16 {
+            let effects = state.reduce(crate::ui::contract::UiEvent::Key(
+                crate::ui::contract::Key::BackTab,
+            ));
+            requested += effects
+                .iter()
+                .filter(|effect| {
+                    matches!(
+                        effect,
+                        crate::ui::contract::UiEffect::RequestAgentSwitch { .. }
+                    )
+                })
+                .count();
+            // The engine's acknowledgement is what releases the next request;
+            // without it the workload would measure the refusal path only.
+            state.reduce(crate::ui::contract::UiEvent::Agent(
+                pluto_engine::agent::AgentEvent::AgentSwitchAccepted {
+                    agent: "plan".to_string(),
+                },
+            ));
+            state.reduce(crate::ui::contract::UiEvent::Agent(
+                pluto_engine::agent::AgentEvent::AgentSwitchAccepted {
+                    agent: "build".to_string(),
+                },
+            ));
+        }
+        assert_eq!(requested, 16);
     }
 
     #[test]

@@ -1,0 +1,18 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+────────────────────
+Select an agent (type to search)
+↑↓ navigate • Enter…
+
+› build            …
+  plan             …
+  reviewer         …
+────────────────────
+╭──────────────────╮
+│ ›                │
+╰──────────────────╯
+[build] transcript  
+ctx 0/200k  in 0  
+out 0

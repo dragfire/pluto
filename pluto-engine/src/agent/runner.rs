@@ -1,0 +1,1274 @@
+use std::collections::{HashMap, HashSet};
+use std::mem::discriminant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+
+use futures::StreamExt;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
+
+use super::fsm::transition;
+use super::protocol::{
+    AgentEvent, AgentInput, AgentState, ApprovalCall, ApprovalDecision, LlmPhase, ToolBatchCall,
+    ToolStatus,
+};
+use super::spec::{Agent, ToolFilter};
+use super::{AgentError, Result};
+use crate::config::ReasoningEffort;
+use crate::context::ContextAssembler;
+use crate::providers::{
+    LlmProviderRegistry, LlmRequestOptions, StopReason, StreamEvent, ToolCall, ToolCallId,
+};
+use crate::store::{HistoryStore, Message, Role};
+use crate::tools::{ExecutionContext, ToolRegistry};
+
+// ---------------------------------------------------------------------------
+// AgentRunner (the engine — infrastructure)
+// ---------------------------------------------------------------------------
+
+/// The live behavior identity: which agent definition, running on which model.
+///
+/// One type rather than two fields so the pair cannot drift. Resolving an agent
+/// needs the model (an agent that pinned no provider inherits the active one)
+/// and resolving a model needs the agent (the prompt and tool filter come from
+/// it), so a swap of either is a re-resolve of both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSelection {
+    pub agent: String,
+    pub model: String,
+}
+
+impl AgentSelection {
+    pub fn new(agent: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            agent: agent.into(),
+            model: model.into(),
+        }
+    }
+}
+
+/// Re-derives an `Arc<dyn Agent>` for a complete selection, enabling live agent
+/// and model switching. The CLI builds it from its agent catalog and model
+/// catalog; engine tests leave it unset to disable switching.
+pub type SpecResolver = Arc<dyn Fn(&AgentSelection) -> Result<Arc<dyn Agent>> + Send + Sync>;
+
+/// What the runner is currently running, held together under one lock so a
+/// reader can never observe an agent paired with the model it was not resolved
+/// against.
+struct Active {
+    selection: AgentSelection,
+    spec: Arc<dyn Agent>,
+}
+
+#[allow(dead_code)]
+pub struct AgentRunner<H: HistoryStore> {
+    history_store: Arc<H>,
+    llm_providers: LlmProviderRegistry,
+    tools: ToolRegistry,
+    execution_context: ExecutionContext,
+    event_tx: mpsc::Sender<AgentEvent>,
+    input_tx: mpsc::Sender<AgentInput>,
+    /// The behavior definition — which LLM, system prompt, tools, turn limit —
+    /// and the selection it was resolved from.
+    ///
+    /// Behind an `RwLock` so a frontend can hot-swap the agent or the model live
+    /// without disturbing the actor loop. `run_loop` reads it at LLM-call spawn
+    /// time and at every turn-limit check, so a swap lands on the next turn and
+    /// carries the new agent's `max_turns` with it.
+    active: RwLock<Active>,
+    /// Re-resolves an `Arc<dyn Agent>` for a selection, enabling `set_model` and
+    /// `set_agent`. `None` disables switching (unit tests; headless clients that
+    /// never swap). See `AgentRunner::with_spec_resolver`.
+    resolver: Option<SpecResolver>,
+    /// Per-request thinking level selected by the model picker. This is kept
+    /// outside the model identity so a session-only effort change does not
+    /// rebuild providers or alter persisted model selection.
+    reasoning_effort: RwLock<Option<ReasoningEffort>>,
+    /// Messages the last trim dropped, so the user is told once per boundary
+    /// move rather than once per turn. History is re-trimmed from scratch on
+    /// every call, so the same drop reports itself again and again; only a
+    /// growing count means more of the conversation just went away.
+    trim_reported: AtomicUsize,
+}
+
+impl<H: HistoryStore> AgentRunner<H> {
+    pub fn new(
+        history_store: Arc<H>,
+        llm_providers: LlmProviderRegistry,
+        tools: ToolRegistry,
+        execution_context: ExecutionContext,
+        event_tx: mpsc::Sender<AgentEvent>,
+        input_tx: mpsc::Sender<AgentInput>,
+        spec: Arc<dyn Agent>,
+    ) -> Self {
+        let selection = AgentSelection::new(spec.name(), spec.provider_id());
+        Self {
+            history_store,
+            llm_providers,
+            tools,
+            execution_context,
+            event_tx,
+            input_tx,
+            active: RwLock::new(Active { selection, spec }),
+            resolver: None,
+            reasoning_effort: RwLock::new(None),
+            trim_reported: AtomicUsize::new(0),
+        }
+    }
+
+    /// Enable live agent and model switching: give the runner a resolver that
+    /// rebuilds an `Arc<dyn Agent>` from an [`AgentSelection`].
+    ///
+    /// The CLI wires this from its agent catalog; engine unit tests and headless
+    /// clients that never swap leave it unset, which makes `set_model` and
+    /// `set_agent` fail with "switching disabled" rather than silently no-op.
+    pub fn with_spec_resolver(mut self, resolver: SpecResolver) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    /// Read the current agent spec. Cheap: clones the `Arc` under a read lock.
+    fn spec(&self) -> Arc<dyn Agent> {
+        self.active
+            .read()
+            .expect("agent spec lock poisoned")
+            .spec
+            .clone()
+    }
+
+    /// The live agent/model pair.
+    pub fn selection(&self) -> AgentSelection {
+        self.active
+            .read()
+            .expect("agent spec lock poisoned")
+            .selection
+            .clone()
+    }
+
+    /// Resolve a selection without applying it.
+    ///
+    /// Separate from [`apply`] so a caller can reject a bad target at the moment
+    /// the user asks, rather than at some later boundary where the error has no
+    /// obvious cause.
+    fn resolve(&self, selection: &AgentSelection) -> Result<Arc<dyn Agent>> {
+        let resolver = self.resolver.as_ref().ok_or(AgentError::Configuration(
+            "agent switching disabled".to_string(),
+        ))?;
+        let spec = resolver(selection)?;
+        if self.llm_providers.get(spec.provider_id()).is_none() {
+            return Err(AgentError::Configuration(format!(
+                "unknown provider for model '{}': {}",
+                selection.model,
+                spec.provider_id()
+            )));
+        }
+        Ok(spec)
+    }
+
+    /// Hot-swap the live selection, taking effect on the next LLM call.
+    ///
+    /// The single write path for the active spec: `set_model` and `set_agent`
+    /// both funnel here so validation, logging, and the paired update of
+    /// selection and spec cannot diverge between the two.
+    async fn apply(&self, selection: AgentSelection) -> Result<()> {
+        let spec = self.resolve(&selection)?;
+        tracing::info!(
+            agent = %selection.agent,
+            model = %selection.model,
+            "switched active selection"
+        );
+        *self.active.write().expect("agent spec lock poisoned") = Active { selection, spec };
+        Ok(())
+    }
+
+    /// Hot-swap the live model, keeping the current agent.
+    pub async fn set_model(&self, id: &str) -> Result<()> {
+        let mut selection = self.selection();
+        selection.model = id.to_string();
+        self.apply(selection).await
+    }
+
+    /// Hot-swap the live agent, keeping the current model.
+    ///
+    /// Direct application, so it is only correct between turns. Frontends
+    /// driving a live `run_loop` should use [`request_agent_switch`], which
+    /// defers to the turn boundary; this is the path for the mock drivers and
+    /// headless clients that own their own loop.
+    pub async fn set_agent(&self, name: &str) -> Result<()> {
+        let mut selection = self.selection();
+        selection.agent = name.to_string();
+        self.apply(selection).await
+    }
+
+    /// Change the reasoning level used for subsequent provider requests.
+    /// `None` disables optional thinking; models marked always-thinking should
+    /// be passed their configured default by the caller instead.
+    pub fn set_reasoning_effort(&self, effort: Option<ReasoningEffort>) {
+        *self
+            .reasoning_effort
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = effort;
+    }
+
+    fn request_options(&self) -> LlmRequestOptions {
+        LlmRequestOptions {
+            reasoning_effort: *self
+                .reasoning_effort
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        }
+    }
+
+    /// Validate and apply a requested model switch, then announce the result
+    /// through the agent event channel. A validation failure is an ordinary
+    /// rejection for frontends; only failure to announce the result is
+    /// returned to the caller.
+    pub async fn request_model_switch(&self, id: &str) -> Result<()> {
+        self.request_model_switch_with_options(id, None).await
+    }
+
+    pub async fn request_model_switch_with_options(
+        &self,
+        id: &str,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> Result<()> {
+        let result = self.set_model(id).await;
+        if result.is_ok() {
+            self.set_reasoning_effort(reasoning_effort);
+        }
+        let event = match result {
+            Ok(()) => AgentEvent::ModelSwitchAccepted {
+                id: id.to_string(),
+                reasoning_effort,
+            },
+            Err(error) => AgentEvent::ModelSwitchRejected {
+                id: id.to_string(),
+                reason: error.to_string(),
+            },
+        };
+        self.emit(event).await
+    }
+
+    /// Ask the actor loop to switch the active agent.
+    ///
+    /// Goes through the input channel rather than calling [`set_agent`] because
+    /// only `run_loop` knows whether a turn is in flight. A switch applied mid
+    /// turn would change the tool allowlist and system prompt underneath tool
+    /// calls the model issued under the old ones, so the loop defers it to the
+    /// next `Idle` and reports `AgentSwitchQueued` in the meantime.
+    ///
+    /// Clients without a live `run_loop` (the mock drivers, headless) must call
+    /// [`set_agent`] instead — nothing would ever drain the request here.
+    pub async fn request_agent_switch(&self, agent: &str) -> Result<()> {
+        self.input_tx
+            .send(AgentInput::AgentSwitchRequested {
+                agent: agent.to_string(),
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Clones the drive-channel sender so a background task can report back.
+    #[allow(dead_code)]
+    fn input_tx(&self) -> mpsc::Sender<AgentInput> {
+        self.input_tx.clone()
+    }
+
+    // -----------------------------------------------------------------------
+    // Public API for frontends (D9)
+    // -----------------------------------------------------------------------
+
+    /// Send a prompt from any source (CLI, CI, web, test). Sends
+    /// `AgentInput::Prompt(text)` on the internal channel. The engine doesn't
+    /// know about "users" — a prompt is a neutral input.
+    ///
+    /// Persistence is separate from submission: who records the prompt depends
+    /// on who accepts it. With a live actor loop, `run_loop` records a prompt
+    /// that actually begins a turn. A frontend that submits without a live loop
+    /// behind it (the mock drivers replace the loop) calls [`record_prompt`]
+    /// itself. A frontend must record each prompt exactly once.
+    pub async fn prompt(&self, text: String) -> Result<()> {
+        self.input_tx.send(AgentInput::Prompt(text)).await?;
+        Ok(())
+    }
+
+    /// Persist a user prompt in the session's history.
+    ///
+    /// The companion to [`prompt`] for callers that submitted without a live
+    /// actor loop (the mock drivers), or that need to replay a prompt into a
+    /// session without handing it to the FSM.
+    ///
+    /// This is the single *writer* of a user message, not a single policy for
+    /// when to write one — the two callers gate it differently, and the
+    /// difference is visible in a session's history. `run_loop` records only a
+    /// prompt the FSM actually accepts, so one arriving mid-turn is dropped
+    /// unrecorded. A loop-less frontend has no FSM to consult and records what
+    /// it submitted. A replayed fixture can therefore contain prompts a live
+    /// run would have discarded.
+    pub async fn record_prompt(&self, session_id: &str, text: &str) -> Result<()> {
+        self.history_store
+            .save_message(
+                session_id,
+                Message {
+                    role: Role::User,
+                    content: text.to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+            )
+            .await
+            .map_err(AgentError::from)
+    }
+
+    /// Request cancellation of the current operation. Sends
+    /// `AgentInput::CancelRequested` on the internal channel.
+    pub async fn cancel(&self) -> Result<()> {
+        self.input_tx.send(AgentInput::CancelRequested).await?;
+        Ok(())
+    }
+
+    /// Request cancellation of in-flight work and termination of the actor.
+    pub async fn shutdown(&self) -> Result<()> {
+        self.input_tx.send(AgentInput::ShutdownRequested).await?;
+        Ok(())
+    }
+
+    pub async fn resolve_approval(
+        &self,
+        request_id: impl Into<ToolCallId>,
+        decision: ApprovalDecision,
+    ) -> Result<()> {
+        self.input_tx
+            .send(AgentInput::ApprovalResolved {
+                request_id: request_id.into(),
+                decision,
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn emit(&self, event: AgentEvent) -> Result<()> {
+        tracing::debug!("emit: {:?}", event);
+        self.event_tx.send(event).await?;
+        Ok(())
+    }
+
+    /// Returns the persisted FSM state for diagnostics and orchestration.
+    pub async fn state(&self, session_id: &str) -> Result<AgentState> {
+        self.history_store
+            .get_state(session_id)
+            .await
+            .map_err(AgentError::from)
+    }
+
+    /// Returns the persisted conversation history for diagnostics and export.
+    pub async fn history(&self, session_id: &str) -> Result<Vec<Message>> {
+        self.history_store
+            .load_history(session_id)
+            .await
+            .map_err(AgentError::from)
+    }
+
+    fn validate_configuration(&self) -> Result<()> {
+        if self.spec().max_turns() == 0 {
+            return Err(AgentError::Configuration(format!(
+                "agent '{}' must allow at least one turn",
+                self.spec().name()
+            )));
+        }
+        if self.llm_providers.get(self.spec().provider_id()).is_none() {
+            return Err(AgentError::Configuration(format!(
+                "unknown provider: {}",
+                self.spec().provider_id()
+            )));
+        }
+        if let ToolFilter::Subset(names) = self.spec().allowed_tools() {
+            for name in names {
+                if self.tools.get(&name).is_none() {
+                    return Err(AgentError::Configuration(format!(
+                        "agent '{}' allows unregistered tool '{}'",
+                        self.spec().name(),
+                        name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_model_tool_calls(&self, calls: &[ToolCall]) -> Result<()> {
+        let mut ids = HashSet::with_capacity(calls.len());
+        for call in calls {
+            if call.id.as_str().is_empty() {
+                return Err(AgentError::Configuration(
+                    "provider returned a tool call with an empty id".to_string(),
+                ));
+            }
+            if !ids.insert(call.id.clone()) {
+                return Err(AgentError::Configuration(format!(
+                    "provider returned duplicate tool call id '{}'",
+                    call.id.as_str()
+                )));
+            }
+            if !self.spec().allowed_tools().is_allowed(&call.name) {
+                return Err(AgentError::Configuration(format!(
+                    "agent '{}' cannot use tool '{}'",
+                    self.spec().name(),
+                    call.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Pure state transition (free function — see below)
+    // -----------------------------------------------------------------------
+
+    // `transition` is a standalone function, not a method, because it is pure
+    // and does not depend on `H`. See the module-level `transition` fn.
+
+    // -----------------------------------------------------------------------
+    // Actor event loop
+    // -----------------------------------------------------------------------
+
+    /// The core actor event loop. Long-lived: spawned once at startup and
+    /// driven entirely by `input_rx`. Processes `AgentInput`s, computes pure
+    /// state transitions via `transition`, persists each transition (D2), and
+    /// spawns background `tokio::task`s for LLM streaming and tool execution.
+    ///
+    /// `allowed_tools` is enforced here rather than inside `spawn_tool_task`,
+    /// and the whole batch is rejected if any one call is disallowed: the agent
+    /// never enters `ExecutingTools` holding a call it may not run, so there is
+    /// no partially-permitted turn to reason about.
+    ///
+    /// Takes `self: Arc<Self>` so it can clone the `Arc` into each spawned
+    /// background task.
+    ///
+    /// OPEN ITEM (crash recovery): a bootstrapped `AwaitingLlm` or
+    /// `ExecutingTools` state has no live task behind it — the events that
+    /// would move it forward never arrive, and `Prompt` is dropped in those
+    /// states, so the session wedges. Masked today because the `agent_states`
+    /// table is wiped at startup (Phase 0). Needs a reconcile-on-boot
+    /// decision (e.g. coerce any active persisted state to `Faulted` or
+    /// `Idle`) before the table-wipe is ever relaxed.
+    #[tracing::instrument(skip(self, input_rx), fields(session_id = %session_id))]
+    pub async fn run_loop(
+        self: Arc<Self>,
+        session_id: &str,
+        mut input_rx: mpsc::Receiver<AgentInput>,
+    ) -> Result<()>
+    where
+        H: 'static,
+    {
+        tracing::info!(
+            "--- BOOTING THE AGENT ACTOR LOOP ({}) ---",
+            self.spec().name()
+        );
+        self.validate_configuration()?;
+
+        let mut turns = 0usize;
+        // The live FSM state, bootstrapped from the store.
+        let persisted_state = self.history_store.get_state(session_id).await?;
+        let mut state = match persisted_state {
+            AgentState::AwaitingLlm { .. }
+            | AgentState::AwaitingApproval { .. }
+            | AgentState::ExecutingTools { .. } => {
+                let recovered = AgentState::Faulted(
+                    "recovered interrupted operation from a previous process".to_string(),
+                );
+                self.history_store
+                    .update_state(session_id, recovered.clone())
+                    .await?;
+                self.emit(AgentEvent::Error(
+                    "recovered interrupted operation from a previous process".to_string(),
+                ))
+                .await?;
+                recovered
+            }
+            state => state,
+        };
+        // Mirror of ExecutingTools.pending -> JoinHandles, for hard-abort.
+        let mut tool_handles: HashMap<ToolCallId, AbortOnDropHandle<Result<()>>> = HashMap::new();
+        // CancellationToken for the live LLM task, if any.
+        let mut llm_cancel: Option<CancellationToken> = None;
+        let mut llm_handle: Option<AbortOnDropHandle<Result<()>>> = None;
+        // Whether the current turn has dispatched tool calls. Reset when a turn
+        // begins; an empty final LLM call that follows tool work must not be
+        // flagged (see the `Idle` arm below).
+        let mut tools_dispatched_this_turn = false;
+        // Tool calls dispatched across the whole run, against which `turns` is
+        // the divisor. A turn is one LLM round-trip however many calls it
+        // dispatches, so this ratio is what says whether the model is batching
+        // independent work or spending a round-trip per call — the difference
+        // between `max_turns` buying 80 actions and buying several hundred.
+        let mut calls_dispatched = 0usize;
+        // An agent switch asked for while a turn was in flight, waiting for the
+        // turn boundary. A loop local rather than runner or FSM state: the loop
+        // already owns the authoritative answer to "is a turn running", and a
+        // turn-scoped intent persisted into `agent_states` would come back to
+        // life after a restart that has nothing to do with it. A single
+        // `Option`, so rapid cycling lands on the last agent asked for.
+        let mut pending_agent: Option<String> = None;
+
+        while let Some(mut input) = input_rx.recv().await {
+            let previous = state.clone();
+
+            // Intercepted ahead of the FSM: a switch is not a protocol input,
+            // it changes no state, and it must not be able to interrupt a turn.
+            if let AgentInput::AgentSwitchRequested { agent } = &input {
+                let agent = agent.clone();
+                let target = AgentSelection::new(agent.clone(), self.selection().model);
+                // Resolved now, not at the boundary. A typo'd agent name must
+                // fail while the user is still looking at the keystroke that
+                // caused it, rather than minutes later when a turn happens to
+                // end.
+                match self.resolve(&target) {
+                    Err(error) => {
+                        self.emit(AgentEvent::AgentSwitchRejected {
+                            agent,
+                            reason: error.to_string(),
+                        })
+                        .await?;
+                    }
+                    Ok(_) if matches!(state, AgentState::Idle | AgentState::Faulted(_)) => {
+                        self.apply(target).await?;
+                        self.emit(AgentEvent::AgentSwitchAccepted { agent }).await?;
+                    }
+                    Ok(_) => {
+                        pending_agent = Some(agent.clone());
+                        self.emit(AgentEvent::AgentSwitchQueued { agent }).await?;
+                    }
+                }
+                continue;
+            }
+
+            if matches!(input, AgentInput::ShutdownRequested) {
+                if let Some(token) = llm_cancel.take() {
+                    token.cancel();
+                }
+                if let Some(mut handle) = llm_handle.take()
+                    && let Err(error) = (&mut handle).await
+                    && !error.is_cancelled()
+                {
+                    tracing::warn!(%error, "LLM task failed while shutting down");
+                }
+                for (id, handle) in tool_handles.drain() {
+                    handle.abort();
+                    if let Err(error) = handle.await
+                        && !error.is_cancelled()
+                    {
+                        tracing::warn!(tool_call_id = %id.as_str(), %error, "tool task failed while shutting down");
+                    }
+                }
+                if !matches!(state, AgentState::Idle) {
+                    self.history_store
+                        .update_state(session_id, AgentState::Idle)
+                        .await?;
+                }
+                break;
+            }
+
+            if let AgentInput::Prompt(text) = &input
+                && matches!(state, AgentState::Idle | AgentState::Faulted(_))
+            {
+                // A prompt in Idle (or recovering in Faulted) starts a fresh
+                // turn, whose tool usage is not yet known. Recorded through the
+                // same `record_prompt` path a frontend without a live loop
+                // uses, so every accepted prompt is persisted exactly once.
+                tools_dispatched_this_turn = false;
+                // `max_turns` is a per-operation budget, not a session-lifetime
+                // one: reset the counters here, at the single point where a
+                // *new, accepted* operation begins. This is deliberately not
+                // done on every transition into `Faulted` — only on an accepted
+                // prompt that follows one. A fault that resets itself for free
+                // (without a real new prompt behind it) would let a looping
+                // failure defeat the limit permanently.
+                turns = 0;
+                calls_dispatched = 0;
+                self.record_prompt(session_id, text).await?;
+            }
+
+            if let AgentInput::LlmCompleted { calls, .. } = &input
+                && let Some(call) = calls
+                    .iter()
+                    .find(|call| !self.spec().allowed_tools().is_allowed(&call.name))
+            {
+                let message = format!(
+                    "agent '{}' cannot use tool '{}'",
+                    self.spec().name(),
+                    call.name
+                );
+                self.emit(AgentEvent::Error(message.clone())).await?;
+                input = AgentInput::LlmFailed(AgentError::Failure(message));
+            }
+
+            let mut approval_reasons = HashMap::new();
+            if let AgentInput::LlmCompleted { calls, .. } = &input {
+                let requirements = calls.iter().try_for_each(|call| {
+                    if let Some(reason) = self
+                        .tools
+                        .execution_requirement(call, &self.execution_context)?
+                        .approval_reason()
+                    {
+                        approval_reasons.insert(call.id.clone(), reason);
+                    }
+                    Ok::<_, crate::tools::ToolError>(())
+                });
+                if let Err(error) = requirements {
+                    input = AgentInput::LlmFailed(AgentError::from(error));
+                    approval_reasons.clear();
+                }
+            }
+
+            match (&state, &input) {
+                (AgentState::AwaitingLlm { .. }, AgentInput::CancelRequested) => {
+                    if let Some(token) = &llm_cancel {
+                        token.cancel();
+                    }
+                }
+                (AgentState::ExecutingTools { .. }, AgentInput::CancelRequested) => {
+                    for (_, handle) in tool_handles.drain() {
+                        handle.abort();
+                    }
+                }
+                _ => {}
+            }
+
+            let mut next = transition(state.clone(), &input);
+            if let (AgentState::AwaitingLlm { .. }, AgentInput::LlmCompleted { calls, .. }) =
+                (&previous, &input)
+                && !approval_reasons.is_empty()
+            {
+                let request_id = calls
+                    .iter()
+                    .find(|call| approval_reasons.contains_key(&call.id))
+                    .map(|call| call.id.clone())
+                    .ok_or_else(|| {
+                        AgentError::Failure("approval set lost its originating call".to_string())
+                    })?;
+                next = AgentState::AwaitingApproval {
+                    request_id,
+                    calls: calls.clone(),
+                    approval_reasons,
+                };
+            }
+
+            let entering_llm = !matches!(previous, AgentState::AwaitingLlm { .. })
+                && matches!(next, AgentState::AwaitingLlm { .. });
+            if entering_llm {
+                // Read per turn, not once at boot: a swapped-in agent brings its
+                // own turn budget, and a cached limit would silently run the new
+                // agent under the old one's.
+                let max_turns = self.spec().max_turns();
+                if turns >= max_turns {
+                    // The ratio is the actionable half of this message. A run
+                    // that batched well and still ran out needs a larger limit;
+                    // one that spent a round-trip per call ran out because it
+                    // serialized independent work, and raising the limit would
+                    // only buy more of the same.
+                    let message = format!(
+                        "maximum turn limit ({max_turns}) exhausted after \
+                         {calls_dispatched} tool calls ({:.1} per turn)",
+                        calls_per_turn(calls_dispatched, turns)
+                    );
+                    next = AgentState::Faulted(message.clone());
+                    self.emit(AgentEvent::Error(message)).await?;
+                } else {
+                    turns += 1;
+                }
+            }
+
+            if discriminant(&state) != discriminant(&next) {
+                self.history_store
+                    .update_state(session_id, next.clone())
+                    .await?;
+            }
+            if let AgentInput::LlmFailed(message) = &input {
+                self.emit(AgentEvent::Error(message.to_string())).await?;
+            }
+
+            match &input {
+                AgentInput::ToolCompleted { id, .. } | AgentInput::ToolFailed { id, .. } => {
+                    tool_handles.remove(id);
+                }
+                AgentInput::LlmCompleted { .. }
+                | AgentInput::LlmFailed(_)
+                | AgentInput::LlmCancelled => {
+                    llm_cancel = None;
+                    llm_handle = None;
+                }
+                // Nothing to clean up. `ShutdownRequested` and
+                // `AgentSwitchRequested` never reach here — both are handled
+                // above and `continue`/`break` out of the body.
+                AgentInput::Prompt(_)
+                | AgentInput::CancelRequested
+                | AgentInput::ShutdownRequested
+                | AgentInput::ApprovalResolved { .. }
+                | AgentInput::AgentSwitchRequested { .. }
+                | AgentInput::StreamingStarted
+                | AgentInput::ReasoningStarted => {}
+            }
+
+            match (&previous, &next, &input) {
+                (
+                    _,
+                    AgentState::AwaitingLlm { .. },
+                    AgentInput::Prompt(_)
+                    | AgentInput::ToolCompleted { .. }
+                    | AgentInput::ToolFailed { .. },
+                ) if entering_llm => {
+                    let token = CancellationToken::new();
+                    llm_handle = Some(AbortOnDropHandle::new(self.spawn_llm_task(
+                        session_id,
+                        self.input_tx(),
+                        token.clone(),
+                    )));
+                    llm_cancel = Some(token);
+                }
+                (
+                    AgentState::AwaitingLlm { .. },
+                    AgentState::ExecutingTools { .. },
+                    AgentInput::LlmCompleted { calls, .. },
+                ) => {
+                    // Announce the whole batch before spawning any of it: this
+                    // is the only point where the roster is known ahead of the
+                    // tasks that would race to report themselves.
+                    self.emit(AgentEvent::ToolBatch {
+                        calls: calls
+                            .iter()
+                            .map(|call| ToolBatchCall {
+                                id: call.id.as_str().to_string(),
+                                name: call.name.clone(),
+                            })
+                            .collect(),
+                    })
+                    .await?;
+                    tracing::debug!(
+                        batch_size = calls.len(),
+                        "dispatching tool batch concurrently"
+                    );
+                    calls_dispatched += calls.len();
+                    for call in calls {
+                        let handle = AbortOnDropHandle::new(self.spawn_tool_task(
+                            session_id,
+                            call.clone(),
+                            crate::tools::ExecutionGrant::sandboxed(),
+                            self.input_tx(),
+                        ));
+                        tool_handles.insert(call.id.clone(), handle);
+                    }
+                    tools_dispatched_this_turn = true;
+                }
+                (
+                    AgentState::AwaitingLlm { .. },
+                    AgentState::AwaitingApproval {
+                        request_id,
+                        calls,
+                        approval_reasons,
+                    },
+                    AgentInput::LlmCompleted { .. },
+                ) => {
+                    self.emit(AgentEvent::ApprovalRequested {
+                        request_id: request_id.as_str().to_string(),
+                        calls: calls
+                            .iter()
+                            .filter_map(|call| {
+                                approval_reasons.get(&call.id).map(|reason| ApprovalCall {
+                                    id: call.id.as_str().to_string(),
+                                    name: call.name.clone(),
+                                    args: call.args.clone(),
+                                    reason: *reason,
+                                })
+                            })
+                            .collect(),
+                    })
+                    .await?;
+                }
+                (
+                    AgentState::AwaitingApproval {
+                        request_id,
+                        calls,
+                        approval_reasons,
+                    },
+                    AgentState::ExecutingTools { .. },
+                    AgentInput::ApprovalResolved {
+                        request_id: resolved_id,
+                        decision,
+                    },
+                ) if request_id == resolved_id => {
+                    self.emit(AgentEvent::ToolBatch {
+                        calls: calls
+                            .iter()
+                            .map(|call| ToolBatchCall {
+                                id: call.id.as_str().to_string(),
+                                name: call.name.clone(),
+                            })
+                            .collect(),
+                    })
+                    .await?;
+                    calls_dispatched += calls.len();
+                    for call in calls {
+                        let grant = if approval_reasons.contains_key(&call.id) {
+                            match decision {
+                                ApprovalDecision::AllowOnce => {
+                                    crate::tools::ExecutionGrant::host_approved()
+                                }
+                                ApprovalDecision::Deny => {
+                                    crate::tools::ExecutionGrant::host_denied()
+                                }
+                            }
+                        } else {
+                            crate::tools::ExecutionGrant::sandboxed()
+                        };
+                        let handle = AbortOnDropHandle::new(self.spawn_tool_task(
+                            session_id,
+                            call.clone(),
+                            grant,
+                            self.input_tx(),
+                        ));
+                        tool_handles.insert(call.id.clone(), handle);
+                    }
+                    tools_dispatched_this_turn = true;
+                }
+                (
+                    _,
+                    AgentState::Idle,
+                    AgentInput::LlmCompleted {
+                        calls,
+                        stop_reason,
+                        produced_text,
+                    },
+                ) if calls.is_empty() => {
+                    if *produced_text || tools_dispatched_this_turn {
+                        // A turn that answered — or one that already did its
+                        // work through tools — is healthy and ends silently.
+                        // Only a first-call empty reply gets a notice: the
+                        // notices exist because an empty live region is
+                        // byte-identical to a hung UI, and a turn that ran
+                        // tools leaves visible activity, so that failure mode
+                        // cannot occur.
+                        self.emit(AgentEvent::TurnComplete).await?;
+                    } else {
+                        match stop_reason {
+                            // The provider closed the stream without a `Done`
+                            // event. An empty live region is byte-identical to
+                            // a hung UI, so this is a failure, not a pass.
+                            None => {
+                                self.emit(AgentEvent::Error(
+                                    "stream ended without a reply".to_string(),
+                                ))
+                                .await?;
+                            }
+                            // The turn hit its token budget before producing
+                            // text: real but not a crash.
+                            Some(StopReason::MaxTokens) => {
+                                self.emit(AgentEvent::Notice("reply truncated".to_string()))
+                                    .await?;
+                            }
+                            // A normal `EndTurn` (or any other terminal reason)
+                            // with nothing to show — e.g. a model that streamed
+                            // only reasoning and stopped.
+                            Some(_) => {
+                                self.emit(AgentEvent::Notice("no reply".to_string()))
+                                    .await?;
+                            }
+                        }
+                    }
+                }
+                (_, AgentState::Idle, AgentInput::LlmCancelled | AgentInput::CancelRequested) => {
+                    self.emit(AgentEvent::TurnCancelled).await?;
+                }
+                _ => {}
+            }
+
+            state = next;
+
+            // The turn boundary a queued switch was waiting for.
+            if matches!(state, AgentState::Idle | AgentState::Faulted(_))
+                && let Some(agent) = pending_agent.take()
+            {
+                // Re-resolved rather than replayed from the resolve done at
+                // queue time: the model may have been switched in between, and
+                // a stale spec would run the new agent against the old model's
+                // provider and history budget.
+                let target = AgentSelection::new(agent.clone(), self.selection().model);
+                let event = match self.apply(target).await {
+                    Ok(()) => AgentEvent::AgentSwitchAccepted { agent },
+                    Err(error) => AgentEvent::AgentSwitchRejected {
+                        agent,
+                        reason: error.to_string(),
+                    },
+                };
+                self.emit(event).await?;
+            }
+        }
+
+        if let Some(token) = llm_cancel {
+            token.cancel();
+        }
+        if let Some(handle) = llm_handle {
+            handle.abort();
+        }
+        for (_, handle) in tool_handles {
+            handle.abort();
+        }
+        tracing::info!(
+            turns,
+            max_turns = self.spec().max_turns(),
+            calls_dispatched,
+            calls_per_turn = calls_per_turn(calls_dispatched, turns),
+            "--- AGENT ACTOR LOOP SHUT DOWN ---"
+        );
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Background task wrappers
+    // -----------------------------------------------------------------------
+
+    /// Spawns a background task that streams from the active LLM provider and
+    /// reports the outcome back on the input channel.
+    ///
+    /// The accumulated text lives in this task's locals, never in the FSM state
+    /// (D10), so every exit — completion, stream error, cancellation — has to
+    /// save what it has before it returns, or the partial turn is lost.
+    ///
+    /// The two channels are not parallel: `event_tx` carries every chunk for
+    /// rendering, while `input_tx` gets a `StreamingStarted`/`ReasoningStarted`
+    /// only when the phase actually switches. A chunk is not a control-flow
+    /// event, and sending one per token would persist a state write per token.
+    fn spawn_llm_task(
+        self: &Arc<Self>,
+        session_id: &str,
+        input_tx: mpsc::Sender<AgentInput>,
+        cancel_token: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<()>>
+    where
+        H: 'static,
+    {
+        let this = Arc::clone(self);
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            let outcome = async {
+                let provider = this
+                    .llm_providers
+                    .get(this.spec().provider_id())
+                    .ok_or_else(|| {
+                        AgentError::Configuration(format!(
+                            "unknown provider: {}",
+                            this.spec().provider_id()
+                        ))
+                    })?;
+                let history = this.history_store.load_history(&session_id).await?;
+                let spec = this.spec();
+                let budget = spec.max_history_bytes();
+                let assembler = ContextAssembler {
+                    system_prompt: spec.system_prompt(),
+                    workspace_root: &this.execution_context.workspace_root,
+                    budget,
+                };
+                let prepared = assembler.assemble(history);
+                // The elided calls are no longer in the conversation, so
+                // whatever they established has to stop being answered for —
+                // otherwise a stub says "re-run the call" and the re-run
+                // answers from state the model can no longer see. Which calls
+                // that matters for is a tools-layer question; the runner only
+                // ever hands over an id.
+                for call_id in &prepared.invalidated_calls {
+                    this.execution_context.forget_call(call_id);
+                }
+                if prepared.touched() > this.trim_reported.swap(prepared.touched(), Ordering::Relaxed)
+                {
+                    // Silent trimming is what made a runaway session look like a
+                    // model problem: the agent kept re-reading files it had
+                    // already read, because the evidence had been dropped out
+                    // from under it and nothing said so.
+                    this.event_tx
+                        .send(AgentEvent::Notice(prepared.notice(budget)))
+                        .await?;
+                }
+                let history = prepared.messages;
+                let allowed_tools = this.spec().allowed_tools();
+                let schemas = this
+                    .tools
+                    .schemas_matching(|name| allowed_tools.is_allowed(name));
+                let mut assistant_text = String::new();
+                let mut reasoning_text = String::new();
+                let mut calls = Vec::new();
+                let mut phase = LlmPhase::Connecting;
+                let mut stream = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        input_tx.send(AgentInput::LlmCancelled).await?;
+                        return Ok::<(), AgentError>(());
+                    }
+                    stream = provider.stream(&history, &schemas, this.request_options()) => stream?,
+                };
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => {
+                            save_assistant_turn(
+                                &*this.history_store,
+                                &session_id,
+                                assistant_text,
+                                reasoning_text,
+                                Vec::new(),
+                            )
+                            .await?;
+                            input_tx.send(AgentInput::LlmCancelled).await?;
+                            return Ok::<(), AgentError>(());
+                        }
+                        event = stream.next() => {
+                            let Some(event) = event else {
+                                if let Err(error) = this.validate_model_tool_calls(&calls) {
+                                    save_assistant_turn(
+                                        &*this.history_store,
+                                        &session_id,
+                                        assistant_text,
+                                        reasoning_text,
+                                        Vec::new(),
+                                    )
+                                    .await?;
+                                    return Err(error);
+                                }
+                                // Computed before the move: `assistant_text`
+                                // is consumed by the save below.
+                                let produced_text = !assistant_text.is_empty();
+                                save_assistant_turn(&*this.history_store, &session_id, assistant_text, reasoning_text, calls.clone()).await?;
+                                input_tx.send(AgentInput::LlmCompleted {
+                                    calls,
+                                    // The stream closed without ever saying
+                                    // why (no `Done` event).
+                                    stop_reason: None,
+                                    produced_text,
+                                })
+                                .await?;
+                                return Ok(());
+                            };
+                            let event = match event {
+                                Ok(event) => event,
+                                Err(error) => {
+                                    save_assistant_turn(
+                                        &*this.history_store,
+                                        &session_id,
+                                        assistant_text,
+                                        reasoning_text,
+                                        Vec::new(),
+                                    )
+                                    .await?;
+                                    return Err(AgentError::from(error));
+                                }
+                            };
+                            match event {
+                                StreamEvent::TextChunk(chunk) => {
+                                    if phase != LlmPhase::Streaming {
+                                        input_tx.send(AgentInput::StreamingStarted).await?;
+                                        phase = LlmPhase::Streaming;
+                                    }
+                                    assistant_text.push_str(&chunk);
+                                    this.emit(AgentEvent::TextChunk(chunk)).await?;
+                                }
+                                StreamEvent::ReasoningChunk(chunk) => {
+                                    if phase != LlmPhase::Reasoning {
+                                        input_tx.send(AgentInput::ReasoningStarted).await?;
+                                        phase = LlmPhase::Reasoning;
+                                    }
+                                    reasoning_text.push_str(&chunk);
+                                    this.emit(AgentEvent::ReasoningChunk(chunk)).await?;
+                                }
+                                StreamEvent::ToolCalls(mut stream_calls) => calls.append(&mut stream_calls),
+                                StreamEvent::Done { stop_reason, usage } => {
+                                    if let Some(usage) = usage {
+                                        this.emit(AgentEvent::StreamUsage {
+                                            input_tokens: usage.input_tokens,
+                                            output_tokens: usage.output_tokens,
+                                        }).await?;
+                                    }
+                                    if let Err(error) = this.validate_model_tool_calls(&calls) {
+                                        save_assistant_turn(
+                                            &*this.history_store,
+                                            &session_id,
+                                            assistant_text,
+                                            reasoning_text,
+                                            Vec::new(),
+                                        )
+                                        .await?;
+                                        return Err(error);
+                                    }
+                                    let produced_text = !assistant_text.is_empty();
+                                    save_assistant_turn(&*this.history_store, &session_id, assistant_text, reasoning_text, calls.clone()).await?;
+                                    input_tx.send(AgentInput::LlmCompleted {
+                                        calls,
+                                        stop_reason: Some(stop_reason),
+                                        produced_text,
+                                    })
+                                    .await?;
+                                    return Ok(());
+                                }
+                                StreamEvent::Error(error) => {
+                                    save_assistant_turn(
+                                        &*this.history_store,
+                                        &session_id,
+                                        assistant_text,
+                                        reasoning_text,
+                                        Vec::new(),
+                                    )
+                                    .await?;
+                                    return Err(AgentError::from(error));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .await;
+
+            if let Err(error) = outcome
+                && let Err(send_error) = input_tx.send(AgentInput::LlmFailed(error)).await
+            {
+                tracing::debug!(%send_error, "LLM task could not report its failure");
+            }
+            Ok(())
+        })
+    }
+
+    /// Spawns a background task that executes a single tool call and reports
+    /// the outcome back on the input channel.
+    ///
+    /// `run_loop` guarantees that only allowed tool calls reach this method
+    /// (filtered via `self.spec().allowed_tools().is_allowed(name)` before
+    /// spawning). No permission check is performed here.
+    ///
+    /// A failed call is not a failed turn: the error is saved as the tool
+    /// message the model will read, so it can correct itself on the next turn
+    /// rather than the FSM faulting the session.
+    ///
+    /// The calls of one turn run concurrently. `run_loop` keeps each
+    /// `JoinHandle` keyed by `call.id` so `CancelRequested` can abort them
+    /// without waiting for a tool that may never return.
+    fn spawn_tool_task(
+        self: &Arc<Self>,
+        session_id: &str,
+        call: ToolCall,
+        grant: crate::tools::ExecutionGrant,
+        input_tx: mpsc::Sender<AgentInput>,
+    ) -> tokio::task::JoinHandle<Result<()>>
+    where
+        H: 'static,
+    {
+        let this = Arc::clone(self);
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            let id = call.id.clone();
+            let name = call.name.clone();
+            this.emit(AgentEvent::ToolStarted {
+                id: id.as_str().to_string(),
+                name: name.clone(),
+                args: call.args.clone(),
+            })
+            .await?;
+
+            let result = this
+                .tools
+                .execute_call(&call, &this.execution_context, grant)
+                .await;
+            let (output, status, input) = match result {
+                Ok(output) => {
+                    // Recorded before the content is unpacked below: the
+                    // artifact ledger is keyed by call id, not by anything
+                    // the runner derives from `call` itself, so a tool that
+                    // never sets metadata costs nothing here.
+                    if let Some(metadata) = &output.metadata {
+                        this.execution_context
+                            .record_artifact(id.as_str(), &metadata.artifact_path);
+                    }
+                    (
+                        output.content.clone(),
+                        ToolStatus::Ok,
+                        AgentInput::ToolCompleted {
+                            id: id.clone(),
+                            result: output.content,
+                        },
+                    )
+                }
+                Err(error) => {
+                    let error = error.to_string();
+                    (
+                        error.clone(),
+                        ToolStatus::Err,
+                        AgentInput::ToolFailed {
+                            id: id.clone(),
+                            error,
+                        },
+                    )
+                }
+            };
+            this.emit(AgentEvent::ToolResult {
+                id: id.as_str().to_string(),
+                name,
+                output: output.clone(),
+                status,
+            })
+            .await?;
+            this.history_store
+                .save_message(
+                    &session_id,
+                    Message {
+                        role: Role::Tool,
+                        content: output,
+                        tool_call_id: Some(id.as_str().to_string()),
+                        tool_calls: Vec::new(),
+                        reasoning: None,
+                    },
+                )
+                .await?;
+            input_tx.send(input).await?;
+            Ok(())
+        })
+    }
+}
+
+/// Tool calls dispatched per LLM round-trip, or 0.0 before the first turn.
+///
+/// The headline number for whether a run is using its turn budget well. One
+/// call per turn means independent work is being serialized — the system
+/// message tells the model that a response's calls run concurrently (see
+/// [`system_message`]), and this is how you find out whether it listened.
+fn calls_per_turn(calls: usize, turns: usize) -> f64 {
+    if turns == 0 {
+        return 0.0;
+    }
+    calls as f64 / turns as f64
+}
+
+async fn save_assistant_turn<H: HistoryStore + ?Sized>(
+    history_store: &H,
+    session_id: &str,
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+) -> Result<()> {
+    if content.is_empty() && tool_calls.is_empty() {
+        return Ok(());
+    }
+    history_store
+        .save_message(
+            session_id,
+            Message {
+                role: Role::Assistant,
+                content,
+                tool_call_id: None,
+                tool_calls,
+                // Empty is `None`, not `Some("")`: a provider that sees the
+                // field at all may treat it as a thinking turn.
+                reasoning: (!reasoning.is_empty()).then_some(reasoning),
+            },
+        )
+        .await
+        .map_err(AgentError::from)
+}

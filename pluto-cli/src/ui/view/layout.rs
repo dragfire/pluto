@@ -2,6 +2,7 @@
 
 use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
+use crate::ui::components::agent_picker::AgentPickerView;
 use crate::ui::components::approval::ApprovalView;
 use crate::ui::components::input::InputView;
 use crate::ui::components::model_picker::ModelPickerView;
@@ -58,6 +59,7 @@ fn layout_impl(
         if let Some(overlay) = screen.overlay() {
             match overlay {
                 OverlayState::ModelPicker(_) => ModelPickerView.render(&mut ctx),
+                OverlayState::AgentPicker(_) => AgentPickerView.render(&mut ctx),
             }
         }
         let live_height = ctx.lines.len();
@@ -86,6 +88,7 @@ fn layout_impl(
     } else if let Some(overlay) = screen.overlay() {
         match overlay {
             OverlayState::ModelPicker(_) => ModelPickerView.render(&mut ctx),
+            OverlayState::AgentPicker(_) => AgentPickerView.render(&mut ctx),
         }
     } else {
         PaletteView.render(&mut ctx);

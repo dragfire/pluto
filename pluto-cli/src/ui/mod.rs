@@ -1,3 +1,4 @@
+pub mod agent_picker;
 pub mod backend;
 pub mod bench;
 pub mod command;

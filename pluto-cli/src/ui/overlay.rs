@@ -4,6 +4,7 @@
 //! the lifecycle action, which keeps modal input ahead of approval, composer,
 //! and palette handling without introducing a dynamic component registry.
 
+use crate::ui::agent_picker::AgentPickerState;
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model_picker::ModelPickerState;
 use crate::ui::render::FramePresentation;
@@ -16,6 +17,7 @@ use crate::ui::render::FramePresentation;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayState {
     ModelPicker(ModelPickerState),
+    AgentPicker(AgentPickerState),
 }
 
 /// Lifecycle result produced by an overlay key handler.
@@ -32,9 +34,21 @@ impl OverlayState {
         Self::ModelPicker(picker)
     }
 
+    pub fn agent_picker(picker: AgentPickerState) -> Self {
+        Self::AgentPicker(picker)
+    }
+
     pub fn model_picker_ref(&self) -> Option<&ModelPickerState> {
         match self {
             Self::ModelPicker(picker) => Some(picker),
+            Self::AgentPicker(_) => None,
+        }
+    }
+
+    pub fn agent_picker_ref(&self) -> Option<&AgentPickerState> {
+        match self {
+            Self::AgentPicker(picker) => Some(picker),
+            Self::ModelPicker(_) => None,
         }
     }
 
@@ -45,7 +59,7 @@ impl OverlayState {
     /// the renderer aware of their identity.
     pub fn presentation(&self) -> FramePresentation {
         match self {
-            Self::ModelPicker(_) => FramePresentation::Inline,
+            Self::ModelPicker(_) | Self::AgentPicker(_) => FramePresentation::Inline,
         }
     }
 
@@ -94,7 +108,48 @@ impl OverlayState {
                     .selection(true)
                     .map(model_switch_action)
                     .unwrap_or(OverlayAction::Noop),
-                _ => OverlayAction::Noop,
+                Key::Ctrl(_) | Key::ShiftUp | Key::ShiftDown | Key::Noop => OverlayAction::Noop,
+                Key::Alt(_) => OverlayAction::Noop,
+            },
+            Self::AgentPicker(picker) => match key {
+                Key::Esc => OverlayAction::Close,
+                Key::Up => {
+                    picker.move_selection(-1);
+                    OverlayAction::Noop
+                }
+                Key::Down => {
+                    picker.move_selection(1);
+                    OverlayAction::Noop
+                }
+                Key::Backspace => {
+                    picker.search_pop();
+                    OverlayAction::Noop
+                }
+                Key::Char(character) => {
+                    picker.search_push(character);
+                    OverlayAction::Noop
+                }
+                Key::Enter => picker
+                    .selection()
+                    .map(|name| {
+                        OverlayAction::CloseAndEmit(UiEffect::RequestAgentSwitch {
+                            name,
+                            persist: true,
+                        })
+                    })
+                    .unwrap_or(OverlayAction::Noop),
+                // Agents have no provider tabs and no effort axis, so these
+                // keys have nothing to mean here. Enumerated rather than
+                // caught, so a new `Key` variant surfaces as a decision.
+                Key::Tab
+                | Key::BackTab
+                | Key::Left
+                | Key::Right
+                | Key::ShiftUp
+                | Key::ShiftDown
+                | Key::Ctrl(_)
+                | Key::Alt(_)
+                | Key::Noop => OverlayAction::Noop,
             },
         }
     }

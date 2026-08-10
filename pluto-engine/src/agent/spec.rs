@@ -1,0 +1,226 @@
+use serde::{Deserialize, Serialize};
+
+use super::DEFAULT_MAX_HISTORY_BYTES;
+
+// ---------------------------------------------------------------------------
+// Agent behavior specification (trait + TOML adapter)
+// ---------------------------------------------------------------------------
+
+/// Filter controlling which tools an agent is allowed to use.
+///
+/// TOML representation:
+/// ```toml
+/// tools = "all"           # All
+/// tools = "none"          # None
+/// tools = ["read_file"]   # Subset
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ToolFilter {
+    /// Agent may use all registered tools.
+    #[default]
+    All,
+    /// Agent may use only the named tools.
+    Subset(Vec<String>),
+    /// Agent may not use any tools.
+    None,
+}
+
+impl ToolFilter {
+    /// Returns true if the named tool is permitted by this filter.
+    pub fn is_allowed(&self, tool_name: &str) -> bool {
+        match self {
+            ToolFilter::All => true,
+            ToolFilter::None => false,
+            ToolFilter::Subset(names) => names.iter().any(|n| n == tool_name),
+        }
+    }
+}
+
+impl Serialize for ToolFilter {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            ToolFilter::All => serializer.serialize_str("all"),
+            ToolFilter::None => serializer.serialize_str("none"),
+            ToolFilter::Subset(names) => names.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolFilter {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de;
+
+        struct ToolFilterVisitor;
+
+        impl<'de> de::Visitor<'de> for ToolFilterVisitor {
+            type Value = ToolFilter;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str(r#"a string ("all" or "none") or a list of tool names"#)
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                match value {
+                    "all" => Ok(ToolFilter::All),
+                    "none" => Ok(ToolFilter::None),
+                    _ => Err(de::Error::custom(format!(
+                        r#"unknown tool filter "{value}", expected "all" or "none" or a list of tool names"#
+                    ))),
+                }
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                let mut names = Vec::new();
+                while let Some(name) = seq.next_element::<String>()? {
+                    names.push(name);
+                }
+                Ok(ToolFilter::Subset(names))
+            }
+        }
+
+        deserializer.deserialize_any(ToolFilterVisitor)
+    }
+}
+
+/// The behavior interface for an agent. Defines *what* the agent does
+/// (system prompt, which LLM, which tools, turn limit) — not *how* it runs
+/// (that's `AgentRunner`'s job).
+///
+/// `AgentSpec` is the TOML-configurable adapter. Users who need custom
+/// logic (e.g. dynamic tool selection) can implement this trait directly.
+pub trait Agent: Send + Sync {
+    /// Unique name for this agent type (e.g. "build", "plan", "custom-reviewer").
+    fn name(&self) -> &str;
+
+    /// Which LLM provider to use (must match a key in `LlmProviderRegistry`).
+    fn provider_id(&self) -> &str;
+
+    /// System prompt injected as the first message in every LLM call.
+    fn system_prompt(&self) -> &str;
+
+    /// Which tools this agent is allowed to use.
+    fn allowed_tools(&self) -> ToolFilter;
+
+    /// Maximum LLM turns before the agent is forced into `Faulted`.
+    fn max_turns(&self) -> usize;
+
+    /// Approximate ceiling on conversation bytes per request. Defaulted so an
+    /// agent that predates history trimming still gets a bounded prompt rather
+    /// than one that grows until the provider silently truncates the task.
+    ///
+    /// Implementors serving a known model should size this with
+    /// [`history_budget_bytes`] instead of accepting the default: the default is
+    /// a floor for "window unknown", and leaving a large-window model on it
+    /// throws away most of the conversation on every call.
+    fn max_history_bytes(&self) -> usize {
+        DEFAULT_MAX_HISTORY_BYTES
+    }
+}
+
+/// Reserved agent names — users cannot define agents with these names in TOML.
+/// They come pre-configured as built-in `AgentSpec` defaults.
+pub const RESERVED_AGENTS: &[&str] = &["build", "plan"];
+
+/// A TOML-configurable agent spec. Implements the `Agent` trait.
+///
+/// ```toml
+/// [[agents]]
+/// name = "custom-reviewer"
+/// provider = "claude"
+/// system_prompt = "You are a code reviewer..."
+/// tools = ["read_file"]
+/// max_turns = 40
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSpec {
+    pub name: String,
+    pub provider: String,
+    pub system_prompt: String,
+    #[serde(default = "ToolFilter::default")]
+    pub tools: ToolFilter,
+    #[serde(default = "default_max_turns")]
+    pub max_turns: usize,
+    /// Conversation bytes per request, or `None` to size it from the serving
+    /// model's context window.
+    ///
+    /// Optional rather than defaulted because the two states are not the same
+    /// decision: a number here is a deliberate cap the caller wants honoured,
+    /// while `None` means "nobody said", which is what lets the bootstrap derive
+    /// a budget from the model's declared window ([`history_budget_bytes`]). A
+    /// serde default collapsed both into one value, and every large-window model
+    /// silently ran on the small-model floor.
+    #[serde(default)]
+    pub max_history_bytes: Option<usize>,
+}
+
+pub(super) fn default_max_turns() -> usize {
+    80
+}
+
+impl Agent for AgentSpec {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn provider_id(&self) -> &str {
+        &self.provider
+    }
+
+    fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    fn allowed_tools(&self) -> ToolFilter {
+        self.tools.clone()
+    }
+
+    fn max_turns(&self) -> usize {
+        self.max_turns
+    }
+
+    fn max_history_bytes(&self) -> usize {
+        self.max_history_bytes.unwrap_or(DEFAULT_MAX_HISTORY_BYTES)
+    }
+}
+
+impl AgentSpec {
+    /// Built-in "build" agent — general-purpose coding agent with all tools.
+    pub fn build() -> Self {
+        Self {
+            name: "build".to_string(),
+            provider: "openrouter".to_string(),
+            system_prompt: "You are an expert software engineer. Inspect the workspace, use the available tools when needed, and make precise, production-grade changes.".to_string(),
+            tools: ToolFilter::All,
+            max_turns: default_max_turns(),
+            max_history_bytes: None,
+        }
+    }
+
+    /// Built-in "plan" agent — repository inspection without mutation.
+    pub fn plan() -> Self {
+        Self {
+            name: "plan".to_string(),
+            provider: "openrouter".to_string(),
+            system_prompt: "You are a software architecture planner. Analyze the request and produce a concrete implementation plan without modifying the workspace.".to_string(),
+            tools: ToolFilter::Subset(vec![
+                "read_file".to_string(),
+                "list_directory".to_string(),
+                "search_files".to_string(),
+            ]),
+            max_turns: default_max_turns(),
+            max_history_bytes: None,
+        }
+    }
+}

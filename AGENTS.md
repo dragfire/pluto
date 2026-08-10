@@ -60,14 +60,17 @@
 - Do not leave a doc asserting something the code contradicts. A stale doc is worse than a missing one.
 
 ## Test gate (pluto-cli UI)
-- UI invariants (proptest) + goldens are under `pluto-cli/src/ui/`. Green before merge:
+- UI unit tests + goldens are under `pluto-cli/src/ui/`. Green before merge:
   `cargo test -p pluto-cli`
-- Full proptest sweep (CI-equivalent, no CI configured): `PROPTEST_CASES=1024 cargo test -p pluto-cli`
+- There is **no proptest in this workspace.** Earlier revisions of this file
+  claimed a `PROPTEST_CASES=1024` sweep; that command is a no-op. `proptest` is
+  not a dependency of any member, and `ui::regression_seeds` is a plain
+  `#[cfg(test)]` module of named scenarios.
 - Goldens: review/update with `cargo insta review` (committed `.snap` files under `pluto-cli/src/ui/snapshots/`).
 - All targets, including profiling and benchmark targets, must compile:
   `cargo check -p pluto-cli --all-targets`
 - `cargo clippy -p pluto-cli --all-targets -- -D warnings` and `cargo fmt --check` should be clean.
-- New failing proptest cases that shrink to a named scenario should get a named unit test in `ui::regression_seeds` documenting the bug, not just a `cc ...` regression seed.
+- A bug found through a golden or a manual repro gets a named unit test in `ui::regression_seeds` documenting it, not just a fixed snapshot.
 
 ## Profiling and benchmark gate
 - For every change affecting UI state transitions, rendering, input handling, command parsing, registries, palette behavior, or another interactive hot path, inspect:

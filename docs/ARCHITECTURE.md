@@ -33,7 +33,7 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 ┌──────────────────────────────▼──────────────────────────────────────────┐
 │ pluto-engine (library)                                                 │
 │                                                                         │
-│  agent.rs                                                              │
+│  agent/                                                                │
 │    AgentRunner<H: HistoryStore>::run_loop()  — single-task actor,      │
 │      owns the FSM, consumes AgentInput, spawns background tasks        │
 │    transition()                              — pure (AgentState, Input)│
@@ -69,13 +69,50 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 ```
 
 Verified against: `pluto-cli/src/runtime/bootstrap.rs`, `session.rs`,
-`event_loop.rs`, `headless.rs`; `pluto-engine/src/agent.rs`; `providers/mod.rs`;
+`event_loop.rs`, `headless.rs`; `pluto-engine/src/agent/`; `providers/mod.rs`;
 `tools/mod.rs`, `tools/context.rs`, `tools/bash.rs`; `store/mod.rs`;
 `config.rs`; `pluto-cli/Cargo.toml` (crossterm 0.29 dependency, no rustyline).
 
 A `repomap` crate exists at the workspace root (`repomap/src/lib.rs`, `RepoMap::scan_workspace()` / `assemble()`) but nothing in `pluto-engine` or `pluto-cli` calls it (`grep -rn repomap pluto-engine/src pluto-cli/src` finds no references). It is not part of the running system — dead code, not a wired-in component. The old document's claim that it feeds the system prompt was false.
 
-## Agent state machine (verified: `pluto-engine/src/agent.rs:308`)
+## Agent definition and the catalog (verified: `pluto-engine/src/agent/catalog.rs`)
+
+`pluto-engine/src/agent/` separates what an agent *is* from how one *runs*.
+`spec.rs` (`Agent`, `AgentSpec`, `ToolFilter`), `catalog.rs`, `markdown.rs`, and
+`resolve.rs` are the definition half and are frontend-neutral; `runner.rs`,
+`fsm.rs`, and `protocol.rs` are the runtime half and own channels and tasks.
+
+`AgentCatalog` is built at bootstrap from four sources, in precedence and cycle
+order: built-ins (`build`, `plan`), `[[agents]]` in `config.toml`,
+`~/.pluto/agents/*.md` sorted by name, then `--agent-file`. The built-in names
+are reserved for the first three; only `--agent-file` may shadow one. Two
+persistent definitions sharing a name is a hard `DuplicateName` error rather
+than a precedence rule.
+
+An agent that pins no `provider` inherits the active model at
+`AgentCatalog::resolve` time. That substitution is what makes "which agent" and
+"which model" independent axes.
+
+### Live switching
+
+`AgentRunner` holds one `RwLock<Active>` pairing an `AgentSelection { agent,
+model }` with the `Arc<dyn Agent>` it resolved to, so the two cannot drift.
+`SpecResolver` (built by `bootstrap::spec_resolver` over the agent and model
+catalogs) re-derives the spec for any selection, and both `set_model` and
+`set_agent` funnel through one private `apply`. The history budget is re-derived
+per switch, and `max_turns` is read per turn rather than once at boot, so a
+swapped-in agent runs under its own limits.
+
+`AgentInput::AgentSwitchRequested` is intercepted at the top of `run_loop`
+*before* the FSM and never produces a transition. In `Idle`/`Faulted` it applies
+immediately (`AgentSwitchAccepted`); otherwise it is held in a `run_loop`-local
+`Option` and applied at the next `Idle` (`AgentSwitchQueued`, then
+`AgentSwitchAccepted`). Deferring keeps one turn under one system prompt and one
+tool allowlist. The queue is a loop local rather than persisted state, because a
+turn-scoped intent stored in `agent_states` would come back to life after an
+unrelated restart.
+
+## Agent state machine (verified: `pluto-engine/src/agent/protocol.rs`)
 
 The real `AgentState` enum has five variants:
 
@@ -95,18 +132,18 @@ returns to Idle after the streaming task preserves any partial response.
 ```
 
 - `Idle` — no turn in progress.
-- `AwaitingLlm { phase }` — an LLM stream is in flight (`spawn_llm_task`); `phase` is a data field (`Connecting` / `Streaming` / `Reasoning`), not a separate state — this collapsed a former three-state `Thinking`/`Streaming`/`Reasoning` split because the transition arms were identical (see the doc comment above `AgentState` in `agent.rs`).
+- `AwaitingLlm { phase }` — an LLM stream is in flight (`spawn_llm_task`); `phase` is a data field (`Connecting` / `Streaming` / `Reasoning`), not a separate state — this collapsed a former three-state `Thinking`/`Streaming`/`Reasoning` split because the transition arms were identical (see the doc comment above `AgentState` in `agent/protocol.rs`).
 - `AwaitingApproval { request_id, calls, host_calls }` — the exact tool-call batch is persisted while the TUI asks whether its host-bound calls may run once. A stale response with another request id is ignored.
 - `ExecutingTools { pending }` — one or more tool calls running concurrently; `pending` is the set of call IDs not yet reported back.
 - `Faulted(String)` — recoverable failure (network error, max-turns exhaustion, unknown provider, a tool call outside the agent's `ToolFilter`). A `Prompt` while `Faulted` starts a fresh turn.
 
 There is no generic confirmation state for every tool and no separate `Thinking`/`Finished` state. Approval is deliberately narrower: only a tool declaring `ExecutionRequirement::HostApproval` enters `AwaitingApproval`.
 
-Pure transition logic lives in the standalone `transition(state, input) -> state` function (`agent.rs:1285`), performing no I/O. `AgentRunner::run_loop` (`agent.rs:715`) drives it: it receives `AgentInput` on an mpsc channel, calls `transition`, persists the new state to `HistoryStore` only when the state's *variant* changes (not on `phase` changes within `AwaitingLlm`), and reacts to the previous/next state pair to spawn background tasks or emit `AgentEvent`s.
+Pure transition logic lives in the standalone `transition(state, input) -> state` function (`agent/fsm.rs`), performing no I/O. `AgentRunner::run_loop` (`agent/runner.rs`) drives it: it receives `AgentInput` on an mpsc channel, calls `transition`, persists the new state to `HistoryStore` only when the state's *variant* changes (not on `phase` changes within `AwaitingLlm`), and reacts to the previous/next state pair to spawn background tasks or emit `AgentEvent`s.
 
 ## Tool dispatch: concurrent `tokio::spawn`, not `futures::join_all`
 
-When `LlmCompleted` carries a non-empty `calls` list, `run_loop` emits one `AgentEvent::ToolBatch` announcing the whole batch, then calls `self.spawn_tool_task(...)` **once per call** (`agent.rs`, the `AwaitingLlm -> ExecutingTools` arm), each producing its own `tokio::task::JoinHandle` stored in a `HashMap<ToolCallId, JoinHandle>`. This is not `futures::join_all` — the old document's claim was wrong on the specific primitive. The practical difference matters: because each call is an independently-tracked task, `CancelRequested` can `.abort()` each handle individually (`run_loop`'s `ExecutingTools` cancel arm), rather than needing the whole joined future to resolve.
+When `LlmCompleted` carries a non-empty `calls` list, `run_loop` emits one `AgentEvent::ToolBatch` announcing the whole batch, then calls `self.spawn_tool_task(...)` **once per call** (`agent/runner.rs`, the `AwaitingLlm -> ExecutingTools` arm), each producing its own `tokio::task::JoinHandle` stored in a `HashMap<ToolCallId, JoinHandle>`. This is not `futures::join_all` — the old document's claim was wrong on the specific primitive. The practical difference matters: because each call is an independently-tracked task, `CancelRequested` can `.abort()` each handle individually (`run_loop`'s `ExecutingTools` cancel arm), rather than needing the whole joined future to resolve.
 
 Each `spawn_tool_task` emits `ToolStarted`, calls `ToolRegistry::execute_call` with an unforgeable-in-downstream-crates `ExecutionGrant`, emits `ToolResult`, persists the result as a `Role::Tool` message, and reports `ToolCompleted`/`ToolFailed` back on the input channel. `run_loop` first applies the static `ToolFilter`, then asks each tool for its execution requirement. A batch containing host-bound calls is retained in `AwaitingApproval`; only a matching `ApprovalResolved` can construct the crate-private host grant and dispatch it.
 
@@ -114,7 +151,7 @@ Each `spawn_tool_task` emits `ToolStarted`, calls `ToolRegistry::execute_call` w
 
 There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-trust mode. The actual gates are:
 
-1. **`ToolFilter`** (`agent.rs`, `pub enum ToolFilter { All, Subset(Vec<String>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
+1. **`ToolFilter`** (`agent/runner.rs`, `pub enum ToolFilter { All, Subset(Vec<String>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
 2. **`ExecutionContext` path confinement** (`tools/context.rs`) — real and enforced for every filesystem tool. `resolve_existing` and `resolve_write_target` both canonicalize the target (`std::fs::canonicalize`), reject paths containing `..` components before that, and then require the canonical result to `starts_with(&self.workspace_root)` (`ensure_in_workspace`). All four fs tools route through this: `read.rs:87`, `edit.rs:54`, `list.rs:74` call `resolve_existing`; `write.rs:69` calls `resolve_write_target`. This is genuine sandboxing for filesystem access — it is the one place the old document's confidence was earned.
 3. **External sandbox runner** (`tools/bash.rs`, `tools/context.rs`) — `bash` defaults to `execution = "sandboxed"` and sends a versioned JSON request to the configured `[tools.sandbox_runner]` executable. The runner is the isolation boundary and may wrap a container, VM, or platform-native sandbox. Pluto supplies no permissive fallback: a missing runner is an error.
 4. **One-call host approval** — `execution = "host"` enters `AwaitingApproval`. The TUI shows the exact arguments and accepts allow-once or deny. Denial becomes a tool error so the model can recover. Headless mode has no trusted human channel and always denies. Host execution still strips provider credentials and enforces timeout/output limits, but otherwise has the user's OS authority.
@@ -163,7 +200,7 @@ Net posture: filesystem tools are confined to the workspace; ordinary shell call
                                              (spawn_llm_task runs again, closing the loop)
 ```
 
-Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/effects.rs`, and the `run_loop`/`spawn_llm_task`/`spawn_tool_task` bodies in `pluto-engine/src/agent.rs`.
+Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/effects.rs`, and the `run_loop`/`spawn_llm_task`/`spawn_tool_task` bodies in `pluto-engine/src/agent/`.
 
 ## Data flow: headless (`pluto run`)
 
@@ -171,11 +208,11 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## History trimming and the read ledger
 
-`spawn_llm_task` (`agent.rs`) calls `trim_history` against a byte budget (`Agent::max_history_bytes()`, defaulting to `DEFAULT_MAX_HISTORY_BYTES = 128 KiB`, or derived from a model's advertised context window via `history_budget_bytes`). Trimming elides old tool results to a stub or drops old messages outright. `ExecutionContext::forget_read` is called for every elided `read_file` result's path so the read ledger (`tools/context.rs`, `ReadLedger`) stops claiming "unchanged since you read it" for a file the model can no longer see in its context — otherwise the elision and the ledger's cache-of-record answer would deadlock the model out of ever re-reading the file. This has no security implication; it is a correctness mechanism for keeping tool-result caching honest under context pressure.
+`spawn_llm_task` (`agent/runner.rs`) calls `trim_history` against a byte budget (`Agent::max_history_bytes()`, defaulting to `DEFAULT_MAX_HISTORY_BYTES = 128 KiB`, or derived from a model's advertised context window via `history_budget_bytes`). Trimming elides old tool results to a stub or drops old messages outright. `ExecutionContext::forget_read` is called for every elided `read_file` result's path so the read ledger (`tools/context.rs`, `ReadLedger`) stops claiming "unchanged since you read it" for a file the model can no longer see in its context — otherwise the elision and the ledger's cache-of-record answer would deadlock the model out of ever re-reading the file. This has no security implication; it is a correctness mechanism for keeping tool-result caching honest under context pressure.
 
 ## Persistence
 
-`pluto-engine/src/store/` defines the `HistoryStore` trait (`load_history`, `save_message`, `get_state`, `update_state`, plus session listing) and `SqliteStore`, a `sqlx`-backed SQLite implementation. `AgentState` is persisted as JSON only on variant change (see FSM section above). On boot, `run_loop` treats a persisted `AwaitingLlm`/`ExecutingTools` state as an interrupted operation from a previous process and immediately coerces it to `Faulted` (`agent.rs`, top of `run_loop`) — there is no live task behind a freshly-loaded in-flight state, so continuing to treat it as live would wedge the session. The doc comment on `run_loop` flags this as an **open item**: this recovery-on-boot behavior is currently masked because the `agent_states` table is wiped at startup (Phase 0); a durable "resume across restarts" story needs a reconcile-on-boot decision before that wipe is relaxed. Treat cross-restart durability as **planned/not implemented**, not as a working feature.
+`pluto-engine/src/store/` defines the `HistoryStore` trait (`load_history`, `save_message`, `get_state`, `update_state`, plus session listing) and `SqliteStore`, a `sqlx`-backed SQLite implementation. `AgentState` is persisted as JSON only on variant change (see FSM section above). On boot, `run_loop` treats a persisted `AwaitingLlm`/`ExecutingTools` state as an interrupted operation from a previous process and immediately coerces it to `Faulted` (`agent/runner.rs`, top of `run_loop`) — there is no live task behind a freshly-loaded in-flight state, so continuing to treat it as live would wedge the session. The doc comment on `run_loop` flags this as an **open item**: this recovery-on-boot behavior is currently masked because the `agent_states` table is wiped at startup (Phase 0); a durable "resume across restarts" story needs a reconcile-on-boot decision before that wipe is relaxed. Treat cross-restart durability as **planned/not implemented**, not as a working feature.
 
 ## Providers
 
@@ -187,7 +224,7 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## Configuration
 
-`pluto-engine/src/config.rs`'s `EngineConfig` (loaded from `~/.pluto/config.toml`) holds: `providers` (per-endpoint base URL/credential config), `models` (a catalog of selectable model entries, each naming a provider and a wire model id), `default_model`, `tools` (`ToolsConfig` — timeouts, output/file size limits), `agents` (user-defined `AgentSpec`s beyond the built-in `build`/`plan`), and `log_level`. There is no `profiles`/`overrides` section in this struct — the old document's claim of "profiles, overrides" tools sections does not match the current shape of `EngineConfig`.
+`pluto-engine/src/config.rs`'s `EngineConfig` (loaded from `~/.pluto/config.toml`) holds: `providers` (per-endpoint base URL/credential config), `models` (a catalog of selectable model entries, each naming a provider and a wire model id), `default_model`, `tools` (`ToolsConfig` — timeouts, output/file size limits), `agents` (user-defined `AgentSpec`s beyond the built-in `build`/`plan`; see also `~/.pluto/agents/*.md`, documented in `docs/AGENTS_AUTHORING.md`), and `log_level`. There is no `profiles`/`overrides` section in this struct — the old document's claim of "profiles, overrides" tools sections does not match the current shape of `EngineConfig`.
 
 ## What this document does not claim
 

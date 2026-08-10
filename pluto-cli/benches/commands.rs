@@ -19,6 +19,10 @@ fn production_registry() -> Arc<CommandRegistry> {
         builtin_registry(
             &pluto_cli::theme::ThemeCatalog::load(package_root.parent().unwrap_or(package_root)),
             &std::collections::BTreeMap::new(),
+            // Seeded rather than empty: `/agent` carries an enum schema sized
+            // by the catalog, so a zero-entry one would benchmark a palette
+            // cheaper than any real install's.
+            &pluto_cli::ui::bench::bench_agents(),
         )
         .expect("bundled command registry"),
     )

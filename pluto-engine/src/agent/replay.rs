@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{DEFAULT_MAX_HISTORY_BYTES, message_bytes, pinned_prompts, trim_history};
+use crate::context::{DEFAULT_MAX_HISTORY_BYTES, message_bytes, pinned_prompts, trim_history};
 use crate::providers::{ToolCall, ToolCallId};
 use crate::store::{HistoryStore, Message, Role, SqliteStore};
 

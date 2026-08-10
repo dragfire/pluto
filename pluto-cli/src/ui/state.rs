@@ -21,7 +21,7 @@ use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent};
 use crate::ui::frame::EmissionState;
 use crate::ui::geometry::inline_content_width;
 use crate::ui::header_tips::HeaderTips;
-use crate::ui::model::{ApprovalAction, Mode, Screen, StatusLineConfig, UiLayout};
+use crate::ui::model::{ApprovalAction, Screen, StatusLineConfig, UiLayout};
 use crate::ui::render::FramePresentation;
 use crate::ui::view;
 
@@ -62,24 +62,20 @@ impl UiState {
         &mut self.model
     }
 
-    /// Apply persisted mode/layout preferences onto a fresh model, falling back
+    /// Apply persisted layout preferences onto a fresh model, falling back
     /// to the screen defaults for unknown/blank values. The reducer equivalent
-    /// of config bootstrap: the only production path that writes the mode/layout
+    /// of config bootstrap: the only production path that writes the layout
     /// outside a reducer transition.
-    pub fn apply_config(&mut self, mode: Option<Mode>, layout: Option<UiLayout>) {
-        self.apply_config_with_statusline(mode, layout, None, None);
+    pub fn apply_config(&mut self, layout: Option<UiLayout>) {
+        self.apply_config_with_statusline(layout, None, None);
     }
 
     pub fn apply_config_with_statusline(
         &mut self,
-        mode: Option<Mode>,
         layout: Option<UiLayout>,
         statusline: Option<&[String]>,
         statusline_order: Option<&[String]>,
     ) {
-        if let Some(mode) = mode {
-            self.model.mode = mode;
-        }
         if let Some(layout) = layout {
             self.model.layout = layout;
         }
@@ -91,6 +87,16 @@ impl UiState {
     /// like `apply_config`.
     pub fn set_context_limit(&mut self, tokens: u32) {
         self.model.set_context_limit(tokens);
+    }
+
+    /// Record the active agent name. Bootstrap-time write; every later change
+    /// goes through `AgentEvent::AgentSwitchAccepted`.
+    pub fn set_agent(&mut self, name: String) {
+        self.model.agent = name;
+    }
+
+    pub fn set_agent_catalog(&mut self, agents: Vec<crate::ui::agent_picker::AgentChoice>) {
+        self.model.set_agent_catalog(agents);
     }
 
     /// Record the active model id (status line + `default_model` persistence).
@@ -291,10 +297,11 @@ impl UiState {
                     vec![UiEffect::Quit]
                 }
             }
-            Key::Ctrl('t') => {
-                self.model.toggle_mode();
-                vec![UiEffect::PersistPreferences]
-            }
+            // Global agent cycling. Sits alongside the other global chords,
+            // below the overlay, approval, and statusline-editor guards above,
+            // so BackTab inside the model picker still cycles providers and
+            // BackTab at an approval prompt is still swallowed.
+            Key::BackTab => self.model.cycle_agent().into_iter().collect(),
             Key::Ctrl('l') => {
                 self.model.cycle_layout();
                 vec![UiEffect::PersistPreferences]
@@ -375,7 +382,32 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
             model.reject_model_switch(&id, reason);
             Vec::new()
         }
-        event => {
+        AgentEvent::AgentSwitchAccepted { agent } => {
+            model.accept_agent_switch(agent).into_iter().collect()
+        }
+        AgentEvent::AgentSwitchQueued { agent } => {
+            model.queue_agent_switch(agent);
+            Vec::new()
+        }
+        AgentEvent::AgentSwitchRejected { agent, reason } => {
+            model.reject_agent_switch(&agent, reason);
+            Vec::new()
+        }
+        // Everything else is presentation, which `Screen` owns. Enumerated
+        // rather than caught by `event =>`: the catch-all here is what let the
+        // switch acknowledgements above compile into silence when they were
+        // first added.
+        event @ (AgentEvent::TextChunk(_)
+        | AgentEvent::ReasoningChunk(_)
+        | AgentEvent::ApprovalRequested { .. }
+        | AgentEvent::ToolBatch { .. }
+        | AgentEvent::ToolStarted { .. }
+        | AgentEvent::ToolResult { .. }
+        | AgentEvent::StreamUsage { .. }
+        | AgentEvent::TurnComplete
+        | AgentEvent::TurnCancelled
+        | AgentEvent::Error(_)
+        | AgentEvent::Notice(_)) => {
             model.on_event(event);
             Vec::new()
         }
@@ -973,7 +1005,7 @@ mod tests {
         assert!(
             !state
                 .screen()
-                .statusline_visible(crate::ui::model::StatusLine::Mode)
+                .statusline_visible(crate::ui::model::StatusLine::Agent)
         );
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Enter)),
@@ -982,7 +1014,7 @@ mod tests {
         assert!(
             !state
                 .screen()
-                .statusline_visible(crate::ui::model::StatusLine::Mode)
+                .statusline_visible(crate::ui::model::StatusLine::Agent)
         );
         assert!(state.screen().input_chars().is_empty());
     }
@@ -990,7 +1022,9 @@ mod tests {
     #[test]
     fn selecting_statusline_from_the_root_palette_leaves_the_editor_open() {
         let mut state = UiState::new(test_registry());
-        for key in [Key::Char('/'), Key::Down, Key::Down, Key::Enter] {
+        // Three downs, not two: `/agent` now sits between `/theme` and
+        // `/statusline` in registry order.
+        for key in [Key::Char('/'), Key::Down, Key::Down, Key::Down, Key::Enter] {
             state.reduce(UiEvent::Key(key));
         }
         assert!(state.screen().statusline_editor());
@@ -1012,7 +1046,7 @@ mod tests {
                 .statusline_order()
                 .map(StatusLine::label)
                 .collect::<Vec<_>>(),
-            vec!["layout", "mode", "context", "input", "output", "model"]
+            vec!["layout", "agent", "context", "input", "output", "model"]
         );
         state.reduce(UiEvent::Key(Key::Char(' ')));
         state.reduce(UiEvent::Key(Key::ShiftDown));
@@ -1022,9 +1056,9 @@ mod tests {
                 .statusline_order()
                 .map(StatusLine::label)
                 .collect::<Vec<_>>(),
-            vec!["layout", "context", "mode", "input", "output", "model"]
+            vec!["layout", "context", "agent", "input", "output", "model"]
         );
-        assert!(!state.screen().statusline_visible(StatusLine::Mode));
+        assert!(!state.screen().statusline_visible(StatusLine::Agent));
     }
 
     #[test]
@@ -1042,7 +1076,7 @@ mod tests {
         assert!(
             state
                 .screen()
-                .statusline_visible(crate::ui::model::StatusLine::Mode)
+                .statusline_visible(crate::ui::model::StatusLine::Agent)
         );
     }
 

@@ -308,6 +308,9 @@ mod transition_idle {
             AgentInput::CancelRequested,
             AgentInput::StreamingStarted,
             AgentInput::ReasoningStarted,
+            AgentInput::AgentSwitchRequested {
+                agent: "plan".to_string(),
+            },
         ] {
             let next = transition(AgentState::Idle, &input);
             assert_eq!(
@@ -2346,6 +2349,269 @@ tools = "maybe"
                 .map(|message| message.content)
                 .collect();
             assert_eq!(contents, ["first", "second"]);
+        }
+    }
+
+    /// The agent switch surface. These cover the promise the queue makes: the
+    /// swap reaches the engine, it never lands inside a turn, and the user is
+    /// told which of the two happened.
+    mod agent_switching {
+        use super::*;
+
+        /// Drain events until one matches, or fail the test.
+        ///
+        /// A switch is announced amid ordinary turn traffic, so every assertion
+        /// here has to skip past chunks and notices; a bare `recv()` would make
+        /// these tests fail on event ordering rather than on behavior.
+        async fn wait_for(
+            event_rx: &mut mpsc::Receiver<AgentEvent>,
+            matches: impl Fn(&AgentEvent) -> bool,
+        ) -> AgentEvent {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let event = event_rx.recv().await.expect("event channel closed");
+                    if matches(&event) {
+                        return event;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for the expected event")
+        }
+
+        fn spec(name: &str, provider: &str, max_turns: usize, tools: ToolFilter) -> Arc<dyn Agent> {
+            Arc::new(AgentSpec {
+                name: name.to_string(),
+                provider: provider.to_string(),
+                system_prompt: format!("You are {name}."),
+                tools,
+                max_turns,
+                max_history_bytes: None,
+            })
+        }
+
+        /// A resolver over a fixed table, standing in for the CLI's catalog.
+        fn resolver() -> pluto_engine::agent::SpecResolver {
+            Arc::new(|selection: &pluto_engine::agent::AgentSelection| {
+                match selection.agent.as_str() {
+                    "test" => Ok(spec("test", "mock", 80, ToolFilter::All)),
+                    "reader" => Ok(spec(
+                        "reader",
+                        "mock",
+                        1,
+                        ToolFilter::Subset(vec!["read_file".to_string()]),
+                    )),
+                    other => Err(format!("unknown agent: {other}").into()),
+                }
+            })
+        }
+
+        #[tokio::test]
+        async fn switching_between_turns_applies_immediately() {
+            let provider = MockProvider::new("mock", vec![]);
+            let (runner, _input_tx, _input_rx, _event_rx) = build_mock_runner(provider, vec![]);
+            let runner = Arc::new(
+                Arc::try_unwrap(runner)
+                    .unwrap_or_else(|_| panic!("sole owner"))
+                    .with_spec_resolver(resolver()),
+            );
+
+            runner.set_agent("reader").await.unwrap();
+
+            assert_eq!(runner.selection().agent, "reader");
+            // The model half is untouched by an agent switch — that is what
+            // makes the two independent axes.
+            assert_eq!(runner.selection().model, "mock");
+        }
+
+        #[tokio::test]
+        async fn switching_to_an_unknown_agent_leaves_the_active_one_alone() {
+            let provider = MockProvider::new("mock", vec![]);
+            let (runner, _input_tx, _input_rx, _event_rx) = build_mock_runner(provider, vec![]);
+            let runner = Arc::new(
+                Arc::try_unwrap(runner)
+                    .unwrap_or_else(|_| panic!("sole owner"))
+                    .with_spec_resolver(resolver()),
+            );
+
+            let error = runner.set_agent("ghost").await.unwrap_err();
+
+            assert!(error.to_string().contains("ghost"), "{error}");
+            assert_eq!(runner.selection().agent, "test");
+        }
+
+        /// Without a resolver, switching must fail loudly. A silent no-op here
+        /// would look exactly like the cosmetic mode toggle this replaced.
+        #[tokio::test]
+        async fn switching_without_a_resolver_is_an_error_not_a_no_op() {
+            let provider = MockProvider::new("mock", vec![]);
+            let (runner, _input_tx, _input_rx, _event_rx) = build_mock_runner(provider, vec![]);
+
+            let error = runner.set_agent("reader").await.unwrap_err();
+
+            assert!(error.to_string().contains("disabled"), "{error}");
+            assert_eq!(runner.selection().agent, "test");
+        }
+
+        /// The queue's whole contract in one test: asked for mid-turn, reported
+        /// as queued rather than swallowed, and applied once the turn ends.
+        #[tokio::test]
+        async fn a_switch_requested_mid_turn_is_announced_and_applied_at_the_turn_boundary() {
+            let provider = MockProvider::blocking(
+                "mock",
+                // No `Done`: the turn must still be in flight when the switch
+                // is requested, which is the whole point of these two tests.
+                vec![StreamEvent::TextChunk("thinking".to_string())],
+            );
+            let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+            let runner = Arc::new(
+                Arc::try_unwrap(runner)
+                    .unwrap_or_else(|_| panic!("sole owner"))
+                    .with_spec_resolver(resolver()),
+            );
+
+            let loop_runner = Arc::clone(&runner);
+            let handle =
+                tokio::spawn(async move { loop_runner.run_loop("queued", input_rx).await });
+
+            input_tx
+                .send(AgentInput::Prompt("go".to_string()))
+                .await
+                .unwrap();
+            wait_for(&mut event_rx, |event| {
+                matches!(event, AgentEvent::TextChunk(_))
+            })
+            .await;
+
+            runner.request_agent_switch("reader").await.unwrap();
+
+            let queued = wait_for(&mut event_rx, |event| {
+                matches!(event, AgentEvent::AgentSwitchQueued { .. })
+            })
+            .await;
+            assert!(matches!(
+                &queued,
+                AgentEvent::AgentSwitchQueued { agent } if agent == "reader"
+            ));
+            // Still the old agent: a queued switch that had already taken
+            // effect would be the bug this design exists to prevent.
+            assert_eq!(runner.selection().agent, "test");
+
+            input_tx.send(AgentInput::CancelRequested).await.unwrap();
+
+            let accepted = wait_for(&mut event_rx, |event| {
+                matches!(event, AgentEvent::AgentSwitchAccepted { .. })
+            })
+            .await;
+            assert!(matches!(
+                &accepted,
+                AgentEvent::AgentSwitchAccepted { agent } if agent == "reader"
+            ));
+            assert_eq!(runner.selection().agent, "reader");
+
+            input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
+            handle.await.unwrap().unwrap();
+        }
+
+        /// A bad name must be rejected while the user is still looking at the
+        /// keystroke, not queued and then failed at some later boundary.
+        #[tokio::test]
+        async fn an_unknown_agent_is_rejected_at_request_time_even_mid_turn() {
+            let provider = MockProvider::blocking(
+                "mock",
+                // No `Done`: the turn must still be in flight when the switch
+                // is requested, which is the whole point of these two tests.
+                vec![StreamEvent::TextChunk("thinking".to_string())],
+            );
+            let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+            let runner = Arc::new(
+                Arc::try_unwrap(runner)
+                    .unwrap_or_else(|_| panic!("sole owner"))
+                    .with_spec_resolver(resolver()),
+            );
+
+            let loop_runner = Arc::clone(&runner);
+            let handle =
+                tokio::spawn(async move { loop_runner.run_loop("rejected", input_rx).await });
+
+            input_tx
+                .send(AgentInput::Prompt("go".to_string()))
+                .await
+                .unwrap();
+            wait_for(&mut event_rx, |event| {
+                matches!(event, AgentEvent::TextChunk(_))
+            })
+            .await;
+
+            runner.request_agent_switch("ghost").await.unwrap();
+
+            let rejected = wait_for(&mut event_rx, |event| {
+                matches!(event, AgentEvent::AgentSwitchRejected { .. })
+            })
+            .await;
+            assert!(matches!(
+                &rejected,
+                AgentEvent::AgentSwitchRejected { agent, .. } if agent == "ghost"
+            ));
+            assert_eq!(runner.selection().agent, "test");
+
+            input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
+            handle.await.unwrap().unwrap();
+        }
+
+        /// `max_turns` used to be read once at boot, so a swapped-in agent ran
+        /// under the previous agent's budget.
+        #[tokio::test]
+        async fn a_swapped_in_agent_brings_its_own_turn_limit() {
+            let provider = LoopingProvider {
+                call_number: AtomicUsize::new(0),
+            };
+            let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+                "mock",
+                Arc::new(provider),
+                vec![Arc::new(DelayedTool {
+                    name: "repeat",
+                    delay: Duration::from_millis(1),
+                })],
+                ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            );
+            let runner = Arc::new(
+                Arc::try_unwrap(runner)
+                    .unwrap_or_else(|_| panic!("sole owner"))
+                    .with_spec_resolver(Arc::new(
+                        |selection: &pluto_engine::agent::AgentSelection| {
+                            match selection.agent.as_str() {
+                                // One turn, and every tool allowed so the limit is
+                                // the only thing that can stop the loop.
+                                "capped" => Ok(spec("capped", "mock", 1, ToolFilter::All)),
+                                other => Err(format!("unknown agent: {other}").into()),
+                            }
+                        },
+                    )),
+            );
+
+            runner.set_agent("capped").await.unwrap();
+
+            let loop_runner = Arc::clone(&runner);
+            let handle =
+                tokio::spawn(async move { loop_runner.run_loop("capped", input_rx).await });
+
+            input_tx
+                .send(AgentInput::Prompt("go".to_string()))
+                .await
+                .unwrap();
+
+            let error = wait_for(&mut event_rx, |event| {
+                matches!(event, AgentEvent::Error(message) if message.contains("maximum turn limit"))
+            })
+            .await;
+            assert!(
+                matches!(&error, AgentEvent::Error(message) if message.contains("(1)")),
+                "the swapped-in agent's limit of 1 should govern, got {error:?}"
+            );
+
+            input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
+            handle.await.unwrap().unwrap();
         }
     }
 }

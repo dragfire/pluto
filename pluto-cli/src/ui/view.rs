@@ -45,7 +45,7 @@ mod tests {
     use crate::theme::Theme;
     use crate::ui::components::text::row_text;
     use crate::ui::model::{
-        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Screen, ToolGroupMember, UiLayout,
+        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, ToolGroupMember, UiLayout,
     };
     use crate::ui::render::{Span, encode_line};
     use crossterm::style::Color;
@@ -756,9 +756,9 @@ mod tests {
     }
 
     #[test]
-    fn mode_defaults_to_build() {
+    fn the_agent_defaults_to_build() {
         let screen = Screen::new();
-        assert_eq!(screen.mode, Mode::Build);
+        assert_eq!(screen.agent, "build");
     }
 
     #[test]
@@ -1604,10 +1604,15 @@ mod tests {
             insta::assert_snapshot!(format!("palette-filter-{ui_layout:?}"), text.join("\n"));
         }
 
-        for (group, name) in [("theme", "palette-theme"), ("layout", "palette-layout")] {
+        // Row index, not a name lookup: `/agent` sits between `/theme` and
+        // `/layout`, so the count is part of what these goldens pin.
+        for (group, name, downs) in [
+            ("theme", "palette-theme", 0),
+            ("layout", "palette-layout", 2),
+        ] {
             let mut screen = Screen::new();
             screen.push_char('/');
-            if group == "layout" {
+            for _ in 0..downs {
                 screen.palette_down();
             }
             assert!(screen.palette_enter());
@@ -1626,6 +1631,48 @@ mod tests {
             let frame = layout(&screen, 80, 40, &Theme::dark());
             let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
             insta::assert_snapshot!(format!("palette-no-match-{ui_layout:?}"), text.join("\n"));
+        }
+    }
+
+    /// The agent picker at three widths, plus the queued-switch status segment.
+    ///
+    /// Width 20 is the one that matters: `[build →plan]` is the widest string
+    /// the status line gained, and how it truncates has to be reviewed rather
+    /// than assumed.
+    #[test]
+    fn golden_agent_picker_and_queued_switch() {
+        for width in [20u16, 40u16, 80u16] {
+            let mut screen = Screen::new();
+            screen.set_agent_catalog(vec![
+                crate::ui::agent_picker::AgentChoice::new(
+                    "build",
+                    Some("Full-access coding agent".into()),
+                    "built-in",
+                ),
+                crate::ui::agent_picker::AgentChoice::new(
+                    "plan",
+                    Some("Read-only planning agent".into()),
+                    "built-in",
+                ),
+                crate::ui::agent_picker::AgentChoice::new(
+                    "reviewer",
+                    Some("Reviews a diff".into()),
+                    "file",
+                ),
+            ]);
+            screen.open_agent_picker();
+            let frame = layout(&screen, width, 40, &Theme::dark());
+            let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
+            insta::assert_snapshot!(format!("agent-picker-{width}"), text.join("\n"));
+        }
+
+        for width in [20u16, 80u16] {
+            let mut screen = Screen::new();
+            screen.start_session("session-id", "tip");
+            screen.queue_agent_switch("plan".to_string());
+            let frame = layout(&screen, width, 40, &Theme::dark());
+            let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
+            insta::assert_snapshot!(format!("agent-queued-{width}"), text.join("\n"));
         }
     }
 

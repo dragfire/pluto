@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -6,7 +7,8 @@ use pluto_engine::store::HistoryStore;
 
 use super::renderer::ActiveRenderer;
 use crate::config::{CliConfig, StatusLinePreferences};
-use crate::paths::config_path;
+use crate::paths::{config_path, state_path};
+use crate::state::CliState;
 use crate::theme::{ThemeCatalog, ThemeSelection};
 use crate::ui::contract::{PromptDispatch, UiEffect};
 use crate::ui::model::Screen;
@@ -24,6 +26,11 @@ pub(super) struct ExecuteContext<'a, H: HistoryStore + Send + Sync + 'static> {
     renderer: &'a mut ActiveRenderer,
     active_theme: &'a mut ThemeSelection,
     catalog: &'a ThemeCatalog,
+    /// CLI-local machine state (MRU lists), written on the same effect that
+    /// persists preferences. Not a `HistoryStore`: `ui/` still names no store,
+    /// and conversation persistence still goes through the runner alone.
+    cli_state: &'a mut CliState,
+    workspace: &'a Path,
 }
 
 impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
@@ -33,6 +40,8 @@ impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
         renderer: &'a mut ActiveRenderer,
         active_theme: &'a mut ThemeSelection,
         catalog: &'a ThemeCatalog,
+        cli_state: &'a mut CliState,
+        workspace: &'a Path,
     ) -> Self {
         Self {
             runner,
@@ -40,6 +49,8 @@ impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
             renderer,
             active_theme,
             catalog,
+            cli_state,
+            workspace,
         }
     }
 
@@ -91,14 +102,28 @@ impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
             UiEffect::RequestModelSwitch {
                 id,
                 reasoning_effort,
-                persist: _,
+                persist,
             } => {
+                if persist {
+                    self.cli_state.touch_model(&id);
+                }
                 // The engine validates and swaps first, then announces the
                 // result on the same event channel the reducer consumes. The
                 // UI therefore cannot expose or persist a rejected request.
                 self.runner
                     .request_model_switch_with_options(&id, reasoning_effort)
                     .await?;
+                ExecutionOutcome::Continue
+            }
+            UiEffect::RequestAgentSwitch { name, persist } => {
+                // Same shape as the model switch: ask, and let the engine's
+                // acknowledgement decide what the screen commits. The MRU is
+                // recorded here rather than on acceptance because it records
+                // what the user asked for, which is true either way.
+                if persist {
+                    self.cli_state.touch_agent(&name, self.workspace);
+                }
+                self.runner.request_agent_switch(&name).await?;
                 ExecutionOutcome::Continue
             }
             UiEffect::ClearTranscript => {
@@ -112,7 +137,7 @@ impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
                 ExecutionOutcome::Continue
             }
             UiEffect::PersistPreferences => {
-                persist_ui_config(screen, self.active_theme);
+                persist_ui_config(screen, self.active_theme, self.cli_state);
                 ExecutionOutcome::Continue
             }
             UiEffect::Quit => ExecutionOutcome::Quit,
@@ -129,7 +154,12 @@ pub(super) enum ExecutionOutcome {
 
 /// Write the current screen mode/layout and bundled theme back to the global
 /// config, `~/.pluto/config.toml`.
-fn persist_ui_config(screen: &Screen, selection: &ThemeSelection) {
+fn persist_ui_config(screen: &Screen, selection: &ThemeSelection, cli_state: &CliState) {
+    if let Ok(path) = state_path()
+        && let Err(error) = cli_state.store(&path)
+    {
+        tracing::warn!(%error, "failed to persist CLI state");
+    }
     let ThemeSelection::Bundled(theme_name) = selection else {
         return;
     };
@@ -144,7 +174,7 @@ fn persist_ui_config(screen: &Screen, selection: &ThemeSelection) {
         .collect::<Vec<_>>();
     if let Err(error) = CliConfig::persist_ui_with_statusline_ordered(
         config_path.to_str().unwrap(),
-        screen.mode.label(),
+        (!screen.agent.is_empty()).then_some(screen.agent.as_str()),
         screen.layout.label(),
         theme_name,
         (!screen.model.is_empty()).then_some(screen.model.as_str()),

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ui::command::{
-    ArgumentSchema, CommandId, CommandParseError, CommandPath, CommandRegistry, CompletionItem,
-    MODEL_SELECT_COMMAND, STATUSLINE_COMMAND,
+    AGENT_SELECT_COMMAND, ArgumentSchema, CommandId, CommandParseError, CommandPath,
+    CommandRegistry, CompletionItem, MODEL_SELECT_COMMAND, STATUSLINE_COMMAND,
 };
 use crate::ui::components::transcript::reasoning_may_clip;
 use crate::ui::toolview::is_truncated;
@@ -13,6 +13,7 @@ use pluto_engine::agent::{ApprovalCall, ApprovalDecision, ToolStatus};
 use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
 use pluto_engine::store::{Message as StoredMessage, Role};
 
+use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model_picker::{ModelChoice, ModelPickerState};
 use crate::ui::overlay::{OverlayAction, OverlayState};
@@ -257,37 +258,6 @@ fn expansion_of(content: &LiveContent) -> Option<LiveContent> {
     }
 }
 
-/// Agent operating mode, surfaced in the status line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Plan,
-    Build,
-}
-
-impl Mode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Mode::Plan => "plan",
-            Mode::Build => "build",
-        }
-    }
-
-    pub fn from_label(label: &str) -> Option<Self> {
-        match label {
-            "plan" => Some(Mode::Plan),
-            "build" => Some(Mode::Build),
-            _ => None,
-        }
-    }
-
-    pub fn toggle(self) -> Self {
-        match self {
-            Mode::Plan => Mode::Build,
-            Mode::Build => Mode::Plan,
-        }
-    }
-}
-
 /// The terminal layout / presentation grammar. Two modes, per the chosen
 /// design (`docs/tui-designs-stress.html`, design A):
 /// - `Transcript`: full chrome — `›` echo prefix, `∴` reasoning, boxed input,
@@ -347,7 +317,7 @@ impl UiLayout {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusLine {
-    Mode,
+    Agent,
     Layout,
     Context,
     Input,
@@ -357,7 +327,7 @@ pub enum StatusLine {
 
 impl StatusLine {
     pub const ALL: [Self; 6] = [
-        Self::Mode,
+        Self::Agent,
         Self::Layout,
         Self::Context,
         Self::Input,
@@ -366,13 +336,27 @@ impl StatusLine {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Mode => "mode",
+            Self::Agent => "agent",
             Self::Layout => "layout",
             Self::Context => "context",
             Self::Input => "input",
             Self::Output => "output",
             Self::Model => "model",
         }
+    }
+
+    /// Parse a configured segment name.
+    ///
+    /// `"mode"` is accepted as a legacy alias for `agent`: the segment was
+    /// renamed when the cosmetic plan/build toggle became a real agent switch,
+    /// and an existing `[ui] statusline` on disk still spells it the old way.
+    /// The next persist rewrites it as `"agent"`.
+    pub fn from_label(label: &str) -> Option<Self> {
+        if label == "mode" {
+            tracing::debug!("accepted the legacy status-line segment name 'mode' as 'agent'");
+            return Some(Self::Agent);
+        }
+        Self::ALL.into_iter().find(|status| status.label() == label)
     }
 }
 
@@ -406,9 +390,7 @@ impl StatusLineConfig {
         let mut order = Vec::with_capacity(StatusLine::ALL.len());
         let source = configured_order.unwrap_or(labels);
         for name in source {
-            if let Some(status) = StatusLine::ALL
-                .into_iter()
-                .find(|status| status.label() == name)
+            if let Some(status) = StatusLine::from_label(name)
                 && !order.contains(&status)
             {
                 order.push(status);
@@ -424,7 +406,12 @@ impl StatusLineConfig {
             visible: 0,
         };
         for status in StatusLine::ALL {
-            config.set(status, labels.iter().any(|label| label == status.label()));
+            config.set(
+                status,
+                labels
+                    .iter()
+                    .any(|label| StatusLine::from_label(label) == Some(status)),
+            );
         }
         config
     }
@@ -769,7 +756,17 @@ pub struct Screen {
     pub input: String,
     pub input_tokens: u32,
     pub output_tokens: u32,
-    pub mode: Mode,
+    /// The active agent's name, shown in the status line and persisted as
+    /// `[agent] active` on switch. Unlike the `Mode` enum it replaced, this is
+    /// only ever set from an engine `AgentSwitchAccepted` — the UI never
+    /// decides on its own that the agent changed.
+    pub agent: String,
+    /// Agent the engine has queued to apply at the end of the current turn.
+    /// Rendered next to the active one so a deferred switch is visible rather
+    /// than looking like a dropped keystroke.
+    pub(crate) queued_agent: Option<String>,
+    agent_choices: Vec<AgentChoice>,
+    pending_agent_switch: Option<AgentSwitchIntent>,
     /// The active model id (e.g. `opencode/deepseek-v4-flash-free`), surfaced in
     /// the status line and written back as `default_model` on switch. Empty when
     /// none is set (unit-test screens). Purely display/session state.
@@ -802,6 +799,12 @@ pub struct Screen {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentSwitchIntent {
+    pub(crate) name: String,
+    pub(crate) persist: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModelSwitchIntent {
     pub(crate) id: String,
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
@@ -827,7 +830,10 @@ impl Screen {
             input: String::new(),
             input_tokens: 0,
             output_tokens: 0,
-            mode: Mode::Build,
+            agent: "build".to_string(),
+            queued_agent: None,
+            agent_choices: Vec::new(),
+            pending_agent_switch: None,
             model: String::new(),
             reasoning_effort: None,
             model_choices: Vec::new(),
@@ -1246,6 +1252,10 @@ impl Screen {
                     self.open_model_picker();
                     return true;
                 }
+                if command.as_str() == AGENT_SELECT_COMMAND {
+                    self.open_agent_picker();
+                    return true;
+                }
                 let descriptor = registry
                     .command(&command)
                     .expect("completion command exists");
@@ -1434,9 +1444,25 @@ impl Screen {
         matches!(self.busy, BusyState::Cancelling)
     }
 
-    pub fn toggle_mode(&mut self) {
-        self.mode = self.mode.toggle();
-        self.cement_session_update(format!("Mode changed to {}", self.mode.label()));
+    /// Shift+Tab: ask the engine for the next agent in catalog order.
+    ///
+    /// Returns an effect rather than mutating `agent`, because a switch is the
+    /// engine's to grant. The predecessor of this method flipped a label and
+    /// told the user the mode had changed while the engine kept running the
+    /// old agent's tools.
+    pub fn cycle_agent(&mut self) -> Option<UiEffect> {
+        if self.pending_agent_switch.is_some() || self.agent_choices.len() < 2 {
+            return None;
+        }
+        let index = self
+            .agent_choices
+            .iter()
+            .position(|choice| choice.name == self.agent)
+            .unwrap_or(0);
+        let next = self.agent_choices[(index + 1) % self.agent_choices.len()]
+            .name
+            .clone();
+        self.request_agent_switch(next, true)
     }
 
     pub fn cycle_layout(&mut self) {
@@ -1480,6 +1506,75 @@ impl Screen {
         self.overlay.as_ref()?.model_picker_ref()
     }
 
+    pub fn set_agent_catalog(&mut self, agents: Vec<AgentChoice>) {
+        self.agent_choices = agents;
+    }
+
+    pub fn agent_choices(&self) -> &[AgentChoice] {
+        &self.agent_choices
+    }
+
+    pub fn open_agent_picker(&mut self) {
+        if self.pending_agent_switch.is_some() {
+            return;
+        }
+        self.palette = None;
+        self.input.clear();
+        self.command_error = None;
+        self.overlay = Some(OverlayState::agent_picker(AgentPickerState::new(
+            self.agent_choices.clone(),
+            &self.agent,
+        )));
+    }
+
+    pub fn agent_picker(&self) -> Option<&AgentPickerState> {
+        self.overlay.as_ref()?.agent_picker_ref()
+    }
+
+    /// Register a non-overlay agent switch, such as `/agent <name>` or
+    /// Shift+Tab.
+    pub(crate) fn request_agent_switch(&mut self, name: String, persist: bool) -> Option<UiEffect> {
+        self.prepare_overlay_effect(UiEffect::RequestAgentSwitch { name, persist })
+    }
+
+    /// The engine applied the switch. Only here does `agent` move.
+    pub(crate) fn accept_agent_switch(&mut self, name: String) -> Option<UiEffect> {
+        // A queued switch lands one turn after it was requested, by which time
+        // `pending_agent_switch` has been cleared by the queue notice. So the
+        // acceptance is honoured either way, and `persist` defaults to true for
+        // the queued case — the user asked for it, the delay was ours.
+        let persist = self
+            .pending_agent_switch
+            .take()
+            .is_none_or(|intent| intent.persist);
+        self.queued_agent = None;
+        if self.agent == name {
+            return None;
+        }
+        self.agent = name;
+        self.cement_session_update(format!("Agent changed to {}", self.agent));
+        persist.then_some(UiEffect::PersistPreferences)
+    }
+
+    /// The engine accepted the switch but a turn is in flight.
+    ///
+    /// The pending intent is released here: the request has been answered, and
+    /// holding it would block the user from queueing a different agent before
+    /// the turn ends.
+    pub(crate) fn queue_agent_switch(&mut self, name: String) {
+        self.pending_agent_switch = None;
+        self.cement_session_update(format!(
+            "Agent switch to {name} queued; applies when this turn ends"
+        ));
+        self.queued_agent = Some(name);
+    }
+
+    pub(crate) fn reject_agent_switch(&mut self, name: &str, reason: String) {
+        self.pending_agent_switch = None;
+        self.queued_agent = None;
+        self.cement_session_update(format!("Agent switch to {name} rejected: {reason}"));
+    }
+
     pub fn overlay(&self) -> Option<&OverlayState> {
         self.overlay.as_ref()
     }
@@ -1518,6 +1613,18 @@ impl Screen {
     }
 
     fn prepare_overlay_effect(&mut self, effect: UiEffect) -> Option<UiEffect> {
+        if let UiEffect::RequestAgentSwitch { name, persist } = &effect {
+            // One request in flight at a time, so a burst of Shift+Tab presses
+            // cannot leave the screen holding an intent for an agent the engine
+            // never heard about.
+            if self.pending_agent_switch.is_some() {
+                return None;
+            }
+            self.pending_agent_switch = Some(AgentSwitchIntent {
+                name: name.clone(),
+                persist: *persist,
+            });
+        }
         if let UiEffect::RequestModelSwitch {
             id,
             reasoning_effort,
@@ -1768,7 +1875,7 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::{
-        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Mode, Rail, ReasoningState, Screen,
+        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Rail, ReasoningState, Screen, UiEffect,
         UiLayout, paragraph_boundary,
     };
     use crate::ui::command::test_registry;
@@ -1823,14 +1930,101 @@ mod tests {
         assert_eq!(UiLayout::from_label("zen"), Some(UiLayout::Zen));
     }
 
+    /// Cycling asks; it does not decide. The predecessor of this method
+    /// mutated the label directly and told the user the mode had changed while
+    /// the engine kept running the previous agent's tools.
     #[test]
-    fn mode_toggles_between_plan_and_build() {
+    fn cycling_requests_the_next_agent_without_moving_the_active_one() {
         let mut screen = Screen::new();
-        assert_eq!(screen.mode, Mode::Build);
-        screen.toggle_mode();
-        assert_eq!(screen.mode, Mode::Plan);
-        screen.toggle_mode();
-        assert_eq!(screen.mode, Mode::Build);
+        screen.set_agent_catalog(vec![
+            crate::ui::agent_picker::AgentChoice::new("build", None, "built-in"),
+            crate::ui::agent_picker::AgentChoice::new("plan", None, "built-in"),
+        ]);
+
+        let effect = screen.cycle_agent().expect("a switch request");
+
+        assert_eq!(
+            effect,
+            UiEffect::RequestAgentSwitch {
+                name: "plan".to_string(),
+                persist: true
+            }
+        );
+        assert_eq!(screen.agent, "build");
+    }
+
+    #[test]
+    fn cycling_wraps_and_refuses_while_a_request_is_in_flight() {
+        let mut screen = Screen::new();
+        screen.set_agent_catalog(vec![
+            crate::ui::agent_picker::AgentChoice::new("build", None, "built-in"),
+            crate::ui::agent_picker::AgentChoice::new("plan", None, "built-in"),
+        ]);
+
+        assert!(screen.cycle_agent().is_some());
+        // Second press before the engine answers must not queue a second
+        // request for an agent the engine has not heard about.
+        assert!(screen.cycle_agent().is_none());
+
+        screen.accept_agent_switch("plan".to_string());
+        assert_eq!(screen.agent, "plan");
+        let effect = screen.cycle_agent().expect("wraps to the first agent");
+        assert_eq!(
+            effect,
+            UiEffect::RequestAgentSwitch {
+                name: "build".to_string(),
+                persist: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_lone_agent_has_nothing_to_cycle_to() {
+        let mut screen = Screen::new();
+        screen.set_agent_catalog(vec![crate::ui::agent_picker::AgentChoice::new(
+            "build", None, "built-in",
+        )]);
+        assert!(screen.cycle_agent().is_none());
+    }
+
+    /// The queue must leave a durable trace. A statusline marker alone
+    /// disappears the moment the switch lands, and the user's evidence that
+    /// their keystroke registered goes with it.
+    #[test]
+    fn a_queued_switch_is_cemented_and_marked_before_it_lands() {
+        let mut screen = Screen::new();
+        screen.start_session("s", "tip");
+        screen.set_agent_catalog(vec![
+            crate::ui::agent_picker::AgentChoice::new("build", None, "built-in"),
+            crate::ui::agent_picker::AgentChoice::new("plan", None, "built-in"),
+        ]);
+        screen.cycle_agent();
+
+        screen.queue_agent_switch("plan".to_string());
+
+        assert_eq!(screen.queued_agent.as_deref(), Some("plan"));
+        assert_eq!(screen.agent, "build");
+        assert!(screen.cemented.iter().any(|item| matches!(
+            &item.content,
+            LiveContent::SessionUpdate(text) if text.contains("queued")
+        )));
+
+        screen.accept_agent_switch("plan".to_string());
+        assert_eq!(screen.agent, "plan");
+        assert_eq!(screen.queued_agent, None);
+    }
+
+    #[test]
+    fn a_rejected_switch_leaves_the_active_agent_and_says_why() {
+        let mut screen = Screen::new();
+        screen.start_session("s", "tip");
+        screen.reject_agent_switch("ghost", "unknown agent".to_string());
+
+        assert_eq!(screen.agent, "build");
+        assert!(screen.cemented.iter().any(|item| matches!(
+            &item.content,
+            LiveContent::SessionUpdate(text) if text.contains("unknown agent")
+        )));
     }
 
     #[test]
@@ -1850,7 +2044,7 @@ mod tests {
         );
         screen.set_model("provider/next".to_string());
         screen.cement_session_metadata_update();
-        screen.toggle_mode();
+        screen.accept_agent_switch("plan".to_string());
         screen.set_layout(UiLayout::Zen);
         assert!(matches!(
             screen.cemented[0].content,
@@ -2289,7 +2483,7 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 6);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 7);
         assert!(screen.palette_enter_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/theme ");
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 8);

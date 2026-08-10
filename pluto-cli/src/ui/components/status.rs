@@ -35,7 +35,16 @@ impl View for StatusView {
 impl StatusLine {
     fn parts(self, screen: &crate::ui::model::Screen, theme: &crate::theme::Theme) -> Vec<Span> {
         match self {
-            Self::Mode => vec![styled(&format!("[{}]", screen.mode.label()), theme.status)],
+            // A queued switch renders inline (`[build →plan]`) rather than
+            // waiting for the turn to end: the user pressed a key, and the
+            // status line is where they look to see whether it registered.
+            Self::Agent => match &screen.queued_agent {
+                None => vec![styled(&format!("[{}]", screen.agent), theme.status)],
+                Some(next) => vec![styled(
+                    &format!("[{} \u{2192}{next}]", screen.agent),
+                    theme.status,
+                )],
+            },
             Self::Layout => vec![styled(&format!(" {}", screen.layout.label()), theme.muted)],
             Self::Context => vec![
                 styled("  ctx ", theme.muted),

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::PathBuf;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct CliConfig {
@@ -20,8 +21,12 @@ pub struct StatusLinePreferences<'a> {
 /// the global config so they survive restarts.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct UiConfig {
-    #[serde(default = "UiConfig::default_mode")]
-    pub mode: String,
+    /// Deprecated: the old cosmetic `plan`/`build` mode toggle. Read-only, and
+    /// only so an existing install that sat on `plan` starts there once; the
+    /// active agent now lives in `[agent] active`, the key the engine already
+    /// reads. Never written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     #[serde(default = "UiConfig::default_layout")]
     pub layout: String,
     /// Maximum number of reflowed transcript rows replayed into native
@@ -42,7 +47,7 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            mode: Self::default_mode(),
+            mode: None,
             layout: Self::default_layout(),
             resize_reflow_max_rows: Self::default_resize_reflow_max_rows(),
             context_limit: None,
@@ -53,10 +58,6 @@ impl Default for UiConfig {
 }
 
 impl UiConfig {
-    fn default_mode() -> String {
-        "build".to_string()
-    }
-
     fn default_layout() -> String {
         "transcript".to_string()
     }
@@ -108,17 +109,17 @@ impl CliConfig {
     /// the existing value untouched rather than clearing it.
     pub fn persist_ui(
         path: &str,
-        mode: &str,
+        agent: Option<&str>,
         layout: &str,
         theme: &str,
         default_model: Option<&str>,
     ) -> Result<()> {
-        Self::persist_ui_with_effort(path, mode, layout, theme, default_model, None)
+        Self::persist_ui_with_effort(path, agent, layout, theme, default_model, None)
     }
 
     pub fn persist_ui_with_effort(
         path: &str,
-        mode: &str,
+        agent: Option<&str>,
         layout: &str,
         theme: &str,
         default_model: Option<&str>,
@@ -126,7 +127,7 @@ impl CliConfig {
     ) -> Result<()> {
         Self::persist_ui_with_statusline(
             path,
-            mode,
+            agent,
             layout,
             theme,
             default_model,
@@ -137,7 +138,7 @@ impl CliConfig {
 
     pub fn persist_ui_with_statusline(
         path: &str,
-        mode: &str,
+        agent: Option<&str>,
         layout: &str,
         theme: &str,
         default_model: Option<&str>,
@@ -146,7 +147,7 @@ impl CliConfig {
     ) -> Result<()> {
         Self::persist_ui_with_statusline_ordered(
             path,
-            mode,
+            agent,
             layout,
             theme,
             default_model,
@@ -160,7 +161,7 @@ impl CliConfig {
 
     pub fn persist_ui_with_statusline_ordered(
         path: &str,
-        mode: &str,
+        agent: Option<&str>,
         layout: &str,
         theme: &str,
         default_model: Option<&str>,
@@ -192,11 +193,25 @@ impl CliConfig {
             }
         }
 
+        // The active agent belongs in `[agent] active` — the key the engine
+        // reads at bootstrap — so there is exactly one on-disk home for it. The
+        // legacy `[ui] mode` is dropped on the way past, which is what retires
+        // it for an existing install.
+        if let Some(agent) = agent {
+            let agent_entry = table
+                .entry("agent")
+                .or_insert_with(|| toml::Value::Table(Default::default()));
+            let agent_table = agent_entry
+                .as_table_mut()
+                .context("[agent] must be a table")?;
+            agent_table.insert("active".to_string(), toml::Value::String(agent.to_string()));
+        }
+
         let ui = table
             .entry("ui")
             .or_insert_with(|| toml::Value::Table(Default::default()));
         let ui_table = ui.as_table_mut().context("[ui] must be a table")?;
-        ui_table.insert("mode".to_string(), toml::Value::String(mode.to_string()));
+        ui_table.remove("mode");
         ui_table.insert(
             "layout".to_string(),
             toml::Value::String(layout.to_string()),
@@ -258,7 +273,7 @@ mod tests {
         )
         .unwrap();
 
-        CliConfig::persist_ui(path.to_str().unwrap(), "plan", "zen", "light", None).unwrap();
+        CliConfig::persist_ui(path.to_str().unwrap(), Some("plan"), "zen", "light", None).unwrap();
 
         let content = fs::read_to_string(&path).unwrap();
         assert!(
@@ -266,8 +281,8 @@ mod tests {
             "engine key lost:\n{content}"
         );
         assert!(
-            content.contains("mode = \"plan\""),
-            "mode missing:\n{content}"
+            content.contains("active = \"plan\""),
+            "active agent missing:\n{content}"
         );
         assert!(
             content.contains("layout = \"zen\""),
@@ -287,7 +302,6 @@ mod tests {
         );
 
         let parsed: CliConfig = toml::from_str(&content).unwrap();
-        assert_eq!(parsed.ui.mode, "plan");
         assert_eq!(parsed.ui.layout, "zen");
         assert_eq!(parsed.ui.resize_reflow_max_rows, 321);
         assert_eq!(parsed.theme.name.as_deref(), Some("light"));
@@ -328,7 +342,7 @@ max_context_size = 262144
         )
         .unwrap();
 
-        CliConfig::persist_ui(path.to_str().unwrap(), "build", "zen", "dark", None).unwrap();
+        CliConfig::persist_ui(path.to_str().unwrap(), Some("build"), "zen", "dark", None).unwrap();
 
         let engine = pluto_engine::config::EngineConfig::load(path.to_str().unwrap()).unwrap();
         assert_eq!(engine.active_model(), "opencode/deepseek-v4-flash-free");
@@ -377,7 +391,7 @@ max_context_size = 200000
         // Switch to a different model; the catalog must be preserved.
         CliConfig::persist_ui(
             path.to_str().unwrap(),
-            "build",
+            Some("build"),
             "zen",
             "dark",
             Some("openrouter/ling-tiny-free"),
@@ -404,7 +418,8 @@ max_context_size = 200000
         fs::write(&path, "").unwrap();
 
         let parsed: CliConfig = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(parsed.ui.mode, "build");
+        // The legacy key is dropped on write; the agent lives in `[agent]`.
+        assert_eq!(parsed.ui.mode, None);
         assert_eq!(parsed.ui.layout, "transcript");
         assert_eq!(parsed.ui.resize_reflow_max_rows, 10_000);
 
@@ -423,7 +438,7 @@ max_context_size = 200000
 
         CliConfig::persist_ui_with_statusline_ordered(
             path.to_str().unwrap(),
-            "build",
+            Some("build"),
             "transcript",
             "dark",
             None,
@@ -462,7 +477,7 @@ max_context_size = 200000
 
         CliConfig::persist_ui_with_effort(
             path.to_str().unwrap(),
-            "build",
+            Some("build"),
             "transcript",
             "dark",
             None,
@@ -474,7 +489,7 @@ max_context_size = 200000
 
         CliConfig::persist_ui_with_effort(
             path.to_str().unwrap(),
-            "build",
+            Some("build"),
             "transcript",
             "dark",
             None,
@@ -533,4 +548,94 @@ pub fn resume_arg(args: &[String]) -> Result<Option<ResumeTarget>> {
 /// Whether `--sessions` was passed, which lists sessions and exits.
 pub fn sessions_arg(args: &[String]) -> bool {
     args.iter().any(|argument| argument == "--sessions")
+}
+
+/// Parse `--agent <name>` / `--agent=<name>`: start on a named agent instead of
+/// the one in `[agent] active`.
+pub fn agent_arg(args: &[String]) -> Result<Option<String>> {
+    valued_arg(args, "--agent").map(|value| value.map(|(value, _)| value))
+}
+
+/// Parse `--agent-file <path>` / `--agent-file=<path>`: load one agent
+/// definition and start on it. The only source allowed to shadow a built-in.
+pub fn agent_file_arg(args: &[String]) -> Result<Option<PathBuf>> {
+    Ok(valued_arg(args, "--agent-file")?.map(|(value, _)| PathBuf::from(value)))
+}
+
+/// Shared spelling for `--flag value` and `--flag=value`, matching the ad-hoc
+/// style of `resume_arg` and `theme_file_arg` rather than pulling in a parser.
+///
+/// Returns the value and the index it was found at. A repeat is an error: the
+/// alternative is silently honouring one of two conflicting requests.
+fn valued_arg(args: &[String], flag: &str) -> Result<Option<(String, usize)>> {
+    let inline = format!("{flag}=");
+    let mut found: Option<(String, usize)> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = &args[index];
+        let parsed = if argument == flag {
+            match args.get(index + 1) {
+                Some(value) if !value.starts_with("--") => {
+                    index += 1;
+                    Some(value.clone())
+                }
+                _ => bail!("{flag} requires a value"),
+            }
+        } else {
+            argument
+                .strip_prefix(&inline)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        if let Some(parsed) = parsed
+            && found.replace((parsed, index)).is_some()
+        {
+            bail!("{flag} may only be specified once");
+        }
+        index += 1;
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod arg_tests {
+    use super::{agent_arg, agent_file_arg};
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn both_spellings_of_agent_parse() {
+        assert_eq!(
+            agent_arg(&args(&["--agent", "reviewer"]))
+                .unwrap()
+                .as_deref(),
+            Some("reviewer")
+        );
+        assert_eq!(
+            agent_arg(&args(&["--agent=reviewer"])).unwrap().as_deref(),
+            Some("reviewer")
+        );
+        assert_eq!(agent_arg(&args(&["--verbose"])).unwrap(), None);
+    }
+
+    /// A bare `--agent` swallowing the next flag would start the wrong agent
+    /// and drop the flag, which is two silent failures for one typo.
+    #[test]
+    fn a_valueless_agent_flag_is_an_error() {
+        assert!(agent_arg(&args(&["--agent"])).is_err());
+        assert!(agent_arg(&args(&["--agent", "--verbose"])).is_err());
+    }
+
+    #[test]
+    fn a_repeated_agent_flag_is_an_error() {
+        assert!(agent_arg(&args(&["--agent", "a", "--agent", "b"])).is_err());
+    }
+
+    #[test]
+    fn agent_file_parses_a_path() {
+        let parsed = agent_file_arg(&args(&["--agent-file", "./r.md"])).unwrap();
+        assert_eq!(parsed.as_deref(), Some(std::path::Path::new("./r.md")));
+    }
 }

@@ -1,0 +1,261 @@
+//! Markdown-with-frontmatter agent files.
+//!
+//! A system prompt is prose. Forcing it into a TOML string (`[[agents]]`) meant
+//! escaping, indentation guesswork, and no way to keep the prompt under version
+//! control next to the notes that explain it. The file format here puts the
+//! settings in a `+++` TOML block and the prompt in the body, where prose
+//! belongs.
+
+use std::path::Path;
+
+use serde::Deserialize;
+
+use super::catalog::{AgentCatalogError, AgentDefinition, AgentSource};
+use super::spec::{AgentSpec, ToolFilter, default_max_turns};
+
+/// The fence that opens and closes the frontmatter block. `+++` rather than
+/// `---`: the block is TOML, and `---` is the YAML convention. Using the wrong
+/// fence invites YAML in a TOML parser and an error message that blames the
+/// wrong thing.
+const FENCE: &str = "+++";
+
+/// The settings half of an agent file.
+///
+/// `deny_unknown_fields` because the failure it prevents is silent: a
+/// `max_tokens = 40` typo for `max_turns` would otherwise parse cleanly and the
+/// agent would run with a limit the author never set.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Frontmatter {
+    /// Defaults to the file stem, so the common case needs no key at all.
+    #[serde(default)]
+    name: Option<String>,
+    /// `None` means "follow whatever model is active", which is what a custom
+    /// agent almost always wants. A value here pins the agent to one provider
+    /// and survives model switches.
+    #[serde(default)]
+    provider: Option<String>,
+    /// One line, shown beside the name in `/agent` and the picker.
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tools: ToolFilter,
+    #[serde(default = "default_max_turns")]
+    max_turns: usize,
+    #[serde(default)]
+    max_history_bytes: Option<usize>,
+}
+
+/// Parse one agent file. `source` is what the definition will report as its
+/// origin — the caller knows whether this came from the agents directory or
+/// from `--agent-file`, and the parser does not.
+pub(super) fn parse(
+    path: &Path,
+    contents: &str,
+    source: AgentSource,
+) -> Result<AgentDefinition, AgentCatalogError> {
+    let (frontmatter, body) = split(path, contents)?;
+
+    let frontmatter: Frontmatter =
+        toml::from_str(frontmatter).map_err(|error| AgentCatalogError::Frontmatter {
+            path: path.to_path_buf(),
+            source: error,
+        })?;
+
+    let body = body.trim();
+    if body.is_empty() {
+        return Err(AgentCatalogError::EmptyBody {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default();
+    let name = match frontmatter.name {
+        Some(name) => {
+            // Not an error: `--agent-file /tmp/x.md` has no meaningful stem, and
+            // a rename should not be a hard failure. But a disagreement is
+            // nearly always a half-finished rename, and silence there costs an
+            // afternoon.
+            if !stem.is_empty() && stem != name {
+                tracing::warn!(
+                    path = %path.display(),
+                    file_stem = stem,
+                    declared = %name,
+                    "agent file name disagrees with its file stem; the declared name wins"
+                );
+            }
+            name
+        }
+        None => stem.to_string(),
+    };
+    if name.trim().is_empty() {
+        return Err(AgentCatalogError::MissingName {
+            path: path.to_path_buf(),
+        });
+    }
+
+    Ok(AgentDefinition::new(
+        AgentSpec {
+            name,
+            // Empty means unpinned. `AgentCatalog::resolve` substitutes the
+            // active model, which is what keeps agent choice and model choice
+            // independent axes.
+            provider: frontmatter.provider.unwrap_or_default(),
+            system_prompt: body.to_string(),
+            tools: frontmatter.tools,
+            max_turns: frontmatter.max_turns,
+            max_history_bytes: frontmatter.max_history_bytes,
+        },
+        source,
+        frontmatter.description,
+    ))
+}
+
+/// Split a file into its frontmatter block and its body.
+///
+/// The opening fence must be the first non-empty line and must be alone on that
+/// line; a `+++` appearing inside the prompt body is therefore not a terminator
+/// candidate, because the search stops at the first closing fence.
+fn split<'a>(path: &Path, contents: &'a str) -> Result<(&'a str, &'a str), AgentCatalogError> {
+    let text = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    let mut lines = text.lines();
+
+    match lines.next().map(str::trim) {
+        Some(first) if first == FENCE => {}
+        _ => {
+            return Err(AgentCatalogError::MissingFrontmatter {
+                path: path.to_path_buf(),
+            });
+        }
+    }
+
+    // Offsets rather than a re-join: the body must survive byte-for-byte,
+    // including its blank lines, because it is a prompt and whitespace in a
+    // prompt is authored.
+    let after_open = line_offset(text, 1);
+    let mut cursor = after_open;
+    for line in lines {
+        if line.trim() == FENCE {
+            let body_start = cursor + line.len();
+            let body = text[body_start..].strip_prefix('\n').unwrap_or("");
+            return Ok((&text[after_open..cursor], body));
+        }
+        cursor += line.len() + 1;
+    }
+
+    Err(AgentCatalogError::UnterminatedFrontmatter {
+        path: path.to_path_buf(),
+    })
+}
+
+/// Byte offset of the start of line `n` (0-indexed), clamped to the end.
+fn line_offset(text: &str, n: usize) -> usize {
+    let mut offset = 0;
+    for _ in 0..n {
+        match text[offset..].find('\n') {
+            Some(index) => offset += index + 1,
+            None => return text.len(),
+        }
+    }
+    offset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn parse_str(name: &str, contents: &str) -> Result<AgentDefinition, AgentCatalogError> {
+        let path = PathBuf::from(format!("/agents/{name}.md"));
+        parse(&path, contents, AgentSource::Markdown(path.clone()))
+    }
+
+    #[test]
+    fn a_full_file_round_trips_into_a_spec() {
+        let definition = parse_str(
+            "reviewer",
+            "+++\nname = \"reviewer\"\nprovider = \"openrouter\"\ndescription = \"Reviews\"\ntools = [\"read_file\"]\nmax_turns = 40\nmax_history_bytes = 2048\n+++\n\nYou review code.\n",
+        )
+        .expect("valid agent file");
+
+        assert_eq!(definition.name(), "reviewer");
+        assert_eq!(definition.description(), Some("Reviews"));
+        let spec = definition.spec();
+        assert_eq!(spec.provider, "openrouter");
+        assert_eq!(spec.system_prompt, "You review code.");
+        assert_eq!(
+            spec.tools,
+            ToolFilter::Subset(vec!["read_file".to_string()])
+        );
+        assert_eq!(spec.max_turns, 40);
+        assert_eq!(spec.max_history_bytes, Some(2048));
+    }
+
+    #[test]
+    fn an_empty_frontmatter_takes_the_name_from_the_file_stem_and_pins_no_provider() {
+        let definition = parse_str("reviewer", "+++\n+++\nYou review code.\n").expect("valid");
+        assert_eq!(definition.name(), "reviewer");
+        assert_eq!(definition.spec().provider, "");
+        assert_eq!(definition.spec().max_turns, default_max_turns());
+        assert_eq!(definition.spec().tools, ToolFilter::All);
+    }
+
+    /// Blank lines inside a prompt are authored, and a parser that normalizes
+    /// them changes what the model reads.
+    #[test]
+    fn the_body_keeps_its_interior_blank_lines() {
+        let definition = parse_str("a", "+++\n+++\nFirst.\n\nSecond.\n").expect("valid");
+        assert_eq!(definition.spec().system_prompt, "First.\n\nSecond.");
+    }
+
+    #[test]
+    fn a_fence_inside_the_body_is_not_a_terminator() {
+        let definition =
+            parse_str("a", "+++\nmax_turns = 3\n+++\nUse +++ carefully.\n").expect("valid");
+        assert_eq!(definition.spec().system_prompt, "Use +++ carefully.");
+        assert_eq!(definition.spec().max_turns, 3);
+    }
+
+    #[test]
+    fn a_file_without_an_opening_fence_is_rejected() {
+        assert!(matches!(
+            parse_str("a", "You review code.\n"),
+            Err(AgentCatalogError::MissingFrontmatter { .. })
+        ));
+    }
+
+    #[test]
+    fn an_unterminated_fence_is_rejected() {
+        assert!(matches!(
+            parse_str("a", "+++\nmax_turns = 3\nYou review code.\n"),
+            Err(AgentCatalogError::UnterminatedFrontmatter { .. })
+        ));
+    }
+
+    #[test]
+    fn an_empty_body_is_rejected_because_the_body_is_the_system_prompt() {
+        assert!(matches!(
+            parse_str("a", "+++\nmax_turns = 3\n+++\n\n   \n"),
+            Err(AgentCatalogError::EmptyBody { .. })
+        ));
+    }
+
+    /// The whole point of `deny_unknown_fields`: a near-miss key must not be
+    /// silently ignored.
+    #[test]
+    fn a_misspelled_key_is_an_error_rather_than_a_setting_that_does_nothing() {
+        assert!(matches!(
+            parse_str("a", "+++\nmax_tokens = 3\n+++\nPrompt.\n"),
+            Err(AgentCatalogError::Frontmatter { .. })
+        ));
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_does_not_hide_the_opening_fence() {
+        let definition = parse_str("a", "\u{feff}+++\n+++\nPrompt.\n").expect("valid");
+        assert_eq!(definition.spec().system_prompt, "Prompt.");
+    }
+}

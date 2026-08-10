@@ -15,12 +15,13 @@ use crate::config::CliConfig;
 use crate::control;
 use crate::mock;
 use crate::theme::{Theme, ThemeCatalog, ThemeSelection};
+use crate::ui::agent_picker::AgentChoice;
 use crate::ui::command::builtin_registry;
 use crate::ui::contract::{
     Key, PromptDispatch, Reducer, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
 };
 use crate::ui::geometry::{Position, Size, inline_content_width};
-use crate::ui::model::{Mode, UiLayout};
+use crate::ui::model::UiLayout;
 use crate::ui::render::RenderIntent;
 use crate::ui::state::UiState;
 
@@ -44,6 +45,16 @@ pub(super) struct RunAppArgs<'a> {
     /// The configured model catalog (`[models]`), used to build `/model`.
     pub(super) models: std::collections::BTreeMap<String, ModelDescriptor>,
     pub(super) reasoning_effort: Option<pluto_engine::config::ReasoningEffort>,
+    /// The agent this run starts on, shown in the status line.
+    pub(super) agent: String,
+    /// Every agent the catalog offers, in cycle order, used to build `/agent`
+    /// and the picker.
+    pub(super) agents: Vec<AgentChoice>,
+    /// CLI-local machine state (MRU lists). Owned by the effect executor, not
+    /// by `ui/`.
+    pub(super) cli_state: crate::state::CliState,
+    /// Workspace root, the key `CliState` records the last agent against.
+    pub(super) workspace: std::path::PathBuf,
 }
 
 enum UiMessage {
@@ -77,21 +88,27 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         context_limit,
         model,
         models,
+        agent,
+        agents,
+        cli_state,
+        workspace,
         reasoning_effort,
     } = args;
+    let mut cli_state = cli_state;
     let runner = Arc::clone(&runtime_session.runner);
     let event_rx = runtime_session.take_event_rx()?;
     let input_rx = runtime_session.take_input_rx()?;
 
     let mut state = UiState::new(Arc::new(
-        builtin_registry(&catalog, &models).map_err(|error| anyhow::anyhow!(error))?,
+        builtin_registry(&catalog, &models, &agents).map_err(|error| anyhow::anyhow!(error))?,
     ));
     state.apply_config_with_statusline(
-        Mode::from_label(&cli_config.ui.mode),
         UiLayout::from_label(&cli_config.ui.layout),
         cli_config.ui.statusline.as_deref(),
         cli_config.ui.statusline_order.as_deref(),
     );
+    state.set_agent(agent);
+    state.set_agent_catalog(agents);
     state.set_model(model);
     state.set_model_catalog(&models);
     state.set_reasoning_effort(reasoning_effort);
@@ -167,6 +184,8 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
                         &mut renderer,
                         &mut active_theme,
                         &catalog,
+                        &mut cli_state,
+                        &workspace,
                     ).await?;
                     (needs_draw, outcome, LoopTimer::None)
                 }
@@ -179,6 +198,8 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
                         &mut renderer,
                         &mut active_theme,
                         &catalog,
+                        &mut cli_state,
+                        &workspace,
                     ).await?;
                     (needs_draw, outcome, LoopTimer::None)
                 }
@@ -477,6 +498,8 @@ async fn handle_terminal_event<H: HistoryStore + Send + Sync + 'static>(
     renderer: &mut ActiveRenderer,
     active_theme: &mut ThemeSelection,
     catalog: &ThemeCatalog,
+    cli_state: &mut crate::state::CliState,
+    workspace: &std::path::Path,
 ) -> Result<(bool, ExecutionOutcome)> {
     match event {
         crossterm::event::Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press => {
@@ -490,6 +513,8 @@ async fn handle_terminal_event<H: HistoryStore + Send + Sync + 'static>(
                 renderer,
                 active_theme,
                 catalog,
+                cli_state,
+                workspace,
             )
             .await
             .map(|outcome| (true, outcome))
@@ -517,6 +542,8 @@ async fn handle_ui_message<H: HistoryStore + Send + Sync + 'static>(
     renderer: &mut ActiveRenderer,
     active_theme: &mut ThemeSelection,
     catalog: &ThemeCatalog,
+    cli_state: &mut crate::state::CliState,
+    workspace: &std::path::Path,
 ) -> Result<(bool, ExecutionOutcome)> {
     let (effects, dispatch, needs_draw) = match message {
         UiMessage::Agent(event) => (
@@ -548,6 +575,8 @@ async fn handle_ui_message<H: HistoryStore + Send + Sync + 'static>(
         renderer,
         active_theme,
         catalog,
+        cli_state,
+        workspace,
     )
     .await
     .map(|outcome| (needs_draw, outcome))
@@ -563,8 +592,18 @@ async fn execute_effects<H: HistoryStore + Send + Sync + 'static>(
     renderer: &mut ActiveRenderer,
     active_theme: &mut ThemeSelection,
     catalog: &ThemeCatalog,
+    cli_state: &mut crate::state::CliState,
+    workspace: &std::path::Path,
 ) -> Result<ExecutionOutcome> {
-    let mut context = ExecuteContext::new(runner, session_id, renderer, active_theme, catalog);
+    let mut context = ExecuteContext::new(
+        runner,
+        session_id,
+        renderer,
+        active_theme,
+        catalog,
+        cli_state,
+        workspace,
+    );
     let mut outcome = ExecutionOutcome::Continue;
     for effect in effects {
         if context.execute(effect, dispatch, state.screen()).await? == ExecutionOutcome::Quit {

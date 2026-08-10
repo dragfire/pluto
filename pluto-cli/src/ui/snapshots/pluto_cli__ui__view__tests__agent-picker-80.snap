@@ -1,0 +1,16 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+────────────────────────────────────────────────────────────────────────────────
+Select an agent (type to search)
+↑↓ navigate • Enter select • Esc cancel
+
+› build                built-in  Full-access coding agent ← current
+  plan                 built-in  Read-only planning agent
+  reviewer             file      Reviews a diff
+────────────────────────────────────────────────────────────────────────────────
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ›                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build] transcript  ctx 0/200k  in 0  out 0

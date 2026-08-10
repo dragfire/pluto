@@ -1,5 +1,16 @@
 # ACP support via a `pluto-acp` workspace member
 
+## Status (superseded in part)
+
+`--agent-file` is **implemented**, and not as this plan assumed. It takes a
+Markdown file with a `+++` TOML frontmatter block, not a bare `[[agents]]` TOML
+`AgentSpec` — a system prompt is prose and does not belong in a TOML string. The
+loader is `pluto-engine/src/agent/markdown.rs`, reached through
+`AgentCatalog::builder().with_file(..)`; see `docs/AGENTS_AUTHORING.md`. Phase 4
+below therefore needs only the `pluto acp` subcommand wiring, not the flag or
+the loader. The `ToolApprover` seam in Phase 1 is still unbuilt.
+
+
 **Status:** not started. Describes future work.
 
 ## Context
