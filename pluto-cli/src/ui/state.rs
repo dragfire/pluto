@@ -705,6 +705,34 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_model_switch_events_do_not_discard_the_pending_request() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().request_model_switch(
+            "provider/requested".into(),
+            Some(ReasoningEffort::High),
+            true,
+        );
+
+        state.reduce(UiEvent::Agent(AgentEvent::ModelSwitchAccepted {
+            id: "provider/stale".into(),
+            reasoning_effort: Some(ReasoningEffort::High),
+        }));
+        state.reduce(UiEvent::Agent(AgentEvent::ModelSwitchRejected {
+            id: "provider/stale".into(),
+            reason: "stale response".into(),
+        }));
+
+        assert_eq!(
+            state
+                .screen()
+                .pending_model_switch()
+                .map(|intent| intent.id.as_str()),
+            Some("provider/requested")
+        );
+        assert!(state.screen().cemented.is_empty());
+    }
+
+    #[test]
     fn accepted_model_switch_commits_and_persists_after_engine_acknowledgement() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_model("provider/initial".to_string());

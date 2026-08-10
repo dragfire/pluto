@@ -769,10 +769,12 @@ mod tests {
         let registry = benchmark_registry();
         let size = Size::new(120, 40);
         let mut screen = Screen::new();
-        screen.cemented.push(CementedItem::new(
-            1,
-            LiveContent::Echo("durable transcript".to_string()),
-        ));
+        for id in 1..=48 {
+            screen.cemented.push(CementedItem::new(
+                id,
+                LiveContent::Echo(format!("durable transcript {id:02}")),
+            ));
+        }
         let compiler = FrameCompiler::new(Theme::dark());
         let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
         let initial = compiler.compile_with_registry(&screen, size, &registry);
@@ -796,5 +798,23 @@ mod tests {
             .expect("closed inline picker frame");
         let close_ops = driver.backend_mut().drain_last();
         assert!(!close_ops.contains(&TermOp::ClearVisibleAndScrollback));
+
+        let terminal = driver.backend();
+        let transcript = terminal
+            .scrollback_lines()
+            .into_iter()
+            .chain(terminal.visible_lines())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for id in 1..=48 {
+            assert_eq!(
+                transcript
+                    .matches(&format!("durable transcript {id:02}"))
+                    .count(),
+                1,
+                "cemented row {id} was duplicated or lost across the overlay transition"
+            );
+        }
+        assert!(!transcript.contains("Select a model"));
     }
 }

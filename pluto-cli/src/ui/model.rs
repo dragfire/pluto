@@ -1193,7 +1193,7 @@ impl Screen {
         id: String,
         reasoning_effort: Option<ReasoningEffort>,
     ) -> Option<UiEffect> {
-        let Some(intent) = self.pending_model_switch.take() else {
+        let Some(intent) = self.pending_model_switch.as_ref() else {
             tracing::warn!(model = %id, "ignored model switch acknowledgement without a pending request");
             return None;
         };
@@ -1205,13 +1205,23 @@ impl Screen {
             );
             return None;
         }
+        let persist = intent.persist;
+        self.pending_model_switch = None;
         self.set_model(id);
         self.cement_session_metadata_update();
         self.set_reasoning_effort(reasoning_effort);
-        intent.persist.then_some(UiEffect::PersistPreferences)
+        persist.then_some(UiEffect::PersistPreferences)
     }
 
     pub(crate) fn reject_model_switch(&mut self, id: &str, reason: String) {
+        let Some(intent) = self.pending_model_switch.as_ref() else {
+            tracing::warn!(model = %id, "ignored model switch rejection without a pending request");
+            return;
+        };
+        if intent.id != id {
+            tracing::warn!(requested = %intent.id, rejected = %id, "ignored mismatched model switch rejection");
+            return;
+        }
         self.pending_model_switch = None;
         self.on_model_switch_rejected(format!("Model switch to {id} rejected: {reason}"));
     }

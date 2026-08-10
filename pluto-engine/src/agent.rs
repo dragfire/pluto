@@ -623,7 +623,7 @@ impl<H: HistoryStore> AgentRunner<H> {
         *self
             .reasoning_effort
             .write()
-            .expect("reasoning effort lock poisoned") = effort;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = effort;
     }
 
     fn request_options(&self) -> LlmRequestOptions {
@@ -631,7 +631,7 @@ impl<H: HistoryStore> AgentRunner<H> {
             reasoning_effort: *self
                 .reasoning_effort
                 .read()
-                .expect("reasoning effort lock poisoned"),
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         }
     }
 

@@ -94,7 +94,7 @@ impl ModelPickerState {
             providers,
             provider_index: 0,
             selected,
-            scroll: 0,
+            scroll: selected.saturating_sub(7),
             search: String::new(),
             effort_index: 0,
             current_effort,
@@ -243,7 +243,7 @@ impl ModelPickerState {
     fn reset_selection(&mut self) {
         let count = self.filtered_indices().len();
         self.selected = self.selected.min(count.saturating_sub(1));
-        self.scroll = 0;
+        self.scroll = self.selected.saturating_sub(7);
         self.sync_effort();
     }
 
@@ -304,6 +304,21 @@ mod tests {
         assert_eq!(
             choice.effort_options(),
             vec![Some(ReasoningEffort::Low), Some(ReasoningEffort::High)]
+        );
+    }
+
+    #[test]
+    fn current_model_is_visible_when_it_starts_below_the_first_page() {
+        let models = (0..12)
+            .map(|index| model(&format!("provider/model-{index:02}"), "provider", vec![]))
+            .collect();
+        let picker = ModelPickerState::new(models, "provider/model-10", None);
+
+        let (visible, _) = picker.visible_indices(8);
+        assert!(visible.iter().any(|index| picker.is_selected_model(*index)));
+        assert_eq!(
+            picker.selected_model().map(|model| model.id.as_str()),
+            Some("provider/model-10")
         );
     }
 }
