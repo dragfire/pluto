@@ -77,17 +77,22 @@ impl Tool for ReadFileTool {
         raw_args: &str,
         ctx: &ExecutionContext,
         _grant: crate::tools::ExecutionGrant,
-    ) -> Result<ToolOutput> {
+    ) -> crate::tools::Result<ToolOutput> {
         let args: ReadFileArgs = serde_json::from_str(raw_args)?;
-        if let Some(start) = args.start_line {
-            ensure!(start > 0, "start_line must be a positive one-based integer");
+        if let Some(start) = args.start_line
+            && start == 0
+        {
+            return Err(anyhow::anyhow!("start_line must be a positive one-based integer").into());
         }
         if let Some(end) = args.end_line {
-            ensure!(end > 0, "end_line must be a positive one-based integer");
-            ensure!(
-                end >= args.start_line.unwrap_or(1),
-                "end_line must not precede start_line"
-            );
+            if end == 0 {
+                return Err(
+                    anyhow::anyhow!("end_line must be a positive one-based integer").into(),
+                );
+            }
+            if end < args.start_line.unwrap_or(1) {
+                return Err(anyhow::anyhow!("end_line must not precede start_line").into());
+            }
         }
         let target = ctx.resolve_existing(&args.absolute_path)?;
         let output_limit = ctx.policy().max_output_bytes();

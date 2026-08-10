@@ -1,9 +1,29 @@
-use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
 
 use crate::agent::AgentSpec;
 use std::collections::BTreeMap;
 use std::fs;
+
+/// Failures at the engine configuration-loading boundary.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("unable to read configuration {path}: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("unable to parse configuration {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+}
+
+pub type Result<T> = std::result::Result<T, ConfigError>;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct EngineConfig {
@@ -352,11 +372,14 @@ impl EngineConfig {
             .unwrap_or(&self.agent.active_provider)
     }
 
-    pub fn load(path: &str) -> Result<Self> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config file at {}", path))?;
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let content = fs::read_to_string(&path).map_err(|source| ConfigError::Read {
+            path: path.clone(),
+            source,
+        })?;
         let config: EngineConfig =
-            toml::from_str(&content).context("Failed to parse TOML config")?;
+            toml::from_str(&content).map_err(|source| ConfigError::Parse { path, source })?;
         Ok(config)
     }
 }

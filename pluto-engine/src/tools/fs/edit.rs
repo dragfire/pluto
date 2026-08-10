@@ -48,13 +48,14 @@ impl Tool for EditFileTool {
         raw_args: &str,
         ctx: &ExecutionContext,
         _grant: crate::tools::ExecutionGrant,
-    ) -> Result<ToolOutput> {
+    ) -> crate::tools::Result<ToolOutput> {
         let args: EditFileArgs = serde_json::from_str(raw_args)?;
-        ensure!(!args.old_text.is_empty(), "old_text must not be empty");
-        ensure!(
-            args.old_text != args.new_text,
-            "old_text and new_text must differ"
-        );
+        if args.old_text.is_empty() {
+            return Err(anyhow::anyhow!("old_text must not be empty").into());
+        }
+        if args.old_text == args.new_text {
+            return Err(anyhow::anyhow!("old_text and new_text must differ").into());
+        }
         validate_digest(args.expected_sha256.as_deref())?;
         let target = ctx.resolve_existing(&args.absolute_path)?;
         let workspace = ctx.workspace_root.clone();

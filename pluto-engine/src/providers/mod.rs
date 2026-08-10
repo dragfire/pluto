@@ -6,15 +6,56 @@ pub mod utils;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::config::{ModelConfig, OpenRouterConfig, ProvidersConfig, ReasoningEffort};
 use crate::registry::{Named, Registry};
 use crate::store::Message;
 use std::collections::BTreeMap;
+
+/// Stable failure categories at the provider boundary.
+///
+/// Provider implementations may have very different HTTP and streaming
+/// details, but callers need to distinguish credentials, transport, protocol,
+/// rate-limit, and unsupported-model failures without parsing display text.
+#[derive(Debug, Error)]
+pub enum ProviderError {
+    #[error("provider {provider:?} needs credential {credential}")]
+    Authentication {
+        provider: String,
+        credential: String,
+    },
+    #[error("transport failure from provider {provider:?}: {source}")]
+    Transport {
+        provider: String,
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("transport failure from provider {provider:?}: {message}")]
+    TransportMessage { provider: String, message: String },
+    #[error("provider {provider:?} rejected the request with HTTP {status}: {body}")]
+    Http {
+        provider: String,
+        status: u16,
+        body: String,
+    },
+    #[error("provider {provider:?} rate limited the request{retry_after}")]
+    RateLimited {
+        provider: String,
+        retry_after: String,
+    },
+    #[error("provider {provider:?} returned an invalid response: {message}")]
+    Protocol { provider: String, message: String },
+    #[error("provider configuration for {provider:?} is invalid: {message}")]
+    Configuration { provider: String, message: String },
+    #[error("provider {provider:?} does not support this request: {message}")]
+    Unsupported { provider: String, message: String },
+}
+
+pub type Result<T> = std::result::Result<T, ProviderError>;
 
 // --------- Streaming ------------
 #[derive(Debug)]
@@ -33,8 +74,9 @@ pub enum StreamEvent {
         usage: Option<TokenUsage>,
     },
 
-    // An error occurred mid-stream
-    Error(String),
+    // An error occurred mid-stream. It remains typed until the agent converts
+    // it into a frontend-facing `AgentEvent::Error` string.
+    Error(ProviderError),
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +133,7 @@ pub struct ToolCall {
     pub args: String,
 }
 
-type TokenStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
+pub type TokenStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
 
 pub trait SseStreamParser: Send + 'static {
     fn parse_event(&mut self, event: eventsource_stream::Event) -> Result<Vec<StreamEvent>>;
@@ -234,7 +276,10 @@ impl ProviderKind {
         ) {
             (Ok(key), _) => Ok(key),
             (Err(_), Some(fallback)) => Ok(fallback.to_string()),
-            (Err(_), None) => anyhow::bail!("needs {}", self.credential_env()),
+            (Err(_), None) => Err(ProviderError::Authentication {
+                provider: self.as_str().to_string(),
+                credential: self.credential_env().to_string(),
+            }),
         }
     }
 
@@ -439,7 +484,10 @@ fn provider_key(name: &str, config: &OpenRouterConfig) -> Result<String> {
         return Ok(key.clone());
     }
     let env_name = provider_key_env(name, config);
-    std::env::var(&env_name).with_context(|| format!("missing provider credential {env_name}"))
+    std::env::var(&env_name).map_err(|_| ProviderError::Authentication {
+        provider: name.to_string(),
+        credential: env_name,
+    })
 }
 
 fn provider_key_env(name: &str, config: &OpenRouterConfig) -> String {
@@ -457,13 +505,15 @@ fn register_additional_catalog(
 ) -> Result<()> {
     for (provider_name, provider_config) in &config.additional {
         if provider_config.provider_type != "openai" {
-            anyhow::bail!(
-                "provider {provider_name:?} has unsupported type {:?}; only \"openai\" is implemented",
-                provider_config.provider_type
-            );
+            return Err(ProviderError::Unsupported {
+                provider: provider_name.clone(),
+                message: format!(
+                    "type {:?}; only \"openai\" is implemented",
+                    provider_config.provider_type
+                ),
+            });
         }
-        let key = provider_key(provider_name, provider_config)
-            .map_err(|error| anyhow::anyhow!("provider {provider_name:?}: {error}"))?;
+        let key = provider_key(provider_name, provider_config)?;
         let entries = models
             .iter()
             .filter(|(_, entry)| entry.provider == *provider_name)
@@ -472,10 +522,12 @@ fn register_additional_catalog(
         if entries.is_empty() && !provider_config.model.is_empty() {
             let provider = openai_compatible_with_reasoning_key(
                 client.clone(),
-                provider_config
-                    .base_url
-                    .as_deref()
-                    .context("missing base_url")?,
+                provider_config.base_url.as_deref().ok_or_else(|| {
+                    ProviderError::Configuration {
+                        provider: provider_name.clone(),
+                        message: "missing base_url".to_string(),
+                    }
+                })?,
                 provider_config.model.clone(),
                 key.clone(),
                 "openai-compatible",
@@ -491,10 +543,12 @@ fn register_additional_catalog(
                 .and_then(|entry| entry.reasoning_key.clone());
             let provider = openai_compatible_with_reasoning_key(
                 client.clone(),
-                provider_config
-                    .base_url
-                    .as_deref()
-                    .context("missing base_url")?,
+                provider_config.base_url.as_deref().ok_or_else(|| {
+                    ProviderError::Configuration {
+                        provider: provider_name.clone(),
+                        message: "missing base_url".to_string(),
+                    }
+                })?,
                 model,
                 key.clone(),
                 "openai-compatible",
@@ -527,34 +581,33 @@ fn register_catalog(
 ) -> Result<()> {
     for (id, entry) in models {
         if entry.provider == "google" {
-            anyhow::bail!(
-                "model {id:?} names provider \"google\", which is not implemented; \
-                remove it from [models] or point it at a supported provider"
-            );
+            return Err(ProviderError::Unsupported {
+                provider: entry.provider.clone(),
+                message: format!(
+                    "model {id:?} names a provider that is not implemented; point it at a supported provider"
+                ),
+            });
         }
         if config.additional.contains_key(&entry.provider) {
             continue;
         }
-        // `anyhow::Error::to_string()` shows only the outermost context, not
-        // the chain, so the underlying reason (unknown kind / missing
-        // credential) is folded into the message text itself here rather
-        // than attached with `.context()`, which would silently drop it from
-        // anything that calls `.to_string()` instead of formatting with `{:#}`.
-        let kind = ProviderKind::try_from(entry.provider.as_str())
-            .map_err(|err| anyhow::anyhow!("model {id:?} names {err}"))?;
+        let kind = ProviderKind::try_from(entry.provider.as_str()).map_err(|err| {
+            ProviderError::Unsupported {
+                provider: entry.provider.clone(),
+                message: format!("model {id:?} names {err}"),
+            }
+        })?;
         let endpoint = endpoint_config(config, kind);
         let base_url = endpoint.and_then(|cfg| cfg.base_url.as_deref());
         let configured_key = endpoint.and_then(|cfg| cfg.api_key.as_deref());
-        let provider = kind
-            .build_with_key_and_reasoning(
-                client,
-                base_url,
-                entry.model.clone(),
-                configured_key,
-                entry.reasoning_key.clone(),
-                model_supports_reasoning(entry),
-            )
-            .map_err(|err| anyhow::anyhow!("model {id:?} {err}"))?;
+        let provider = kind.build_with_key_and_reasoning(
+            client,
+            base_url,
+            entry.model.clone(),
+            configured_key,
+            entry.reasoning_key.clone(),
+            model_supports_reasoning(entry),
+        )?;
         registry.register(id.clone(), provider);
     }
     Ok(())
@@ -568,30 +621,26 @@ pub async fn build_registry(
     let client = reqwest::Client::new();
 
     if let Some(oc_cfg) = &config.opencode {
-        let provider = ProviderKind::Opencode
-            .build_with_key(
-                &client,
-                oc_cfg.base_url.as_deref(),
-                oc_cfg.model.clone(),
-                oc_cfg.api_key.as_deref(),
-            )
-            .context("Missing OPENCODE_API_KEY")?;
+        let provider = ProviderKind::Opencode.build_with_key(
+            &client,
+            oc_cfg.base_url.as_deref(),
+            oc_cfg.model.clone(),
+            oc_cfg.api_key.as_deref(),
+        );
         if !oc_cfg.model.is_empty() {
-            registry.add(provider);
+            registry.add(provider?);
         }
     }
 
     if let Some(or_cfg) = &config.openrouter {
-        let provider = ProviderKind::Openrouter
-            .build_with_key(
-                &client,
-                or_cfg.base_url.as_deref(),
-                or_cfg.model.clone(),
-                or_cfg.api_key.as_deref(),
-            )
-            .context("Missing OPENROUTER_API_KEY")?;
+        let provider = ProviderKind::Openrouter.build_with_key(
+            &client,
+            or_cfg.base_url.as_deref(),
+            or_cfg.model.clone(),
+            or_cfg.api_key.as_deref(),
+        );
         if !or_cfg.model.is_empty() {
-            registry.add(provider);
+            registry.add(provider?);
         }
     }
 
@@ -899,7 +948,7 @@ mod usable_registry_tests {
                 while let Some(event) = stream.next().await {
                     event?;
                 }
-                Ok::<(), anyhow::Error>(())
+                Ok::<(), ProviderError>(())
             })
             .catch_unwind()
             .await;

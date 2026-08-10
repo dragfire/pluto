@@ -356,7 +356,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
 
 async fn shutdown_actor(
     runner: &Arc<pluto_engine::agent::AgentRunner<SqliteStore>>,
-    handle: &mut tokio::task::JoinHandle<Result<()>>,
+    handle: &mut tokio::task::JoinHandle<Result<(), pluto_engine::agent::AgentError>>,
 ) {
     if let Err(error) = runner.shutdown().await {
         tracing::debug!(%error, "headless actor was already unavailable during shutdown");
@@ -442,7 +442,7 @@ fn load_optional_config() -> Result<EngineConfig> {
     migrate_workspace_config()?;
     let config_path = config_path()?;
     if config_path.exists() {
-        EngineConfig::load(config_path.to_str().unwrap())
+        Ok(EngineConfig::load(&config_path)?)
     } else {
         Ok(EngineConfig::default())
     }

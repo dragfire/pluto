@@ -47,8 +47,7 @@ pub async fn run() -> Result<()> {
     if migrate_workspace_config()? {
         tracing::info!("migrated workspace pluto.toml to ~/.pluto/config.toml");
     }
-    let config = EngineConfig::load(config_path.to_str().unwrap())
-        .expect("~/.pluto/config.toml failed to load");
+    let config = EngineConfig::load(&config_path).expect("~/.pluto/config.toml failed to load");
     let log_level_filter = config.log_level.as_deref().unwrap_or("pluto=debug");
     let _guard = init_tracing(
         project_dirs.data_dir().join("logs"),

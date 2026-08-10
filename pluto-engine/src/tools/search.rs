@@ -77,9 +77,11 @@ impl Tool for SearchFilesTool {
         raw_args: &str,
         ctx: &ExecutionContext,
         _grant: crate::tools::ExecutionGrant,
-    ) -> Result<ToolOutput> {
+    ) -> crate::tools::Result<ToolOutput> {
         let args: SearchFilesArgs = serde_json::from_str(raw_args)?;
-        ensure!(!args.pattern.is_empty(), "pattern must not be empty");
+        if args.pattern.is_empty() {
+            return Err(anyhow::anyhow!("pattern must not be empty").into());
+        }
         let root = match &args.path {
             Some(path) => ctx.resolve_existing(path)?,
             None => ctx.workspace_root.clone(),
@@ -349,14 +351,14 @@ mod tests {
     }
 
     async fn search(ctx: &ExecutionContext, args: serde_json::Value) -> Result<String> {
-        SearchFilesTool
+        Ok(SearchFilesTool
             .execute(
                 &args.to_string(),
                 ctx,
                 crate::tools::ExecutionGrant::sandboxed(),
             )
             .await
-            .map(|output| output.content)
+            .map(|output| output.content)?)
     }
 
     fn parsed(output: &str) -> serde_json::Value {

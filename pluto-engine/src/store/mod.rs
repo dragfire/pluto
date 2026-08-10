@@ -1,11 +1,48 @@
 pub mod sqlite;
-use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 pub use sqlite::SqliteStore;
+use thiserror::Error;
 
 use crate::agent::AgentState;
 use crate::providers::ToolCall;
+
+/// Failures returned by the history-store boundary.
+///
+/// Persistence errors stay distinct from provider and tool failures so a
+/// frontend can decide whether a failed write should stop a session without
+/// matching on database-library error text.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("database operation failed: {0}")]
+    Database(#[source] sqlx::Error),
+    #[error("invalid tool-call history for session {session_id:?}: {source}")]
+    InvalidMessage {
+        session_id: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("invalid agent state for session {session_id:?}: {source}")]
+    InvalidState {
+        session_id: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("unable to serialize {kind}: {source}")]
+    Serialization {
+        kind: &'static str,
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
+impl From<sqlx::Error> for StoreError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// Both encodings are renamed together on purpose. `sqlx` was lowercasing while
 /// serde defaulted to the variant names, so rows written through one path could

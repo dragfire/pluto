@@ -4,13 +4,11 @@
 //! encode.
 
 use std::collections::{HashMap, HashSet};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_stream::stream;
 use async_trait::async_trait;
-use futures::Stream;
 use tokio::sync::mpsc;
 
 use pluto_engine::agent::{
@@ -18,13 +16,14 @@ use pluto_engine::agent::{
     ToolFilter, resolve_agent, transition,
 };
 use pluto_engine::providers::{
-    LlmProvider, LlmRequestOptions, StreamEvent, TokenUsage, ToolCall, ToolCallId,
+    LlmProvider, LlmRequestOptions, ProviderError, StreamEvent, TokenStream, TokenUsage, ToolCall,
+    ToolCallId,
 };
 use pluto_engine::registry::Named;
 use pluto_engine::store::{HistoryStore, Message};
 use pluto_engine::tools::{
-    ApprovalReason, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig, Tool, ToolOutput,
-    ToolRegistry,
+    ApprovalReason, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig, Tool, ToolError,
+    ToolOutput, ToolRegistry,
 };
 
 // ---------------------------------------------------------------------------
@@ -69,7 +68,7 @@ impl LlmProvider for MockProvider {
         _history: &[Message],
         _tools: &[serde_json::Value],
         _options: LlmRequestOptions,
-    ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
+    ) -> std::result::Result<TokenStream, ProviderError> {
         let events = std::mem::take(&mut *self.events.lock().unwrap());
         let hold_open = self.hold_open;
         let s = stream! {
@@ -133,13 +132,14 @@ impl Tool for MockTool {
         _raw_args: &str,
         _ctx: &ExecutionContext,
         _grant: pluto_engine::tools::ExecutionGrant,
-    ) -> Result<ToolOutput> {
+    ) -> std::result::Result<ToolOutput, ToolError> {
         self.result
             .lock()
             .unwrap()
             .take()
             .expect("mock tool execute called twice")
             .map(Into::into)
+            .map_err(ToolError::from)
     }
 }
 
@@ -166,27 +166,46 @@ impl MockStore {
 
 #[async_trait]
 impl HistoryStore for MockStore {
-    async fn load_history(&self, _session_id: &str) -> Result<Vec<Message>> {
+    async fn load_history(
+        &self,
+        _session_id: &str,
+    ) -> std::result::Result<Vec<Message>, pluto_engine::store::StoreError> {
         Ok(self.messages.lock().unwrap().clone())
     }
 
-    async fn save_message(&self, _session_id: &str, msg: Message) -> Result<()> {
+    async fn save_message(
+        &self,
+        _session_id: &str,
+        msg: Message,
+    ) -> std::result::Result<(), pluto_engine::store::StoreError> {
         self.messages.lock().unwrap().push(msg);
         Ok(())
     }
 
-    async fn get_state(&self, _session_id: &str) -> Result<AgentState> {
+    async fn get_state(
+        &self,
+        _session_id: &str,
+    ) -> std::result::Result<AgentState, pluto_engine::store::StoreError> {
         Ok(self.state.lock().unwrap().clone())
     }
 
-    async fn update_state(&self, _session_id: &str, state: AgentState) -> Result<()> {
+    async fn update_state(
+        &self,
+        _session_id: &str,
+        state: AgentState,
+    ) -> std::result::Result<(), pluto_engine::store::StoreError> {
         *self.state.lock().unwrap() = state;
         self.updates
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
-    async fn list_sessions(&self) -> Result<Vec<pluto_engine::store::SessionSummary>> {
+    async fn list_sessions(
+        &self,
+    ) -> std::result::Result<
+        Vec<pluto_engine::store::SessionSummary>,
+        pluto_engine::store::StoreError,
+    > {
         Ok(Vec::new())
     }
 }
@@ -697,7 +716,7 @@ mod run_loop_integration {
             _history: &[Message],
             _tools: &[serde_json::Value],
             _options: LlmRequestOptions,
-        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
+        ) -> std::result::Result<TokenStream, ProviderError> {
             let number = self.call_number.fetch_add(1, Ordering::Relaxed);
             Ok(Box::pin(stream! {
                 yield Ok(StreamEvent::ToolCalls(vec![ToolCall {
@@ -739,7 +758,7 @@ mod run_loop_integration {
             _raw_args: &str,
             _ctx: &ExecutionContext,
             _grant: pluto_engine::tools::ExecutionGrant,
-        ) -> Result<ToolOutput> {
+        ) -> std::result::Result<ToolOutput, ToolError> {
             tokio::time::sleep(self.delay).await;
             Ok(self.name.to_string().into())
         }
@@ -1596,7 +1615,13 @@ tools = "maybe"
     /// Faulted recovery: a Prompt after Faulted returns to AwaitingLlm.
     #[tokio::test]
     async fn faulted_recovery() {
-        let provider = MockProvider::new("mock", vec![StreamEvent::Error("network blip".into())]);
+        let provider = MockProvider::new(
+            "mock",
+            vec![StreamEvent::Error(ProviderError::TransportMessage {
+                provider: "mock".to_string(),
+                message: "network blip".to_string(),
+            })],
+        );
         let (runner, input_tx, input_rx, _event_rx) = build_mock_runner(provider, vec![]);
         let session_id = "test-faulted".to_string();
 
@@ -1737,7 +1762,7 @@ tools = "maybe"
             _history: &[Message],
             _tools: &[serde_json::Value],
             _options: LlmRequestOptions,
-        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
+        ) -> std::result::Result<TokenStream, ProviderError> {
             // Once the script is exhausted, keep answering with a plain
             // end-turn so a test that over-sends prompts fails loudly on an
             // assertion instead of hanging forever waiting on a dead stream.
@@ -1772,7 +1797,7 @@ tools = "maybe"
             _history: &[Message],
             _tools: &[serde_json::Value],
             _options: LlmRequestOptions,
-        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
+        ) -> std::result::Result<TokenStream, ProviderError> {
             let number = self.call_number.fetch_add(1, Ordering::Relaxed);
             if number < self.threshold {
                 Ok(Box::pin(stream! {

@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
-use anyhow::anyhow;
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
 
-use crate::providers::{SseStreamParser, StreamEvent, TokenStream, ToolCall, ToolCallId};
+use crate::providers::{
+    ProviderError, SseStreamParser, StreamEvent, TokenStream, ToolCall, ToolCallId,
+};
 
 pub fn stream_sse<P>(response: reqwest::Response, mut parser: P) -> TokenStream
 where
@@ -35,7 +36,10 @@ where
                     }
                 },
                 Err(e) => {
-                    yield Err(anyhow!("SSE Error: {}", e));
+                    yield Err(ProviderError::TransportMessage {
+                        provider: "openai-compatible".to_string(),
+                        message: e.to_string(),
+                    });
                     break;
                 }
             }

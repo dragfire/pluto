@@ -6,7 +6,6 @@ pub mod search;
 
 use std::{fmt, sync::Arc};
 
-use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -88,13 +87,31 @@ impl ExecutionGrant {
 pub enum ToolError {
     #[error("unknown tool: {0}")]
     UnknownTool(String),
-    #[error(transparent)]
-    Execution(#[from] anyhow::Error),
+    #[error("invalid tool arguments: {0}")]
+    InvalidArguments(String),
+    #[error("tool execution failed: {message}")]
+    Execution { message: String },
     #[error("host execution was not approved")]
     HostApprovalRequired,
     #[error("user denied host execution")]
     HostApprovalDenied,
 }
+
+impl From<anyhow::Error> for ToolError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Execution {
+            message: error.to_string(),
+        }
+    }
+}
+
+impl From<serde_json::Error> for ToolError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::InvalidArguments(error.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, ToolError>;
 
 /// A re-fetchable artifact a tool's result reflects.
 ///
@@ -193,9 +210,7 @@ impl ToolRegistry {
                         }
                     }
                 }
-                tool.execute(&call.args, ctx, grant)
-                    .await
-                    .map_err(ToolError::from)
+                tool.execute(&call.args, ctx, grant).await
             }
             None => Err(ToolError::UnknownTool(call.name.clone())),
         }
@@ -207,9 +222,7 @@ impl ToolRegistry {
         ctx: &ExecutionContext,
     ) -> std::result::Result<ExecutionRequirement, ToolError> {
         match self.get(&call.name) {
-            Some(tool) => tool
-                .execution_requirement(&call.args, ctx)
-                .map_err(ToolError::from),
+            Some(tool) => tool.execution_requirement(&call.args, ctx),
             None => Err(ToolError::UnknownTool(call.name.clone())),
         }
     }

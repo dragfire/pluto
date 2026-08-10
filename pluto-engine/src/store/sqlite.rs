@@ -1,4 +1,3 @@
-use anyhow::Result;
 use async_trait::async_trait;
 use sqlx::{
     SqlitePool,
@@ -8,7 +7,7 @@ use sqlx::{
 
 use crate::{
     agent::AgentState,
-    store::{HistoryStore, Message, Role, SessionSummary},
+    store::{HistoryStore, Message, Result, Role, SessionSummary, StoreError},
 };
 
 pub struct SqliteStore {
@@ -182,7 +181,14 @@ impl HistoryStore for SqliteStore {
             .map(
                 |(role, content, tool_call_id, tool_calls_json, reasoning)| {
                     let tool_calls = tool_calls_json
-                        .map(|json| serde_json::from_str(&json))
+                        .map(|json| {
+                            serde_json::from_str(&json).map_err(|source| {
+                                StoreError::InvalidMessage {
+                                    session_id: session_id.to_string(),
+                                    source,
+                                }
+                            })
+                        })
                         .transpose()?
                         .unwrap_or_default();
                     Ok(Message {
@@ -210,7 +216,12 @@ impl HistoryStore for SqliteStore {
         .bind(if msg.tool_calls.is_empty() {
             None
         } else {
-            Some(serde_json::to_string(&msg.tool_calls)?)
+            Some(serde_json::to_string(&msg.tool_calls).map_err(|source| {
+                StoreError::Serialization {
+                    kind: "tool calls",
+                    source,
+                }
+            })?)
         })
         .bind(&msg.reasoning)
         .execute(&self.pool)
@@ -226,7 +237,12 @@ impl HistoryStore for SqliteStore {
                 .await?;
 
         row_opt
-            .map(|row| serde_json::from_str(&row).map_err(Into::into))
+            .map(|row| {
+                serde_json::from_str(&row).map_err(|source| StoreError::InvalidState {
+                    session_id: session_id.to_string(),
+                    source,
+                })
+            })
             .unwrap_or(Ok(AgentState::Idle))
     }
 

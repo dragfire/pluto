@@ -186,13 +186,14 @@ pub(crate) mod tests {
         args: serde_json::Value,
         ctx: &ExecutionContext,
     ) -> Result<String> {
-        tool.execute(
-            &args.to_string(),
-            ctx,
-            crate::tools::ExecutionGrant::sandboxed(),
-        )
-        .await
-        .map(|output| output.content)
+        Ok(tool
+            .execute(
+                &args.to_string(),
+                ctx,
+                crate::tools::ExecutionGrant::sandboxed(),
+            )
+            .await
+            .map(|output| output.content)?)
     }
 
     #[tokio::test]

@@ -2,10 +2,16 @@
 
 ## Status
 
-Active handoff. This document describes the repository at commit `c959375` and
-the remaining work from `ARCHITECTURE_CODE_QUALITY_REVIEW.md`. It is intentionally
-actionable rather than a second architectural review. Move it to
-`docs/plans/done/` or replace this status when the listed work ships.
+The actionable engine-boundary work in this handoff is complete in the current
+tree. The no-runner approval flow and acknowledgement-based model switching
+were already present; typed engine errors, context-policy extraction, and the
+first meaningful `agent.rs` seams are now implemented and covered by the
+existing engine/UI tests.
+
+The authorization generalization remains deliberately deferred until a second
+capability needs the policy. That is the explicit design boundary in item 5,
+not an unfinished implementation. The historical sections below retain the
+rationale and validation requirements for the shipped changes.
 
 ## Read first
 
@@ -67,14 +73,13 @@ Primary code:
 
 ## Remaining work, in recommended order
 
-### 1. Remove the fail-then-retry path when no runner is configured
+### 1. Remove the fail-then-retry path when no runner is configured — DONE
 
-Disposition: high-value usability fix; preserve the security invariant.
+Disposition: shipped; preserve the security invariant.
 
-Today a default sandboxed call fails when no external runner exists. The model
-must spend another LLM round requesting `execution = "host"`. Instead, classify
-the original call as requiring approval when the selected execution policy has
-no sandbox runner:
+A default sandboxed call with no external runner is classified as requiring
+approval before execution. The original call is retained for the exact
+approval decision:
 
 ```text
 sandboxed bash call
@@ -97,7 +102,7 @@ Likely changes:
 Do not attempt to approve only commands that appear to leave the workspace.
 Shell parsing cannot enforce filesystem confinement.
 
-Required tests:
+Covered by the existing engine integration tests:
 
 - no-runner sandboxed call emits one approval request without first emitting a
   tool failure;
@@ -107,20 +112,26 @@ Required tests:
 - configured external runners do not request approval;
 - headless records and denies the request.
 
-### 2. Introduce typed engine errors at public boundaries
+### 2. Introduce typed engine errors at public boundaries — DONE
 
-Disposition: fix before exposing `pluto-engine` to more frontends/protocols.
+Disposition: shipped at the public/crate boundaries; `anyhow` remains in
+internal tool helpers and in `pluto-cli`.
 
-Current evidence:
+Current implementation:
 
-- `pluto-engine/src/agent.rs::AgentRunner::set_model` returns `anyhow::Result`.
-- `Tool::execution_requirement` and `Tool::execute` return `anyhow::Result`.
-- `ToolError::Execution(anyhow::Error)` preserves no stable domain category.
-- Provider/config/store failures are frequently converted to strings before
-  entering `AgentInput::LlmFailed` or `AgentEvent::Error`.
+- `AgentRunner`, `ModelSwitchResolver`, and `AgentInput::LlmFailed` use
+  `AgentError`.
+- `Tool` and `ToolRegistry` use `ToolError`, including invalid arguments and
+  approval outcomes.
+- Provider streaming and construction use `ProviderError`, including source
+  transport/protocol/authentication/rate-limit categories.
+- Configuration loading uses `ConfigError`; persistence uses `StoreError` with
+  session/path context and preserved serde/SQLx sources.
+- Provider failures remain typed through the LLM task until the UI-facing
+  `AgentEvent::Error` boundary, where a string is appropriate for rendering.
 
-Introduce small boundary-specific `thiserror` enums rather than one global
-error enum. Candidate categories:
+The implementation uses small boundary-specific `thiserror` enums rather than
+one global error enum. The stable categories are:
 
 - `AgentError`: invalid state/input, provider unavailable, turn budget,
   persistence, channel closed.
@@ -133,22 +144,18 @@ error enum. Candidate categories:
 Keep `anyhow` in `pluto-cli` and attach context there. Do not convert every
 internal helper at once; start at public/crate boundaries and preserve sources.
 
-### 3. Extract context assembly/history policy from `AgentRunner`
+### 3. Extract context assembly/history policy from `AgentRunner` — DONE
 
-Disposition: required before compaction, persistent memory, repository
-exploration, or subagents.
+Disposition: shipped as `pluto-engine/src/context.rs`; preserve the replay
+corpus and structured artifact invalidation boundary.
 
-Current evidence:
+`ContextAssembler` now owns loading-independent history retention, byte-budget
+calculation, tool-result elision, prompt pinning, system-message framing, and
+the structured list of elided call ids. `AgentRunner::spawn_llm_task` only loads
+history, hands it to the assembler, invalidates recorded artifacts by id,
+reports the structured trim result, and invokes the provider.
 
-- `pluto-engine/src/agent.rs::spawn_llm_task` loads, trims, invalidates ledgers,
-  builds the system message, and invokes the provider.
-- `pluto-engine/src/agent.rs::trim_history` owns compaction policy.
-- `ExecutionContext` owns read/artifact ledgers and `AgentRunner` coordinates
-  invalidation when history is elided.
-- Structured `ToolResultMetadata` already removed the worst concrete-tool
-  parsing; preserve that improvement.
-
-Extract a cohesive component such as:
+The shipped component has this responsibility boundary:
 
 ```text
 ContextAssembler
@@ -164,20 +171,16 @@ policy where possible. Preserve trimming behavior byte-for-byte initially; the
 existing replay corpus and trim tests are regression assets, not implementation
 details to rewrite casually.
 
-### 4. Make model switching acknowledgement-based
+### 4. Make model switching acknowledgement-based — DONE
 
-Disposition: P2 now; fix before provider/model switching becomes dynamically
-fallible or remote-controlled.
+Disposition: shipped; acceptance is the only commit point for UI/config state.
 
-Current evidence:
+The engine validates and swaps first, then emits
+`ModelSwitchAccepted` or `ModelSwitchRejected`. The reducer commits the model
+and emits `PersistPreferences` only for the accepted event; rejection leaves the
+current model unchanged and surfaces a notice.
 
-- `pluto-cli/src/ui/command/dispatch.rs` updates the screen and emits both
-  `SetModel` and `PersistPreferences` immediately.
-- `pluto-cli/src/runtime/effects.rs` logs a rejected `runner.set_model` but the
-  UI/config already contain the requested model.
-- `pluto-engine/src/agent.rs::AgentRunner::set_model` validates and swaps later.
-
-Desired flow:
+Enforced flow:
 
 ```text
 request model switch
@@ -198,11 +201,15 @@ a closed decision enum such as `Allow`, `Deny`, or `RequireApproval`.
 Do not build a role/profile/rule language speculatively. Add the abstraction
 when at least two real capabilities need independently testable policy.
 
-### 6. Split `agent.rs` after the above boundaries stabilize
+### 6. Split `agent.rs` after the above boundaries stabilize — DONE (incremental)
 
-The file is large because it currently combines protocol types, the pure FSM,
-history policy, task spawning, and orchestration. File size alone is not the
-problem. A sensible eventual split is:
+The pure FSM is in `agent_fsm.rs` and context/history policy is in
+`context.rs`. `agent.rs` now keeps the protocol types and runner orchestration
+together, where they share the typed error and channel contracts. A mechanical
+split of those remaining cohesive types would increase navigation cost without
+reducing coupling, so it is intentionally not a follow-up requirement.
+
+The eventual shape, if a second independent consumer creates a real seam, is:
 
 ```text
 agent/spec.rs

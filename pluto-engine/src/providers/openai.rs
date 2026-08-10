@@ -1,11 +1,10 @@
-use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::{
     config::ReasoningEffort,
     providers::{
-        LlmProvider, LlmRequestOptions, SseStreamParser, StopReason, StreamEvent, TokenStream,
-        TokenUsage, ToolCall,
+        LlmProvider, LlmRequestOptions, ProviderError, Result, SseStreamParser, StopReason,
+        StreamEvent, TokenStream, TokenUsage, ToolCall,
         openai_types::{ChunkDelta, ModelCatalog, StreamChunk},
         utils::{ThinkSplitter, ToolCallAssembler, stream_sse},
     },
@@ -133,7 +132,13 @@ impl SseStreamParser for OpenAiParser {
         if data.is_empty() {
             return Ok(vec![]);
         }
-        let stream_chunk: StreamChunk = serde_json::from_str::<StreamChunk>(&data)?;
+        let stream_chunk: StreamChunk =
+            serde_json::from_str::<StreamChunk>(&data).map_err(|error| {
+                ProviderError::Protocol {
+                    provider: "openai-compatible".to_string(),
+                    message: error.to_string(),
+                }
+            })?;
         if let Some(u) = &stream_chunk.usage {
             self.last_usage = Some(TokenUsage {
                 input_tokens: u.prompt_tokens,
@@ -319,14 +324,34 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .bearer_auth(&self.api_key)
             .json(&payload)
             .send()
-            .await?;
+            .await
+            .map_err(|source| ProviderError::Transport {
+                provider: self.name.to_string(),
+                source,
+            })?;
 
         let status = response.status();
 
         if !status.is_success() {
-            let error_body = response.text().await.unwrap_or_default();
+            let error_body = response
+                .text()
+                .await
+                .map_err(|source| ProviderError::Transport {
+                    provider: self.name.to_string(),
+                    source,
+                })?;
             tracing::error!(status = %status, body = %error_body, "OpenRouter streaming API error");
-            anyhow::bail!("OpenRouter API error {}: {}", status, error_body);
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(ProviderError::RateLimited {
+                    provider: self.name.to_string(),
+                    retry_after: String::new(),
+                });
+            }
+            return Err(ProviderError::Http {
+                provider: self.name.to_string(),
+                status: status.as_u16(),
+                body: error_body,
+            });
         }
         Ok(stream_sse(
             response,

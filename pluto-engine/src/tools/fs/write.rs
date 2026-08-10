@@ -64,12 +64,11 @@ impl Tool for WriteFileTool {
         raw_args: &str,
         ctx: &ExecutionContext,
         _grant: crate::tools::ExecutionGrant,
-    ) -> Result<ToolOutput> {
+    ) -> crate::tools::Result<ToolOutput> {
         let args: WriteFileArgs = serde_json::from_str(raw_args)?;
-        ensure!(
-            !matches!(args.mode, WriteMode::Create) || args.expected_sha256.is_none(),
-            "expected_sha256 is invalid with create mode"
-        );
+        if matches!(args.mode, WriteMode::Create) && args.expected_sha256.is_some() {
+            return Err(anyhow::anyhow!("expected_sha256 is invalid with create mode").into());
+        }
         validate_digest(args.expected_sha256.as_deref())?;
         let target = ctx.resolve_write_target(&args.absolute_path)?;
         let workspace = ctx.workspace_root.clone();

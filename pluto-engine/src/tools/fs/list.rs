@@ -70,11 +70,15 @@ impl Tool for ListDirectoryTool {
         raw_args: &str,
         ctx: &ExecutionContext,
         _grant: crate::tools::ExecutionGrant,
-    ) -> Result<ToolOutput> {
+    ) -> crate::tools::Result<ToolOutput> {
         let args: ListDirectoryArgs = serde_json::from_str(raw_args)?;
         let depth = args.max_depth.unwrap_or(1);
-        ensure!(depth > 0, "max_depth must be at least 1");
-        ensure!(depth <= MAX_DEPTH, "max_depth must not exceed {MAX_DEPTH}");
+        if depth == 0 {
+            return Err(anyhow::anyhow!("max_depth must be at least 1").into());
+        }
+        if depth > MAX_DEPTH {
+            return Err(anyhow::anyhow!("max_depth must not exceed {MAX_DEPTH}").into());
+        }
         let root = match &args.absolute_path {
             Some(path) => ctx.resolve_existing(path)?,
             None => ctx.workspace_root.clone(),

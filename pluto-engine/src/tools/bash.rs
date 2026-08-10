@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -75,7 +75,7 @@ impl Tool for BashTool {
         &self,
         raw_args: &str,
         ctx: &ExecutionContext,
-    ) -> Result<ExecutionRequirement> {
+    ) -> crate::tools::Result<ExecutionRequirement> {
         let args: BashArgs = serde_json::from_str(raw_args)?;
         Ok(match args.execution {
             BashExecution::Sandboxed if ctx.policy().external_runner().is_some() => {
@@ -95,7 +95,7 @@ impl Tool for BashTool {
         raw_args: &str,
         ctx: &ExecutionContext,
         grant: ExecutionGrant,
-    ) -> Result<ToolOutput> {
+    ) -> crate::tools::Result<ToolOutput> {
         let args: BashArgs = serde_json::from_str(raw_args)?;
         let (mut command, through_runner) = match args.execution {
             BashExecution::Sandboxed => match ctx.policy().external_runner() {
@@ -105,18 +105,19 @@ impl Tool for BashTool {
                     (command, true)
                 }
                 None => {
-                    anyhow::ensure!(
-                        grant.is_host_approved(),
-                        "sandbox execution is unavailable: configure [tools.sandbox_runner] or approve host execution"
-                    );
+                    if !grant.is_host_approved() {
+                        return Err(anyhow!(
+                            "sandbox execution is unavailable: configure [tools.sandbox_runner] or approve host execution"
+                        )
+                        .into());
+                    }
                     (host_command(&args.command), false)
                 }
             },
             BashExecution::Host => {
-                anyhow::ensure!(
-                    grant.is_host_approved(),
-                    "host execution requires explicit user approval"
-                );
+                if !grant.is_host_approved() {
+                    return Err(anyhow!("host execution requires explicit user approval").into());
+                }
                 (host_command(&args.command), false)
             }
         };
@@ -203,7 +204,8 @@ impl Tool for BashTool {
                 return Err(anyhow!(
                     "Security Error: Process timed out after {} seconds and was killed",
                     timeout.as_secs_f64()
-                ));
+                )
+                .into());
             }
         };
         #[cfg(unix)]
@@ -216,7 +218,7 @@ impl Tool for BashTool {
         if status.success() {
             Ok(report.into())
         } else {
-            Err(anyhow!(report))
+            Err(anyhow!(report).into())
         }
     }
 }
