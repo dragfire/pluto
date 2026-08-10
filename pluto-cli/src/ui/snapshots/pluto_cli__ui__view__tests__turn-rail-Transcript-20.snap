@@ -3,8 +3,8 @@ source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
 ╭─ 3 calls
-│ ✓ Read      pluto-
-│ cli/src/ui/view.rs
+│ ✓ Read  pluto-cli/
+│ src/ui/view.rs
 │   out0
 │ ✓ Searched  
 │ component in 
@@ -14,8 +14,7 @@ expression: "text.join(\"\\n\")"
 │   out2
 │   … +2 lines · 
 │ ctrl+o to expand
-╰ ✓ bash      cargo 
-  test
+╰ ✓ Bash  cargo test
     out0
     out1
     out2

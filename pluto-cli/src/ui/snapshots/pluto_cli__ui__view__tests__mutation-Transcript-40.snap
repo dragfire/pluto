@@ -23,7 +23,7 @@ edit_file(pluto-cli/src/ui/toolview.rs)
 ✓ write_file(src/palindrome.rs) +4     1
   … +4 lines · ctrl+o to expand
 
-✓ Listed    pluto-cli/src/ui — 2 entries
+✓ Listed  pluto-cli/src/ui — 2 entries
   toolview.rs	9210
   view.rs	41880
 

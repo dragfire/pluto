@@ -6,6 +6,6 @@ expression: "text.join(\"\\n\")"
 
 bold and code table
 
-✓ bash      ls
+✓ Bash  ls
 
 › 界cmd

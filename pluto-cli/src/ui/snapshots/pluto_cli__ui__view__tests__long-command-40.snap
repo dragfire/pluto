@@ -2,8 +2,8 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
-✓ bash      cd /workspace/pluto && grep 
--n 'fn render' src/ui/component_0.rs 
+✓ Bash  cd /workspace/pluto && grep -n 
+'fn render' src/ui/component_0.rs 
 src/ui/component_1.rs 
 src/ui/component_2.rs src/ui/com…
   src/ui/view.rs:60

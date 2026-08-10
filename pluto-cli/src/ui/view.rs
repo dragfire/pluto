@@ -751,7 +751,7 @@ mod tests {
         let err_first = row_text(&err[0]);
         assert!(ok_first.contains("✓"), "ok: {ok_first}");
         assert!(err_first.contains("✗"), "err: {err_first}");
-        assert!(ok_first.contains("bash"), "ok summary: {ok_first}");
+        assert!(ok_first.contains("Bash"), "ok summary: {ok_first}");
         // Text-only: the output body lines are included, not hidden by a
         // collapsible expander.
         assert!(ok.iter().any(|row| row_text(row).contains("chunk")));
@@ -797,12 +797,12 @@ mod tests {
             ToolStatus::Ok,
         );
         let rows = render_tool(&item, "one line", 60, &theme, UiLayout::Transcript, None);
-        assert_eq!(row_text(&rows[0]), "✓ Read      pluto-cli/src/ui/view.rs");
+        assert_eq!(row_text(&rows[0]), "✓ Read  pluto-cli/src/ui/view.rs");
         assert_eq!(
             inks(&rows[0]),
             vec![
                 ("✓ ".to_string(), Some(theme.tool_result), false),
-                ("Read      ".to_string(), Some(theme.tool_call), true),
+                ("Read  ".to_string(), Some(theme.tool_call), true),
                 ("pluto-cli/src/ui/".to_string(), Some(theme.muted), false),
                 ("view.rs".to_string(), Some(theme.assistant), true),
             ]
@@ -858,7 +858,7 @@ mod tests {
         let rows = render_tool(&item, "", 80, &theme, UiLayout::Transcript, None);
         let first = row_text(&rows[0]);
 
-        assert!(first.starts_with("✓ Read      …"), "{first:?}");
+        assert!(first.starts_with("✓ Read  …"), "{first:?}");
         assert!(rows.len() > 1, "long target did not wrap: {rows:?}");
         assert!(
             rows.iter()
@@ -866,11 +866,11 @@ mod tests {
         );
     }
 
-    /// Every verb's arg starts at the same column, however long the verb is:
-    /// `Read` and `Searched` both pad to the verb column, so a column of calls
-    /// reads its targets straight down instead of stepping with the verb length.
+    /// Every headline uses the same compact gap after its verb. Aligning all
+    /// targets to the longest verb made short labels such as `Read` and `bash`
+    /// look padded and pushed long paths needlessly toward the right edge.
     #[test]
-    fn verb_column_puts_short_and_long_verb_args_at_the_same_column() {
+    fn tool_headlines_keep_a_compact_gap_after_the_label() {
         let theme = Theme::dark();
         let read = completed(
             "read_file",
@@ -884,8 +884,8 @@ mod tests {
             "",
             ToolStatus::Ok,
         );
-        // Column (from the `✓ ` marker) where the arg starts: the verb plus its
-        // padding, which is `VERB_COLUMN` for every verb regardless of length.
+        // Column (from the `✓ ` marker) where the argument starts: two spaces
+        // after the label, regardless of the label's length.
         let arg_col = |text: &str| {
             let post = text.chars().skip(2);
             let verb_len = post.clone().take_while(|c| *c != ' ').count();
@@ -894,20 +894,18 @@ mod tests {
         };
         let read_rows = render_tool(&read, "", 80, &theme, UiLayout::Transcript, None);
         let search_rows = render_tool(&searched, "", 80, &theme, UiLayout::Transcript, None);
-        assert_eq!(arg_col(&row_text(&read_rows[0])), 10);
+        assert_eq!(arg_col(&row_text(&read_rows[0])), 6);
         assert_eq!(arg_col(&row_text(&search_rows[0])), 10);
     }
 
-    /// A tool with no verb keeps its raw `name(args)` headline: for `bash` the
-    /// command is the thing worth reading, and `Ran  cargo test` would only
-    /// push it right.
+    /// Bash uses the same verb styling as the built-in verbs while its command
+    /// remains the target worth reading.
     #[test]
-    fn an_unverbed_tool_shares_the_verb_column_but_a_mutation_does_not() {
+    fn bash_uses_verb_styling_and_a_mutation_does_not() {
         let theme = Theme::dark();
 
-        // `bash` has no verb — its command is the thing worth reading — but its
-        // name still takes the column, so in a turn mixing it with `Read` and
-        // `Searched` every target starts at the same place.
+        // Bash's command remains the target, but its label is capitalized and
+        // styled like `Read`/`Searched`.
         let item = completed(
             "bash",
             r#"{"command":"cargo test --workspace"}"#,
@@ -915,10 +913,10 @@ mod tests {
             ToolStatus::Ok,
         );
         let rows = render_tool(&item, "ok", 60, &theme, UiLayout::Transcript, None);
-        assert_eq!(row_text(&rows[0]), "✓ bash      cargo test --workspace");
+        assert_eq!(row_text(&rows[0]), "✓ Bash  cargo test --workspace");
         let inked = inks(&rows[0]);
         assert!(
-            inked.contains(&("bash      ".to_string(), Some(theme.muted), false)),
+            inked.contains(&("Bash  ".to_string(), Some(theme.tool_call), true)),
             "{inked:?}"
         );
         assert!(
@@ -1018,7 +1016,7 @@ mod tests {
             &output,
             ToolStatus::Ok,
         );
-        let headline = "✓ Read      src/ui/view.rs";
+        let headline = "✓ Read  src/ui/view.rs";
 
         let render = |width: u16| {
             let rows = render_tool(
@@ -1033,7 +1031,8 @@ mod tests {
         };
         // Room for the gap: the ordinal sits at the far edge, muted and bare.
         let wide = render(40);
-        assert_eq!(wide, format!("{headline}{}17", " ".repeat(12)));
+        let spaces = 40 - UnicodeWidthStr::width(headline) - 2;
+        assert_eq!(wide, format!("{headline}{}17", " ".repeat(spaces)));
         assert_eq!(wide.chars().count(), 40);
         // Exactly the gap still fits.
         assert_eq!(
@@ -1087,7 +1086,7 @@ mod tests {
         dispatch(&mut single, &["read_file"]);
         let rows = lines_in(&layout(&single, 60, 40, &Theme::dark()), Region::Cement);
         // The trailing blank row is the separator the live region owns.
-        assert_eq!(rows, vec!["✓ Read      src/f0.rs", "  body", ""]);
+        assert_eq!(rows, vec!["✓ Read  src/f0.rs", "  body", ""]);
 
         // Three calls to different tools cannot collapse, so the turn cements
         // three blocks and the rail ties them together.
@@ -1098,13 +1097,11 @@ mod tests {
             rows,
             vec![
                 "╭─ 3 calls",
-                "│ ✓ Read      src/f0.rs",
+                "│ ✓ Read  src/f0.rs",
                 "│   body",
-                "│ ✓ Listed    src/f1.rs",
+                "│ ✓ Listed  src/f1.rs",
                 "│   body",
-                // The unverbed tool holds the same column, so the three
-                // targets line up under one another.
-                "╰ ✓ bash      src/f2.rs",
+                "╰ ✓ Bash  src/f2.rs",
                 "    body",
                 "",
             ]
@@ -1334,7 +1331,7 @@ mod tests {
                 ToolStatus::Ok => assert!(joined.contains("✓"), "{joined}"),
                 ToolStatus::Err => assert!(joined.contains("✗"), "{joined}"),
             }
-            assert!(joined.contains("bash"), "{joined}");
+            assert!(joined.contains("Bash"), "{joined}");
             assert!(joined.contains("file1"), "{joined}");
         }
     }
@@ -1386,7 +1383,7 @@ mod tests {
             assert!(
                 joined
                     .lines()
-                    .any(|row| row.starts_with("✓ bash") && row.ends_with(" 1")),
+                    .any(|row| row.starts_with("✓ Bash") && row.ends_with(" 1")),
                 "{ui_layout:?}:\n{joined}"
             );
             match ui_layout {

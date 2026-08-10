@@ -7,6 +7,6 @@ expression: "text.join(\"\\n\")"
 ✓ write_file(src/palindrome.rs) +4                                             1
   … +4 lines · ctrl+o to expand
 
-✓ Listed    pluto-cli/src/ui — 2 entries
+✓ Listed  pluto-cli/src/ui — 2 entries
 
 ›

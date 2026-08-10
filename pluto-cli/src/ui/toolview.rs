@@ -121,14 +121,17 @@ pub(crate) fn is_groupable(name: &str) -> bool {
     group_verb(name).is_some()
 }
 
-/// How one completed call to `name` reads: `Read`, `Searched`, `Listed`.
+/// How one completed call to `name` reads: `Read`, `Searched`, `Listed`, `Bash`.
 ///
-/// `None` for a tool with no verb, which keeps the raw `name(args)` headline.
-/// The exemptions are the same ones grouping has, and for the same reason:
-/// `bash`'s command and a mutation's diff *are* the result, and a verb in front
-/// of them would push the thing worth reading further right.
+/// `bash` is styled as a verb even though it is not groupable: its command is
+/// still the target, but the capitalized label makes it read like its peers.
+/// Mutations and unknown tools remain raw `name(args)` headlines.
 pub(crate) fn call_verb(name: &str) -> Option<&'static str> {
-    group_verb(name).map(|verb| verb.past)
+    if name == "bash" {
+        Some("Bash")
+    } else {
+        group_verb(name).map(|verb| verb.past)
+    }
 }
 
 /// The headline for a group of `count` calls to `name`: `Reading 5 files…`
@@ -1249,15 +1252,15 @@ mod tests {
         );
     }
 
-    /// A lone call and a collapsed group speak with one voice — and a tool with
-    /// no verb has none invented for it, because its raw name is what carries
-    /// the result.
+    /// A lone call and a collapsed group speak with one voice. Bash is styled
+    /// as a verb even though it cannot collapse into a group.
     #[test]
-    fn a_single_call_borrows_the_group_verb_and_unverbed_tools_keep_their_name() {
+    fn completed_call_labels_include_bash() {
         assert_eq!(call_verb("read_file"), Some("Read"));
         assert_eq!(call_verb("search_files"), Some("Searched"));
         assert_eq!(call_verb("list_directory"), Some("Listed"));
-        for name in ["bash", "write_file", "edit_file", "unknown_tool"] {
+        assert_eq!(call_verb("bash"), Some("Bash"));
+        for name in ["write_file", "edit_file", "unknown_tool"] {
             assert_eq!(call_verb(name), None, "{name}");
         }
     }
