@@ -5,11 +5,12 @@ use pluto_engine::agent::AgentRunner;
 use pluto_engine::store::HistoryStore;
 
 use super::renderer::ActiveRenderer;
-use crate::config::CliConfig;
+use crate::config::{CliConfig, StatusLinePreferences};
 use crate::paths::config_path;
 use crate::theme::{ThemeCatalog, ThemeSelection};
 use crate::ui::contract::{PromptDispatch, UiEffect};
 use crate::ui::model::Screen;
+use crate::ui::model::StatusLine;
 
 /// Mutable dependencies needed while executing a batch of reducer effects.
 ///
@@ -135,13 +136,23 @@ fn persist_ui_config(screen: &Screen, selection: &ThemeSelection) {
     let Ok(config_path) = config_path() else {
         return;
     };
-    if let Err(error) = CliConfig::persist_ui_with_effort(
+    let statusline = screen.statusline.labels().collect::<Vec<_>>();
+    let statusline_order = screen
+        .statusline
+        .order()
+        .map(StatusLine::label)
+        .collect::<Vec<_>>();
+    if let Err(error) = CliConfig::persist_ui_with_statusline_ordered(
         config_path.to_str().unwrap(),
         screen.mode.label(),
         screen.layout.label(),
         theme_name,
         (!screen.model.is_empty()).then_some(screen.model.as_str()),
         screen.reasoning_effort(),
+        Some(StatusLinePreferences {
+            visible: &statusline,
+            order: &statusline_order,
+        }),
     ) {
         tracing::warn!(%error, "failed to persist UI config");
     }

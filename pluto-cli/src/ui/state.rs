@@ -21,7 +21,7 @@ use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent};
 use crate::ui::frame::EmissionState;
 use crate::ui::geometry::inline_content_width;
 use crate::ui::header_tips::HeaderTips;
-use crate::ui::model::{Mode, Screen, UiLayout};
+use crate::ui::model::{Mode, Screen, StatusLineConfig, UiLayout};
 use crate::ui::render::FramePresentation;
 use crate::ui::view;
 
@@ -67,12 +67,24 @@ impl UiState {
     /// of config bootstrap: the only production path that writes the mode/layout
     /// outside a reducer transition.
     pub fn apply_config(&mut self, mode: Option<Mode>, layout: Option<UiLayout>) {
+        self.apply_config_with_statusline(mode, layout, None, None);
+    }
+
+    pub fn apply_config_with_statusline(
+        &mut self,
+        mode: Option<Mode>,
+        layout: Option<UiLayout>,
+        statusline: Option<&[String]>,
+        statusline_order: Option<&[String]>,
+    ) {
         if let Some(mode) = mode {
             self.model.mode = mode;
         }
         if let Some(layout) = layout {
             self.model.layout = layout;
         }
+        self.model.statusline =
+            StatusLineConfig::from_labels_with_order(statusline, statusline_order);
     }
 
     /// Apply the resolved context-window size to the meter. Bootstrap-time,
@@ -249,6 +261,13 @@ impl UiState {
             }
             return Vec::new();
         }
+        if self.model.statusline_editor() {
+            return PaletteBehavior.handle(key, &mut self.model, &self.registry);
+        }
+        if key == Key::Enter && self.model.input_chars() == "/statusline" {
+            self.model.open_statusline_editor();
+            return Vec::new();
+        }
         match key {
             Key::Ctrl('c') => {
                 if self.model.is_cancelling() {
@@ -278,6 +297,12 @@ impl UiState {
             key => {
                 let mut effects = Vec::new();
                 effects.extend(InputBehavior.handle(key, &mut self.model, &self.registry));
+                // Selecting a non-argument palette command can open a nested
+                // editor. Do not feed the opening key back into that editor;
+                // otherwise Enter opens and immediately submits it.
+                if self.model.statusline_editor() {
+                    return effects;
+                }
                 effects.extend(PaletteBehavior.handle(key, &mut self.model, &self.registry));
                 effects
             }
@@ -344,7 +369,7 @@ mod tests {
     use crate::theme::Theme;
     use crate::ui::command::test_registry;
     use crate::ui::contract::{Key, PromptDispatch, Reducer, UiCommand, UiEffect, UiEvent};
-    use crate::ui::model::{CementedItem, LiveContent};
+    use crate::ui::model::{CementedItem, LiveContent, StatusLine};
     use pluto_engine::agent::{AgentEvent, ApprovalCall, ApprovalDecision, ToolStatus};
     use pluto_engine::config::{ModelCapability, ModelDescriptor, ReasoningEffort};
     use pluto_engine::tools::ApprovalReason;
@@ -861,6 +886,90 @@ mod tests {
         let effects = state.reduce(UiEvent::Key(Key::Enter));
         assert_eq!(effects.len(), 2);
         assert_eq!(state.screen().input_chars(), "");
+    }
+
+    #[test]
+    fn statusline_palette_uses_space_to_toggle_and_enter_to_commit() {
+        let mut state = UiState::new(test_registry());
+        for key in "/statusline".chars().map(Key::Char) {
+            state.reduce(UiEvent::Key(key));
+        }
+        state.reduce(UiEvent::Key(Key::Enter));
+        assert!(state.screen().statusline_editor());
+
+        assert!(state.reduce(UiEvent::Key(Key::Char(' '))).is_empty());
+        assert!(
+            !state
+                .screen()
+                .statusline_visible(crate::ui::model::StatusLine::Mode)
+        );
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::PersistPreferences]
+        );
+        assert!(
+            !state
+                .screen()
+                .statusline_visible(crate::ui::model::StatusLine::Mode)
+        );
+        assert!(state.screen().input_chars().is_empty());
+    }
+
+    #[test]
+    fn selecting_statusline_from_the_root_palette_leaves_the_editor_open() {
+        let mut state = UiState::new(test_registry());
+        for key in [Key::Char('/'), Key::Down, Key::Down, Key::Enter] {
+            state.reduce(UiEvent::Key(key));
+        }
+        assert!(state.screen().statusline_editor());
+        assert_eq!(state.screen().input_chars(), "/statusline ");
+    }
+
+    #[test]
+    fn shifted_arrows_reorder_statusline_entries_and_keep_them_selected() {
+        let mut state = UiState::new(test_registry());
+        for key in "/statusline".chars().map(Key::Char) {
+            state.reduce(UiEvent::Key(key));
+        }
+        state.reduce(UiEvent::Key(Key::Enter));
+
+        state.reduce(UiEvent::Key(Key::ShiftDown));
+        assert_eq!(
+            state
+                .screen()
+                .statusline_order()
+                .map(StatusLine::label)
+                .collect::<Vec<_>>(),
+            vec!["layout", "mode", "context", "input", "output", "model"]
+        );
+        state.reduce(UiEvent::Key(Key::Char(' ')));
+        state.reduce(UiEvent::Key(Key::ShiftDown));
+        assert_eq!(
+            state
+                .screen()
+                .statusline_order()
+                .map(StatusLine::label)
+                .collect::<Vec<_>>(),
+            vec!["layout", "context", "mode", "input", "output", "model"]
+        );
+        assert!(!state.screen().statusline_visible(StatusLine::Mode));
+    }
+
+    #[test]
+    fn statusline_escape_discards_the_draft_and_closes_the_editor() {
+        let mut state = UiState::new(test_registry());
+        for key in "/statusline".chars().map(Key::Char) {
+            state.reduce(UiEvent::Key(key));
+        }
+        state.reduce(UiEvent::Key(Key::Enter));
+        state.reduce(UiEvent::Key(Key::Char(' ')));
+        assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
+        assert!(!state.screen().statusline_editor());
+        assert!(
+            state
+                .screen()
+                .statusline_visible(crate::ui::model::StatusLine::Mode)
+        );
     }
 
     #[test]

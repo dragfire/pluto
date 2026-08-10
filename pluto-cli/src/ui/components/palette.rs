@@ -44,6 +44,45 @@ fn render_palette(
         return Vec::new();
     }
     let max_width = width as usize;
+    if palette.statusline_editor {
+        let mut lines = screen
+            .statusline_order()
+            .enumerate()
+            .map(|(index, status)| {
+                let marker = if index == palette.selected {
+                    "▸"
+                } else {
+                    " "
+                };
+                let check = if screen.statusline_visible(status) {
+                    "x"
+                } else {
+                    " "
+                };
+                let text =
+                    truncate_plain(&format!("{marker} [{check}] {}", status.label()), max_width);
+                RenderLine {
+                    region: Region::Palette,
+                    spans: vec![styled(&text, theme.user)],
+                    cement_id: None,
+                    attributes: if index == palette.selected {
+                        Attributes {
+                            reverse: true,
+                            ..Default::default()
+                        }
+                    } else {
+                        Attributes::default()
+                    },
+                }
+            })
+            .collect::<Vec<_>>();
+        lines.push(palette_footer_text(
+            max_width,
+            theme,
+            "↑↓ move  Shift+↑↓ reorder  Space toggle  Enter apply  Esc close",
+        ));
+        return lines;
+    }
     let candidates = screen.palette_candidates_with_registry(registry);
     let mut lines = Vec::new();
     if let Some(error) = screen.command_error() {
@@ -96,10 +135,15 @@ fn palette_top_rule(width: u16, theme: &Theme) -> RenderLine {
 }
 
 fn palette_footer(width: usize, theme: &Theme) -> RenderLine {
-    let text = truncate_plain(
-        "↑↓ move  →/Enter open  ← back  Tab complete  Esc close",
+    palette_footer_text(
         width,
-    );
+        theme,
+        "↑↓ move  →/Enter open  ← back  Tab complete  Esc close",
+    )
+}
+
+fn palette_footer_text(width: usize, theme: &Theme, value: &str) -> RenderLine {
+    let text = truncate_plain(value, width);
     RenderLine {
         region: Region::Palette,
         spans: vec![styled(&text, theme.muted)],
@@ -154,7 +198,14 @@ impl Behavior for PaletteBehavior {
         match key {
             Key::Up => screen.palette_up_with_registry(registry),
             Key::Down => screen.palette_down_with_registry(registry),
+            Key::ShiftUp if screen.statusline_editor() => screen.statusline_reorder(-1),
+            Key::ShiftDown if screen.statusline_editor() => screen.statusline_reorder(1),
             Key::Esc => screen.palette_dismiss(),
+            Key::Char(' ') if screen.statusline_editor() => screen.statusline_toggle(),
+            Key::Enter if screen.statusline_editor() => {
+                screen.statusline_commit();
+                return vec![UiEffect::PersistPreferences];
+            }
             Key::Left => {
                 screen.palette_left_with_registry(registry);
             }

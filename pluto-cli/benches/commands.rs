@@ -73,6 +73,26 @@ fn palette_navigation(c: &mut Criterion) {
     });
 }
 
+fn statusline_reordering(c: &mut Criterion) {
+    let registry = production_registry();
+    c.bench_function("ui/statusline/toggle_reorder_and_render", |bencher| {
+        bencher.iter_batched(
+            || {
+                let mut state = UiState::new(Arc::clone(&registry));
+                reduce_chars(&mut state, "/statusline");
+                state.reduce(UiEvent::Key(Key::Enter));
+                state
+            },
+            |mut state| {
+                state.reduce(UiEvent::Key(Key::Char(' ')));
+                state.reduce(UiEvent::Key(Key::ShiftDown));
+                black_box(render(&mut state))
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 fn parser(c: &mut Criterion) {
     let registry = production_registry();
     let mut group = c.benchmark_group("command/parser");
@@ -169,6 +189,7 @@ criterion_group!(
     benches,
     palette_filter,
     palette_navigation,
+    statusline_reordering,
     parser,
     parser_scaling,
     completion_scaling

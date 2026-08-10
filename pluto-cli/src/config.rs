@@ -10,6 +10,12 @@ pub struct CliConfig {
     pub ui: UiConfig,
 }
 
+#[derive(Debug)]
+pub struct StatusLinePreferences<'a> {
+    pub visible: &'a [&'a str],
+    pub order: &'a [&'a str],
+}
+
 /// Non-theme UI preferences (agent mode and layout grammar), persisted to
 /// the global config so they survive restarts.
 #[derive(Debug, Deserialize, Serialize)]
@@ -27,6 +33,10 @@ pub struct UiConfig {
     /// person who wrote a number down means it.
     #[serde(default)]
     pub context_limit: Option<u32>,
+    #[serde(default)]
+    pub statusline: Option<Vec<String>>,
+    #[serde(default)]
+    pub statusline_order: Option<Vec<String>>,
 }
 
 impl Default for UiConfig {
@@ -36,6 +46,8 @@ impl Default for UiConfig {
             layout: Self::default_layout(),
             resize_reflow_max_rows: Self::default_resize_reflow_max_rows(),
             context_limit: None,
+            statusline: None,
+            statusline_order: None,
         }
     }
 }
@@ -112,6 +124,49 @@ impl CliConfig {
         default_model: Option<&str>,
         reasoning_effort: Option<pluto_engine::config::ReasoningEffort>,
     ) -> Result<()> {
+        Self::persist_ui_with_statusline(
+            path,
+            mode,
+            layout,
+            theme,
+            default_model,
+            reasoning_effort,
+            None,
+        )
+    }
+
+    pub fn persist_ui_with_statusline(
+        path: &str,
+        mode: &str,
+        layout: &str,
+        theme: &str,
+        default_model: Option<&str>,
+        reasoning_effort: Option<pluto_engine::config::ReasoningEffort>,
+        statusline: Option<&[&str]>,
+    ) -> Result<()> {
+        Self::persist_ui_with_statusline_ordered(
+            path,
+            mode,
+            layout,
+            theme,
+            default_model,
+            reasoning_effort,
+            statusline.map(|visible| StatusLinePreferences {
+                visible,
+                order: visible,
+            }),
+        )
+    }
+
+    pub fn persist_ui_with_statusline_ordered(
+        path: &str,
+        mode: &str,
+        layout: &str,
+        theme: &str,
+        default_model: Option<&str>,
+        reasoning_effort: Option<pluto_engine::config::ReasoningEffort>,
+        statusline: Option<StatusLinePreferences<'_>>,
+    ) -> Result<()> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file at {path}"))?;
         let mut doc: toml::Value = toml::from_str(&content)
@@ -146,6 +201,30 @@ impl CliConfig {
             "layout".to_string(),
             toml::Value::String(layout.to_string()),
         );
+        if let Some(statusline) = &statusline {
+            ui_table.insert(
+                "statusline".to_string(),
+                toml::Value::Array(
+                    statusline
+                        .visible
+                        .iter()
+                        .map(|name| toml::Value::String((*name).to_string()))
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(statusline_order) = &statusline {
+            ui_table.insert(
+                "statusline_order".to_string(),
+                toml::Value::Array(
+                    statusline_order
+                        .order
+                        .iter()
+                        .map(|name| toml::Value::String((*name).to_string()))
+                        .collect(),
+                ),
+            );
+        }
 
         // Reuse the existing `[theme]` table (also how `ThemeConfig` reads it)
         // rather than inventing a parallel key.
@@ -165,7 +244,7 @@ impl CliConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::CliConfig;
+    use super::{CliConfig, StatusLinePreferences};
     use std::fs;
 
     #[test]
@@ -329,6 +408,42 @@ max_context_size = 200000
         assert_eq!(parsed.ui.layout, "transcript");
         assert_eq!(parsed.ui.resize_reflow_max_rows, 10_000);
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn persist_ui_round_trips_statusline_visibility_and_order() {
+        let dir =
+            std::env::temp_dir().join(format!("pluto-config-statusline-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pluto.toml");
+        fs::write(&path, "[ui]\n").unwrap();
+        let visible = ["layout", "mode"];
+        let order = ["context", "layout", "mode", "input", "output", "model"];
+
+        CliConfig::persist_ui_with_statusline_ordered(
+            path.to_str().unwrap(),
+            "build",
+            "transcript",
+            "dark",
+            None,
+            None,
+            Some(StatusLinePreferences {
+                visible: &visible,
+                order: &order,
+            }),
+        )
+        .unwrap();
+
+        let parsed = CliConfig::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            parsed.ui.statusline.as_deref(),
+            Some(&visible.map(str::to_string)[..])
+        );
+        assert_eq!(
+            parsed.ui.statusline_order.as_deref(),
+            Some(&order.map(str::to_string)[..])
+        );
         fs::remove_dir_all(&dir).ok();
     }
 

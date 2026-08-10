@@ -76,6 +76,8 @@ pub enum Key {
     BackTab,
     Up,
     Down,
+    ShiftUp,
+    ShiftDown,
     Left,
     Right,
     Ctrl(char),

@@ -422,6 +422,32 @@ mod tests {
         assert!(status.contains("out 42"), "status: {status}");
     }
 
+    #[test]
+    fn statusline_draft_renders_live_and_escape_restores_it() {
+        let mut screen = Screen::new();
+        screen.set_input("/statusline");
+        assert!(screen.palette_enter());
+        screen.statusline_toggle();
+
+        let hidden = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
+        assert!(!hidden.contains("[build]"), "status: {hidden}");
+
+        screen.palette_dismiss();
+        let restored = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
+        assert!(restored.contains("[build]"), "status: {restored}");
+    }
+
+    #[test]
+    fn statusline_draft_order_renders_live() {
+        let mut screen = Screen::new();
+        screen.set_input("/statusline");
+        assert!(screen.palette_enter());
+        screen.statusline_reorder(1);
+
+        let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
+        assert!(status.find("transcript") < status.find("[build]"));
+    }
+
     /// Once a model is set, the status line reports it between the layout and the
     /// context meter; an unset model stays quiet so model-less screens are
     /// byte-identical to before the feature existed.

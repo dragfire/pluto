@@ -86,9 +86,11 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     let mut state = UiState::new(Arc::new(
         builtin_registry(&catalog, &models).map_err(|error| anyhow::anyhow!(error))?,
     ));
-    state.apply_config(
+    state.apply_config_with_statusline(
         Mode::from_label(&cli_config.ui.mode),
         UiLayout::from_label(&cli_config.ui.layout),
+        cli_config.ui.statusline.as_deref(),
+        cli_config.ui.statusline_order.as_deref(),
     );
     state.set_model(model);
     state.set_model_catalog(&models);
@@ -578,6 +580,7 @@ fn translate_key(key: crossterm::event::KeyEvent) -> Key {
 
     let control = KeyModifiers::CONTROL;
     let alt = KeyModifiers::ALT;
+    let shift = KeyModifiers::SHIFT;
     match key.code {
         KeyCode::Char('c') if key.modifiers.contains(control) => Key::Ctrl('c'),
         KeyCode::Char('t') if key.modifiers.contains(control) => Key::Ctrl('t'),
@@ -590,6 +593,8 @@ fn translate_key(key: crossterm::event::KeyEvent) -> Key {
         KeyCode::Esc => Key::Esc,
         KeyCode::Tab => Key::Tab,
         KeyCode::BackTab => Key::BackTab,
+        KeyCode::Up if key.modifiers.contains(shift) => Key::ShiftUp,
+        KeyCode::Down if key.modifiers.contains(shift) => Key::ShiftDown,
         KeyCode::Up => Key::Up,
         KeyCode::Down => Key::Down,
         KeyCode::Left => Key::Left,
@@ -621,6 +626,18 @@ mod tests {
         assert_eq!(
             translate_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
             Key::BackTab
+        );
+    }
+
+    #[test]
+    fn shifted_vertical_arrows_are_preserved_at_the_terminal_boundary() {
+        assert_eq!(
+            translate_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)),
+            Key::ShiftUp
+        );
+        assert_eq!(
+            translate_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
+            Key::ShiftDown
         );
     }
 
