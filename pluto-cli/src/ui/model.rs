@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ui::command::{
     ArgumentSchema, CommandId, CommandParseError, CommandPath, CommandRegistry, CompletionItem,
+    MODEL_SELECT_COMMAND,
 };
 use crate::ui::components::transcript::reasoning_may_clip;
 use crate::ui::toolview::is_truncated;
@@ -9,7 +10,13 @@ use crate::ui::toolview::is_truncated;
 #[cfg(test)]
 use crate::ui::command::test_registry;
 use pluto_engine::agent::ToolStatus;
+use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
 use pluto_engine::store::{Message as StoredMessage, Role};
+
+use crate::ui::contract::{Key, UiEffect};
+use crate::ui::model_picker::{ModelChoice, ModelPickerState};
+use crate::ui::overlay::{OverlayAction, OverlayState};
+use crate::ui::render::FramePresentation;
 
 mod agent;
 
@@ -545,6 +552,10 @@ pub struct Screen {
     /// the status line and written back as `default_model` on switch. Empty when
     /// none is set (unit-test screens). Purely display/session state.
     pub model: String,
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    model_choices: Vec<ModelChoice>,
+    overlay: Option<OverlayState>,
+    pending_model_switch: Option<ModelSwitchIntent>,
     pub layout: UiLayout,
     pub context_limit: u32,
     pub tick: usize,
@@ -564,6 +575,13 @@ pub struct Screen {
     /// "one companion per tool" rule consistent across both entry points.
     expanded_items: HashSet<u64>,
     next_cement_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelSwitchIntent {
+    pub(crate) id: String,
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    pub(crate) persist: bool,
 }
 
 impl Default for Screen {
@@ -587,6 +605,10 @@ impl Screen {
             output_tokens: 0,
             mode: Mode::Build,
             model: String::new(),
+            reasoning_effort: None,
+            model_choices: Vec::new(),
+            overlay: None,
+            pending_model_switch: None,
             layout: UiLayout::Transcript,
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
@@ -860,6 +882,10 @@ impl Screen {
                 true
             }
             CompletionItem::Command(command) => {
+                if command.as_str() == MODEL_SELECT_COMMAND {
+                    self.open_model_picker();
+                    return true;
+                }
                 let descriptor = registry
                     .command(&command)
                     .expect("completion command exists");
@@ -1060,6 +1086,134 @@ impl Screen {
     /// as `default_model`.
     pub fn set_model(&mut self, id: String) {
         self.model = id;
+    }
+
+    pub fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>) {
+        self.reasoning_effort = effort;
+    }
+
+    pub fn reasoning_effort(&self) -> Option<ReasoningEffort> {
+        self.reasoning_effort
+    }
+
+    pub fn set_model_catalog(&mut self, models: &BTreeMap<String, ModelDescriptor>) {
+        self.model_choices = models.values().map(ModelChoice::from_descriptor).collect();
+    }
+
+    pub fn open_model_picker(&mut self) {
+        if self.pending_model_switch.is_some() {
+            return;
+        }
+        self.palette = None;
+        self.input.clear();
+        self.command_error = None;
+        self.overlay = Some(OverlayState::model_picker(ModelPickerState::new(
+            self.model_choices.clone(),
+            &self.model,
+            self.reasoning_effort,
+        )));
+    }
+
+    pub fn model_picker(&self) -> Option<&ModelPickerState> {
+        self.overlay.as_ref()?.model_picker_ref()
+    }
+
+    pub fn overlay(&self) -> Option<&OverlayState> {
+        self.overlay.as_ref()
+    }
+
+    pub fn presentation(&self) -> FramePresentation {
+        self.overlay
+            .as_ref()
+            .map_or(FramePresentation::Inline, OverlayState::presentation)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_model_switch(&self) -> Option<&ModelSwitchIntent> {
+        self.pending_model_switch.as_ref()
+    }
+
+    /// Route input to the active overlay before any other UI behavior.
+    pub(crate) fn handle_overlay_key(&mut self, key: Key) -> Vec<UiEffect> {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return Vec::new();
+        };
+        let action = overlay.handle_key(key);
+        match action {
+            OverlayAction::Noop => Vec::new(),
+            OverlayAction::Close => {
+                self.overlay = None;
+                Vec::new()
+            }
+            OverlayAction::Emit(effect) => {
+                self.prepare_overlay_effect(effect).into_iter().collect()
+            }
+            OverlayAction::CloseAndEmit(effect) => {
+                self.overlay = None;
+                self.prepare_overlay_effect(effect).into_iter().collect()
+            }
+        }
+    }
+
+    fn prepare_overlay_effect(&mut self, effect: UiEffect) -> Option<UiEffect> {
+        if let UiEffect::RequestModelSwitch {
+            id,
+            reasoning_effort,
+            persist,
+        } = &effect
+        {
+            if self.pending_model_switch.is_some() {
+                return None;
+            }
+            self.pending_model_switch = Some(ModelSwitchIntent {
+                id: id.clone(),
+                reasoning_effort: *reasoning_effort,
+                persist: *persist,
+            });
+        }
+        Some(effect)
+    }
+
+    /// Register a non-overlay model switch, such as `/model`.
+    pub(crate) fn request_model_switch(
+        &mut self,
+        id: String,
+        reasoning_effort: Option<ReasoningEffort>,
+        persist: bool,
+    ) -> Option<UiEffect> {
+        self.prepare_overlay_effect(UiEffect::RequestModelSwitch {
+            id,
+            reasoning_effort,
+            persist,
+        })
+    }
+
+    pub(crate) fn accept_model_switch(
+        &mut self,
+        id: String,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> Option<UiEffect> {
+        let Some(intent) = self.pending_model_switch.take() else {
+            tracing::warn!(model = %id, "ignored model switch acknowledgement without a pending request");
+            return None;
+        };
+        if intent.id != id || intent.reasoning_effort != reasoning_effort {
+            tracing::warn!(
+                requested = %intent.id,
+                accepted = %id,
+                "ignored mismatched model switch acknowledgement"
+            );
+            return None;
+        }
+        self.set_model(id);
+        self.cement_session_metadata_update();
+        self.set_reasoning_effort(reasoning_effort);
+        intent.persist.then_some(UiEffect::PersistPreferences)
+    }
+
+    pub(crate) fn reject_model_switch(&mut self, id: &str, reason: String) {
+        self.pending_model_switch = None;
+        self.on_model_switch_rejected(format!("Model switch to {id} rejected: {reason}"));
     }
 
     /// Bootstrap the header after preferences are applied and before restored

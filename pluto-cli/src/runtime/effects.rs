@@ -87,13 +87,17 @@ impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
                 ExecutionOutcome::Continue
             }
             UiEffect::SetLayout(_) => ExecutionOutcome::Continue,
-            UiEffect::SetModel { id } => {
-                // Best-effort, like `SetTheme`: a failed swap is logged, not
-                // fatal, and the status line keeps the requested model (the
-                // effect already landed on `screen.model` before this ran).
-                if let Err(error) = self.runner.set_model(&id).await {
-                    tracing::warn!(model = %id, %error, "model switch rejected");
-                }
+            UiEffect::RequestModelSwitch {
+                id,
+                reasoning_effort,
+                persist: _,
+            } => {
+                // The engine validates and swaps first, then announces the
+                // result on the same event channel the reducer consumes. The
+                // UI therefore cannot expose or persist a rejected request.
+                self.runner
+                    .request_model_switch_with_options(&id, reasoning_effort)
+                    .await?;
                 ExecutionOutcome::Continue
             }
             UiEffect::ClearTranscript => {
@@ -131,12 +135,13 @@ fn persist_ui_config(screen: &Screen, selection: &ThemeSelection) {
     let Ok(config_path) = config_path() else {
         return;
     };
-    if let Err(error) = CliConfig::persist_ui(
+    if let Err(error) = CliConfig::persist_ui_with_effort(
         config_path.to_str().unwrap(),
         screen.mode.label(),
         screen.layout.label(),
         theme_name,
         (!screen.model.is_empty()).then_some(screen.model.as_str()),
+        screen.reasoning_effort(),
     ) {
         tracing::warn!(%error, "failed to persist UI config");
     }

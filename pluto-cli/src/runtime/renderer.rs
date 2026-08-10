@@ -226,6 +226,24 @@ impl ActiveRenderer {
             return Ok(());
         }
 
+        // Presentation changes invalidate the append-only layout. Rebuild from
+        // canonical history so opening or closing any fullscreen overlay cannot
+        // leave the prior frame's rows in terminal scrollback.
+        if state.presentation() != self.previous.presentation {
+            let (layout, emission, _) = state.reflow_frame(
+                self.compiler.theme(),
+                width,
+                height,
+                self.resize_reflow_max_rows,
+            );
+            let frame = self
+                .compiler
+                .compile_layout(layout, Size::new(width, height));
+            self.driver.render_reflow_with_emission(&frame, emission)?;
+            self.previous = frame;
+            return Ok(());
+        }
+
         if intent == RenderIntent::ResizeReflow {
             let (layout, emission, _) = state.reflow_frame(
                 self.compiler.theme(),

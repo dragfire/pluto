@@ -31,6 +31,14 @@ pub enum RenderIntent {
     ResizeReflow,
 }
 
+/// How a frame owns the terminal viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FramePresentation {
+    #[default]
+    Inline,
+    Fullscreen,
+}
+
 /// Text attributes (independent of color).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Attributes {
@@ -190,6 +198,7 @@ pub struct ScrollbackPlan {
 pub struct RenderFrame {
     pub lines: Vec<RenderLine>,
     pub cursor: Option<CursorTarget>,
+    pub presentation: FramePresentation,
     /// Viewport used to compile this frame. Emission needs the height to decide
     /// whether an in-place redraw is safe without querying the backend.
     pub viewport: geometry::Size,

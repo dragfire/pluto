@@ -3,7 +3,7 @@
 //! See `docs/FSM_REFACTOR_PLAN.md` §4 for the transition table these tests
 //! encode.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -17,10 +17,15 @@ use pluto_engine::agent::{
     Agent, AgentEvent, AgentInput, AgentRunner, AgentSpec, AgentState, ApprovalDecision, LlmPhase,
     ToolFilter, resolve_agent, transition,
 };
-use pluto_engine::providers::{LlmProvider, StreamEvent, TokenUsage, ToolCall, ToolCallId};
+use pluto_engine::providers::{
+    LlmProvider, LlmRequestOptions, StreamEvent, TokenUsage, ToolCall, ToolCallId,
+};
 use pluto_engine::registry::Named;
 use pluto_engine::store::{HistoryStore, Message};
-use pluto_engine::tools::{ExecutionContext, Tool, ToolOutput, ToolRegistry};
+use pluto_engine::tools::{
+    ApprovalReason, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig, Tool, ToolOutput,
+    ToolRegistry,
+};
 
 // ---------------------------------------------------------------------------
 // Mock Provider
@@ -63,6 +68,7 @@ impl LlmProvider for MockProvider {
         &self,
         _history: &[Message],
         _tools: &[serde_json::Value],
+        _options: LlmRequestOptions,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
         let events = std::mem::take(&mut *self.events.lock().unwrap());
         let hold_open = self.hold_open;
@@ -427,7 +433,10 @@ mod transition_awaiting_approval {
                 name: "bash".to_string(),
                 args: r#"{"command":"open .","execution":"host"}"#.to_string(),
             }],
-            host_calls: HashSet::from([ToolCallId::from("host-1")]),
+            approval_reasons: HashMap::from([(
+                ToolCallId::from("host-1"),
+                ApprovalReason::ExplicitHostRequest,
+            )]),
         }
     }
 
@@ -687,6 +696,7 @@ mod run_loop_integration {
             &self,
             _history: &[Message],
             _tools: &[serde_json::Value],
+            _options: LlmRequestOptions,
         ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
             let number = self.call_number.fetch_add(1, Ordering::Relaxed);
             Ok(Box::pin(stream! {
@@ -745,9 +755,28 @@ mod run_loop_integration {
         mpsc::Receiver<AgentInput>,
         mpsc::Receiver<AgentEvent>,
     ) {
+        build_runner_with_context(
+            "mock",
+            Arc::new(provider),
+            tools,
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        )
+    }
+
+    fn build_runner_with_context(
+        provider_id: &'static str,
+        provider: Arc<dyn LlmProvider>,
+        tools: Vec<Arc<dyn Tool>>,
+        context: ExecutionContext,
+    ) -> (
+        Arc<AgentRunner<MockStore>>,
+        mpsc::Sender<AgentInput>,
+        mpsc::Receiver<AgentInput>,
+        mpsc::Receiver<AgentEvent>,
+    ) {
         let store = Arc::new(MockStore::new());
         let mut providers: LlmProviderRegistry = Registry::new();
-        providers.add(Arc::new(provider));
+        providers.register(provider_id, provider);
         let mut tool_reg: ToolRegistry = Registry::new();
         for t in tools {
             tool_reg.add(t);
@@ -756,7 +785,7 @@ mod run_loop_integration {
         let (input_tx, input_rx) = mpsc::channel::<AgentInput>(256);
         let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
             name: "test".to_string(),
-            provider: "mock".to_string(),
+            provider: provider_id.to_string(),
             system_prompt: "You are a test agent.".to_string(),
             tools: ToolFilter::All,
             max_turns: 80,
@@ -766,7 +795,7 @@ mod run_loop_integration {
             store,
             providers,
             tool_reg,
-            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            context,
             event_tx,
             input_tx.clone(),
             spec,
@@ -792,6 +821,285 @@ mod run_loop_integration {
         assert!(f.is_allowed("read_file"));
         assert!(f.is_allowed("bash"));
         assert!(!f.is_allowed("edit_file"));
+    }
+
+    #[tokio::test]
+    async fn sandboxed_bash_without_runner_requests_approval_without_tool_failure() {
+        let workspace = tempfile::tempdir().unwrap();
+        let provider = MockProvider::new(
+            "mock",
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "sandbox-1".into(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"printf retained"}"#.to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+        );
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "mock",
+            Arc::new(provider),
+            vec![Arc::new(pluto_engine::tools::bash::BashTool)],
+            ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
+        );
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("sandbox-approval", input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("run it".to_string()))
+            .await
+            .unwrap();
+
+        let approval = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    event @ AgentEvent::ApprovalRequested { .. } => break event,
+                    AgentEvent::ToolStarted { .. }
+                    | AgentEvent::ToolResult { .. }
+                    | AgentEvent::Error(_) => {
+                        panic!("sandbox failure should not precede approval")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        match approval {
+            AgentEvent::ApprovalRequested { request_id, calls } => {
+                assert_eq!(request_id, "sandbox-1");
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].id, "sandbox-1");
+                assert_eq!(calls[0].reason, ApprovalReason::SandboxUnavailable);
+                assert_eq!(calls[0].args, r#"{"command":"printf retained"}"#);
+            }
+            _ => unreachable!(),
+        }
+        assert!(matches!(
+            runner.state("sandbox-approval").await.unwrap(),
+            AgentState::AwaitingApproval { .. }
+        ));
+
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn allowing_missing_sandbox_runs_the_retained_call_once() {
+        let workspace = tempfile::tempdir().unwrap();
+        let marker = workspace.path().join("retained.txt");
+        let provider = MockProvider::new(
+            "mock",
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "sandbox-allow".into(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"printf x >> retained.txt"}"#.to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+        );
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "mock",
+            Arc::new(provider),
+            vec![Arc::new(pluto_engine::tools::bash::BashTool)],
+            ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
+        );
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("sandbox-allow", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("run once".to_string()))
+            .await
+            .unwrap();
+
+        let approval = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let AgentEvent::ApprovalRequested { request_id, .. } =
+                    event_rx.recv().await.unwrap()
+                {
+                    break request_id;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!marker.exists());
+        input_tx
+            .send(AgentInput::ApprovalResolved {
+                request_id: approval.into(),
+                decision: ApprovalDecision::AllowOnce,
+            })
+            .await
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let event @ AgentEvent::ToolResult { .. } = event_rx.recv().await.unwrap() {
+                    break event;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            AgentEvent::ToolResult {
+                status: pluto_engine::agent::ToolStatus::Ok,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "x");
+
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn denying_missing_sandbox_returns_recoverable_tool_result() {
+        let workspace = tempfile::tempdir().unwrap();
+        let marker = workspace.path().join("denied.txt");
+        let provider = ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "sandbox-deny".into(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"printf x > denied.txt"}"#.to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+            text_turn("recovered"),
+        ]);
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "scripted",
+            Arc::new(provider),
+            vec![Arc::new(pluto_engine::tools::bash::BashTool)],
+            ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
+        );
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("sandbox-deny", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("deny it".to_string()))
+            .await
+            .unwrap();
+
+        let approval = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let AgentEvent::ApprovalRequested { request_id, .. } =
+                    event_rx.recv().await.unwrap()
+                {
+                    break request_id;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        input_tx
+            .send(AgentInput::ApprovalResolved {
+                request_id: approval.into(),
+                decision: ApprovalDecision::Deny,
+            })
+            .await
+            .unwrap();
+
+        let mut saw_denied_result = false;
+        let mut saw_recovery = false;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !saw_recovery {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ToolResult { output, status, .. } => {
+                        assert_eq!(status, pluto_engine::agent::ToolStatus::Err);
+                        assert!(output.contains("user denied host execution"));
+                        saw_denied_result = true;
+                    }
+                    AgentEvent::TextChunk(text) if text == "recovered" => saw_recovery = true,
+                    AgentEvent::Error(message) => panic!("denial faulted the turn: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(saw_denied_result);
+        assert!(!marker.exists());
+
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn configured_sandbox_runner_does_not_request_approval() {
+        let workspace = tempfile::tempdir().unwrap();
+        let policy = ExecutionPolicy::new(Duration::from_secs(2), 4_096, Vec::new())
+            .unwrap()
+            .with_external_runner(
+                ExternalRunnerConfig::new(
+                    "sh",
+                    vec![
+                        "-c".to_string(),
+                        "IFS= read -r request; printf configured".to_string(),
+                    ],
+                )
+                .unwrap(),
+            );
+        let provider = MockProvider::new(
+            "mock",
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "sandbox-configured".into(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"printf retained"}"#.to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+        );
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "mock",
+            Arc::new(provider),
+            vec![Arc::new(pluto_engine::tools::bash::BashTool)],
+            ExecutionContext::with_policy(workspace.path().to_path_buf(), policy),
+        );
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("sandbox-configured", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("run sandboxed".to_string()))
+            .await
+            .unwrap();
+
+        let mut saw_result = false;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !saw_result {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalRequested { .. } => {
+                        panic!("configured sandbox runner unexpectedly requested approval")
+                    }
+                    AgentEvent::ToolResult { output, status, .. } => {
+                        assert_eq!(status, pluto_engine::agent::ToolStatus::Ok);
+                        assert!(output.contains("configured"));
+                        saw_result = true;
+                    }
+                    AgentEvent::Error(message) => panic!("runner execution failed: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        loop_handle.abort();
     }
 
     #[test]
@@ -1428,6 +1736,7 @@ tools = "maybe"
             &self,
             _history: &[Message],
             _tools: &[serde_json::Value],
+            _options: LlmRequestOptions,
         ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
             // Once the script is exhausted, keep answering with a plain
             // end-turn so a test that over-sends prompts fails loudly on an
@@ -1462,6 +1771,7 @@ tools = "maybe"
             &self,
             _history: &[Message],
             _tools: &[serde_json::Value],
+            _options: LlmRequestOptions,
         ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>> {
             let number = self.call_number.fetch_add(1, Ordering::Relaxed);
             if number < self.threshold {

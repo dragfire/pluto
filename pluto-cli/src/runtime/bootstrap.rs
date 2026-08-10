@@ -12,7 +12,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use pluto_engine::agent::{
     Agent, AgentSpec, history_budget_bytes, history_budget_tokens, resolve_agent,
 };
-use pluto_engine::config::EngineConfig;
+use pluto_engine::config::{EngineConfig, ReasoningEffort};
 use pluto_engine::providers;
 use pluto_engine::store::{HistoryStore, SqliteStore};
 use pluto_engine::tools::{self, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
@@ -77,6 +77,7 @@ pub async fn run() -> Result<()> {
     // rather than stalling a live frame.
     let cli_config = load_cli_config(&config_path);
     let active_model = config.active_model().to_string();
+    let reasoning_effort = default_reasoning_effort(&config, &active_model);
     let context_limit = resolve_context_limit(
         &llm_providers,
         &active_model,
@@ -117,6 +118,9 @@ pub async fn run() -> Result<()> {
         spec,
         model_switch_resolver(&config, context_limit),
     );
+    runtime_session
+        .runner
+        .set_reasoning_effort(reasoning_effort);
 
     // Resolved after the store is open, since both listing and "latest" need it.
     let (session_id, resumed) = match resume_arg(&args)? {
@@ -134,6 +138,7 @@ pub async fn run() -> Result<()> {
     let catalog = ThemeCatalog::load(env::current_dir()?);
     let (initial_theme, initial_selection) =
         resolve_initial_theme(&args, &cli_config, &catalog, &config_path)?;
+    let model_descriptors = config.model_descriptors();
 
     run_app(RunAppArgs {
         runtime_session,
@@ -151,9 +156,42 @@ pub async fn run() -> Result<()> {
         // of every request.
         context_limit: history_budget_tokens(context_limit),
         model: active_model,
-        models: config.models,
+        models: model_descriptors,
+        reasoning_effort,
     })
     .await
+}
+
+/// Restore the configured effort, preferring the screenshot's conventional
+/// `high` default when the active model advertises it. A model that has no
+/// effort metadata receives no per-request override, leaving the endpoint's
+/// own default in charge.
+fn default_reasoning_effort(config: &EngineConfig, active_model: &str) -> Option<ReasoningEffort> {
+    let model = config.models.get(active_model)?;
+    let thinking = model.capabilities.iter().any(|capability| {
+        matches!(
+            capability,
+            pluto_engine::config::ModelCapability::Thinking
+                | pluto_engine::config::ModelCapability::AlwaysThinking
+        )
+    }) || !model.support_efforts.is_empty();
+    if !thinking {
+        return None;
+    }
+    let supported = if model.support_efforts.is_empty() {
+        ReasoningEffort::ALL.as_slice()
+    } else {
+        model.support_efforts.as_slice()
+    };
+    config
+        .default_reasoning_effort
+        .filter(|effort| supported.contains(effort))
+        .or_else(|| {
+            supported
+                .contains(&ReasoningEffort::High)
+                .then_some(ReasoningEffort::High)
+        })
+        .or_else(|| supported.first().copied())
 }
 
 /// Give a spec a history budget matched to the window it will be talking to,

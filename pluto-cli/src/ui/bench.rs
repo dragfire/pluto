@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use pluto_engine::agent::{AgentEvent, ToolBatchCall, ToolStatus};
+use pluto_engine::config::ModelDescriptor;
 
 use crate::theme::{Theme, ThemeCatalog};
 use crate::ui::command::{CommandRegistry, builtin_registry};
@@ -61,6 +62,10 @@ pub enum Workload {
     /// history from the model — the same cost shape as a resize, but with no
     /// size change and no preview frames to amortize it.
     ThemeSwitch,
+    /// Repeated navigation/search redraws inside the statically-hosted inline
+    /// model overlay. This covers live-region growth/shrink and repainting
+    /// through the production frame pipeline.
+    ModelPicker,
     /// A `list_directory` result: the summary-carrying path, where every frame
     /// scans the output for the `--- summary ---` separator to find where the
     /// body ends (`toolview::summary_body`, called per cemented item by the
@@ -246,6 +251,30 @@ impl RenderCase {
                     screen.on_event(AgentEvent::TurnComplete);
                 }
             }
+            Workload::ModelPicker => {
+                let models = (0..32)
+                    .map(|index| {
+                        let id = format!("provider/model-{index:02}");
+                        (
+                            id.clone(),
+                            ModelDescriptor {
+                                id,
+                                provider: "provider".into(),
+                                wire_model: format!("model-{index:02}"),
+                                display_name: Some(format!("Model {index:02}")),
+                                capabilities: Vec::new(),
+                                support_efforts: Vec::new(),
+                                max_context_size: Some(128_000),
+                                max_output_size: None,
+                                reasoning_key: None,
+                            },
+                        )
+                    })
+                    .collect();
+                screen.set_model("provider/model-00".into());
+                screen.set_model_catalog(&models);
+                screen.open_model_picker();
+            }
             Workload::FileMutation => {
                 screen.on_event(AgentEvent::ToolStarted {
                     id: "bench-mutation".into(),
@@ -361,9 +390,35 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
         &case.registry,
     );
     let frame = compiler.compile_layout(normalized, case.size);
-    driver
-        .render(&frame, &previous)
-        .expect("virtual new renderer");
+    if frame.presentation != previous.presentation {
+        driver
+            .render_reflow_with_emission(&frame, EmissionState::default())
+            .expect("virtual new renderer presentation transition");
+    } else {
+        driver
+            .render(&frame, &previous)
+            .expect("virtual new renderer");
+    }
+    if case.workload == Workload::ModelPicker {
+        let mut previous_overlay = frame;
+        for character in "model".chars() {
+            let _ = case
+                .screen
+                .handle_overlay_key(crate::ui::contract::Key::Char(character));
+            let layout = view::layout_with_registry(
+                &case.screen,
+                content_width,
+                case.size.height,
+                compiler.theme(),
+                &case.registry,
+            );
+            let next = compiler.compile_layout(layout, case.size);
+            driver
+                .render(&next, &previous_overlay)
+                .expect("virtual inline overlay redraw");
+            previous_overlay = next;
+        }
+    }
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
 }
 
@@ -683,4 +738,63 @@ fn new_large_cement_append_cycle(mut case: RenderCase) -> usize {
         case.screen.on_text_chunk(tall_answer(turn + 1));
     }
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RenderCase, Workload, benchmark_registry, new_end_to_end};
+    use crate::theme::Theme;
+    use crate::ui::driver::NewDriver;
+    use crate::ui::frame::FrameCompiler;
+    use crate::ui::geometry::Size;
+    use crate::ui::model::{CementedItem, LiveContent, Screen, UiLayout};
+    use crate::ui::render::RenderFrame;
+    use crate::ui::term::{TermOp, VirtualTerminal};
+    use std::sync::Arc;
+
+    #[test]
+    fn model_picker_workload_exercises_inline_live_redraws() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::ModelPicker,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn model_picker_open_and_close_repaint_only_the_live_region() {
+        let registry = benchmark_registry();
+        let size = Size::new(120, 40);
+        let mut screen = Screen::new();
+        screen.cemented.push(CementedItem::new(
+            1,
+            LiveContent::Echo("durable transcript".to_string()),
+        ));
+        let compiler = FrameCompiler::new(Theme::dark());
+        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+        let initial = compiler.compile_with_registry(&screen, size, &registry);
+        driver
+            .render(&initial, &RenderFrame::default())
+            .expect("initial inline frame");
+        driver.backend_mut().drain_last();
+
+        screen.open_model_picker();
+        let picker = compiler.compile_with_registry(&screen, size, &registry);
+        driver
+            .render(&picker, &initial)
+            .expect("inline picker frame");
+        let open_ops = driver.backend_mut().drain_last();
+        assert!(!open_ops.contains(&TermOp::ClearVisibleAndScrollback));
+
+        screen.handle_overlay_key(crate::ui::contract::Key::Esc);
+        let closed = compiler.compile_with_registry(&screen, size, &registry);
+        driver
+            .render(&closed, &picker)
+            .expect("closed inline picker frame");
+        let close_ops = driver.backend_mut().drain_last();
+        assert!(!close_ops.contains(&TermOp::ClearVisibleAndScrollback));
+    }
 }

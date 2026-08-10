@@ -101,6 +101,17 @@ impl CliConfig {
         theme: &str,
         default_model: Option<&str>,
     ) -> Result<()> {
+        Self::persist_ui_with_effort(path, mode, layout, theme, default_model, None)
+    }
+
+    pub fn persist_ui_with_effort(
+        path: &str,
+        mode: &str,
+        layout: &str,
+        theme: &str,
+        default_model: Option<&str>,
+        reasoning_effort: Option<pluto_engine::config::ReasoningEffort>,
+    ) -> Result<()> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file at {path}"))?;
         let mut doc: toml::Value = toml::from_str(&content)
@@ -113,6 +124,17 @@ impl CliConfig {
                 "default_model".to_string(),
                 toml::Value::String(model.to_string()),
             );
+        }
+        match reasoning_effort {
+            Some(effort) => {
+                table.insert(
+                    "default_reasoning_effort".to_string(),
+                    toml::Value::String(effort.as_str().to_string()),
+                );
+            }
+            None => {
+                table.remove("default_reasoning_effort");
+            }
         }
 
         let ui = table
@@ -314,6 +336,39 @@ max_context_size = 200000
     fn zero_resize_reflow_cap_resolves_to_unlimited() {
         let parsed: CliConfig = toml::from_str("[ui]\nresize_reflow_max_rows = 0\n").unwrap();
         assert_eq!(parsed.ui.resize_reflow_row_limit(), None);
+    }
+
+    #[test]
+    fn persist_ui_writes_and_clears_reasoning_effort() {
+        let dir = std::env::temp_dir().join(format!("pluto-config-effort-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pluto.toml");
+        fs::write(&path, "default_reasoning_effort = \"low\"\n").unwrap();
+
+        CliConfig::persist_ui_with_effort(
+            path.to_str().unwrap(),
+            "build",
+            "transcript",
+            "dark",
+            None,
+            Some(pluto_engine::config::ReasoningEffort::Xhigh),
+        )
+        .unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("default_reasoning_effort = \"xhigh\""));
+
+        CliConfig::persist_ui_with_effort(
+            path.to_str().unwrap(),
+            "build",
+            "transcript",
+            "dark",
+            None,
+            None,
+        )
+        .unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(!content.contains("default_reasoning_effort"));
+        fs::remove_dir_all(&dir).ok();
     }
 }
 

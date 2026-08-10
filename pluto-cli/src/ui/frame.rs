@@ -28,6 +28,7 @@ use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
 use crate::ui::geometry::{Size, inline_content_width};
 use crate::ui::model::Screen;
+pub use crate::ui::render::FramePresentation;
 use crate::ui::render::{CursorTarget, Region, RenderFrame, RenderLine, ScrollbackPlan};
 
 use crate::ui::view;
@@ -101,6 +102,7 @@ impl FrameCompiler {
         RenderFrame {
             lines,
             cursor,
+            presentation: frame.presentation,
             viewport: size,
         }
     }

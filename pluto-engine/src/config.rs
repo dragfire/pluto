@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentSpec;
 use std::collections::BTreeMap;
@@ -22,6 +22,9 @@ pub struct EngineConfig {
     /// which selects a provider's own configured model.
     #[serde(default)]
     pub default_model: Option<String>,
+    /// Persisted effort for models that expose selectable thinking levels.
+    #[serde(default)]
+    pub default_reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub tools: ToolsConfig,
     #[serde(default)]
@@ -32,7 +35,7 @@ pub struct EngineConfig {
 }
 
 /// One selectable model: which endpoint serves it, and what to call it there.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct ModelConfig {
     /// Key in `[providers]` — the endpoint and credential this model uses.
     pub provider: String,
@@ -43,6 +46,106 @@ pub struct ModelConfig {
     /// re-stated per install.
     #[serde(default)]
     pub max_context_size: Option<u32>,
+    /// Maximum output tokens advertised by the serving endpoint.
+    #[serde(default)]
+    pub max_output_size: Option<u32>,
+    /// Capabilities exposed by the model catalog. Unknown capabilities are
+    /// rejected so a typo cannot make an unsupported picker control appear.
+    #[serde(default)]
+    pub capabilities: Vec<ModelCapability>,
+    /// Human-facing name shown by the model picker. The catalog key remains
+    /// the stable model identifier used for routing and persistence.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Reasoning levels the model accepts. Empty means the provider did not
+    /// advertise selectable levels; the picker derives a conservative set
+    /// from `capabilities` rather than guessing for ordinary models.
+    #[serde(default)]
+    pub support_efforts: Vec<ReasoningEffort>,
+    /// Provider response field carrying reasoning, when it is not one of the
+    /// OpenAI-compatible `reasoning`/`reasoning_content` spellings.
+    #[serde(default)]
+    pub reasoning_key: Option<String>,
+}
+
+/// Provider-neutral metadata exposed to frontends for model selection.
+///
+/// `ModelConfig` remains the TOML-facing shape used while constructing
+/// providers. Keeping this DTO separate prevents a frontend from depending on
+/// configuration details such as endpoint construction or serde defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelDescriptor {
+    pub id: String,
+    pub provider: String,
+    pub wire_model: String,
+    pub display_name: Option<String>,
+    pub capabilities: Vec<ModelCapability>,
+    pub support_efforts: Vec<ReasoningEffort>,
+    pub max_context_size: Option<u32>,
+    pub max_output_size: Option<u32>,
+    pub reasoning_key: Option<String>,
+}
+
+impl ModelDescriptor {
+    /// Convert one validated catalog entry without exposing the TOML type to
+    /// consumers that only need model metadata.
+    pub fn from_config(id: impl Into<String>, config: &ModelConfig) -> Self {
+        Self {
+            id: id.into(),
+            provider: config.provider.clone(),
+            wire_model: config.model.clone(),
+            display_name: config.display_name.clone(),
+            capabilities: config.capabilities.clone(),
+            support_efforts: config.support_efforts.clone(),
+            max_context_size: config.max_context_size,
+            max_output_size: config.max_output_size,
+            reasoning_key: config.reasoning_key.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCapability {
+    ImageIn,
+    VideoIn,
+    AudioIn,
+    Thinking,
+    AlwaysThinking,
+    ToolUse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Ord, PartialOrd)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub const ALL: [Self; 6] = [
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -116,14 +219,42 @@ pub struct ProvidersConfig {
     pub lmstudio: Option<OpenRouterConfig>,
     /// OpenCode Zen — OpenAI-compatible, credential in `OPENCODE_API_KEY`.
     pub opencode: Option<OpenRouterConfig>,
+    /// Additional named OpenAI-compatible providers. This keeps the provider
+    /// namespace open for entries such as `[providers.dragfire]` without
+    /// weakening the closed built-in provider registry.
+    #[serde(flatten)]
+    pub additional: BTreeMap<String, OpenRouterConfig>,
 }
 
 /// An OpenAI-compatible endpoint: where to reach it, and the model to ask for
 /// when no catalog entry names one.
 #[derive(Debug, Deserialize)]
 pub struct OpenRouterConfig {
+    #[serde(default)]
     pub model: String,
     pub base_url: Option<String>,
+    #[serde(rename = "type", default = "default_provider_type")]
+    pub provider_type: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+}
+
+impl Default for OpenRouterConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            base_url: None,
+            provider_type: default_provider_type(),
+            api_key: None,
+            api_key_env: None,
+        }
+    }
+}
+
+fn default_provider_type() -> String {
+    "openai".to_string()
 }
 
 /// Shape of `[providers.google]`, retained only so the section is
@@ -190,6 +321,14 @@ impl Default for ToolsConfig {
 }
 
 impl EngineConfig {
+    /// Return the public catalog representation used by frontends.
+    pub fn model_descriptors(&self) -> BTreeMap<String, ModelDescriptor> {
+        self.models
+            .iter()
+            .map(|(id, config)| (id.clone(), ModelDescriptor::from_config(id, config)))
+            .collect()
+    }
+
     /// The registry key the session talks to: the catalog id when one is set,
     /// otherwise the provider named by `[agent] active_provider`.
     pub fn active_model(&self) -> &str {
@@ -321,6 +460,78 @@ mod tests {
         assert_eq!(
             config.models["openrouter/ling-tiny-free"].model,
             "inclusionai/ling-3.0-tiny:free"
+        );
+    }
+
+    #[test]
+    fn config_accepts_openai_compatible_provider_metadata_for_the_picker() {
+        let config: EngineConfig = toml::from_str(
+            r#"
+            default_model = "dragfire/gpt-5.4"
+            default_reasoning_effort = "high"
+            [agent]
+            active_provider = "dragfire"
+            [providers.dragfire]
+            type = "openai"
+            base_url = "https://example.test/v1"
+            api_key_env = "DRAGFIRE_API_KEY"
+            [models."dragfire/gpt-5.4"]
+            provider = "dragfire"
+            model = "gpt-5.4"
+            max_context_size = 1048576
+            max_output_size = 32768
+            capabilities = ["thinking", "tool_use"]
+            display_name = "GPT-5.4"
+            support_efforts = ["minimal", "low", "medium", "high", "xhigh"]
+            reasoning_key = "reasoning_details"
+            "#,
+        )
+        .unwrap();
+
+        let provider = &config.providers.additional["dragfire"];
+        assert_eq!(provider.provider_type, "openai");
+        assert_eq!(provider.api_key_env.as_deref(), Some("DRAGFIRE_API_KEY"));
+        assert_eq!(config.default_reasoning_effort, Some(ReasoningEffort::High));
+        let model = &config.models["dragfire/gpt-5.4"];
+        assert_eq!(model.max_output_size, Some(32_768));
+        assert_eq!(model.support_efforts[3], ReasoningEffort::High);
+        assert_eq!(model.reasoning_key.as_deref(), Some("reasoning_details"));
+    }
+
+    #[test]
+    fn model_descriptor_conversion_keeps_catalog_identity_and_metadata() {
+        let config: EngineConfig = toml::from_str(
+            r#"
+            [agent]
+            active_provider = "dragfire"
+            [providers]
+            [models."dragfire/gpt-5.4"]
+            provider = "dragfire"
+            model = "gpt-5.4"
+            display_name = "GPT-5.4"
+            capabilities = ["thinking", "tool_use"]
+            support_efforts = ["low", "high"]
+            max_context_size = 1048576
+            max_output_size = 32768
+            reasoning_key = "reasoning_details"
+            "#,
+        )
+        .unwrap();
+
+        let descriptors = config.model_descriptors();
+        assert_eq!(
+            descriptors["dragfire/gpt-5.4"],
+            ModelDescriptor {
+                id: "dragfire/gpt-5.4".into(),
+                provider: "dragfire".into(),
+                wire_model: "gpt-5.4".into(),
+                display_name: Some("GPT-5.4".into()),
+                capabilities: vec![ModelCapability::Thinking, ModelCapability::ToolUse],
+                support_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
+                max_context_size: Some(1_048_576),
+                max_output_size: Some(32_768),
+                reasoning_key: Some("reasoning_details".into()),
+            }
         );
     }
 
@@ -482,6 +693,7 @@ mod tests {
                     provider: kind.as_str().to_string(),
                     model: "m".to_string(),
                     max_context_size: None,
+                    ..Default::default()
                 },
             );
             let providers_config = ProvidersConfig::default();

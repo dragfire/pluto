@@ -6,9 +6,11 @@
 //! branches may delegate a transition to a component or `Screen` intent method;
 //! rendering reads the model and never mutates it.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pluto_engine::agent::AgentEvent;
+use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
 
 use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
@@ -20,6 +22,7 @@ use crate::ui::frame::EmissionState;
 use crate::ui::geometry::inline_content_width;
 use crate::ui::header_tips::HeaderTips;
 use crate::ui::model::{Mode, Screen, UiLayout};
+use crate::ui::render::FramePresentation;
 use crate::ui::view;
 
 /// The owned UI state and reducer.
@@ -84,6 +87,14 @@ impl UiState {
         self.model.set_model(id);
     }
 
+    pub fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>) {
+        self.model.set_reasoning_effort(effort);
+    }
+
+    pub fn set_model_catalog(&mut self, models: &BTreeMap<String, ModelDescriptor>) {
+        self.model.set_model_catalog(models);
+    }
+
     /// Cement session identity after bootstrap preferences and before resume.
     pub fn start_session(&mut self, session_id: &str) -> anyhow::Result<()> {
         let tips = HeaderTips::bundled().map_err(anyhow::Error::msg)?;
@@ -143,6 +154,19 @@ impl UiState {
         let Some(content_width) = inline_content_width(width) else {
             return (view::Frame::default(), Default::default(), 0);
         };
+        if self.model.presentation() == FramePresentation::Fullscreen {
+            return (
+                view::layout_live_with_registry(
+                    &self.model,
+                    content_width,
+                    height,
+                    theme,
+                    &self.registry,
+                ),
+                Default::default(),
+                0,
+            );
+        }
         let mut live = view::normalize_live_with_registry(
             &mut self.model,
             theme,
@@ -160,6 +184,10 @@ impl UiState {
     /// The last-reported terminal size.
     pub fn size(&self) -> (u16, u16) {
         self.size
+    }
+
+    pub fn presentation(&self) -> FramePresentation {
+        self.model.presentation()
     }
 }
 
@@ -194,6 +222,9 @@ impl UiState {
     /// the effects its transition implies; they are concatenated in dispatch
     /// order (input first, then palette).
     fn reduce_key(&mut self, key: Key) -> Effects {
+        if self.model.overlay().is_some() {
+            return self.model.handle_overlay_key(key);
+        }
         if let Some(request_id) = self.model.pending_approval().map(str::to_owned) {
             if key == Key::Ctrl('c') {
                 self.model.clear_pending_approval();
@@ -288,8 +319,23 @@ impl UiState {
 }
 
 fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
-    model.on_event(event);
-    Vec::new()
+    match event {
+        AgentEvent::ModelSwitchAccepted {
+            id,
+            reasoning_effort,
+        } => model
+            .accept_model_switch(id, reasoning_effort)
+            .into_iter()
+            .collect(),
+        AgentEvent::ModelSwitchRejected { id, reason } => {
+            model.reject_model_switch(&id, reason);
+            Vec::new()
+        }
+        event => {
+            model.on_event(event);
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -300,6 +346,8 @@ mod tests {
     use crate::ui::contract::{Key, PromptDispatch, Reducer, UiCommand, UiEffect, UiEvent};
     use crate::ui::model::{CementedItem, LiveContent};
     use pluto_engine::agent::{AgentEvent, ApprovalCall, ApprovalDecision, ToolStatus};
+    use pluto_engine::config::{ModelCapability, ModelDescriptor, ReasoningEffort};
+    use pluto_engine::tools::ApprovalReason;
 
     #[test]
     fn approval_prompt_captures_keys_and_emits_a_scoped_decision() {
@@ -310,6 +358,7 @@ mod tests {
                 id: "call-7".to_string(),
                 name: "bash".to_string(),
                 args: r#"{"command":"open browser","execution":"host"}"#.to_string(),
+                reason: ApprovalReason::ExplicitHostRequest,
             }],
         }));
 
@@ -323,6 +372,28 @@ mod tests {
             }]
         );
         assert_eq!(state.screen().pending_approval(), None);
+    }
+
+    #[test]
+    fn approval_prompt_explains_when_the_sandbox_backend_is_missing() {
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::Agent(AgentEvent::ApprovalRequested {
+            request_id: "sandbox-1".to_string(),
+            calls: vec![ApprovalCall {
+                id: "sandbox-1".to_string(),
+                name: "bash".to_string(),
+                args: r#"{"command":"printf retained"}"#.to_string(),
+                reason: ApprovalReason::SandboxUnavailable,
+            }],
+        }));
+
+        match &state.screen().live {
+            LiveContent::Echo(message) => {
+                assert!(message.contains("no sandbox runner is configured"));
+                assert!(message.contains("printf retained"));
+            }
+            live => panic!("expected approval prompt, got {live:?}"),
+        }
     }
 
     #[test]
@@ -470,6 +541,236 @@ mod tests {
         assert_eq!(effects.len(), 2);
         assert!(matches!(&effects[0], UiEffect::SetTheme { .. }));
         assert!(matches!(&effects[1], UiEffect::PersistPreferences));
+    }
+
+    #[test]
+    fn model_picker_selects_effort_and_supports_session_only_switches() {
+        let mut state = UiState::new(test_registry());
+        let models = std::collections::BTreeMap::from([
+            (
+                "dragfire/gpt-5.4".to_string(),
+                ModelDescriptor {
+                    id: "dragfire/gpt-5.4".to_string(),
+                    provider: "dragfire".to_string(),
+                    wire_model: "gpt-5.4".to_string(),
+                    capabilities: vec![ModelCapability::Thinking],
+                    support_efforts: vec![
+                        ReasoningEffort::Low,
+                        ReasoningEffort::High,
+                        ReasoningEffort::Xhigh,
+                    ],
+                    display_name: None,
+                    max_context_size: None,
+                    max_output_size: None,
+                    reasoning_key: None,
+                },
+            ),
+            (
+                "opencode/sonnet".to_string(),
+                ModelDescriptor {
+                    id: "opencode/sonnet".to_string(),
+                    provider: "opencode".to_string(),
+                    wire_model: "sonnet".to_string(),
+                    display_name: None,
+                    capabilities: Vec::new(),
+                    support_efforts: Vec::new(),
+                    max_context_size: None,
+                    max_output_size: None,
+                    reasoning_key: None,
+                },
+            ),
+        ]);
+        state.set_model("dragfire/gpt-5.4".to_string());
+        state.set_reasoning_effort(Some(ReasoningEffort::High));
+        state.set_model_catalog(&models);
+        state.screen_mut().open_model_picker();
+
+        assert_eq!(state.screen().model_picker().unwrap().providers()[0], "All");
+        state.reduce(UiEvent::Key(Key::Right));
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Alt('s'))),
+            vec![UiEffect::RequestModelSwitch {
+                id: "dragfire/gpt-5.4".to_string(),
+                reasoning_effort: Some(ReasoningEffort::Xhigh),
+                persist: false,
+            }]
+        );
+        assert!(state.screen().model_picker().is_none());
+
+        assert!(
+            state
+                .reduce(UiEvent::Agent(AgentEvent::ModelSwitchAccepted {
+                    id: "dragfire/gpt-5.4".to_string(),
+                    reasoning_effort: Some(ReasoningEffort::Xhigh),
+                }))
+                .is_empty()
+        );
+        assert_eq!(state.screen().model, "dragfire/gpt-5.4");
+        assert_eq!(
+            state.screen().reasoning_effort(),
+            Some(ReasoningEffort::Xhigh)
+        );
+    }
+
+    #[test]
+    fn active_overlay_consumes_input_before_approval_and_palette() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().open_model_picker();
+        state.reduce(UiEvent::Agent(AgentEvent::ApprovalRequested {
+            request_id: "approval-1".into(),
+            calls: vec![],
+        }));
+
+        assert!(state.reduce(UiEvent::Key(Key::Char('n'))).is_empty());
+        assert_eq!(state.screen().pending_approval(), Some("approval-1"));
+        assert_eq!(
+            state.screen().model_picker().map(|picker| picker.search()),
+            Some("n")
+        );
+    }
+
+    #[test]
+    fn escape_closes_an_overlay_without_reaching_the_composer() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().open_model_picker();
+
+        assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
+        assert!(state.screen().overlay().is_none());
+        assert!(state.screen().input_chars().is_empty());
+    }
+
+    #[test]
+    fn model_picker_reflow_stays_inline_below_transcript_history() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().start_session("session-id", "stable tip");
+        state.screen_mut().cemented.push(CementedItem::new(
+            2,
+            LiveContent::Echo("history".to_string()),
+        ));
+        state.screen_mut().open_model_picker();
+
+        let (frame, emission, formatted) = state.reflow_frame(&Theme::dark(), 79, 24, Some(10));
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.region == crate::ui::view::Region::Cement)
+        );
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.region == crate::ui::view::Region::Palette)
+        );
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.region == crate::ui::view::Region::InputContent)
+        );
+        assert!(!frame.cement_live);
+        assert!(formatted > 0);
+        assert!(frame.caret.is_some());
+        assert_eq!(
+            frame.presentation,
+            crate::ui::view::FramePresentation::Inline
+        );
+        assert!(emission.emitted_rows > 0);
+    }
+
+    #[test]
+    fn pending_model_switches_ignore_additional_requests_until_acknowledged() {
+        let mut state = UiState::new(test_registry());
+        let first = state.screen_mut().request_model_switch(
+            "provider/first".into(),
+            Some(ReasoningEffort::Low),
+            true,
+        );
+        let second = state.screen_mut().request_model_switch(
+            "provider/second".into(),
+            Some(ReasoningEffort::High),
+            false,
+        );
+
+        assert!(first.is_some());
+        assert!(second.is_none());
+        assert_eq!(state.screen().model, "");
+        assert_eq!(
+            state
+                .screen()
+                .pending_model_switch()
+                .map(|intent| intent.id.as_str()),
+            Some("provider/first")
+        );
+    }
+
+    #[test]
+    fn accepted_model_switch_commits_and_persists_after_engine_acknowledgement() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_model("provider/initial".to_string());
+        state.screen_mut().start_session("session-id", "stable tip");
+
+        state
+            .screen_mut()
+            .request_model_switch("provider/accepted".to_string(), None, true);
+        let effects = state.reduce(UiEvent::Agent(AgentEvent::ModelSwitchAccepted {
+            id: "provider/accepted".to_string(),
+            reasoning_effort: None,
+        }));
+
+        assert_eq!(effects, vec![UiEffect::PersistPreferences]);
+        assert_eq!(state.screen().model, "provider/accepted");
+        assert!(state.screen().cemented.iter().any(|item| {
+            matches!(
+                &item.content,
+                LiveContent::SessionUpdate(message)
+                    if message == "Model changed to provider/accepted"
+            )
+        }));
+    }
+
+    #[test]
+    fn rejected_model_switch_keeps_current_model_and_surfaces_notice() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_model("provider/initial".to_string());
+
+        state
+            .screen_mut()
+            .request_model_switch("provider/rejected".to_string(), None, true);
+        let effects = state.reduce(UiEvent::Agent(AgentEvent::ModelSwitchRejected {
+            id: "provider/rejected".to_string(),
+            reason: "unknown provider".to_string(),
+        }));
+
+        assert!(effects.is_empty());
+        assert_eq!(state.screen().model, "provider/initial");
+        assert!(state.screen().cemented.iter().any(|item| {
+            matches!(
+                &item.content,
+                LiveContent::Notice(message)
+                    if message == "Model switch to provider/rejected rejected: unknown provider"
+            )
+        }));
+    }
+
+    #[test]
+    fn rejected_model_switch_does_not_complete_an_in_flight_turn() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("in flight");
+        assert!(state.screen_mut().submit_input().is_some());
+
+        state
+            .screen_mut()
+            .request_model_switch("provider/rejected".to_string(), None, true);
+        state.reduce(UiEvent::Agent(AgentEvent::ModelSwitchRejected {
+            id: "provider/rejected".to_string(),
+            reason: "resolver failed".to_string(),
+        }));
+
+        assert!(state.screen().is_busy());
+        assert!(state.screen().cemented.iter().any(|item| {
+            matches!(&item.content, LiveContent::Notice(message) if message.contains("rejected"))
+        }));
     }
 
     #[test]

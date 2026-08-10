@@ -105,11 +105,11 @@ impl Screen {
                 self.cement_live();
                 let commands = calls
                     .iter()
-                    .map(|call| format!("{}: {}", call.name, call.args))
+                    .map(|call| format!("{}: {}\n  reason: {}", call.name, call.args, call.reason))
                     .collect::<Vec<_>>()
                     .join("\n");
                 self.live = LiveContent::Echo(format!(
-                    "Host execution requested:\n{commands}\n[y] allow once  [n] deny"
+                    "Execution approval requested:\n{commands}\n[y] allow once  [n] deny"
                 ));
                 self.pending_approval = Some(request_id);
             }
@@ -126,9 +126,22 @@ impl Screen {
                 output_tokens,
             } => self.on_usage(input_tokens, output_tokens),
             AgentEvent::TurnComplete | AgentEvent::TurnCancelled => self.on_turn_complete(),
+            // `UiState` consumes model-switch acknowledgements so the screen
+            // can commit only after engine acceptance. Keep this lower-level
+            // event mapper exhaustive for callers that feed it directly.
+            AgentEvent::ModelSwitchAccepted { .. } | AgentEvent::ModelSwitchRejected { .. } => {}
             AgentEvent::Error(message) => self.on_error(message),
             AgentEvent::Notice(message) => self.on_notice(message),
         }
+    }
+
+    /// Surface a rejected model switch without completing an in-flight turn.
+    /// `on_notice` is for terminal turn notices and intentionally returns the
+    /// screen to idle; a model-switch acknowledgement can arrive while the
+    /// current turn is still streaming, so its notice is cemented alongside
+    /// the existing live region instead.
+    pub fn on_model_switch_rejected(&mut self, message: String) {
+        self.cement(LiveContent::Notice(message));
     }
 
     pub fn on_text_chunk(&mut self, chunk: String) {

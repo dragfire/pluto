@@ -206,11 +206,13 @@ pub(crate) fn dispatch(
         }
         DispatchPlan::Model(id) => {
             screen.clear_input_and_dismiss();
-            // Mirror `Theme`: reflect the choice on the model now, then hand the
-            // runner swap + config persistence to the runtime.
-            screen.set_model(id.clone());
-            screen.cement_session_metadata_update();
-            vec![UiEffect::SetModel { id }, UiEffect::PersistPreferences]
+            // The engine must accept the switch before the screen or persisted
+            // preferences can move. Its acknowledgement returns through the
+            // agent event channel and is reduced as the commit event.
+            screen
+                .request_model_switch(id, None, true)
+                .into_iter()
+                .collect()
         }
         DispatchPlan::Clear => {
             screen.clear_input_and_dismiss();
@@ -238,7 +240,7 @@ mod tests {
     use crate::ui::model::{CementedItem, LiveContent, Screen};
 
     #[test]
-    fn dispatch_model_sets_screen_and_emits_switch_effect() {
+    fn dispatch_model_requests_switch_without_mutating_screen() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("workspace root");
@@ -246,10 +248,16 @@ mod tests {
         let mut models = std::collections::BTreeMap::new();
         models.insert(
             "opencode/deepseek-v4-flash-free".to_string(),
-            pluto_engine::config::ModelConfig {
+            pluto_engine::config::ModelDescriptor {
+                id: "opencode/deepseek-v4-flash-free".to_string(),
                 provider: "opencode".to_string(),
-                model: "deepseek-v4-flash-free".to_string(),
+                wire_model: "deepseek-v4-flash-free".to_string(),
+                display_name: None,
+                capabilities: Vec::new(),
+                support_efforts: Vec::new(),
                 max_context_size: Some(200_000),
+                max_output_size: None,
+                reasoning_key: None,
             },
         );
         let registry = Arc::new(builtin_registry(&catalog, &models).unwrap());
@@ -267,14 +275,16 @@ mod tests {
         .unwrap();
         assert_eq!(
             effects,
-            vec![
-                UiEffect::SetModel {
-                    id: "opencode/deepseek-v4-flash-free".into()
-                },
-                UiEffect::PersistPreferences
-            ]
+            vec![UiEffect::RequestModelSwitch {
+                id: "opencode/deepseek-v4-flash-free".into(),
+                reasoning_effort: None,
+                persist: true,
+            }]
         );
-        assert_eq!(screen.model, "opencode/deepseek-v4-flash-free");
+        assert!(
+            screen.model.is_empty(),
+            "the request is not an optimistic commit"
+        );
         assert!(screen.input_chars().is_empty());
     }
 

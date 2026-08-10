@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use pluto_engine::config::ModelConfig;
+use pluto_engine::config::ModelDescriptor;
 
 use crate::theme::ThemeCatalog;
 
@@ -609,7 +609,7 @@ impl CommandRegistry {
 
 pub fn builtin_registry(
     catalog: &ThemeCatalog,
-    models: &BTreeMap<String, ModelConfig>,
+    models: &BTreeMap<String, ModelDescriptor>,
 ) -> Result<CommandRegistry, RegistryError> {
     // `entries()` is slug-ordered, so light and dark palettes interleave in the
     // picker. Partition by variant instead of adding section headers the flat
@@ -1035,18 +1035,30 @@ mod tests {
         let mut models = std::collections::BTreeMap::new();
         models.insert(
             "opencode/deepseek-v4-flash-free".to_string(),
-            ModelConfig {
+            ModelDescriptor {
+                id: "opencode/deepseek-v4-flash-free".to_string(),
                 provider: "opencode".to_string(),
-                model: "deepseek-v4-flash-free".to_string(),
+                wire_model: "deepseek-v4-flash-free".to_string(),
+                display_name: None,
+                capabilities: Vec::new(),
+                support_efforts: Vec::new(),
                 max_context_size: Some(200_000),
+                max_output_size: None,
+                reasoning_key: None,
             },
         );
         models.insert(
             "openrouter/ling-tiny-free".to_string(),
-            ModelConfig {
+            ModelDescriptor {
+                id: "openrouter/ling-tiny-free".to_string(),
                 provider: "openrouter".to_string(),
-                model: "inclusionai/ling-3.0-tiny:free".to_string(),
+                wire_model: "inclusionai/ling-3.0-tiny:free".to_string(),
+                display_name: None,
+                capabilities: Vec::new(),
+                support_efforts: Vec::new(),
                 max_context_size: Some(262_144),
+                max_output_size: None,
+                reasoning_key: None,
             },
         );
         let catalog = ThemeCatalog::load(

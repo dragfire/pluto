@@ -1,0 +1,105 @@
+//! The small, statically-registered overlay host owned by [`Screen`](crate::ui::model::Screen).
+//!
+//! An overlay owns its transient state and key behavior. The host only applies
+//! the lifecycle action, which keeps modal input ahead of approval, composer,
+//! and palette handling without introducing a dynamic component registry.
+
+use crate::ui::contract::{Key, UiEffect};
+use crate::ui::model_picker::ModelPickerState;
+use crate::ui::render::FramePresentation;
+
+/// The currently active overlay.
+///
+/// Adding an overlay is intentionally explicit: add its state, view, and key
+/// handling here, then register its view in the layout match. That keeps the
+/// reducer and renderer independent of the overlay's identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayState {
+    ModelPicker(ModelPickerState),
+}
+
+/// Lifecycle result produced by an overlay key handler.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OverlayAction {
+    Noop,
+    Close,
+    Emit(UiEffect),
+    CloseAndEmit(UiEffect),
+}
+
+impl OverlayState {
+    pub fn model_picker(picker: ModelPickerState) -> Self {
+        Self::ModelPicker(picker)
+    }
+
+    pub fn model_picker_ref(&self) -> Option<&ModelPickerState> {
+        match self {
+            Self::ModelPicker(picker) => Some(picker),
+        }
+    }
+
+    /// Describe how this overlay participates in the terminal frame.
+    ///
+    /// The model picker is a volatile live-region panel. Future overlays that
+    /// genuinely own the viewport can return `Fullscreen` here without making
+    /// the renderer aware of their identity.
+    pub fn presentation(&self) -> FramePresentation {
+        match self {
+            Self::ModelPicker(_) => FramePresentation::Inline,
+        }
+    }
+
+    /// Handle a key without knowing anything about the surrounding screen.
+    pub fn handle_key(&mut self, key: Key) -> OverlayAction {
+        match self {
+            Self::ModelPicker(picker) => match key {
+                Key::Esc => OverlayAction::Close,
+                Key::Up => {
+                    picker.move_selection(-1);
+                    OverlayAction::Noop
+                }
+                Key::Down => {
+                    picker.move_selection(1);
+                    OverlayAction::Noop
+                }
+                Key::Left => {
+                    picker.move_effort(-1);
+                    OverlayAction::Noop
+                }
+                Key::Right => {
+                    picker.move_effort(1);
+                    OverlayAction::Noop
+                }
+                Key::Tab => {
+                    picker.next_provider();
+                    OverlayAction::Noop
+                }
+                Key::Backspace => {
+                    picker.search_pop();
+                    OverlayAction::Noop
+                }
+                Key::Char(character) => {
+                    picker.search_push(character);
+                    OverlayAction::Noop
+                }
+                Key::Alt('s') | Key::Alt('S') => picker
+                    .selection(false)
+                    .map(model_switch_action)
+                    .unwrap_or(OverlayAction::Noop),
+                Key::Enter => picker
+                    .selection(true)
+                    .map(model_switch_action)
+                    .unwrap_or(OverlayAction::Noop),
+                _ => OverlayAction::Noop,
+            },
+        }
+    }
+}
+
+fn model_switch_action(selection: crate::ui::model_picker::ModelSelection) -> OverlayAction {
+    OverlayAction::CloseAndEmit(UiEffect::RequestModelSwitch {
+        id: selection.id,
+        reasoning_effort: selection.reasoning_effort,
+        persist: selection.persist,
+    })
+}

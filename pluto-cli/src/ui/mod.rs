@@ -9,6 +9,8 @@ pub mod geometry;
 mod header_tips;
 pub mod markdown;
 pub mod model;
+pub mod model_picker;
+pub mod overlay;
 pub mod profile;
 pub mod render;
 pub mod state;

@@ -14,6 +14,7 @@
 //! `UiState`; this module deliberately has no registry or dynamic dispatch.
 
 pub mod input;
+pub mod model_picker;
 pub mod palette;
 pub mod status;
 pub mod text;

@@ -3,16 +3,18 @@
 use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
 use crate::ui::components::input::InputView;
+use crate::ui::components::model_picker::ModelPickerView;
 use crate::ui::components::palette::PaletteView;
 use crate::ui::components::status::StatusView;
 use crate::ui::components::transcript::TranscriptView;
 use crate::ui::components::{View, ViewContext};
 use crate::ui::model::{LiveContent, Screen};
+use crate::ui::overlay::OverlayState;
 
 #[cfg(test)]
 use crate::ui::command::test_registry;
 
-use super::{Caret, Frame, Region, RenderLine};
+use super::{Caret, Frame, FramePresentation, Region, RenderLine};
 
 #[cfg(test)]
 pub fn layout(screen: &Screen, width: u16, term_height: u16, theme: &Theme) -> Frame {
@@ -51,25 +53,51 @@ fn layout_impl(
     let width = width.max(1);
     let mut ctx = ViewContext::new(screen, registry, width, theme);
 
+    if screen.presentation() == FramePresentation::Fullscreen {
+        if let Some(overlay) = screen.overlay() {
+            match overlay {
+                OverlayState::ModelPicker(_) => ModelPickerView.render(&mut ctx),
+            }
+        }
+        let live_height = ctx.lines.len();
+        return Frame {
+            lines: ctx.lines,
+            cement_live: false,
+            live_height,
+            // A fullscreen overlay may not have an editable input caret, but
+            // the renderer still needs a bottom-row anchor to rewind to the
+            // overlay's top on a subsequent redraw.
+            caret: Some(Caret { rows_up: 0, col: 0 }),
+            presentation: screen.presentation(),
+        };
+    }
+
     if include_history {
         TranscriptView.render(&mut ctx);
     } else {
         TranscriptView::render_live_only(&mut ctx);
     }
 
-    // The palette is part of the live tail, so its rows naturally contribute
-    // to caret derivation and repaint height.
-    PaletteView.render(&mut ctx);
+    // Palettes and inline overlays are both volatile panels in the live tail.
+    // They render before the composer, below any cemented transcript rows.
+    if let Some(overlay) = screen.overlay() {
+        match overlay {
+            OverlayState::ModelPicker(_) => ModelPickerView.render(&mut ctx),
+        }
+    } else {
+        PaletteView.render(&mut ctx);
+    }
     let compact_session_update = matches!(
         screen.cemented.last().map(|item| &item.content),
         Some(LiveContent::SessionUpdate(_))
     );
     let palette_visible = screen.palette().is_some_and(|palette| !palette.dismissed);
+    let overlay_visible = screen.overlay().is_some();
     if needs_input_spacer(
         screen.layout.shows_input_chrome(),
         ctx.cement_live_separator,
         compact_session_update,
-        palette_visible,
+        palette_visible || overlay_visible,
     ) {
         ctx.push_plain(Region::InputChrome, "", None);
     }
@@ -86,13 +114,17 @@ fn layout_impl(
         .count();
     let caret = derive_caret(&lines, live_height, input_caret_column, width);
     let has_live = lines.iter().any(|line| line.region == Region::Live);
-    let cement_live = has_live && live_height > term_height.max(1) as usize;
+    // An inline overlay must remain volatile even when the combined live
+    // frame is taller than the viewport; otherwise its rows could be
+    // accidentally promoted into transcript history.
+    let cement_live = !overlay_visible && has_live && live_height > term_height.max(1) as usize;
 
     Frame {
         lines,
         cement_live,
         live_height,
         caret,
+        presentation: FramePresentation::Inline,
     }
 }
 

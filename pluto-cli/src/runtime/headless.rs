@@ -12,7 +12,9 @@ use pluto_engine::config::{EngineConfig, OpenAiRuntimeConfig};
 use pluto_engine::providers::{LlmProviderRegistry, openai_compatible};
 use pluto_engine::registry::Registry;
 use pluto_engine::store::SqliteStore;
-use pluto_engine::tools::{ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
+use pluto_engine::tools::{
+    ApprovalReason, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig,
+};
 
 use super::session;
 use crate::paths::{config_path, migrate_workspace_config};
@@ -85,6 +87,7 @@ enum EventData {
     ApprovalDenied {
         request_id: String,
         calls: usize,
+        reasons: Vec<ApprovalReason>,
     },
     Usage {
         input_tokens: u32,
@@ -283,6 +286,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         recorder.record(EventData::ApprovalDenied {
                             request_id: request_id.clone(),
                             calls: calls.len(),
+                            reasons: calls.iter().map(|call| call.reason).collect(),
                         })?;
                         runner
                             .resolve_approval(request_id, ApprovalDecision::Deny)
@@ -323,6 +327,8 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         shutdown_actor(&runner, &mut loop_handle).await;
                         return Ok(130);
                     }
+                    AgentEvent::ModelSwitchAccepted { .. }
+                    | AgentEvent::ModelSwitchRejected { .. } => {}
                     // An empty reply is still a completed turn in headless
                     // terms (nothing to write), but it must not vanish without
                     // a trace — surface the reason on stderr, then finish.
@@ -466,7 +472,7 @@ fn ensure_external_path(workspace: &Path, path: &Path, label: &str) -> Result<()
 mod tests {
     use super::*;
     use pluto_engine::providers::chat_completions_url;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// An API root must reach the same endpoint here as it does in the TUI.
@@ -588,6 +594,82 @@ mod tests {
         assert!(recorded.contains("\"content\":\"done\""));
         assert!(!recorded.contains("private"));
         assert!(!recorded.contains(secret));
+        unsafe { std::env::remove_var(secret_name) };
+    }
+
+    #[tokio::test]
+    async fn headless_denies_missing_sandbox_and_records_the_reason() {
+        let server = MockServer::start().await;
+        let first_response = r#"data: {"id":"1","object":"chat.completion.chunk","created":0,"model":"test-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"sandbox-headless","type":"function","function":{"name":"bash","arguments":"{\"command\":\"printf retained\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+        let second_response = r#"data: {"id":"2","object":"chat.completion.chunk","created":0,"model":"test-model","choices":[{"index":0,"delta":{"content":"recovered"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+"#;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("\"role\":\"tool\""))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(second_response),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(first_response),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let logs = root.path().join("logs");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        let prompt = root.path().join("prompt.md");
+        fs::write(&prompt, "run the command").unwrap();
+        let events = logs.join("events.jsonl");
+        let secret_name = "PLUTO_HEADLESS_APPROVAL_TEST_KEY";
+        unsafe { std::env::set_var(secret_name, "test-secret") };
+        let args = vec![
+            "--prompt-file".to_string(),
+            prompt.display().to_string(),
+            "--workspace".to_string(),
+            workspace.display().to_string(),
+            "--state-dir".to_string(),
+            logs.join("state").display().to_string(),
+            "--events".to_string(),
+            events.display().to_string(),
+            "--model".to_string(),
+            "test-model".to_string(),
+            "--base-url".to_string(),
+            format!("{}/v1/chat/completions", server.uri()),
+            "--api-key-env".to_string(),
+            secret_name.to_string(),
+        ];
+
+        assert_eq!(run_inner(&args).await.unwrap(), 0);
+        let recorded = fs::read_to_string(events).unwrap();
+        assert!(recorded.contains("\"kind\":\"approval_denied\""));
+        assert!(recorded.contains("\"sandbox_unavailable\""));
+        assert!(recorded.contains("\"status\":\"error\""));
+        assert!(recorded.contains("recovered"));
+        assert!(!fs::read_dir(&workspace).unwrap().any(|entry| {
+            entry
+                .ok()
+                .is_some_and(|entry| entry.file_name() == "retained")
+        }));
         unsafe { std::env::remove_var(secret_name) };
     }
 }

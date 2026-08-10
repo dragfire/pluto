@@ -10,7 +10,7 @@ pub use crate::ui::components::text::strip_ansi;
 pub(crate) use crate::ui::components::text::wrap_text;
 #[cfg(test)]
 pub(crate) use crate::ui::components::transcript::{render_item, render_tool};
-pub use crate::ui::render::{Region, RenderLine};
+pub use crate::ui::render::{FramePresentation, Region, RenderLine};
 
 /// The layout of the current screen.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -19,6 +19,7 @@ pub struct Frame {
     pub cement_live: bool,
     pub live_height: usize,
     pub caret: Option<Caret>,
+    pub presentation: FramePresentation,
 }
 
 /// Terminal cursor position for the input caret.

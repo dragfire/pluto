@@ -442,9 +442,9 @@ fn theme_switch_repaints_cemented_native_history() {
     );
 }
 
-/// Selecting `/model` closes a multi-row palette and appends a durable event.
-/// Those former palette rows must be cleared rather than left as a blank band
-/// before the composer.
+/// Selecting `/model` closes a multi-row palette and surfaces an engine
+/// rejection. Those former palette rows must be cleared rather than left as a
+/// blank band before the composer.
 #[test]
 fn model_switch_closes_the_palette_without_a_blank_band() {
     if !tmux_available() {
@@ -478,22 +478,22 @@ fn model_switch_closes_the_palette_without_a_blank_band() {
         ])
         .expect("type model command");
     let capture = server.capture_until(Duration::from_secs(10), |capture| {
-        capture.contains("Model changed to mock/alternate")
+        capture.contains("Model switch to mock/alternate rejected:")
     });
     let lines = capture.lines().collect::<Vec<_>>();
     let update = lines
         .iter()
-        .position(|line| line.contains("Model changed to mock/alternate"))
-        .expect("model-change record was not rendered");
+        .position(|line| line.contains("Model switch to mock/alternate rejected:"))
+        .expect("model-switch rejection was not rendered");
     let following = lines[update + 1..]
         .iter()
-        .position(|line| !line.trim().is_empty())
+        .position(|line| line.contains("The UI is driven by a value-based screen model"))
         .map(|offset| update + 1 + offset)
-        .expect("streaming transcript was not rendered after model change");
+        .expect("streaming transcript was not rendered after model-switch rejection");
     assert_eq!(
         following,
-        update + 2,
-        "the durable model record owns exactly one separator before the live transcript:\n{capture}"
+        update + 3,
+        "the rejection notice owns exactly one separator before the live transcript:\n{capture}"
     );
-    assert!(lines[update + 1].trim().is_empty());
+    assert!(lines[update + 2].trim().is_empty());
 }

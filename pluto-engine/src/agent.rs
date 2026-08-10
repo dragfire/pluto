@@ -11,9 +11,12 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::providers::{LlmProviderRegistry, StopReason, StreamEvent, ToolCall, ToolCallId};
+use crate::config::ReasoningEffort;
+use crate::providers::{
+    LlmProviderRegistry, LlmRequestOptions, StopReason, StreamEvent, ToolCall, ToolCallId,
+};
 use crate::store::{HistoryStore, Message, Role};
-use crate::tools::{ExecutionContext, ToolRegistry};
+use crate::tools::{ApprovalReason, ExecutionContext, ToolRegistry};
 
 // ---------------------------------------------------------------------------
 // Agent behavior specification (trait + TOML adapter)
@@ -312,13 +315,14 @@ pub enum AgentState {
     Idle,
     /// An LLM stream is in flight. A background `spawn_llm_task` is running.
     AwaitingLlm { phase: LlmPhase },
-    /// Tool calls are paused before dispatch because at least one requested
-    /// host execution. The complete batch is retained so an approval cannot
-    /// be applied to different arguments than the user reviewed.
+    /// Tool calls are paused before dispatch because at least one call needs
+    /// approval. The complete batch and each call's reason are retained so an
+    /// approval cannot be applied to different arguments than the user
+    /// reviewed.
     AwaitingApproval {
         request_id: ToolCallId,
         calls: Vec<ToolCall>,
-        host_calls: HashSet<ToolCallId>,
+        approval_reasons: HashMap<ToolCallId, ApprovalReason>,
     },
     /// One or more tool calls are running concurrently. `pending` is the set
     /// of tool-call IDs that have not yet reported back via `ToolCompleted` or
@@ -440,6 +444,7 @@ pub struct ApprovalCall {
     pub id: String,
     pub name: String,
     pub args: String,
+    pub reason: ApprovalReason,
 }
 
 /// One call of a dispatched batch, as announced by [`AgentEvent::ToolBatch`].
@@ -487,6 +492,19 @@ pub enum AgentEvent {
     },
     TurnComplete,
     TurnCancelled,
+    /// The engine accepted a requested live model switch. Persistence policy is
+    /// deliberately absent; frontends decide whether the validated selection
+    /// should be written to their preferences.
+    ModelSwitchAccepted {
+        id: String,
+        reasoning_effort: Option<ReasoningEffort>,
+    },
+    /// The engine rejected a requested live model switch. The UI leaves its
+    /// current model unchanged and surfaces the reason as a notice.
+    ModelSwitchRejected {
+        id: String,
+        reason: String,
+    },
     Error(String),
     /// A turn completed but produced no reply: the model hit its token limit
     /// before emitting text (`StopReason::MaxTokens`) or simply ended without
@@ -525,6 +543,10 @@ pub struct AgentRunner<H: HistoryStore> {
     /// `set_model`. `None` disables switching (unit tests; headless clients
     /// that never swap). See `AgentRunner::with_model_switching`.
     model_switch: Option<ModelSwitchResolver>,
+    /// Per-request thinking level selected by the model picker. This is kept
+    /// outside the model identity so a session-only effort change does not
+    /// rebuild providers or alter persisted model selection.
+    reasoning_effort: RwLock<Option<ReasoningEffort>>,
     /// Messages the last trim dropped, so the user is told once per boundary
     /// move rather than once per turn. History is re-trimmed from scratch on
     /// every call, so the same drop reports itself again and again; only a
@@ -551,6 +573,7 @@ impl<H: HistoryStore> AgentRunner<H> {
             input_tx,
             spec: RwLock::new(spec),
             model_switch: None,
+            reasoning_effort: RwLock::new(None),
             trim_reported: AtomicUsize::new(0),
         }
     }
@@ -591,6 +614,55 @@ impl<H: HistoryStore> AgentRunner<H> {
         *self.spec.write().expect("agent spec lock poisoned") = next;
         tracing::info!(model = id, "switched active model");
         Ok(())
+    }
+
+    /// Change the reasoning level used for subsequent provider requests.
+    /// `None` disables optional thinking; models marked always-thinking should
+    /// be passed their configured default by the caller instead.
+    pub fn set_reasoning_effort(&self, effort: Option<ReasoningEffort>) {
+        *self
+            .reasoning_effort
+            .write()
+            .expect("reasoning effort lock poisoned") = effort;
+    }
+
+    fn request_options(&self) -> LlmRequestOptions {
+        LlmRequestOptions {
+            reasoning_effort: *self
+                .reasoning_effort
+                .read()
+                .expect("reasoning effort lock poisoned"),
+        }
+    }
+
+    /// Validate and apply a requested model switch, then announce the result
+    /// through the agent event channel. A validation failure is an ordinary
+    /// rejection for frontends; only failure to announce the result is
+    /// returned to the caller.
+    pub async fn request_model_switch(&self, id: &str) -> Result<()> {
+        self.request_model_switch_with_options(id, None).await
+    }
+
+    pub async fn request_model_switch_with_options(
+        &self,
+        id: &str,
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> Result<()> {
+        let result = self.set_model(id).await;
+        if result.is_ok() {
+            self.set_reasoning_effort(reasoning_effort);
+        }
+        let event = match result {
+            Ok(()) => AgentEvent::ModelSwitchAccepted {
+                id: id.to_string(),
+                reasoning_effort,
+            },
+            Err(error) => AgentEvent::ModelSwitchRejected {
+                id: id.to_string(),
+                reason: error.to_string(),
+            },
+        };
+        self.emit(event).await
     }
 
     /// Clones the drive-channel sender so a background task can report back.
@@ -881,19 +953,21 @@ impl<H: HistoryStore> AgentRunner<H> {
                 input = AgentInput::LlmFailed(message);
             }
 
-            let mut approval_host_calls = HashSet::new();
+            let mut approval_reasons = HashMap::new();
             if let AgentInput::LlmCompleted { calls, .. } = &input {
                 let requirements = calls.iter().try_for_each(|call| {
-                    if self.tools.execution_requirement(call)?
-                        == crate::tools::ExecutionRequirement::HostApproval
+                    if let Some(reason) = self
+                        .tools
+                        .execution_requirement(call, &self.execution_context)?
+                        .approval_reason()
                     {
-                        approval_host_calls.insert(call.id.clone());
+                        approval_reasons.insert(call.id.clone(), reason);
                     }
                     Ok::<_, crate::tools::ToolError>(())
                 });
                 if let Err(error) = requirements {
                     input = AgentInput::LlmFailed(error.to_string());
-                    approval_host_calls.clear();
+                    approval_reasons.clear();
                 }
             }
 
@@ -914,17 +988,17 @@ impl<H: HistoryStore> AgentRunner<H> {
             let mut next = transition(state.clone(), &input);
             if let (AgentState::AwaitingLlm { .. }, AgentInput::LlmCompleted { calls, .. }) =
                 (&previous, &input)
-                && !approval_host_calls.is_empty()
+                && !approval_reasons.is_empty()
             {
                 let request_id = calls
                     .iter()
-                    .find(|call| approval_host_calls.contains(&call.id))
+                    .find(|call| approval_reasons.contains_key(&call.id))
                     .map(|call| call.id.clone())
                     .ok_or_else(|| anyhow::anyhow!("approval set lost its originating call"))?;
                 next = AgentState::AwaitingApproval {
                     request_id,
                     calls: calls.clone(),
-                    host_calls: approval_host_calls,
+                    approval_reasons,
                 };
             }
 
@@ -1026,7 +1100,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                     AgentState::AwaitingApproval {
                         request_id,
                         calls,
-                        host_calls,
+                        approval_reasons,
                     },
                     AgentInput::LlmCompleted { .. },
                 ) => {
@@ -1034,11 +1108,13 @@ impl<H: HistoryStore> AgentRunner<H> {
                         request_id: request_id.as_str().to_string(),
                         calls: calls
                             .iter()
-                            .filter(|call| host_calls.contains(&call.id))
-                            .map(|call| ApprovalCall {
-                                id: call.id.as_str().to_string(),
-                                name: call.name.clone(),
-                                args: call.args.clone(),
+                            .filter_map(|call| {
+                                approval_reasons.get(&call.id).map(|reason| ApprovalCall {
+                                    id: call.id.as_str().to_string(),
+                                    name: call.name.clone(),
+                                    args: call.args.clone(),
+                                    reason: *reason,
+                                })
                             })
                             .collect(),
                     })
@@ -1048,7 +1124,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                     AgentState::AwaitingApproval {
                         request_id,
                         calls,
-                        host_calls,
+                        approval_reasons,
                     },
                     AgentState::ExecutingTools { .. },
                     AgentInput::ApprovalResolved {
@@ -1068,7 +1144,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                     .await?;
                     calls_dispatched += calls.len();
                     for call in calls {
-                        let grant = if host_calls.contains(&call.id) {
+                        let grant = if approval_reasons.contains_key(&call.id) {
                             match decision {
                                 ApprovalDecision::AllowOnce => {
                                     crate::tools::ExecutionGrant::host_approved()
@@ -1238,7 +1314,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                         input_tx.send(AgentInput::LlmCancelled).await?;
                         return Ok::<(), anyhow::Error>(());
                     }
-                    stream = provider.stream(&history, &schemas) => stream?,
+                    stream = provider.stream(&history, &schemas, this.request_options()) => stream?,
                 };
 
                 loop {
@@ -1519,7 +1595,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
         AgentState::AwaitingApproval {
             request_id,
             calls,
-            host_calls,
+            approval_reasons,
         } => match input {
             AgentInput::ApprovalResolved {
                 request_id: resolved_id,
@@ -1531,7 +1607,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             _ => AgentState::AwaitingApproval {
                 request_id,
                 calls,
-                host_calls,
+                approval_reasons,
             },
         },
 

@@ -567,6 +567,7 @@ mod tests {
                 RenderLine::new(Region::Live, "gamma"),
             ],
             cursor: None,
+            presentation: Default::default(),
             viewport: Size::new(80, 24),
         };
         let mut driver = NewDriver::new(TestBackend::new());
@@ -608,6 +609,7 @@ mod tests {
                 rows_up: 0,
                 column: 0,
             }),
+            presentation: Default::default(),
             viewport: size,
         };
         let updated = RenderFrame {
@@ -660,6 +662,7 @@ mod tests {
                 rows_up: 0,
                 column: 0,
             }),
+            presentation: Default::default(),
             viewport: size,
         };
         let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
@@ -678,6 +681,7 @@ mod tests {
                 rows_up: 0,
                 column: 0,
             }),
+            presentation: Default::default(),
             viewport: size,
         };
         driver.on_resize();
@@ -769,6 +773,7 @@ mod tests {
                 rows_up: 1,
                 column: 2,
             }),
+            presentation: Default::default(),
             viewport: Size::new(40, 8),
         }
     }

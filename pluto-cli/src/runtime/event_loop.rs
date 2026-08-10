@@ -5,7 +5,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use tokio::sync::{mpsc, watch};
 use pluto_engine::agent::{AgentEvent, AgentRunner};
-use pluto_engine::config::ModelConfig;
+use pluto_engine::config::ModelDescriptor;
 use pluto_engine::store::{HistoryStore, SessionSummary, SqliteStore};
 
 use super::effects::{ExecuteContext, ExecutionOutcome};
@@ -42,7 +42,8 @@ pub(super) struct RunAppArgs<'a> {
     /// The active model id, shown in the status line and persisted on switch.
     pub(super) model: String,
     /// The configured model catalog (`[models]`), used to build `/model`.
-    pub(super) models: std::collections::BTreeMap<String, ModelConfig>,
+    pub(super) models: std::collections::BTreeMap<String, ModelDescriptor>,
+    pub(super) reasoning_effort: Option<pluto_engine::config::ReasoningEffort>,
 }
 
 enum UiMessage {
@@ -76,6 +77,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         context_limit,
         model,
         models,
+        reasoning_effort,
     } = args;
     let runner = Arc::clone(&runtime_session.runner);
     let event_rx = runtime_session.take_event_rx()?;
@@ -89,6 +91,8 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         UiLayout::from_label(&cli_config.ui.layout),
     );
     state.set_model(model);
+    state.set_model_catalog(&models);
+    state.set_reasoning_effort(reasoning_effort);
     state.set_context_limit(context_limit);
     state.start_session(session_id)?;
     if !resumed.is_empty() {
@@ -573,11 +577,13 @@ fn translate_key(key: crossterm::event::KeyEvent) -> Key {
     use crossterm::event::{KeyCode, KeyModifiers};
 
     let control = KeyModifiers::CONTROL;
+    let alt = KeyModifiers::ALT;
     match key.code {
         KeyCode::Char('c') if key.modifiers.contains(control) => Key::Ctrl('c'),
         KeyCode::Char('t') if key.modifiers.contains(control) => Key::Ctrl('t'),
         KeyCode::Char('l') if key.modifiers.contains(control) => Key::Ctrl('l'),
         KeyCode::Char('o') if key.modifiers.contains(control) => Key::Ctrl('o'),
+        KeyCode::Char(character) if key.modifiers.contains(alt) => Key::Alt(character),
         KeyCode::Char(character) => Key::Char(character),
         KeyCode::Backspace => Key::Backspace,
         KeyCode::Enter => Key::Enter,

@@ -284,6 +284,7 @@ mod encoder_tests {
                 RenderLine::new(Region::Live, "gamma"),
             ],
             cursor: None,
+            presentation: Default::default(),
             viewport: Size::new(40, 3),
         };
         driver.render(&frame, &RenderFrame::default()).unwrap();

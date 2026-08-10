@@ -10,7 +10,7 @@ use pluto_cli::ui::bench::{
 use pluto_cli::ui::geometry::Size;
 use pluto_cli::ui::model::UiLayout;
 
-const CASES: [(Workload, &str); 13] = [
+const CASES: [(Workload, &str); 14] = [
     (Workload::Keystroke, "keystroke"),
     (Workload::StreamingMarkdown, "markdown"),
     (Workload::ToolOutput, "tool"),
@@ -22,6 +22,7 @@ const CASES: [(Workload, &str); 13] = [
     (Workload::FileMutation, "file-mutation"),
     (Workload::DirectoryListing, "directory-listing"),
     (Workload::ThemeSwitch, "theme-switch"),
+    (Workload::ModelPicker, "model-picker"),
     (Workload::LongCommand, "long-command"),
     (Workload::WrappedComposer, "wrapped-composer"),
 ];

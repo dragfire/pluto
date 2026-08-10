@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use futures::StreamExt;
 use pluto_engine::providers::{
-    LlmProvider,
+    LlmProvider, LlmRequestOptions,
     openai::OpenAiCompatibleProvider,
     openai_types::{ChunkChoice, StreamChunk},
 };
@@ -53,7 +53,10 @@ async fn test_parallel_agents() {
         .map(|_| {
             let p = Arc::clone(&provider);
             tokio::spawn(async move {
-                let mut stream = p.stream(&[], &[]).await.unwrap();
+                let mut stream = p
+                    .stream(&[], &[], LlmRequestOptions::default())
+                    .await
+                    .unwrap();
                 let mut events = vec![];
                 while let Some(event) = stream.next().await {
                     events.push(event.unwrap());

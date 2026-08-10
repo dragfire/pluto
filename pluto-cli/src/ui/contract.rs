@@ -78,6 +78,7 @@ pub enum Key {
     Left,
     Right,
     Ctrl(char),
+    Alt(char),
     Noop,
 }
 
@@ -100,10 +101,13 @@ pub enum UiEffect {
         slug: String,
     },
     SetLayout(UiLayout),
-    /// Hot-swap the live model to the given catalog id. `PersistPreferences`
-    /// is expected alongside, to write it back as `default_model`.
-    SetModel {
+    /// Request a live model switch. The engine announces acceptance or
+    /// rejection asynchronously; the reducer commits the accepted model and
+    /// emits `PersistPreferences` only after that acknowledgement.
+    RequestModelSwitch {
         id: String,
+        reasoning_effort: Option<pluto_engine::config::ReasoningEffort>,
+        persist: bool,
     },
     /// `/clear`: the reducer has already dropped the visible transcript from
     /// the model, keeping only the durable session header (the session's id,
