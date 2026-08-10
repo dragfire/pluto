@@ -50,7 +50,8 @@ mod tests {
     use crate::ui::render::{Span, encode_line};
     use crossterm::style::Color;
     use unicode_width::UnicodeWidthStr;
-    use pluto_engine::agent::ToolStatus;
+    use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolStatus};
+    use pluto_engine::tools::ApprovalReason;
 
     fn lines_in(frame: &Frame, region: Region) -> Vec<String> {
         frame
@@ -1638,6 +1639,83 @@ mod tests {
         let frame = layout(&screen, 80, 40, &Theme::dark());
         let text: Vec<String> = frame.lines.iter().map(encode_line).collect();
         insta::assert_snapshot!(text.join("\n"));
+    }
+
+    #[test]
+    fn golden_approval_hides_composer_and_renders_selection() {
+        let mut screen = Screen::new();
+        screen.on_event(AgentEvent::ApprovalRequested {
+            request_id: "approval-golden".to_string(),
+            calls: vec![ApprovalCall {
+                id: "call-golden".to_string(),
+                name: "bash".to_string(),
+                args: r#"{"command":"ls -la ~/.config/nvim/ 2>/dev/null","cwd":"/Users/devajitasem/dev/pluto"}"#.to_string(),
+                reason: ApprovalReason::ExplicitHostRequest,
+            }],
+        });
+        let frame = layout(&screen, 80, 40, &Theme::dark());
+        assert!(screen.approval().is_some());
+        assert!(frame.caret.is_none());
+        assert!(
+            frame
+                .lines
+                .iter()
+                .all(|line| !matches!(line.region, Region::InputChrome | Region::InputContent))
+        );
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        insta::assert_snapshot!("approval-prompt", text);
+
+        screen.move_approval(1);
+        let selected = layout(&screen, 80, 40, &Theme::dark());
+        let selected_text = selected
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        insta::assert_snapshot!("approval-selected-session", selected_text);
+    }
+
+    #[test]
+    fn golden_rejection_restores_composer_after_feedback_choice() {
+        let mut screen = Screen::new();
+        screen.on_event(AgentEvent::ApprovalRequested {
+            request_id: "approval-rejection".to_string(),
+            calls: vec![ApprovalCall {
+                id: "call-rejection".to_string(),
+                name: "bash".to_string(),
+                args: r#"{"command":"ls -la ~/.config/nvim/"}"#.to_string(),
+                reason: ApprovalReason::ExplicitHostRequest,
+            }],
+        });
+        screen.select_approval(3);
+        assert!(screen.confirm_approval().is_some());
+        let frame = layout(&screen, 80, 24, &Theme::dark());
+        assert!(frame.caret.is_some());
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.plain_text().contains("Rejected: Running:"))
+        );
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.region == Region::InputContent)
+        );
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        insta::assert_snapshot!("approval-rejection-feedback", text);
     }
 
     /// A screen carrying the two result shapes that render as something other

@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use pluto_engine::agent::{AgentEvent, ToolBatchCall, ToolStatus};
+use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
 use pluto_engine::config::ModelDescriptor;
+use pluto_engine::tools::ApprovalReason;
 
 use crate::theme::{Theme, ThemeCatalog};
 use crate::ui::command::{CommandRegistry, builtin_registry};
@@ -66,6 +67,10 @@ pub enum Workload {
     /// model overlay. This covers live-region growth/shrink and repainting
     /// through the production frame pipeline.
     ModelPicker,
+    /// Repeated navigation and repainting of the focused approval palette.
+    /// The composer is intentionally absent for this workload, matching the
+    /// production approval state rather than a normal palette-open screen.
+    Approval,
     /// A `list_directory` result: the summary-carrying path, where every frame
     /// scans the output for the `--- summary ---` separator to find where the
     /// body ends (`toolview::summary_body`, called per cemented item by the
@@ -277,6 +282,18 @@ impl RenderCase {
                 screen.set_model_catalog(&models);
                 screen.open_model_picker();
             }
+            Workload::Approval => {
+                screen.on_event(AgentEvent::ApprovalRequested {
+                    request_id: "benchmark-approval".into(),
+                    calls: vec![ApprovalCall {
+                        id: "benchmark-approval-call".into(),
+                        name: "bash".into(),
+                        args: r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#
+                            .into(),
+                        reason: ApprovalReason::ExplicitHostRequest,
+                    }],
+                });
+            }
             Workload::FileMutation => {
                 screen.on_event(AgentEvent::ToolStarted {
                     id: "bench-mutation".into(),
@@ -402,7 +419,7 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
             .expect("virtual new renderer");
     }
     if case.workload == Workload::ModelPicker {
-        let mut previous_overlay = frame;
+        let mut previous_overlay = frame.clone();
         for character in "model".chars() {
             let _ = case
                 .screen
@@ -419,6 +436,33 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
                 .render(&next, &previous_overlay)
                 .expect("virtual inline overlay redraw");
             previous_overlay = next;
+        }
+    }
+    if case.workload == Workload::Approval {
+        let mut previous_approval = frame.clone();
+        for key in [
+            crate::ui::contract::Key::Down,
+            crate::ui::contract::Key::Down,
+            crate::ui::contract::Key::Up,
+            crate::ui::contract::Key::Down,
+        ] {
+            case.screen.move_approval(match key {
+                crate::ui::contract::Key::Up => -1,
+                crate::ui::contract::Key::Down => 1,
+                _ => 0,
+            });
+            let layout = view::layout_with_registry(
+                &case.screen,
+                content_width,
+                case.size.height,
+                compiler.theme(),
+                &case.registry,
+            );
+            let next = compiler.compile_layout(layout, case.size);
+            driver
+                .render(&next, &previous_approval)
+                .expect("virtual approval palette redraw");
+            previous_approval = next;
         }
     }
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
@@ -759,6 +803,18 @@ mod tests {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::ModelPicker,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn approval_workload_exercises_focused_palette_redraws() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::Approval,
             UiLayout::Transcript,
             Size::new(120, 40),
             Arc::clone(&registry),

@@ -25,6 +25,7 @@ fn main() {
         (Workload::DirectoryListing, "directory-listing"),
         (Workload::ThemeSwitch, "theme-switch"),
         (Workload::ModelPicker, "model-picker"),
+        (Workload::Approval, "approval"),
         (Workload::LongCommand, "long-command"),
         (Workload::WrappedComposer, "wrapped-composer"),
     ] {

@@ -9,7 +9,7 @@ use crate::ui::toolview::is_truncated;
 
 #[cfg(test)]
 use crate::ui::command::test_registry;
-use pluto_engine::agent::ToolStatus;
+use pluto_engine::agent::{ApprovalCall, ApprovalDecision, ToolStatus};
 use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
 use pluto_engine::store::{Message as StoredMessage, Role};
 
@@ -73,6 +73,13 @@ pub enum LiveContent {
         members: Vec<ToolGroupMember>,
     },
     Error(String),
+    /// The result of rejecting a tool call, kept live until the agent emits
+    /// the next durable event so the composer can show the compact feedback
+    /// prompt without turning the rejection into ordinary transcript text.
+    ApprovalRejected {
+        name: String,
+        args: String,
+    },
     /// A turn completed but produced no text (see `AgentEvent::Notice`):
     /// rendered in [`Theme::muted`] as a remark, not an error. Unlike
     /// `Error`, which lives in the live region, this cements on arrival — an
@@ -618,6 +625,105 @@ pub struct PaletteState {
     pub statusline_editor: bool,
 }
 
+/// The closed set of actions shown while a tool call awaits approval.
+///
+/// `AllowSession` is intentionally present before the engine supports a
+/// session-scoped grant. Keeping it in the UI makes the affordance stable;
+/// confirming it is a no-op until the engine decision contract grows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalAction {
+    AllowOnce,
+    AllowSession,
+    Reject,
+    RejectWithFeedback,
+}
+
+impl ApprovalAction {
+    pub const COUNT: usize = 4;
+
+    pub fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::AllowOnce),
+            1 => Some(Self::AllowSession),
+            2 => Some(Self::Reject),
+            3 => Some(Self::RejectWithFeedback),
+            _ => None,
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::AllowOnce => 0,
+            Self::AllowSession => 1,
+            Self::Reject => 2,
+            Self::RejectWithFeedback => 3,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AllowOnce => "Approve once",
+            Self::AllowSession => "Approve for this session",
+            Self::Reject => "Reject",
+            Self::RejectWithFeedback => "Reject with feedback",
+        }
+    }
+}
+
+/// The immutable request details plus the current list selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalState {
+    request_id: String,
+    calls: Vec<ApprovalCall>,
+    selected: usize,
+}
+
+impl ApprovalState {
+    fn new(request_id: String, calls: Vec<ApprovalCall>) -> Self {
+        Self {
+            request_id,
+            calls,
+            selected: 0,
+        }
+    }
+
+    pub fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    pub fn calls(&self) -> &[ApprovalCall] {
+        &self.calls
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    pub fn selected_action(&self) -> ApprovalAction {
+        ApprovalAction::from_index(self.selected).unwrap_or(ApprovalAction::AllowOnce)
+    }
+}
+
+fn rejected_approval(calls: &[ApprovalCall]) -> LiveContent {
+    let Some(call) = calls.first() else {
+        return LiveContent::ApprovalRejected {
+            name: "tool".to_string(),
+            args: String::new(),
+        };
+    };
+    LiveContent::ApprovalRejected {
+        name: call.name.clone(),
+        args: call.args.clone(),
+    }
+}
+
+/// A confirmed action that the reducer can turn into an external effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApprovalResolution {
+    pub(crate) request_id: String,
+    pub(crate) decision: ApprovalDecision,
+}
+
 /// The composer's availability. A plain `bool` would let "accepting a
 /// submission while a cancel is outstanding" compile silently; this makes the
 /// three real states — nothing running, a turn running, a turn being torn
@@ -678,7 +784,7 @@ pub struct Screen {
     pub context_limit: u32,
     pub tick: usize,
     busy: BusyState,
-    pending_approval: Option<String>,
+    approval: Option<ApprovalState>,
     /// Open slash-command palette. The invariant "open iff input starts with
     /// `/`" is maintained centrally by `refresh_palette` (called from
     /// `push_char`/`pop_char`) plus explicit dismissal in `submit_input`.
@@ -733,7 +839,7 @@ impl Screen {
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
             busy: BusyState::Idle,
-            pending_approval: None,
+            approval: None,
             palette: None,
             command_error: None,
             expanded_items: HashSet::new(),
@@ -742,12 +848,59 @@ impl Screen {
     }
 
     pub fn pending_approval(&self) -> Option<&str> {
-        self.pending_approval.as_deref()
+        self.approval.as_ref().map(ApprovalState::request_id)
+    }
+
+    pub fn approval(&self) -> Option<&ApprovalState> {
+        self.approval.as_ref()
     }
 
     pub fn clear_pending_approval(&mut self) {
-        self.pending_approval = None;
+        self.approval = None;
         self.live = LiveContent::Empty;
+    }
+
+    pub(crate) fn move_approval(&mut self, delta: isize) {
+        let Some(approval) = self.approval.as_mut() else {
+            return;
+        };
+        approval.selected = (approval.selected as isize + delta)
+            .rem_euclid(ApprovalAction::COUNT as isize) as usize;
+    }
+
+    pub(crate) fn select_approval(&mut self, index: usize) -> bool {
+        let Some(action) = ApprovalAction::from_index(index) else {
+            return false;
+        };
+        let Some(approval) = self.approval.as_mut() else {
+            return false;
+        };
+        approval.selected = action.index();
+        true
+    }
+
+    pub(crate) fn confirm_approval(&mut self) -> Option<ApprovalResolution> {
+        let approval = self.approval.take()?;
+        let action = approval.selected_action();
+        let decision = match action {
+            ApprovalAction::AllowOnce => ApprovalDecision::AllowOnce,
+            ApprovalAction::Reject | ApprovalAction::RejectWithFeedback => {
+                self.live = rejected_approval(&approval.calls);
+                ApprovalDecision::Deny
+            }
+            // There is no engine decision for a session-scoped grant yet.
+            ApprovalAction::AllowSession => {
+                self.approval = Some(approval);
+                return None;
+            }
+        };
+        if matches!(action, ApprovalAction::AllowOnce) {
+            self.live = LiveContent::Empty;
+        }
+        Some(ApprovalResolution {
+            request_id: approval.request_id,
+            decision,
+        })
     }
 
     /// Set the context meter's denominator, resolved at bootstrap from config

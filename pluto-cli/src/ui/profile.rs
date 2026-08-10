@@ -6,6 +6,8 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use pluto_engine::agent::{AgentEvent, ApprovalCall};
+use pluto_engine::tools::ApprovalReason;
 
 use crate::theme::{Theme, ThemeCatalog};
 use crate::ui::backend::{Backend, TerminalCommand};
@@ -334,6 +336,81 @@ pub fn profile_theme_switch_workload(
     Ok(metrics)
 }
 
+#[derive(Debug, Default)]
+pub struct ApprovalWorkloadMetrics {
+    pub frames: usize,
+    pub payload_bytes: usize,
+    pub line_breaks: usize,
+}
+
+/// Profile the focused approval palette's repaint path.
+///
+/// This uses the same injected registry, frame compiler, structured driver,
+/// and terminal backend as production. The only synthetic input is the agent
+/// approval event and the arrow navigation that changes the selected row.
+pub fn profile_approval_workload(
+    registry: &CommandRegistry,
+    navigation_steps: usize,
+) -> Result<ApprovalWorkloadMetrics> {
+    let size = Size::new(100, 30);
+    let content_width =
+        inline_content_width(size.width).context("approval profile width is too narrow")?;
+    let mut screen = Screen::new();
+    screen.on_event(AgentEvent::ApprovalRequested {
+        request_id: "profile-approval".into(),
+        calls: vec![ApprovalCall {
+            id: "profile-approval-call".into(),
+            name: "bash".into(),
+            args: r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#.into(),
+            reason: ApprovalReason::ExplicitHostRequest,
+        }],
+    });
+
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = NewDriver::new(CountingBackend::new(size.width, size.height));
+    let initial = compiler.compile_layout(
+        view::layout_with_registry(
+            &screen,
+            content_width,
+            size.height,
+            compiler.theme(),
+            registry,
+        ),
+        size,
+    );
+    driver
+        .render(&initial, &RenderFrame::default())
+        .context("production approval initial render failed")?;
+
+    let mut previous = initial;
+    let mut metrics = ApprovalWorkloadMetrics {
+        frames: 1,
+        ..Default::default()
+    };
+    for step in 0..navigation_steps {
+        screen.move_approval(if step % 2 == 0 { 1 } else { -1 });
+        let next = compiler.compile_layout(
+            view::layout_with_registry(
+                &screen,
+                content_width,
+                size.height,
+                compiler.theme(),
+                registry,
+            ),
+            size,
+        );
+        driver
+            .render(&next, &previous)
+            .context("production approval navigation render failed")?;
+        previous = next;
+        metrics.frames += 1;
+    }
+    let work = driver.backend_mut().take_work();
+    metrics.payload_bytes = work.payload_bytes;
+    metrics.line_breaks = work.line_breaks;
+    Ok(metrics)
+}
+
 /// Profile the production resize-reflow workload and print a one-line summary.
 /// Intended for `pluto --profile-resize`.
 pub fn run_resize_profiler() -> Result<()> {
@@ -374,8 +451,8 @@ pub fn run_resize_profiler() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        profile_large_cement_append_workload, profile_production_resize_workload,
-        profile_theme_switch_workload,
+        profile_approval_workload, profile_large_cement_append_workload,
+        profile_production_resize_workload, profile_theme_switch_workload,
     };
     use crate::ui::command::test_registry;
 
@@ -421,5 +498,13 @@ mod tests {
             metrics.history_rows_replayed
         );
         assert!(metrics.payload_bytes > 0);
+    }
+
+    #[test]
+    fn approval_profile_records_navigation_repaints() {
+        let metrics = profile_approval_workload(&test_registry(), 4).unwrap();
+        assert_eq!(metrics.frames, 5);
+        assert!(metrics.payload_bytes > 0);
+        assert!(metrics.line_breaks > 0);
     }
 }

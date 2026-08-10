@@ -1,0 +1,19 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: text
+---
+────────────────────────────────────────────────────────────────────────────────
+
+▸ Run this command?
+
+cwd: /Users/devajitasem/dev/pluto
+$ ls -la ~/.config/nvim/ 2>/dev/null
+bash: host execution explicitly requested
+
+▸ 1. Approve once
+  2. Approve for this session
+  3. Reject
+  4. Reject with feedback
+
+↑/↓ select · 1/2/3/4 choose · ↵ confirm
+────────────────────────────────────────────────────────────────────────────────

@@ -544,6 +544,28 @@ pub(crate) fn render_item(
         LiveContent::Error(message) => {
             rows(themed_wrapped(&format!("✗ {message}"), width, theme.error))
         }
+        LiveContent::ApprovalRejected { name, args } => {
+            let command = serde_json::from_str::<serde_json::Value>(args)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("command")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| {
+                    if args.is_empty() {
+                        name.clone()
+                    } else {
+                        args.clone()
+                    }
+                });
+            rows(themed_wrapped(
+                &format!("Rejected: Running: {command}"),
+                width,
+                theme.assistant,
+            ))
+        }
         // A muted remark, so it reads as the system noting the turn said
         // nothing rather than as assistant content that faded out.
         LiveContent::Notice(message) => rows(themed_wrapped(message, width, theme.muted)),

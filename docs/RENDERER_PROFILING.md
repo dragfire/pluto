@@ -25,6 +25,7 @@ Five workloads represent different renderer pressure:
 | `tool` | Completed tool summary and large output |
 | `overflow` | Live content exceeding terminal height and cement transition |
 | `resize` | Reflow of a long paragraph |
+| `approval` | Focused approval list navigation with the composer hidden |
 
 Criterion end-to-end cases cover both renderers, both layouts, and four
 representative terminal geometries:

@@ -2,6 +2,7 @@
 
 use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
+use crate::ui::components::approval::ApprovalView;
 use crate::ui::components::input::InputView;
 use crate::ui::components::model_picker::ModelPickerView;
 use crate::ui::components::palette::PaletteView;
@@ -78,9 +79,11 @@ fn layout_impl(
         TranscriptView::render_live_only(&mut ctx);
     }
 
-    // Palettes and inline overlays are both volatile panels in the live tail.
-    // They render before the composer, below any cemented transcript rows.
-    if let Some(overlay) = screen.overlay() {
+    // Approval is a focused palette: it owns the live tail while pending and
+    // deliberately suppresses the composer below it.
+    if screen.approval().is_some() {
+        ApprovalView.render(&mut ctx);
+    } else if let Some(overlay) = screen.overlay() {
         match overlay {
             OverlayState::ModelPicker(_) => ModelPickerView.render(&mut ctx),
         }
@@ -92,18 +95,21 @@ fn layout_impl(
         Some(LiveContent::SessionUpdate(_))
     );
     let palette_visible = screen.palette().is_some_and(|palette| !palette.dismissed);
+    let approval_visible = screen.approval().is_some();
     let overlay_visible = screen.overlay().is_some();
-    if needs_input_spacer(
-        screen.layout.shows_input_chrome(),
-        ctx.cement_live_separator,
-        compact_session_update,
-        palette_visible || overlay_visible,
-    ) {
-        ctx.push_plain(Region::InputChrome, "", None);
-    }
-    InputView.render(&mut ctx);
-    if screen.layout.shows_status() {
-        StatusView.render(&mut ctx);
+    if !approval_visible {
+        if needs_input_spacer(
+            screen.layout.shows_input_chrome(),
+            ctx.cement_live_separator,
+            compact_session_update,
+            palette_visible || overlay_visible,
+        ) {
+            ctx.push_plain(Region::InputChrome, "", None);
+        }
+        InputView.render(&mut ctx);
+        if screen.layout.shows_status() {
+            StatusView.render(&mut ctx);
+        }
     }
 
     let input_caret_column = ctx.input_caret_column;

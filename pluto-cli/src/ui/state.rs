@@ -21,7 +21,7 @@ use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent};
 use crate::ui::frame::EmissionState;
 use crate::ui::geometry::inline_content_width;
 use crate::ui::header_tips::HeaderTips;
-use crate::ui::model::{Mode, Screen, StatusLineConfig, UiLayout};
+use crate::ui::model::{ApprovalAction, Mode, Screen, StatusLineConfig, UiLayout};
 use crate::ui::render::FramePresentation;
 use crate::ui::view;
 
@@ -237,27 +237,36 @@ impl UiState {
         if self.model.overlay().is_some() {
             return self.model.handle_overlay_key(key);
         }
-        if let Some(request_id) = self.model.pending_approval().map(str::to_owned) {
+        if self.model.pending_approval().is_some() {
             if key == Key::Ctrl('c') {
                 self.model.clear_pending_approval();
                 self.model.begin_cancel();
                 return vec![UiEffect::CancelAgent];
             }
-            let decision = match key {
-                Key::Char('y') | Key::Char('Y') => {
-                    Some(pluto_engine::agent::ApprovalDecision::AllowOnce)
+            match key {
+                Key::Up => self.model.move_approval(-1),
+                Key::Down => self.model.move_approval(1),
+                Key::Enter | Key::Char('y') | Key::Char('Y') => {
+                    if matches!(key, Key::Char('y') | Key::Char('Y')) {
+                        self.model
+                            .select_approval(ApprovalAction::AllowOnce.index());
+                    }
+                    return confirm_approval(&mut self.model);
                 }
-                Key::Char('n') | Key::Char('N') | Key::Esc => {
-                    Some(pluto_engine::agent::ApprovalDecision::Deny)
+                Key::Esc | Key::Char('n') | Key::Char('N') => {
+                    self.model.select_approval(ApprovalAction::Reject.index());
+                    return confirm_approval(&mut self.model);
                 }
-                _ => None,
-            };
-            if let Some(decision) = decision {
-                self.model.clear_pending_approval();
-                return vec![UiEffect::ResolveApproval {
-                    request_id,
-                    decision,
-                }];
+                Key::Char(character @ '1'..='4') => {
+                    let index = character as usize - '1' as usize;
+                    self.model.select_approval(index);
+                    if ApprovalAction::from_index(index)
+                        .is_some_and(|action| action != ApprovalAction::AllowSession)
+                    {
+                        return confirm_approval(&mut self.model);
+                    }
+                }
+                _ => {}
             }
             return Vec::new();
         }
@@ -343,6 +352,16 @@ impl UiState {
     }
 }
 
+fn confirm_approval(screen: &mut Screen) -> Effects {
+    let Some(resolution) = screen.confirm_approval() else {
+        return Vec::new();
+    };
+    vec![UiEffect::ResolveApproval {
+        request_id: resolution.request_id,
+        decision: resolution.decision,
+    }]
+}
+
 fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
     match event {
         AgentEvent::ModelSwitchAccepted {
@@ -369,7 +388,7 @@ mod tests {
     use crate::theme::Theme;
     use crate::ui::command::test_registry;
     use crate::ui::contract::{Key, PromptDispatch, Reducer, UiCommand, UiEffect, UiEvent};
-    use crate::ui::model::{CementedItem, LiveContent, StatusLine};
+    use crate::ui::model::{ApprovalAction, CementedItem, LiveContent, StatusLine};
     use pluto_engine::agent::{AgentEvent, ApprovalCall, ApprovalDecision, ToolStatus};
     use pluto_engine::config::{ModelCapability, ModelDescriptor, ReasoningEffort};
     use pluto_engine::tools::ApprovalReason;
@@ -387,7 +406,8 @@ mod tests {
             }],
         }));
 
-        assert!(matches!(state.screen().live, LiveContent::Echo(_)));
+        assert!(state.screen().approval().is_some());
+        assert_eq!(state.screen().live, LiveContent::Empty);
         assert!(state.reduce(UiEvent::Key(Key::Char('x'))).is_empty());
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Char('y'))),
@@ -412,13 +432,65 @@ mod tests {
             }],
         }));
 
-        match &state.screen().live {
-            LiveContent::Echo(message) => {
-                assert!(message.contains("no sandbox runner is configured"));
-                assert!(message.contains("printf retained"));
-            }
-            live => panic!("expected approval prompt, got {live:?}"),
-        }
+        let approval = state.screen().approval().expect("approval state");
+        assert_eq!(approval.calls().len(), 1);
+        assert_eq!(
+            approval.calls()[0].reason,
+            ApprovalReason::SandboxUnavailable
+        );
+        assert!(approval.calls()[0].args.contains("printf retained"));
+    }
+
+    #[test]
+    fn approval_navigation_keeps_future_session_action_pending() {
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::Agent(AgentEvent::ApprovalRequested {
+            request_id: "approval-session".to_string(),
+            calls: vec![ApprovalCall {
+                id: "call-session".to_string(),
+                name: "bash".to_string(),
+                args: r#"{"command":"printf retained"}"#.to_string(),
+                reason: ApprovalReason::ExplicitHostRequest,
+            }],
+        }));
+
+        state.reduce(UiEvent::Key(Key::Down));
+        assert_eq!(
+            state
+                .screen()
+                .approval()
+                .map(|approval| approval.selected_action()),
+            Some(ApprovalAction::AllowSession)
+        );
+        assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
+        assert_eq!(state.screen().pending_approval(), Some("approval-session"));
+    }
+
+    #[test]
+    fn reject_with_feedback_uses_deny_and_restores_the_composer() {
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::Agent(AgentEvent::ApprovalRequested {
+            request_id: "approval-feedback".to_string(),
+            calls: vec![ApprovalCall {
+                id: "call-feedback".to_string(),
+                name: "bash".to_string(),
+                args: r#"{"command":"ls -la"}"#.to_string(),
+                reason: ApprovalReason::ExplicitHostRequest,
+            }],
+        }));
+
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Char('4'))),
+            vec![UiEffect::ResolveApproval {
+                request_id: "approval-feedback".to_string(),
+                decision: ApprovalDecision::Deny,
+            }]
+        );
+        assert_eq!(state.screen().pending_approval(), None);
+        assert!(matches!(
+            state.screen().live,
+            LiveContent::ApprovalRejected { .. }
+        ));
     }
 
     #[test]
