@@ -437,6 +437,38 @@ mod tests {
         );
     }
 
+    /// The built-ins must follow the active model like everything else.
+    ///
+    /// They used to carry a literal `"openrouter"` placeholder that only worked
+    /// because the old `resolve_agent` overwrote it. Reaching the provider
+    /// registry, it failed every session with `unknown provider: openrouter`,
+    /// and no test caught it because none resolved a built-in against a model.
+    #[test]
+    fn a_built_in_resolves_onto_the_active_model_rather_than_a_placeholder() {
+        let catalog = AgentCatalog::builder().with_builtins().build();
+        for name in ["build", "plan"] {
+            let spec = catalog
+                .resolve(name, "opencode/qwen")
+                .unwrap_or_else(|_| panic!("resolve {name}"));
+            assert_eq!(spec.provider, "opencode/qwen", "{name} kept a placeholder");
+        }
+    }
+
+    /// No built-in may ship a pinned provider: a hard-coded id cannot be right
+    /// for an install whose catalog does not contain it.
+    #[test]
+    fn built_ins_ship_unpinned() {
+        let catalog = AgentCatalog::builder().with_builtins().build();
+        for definition in catalog.entries() {
+            assert_eq!(
+                definition.spec().provider,
+                "",
+                "built-in '{}' pins a provider",
+                definition.name()
+            );
+        }
+    }
+
     #[test]
     fn resolve_substitutes_the_active_model_only_when_no_provider_was_pinned() {
         let dir = tempfile::tempdir().expect("tempdir");

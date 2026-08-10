@@ -197,10 +197,18 @@ impl Agent for AgentSpec {
 
 impl AgentSpec {
     /// Built-in "build" agent — general-purpose coding agent with all tools.
+    ///
+    /// Unpinned (`provider` empty), like any other agent that did not name one:
+    /// [`AgentCatalog::resolve`](super::AgentCatalog::resolve) substitutes the
+    /// active model. It used to carry the literal string `"openrouter"`, which
+    /// worked only because `resolve_agent` overwrote it unconditionally for
+    /// reserved names — the catalog substitutes on emptiness instead, so the
+    /// placeholder reached the provider registry as a real lookup and every
+    /// session failed with `unknown provider: openrouter`.
     pub fn build() -> Self {
         Self {
             name: "build".to_string(),
-            provider: "openrouter".to_string(),
+            provider: String::new(),
             system_prompt: "You are an expert software engineer. Inspect the workspace, use the available tools when needed, and make precise, production-grade changes.".to_string(),
             tools: ToolFilter::All,
             max_turns: default_max_turns(),
@@ -209,10 +217,11 @@ impl AgentSpec {
     }
 
     /// Built-in "plan" agent — repository inspection without mutation.
+    /// Unpinned for the same reason as [`AgentSpec::build`].
     pub fn plan() -> Self {
         Self {
             name: "plan".to_string(),
-            provider: "openrouter".to_string(),
+            provider: String::new(),
             system_prompt: "You are a software architecture planner. Analyze the request and produce a concrete implementation plan without modifying the workspace.".to_string(),
             tools: ToolFilter::Subset(vec![
                 "read_file".to_string(),
