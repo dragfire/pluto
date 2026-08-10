@@ -148,8 +148,8 @@ impl Theme {
     /// Derived rather than declared in the JSON schema: it needs no asset
     /// change, cannot disagree with the colors it describes, and works for
     /// user-supplied `--theme-file` palettes that never see this repo. The
-    /// bundled catalog separates with wide margin — the two light themes sit
-    /// below 0.10 and all eleven dark ones above 0.44.
+    /// bundled catalog separates with wide margin — the four light themes sit
+    /// below 0.20 and all four dark ones above 0.67.
     pub fn is_light(&self) -> bool {
         relative_luminance(self.user) < LIGHT_LUMINANCE_MAX
     }
@@ -260,15 +260,10 @@ pub const BUNDLED_THEME_SLUGS: &[&str] = &[
     "kanagawa-lotus",
     "catppuccin-mocha",
     "catppuccin-latte",
-    "tokyo-night",
-    "nord",
     "gruvbox-dark",
-    "rose-pine",
+    "gruvbox-light",
     "solarized-dark",
-    "one-dark",
-    "dracula",
-    "everforest",
-    "ayu-mirage",
+    "solarized-light",
 ];
 
 fn canonical_slug(slug: &str) -> String {
@@ -490,16 +485,24 @@ mod tests {
             .filter(|entry| entry.theme().is_light())
             .map(|entry| entry.slug().to_string())
             .collect::<Vec<_>>();
-        assert_eq!(light, vec!["catppuccin-latte", "kanagawa-lotus"]);
+        assert_eq!(
+            light,
+            vec![
+                "catppuccin-latte",
+                "gruvbox-light",
+                "kanagawa-lotus",
+                "solarized-light"
+            ]
+        );
 
         // No palette sits near the 0.35 threshold, so the rule is not a coin
-        // flip for any bundled theme. The tightest margin is One Dark at 0.44.
+        // flip for any bundled theme.
         for entry in catalog.entries() {
             let luminance = super::relative_luminance(entry.theme().user);
             let (low, high) = if entry.theme().is_light() {
-                (0.0, 0.15)
+                (0.0, 0.25)
             } else {
-                (0.40, 1.0)
+                (0.60, 1.0)
             };
             assert!(
                 (low..=high).contains(&luminance),
@@ -620,7 +623,7 @@ mod tests {
     #[test]
     fn config_file_selection_is_relative_and_wins_over_name() {
         let config = ThemeConfig {
-            name: Some("nord".into()),
+            name: Some("solarized-dark".into()),
             file: Some("themes/custom.json".into()),
         };
         assert_eq!(

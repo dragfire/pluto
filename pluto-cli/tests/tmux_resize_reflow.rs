@@ -390,7 +390,7 @@ fn theme_switch_repaints_cemented_native_history() {
 
     let before = server.capture_pane(true);
     let wave = role_sequence("kanagawa-wave", |theme| theme.tool_call);
-    let dracula = role_sequence("dracula", |theme| theme.tool_call);
+    let solarized = role_sequence("solarized-dark", |theme| theme.tool_call);
     assert!(
         before.contains(&wave),
         "expected the default palette's tool-call color ({wave}) before the switch"
@@ -401,17 +401,17 @@ fn theme_switch_repaints_cemented_native_history() {
             "send-keys",
             "-t",
             &server.pane,
-            "/theme dracula",
+            "/theme solarized-dark",
             "Enter",
             "x",
         ])
         .expect("submit the theme command and immediately start typing");
 
     let after = server.capture_pane_until(true, Duration::from_secs(10), |capture| {
-        capture.contains(&dracula) && !capture.contains(&wave) && capture.contains("│ › x")
+        capture.contains(&solarized) && !capture.contains(&wave) && capture.contains("│ › x")
     });
     assert!(
-        after.contains(&dracula),
+        after.contains(&solarized),
         "the tool headline kept its old color after /theme; \
          cemented rows were never repainted:\n{after}"
     );

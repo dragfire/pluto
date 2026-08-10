@@ -362,15 +362,10 @@
       {"version":1,"name":"Kanagawa Lotus","colors":{"user":"#545464","assistant":"#545464","reasoning":"#6D5E47","tool_call":"#624C83","tool_result":"#617B40","error":"#C84053","status":"#486964","muted":"#78776E"}},
       {"version":1,"name":"Catppuccin Mocha","colors":{"user":"#CDD6F4","assistant":"#CDD6F4","reasoning":"#949BB4","tool_call":"#CBA6F7","tool_result":"#A6E3A1","error":"#F38BA8","status":"#94E2D5","muted":"#7C8197"}},
       {"version":1,"name":"Catppuccin Latte","colors":{"user":"#4C4F69","assistant":"#4C4F69","reasoning":"#5A5D6F","tool_call":"#8839EF","tool_result":"#268906","error":"#D20F39","status":"#00838B","muted":"#737587"}},
-      {"version":1,"name":"Tokyo Night","colors":{"user":"#C0CAF5","assistant":"#C0CAF5","reasoning":"#9199C3","tool_call":"#BB9AF7","tool_result":"#9ECE6A","error":"#F7768E","status":"#7DCFFF","muted":"#7680AC"}},
-      {"version":1,"name":"Nord","colors":{"user":"#ECEFF4","assistant":"#ECEFF4","reasoning":"#96A2B7","tool_call":"#B48EAD","tool_result":"#A3BE8C","error":"#C4656E","status":"#84A5C5","muted":"#7B88A1"}},
       {"version":1,"name":"Gruvbox Dark","colors":{"user":"#EBDBB2","assistant":"#EBDBB2","reasoning":"#AC9C87","tool_call":"#D3869B","tool_result":"#B8BB26","error":"#FB4934","status":"#8EC07C","muted":"#928374"}},
-      {"version":1,"name":"Ros\u00e9 Pine","colors":{"user":"#E0DEF4","assistant":"#E0DEF4","reasoning":"#9C98B6","tool_call":"#EBBCBA","tool_result":"#9CCFD8","error":"#EB6F92","status":"#5799B6","muted":"#837F9B"}},
+      {"version":1,"name":"Gruvbox Light","colors":{"user":"#3C3836","assistant":"#3C3836","reasoning":"#615750","tool_call":"#8F3F71","tool_result":"#79740E","error":"#9D0006","status":"#427B58","muted":"#7C6F64"}},
       {"version":1,"name":"Solarized Dark","colors":{"user":"#EEE8D5","assistant":"#EEE8D5","reasoning":"#8D9FA1","tool_call":"#757ACE","tool_result":"#859900","error":"#EC433C","status":"#2AA198","muted":"#6F868E"}},
-      {"version":1,"name":"One Dark","colors":{"user":"#ABB2BF","assistant":"#ABB2BF","reasoning":"#969CA6","tool_call":"#C678DD","tool_result":"#98C379","error":"#E06C75","status":"#56B6C2","muted":"#7B8290"}},
-      {"version":1,"name":"Dracula","colors":{"user":"#F8F8F2","assistant":"#F8F8F2","reasoning":"#8C99CC","tool_call":"#BD93F9","tool_result":"#50FA7B","error":"#FF5555","status":"#FFB86C","muted":"#7080B4"}},
-      {"version":1,"name":"Everforest","colors":{"user":"#D3C6AA","assistant":"#D3C6AA","reasoning":"#919F95","tool_call":"#D699B6","tool_result":"#A7C080","error":"#E67E80","status":"#DBBC7F","muted":"#7A8578"}},
-      {"version":1,"name":"Ayu Mirage","colors":{"user":"#CCCAC2","assistant":"#CCCAC2","reasoning":"#919CAE","tool_call":"#D2A6FF","tool_result":"#AAD94C","error":"#F28779","status":"#FFCC66","muted":"#758394"}}
+      {"version":1,"name":"Solarized Light","colors":{"user":"#657A82","assistant":"#657A82","reasoning":"#4C6168","tool_call":"#6A6FC2","tool_result":"#6C7E00","error":"#DC322F","status":"#007D75","muted":"#69797B"}}
     ]`;
     const PALETTES = Object.fromEntries(JSON.parse(PALETTE_JSON).map(palette => [palette.name, palette]));
 
@@ -383,15 +378,10 @@
       "Kanagawa Lotus": "#F2ECBC",
       "Catppuccin Mocha": "#1E1E2E",
       "Catppuccin Latte": "#EFF1F5",
-      "Tokyo Night": "#1A1B26",
-      "Nord": "#2E3440",
       "Gruvbox Dark": "#282828",
-      "Rosé Pine": "#191724",
+      "Gruvbox Light": "#FBF1C7",
       "Solarized Dark": "#002B36",
-      "One Dark": "#282C34",
-      "Dracula": "#282A36",
-      "Everforest": "#2D353B",
-      "Ayu Mirage": "#1F2430"
+      "Solarized Light": "#FDF6E3"
     };
 
     // Matches `Theme::is_light` in pluto-cli/src/theme.rs: the variant is read
@@ -469,7 +459,7 @@
       if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) throw new Error("JSON must contain an editor state object.");
       const clean = initialState();
       if (typeof candidate.name === "string" && candidate.name.trim()) clean.name = candidate.name.slice(0, 80);
-      const incomingPreset = candidate.preset === "Rose Pine" ? "Rosé Pine" : candidate.preset;
+      const incomingPreset = candidate.preset;
       if (incomingPreset === "Custom" || Object.hasOwn(PALETTES, incomingPreset)) clean.preset = incomingPreset;
       // A bare theme file (version 1, `colors` at the root) imports as a
       // palette: it is the format Apply writes, so it must round-trip.
@@ -734,9 +724,13 @@
       }
       const commands = [
         ["kanagawa-wave", "Kanagawa Wave · dark"],
+        ["kanagawa-lotus", "Kanagawa Lotus · light"],
         ["catppuccin-mocha", "Catppuccin Mocha · dark"],
-        ["dracula", "Dracula · dark"],
-        ["kanagawa-lotus", "Kanagawa Lotus · light"]
+        ["catppuccin-latte", "Catppuccin Latte · light"],
+        ["gruvbox-dark", "Gruvbox Dark · dark"],
+        ["gruvbox-light", "Gruvbox Light · light"],
+        ["solarized-dark", "Solarized Dark · dark"],
+        ["solarized-light", "Solarized Light · light"]
       ];
       const nameWidth = Math.max(...commands.map(([name]) => name.length));
       const rows = commands.map(([name, summary], index) => {

@@ -1930,7 +1930,7 @@ mod tests {
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 5);
         assert!(screen.palette_enter_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/theme ");
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 13);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 8);
         assert!(screen.palette_left_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/");
     }

@@ -21,8 +21,10 @@ Method
     Hue and chroma are preserved, so the palette stays recognizable.
 3.  Separation pass. A naive lift collapses `reasoning` into `muted` in several
     themes (both pinned to the same 4.5:1 floor at similar hues). `muted` is the
-    floor role and holds at 4.5:1; any other role within OKLab dE < 0.08 of the
-    final `muted` is re-lifted in 0.25 contrast-ratio steps until separated.
+    floor role and holds at 4.5:1; secondary roles within OKLab dE < 0.08 of
+    the final `muted` are re-lifted in 0.25 contrast-ratio steps until separated.
+    Primary `user` and `assistant` ink is exempt so that this heuristic cannot
+    distort the theme's body text.
 """
 
 from __future__ import annotations
@@ -45,15 +47,10 @@ SLUGS = [
     "kanagawa-lotus",
     "catppuccin-mocha",
     "catppuccin-latte",
-    "tokyo-night",
-    "nord",
     "gruvbox-dark",
-    "rose-pine",
+    "gruvbox-light",
     "solarized-dark",
-    "one-dark",
-    "dracula",
-    "everforest",
-    "ayu-mirage",
+    "solarized-light",
 ]
 
 ROLES = [
@@ -76,6 +73,9 @@ DARK_BACKGROUND = "#1A1A1A"
 FLOOR_ROLE = "muted"
 MIN_SEPARATION = 0.08
 SEPARATION_STEP = 0.25
+# Primary body ink is already semantically distinct from secondary text. Do
+# not distort it merely to satisfy the muted-role separation heuristic.
+SEPARATION_EXEMPT_ROLES = {"user", "assistant"}
 
 # ---------------------------------------------------------------- color math
 
@@ -200,7 +200,7 @@ def correct(colors: dict[str, str]) -> dict[str, str]:
 
     floor = fixed[FLOOR_ROLE]
     for role in list(fixed):
-        if role == FLOOR_ROLE:
+        if role == FLOOR_ROLE or role in SEPARATION_EXEMPT_ROLES:
             continue
         # Always re-lift from the *original* color: lifting an already-lifted
         # value compounds 8-bit quantization error and drifts the hue.

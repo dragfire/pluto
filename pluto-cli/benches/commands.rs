@@ -43,7 +43,7 @@ fn palette_filter(c: &mut Criterion) {
         bencher.iter_batched(
             || UiState::new(Arc::clone(&registry)),
             |mut state| {
-                reduce_chars(&mut state, "/theme d");
+                reduce_chars(&mut state, "/theme solarized-l");
                 black_box(render(&mut state))
             },
             BatchSize::SmallInput,

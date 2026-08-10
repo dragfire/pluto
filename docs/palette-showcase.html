@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pluto action/code palette playground</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --background: #1f1f28;
+      --surface: #2a2a37;
+      --border: #414158;
+      --text: #dcd7ba;
+      --muted: #838279;
+      --tool-call: #957fb8;
+      --action-code: #7fb4ca;
+      --tool-result: #98bb6c;
+      --error: #f53530;
+      --reasoning: #a6936a;
+      --status: #7fb4ca;
+      --terminal-width: 92ch;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #15151d;
+      color: var(--text);
+      font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, sans-serif;
+    }
+    header, main { width: min(1260px, calc(100% - 32px)); margin: 0 auto; }
+    header { padding: 32px 0 20px; }
+    h1 { margin: 0 0 6px; font-size: 22px; font-weight: 650; }
+    header p { margin: 0; color: #a9a79d; }
+    main { display: grid; grid-template-columns: minmax(0, 1fr) 270px; gap: 18px; padding-bottom: 32px; }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      box-shadow: 0 14px 40px #0003;
+    }
+    .controls { padding: 18px; align-self: start; position: sticky; top: 18px; }
+    .controls h2 { margin: 0 0 12px; font-size: 14px; }
+    .controls p { margin: 0 0 15px; color: #aaa89f; font-size: 12px; }
+    .field { display: flex; gap: 8px; align-items: center; margin: 12px 0; }
+    .field label { flex: 1; color: #c7c4b8; }
+    select, input[type="color"] {
+      height: 32px;
+      color: var(--text);
+      background: #1f1f28;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    select { min-width: 150px; padding: 0 7px; }
+    input[type="color"] { width: 42px; padding: 3px; }
+    .swatch { width: 14px; height: 14px; border-radius: 50%; display: inline-block; border: 1px solid #fff4; }
+    .fixed-colors { margin: 18px 0 0; border-top: 1px solid var(--border); padding-top: 12px; }
+    .fixed-colors h3 { margin: 0 0 8px; font-size: 12px; color: #aaa89f; font-weight: 500; }
+    .role { display: flex; justify-content: space-between; align-items: center; padding: 3px 0; color: #aaa89f; font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .role strong { color: var(--text); font-weight: 500; }
+    .terminal-panel { padding: 14px; overflow: hidden; }
+    .terminal-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 0 0 10px; color: #aaa89f; font-size: 12px; }
+    .terminal-bar code { color: var(--action-code); }
+    .terminal {
+      overflow-x: auto;
+      padding: 20px;
+      background: var(--background);
+      border: 1px solid #4b4b58;
+      border-radius: 7px;
+      box-shadow: inset 0 0 35px #0004;
+    }
+    .screen { width: var(--terminal-width); min-width: 760px; color: var(--text); font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .line { min-height: 1.45em; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .blank { height: 0.65em; }
+    .prompt { color: var(--text); }
+    .reasoning { color: var(--reasoning); }
+    .muted { color: var(--muted); }
+    .assistant { color: var(--text); }
+    .tool-call { color: var(--tool-call); font-weight: 700; }
+    .action-code { color: var(--action-code); font-weight: 700; }
+    .tool-result { color: var(--tool-result); }
+    .error { color: var(--error); }
+    .status { color: var(--status); }
+    .code-line { color: var(--action-code); padding-left: 2ch; }
+    .code-string { color: var(--tool-result); }
+    .code-attr { color: var(--status); }
+    .code-text { color: var(--text); }
+    .legend { margin-top: 10px; color: #8e8c84; font-size: 11px; }
+    .legend code { color: var(--action-code); }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; }
+      .controls { position: static; }
+      .terminal { padding: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Tool-call palette playground</h1>
+    <p>The current <code>tool_call</code> purple stays as a reference; the proposed <code>action/code</code> accent is selectable below.</p>
+  </header>
+
+  <main>
+    <section class="panel terminal-panel">
+      <div class="terminal-bar">
+        <span>palette-showcase.jsonl · terminal preview</span>
+        <code id="selected-value">#7FB4CA</code>
+      </div>
+      <div class="terminal" aria-label="Terminal transcript preview">
+        <div id="screen" class="screen"></div>
+      </div>
+      <div class="legend">The cyan spans are the proposed <code>action/code</code> role: verbs, diff headers, and the code foreground.</div>
+    </section>
+
+    <aside class="panel controls">
+      <h2>Proposed action/code</h2>
+      <p>These candidates reuse each theme's existing status color. The current purple <code>tool_call</code> remains unchanged for comparison.</p>
+      <div class="field">
+        <label for="action-preset">Preset</label>
+        <select id="action-preset"></select>
+      </div>
+      <div class="field">
+        <label for="action-custom">Custom</label>
+        <input id="action-custom" type="color" value="#7fb4ca" aria-label="Custom action/code color">
+      </div>
+      <div class="fixed-colors">
+        <h3>Current reference and unchanged colors</h3>
+        <div class="role"><strong>tool_call</strong><span><i class="swatch" style="background:#957FB8"></i> #957FB8</span></div>
+        <div class="role"><strong>assistant</strong><span><i class="swatch" style="background:#DCD7BA"></i> #DCD7BA</span></div>
+        <div class="role"><strong>reasoning</strong><span><i class="swatch" style="background:#A6936A"></i> #A6936A</span></div>
+        <div class="role"><strong>tool_result</strong><span><i class="swatch" style="background:#98BB6C"></i> #98BB6C</span></div>
+        <div class="role"><strong>error</strong><span><i class="swatch" style="background:#F53530"></i> #F53530</span></div>
+        <div class="role"><strong>status</strong><span><i class="swatch" style="background:#7FB4CA"></i> #7FB4CA</span></div>
+        <div class="role"><strong>muted</strong><span><i class="swatch" style="background:#838279"></i> #838279</span></div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Embedded copy of pluto-cli/fixtures/palette-showcase.jsonl so this page
+       remains a single-file, offline preview. Keep the source fixture and this
+       block in sync when the showcase transcript changes. -->
+  <script id="fixture-data" type="application/jsonl">
+{"at_ms":0,"kind":"prompt","text":"Review the status page and give me a short palette summary."}
+{"at_ms":60,"kind":"reasoning_chunk","text":"I’ll check a few files, run one small preview command, and report the result with a compact HTML example."}
+{"at_ms":140,"kind":"tool_batch","calls":[{"id":"palette-read-1","name":"read_file"},{"id":"palette-read-2","name":"read_file"},{"id":"palette-read-3","name":"read_file"}]}
+{"at_ms":180,"kind":"tool_started","id":"palette-read-1","name":"read_file","args":"{\"absolute_path\":\"src/status.html\"}"}
+{"at_ms":200,"kind":"tool_started","id":"palette-read-2","name":"read_file","args":"{\"absolute_path\":\"src/status.css\"}"}
+{"at_ms":220,"kind":"tool_started","id":"palette-read-3","name":"read_file","args":"{\"absolute_path\":\"src/status.ts\"}"}
+{"at_ms":360,"kind":"tool_result","id":"palette-read-1","name":"read_file","output":"<main class=\"status-card\">\n  <h1>Ready</h1>\n</main>"}
+{"at_ms":380,"kind":"tool_result","id":"palette-read-2","name":"read_file","output":".status-card { color: var(--accent); }\n.status-card button { cursor: pointer; }"}
+{"at_ms":400,"kind":"tool_result","id":"palette-read-3","name":"read_file","output":"export const themeName = \"kanagawa-wave\";\nexport const accentRole = \"tool_call\";"}
+{"at_ms":520,"kind":"text_chunk","text":"## Summary\n\nThe page is small and ready for a palette pass. The main accent appears in **tool verbs**, *warnings*, and `inline code`.\n\n| Check | Result |\n| --- | --- |\n| HTML | ready |\n| CSS | ready |\n| TypeScript | ready |\n\n```html\n<!doctype html>\n<html lang=\"en\">\n  <body>\n    <main class=\"status-card\" data-theme=\"solarized-dark\">\n      <h1>Ready</h1>\n      <p aria-live=\"polite\">Palette preview is active.</p>\n      <button type=\"button\">Try another theme</button>\n    </main>\n  </body>\n</html>\n```\n\n> Tip: switch themes and compare the accent against the code foreground."}
+{"at_ms":760,"kind":"tool_started","id":"palette-bash-ok","name":"bash","args":"{\"command\":\"printf 'palette preview\\n'\"}"}
+{"at_ms":900,"kind":"tool_result","id":"palette-bash-ok","name":"bash","output":"palette preview\nloaded theme: solarized-dark\ncontrast check: ok"}
+{"at_ms":1020,"kind":"text_chunk","text":"The preview command passed. I’ll make one tiny edit, then show the expected failure shape separately."}
+{"at_ms":1120,"kind":"tool_started","id":"palette-bash-err","name":"bash","args":"{\"command\":\"grep -n 'missing' src/status.html\"}"}
+{"at_ms":1240,"kind":"tool_result","id":"palette-bash-err","name":"bash","output":"grep: src/status.html: No such file or directory\n","status":"err"}
+{"at_ms":1360,"kind":"tool_started","id":"palette-edit","name":"edit_file","args":"{\"absolute_path\":\"src/status.html\"}"}
+{"at_ms":1480,"kind":"tool_result","id":"palette-edit","name":"edit_file","output":"{\"operation\":\"edit\",\"path\":\"src/status.html\",\"lines_added\":2,\"lines_removed\":1,\"diff\":\"@@ -1,2 +1,3 @@\\n <main class=\\\"status-card\\\">\\n-  <h1>Ready</h1>\\n+  <h1 data-tone=\\\"accent\\\">Ready</h1>\\n+  <p>Palette preview is active.</p>\",\"diff_truncated\":false}"}
+{"at_ms":1620,"kind":"text_chunk","text":"The edit is applied. **Final:** the page is ready for visual comparison, while the missing-file check is intentionally shown as an error. ~~No more cases needed.~~"}
+{"at_ms":1740,"kind":"stream_usage","input_tokens":96,"output_tokens":184}
+{"at_ms":1780,"kind":"turn_complete"}
+{"at_ms":1980,"kind":"quit"}
+  </script>
+
+  <script>
+    "use strict";
+
+    const FIXED = {
+      background: "#1F1F28",
+      user: "#DCD7BA",
+      assistant: "#DCD7BA",
+      reasoning: "#A6936A",
+      tool_call: "#957FB8",
+      tool_result: "#98BB6C",
+      error: "#F53530",
+      status: "#7FB4CA",
+      muted: "#838279",
+    };
+    const ACTION_CODE_PRESETS = [
+      ["Kanagawa Wave · status", "#7FB4CA"],
+      ["Kanagawa Lotus · status", "#486964"],
+      ["Catppuccin Mocha · status", "#94E2D5"],
+      ["Catppuccin Latte · status", "#00838B"],
+      ["Gruvbox Dark · status", "#8EC07C"],
+      ["Gruvbox Light · status", "#427B58"],
+      ["Solarized Dark · status", "#2AA198"],
+      ["Solarized Light · status", "#007D75"],
+    ];
+    const events = document.getElementById("fixture-data").textContent
+      .trim().split(/\r?\n/).map(line => JSON.parse(line));
+    const starts = new Map(events.filter(event => event.kind === "tool_started")
+      .map(event => [event.id, event]));
+    const results = new Map(events.filter(event => event.kind === "tool_result")
+      .map(event => [event.id, event]));
+    const batchIds = new Set(events.flatMap(event => event.kind === "tool_batch"
+      ? event.calls.map(call => call.id) : []));
+    const state = { actionCode: "#7FB4CA" };
+    const preset = document.getElementById("action-preset");
+    const custom = document.getElementById("action-custom");
+    const screen = document.getElementById("screen");
+    const selectedValue = document.getElementById("selected-value");
+
+    for (const [name, color] of ACTION_CODE_PRESETS) {
+      const option = document.createElement("option");
+      option.value = color;
+      option.textContent = `${name} · ${color}`;
+      preset.append(option);
+    }
+
+    function esc(value) {
+      return String(value).replace(/[&<>"']/g, character => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+      }[character]));
+    }
+
+    function span(text, role, extra = "") {
+      const color = role === "action_code" ? state.actionCode : FIXED[role];
+      return `<span class="${role} ${extra}" style="color:${color}">${esc(text)}</span>`;
+    }
+
+    function line(...parts) {
+      return `<div class="line">${parts.join("")}</div>`;
+    }
+
+    function blank() {
+      return `<div class="blank"></div>`;
+    }
+
+    function wrap(text, width = 92) {
+      const words = String(text).split(/\s+/);
+      const lines = [];
+      let current = "";
+      for (const word of words) {
+        if (!current) current = word;
+        else if ((current + " " + word).length <= width) current += " " + word;
+        else { lines.push(current); current = word; }
+      }
+      if (current || !lines.length) lines.push(current);
+      return lines;
+    }
+
+    function inlineMarkdown(text, role = "assistant") {
+      const tokens = String(text).split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|~~[^~]+~~)/g);
+      return tokens.map(token => {
+        if (token.startsWith("**")) return span(token.slice(2, -2), role, "bold");
+        if (token.startsWith("*")) return `<em style="color:${FIXED.reasoning}">${esc(token.slice(1, -1))}</em>`;
+        if (token.startsWith("`")) return span(token.slice(1, -1), "action_code");
+        if (token.startsWith("~~")) return `<s style="color:${FIXED.muted}">${esc(token.slice(2, -2))}</s>`;
+        return esc(token);
+      }).join("");
+    }
+
+    function codeLine(text) {
+      let html = esc(text);
+      html = html.replace(/(&lt;\/?)([A-Za-z][\w-]*)/g,
+        (_, prefix, tag) => `${prefix}<span class="action-code" style="color:${state.actionCode}">${tag}</span>`);
+      html = html.replace(/([\w-]+)=(&quot;[^&]*?&quot;)/g,
+        (_, name, value) => `<span class="code-attr">${name}</span>=<span class="code-string">${value}</span>`);
+      html = html.replace(/(&quot;[^&]*?&quot;)/g,
+        match => `<span class="code-string">${match}</span>`);
+      return `<div class="line code-line" style="color:${state.actionCode}">${html}</div>`;
+    }
+
+    function markdown(text) {
+      const output = [];
+      let inCode = false;
+      for (const raw of String(text).split("\n")) {
+        if (raw.startsWith("```")) { inCode = !inCode; continue; }
+        if (inCode) { output.push(codeLine(raw)); continue; }
+        if (!raw) { output.push(blank()); continue; }
+        const heading = raw.match(/^(#{1,3})\s+(.*)$/);
+        if (heading) { output.push(line(span(heading[2], "assistant", "bold"))); continue; }
+        if (raw.startsWith("> ")) { output.push(line(span("│ ", "muted"), span(raw.slice(2), "reasoning"))); continue; }
+        if (raw.startsWith("|")) { output.push(line(span(raw, "assistant"))); continue; }
+        const bullet = raw.match(/^(\s*[-*])\s+(.*)$/);
+        if (bullet) { output.push(line(span(`${bullet[1]} `, "status"), inlineMarkdown(bullet[2]))); continue; }
+        for (const wrapped of wrap(raw)) output.push(line(inlineMarkdown(wrapped)));
+      }
+      return output.join("");
+    }
+
+    function target(start) {
+      let args = {};
+      try { args = JSON.parse(start.args); } catch { return start.args; }
+      return args.absolute_path || args.command || args.pattern || args.glob || start.args;
+    }
+
+    function toolLabel(name) {
+      return ({ read_file: "Read", search_files: "Searched", list_directory: "Listed", bash: "Bash" })[name] || name;
+    }
+
+    function renderTool(start, result) {
+      const ok = result.status !== "err";
+      const marker = span(ok ? "✓ " : "✗ ", ok ? "tool_result" : "error");
+      if (start.name === "edit_file") {
+        let report = {};
+        try { report = JSON.parse(result.output); } catch { report.path = target(start); }
+        const headline = `${ok ? "✓" : "✗"} edit_file(${report.path || target(start)}) +${report.lines_added || 0} -${report.lines_removed || 0}`;
+        const rows = [line(span(headline, "assistant", "bold"))];
+        for (const diff of String(report.diff || "").split("\n")) {
+          if (!diff) continue;
+          rows.push(line(span(diff, diff.startsWith("+") ? "tool_result" : diff.startsWith("-") ? "error" : diff.startsWith("@") ? "action_code" : "muted")));
+        }
+        return rows.join("");
+      }
+      const label = toolLabel(start.name);
+      const destination = target(start);
+      const headline = marker + span(`${label}  `, "action_code", "bold") + span(destination, "assistant", "bold");
+      const body = String(result.output || "").split("\n").filter(Boolean)
+        .map(output => line(span(`  ${output}`, "muted"))).join("");
+      return line(headline) + body;
+    }
+
+    function renderTranscript() {
+      const output = [];
+      let grouped = false;
+      for (const event of events) {
+        if (event.kind === "prompt") {
+          output.push(line(span("› ", "user", "bold"), span(event.text, "user")), blank());
+        } else if (event.kind === "reasoning_chunk") {
+          output.push(line(span("∴ ", "reasoning"), span(event.text, "reasoning")), blank());
+        } else if (event.kind === "tool_batch") {
+          grouped = true;
+          output.push(line(span(`╭─ ${event.calls.length} calls`, "muted")));
+        } else if (event.kind === "tool_result" && grouped && batchIds.has(event.id)) {
+          const members = events.filter(candidate => candidate.kind === "tool_result" && batchIds.has(candidate.id));
+          if (event.id === members[0].id) {
+            output.push(line(span("│ ✓ ", "tool_result"), span(`Read ${members.length} files  `, "action_code", "bold"), span(members.map(member => target(starts.get(member.id))).join(" · "), "assistant", "bold")));
+            output.push(line(span(`│   … ${members.length} outputs · ctrl+o to expand`, "muted")));
+          }
+        } else if (event.kind === "tool_started") {
+          const result = results.get(event.id);
+          if (result && !batchIds.has(event.id)) output.push(renderTool(event, result));
+        } else if (event.kind === "text_chunk") {
+          output.push(markdown(event.text), blank());
+        } else if (event.kind === "stream_usage") {
+          output.push(line(span(`usage  ${event.input_tokens} in / ${event.output_tokens} out`, "muted")), blank());
+        }
+      }
+      return output.join("");
+    }
+
+    function update() {
+      document.documentElement.style.setProperty("--action-code", state.actionCode);
+      selectedValue.textContent = state.actionCode.toUpperCase();
+      screen.innerHTML = renderTranscript();
+    }
+
+    preset.addEventListener("change", () => {
+      state.actionCode = preset.value;
+      custom.value = state.actionCode;
+      update();
+    });
+    custom.addEventListener("input", () => {
+      state.actionCode = custom.value;
+      preset.value = "";
+      update();
+    });
+    preset.value = state.actionCode;
+    update();
+  </script>
+</body>
+</html>

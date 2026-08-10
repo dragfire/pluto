@@ -1569,7 +1569,7 @@ mod tests {
         for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
             let mut screen = Screen::new();
             screen.layout = ui_layout;
-            for character in "/theme d".chars() {
+            for character in "/theme solarized-l".chars() {
                 screen.push_char(character);
             }
             let frame = layout(&screen, 80, 40, &Theme::dark());

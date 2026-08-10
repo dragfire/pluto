@@ -3,9 +3,9 @@ source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
 ────────────────────────────────────────────────────────────────────────────────
-▸ dracula  Dracula · dark
+▸ solarized-light  Solarized Light · light
 ↑↓ move  →/Enter open  ← back  Tab complete  Esc close
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ › /theme d                                                                   │
+│ › /theme solarized-l                                                         │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 [build] transcript  ctx 0/200k  in 0  out 0
