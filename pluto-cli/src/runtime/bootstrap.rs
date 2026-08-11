@@ -15,8 +15,8 @@ use pluto_engine::agent::{
     history_budget_tokens,
 };
 use pluto_engine::config::{EngineConfig, ReasoningEffort};
+use pluto_engine::history::{History, InterruptionCause};
 use pluto_engine::providers;
-use pluto_engine::store::{HistoryStore, SqliteStore};
 use pluto_engine::tools::{
     self, ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig,
 };
@@ -69,16 +69,16 @@ pub async fn run() -> Result<()> {
     )?;
 
     let db = if mock_mode.is_some() {
-        Arc::new(SqliteStore::connect(":memory:").await?)
+        Arc::new(History::connect(":memory:").await?)
     } else {
         let db_path = db_path()?;
-        // `SqliteStore::connect` takes a `&str` because the value becomes a
+        // `History::connect` takes text because the value becomes a
         // SQLite URL; a non-UTF-8 path has no representation there, so it is
         // rejected with the path named rather than panicking on `unwrap`.
         let db_path = db_path
             .to_str()
             .with_context(|| format!("database path is not valid UTF-8: {}", db_path.display()))?;
-        Arc::new(SqliteStore::connect(db_path).await?)
+        Arc::new(History::connect(db_path).await?)
     };
 
     if sessions_arg(&args) {
@@ -190,12 +190,8 @@ pub async fn run() -> Result<()> {
                     | pluto_engine::agent::AgentState::Faulted(_)
                     | pluto_engine::agent::AgentState::Idle => Vec::new(),
                 };
-                db.finalize_interruption(
-                    &id,
-                    &unresolved,
-                    pluto_engine::store::InterruptionCause::ProcessEnded,
-                )
-                .await?;
+                db.finalize_interruption(&id, &unresolved, InterruptionCause::ProcessEnded)
+                    .await?;
             }
             let history = db.load_entries(&id).await?;
             (id, history)
@@ -452,7 +448,7 @@ fn choose_context_limit(configured: Option<u32>, reported: Option<u32>) -> u32 {
 pub(super) const RESUMED_BLOCKS_SHOWN: usize = 12;
 
 /// Turn a `--resume` target into a concrete session id.
-async fn resolve_session(db: &SqliteStore, target: ResumeTarget) -> Result<String> {
+async fn resolve_session(db: &History, target: ResumeTarget) -> Result<String> {
     let sessions = db.list_sessions().await?;
     match target {
         ResumeTarget::Latest => sessions
@@ -470,7 +466,7 @@ async fn resolve_session(db: &SqliteStore, target: ResumeTarget) -> Result<Strin
 }
 
 /// Print stored sessions, most recent first, and exit.
-async fn print_sessions(db: &SqliteStore) -> Result<()> {
+async fn print_sessions(db: &History) -> Result<()> {
     let sessions = db.list_sessions().await?;
     if sessions.is_empty() {
         println!("no sessions recorded yet");

@@ -6,7 +6,7 @@ use futures::StreamExt;
 use tokio::sync::{mpsc, watch};
 use pluto_engine::agent::{AgentEvent, AgentRunner};
 use pluto_engine::config::ModelDescriptor;
-use pluto_engine::store::{HistoryStore, SessionSummary, SqliteStore};
+use pluto_engine::history::{History, HistoryEntry, SessionSummary};
 
 use super::effects::{ExecuteContext, ExecutionOutcome};
 use super::renderer::ActiveRenderer;
@@ -30,7 +30,7 @@ use pluto_tui::theme::{Theme, ThemeCatalog};
 pub(super) struct RunAppArgs<'a> {
     pub(super) runtime_session: RuntimeSession,
     pub(super) session_id: &'a str,
-    pub(super) db: &'a Arc<SqliteStore>,
+    pub(super) db: &'a Arc<History>,
     pub(super) cli_config: &'a CliConfig,
     pub(super) initial_theme: Theme,
     pub(super) initial_selection: ThemeSelection,
@@ -38,7 +38,7 @@ pub(super) struct RunAppArgs<'a> {
     pub(super) mock_mode: Option<mock::MockMode>,
     /// Entries of a resumed session, replayed into the transcript. Empty for a
     /// fresh session.
-    pub(super) resumed: Vec<pluto_engine::store::HistoryEntry>,
+    pub(super) resumed: Vec<HistoryEntry>,
     /// Context window the status meter counts against, in tokens.
     pub(super) context_limit: u32,
     /// The active model id, shown in the status line and persisted on switch.
@@ -410,9 +410,9 @@ fn program_name() -> String {
         .unwrap_or_else(|| "pluto".to_string())
 }
 
-fn spawn_agent_loop<H: HistoryStore + Send + Sync + 'static>(
+fn spawn_agent_loop(
     mock_mode: Option<mock::MockMode>,
-    runner: Arc<AgentRunner<H>>,
+    runner: Arc<AgentRunner>,
     session_id: &str,
     input_rx: mpsc::Receiver<pluto_engine::agent::AgentInput>,
     control_tx: mpsc::Sender<control::UiCommand>,
@@ -495,10 +495,10 @@ fn spawn_tick_source(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_terminal_event<H: HistoryStore + Send + Sync + 'static>(
+async fn handle_terminal_event(
     event: crossterm::event::Event,
     state: &mut UiState,
-    runner: &Arc<AgentRunner<H>>,
+    runner: &Arc<AgentRunner>,
     session_id: &str,
     renderer: &mut ActiveRenderer,
     active_theme: &mut ThemeSelection,
@@ -539,10 +539,10 @@ async fn handle_terminal_event<H: HistoryStore + Send + Sync + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_ui_message<H: HistoryStore + Send + Sync + 'static>(
+async fn handle_ui_message(
     message: UiMessage,
     state: &mut UiState,
-    runner: &Arc<AgentRunner<H>>,
+    runner: &Arc<AgentRunner>,
     session_id: &str,
     renderer: &mut ActiveRenderer,
     active_theme: &mut ThemeSelection,
@@ -592,11 +592,11 @@ async fn handle_ui_message<H: HistoryStore + Send + Sync + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_effects<H: HistoryStore + Send + Sync + 'static>(
+async fn execute_effects(
     effects: Vec<UiEffect>,
     dispatch: PromptDispatch,
     state: &UiState,
-    runner: &Arc<AgentRunner<H>>,
+    runner: &Arc<AgentRunner>,
     session_id: &str,
     renderer: &mut ActiveRenderer,
     active_theme: &mut ThemeSelection,
@@ -659,7 +659,7 @@ mod tests {
     use crate::ui::contract::Key;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::time::Duration;
-    use pluto_engine::store::SessionSummary;
+    use pluto_engine::history::SessionSummary;
 
     fn session(id: &str, messages: usize) -> SessionSummary {
         SessionSummary {

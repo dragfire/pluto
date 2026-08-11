@@ -1,7 +1,7 @@
-pub mod sqlite;
+mod sqlite;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-pub use sqlite::SqliteStore;
+pub(crate) use sqlite::SqliteStore;
 use thiserror::Error;
 
 use crate::agent::AgentState;
@@ -157,7 +157,7 @@ pub struct SessionSummary {
 }
 
 #[async_trait]
-pub trait HistoryStore: Send + Sync {
+pub(crate) trait HistoryStore: Send + Sync {
     async fn load_entries(&self, session_id: &str) -> Result<Vec<HistoryEntry>>;
     async fn load_history(&self, session_id: &str) -> Result<Vec<Message>> {
         Ok(self

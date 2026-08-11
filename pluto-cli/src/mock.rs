@@ -22,7 +22,6 @@ use tokio::sync::mpsc;
 
 use pluto_engine::agent::AgentRunner;
 use pluto_engine::agent::{AgentEvent, AgentInput, ToolBatchCall, ToolStatus};
-use pluto_engine::store::HistoryStore;
 
 use std::sync::Arc;
 
@@ -345,8 +344,8 @@ async fn send_control(control_tx: &mpsc::Sender<UiCommand>, control: UiCommand) 
     control_tx.send(control).await.is_ok()
 }
 
-async fn play_line<H: HistoryStore>(
-    runner: &Arc<AgentRunner<H>>,
+async fn play_line(
+    runner: &Arc<AgentRunner>,
     line: &FixtureLine,
     control_tx: &mpsc::Sender<UiCommand>,
 ) -> bool {
@@ -382,8 +381,8 @@ async fn drain_inputs(mut input_rx: mpsc::Receiver<AgentInput>) {
     while input_rx.recv().await.is_some() {}
 }
 
-async fn play_automated<H: HistoryStore>(
-    runner: Arc<AgentRunner<H>>,
+async fn play_automated(
+    runner: Arc<AgentRunner>,
     fixture: Vec<FixtureLine>,
     input_rx: mpsc::Receiver<AgentInput>,
     control_tx: mpsc::Sender<UiCommand>,
@@ -406,8 +405,8 @@ async fn play_automated<H: HistoryStore>(
     let _ = send_control(&control_tx, UiCommand::Quit).await;
 }
 
-pub async fn playback_fixture<H: HistoryStore>(
-    runner: Arc<AgentRunner<H>>,
+pub async fn playback_fixture(
+    runner: Arc<AgentRunner>,
     path: PathBuf,
     input_rx: mpsc::Receiver<AgentInput>,
     control_tx: mpsc::Sender<UiCommand>,
@@ -424,8 +423,8 @@ pub async fn playback_fixture<H: HistoryStore>(
 /// Play every bundled fixture back-to-back as a single timeline. Delegates to
 /// the same `play_automated` loop; a load failure surfaces as an agent error
 /// followed by quit, mirroring `playback_fixture`.
-pub async fn playback_all_fixtures<H: HistoryStore>(
-    runner: Arc<AgentRunner<H>>,
+pub async fn playback_all_fixtures(
+    runner: Arc<AgentRunner>,
     input_rx: mpsc::Receiver<AgentInput>,
     control_tx: mpsc::Sender<UiCommand>,
 ) {
@@ -448,8 +447,8 @@ pub async fn playback_all_fixtures<H: HistoryStore>(
     }
 }
 
-async fn play_interactive_segment<H: HistoryStore>(
-    runner: &Arc<AgentRunner<H>>,
+async fn play_interactive_segment(
+    runner: &Arc<AgentRunner>,
     segment: &FixtureSegment,
     input_rx: &mut mpsc::Receiver<AgentInput>,
     control_tx: &mpsc::Sender<UiCommand>,
@@ -483,8 +482,8 @@ enum InteractiveOutcome {
     Stop,
 }
 
-pub async fn fixture_engine<H: HistoryStore>(
-    runner: Arc<AgentRunner<H>>,
+pub async fn fixture_engine(
+    runner: Arc<AgentRunner>,
     path: PathBuf,
     mut input_rx: mpsc::Receiver<AgentInput>,
     control_tx: mpsc::Sender<UiCommand>,
@@ -630,10 +629,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
 /// A `Prompt` arriving mid-script is dropped, matching the real FSM's
 /// non-idle behaviour; a mock that queued it would test a path that does not
 /// exist.
-pub async fn mock_engine<H: HistoryStore>(
-    runner: Arc<AgentRunner<H>>,
-    mut input_rx: mpsc::Receiver<AgentInput>,
-) {
+pub async fn mock_engine(runner: Arc<AgentRunner>, mut input_rx: mpsc::Receiver<AgentInput>) {
     let mut script_index = 0usize;
 
     while let Some(input) = input_rx.recv().await {
@@ -678,9 +674,9 @@ pub async fn mock_engine<H: HistoryStore>(
 /// Spawn the mock driver for a given mode as a background task. This is the
 /// single seam `run_app` uses — all mode knowledge (including which modes
 /// need the UI control channel) lives here rather than in `main.rs`.
-pub fn spawn<H: HistoryStore + 'static>(
+pub fn spawn(
     mode: MockMode,
-    runner: Arc<AgentRunner<H>>,
+    runner: Arc<AgentRunner>,
     input_rx: mpsc::Receiver<AgentInput>,
     control_tx: mpsc::Sender<UiCommand>,
 ) -> tokio::task::JoinHandle<()> {
@@ -718,8 +714,8 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::mpsc;
     use pluto_engine::agent::{Agent, AgentEvent, AgentInput, AgentRunner, AgentSpec, ToolFilter};
+    use pluto_engine::history::History;
     use pluto_engine::providers::LlmProviderRegistry;
-    use pluto_engine::store::SqliteStore;
     use pluto_engine::tools::{ExecutionContext, ToolRegistry};
     use pluto_tui::markdown;
     use pluto_tui::render::Span;
@@ -738,12 +734,12 @@ mod tests {
     }
 
     async fn mock_runner() -> (
-        Arc<AgentRunner<SqliteStore>>,
+        Arc<AgentRunner>,
         mpsc::Sender<AgentInput>,
         mpsc::Receiver<AgentInput>,
         mpsc::Receiver<AgentEvent>,
     ) {
-        let store = Arc::new(SqliteStore::connect(":memory:").await.unwrap());
+        let store = Arc::new(History::connect(":memory:").await.unwrap());
         let (event_tx, event_rx) = mpsc::channel(32);
         let (input_tx, input_rx) = mpsc::channel(32);
         let spec: Arc<dyn Agent> = Arc::new(AgentSpec {

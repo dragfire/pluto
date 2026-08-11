@@ -2,6 +2,7 @@ use async_trait::async_trait;
 
 use crate::{
     config::ReasoningEffort,
+    history::{Message, Role},
     providers::{
         LlmProvider, LlmRequestOptions, ProviderError, Result, SseStreamParser, StopReason,
         StreamEvent, TokenStream, TokenUsage, ToolCall,
@@ -9,7 +10,6 @@ use crate::{
         utils::{ThinkSplitter, ToolCallAssembler, stream_sse},
     },
     registry::Named,
-    store::{Message, Role},
 };
 
 pub struct OpenAiCompatibleProvider {

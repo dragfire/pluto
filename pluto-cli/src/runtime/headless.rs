@@ -9,9 +9,9 @@ use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 use pluto_engine::agent::{Agent, AgentEvent, AgentSpec, ApprovalDecision, ToolFilter, ToolStatus};
 use pluto_engine::config::{EngineConfig, OpenAiRuntimeConfig};
+use pluto_engine::history::History;
 use pluto_engine::providers::{LlmProviderRegistry, openai_compatible};
 use pluto_engine::registry::Registry;
-use pluto_engine::store::SqliteStore;
 use pluto_engine::tools::{
     ApprovalPolicy, ApprovalReason, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig,
 };
@@ -181,7 +181,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     }
 
     let db_path = state_dir.join("pluto.db");
-    let store = Arc::new(SqliteStore::connect(&db_path.to_string_lossy()).await?);
+    let store = Arc::new(History::connect(db_path.to_string_lossy()).await?);
     let mut providers: LlmProviderRegistry = Registry::new();
     providers.register(
         runtime.provider_id.clone(),
@@ -369,7 +369,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
 }
 
 async fn shutdown_actor(
-    runner: &Arc<pluto_engine::agent::AgentRunner<SqliteStore>>,
+    runner: &Arc<pluto_engine::agent::AgentRunner>,
     handle: &mut tokio::task::JoinHandle<Result<(), pluto_engine::agent::AgentError>>,
 ) {
     if let Err(error) = runner.shutdown().await {

@@ -9,8 +9,8 @@
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+use crate::history::StoreError;
 use crate::providers::ProviderError;
-use crate::store::StoreError;
 use crate::tools::ToolError;
 
 mod catalog;

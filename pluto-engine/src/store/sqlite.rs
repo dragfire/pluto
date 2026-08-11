@@ -14,7 +14,8 @@ use crate::{
     },
 };
 
-pub struct SqliteStore {
+#[derive(Debug)]
+pub(crate) struct SqliteStore {
     pool: SqlitePool,
 }
 
@@ -29,7 +30,7 @@ impl SqliteStore {
     /// once on the first connect at v1.
     const SCHEMA_VERSION: i64 = 4;
 
-    pub async fn connect(path: &str) -> Result<Self> {
+    pub(crate) async fn connect(path: &str) -> Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true);

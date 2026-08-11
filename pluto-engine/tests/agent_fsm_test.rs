@@ -15,12 +15,12 @@ use pluto_engine::agent::{
     Agent, AgentEvent, AgentInput, AgentRunner, AgentSpec, AgentState, ApprovalDecision, LlmPhase,
     ToolFilter, resolve_agent, transition,
 };
+use pluto_engine::history::{History, Message, Role};
 use pluto_engine::providers::{
     LlmProvider, LlmRequestOptions, ProviderError, StreamEvent, TokenStream, TokenUsage, ToolCall,
     ToolCallId,
 };
 use pluto_engine::registry::Named;
-use pluto_engine::store::{HistoryStore, Message, Role};
 use pluto_engine::tools::{
     ApprovalPolicy, ApprovalReason, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig,
     GrantResolution, Tool, ToolError, ToolOutput, ToolRegistry,
@@ -140,123 +140,6 @@ impl Tool for MockTool {
             .expect("mock tool execute called twice")
             .map(Into::into)
             .map_err(ToolError::from)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Mock HistoryStore
-// ---------------------------------------------------------------------------
-
-/// An in-memory `HistoryStore` for unit tests that don't need SQLite.
-struct MockStore {
-    messages: Mutex<Vec<Message>>,
-    state: Mutex<AgentState>,
-    updates: std::sync::atomic::AtomicUsize,
-}
-
-impl MockStore {
-    fn new() -> Self {
-        Self {
-            messages: Mutex::new(vec![]),
-            state: Mutex::new(AgentState::Idle),
-            updates: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-}
-
-#[async_trait]
-impl HistoryStore for MockStore {
-    async fn load_entries(
-        &self,
-        _session_id: &str,
-    ) -> std::result::Result<Vec<pluto_engine::store::HistoryEntry>, pluto_engine::store::StoreError>
-    {
-        Ok(self
-            .messages
-            .lock()
-            .unwrap()
-            .iter()
-            .cloned()
-            .map(pluto_engine::store::HistoryEntry::Message)
-            .collect())
-    }
-
-    async fn save_message(
-        &self,
-        _session_id: &str,
-        msg: Message,
-    ) -> std::result::Result<(), pluto_engine::store::StoreError> {
-        self.messages.lock().unwrap().push(msg);
-        Ok(())
-    }
-
-    async fn get_state(
-        &self,
-        _session_id: &str,
-    ) -> std::result::Result<AgentState, pluto_engine::store::StoreError> {
-        Ok(self.state.lock().unwrap().clone())
-    }
-
-    async fn update_state(
-        &self,
-        _session_id: &str,
-        state: AgentState,
-    ) -> std::result::Result<(), pluto_engine::store::StoreError> {
-        *self.state.lock().unwrap() = state;
-        self.updates
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    }
-
-    async fn finalize_interruption(
-        &self,
-        _session_id: &str,
-        unresolved: &[pluto_engine::providers::ToolCallId],
-        cause: pluto_engine::store::InterruptionCause,
-    ) -> std::result::Result<
-        Vec<pluto_engine::providers::ToolCallId>,
-        pluto_engine::store::StoreError,
-    > {
-        let mut messages = self.messages.lock().unwrap();
-        let cancelled = unresolved
-            .iter()
-            .filter(|id| {
-                !messages.iter().any(|message| {
-                    message.tool_call_id.as_deref() == Some(id.as_str())
-                        && message.role == Role::Tool
-                })
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for id in &cancelled {
-            messages.push(Message {
-                role: Role::Tool,
-                content: cause.tool_result().to_string(),
-                tool_call_id: Some(id.as_str().to_string()),
-                tool_calls: Vec::new(),
-                reasoning: None,
-            });
-        }
-        messages.push(Message {
-            role: Role::System,
-            content: cause.annotation().to_string(),
-            tool_call_id: None,
-            tool_calls: Vec::new(),
-            reasoning: None,
-        });
-        *self.state.lock().unwrap() = AgentState::Idle;
-        self.updates
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(cancelled)
-    }
-
-    async fn list_sessions(
-        &self,
-    ) -> std::result::Result<
-        Vec<pluto_engine::store::SessionSummary>,
-        pluto_engine::store::StoreError,
-    > {
-        Ok(Vec::new())
     }
 }
 
@@ -818,11 +701,11 @@ mod run_loop_integration {
     }
 
     /// Builds an `AgentRunner` backed by mocks, returns it plus the channel ends.
-    fn build_mock_runner(
+    async fn build_mock_runner(
         provider: MockProvider,
         tools: Vec<Arc<dyn Tool>>,
     ) -> (
-        Arc<AgentRunner<MockStore>>,
+        Arc<AgentRunner>,
         mpsc::Sender<AgentInput>,
         mpsc::Receiver<AgentInput>,
         mpsc::Receiver<AgentEvent>,
@@ -833,20 +716,21 @@ mod run_loop_integration {
             tools,
             ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
         )
+        .await
     }
 
-    fn build_runner_with_context(
+    async fn build_runner_with_context(
         provider_id: &'static str,
         provider: Arc<dyn LlmProvider>,
         tools: Vec<Arc<dyn Tool>>,
         context: ExecutionContext,
     ) -> (
-        Arc<AgentRunner<MockStore>>,
+        Arc<AgentRunner>,
         mpsc::Sender<AgentInput>,
         mpsc::Receiver<AgentInput>,
         mpsc::Receiver<AgentEvent>,
     ) {
-        let store = Arc::new(MockStore::new());
+        let store = Arc::new(History::connect(":memory:").await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.register(provider_id, provider);
         let mut tool_reg: ToolRegistry = Registry::new();
@@ -881,7 +765,7 @@ mod run_loop_integration {
     /// validation is where it has to be caught, alongside `max_turns == 0`.
     #[tokio::test]
     async fn a_history_budget_below_one_exchange_is_rejected_at_startup() {
-        let store = Arc::new(MockStore::new());
+        let store = Arc::new(History::connect(":memory:").await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.register("mock", Arc::new(MockProvider::new("mock", vec![])));
         let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(256);
@@ -956,7 +840,8 @@ mod run_loop_integration {
             Arc::new(provider),
             vec![Arc::new(pluto_engine::tools::bash::BashTool)],
             ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
-        );
+        )
+        .await;
         let loop_runner = Arc::clone(&runner);
         let loop_handle =
             tokio::spawn(async move { loop_runner.run_loop("sandbox-approval", input_rx).await });
@@ -1022,7 +907,8 @@ mod run_loop_integration {
             Arc::new(provider),
             vec![Arc::new(pluto_engine::tools::bash::BashTool)],
             ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
-        );
+        )
+        .await;
         let loop_runner = Arc::clone(&runner);
         let loop_handle =
             tokio::spawn(async move { loop_runner.run_loop("sandbox-allow", input_rx).await });
@@ -1095,7 +981,8 @@ mod run_loop_integration {
             Arc::new(provider),
             vec![Arc::new(pluto_engine::tools::bash::BashTool)],
             ExecutionContext::with_policy(workspace.path().to_path_buf(), policy),
-        );
+        )
+        .await;
         let loop_runner = Arc::clone(&runner);
         let loop_handle =
             tokio::spawn(async move { loop_runner.run_loop("auto-approve", input_rx).await });
@@ -1157,7 +1044,8 @@ mod run_loop_integration {
             Arc::new(provider),
             vec![Arc::new(pluto_engine::tools::bash::BashTool)],
             ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
-        );
+        )
+        .await;
         let loop_runner = Arc::clone(&runner);
         let loop_handle =
             tokio::spawn(async move { loop_runner.run_loop("yolo-toggle", input_rx).await });
@@ -1272,7 +1160,8 @@ mod run_loop_integration {
             Arc::new(provider),
             vec![Arc::new(pluto_engine::tools::bash::BashTool)],
             ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
-        );
+        )
+        .await;
         let loop_runner = Arc::clone(&runner);
         let loop_handle =
             tokio::spawn(async move { loop_runner.run_loop("sandbox-deny", input_rx).await });
@@ -1358,7 +1247,8 @@ mod run_loop_integration {
             Arc::new(provider),
             vec![Arc::new(pluto_engine::tools::bash::BashTool)],
             ExecutionContext::with_policy(workspace.path().to_path_buf(), policy),
-        );
+        )
+        .await;
         let loop_runner = Arc::clone(&runner);
         let loop_handle =
             tokio::spawn(async move { loop_runner.run_loop("sandbox-configured", input_rx).await });
@@ -1472,7 +1362,7 @@ tools = "maybe"
                 },
             ],
         );
-        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]).await;
         let session_id = "test-session".to_string();
 
         let runner_clone = Arc::clone(&runner);
@@ -1500,12 +1390,9 @@ tools = "maybe"
         assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
         let history = runner.history(&session_id).await.unwrap();
         assert_eq!(history.len(), 2);
-        assert!(matches!(history[0].role, pluto_engine::store::Role::User));
+        assert!(matches!(history[0].role, Role::User));
         assert_eq!(history[0].content, "hi");
-        assert!(matches!(
-            history[1].role,
-            pluto_engine::store::Role::Assistant
-        ));
+        assert!(matches!(history[1].role, Role::Assistant));
         assert_eq!(history[1].content, "hello");
 
         loop_handle.abort();
@@ -1526,7 +1413,7 @@ tools = "maybe"
                 },
             ],
         );
-        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]).await;
         let session_id = "test-notice".to_string();
 
         let runner_clone = Arc::clone(&runner);
@@ -1595,7 +1482,7 @@ tools = "maybe"
             vec![StreamEvent::ReasoningChunk("thinking…".into())],
             // No `Done` — `hold_open` is false, so the stream just ends.
         );
-        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]).await;
         let session_id = "test-no-done".to_string();
 
         let runner_clone = Arc::clone(&runner);
@@ -1664,7 +1551,7 @@ tools = "maybe"
                 },
             ],
         );
-        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]).await;
         let session_id = "test-text-reply".to_string();
 
         let runner_clone = Arc::clone(&runner);
@@ -1721,7 +1608,7 @@ tools = "maybe"
                 // No Done event — the stream will be cancelled.
             ],
         );
-        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]).await;
         let session_id = "test-cancel".to_string();
 
         let runner_clone = Arc::clone(&runner);
@@ -1763,7 +1650,7 @@ tools = "maybe"
             "mock",
             vec![StreamEvent::TextChunk("partial before shutdown".into())],
         );
-        let (runner, _input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+        let (runner, _input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]).await;
         let session_id = "test-shutdown".to_string();
 
         let runner_clone = Arc::clone(&runner);
@@ -1796,7 +1683,7 @@ tools = "maybe"
     #[tokio::test]
     async fn shutdown_terminates_an_idle_actor() {
         let provider = MockProvider::new("mock", vec![]);
-        let (runner, _input_tx, input_rx, _event_rx) = build_mock_runner(provider, vec![]);
+        let (runner, _input_tx, input_rx, _event_rx) = build_mock_runner(provider, vec![]).await;
         let runner_clone = Arc::clone(&runner);
         let loop_handle =
             tokio::spawn(async move { runner_clone.run_loop("idle-shutdown", input_rx).await });
@@ -1826,7 +1713,7 @@ tools = "maybe"
                 // No Done event — the stream only ends via cancellation.
             ],
         );
-        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]).await;
         let session_id = "test-cancel-then-prompt".to_string();
 
         let runner_clone = Arc::clone(&runner);
@@ -1891,7 +1778,7 @@ tools = "maybe"
                 message: "network blip".to_string(),
             })],
         );
-        let (runner, input_tx, input_rx, _event_rx) = build_mock_runner(provider, vec![]);
+        let (runner, input_tx, input_rx, _event_rx) = build_mock_runner(provider, vec![]).await;
         let session_id = "test-faulted".to_string();
 
         let runner_clone = Arc::clone(&runner);
@@ -1921,7 +1808,7 @@ tools = "maybe"
     #[tokio::test]
     async fn unknown_tool_id_dropped() {
         let (runner, input_tx, input_rx, _event_rx) =
-            build_mock_runner(MockProvider::new("mock", vec![]), vec![]);
+            build_mock_runner(MockProvider::new("mock", vec![]), vec![]).await;
         let session_id = "test-unknown".to_string();
 
         let runner_clone = Arc::clone(&runner);
@@ -1947,7 +1834,7 @@ tools = "maybe"
     /// Max-turns overflow → Faulted.
     #[tokio::test]
     async fn max_turns_overflow() {
-        let store = Arc::new(MockStore::new());
+        let store = Arc::new(History::connect(":memory:").await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.add(Arc::new(LoopingProvider {
             call_number: AtomicUsize::new(0),
@@ -2143,7 +2030,8 @@ tools = "maybe"
                 workspace.path().to_path_buf(),
                 ExecutionPolicy::default(),
             ),
-        );
+        )
+        .await;
         let loop_runner = Arc::clone(&runner);
         let loop_handle =
             tokio::spawn(async move { loop_runner.run_loop("session-grant", input_rx).await });
@@ -2198,7 +2086,7 @@ tools = "maybe"
     /// through even though no single prompt came close to the limit.
     #[tokio::test]
     async fn multi_prompt_budget_is_per_operation_not_session_lifetime() {
-        let store = Arc::new(MockStore::new());
+        let store = Arc::new(History::connect(":memory:").await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         // max_turns = 2; five prompts each take exactly one LLM round-trip.
         // Session-lifetime accounting would exhaust the budget on the third
@@ -2275,7 +2163,7 @@ tools = "maybe"
         // the first prompt; every call after that answers plainly, so the
         // second (recovery) prompt only succeeds if the loop actually gave
         // it a fresh budget rather than treating it as already exhausted.
-        let store = Arc::new(MockStore::new());
+        let store = Arc::new(History::connect(":memory:").await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.add(Arc::new(FaultThenRecoverProvider {
             call_number: AtomicUsize::new(0),
@@ -2356,7 +2244,7 @@ tools = "maybe"
     /// inside the same operation just because turns keep accumulating.
     #[tokio::test]
     async fn single_operation_exceeding_max_turns_still_faults() {
-        let store = Arc::new(MockStore::new());
+        let store = Arc::new(History::connect(":memory:").await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.add(Arc::new(LoopingProvider {
             call_number: AtomicUsize::new(0),
@@ -2445,7 +2333,7 @@ tools = "maybe"
                 delay: Duration::from_millis(100),
             }),
         ];
-        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, tools);
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, tools).await;
         let loop_runner = Arc::clone(&runner);
         let loop_handle =
             tokio::spawn(async move { loop_runner.run_loop("concurrent", input_rx).await });
@@ -2505,7 +2393,7 @@ tools = "maybe"
             name: "slow",
             delay: Duration::from_secs(10),
         })];
-        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, tools);
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, tools).await;
         let loop_runner = Arc::clone(&runner);
         let loop_handle =
             tokio::spawn(async move { loop_runner.run_loop("tool-cancel", input_rx).await });
@@ -2576,7 +2464,8 @@ tools = "maybe"
             Arc::new(provider),
             vec![Arc::new(pluto_engine::tools::bash::BashTool)],
             ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
-        );
+        )
+        .await;
         let loop_runner = Arc::clone(&runner);
         let loop_handle =
             tokio::spawn(async move { loop_runner.run_loop("bash-tree-cancel", input_rx).await });
@@ -2682,7 +2571,7 @@ tools = "maybe"
 
     #[tokio::test]
     async fn disallowed_tool_faults_without_execution() {
-        let store = Arc::new(MockStore::new());
+        let store = Arc::new(History::connect(":memory:").await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.add(Arc::new(MockProvider::new(
             "mock",
@@ -2745,10 +2634,16 @@ tools = "maybe"
 
     #[tokio::test]
     async fn startup_reconciles_stale_active_state() {
-        let store = Arc::new(MockStore::new());
-        *store.state.lock().unwrap() = AgentState::AwaitingLlm {
-            phase: LlmPhase::Streaming,
-        };
+        let store = Arc::new(History::connect(":memory:").await.unwrap());
+        store
+            .update_state(
+                "recovery",
+                AgentState::AwaitingLlm {
+                    phase: LlmPhase::Streaming,
+                },
+            )
+            .await
+            .unwrap();
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.add(Arc::new(MockProvider::new("mock", vec![])));
         let (event_tx, mut event_rx) = mpsc::channel(16);
@@ -2787,7 +2682,7 @@ tools = "maybe"
                 .iter()
                 .any(|message| message.content.contains("process ended"))
         );
-        assert_eq!(store.updates.load(Ordering::Relaxed), 1);
+        assert_eq!(store.get_state("recovery").await.unwrap(), AgentState::Idle);
         loop_handle.abort();
     }
 
@@ -2809,14 +2704,15 @@ tools = "maybe"
         #[tokio::test]
         async fn a_prompt_submitted_without_a_live_loop_is_recorded_once() {
             let provider = MockProvider::new("mock", vec![]);
-            let (runner, input_tx, _input_rx, _event_rx) = build_mock_runner(provider, vec![]);
+            let (runner, input_tx, _input_rx, _event_rx) =
+                build_mock_runner(provider, vec![]).await;
 
             runner.prompt("hi".to_string()).await.unwrap();
             runner.record_prompt("loopless", "hi").await.unwrap();
 
             let history = runner.history("loopless").await.unwrap();
             assert_eq!(history.len(), 1, "history: {history:?}");
-            assert!(matches!(history[0].role, pluto_engine::store::Role::User));
+            assert!(matches!(history[0].role, Role::User));
             assert_eq!(history[0].content, "hi");
             assert!(history[0].tool_calls.is_empty());
             assert!(history[0].tool_call_id.is_none());
@@ -2830,7 +2726,8 @@ tools = "maybe"
         #[tokio::test]
         async fn successive_records_append_in_order() {
             let provider = MockProvider::new("mock", vec![]);
-            let (runner, _input_tx, _input_rx, _event_rx) = build_mock_runner(provider, vec![]);
+            let (runner, _input_tx, _input_rx, _event_rx) =
+                build_mock_runner(provider, vec![]).await;
 
             runner.record_prompt("ordered", "first").await.unwrap();
             runner.record_prompt("ordered", "second").await.unwrap();
@@ -2903,7 +2800,8 @@ tools = "maybe"
         #[tokio::test]
         async fn switching_between_turns_applies_immediately() {
             let provider = MockProvider::new("mock", vec![]);
-            let (runner, _input_tx, _input_rx, _event_rx) = build_mock_runner(provider, vec![]);
+            let (runner, _input_tx, _input_rx, _event_rx) =
+                build_mock_runner(provider, vec![]).await;
             let runner = Arc::new(
                 Arc::try_unwrap(runner)
                     .unwrap_or_else(|_| panic!("sole owner"))
@@ -2921,7 +2819,8 @@ tools = "maybe"
         #[tokio::test]
         async fn switching_to_an_unknown_agent_leaves_the_active_one_alone() {
             let provider = MockProvider::new("mock", vec![]);
-            let (runner, _input_tx, _input_rx, _event_rx) = build_mock_runner(provider, vec![]);
+            let (runner, _input_tx, _input_rx, _event_rx) =
+                build_mock_runner(provider, vec![]).await;
             let runner = Arc::new(
                 Arc::try_unwrap(runner)
                     .unwrap_or_else(|_| panic!("sole owner"))
@@ -2939,7 +2838,8 @@ tools = "maybe"
         #[tokio::test]
         async fn switching_without_a_resolver_is_an_error_not_a_no_op() {
             let provider = MockProvider::new("mock", vec![]);
-            let (runner, _input_tx, _input_rx, _event_rx) = build_mock_runner(provider, vec![]);
+            let (runner, _input_tx, _input_rx, _event_rx) =
+                build_mock_runner(provider, vec![]).await;
 
             let error = runner.set_agent("reader").await.unwrap_err();
 
@@ -2957,7 +2857,8 @@ tools = "maybe"
                 // is requested, which is the whole point of these two tests.
                 vec![StreamEvent::TextChunk("thinking".to_string())],
             );
-            let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+            let (runner, input_tx, input_rx, mut event_rx) =
+                build_mock_runner(provider, vec![]).await;
             let runner = Arc::new(
                 Arc::try_unwrap(runner)
                     .unwrap_or_else(|_| panic!("sole owner"))
@@ -3017,7 +2918,8 @@ tools = "maybe"
                 // is requested, which is the whole point of these two tests.
                 vec![StreamEvent::TextChunk("thinking".to_string())],
             );
-            let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, vec![]);
+            let (runner, input_tx, input_rx, mut event_rx) =
+                build_mock_runner(provider, vec![]).await;
             let runner = Arc::new(
                 Arc::try_unwrap(runner)
                     .unwrap_or_else(|_| panic!("sole owner"))
@@ -3068,7 +2970,8 @@ tools = "maybe"
                     delay: Duration::from_millis(1),
                 })],
                 ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
-            );
+            )
+            .await;
             let runner = Arc::new(
                 Arc::try_unwrap(runner)
                     .unwrap_or_else(|_| panic!("sole owner"))

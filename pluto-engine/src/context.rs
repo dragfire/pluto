@@ -7,7 +7,7 @@
 
 use std::{collections::HashMap, path::Path};
 
-use crate::store::{Message, Role};
+use crate::history::{Message, Role};
 
 /// Loads, trims, and frames a session history into a provider-ready prompt.
 #[derive(Debug)]

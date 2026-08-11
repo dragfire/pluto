@@ -133,7 +133,7 @@ impl UiState {
     /// transition — not a reducer path, and never called once the loop runs.
     pub fn restore_transcript(
         &mut self,
-        entries: &[pluto_engine::store::HistoryEntry],
+        entries: &[pluto_engine::history::HistoryEntry],
         blocks_shown: usize,
     ) {
         self.model.restore_entries(entries, blocks_shown);

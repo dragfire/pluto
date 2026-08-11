@@ -17,10 +17,11 @@ use super::spec::{Agent, ToolFilter};
 use super::{AgentError, Result};
 use crate::config::ReasoningEffort;
 use crate::context::ContextAssembler;
+use crate::history::{History, InterruptionCause, Message, Role};
 use crate::providers::{
     LlmProviderRegistry, LlmRequestOptions, StopReason, StreamEvent, ToolCall, ToolCallId,
 };
-use crate::store::{HistoryStore, InterruptionCause, Message, Role};
+use crate::store::HistoryStore as _;
 use crate::tools::{
     ApprovalPolicy, ExecutionContext, ExecutionPolicy, GrantResolution, ToolRegistry,
 };
@@ -94,8 +95,8 @@ struct Active {
 }
 
 #[allow(dead_code)]
-pub struct AgentRunner<H: HistoryStore> {
-    history_store: Arc<H>,
+pub struct AgentRunner {
+    history_store: Arc<History>,
     llm_providers: LlmProviderRegistry,
     tools: ToolRegistry,
     execution_context: ExecutionContext,
@@ -128,9 +129,9 @@ pub struct AgentRunner<H: HistoryStore> {
     trim_reported: AtomicUsize,
 }
 
-impl<H: HistoryStore> AgentRunner<H> {
+impl AgentRunner {
     pub fn new(
-        history_store: Arc<H>,
+        history_store: Arc<History>,
         llm_providers: LlmProviderRegistry,
         tools: ToolRegistry,
         execution_context: ExecutionContext,
@@ -512,10 +513,7 @@ impl<H: HistoryStore> AgentRunner<H> {
         self: Arc<Self>,
         session_id: &str,
         mut input_rx: mpsc::Receiver<AgentInput>,
-    ) -> Result<()>
-    where
-        H: 'static,
-    {
+    ) -> Result<()> {
         tracing::info!(
             "--- BOOTING THE AGENT ACTOR LOOP ({}) ---",
             self.spec().name()
@@ -1122,10 +1120,7 @@ impl<H: HistoryStore> AgentRunner<H> {
         session_id: &str,
         input_tx: mpsc::Sender<AgentInput>,
         cancel_token: tokio_util::sync::CancellationToken,
-    ) -> tokio::task::JoinHandle<Result<()>>
-    where
-        H: 'static,
-    {
+    ) -> tokio::task::JoinHandle<Result<()>> {
         let this = Arc::clone(self);
         let session_id = session_id.to_string();
         tokio::spawn(async move {
@@ -1190,7 +1185,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                         biased;
                         _ = cancel_token.cancelled() => {
                             save_assistant_turn(
-                                &*this.history_store,
+                                this.history_store.as_ref(),
                                 &session_id,
                                 assistant_text,
                                 reasoning_text,
@@ -1204,7 +1199,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                             let Some(event) = event else {
                                 if let Err(error) = this.validate_model_tool_calls(&calls) {
                                     save_assistant_turn(
-                                        &*this.history_store,
+                                        this.history_store.as_ref(),
                                         &session_id,
                                         assistant_text,
                                         reasoning_text,
@@ -1216,7 +1211,14 @@ impl<H: HistoryStore> AgentRunner<H> {
                                 // Computed before the move: `assistant_text`
                                 // is consumed by the save below.
                                 let produced_text = !assistant_text.is_empty();
-                                save_assistant_turn(&*this.history_store, &session_id, assistant_text, reasoning_text, calls.clone()).await?;
+                                save_assistant_turn(
+                                    this.history_store.as_ref(),
+                                    &session_id,
+                                    assistant_text,
+                                    reasoning_text,
+                                    calls.clone(),
+                                )
+                                .await?;
                                 input_tx.send(AgentInput::LlmCompleted {
                                     calls,
                                     // The stream closed without ever saying
@@ -1231,7 +1233,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                                 Ok(event) => event,
                                 Err(error) => {
                                     save_assistant_turn(
-                                        &*this.history_store,
+                                        this.history_store.as_ref(),
                                         &session_id,
                                         assistant_text,
                                         reasoning_text,
@@ -1268,7 +1270,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                                     }
                                     if let Err(error) = this.validate_model_tool_calls(&calls) {
                                         save_assistant_turn(
-                                            &*this.history_store,
+                                            this.history_store.as_ref(),
                                             &session_id,
                                             assistant_text,
                                             reasoning_text,
@@ -1278,7 +1280,14 @@ impl<H: HistoryStore> AgentRunner<H> {
                                         return Err(error);
                                     }
                                     let produced_text = !assistant_text.is_empty();
-                                    save_assistant_turn(&*this.history_store, &session_id, assistant_text, reasoning_text, calls.clone()).await?;
+                                    save_assistant_turn(
+                                        this.history_store.as_ref(),
+                                        &session_id,
+                                        assistant_text,
+                                        reasoning_text,
+                                        calls.clone(),
+                                    )
+                                    .await?;
                                     input_tx.send(AgentInput::LlmCompleted {
                                         calls,
                                         stop_reason: Some(stop_reason),
@@ -1289,7 +1298,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                                 }
                                 StreamEvent::Error(error) => {
                                     save_assistant_turn(
-                                        &*this.history_store,
+                                        this.history_store.as_ref(),
                                         &session_id,
                                         assistant_text,
                                         reasoning_text,
@@ -1334,10 +1343,7 @@ impl<H: HistoryStore> AgentRunner<H> {
         call: ToolCall,
         grant: crate::tools::ExecutionGrant,
         input_tx: mpsc::Sender<AgentInput>,
-    ) -> tokio::task::JoinHandle<Result<()>>
-    where
-        H: 'static,
-    {
+    ) -> tokio::task::JoinHandle<Result<()>> {
         let this = Arc::clone(self);
         let session_id = session_id.to_string();
         tokio::spawn(async move {
@@ -1423,8 +1429,8 @@ fn calls_per_turn(calls: usize, turns: usize) -> f64 {
     calls as f64 / turns as f64
 }
 
-async fn save_assistant_turn<H: HistoryStore + ?Sized>(
-    history_store: &H,
+async fn save_assistant_turn(
+    history_store: &History,
     session_id: &str,
     content: String,
     reasoning: String,

@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::{ModelConfig, OpenRouterConfig, ProvidersConfig, ReasoningEffort};
+use crate::history::Message;
 use crate::registry::{Named, Registry};
-use crate::store::Message;
 use std::collections::BTreeMap;
 
 /// Stable failure categories at the provider boundary.

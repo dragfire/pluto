@@ -11,7 +11,7 @@ use crate::ui::toolview::is_truncated;
 use crate::ui::command::test_registry;
 use pluto_engine::agent::{ApprovalCall, ApprovalDecision, ToolStatus};
 use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
-use pluto_engine::store::{HistoryEntry, Message as StoredMessage, Role};
+use pluto_engine::history::{HistoryEntry, Message as StoredMessage, Role};
 
 use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, UiEffect};
@@ -989,10 +989,10 @@ impl Screen {
                 }
                 HistoryEntry::TurnInterrupted { cause } => {
                     blocks.push(LiveContent::Notice(match cause {
-                        pluto_engine::store::InterruptionCause::UserCancellation => {
+                        pluto_engine::history::InterruptionCause::UserCancellation => {
                             "Interrupted by user".to_string()
                         }
-                        pluto_engine::store::InterruptionCause::ProcessEnded => {
+                        pluto_engine::history::InterruptionCause::ProcessEnded => {
                             "Interrupted because Pluto exited".to_string()
                         }
                     }));
@@ -1989,7 +1989,7 @@ mod tests {
     };
     use crate::ui::command::test_registry;
     use pluto_engine::agent::{AgentEvent, ToolStatus};
-    use pluto_engine::store::{Message as StoredMessage, Role};
+    use pluto_engine::history::{Message as StoredMessage, Role};
 
     #[test]
     fn reasoning_headline_waits_for_a_chunk_split_sentence_boundary() {
@@ -2404,8 +2404,8 @@ mod tests {
     /// live only on the assistant message that issued the call.
     #[test]
     fn restoring_rebuilds_tool_calls_from_their_dispatch() {
+        use pluto_engine::history::{Message as StoredMessage, Role};
         use pluto_engine::providers::{ToolCall, ToolCallId};
-        use pluto_engine::store::{Message as StoredMessage, Role};
 
         let stored = vec![
             StoredMessage {
@@ -2466,8 +2466,8 @@ mod tests {
 
     #[test]
     fn restoring_shows_cancelled_tools_and_the_interruption_cause() {
+        use pluto_engine::history::{HistoryEntry, InterruptionCause, Message, Role};
         use pluto_engine::providers::{ToolCall, ToolCallId};
-        use pluto_engine::store::{HistoryEntry, InterruptionCause, Message, Role};
 
         let entries = vec![
             HistoryEntry::Message(Message {
@@ -2506,7 +2506,7 @@ mod tests {
     /// but the terminal must not be buried before the prompt appears.
     #[test]
     fn restoring_keeps_only_the_newest_blocks() {
-        use pluto_engine::store::{Message as StoredMessage, Role};
+        use pluto_engine::history::{Message as StoredMessage, Role};
         let stored: Vec<StoredMessage> = (0..30)
             .map(|index| StoredMessage {
                 role: Role::User,

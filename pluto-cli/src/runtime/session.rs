@@ -5,8 +5,8 @@ use anyhow::{Context, Result};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use pluto_engine::agent::{Agent, AgentEvent, AgentInput, AgentRunner};
+use pluto_engine::history::History;
 use pluto_engine::providers::LlmProviderRegistry;
-use pluto_engine::store::SqliteStore;
 use pluto_engine::tools::{ExecutionContext, ToolRegistry};
 
 /// Bound on graceful shutdown: how long a registered background task gets to
@@ -73,7 +73,7 @@ impl ShutdownReport {
 /// exited and dropped everything at once. `own_task` makes that ownership
 /// explicit, and `shutdown` gives it a defined, observable end.
 pub struct RuntimeSession {
-    pub runner: Arc<AgentRunner<SqliteStore>>,
+    pub runner: Arc<AgentRunner>,
     pub event_rx: Option<mpsc::Receiver<AgentEvent>>,
     pub input_rx: Option<mpsc::Receiver<AgentInput>>,
     cancel_tx: watch::Sender<bool>,
@@ -81,7 +81,7 @@ pub struct RuntimeSession {
 }
 
 pub fn assemble(
-    store: Arc<SqliteStore>,
+    store: Arc<History>,
     providers: LlmProviderRegistry,
     tools: ToolRegistry,
     execution_context: ExecutionContext,

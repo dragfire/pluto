@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use pluto_engine::agent::AgentRunner;
-use pluto_engine::store::HistoryStore;
 use pluto_engine::tools::ApprovalPolicy;
 
 use super::renderer::ActiveRenderer;
@@ -20,24 +19,24 @@ use pluto_tui::theme::ThemeCatalog;
 ///
 /// The executor talks to the engine only through the `AgentRunner` — never to
 /// a store directly. Prompt submission *and* prompt persistence live behind
-/// it; a concrete `SqliteStore` is a bootstrap/session concern and never
+/// it; the concrete history service is a bootstrap/session concern and never
 /// crosses into the UI layer.
-pub(super) struct ExecuteContext<'a, H: HistoryStore + Send + Sync + 'static> {
-    runner: &'a Arc<AgentRunner<H>>,
+pub(super) struct ExecuteContext<'a> {
+    runner: &'a Arc<AgentRunner>,
     session_id: &'a str,
     renderer: &'a mut ActiveRenderer,
     active_theme: &'a mut ThemeSelection,
     catalog: &'a ThemeCatalog,
     /// CLI-local machine state (MRU lists), written on the same effect that
-    /// persists preferences. Not a `HistoryStore`: `ui/` still names no store,
+    /// persists preferences. Not a persistence backend: `ui/` still names no store,
     /// and conversation persistence still goes through the runner alone.
     cli_state: &'a mut CliState,
     workspace: &'a Path,
 }
 
-impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
+impl<'a> ExecuteContext<'a> {
     pub(super) fn new(
-        runner: &'a Arc<AgentRunner<H>>,
+        runner: &'a Arc<AgentRunner>,
         session_id: &'a str,
         renderer: &'a mut ActiveRenderer,
         active_theme: &'a mut ThemeSelection,
