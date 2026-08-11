@@ -11,10 +11,8 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 │ pluto-cli (binary)                                                     │
 │                                                                         │
 │  runtime/bootstrap.rs   — parses args, loads ~/.pluto/config.toml,     │
-│                            builds ExecutionPolicy + ExecutionContext,  │
-│                            builds LlmProviderRegistry, opens SqliteStore│
-│  runtime/session.rs     — wires store+providers+tools+context into     │
-│                            an AgentRunner (assemble())                 │
+│                            chooses host paths and runtime options      │
+│  runtime/session.rs     — owns process tasks and shutdown policy      │
 │  runtime/event_loop.rs  — interactive frontend: crossterm input,       │
 │                            drives ui::UiState, forwards AgentEvent     │
 │  runtime/headless.rs    — non-interactive `pluto run`: same engine,    │
@@ -34,7 +32,7 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 │ pluto-engine (library)                                                 │
 │                                                                         │
 │  agent/                                                                │
-│    AgentRunner<H: HistoryStore>::run_loop()  — single-task actor,      │
+│    AgentRunner::run_loop()                   — single-task actor,      │
 │      owns the FSM, consumes AgentInput, spawns background tasks        │
 │    transition()                              — pure (AgentState, Input)│
 │                                                  -> AgentState function │
@@ -54,7 +52,9 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 │    search.rs   — SearchFilesTool                                      │
 │    diff.rs     — diff rendering helper for edit_file output            │
 │                                                                         │
-│  store/         — HistoryStore trait; SqliteStore (sqlx + SQLite)      │
+│  runtime.rs      — builds providers, tools, policy, and runner wiring  │
+│  history.rs      — public session/history operations                  │
+│  store/          — private trait and SQLite implementation            │
 │                    persists messages and AgentState                    │
 │                                                                         │
 │  config.rs      — EngineConfig (~/.pluto/config.toml): providers,      │
@@ -70,7 +70,7 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 
 Verified against: `pluto-cli/src/runtime/bootstrap.rs`, `session.rs`,
 `event_loop.rs`, `headless.rs`; `pluto-engine/src/agent/`; `providers/mod.rs`;
-`tools/mod.rs`, `tools/context.rs`, `tools/bash.rs`; `store/mod.rs`;
+`tools/mod.rs`, `tools/context.rs`, `tools/bash.rs`; `runtime.rs`, `history.rs`;
 `config.rs`; `pluto-cli/Cargo.toml` (crossterm 0.29 dependency, no rustyline).
 
 A `repomap` crate exists at the workspace root (`repomap/src/lib.rs`, `RepoMap::scan_workspace()` / `assemble()`) but nothing in `pluto-engine` or `pluto-cli` calls it (`grep -rn repomap pluto-engine/src pluto-cli/src` finds no references). It is not part of the running system — dead code, not a wired-in component. The old document's claim that it feeds the system prompt was false.
@@ -142,7 +142,7 @@ the durable history is provider-valid and no cancelled work remains alive.
 
 There is no generic confirmation state for every tool and no separate `Thinking`/`Finished` state. Approval is deliberately narrower: only a tool declaring `ExecutionRequirement::HostApproval` enters `AwaitingApproval`.
 
-Pure transition logic lives in the standalone `transition(state, input) -> state` function (`agent/fsm.rs`), performing no I/O. `AgentRunner::run_loop` (`agent/runner.rs`) drives it: it receives `AgentInput` on an mpsc channel, calls `transition`, persists the new state to `HistoryStore` only when the state's *variant* changes (not on `phase` changes within `AwaitingLlm`), and reacts to the previous/next state pair to spawn background tasks or emit `AgentEvent`s.
+Pure transition logic lives in the standalone `transition(state, input) -> state` function (`agent/fsm.rs`), performing no I/O. `AgentRunner::run_loop` (`agent/runner.rs`) drives it: it receives `AgentInput` on an mpsc channel, calls `transition`, persists the new state through the private history boundary only when the state's *variant* changes (not on `phase` changes within `AwaitingLlm`), and reacts to the previous/next state pair to spawn background tasks or emit `AgentEvent`s.
 
 ## Tool dispatch: concurrent `tokio::spawn`, not `futures::join_all`
 
@@ -207,7 +207,7 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## Data flow: headless (`pluto run`)
 
-`pluto-cli/src/runtime/headless.rs` builds the same `AgentRunner` via `runtime::session::assemble` (same `ExecutionContext`, `ToolRegistry`, and FSM) but replaces the terminal frontend with a JSONL event sink and reads the prompt from a file. It uses the configured external runner for sandboxed calls. Because it has no authenticated human interaction channel, it records and denies `ApprovalRequested` rather than silently authorizing host execution.
+`pluto-cli/src/runtime/headless.rs` obtains the same engine runtime through `runtime::build_headless` but replaces the terminal frontend with a JSONL event sink and reads the prompt from a file. Provider, tool, execution-policy, and runner construction remain inside `pluto-engine`. Because headless mode has no authenticated human interaction channel, it records and denies `ApprovalRequested` rather than silently authorizing host execution.
 
 ## History trimming and the read ledger
 
@@ -215,7 +215,9 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## Persistence
 
-`pluto-engine/src/store/` defines the `HistoryStore` trait and `SqliteStore`, a `sqlx`-backed SQLite implementation. Schema v4 stores `HistoryEntry::Message`, `ToolCancelled`, and `TurnInterrupted` with a typed `InterruptionCause`. Cancellation finalization is one transaction: it inserts results only for unresolved calls, appends one interruption, and writes `Idle`. Provider assembly converts cancelled calls to matching tool messages and the interruption to a system annotation, preserving tool-call/result ordering.
+`pluto-engine/src/history.rs` is the public session boundary. The CLI chooses the history path and owns its lifetime, but it cannot name the backend, inspect raw agent state, or perform interruption finalization. `History::resume` resolves the requested session, reconciles stale active work, and returns its typed transcript as one operation. The private `store/` module contains the `sqlx`-backed SQLite implementation. Schema v4 stores `HistoryEntry::Message`, `ToolCancelled`, and `TurnInterrupted` with a typed `InterruptionCause`. Cancellation finalization is one transaction: it inserts results only for unresolved calls, appends one interruption, and writes `Idle`.
+
+`pluto-engine/src/runtime.rs` owns live runtime construction. The CLI supplies host-owned choices—workspace, history lifetime, active agent/model, optional context override, and approval mode—as `RuntimeOptions`. The engine constructs provider and tool registries, derives credential exclusions and execution policy, sizes the history budget, builds the switch resolver, and wires channels. `RuntimeParts` returns only the capabilities the host needs for process/task lifecycle. Headless construction follows the same boundary through `HeadlessOptions`; it does not assemble providers, tools, policies, or an `AgentRunner` in the CLI.
 
 On boot, persisted `AwaitingLlm`, `AwaitingApproval`, or `ExecutingTools` state is stale because no task survives the old process. Startup reconciles it idempotently with `ProcessEnded` before transcript restoration, restores partial reasoning/content and cancelled tools, and starts the actor in editable `Idle`. It never implicitly restarts provider or tool work. Graceful shutdown uses the same reconciliation path.
 

@@ -7,14 +7,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
-use pluto_engine::agent::{Agent, AgentEvent, AgentSpec, ApprovalDecision, ToolFilter, ToolStatus};
+use pluto_engine::agent::{AgentEvent, ApprovalDecision, ToolStatus};
 use pluto_engine::config::{EngineConfig, OpenAiRuntimeConfig};
 use pluto_engine::history::History;
-use pluto_engine::providers::{LlmProviderRegistry, openai_compatible};
-use pluto_engine::registry::Registry;
-use pluto_engine::tools::{
-    ApprovalPolicy, ApprovalReason, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig,
-};
+use pluto_engine::runtime::HeadlessOptions;
+use pluto_engine::tools::{ApprovalPolicy, ApprovalReason};
 
 use super::session;
 use crate::paths::{config_path, migrate_workspace_config};
@@ -181,69 +178,37 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     }
 
     let db_path = state_dir.join("pluto.db");
-    let store = Arc::new(History::connect(db_path.to_string_lossy()).await?);
-    let mut providers: LlmProviderRegistry = Registry::new();
-    providers.register(
-        runtime.provider_id.clone(),
-        // Shares the same normalization + construction the built-in
-        // `ProviderKind`s use. `--base-url` and the `base_url` config key
-        // mean an API root everywhere else, and taking the raw value here
-        // made the identical setting work in the TUI and 404 under `pluto
-        // run` — normalizing through a different call site was how that
-        // drifted the first time.
-        Arc::new(openai_compatible(
-            reqwest::Client::new(),
-            &runtime.base_url,
-            runtime.model.clone(),
-            api_key,
-            "openai-compatible",
-        )),
-    );
-    let tools = pluto_engine::tools::build_registry();
-    let mut policy = ExecutionPolicy::new(
-        Duration::from_secs(runtime.command_timeout_secs),
-        runtime.max_output_bytes,
-        vec![runtime.api_key_env.clone()],
-    )?
-    .with_max_file_bytes(runtime.max_file_bytes)?
-    .with_approval(if args.yolo {
+    let store = Arc::new(History::connect(&db_path).await?);
+    let approval = if args.yolo {
         ApprovalPolicy::AutoApprove
     } else {
         config.tools.approval
-    });
-    if let Some(sandbox_runner) = &runtime.sandbox_runner {
-        policy = policy.with_external_runner(ExternalRunnerConfig::new(
-            &sandbox_runner.executable,
-            sandbox_runner.args.clone(),
-        )?);
-    }
-    let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
-        name: "build".to_string(),
-        provider: runtime.provider_id.clone(),
-        system_prompt: "You are an expert software engineer operating non-interactively. Complete the requested task in the workspace, verify your work, and use tools as needed.".to_string(),
-        tools: ToolFilter::All,
-        max_turns: runtime.max_turns,
-        // Headless resolves no model catalog, so there is no advertised window
-        // to size a budget from; the conservative floor applies.
-        max_history_bytes: None,
-    });
-    let mut runtime_session = session::assemble(
+    };
+    let mut runtime_options = HeadlessOptions::new(
         store,
-        providers,
-        tools,
-        ExecutionContext::with_policy(workspace, policy),
-        spec.clone(),
-        // Headless never switches agents or models mid-run; the resolver just
-        // answers with the single spec this client was launched with, keeping
-        // the call compiling.
-        {
-            let spec = spec;
-            Arc::new(move |_selection: &pluto_engine::agent::AgentSelection| {
-                Ok(Arc::clone(&spec) as Arc<dyn Agent>)
-            }) as pluto_engine::agent::SpecResolver
-        },
-    );
-    let runner = Arc::clone(&runtime_session.runner);
+        workspace,
+        runtime.provider_id.clone(),
+        runtime.model.clone(),
+        runtime.base_url.clone(),
+        api_key,
+        runtime.api_key_env.clone(),
+    )
+    .with_limits(
+        runtime.max_turns,
+        Duration::from_secs(runtime.command_timeout_secs),
+        runtime.max_output_bytes,
+        runtime.max_file_bytes,
+    )
+    .with_approval(approval);
+    if let Some(sandbox_runner) = &runtime.sandbox_runner {
+        runtime_options = runtime_options.with_sandbox_runner(
+            sandbox_runner.executable.clone(),
+            sandbox_runner.args.clone(),
+        )?;
+    }
+    let mut runtime_session =
+        session::RuntimeSession::new(pluto_engine::runtime::build_headless(runtime_options)?);
+    let runner = Arc::clone(runtime_session.runner());
     let mut event_rx = runtime_session.take_event_rx()?;
     let input_rx = runtime_session.take_input_rx()?;
     let session_id = uuid::Uuid::new_v4().to_string();

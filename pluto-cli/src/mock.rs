@@ -713,10 +713,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::mpsc;
-    use pluto_engine::agent::{Agent, AgentEvent, AgentInput, AgentRunner, AgentSpec, ToolFilter};
+    use pluto_engine::agent::{AgentCatalog, AgentEvent, AgentInput, AgentRunner};
+    use pluto_engine::config::EngineConfig;
     use pluto_engine::history::History;
-    use pluto_engine::providers::LlmProviderRegistry;
-    use pluto_engine::tools::{ExecutionContext, ToolRegistry};
+    use pluto_engine::runtime::{self, RuntimeOptions};
     use pluto_tui::markdown;
     use pluto_tui::render::Span;
     use pluto_tui::theme::Theme;
@@ -735,46 +735,37 @@ mod tests {
 
     async fn mock_runner() -> (
         Arc<AgentRunner>,
-        mpsc::Sender<AgentInput>,
         mpsc::Receiver<AgentInput>,
         mpsc::Receiver<AgentEvent>,
     ) {
-        let store = Arc::new(History::connect(":memory:").await.unwrap());
-        let (event_tx, event_rx) = mpsc::channel(32);
-        let (input_tx, input_rx) = mpsc::channel(32);
-        let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
-            name: "mock-test".into(),
-            provider: "unused".into(),
-            system_prompt: String::new(),
-            tools: ToolFilter::None,
-            max_turns: 1,
-            max_history_bytes: None,
-        });
-        let runner = Arc::new(AgentRunner::new(
-            store,
-            LlmProviderRegistry::new(),
-            ToolRegistry::new(),
-            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
-            event_tx,
-            input_tx.clone(),
-            spec,
-        ));
-        (runner, input_tx, input_rx, event_rx)
+        let store = Arc::new(History::in_memory().await.unwrap());
+        let catalog = Arc::new(AgentCatalog::builder().with_builtins().build());
+        let parts = runtime::build(
+            &EngineConfig::default(),
+            RuntimeOptions::new(
+                store,
+                std::env::current_dir().unwrap(),
+                catalog,
+                "build",
+                "unused",
+            )
+            .without_providers(),
+        )
+        .await
+        .unwrap();
+        (parts.runner, parts.input_rx, parts.event_rx)
     }
 
     #[tokio::test]
     async fn built_in_mock_cancellation_emits_once_and_advances_script() {
-        let (runner, input_tx, input_rx, mut event_rx) = mock_runner().await;
-        let task = tokio::spawn(mock_engine(runner, input_rx));
-        input_tx
-            .send(AgentInput::Prompt("first".into()))
-            .await
-            .unwrap();
+        let (runner, input_rx, mut event_rx) = mock_runner().await;
+        let task = tokio::spawn(mock_engine(Arc::clone(&runner), input_rx));
+        runner.prompt("first".into()).await.unwrap();
         assert!(matches!(
             event_rx.recv().await,
             Some(AgentEvent::TextChunk(_))
         ));
-        input_tx.send(AgentInput::CancelRequested).await.unwrap();
+        runner.cancel().await.unwrap();
         assert_eq!(event_rx.recv().await, Some(AgentEvent::TurnCancelled));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), event_rx.recv())
@@ -782,10 +773,7 @@ mod tests {
                 .is_err()
         );
 
-        input_tx
-            .send(AgentInput::Prompt("second".into()))
-            .await
-            .unwrap();
+        runner.prompt("second".into()).await.unwrap();
         assert!(matches!(
             event_rx.recv().await,
             Some(AgentEvent::ReasoningChunk(_))
@@ -810,18 +798,20 @@ mod tests {
             ),
         )
         .unwrap();
-        let (runner, input_tx, input_rx, mut event_rx) = mock_runner().await;
+        let (runner, input_rx, mut event_rx) = mock_runner().await;
         let (control_tx, _control_rx) = mpsc::channel(8);
-        let task = tokio::spawn(fixture_engine(runner, fixture, input_rx, control_tx));
-        input_tx
-            .send(AgentInput::Prompt("first".into()))
-            .await
-            .unwrap();
+        let task = tokio::spawn(fixture_engine(
+            Arc::clone(&runner),
+            fixture,
+            input_rx,
+            control_tx,
+        ));
+        runner.prompt("first".into()).await.unwrap();
         assert_eq!(
             event_rx.recv().await,
             Some(AgentEvent::TextChunk("first-start".into()))
         );
-        input_tx.send(AgentInput::CancelRequested).await.unwrap();
+        runner.cancel().await.unwrap();
         assert_eq!(event_rx.recv().await, Some(AgentEvent::TurnCancelled));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), event_rx.recv())
@@ -829,10 +819,7 @@ mod tests {
                 .is_err()
         );
 
-        input_tx
-            .send(AgentInput::Prompt("second".into()))
-            .await
-            .unwrap();
+        runner.prompt("second".into()).await.unwrap();
         assert_eq!(
             event_rx.recv().await,
             Some(AgentEvent::TextChunk("second-start".into()))

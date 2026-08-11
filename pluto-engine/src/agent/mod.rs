@@ -9,7 +9,7 @@
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::history::StoreError;
+use crate::history::HistoryError;
 use crate::providers::ProviderError;
 use crate::tools::ToolError;
 
@@ -56,7 +56,7 @@ pub enum AgentError {
     #[error("provider failed: {0}")]
     Provider(#[source] ProviderError),
     #[error("history persistence failed: {0}")]
-    Persistence(#[source] StoreError),
+    Persistence(#[source] HistoryError),
     #[error("tool failed: {0}")]
     Tool(#[source] ToolError),
     #[error("agent input channel is closed")]
@@ -71,8 +71,8 @@ pub enum AgentError {
 
 pub type Result<T> = std::result::Result<T, AgentError>;
 
-impl From<StoreError> for AgentError {
-    fn from(error: StoreError) -> Self {
+impl From<HistoryError> for AgentError {
+    fn from(error: HistoryError) -> Self {
         Self::Persistence(error)
     }
 }

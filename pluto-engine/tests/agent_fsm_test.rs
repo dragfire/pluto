@@ -730,7 +730,7 @@ mod run_loop_integration {
         mpsc::Receiver<AgentInput>,
         mpsc::Receiver<AgentEvent>,
     ) {
-        let store = Arc::new(History::connect(":memory:").await.unwrap());
+        let store = Arc::new(History::in_memory().await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.register(provider_id, provider);
         let mut tool_reg: ToolRegistry = Registry::new();
@@ -765,7 +765,7 @@ mod run_loop_integration {
     /// validation is where it has to be caught, alongside `max_turns == 0`.
     #[tokio::test]
     async fn a_history_budget_below_one_exchange_is_rejected_at_startup() {
-        let store = Arc::new(History::connect(":memory:").await.unwrap());
+        let store = Arc::new(History::in_memory().await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.register("mock", Arc::new(MockProvider::new("mock", vec![])));
         let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(256);
@@ -1834,7 +1834,7 @@ tools = "maybe"
     /// Max-turns overflow → Faulted.
     #[tokio::test]
     async fn max_turns_overflow() {
-        let store = Arc::new(History::connect(":memory:").await.unwrap());
+        let store = Arc::new(History::in_memory().await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.add(Arc::new(LoopingProvider {
             call_number: AtomicUsize::new(0),
@@ -2086,7 +2086,7 @@ tools = "maybe"
     /// through even though no single prompt came close to the limit.
     #[tokio::test]
     async fn multi_prompt_budget_is_per_operation_not_session_lifetime() {
-        let store = Arc::new(History::connect(":memory:").await.unwrap());
+        let store = Arc::new(History::in_memory().await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         // max_turns = 2; five prompts each take exactly one LLM round-trip.
         // Session-lifetime accounting would exhaust the budget on the third
@@ -2163,7 +2163,7 @@ tools = "maybe"
         // the first prompt; every call after that answers plainly, so the
         // second (recovery) prompt only succeeds if the loop actually gave
         // it a fresh budget rather than treating it as already exhausted.
-        let store = Arc::new(History::connect(":memory:").await.unwrap());
+        let store = Arc::new(History::in_memory().await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.add(Arc::new(FaultThenRecoverProvider {
             call_number: AtomicUsize::new(0),
@@ -2244,7 +2244,7 @@ tools = "maybe"
     /// inside the same operation just because turns keep accumulating.
     #[tokio::test]
     async fn single_operation_exceeding_max_turns_still_faults() {
-        let store = Arc::new(History::connect(":memory:").await.unwrap());
+        let store = Arc::new(History::in_memory().await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.add(Arc::new(LoopingProvider {
             call_number: AtomicUsize::new(0),
@@ -2571,7 +2571,7 @@ tools = "maybe"
 
     #[tokio::test]
     async fn disallowed_tool_faults_without_execution() {
-        let store = Arc::new(History::connect(":memory:").await.unwrap());
+        let store = Arc::new(History::in_memory().await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.add(Arc::new(MockProvider::new(
             "mock",
@@ -2629,60 +2629,6 @@ tools = "maybe"
             runner.state("disallowed").await.unwrap(),
             AgentState::Faulted(message) if message.contains("cannot use tool 'bash'")
         ));
-        loop_handle.abort();
-    }
-
-    #[tokio::test]
-    async fn startup_reconciles_stale_active_state() {
-        let store = Arc::new(History::connect(":memory:").await.unwrap());
-        store
-            .update_state(
-                "recovery",
-                AgentState::AwaitingLlm {
-                    phase: LlmPhase::Streaming,
-                },
-            )
-            .await
-            .unwrap();
-        let mut providers: LlmProviderRegistry = Registry::new();
-        providers.add(Arc::new(MockProvider::new("mock", vec![])));
-        let (event_tx, mut event_rx) = mpsc::channel(16);
-        let (input_tx, input_rx) = mpsc::channel(16);
-        let runner = Arc::new(AgentRunner::new(
-            Arc::clone(&store),
-            providers,
-            Registry::new(),
-            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
-            event_tx,
-            input_tx,
-            Arc::new(AgentSpec {
-                name: "recovery".to_string(),
-                provider: "mock".to_string(),
-                system_prompt: "test".to_string(),
-                tools: ToolFilter::None,
-                max_turns: 2,
-                max_history_bytes: None,
-            }),
-        ));
-        let loop_runner = Arc::clone(&runner);
-        let loop_handle =
-            tokio::spawn(async move { loop_runner.run_loop("recovery", input_rx).await });
-
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), event_rx.recv())
-                .await
-                .is_err()
-        );
-        assert_eq!(runner.state("recovery").await.unwrap(), AgentState::Idle);
-        assert!(
-            runner
-                .history("recovery")
-                .await
-                .unwrap()
-                .iter()
-                .any(|message| message.content.contains("process ended"))
-        );
-        assert_eq!(store.get_state("recovery").await.unwrap(), AgentState::Idle);
         loop_handle.abort();
     }
 

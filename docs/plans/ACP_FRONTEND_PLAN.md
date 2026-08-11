@@ -57,7 +57,7 @@ crate source / `agent-client-protocol-cookbook` and pin an exact version in
 1. Whether the `Agent` trait is `#[async_trait]` or `#[async_trait(?Send)]`. If
    `?Send`, the ACP dispatch loop runs on a `LocalSet` on the main thread and the
    ACP layer must never hold non-`Send` state across a call into the engine —
-   all engine interaction goes through channels and `Arc<AgentRunner<_>>`.
+   all engine interaction goes through channels and `Arc<AgentRunner>`.
 2. The exact `SessionUpdate` / `ToolCallUpdate` variants and `StopReason` values,
    which fix the mapping table in Phase 3.
 
@@ -120,29 +120,31 @@ the point; expect a `pluto-cli` transcript change and an insta golden update.
 
 ## Phase 2 — Extract shared bootstrap into `pluto-engine`
 
-`bootstrap.rs` and `headless.rs` already duplicate the "config → providers →
-tools → policy → agent → session" wiring. A third copy in `pluto-acp` is the
-wrong answer. This is a deliberate, contained refactor — flagged here because it
-touches both existing frontends.
+### Status
 
-- Move `RuntimeSession` + `assemble` from `pluto-cli/src/runtime/session.rs` (40
-  lines, already engine-typed throughout) into `pluto-engine`, e.g.
-  `pluto-engine/src/runtime.rs`. It constructs both mpsc channels and the
-  `Arc<AgentRunner<SqliteStore>>`; nothing about it is CLI-specific.
-- Move `pluto-cli/src/paths.rs` into `pluto-engine` (`~/.pluto/config.toml`,
-  `pluto.db`, `logs/`, and `migrate_workspace_config`). All three frontends must
-  agree on these paths; `directories` moves with it.
-- Add a builder in the same module that takes an `EngineConfig`, a workspace
-  root, and a resolved `Arc<dyn Agent>`, and performs what `bootstrap::run`
-  does today: `SqliteStore::connect`, `providers::build_registry`,
-  `tools::build_registry`, `ExecutionPolicy` from `[tools]`, then `assemble`.
-- Reuse, do not reimplement: `bootstrap::model_switch_resolver` and
-  `resolve_context_limit`/`choose_context_limit` move alongside it. Theming,
-  `--resume` handling, tracing setup, and everything under `ui/` stay in
-  `pluto-cli`.
+Shipped in part: `pluto-engine::runtime` now constructs interactive and headless
+providers, tools, execution policy, agent resolution, runner wiring, and
+channels. `pluto-engine::history::History::resume` owns durable-state
+reconciliation. Process task ownership and application paths deliberately stay
+in each host; they are lifecycle policy, not engine behavior.
+
+`bootstrap.rs` and `headless.rs` previously duplicated the "config → providers
+→ tools → policy → agent → session" wiring. `pluto-engine::runtime` is now the
+shared construction path that a future `pluto-acp` frontend should reuse.
+
+- `pluto-engine::runtime::{build, build_headless}` construct both mpsc channels,
+  providers, tools, execution policy, specs, resolvers, and `Arc<AgentRunner>`.
+  The host retains task spawning and shutdown ownership.
+- Application paths remain in each frontend. The CLI chooses its history path
+  and owns `Arc<History>`; the backend and state transitions stay private to
+  the engine.
+- Reuse, do not reimplement: model-switch resolution and context-limit
+  selection live in `pluto-engine::runtime`. Theming, CLI argument parsing,
+  tracing setup, and everything under `ui/` stay in `pluto-cli`; durable resume
+  reconciliation lives in `History::resume`.
 - Rewrite `bootstrap::run` and `headless::run_inner` on top of the new builder.
-  `headless.rs` must keep its `[runtime]`-only config path and its hardcoded
-  non-interactive system prompt; the `pluto.events/v1` schema is pinned by
+  `headless.rs` keeps its `[runtime]`-only config path while the engine owns its
+  non-interactive agent construction; the `pluto.events/v1` schema is pinned by
   `headless_run_writes_public_events_without_secret_or_reasoning` and **must not
   change**.
 
@@ -175,7 +177,7 @@ Internals:
   signal and return the `StopReason`.
 - **`session/cancel`** — `runner.cancel()`; the turn resolves via
   `TurnCancelled`.
-- **`session/load`** — `SqliteStore::load_history(session_id)`, replayed as
+- **`session/load`** — `History::resume(SessionSelector::Id(session_id))`, replayed as
   `session/update` notifications per spec, then resume. Nearly free: sessions are
   already sqlite-backed and keyed by string id.
 - **Permissions** — a `ToolApprover` impl that calls

@@ -2,6 +2,7 @@ mod sqlite;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 pub(crate) use sqlite::SqliteStore;
+use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::agent::AgentState;
@@ -14,7 +15,13 @@ use crate::providers::ToolCallId;
 /// frontend can decide whether a failed write should stop a session without
 /// matching on database-library error text.
 #[derive(Debug, Error)]
-pub enum StoreError {
+pub enum HistoryError {
+    #[error("history path is not valid UTF-8: {path}", path = .path.display())]
+    InvalidPath { path: PathBuf },
+    #[error("no previous session to resume")]
+    NoSessions,
+    #[error("unknown session {session_id:?}")]
+    UnknownSession { session_id: String },
     #[error("database operation failed: {0}")]
     Database(#[source] sqlx::Error),
     #[error("invalid tool-call history for session {session_id:?}: {source}")]
@@ -39,13 +46,13 @@ pub enum StoreError {
     },
 }
 
-impl From<sqlx::Error> for StoreError {
+impl From<sqlx::Error> for HistoryError {
     fn from(error: sqlx::Error) -> Self {
         Self::Database(error)
     }
 }
 
-pub type Result<T> = std::result::Result<T, StoreError>;
+pub type Result<T> = std::result::Result<T, HistoryError>;
 
 /// Both encodings are renamed together on purpose. `sqlx` was lowercasing while
 /// serde defaulted to the variant names, so rows written through one path could

@@ -501,13 +501,11 @@ impl AgentRunner {
     /// Takes `self: Arc<Self>` so it can clone the `Arc` into each spawned
     /// background task.
     ///
-    /// OPEN ITEM (crash recovery): a bootstrapped `AwaitingLlm` or
-    /// `ExecutingTools` state has no live task behind it — the events that
-    /// would move it forward never arrive, and `Prompt` is dropped in those
-    /// states, so the session wedges. Masked today because the `agent_states`
-    /// table is wiped at startup (Phase 0). Needs a reconcile-on-boot
-    /// decision (e.g. coerce any active persisted state to `Faulted` or
-    /// `Idle`) before the table-wipe is ever relaxed.
+    /// A stale active state has no live task behind it after process restart.
+    /// Reconcile it before receiving input so a prompt cannot be dropped into
+    /// an `Awaiting*` state that will never advance. `History::resume` normally
+    /// does this earlier for transcript restoration; this second idempotent
+    /// guard protects hosts that start a runner directly.
     #[tracing::instrument(skip(self, input_rx), fields(session_id = %session_id))]
     pub async fn run_loop(
         self: Arc<Self>,

@@ -1,8 +1,6 @@
-use std::collections::BTreeMap;
 use std::env;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use dotenvy::dotenv;
@@ -10,16 +8,10 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use pluto_engine::agent::{
-    Agent, AgentCatalog, AgentSelection, AgentSource, AgentSpec, history_budget_bytes,
-    history_budget_tokens,
-};
-use pluto_engine::config::{EngineConfig, ReasoningEffort};
-use pluto_engine::history::{History, InterruptionCause};
-use pluto_engine::providers;
-use pluto_engine::tools::{
-    self, ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig,
-};
+use pluto_engine::agent::{AgentCatalog, AgentSource, history_budget_tokens};
+use pluto_engine::config::EngineConfig;
+use pluto_engine::history::{History, SessionSelector};
+use pluto_engine::runtime::{self, RuntimeOptions};
 
 use super::event_loop::{RunAppArgs, run_app};
 use super::session;
@@ -32,7 +24,6 @@ use crate::state::CliState;
 use crate::theme::{ThemeSelection, selection_from_config, theme_file_arg};
 use crate::ui;
 use crate::ui::agent_picker::AgentChoice;
-use crate::ui::model::DEFAULT_CONTEXT_LIMIT;
 use pluto_tui::theme::{Theme, ThemeCatalog};
 
 pub async fn run() -> Result<()> {
@@ -69,15 +60,9 @@ pub async fn run() -> Result<()> {
     )?;
 
     let db = if mock_mode.is_some() {
-        Arc::new(History::connect(":memory:").await?)
+        Arc::new(History::in_memory().await?)
     } else {
         let db_path = db_path()?;
-        // `History::connect` takes text because the value becomes a
-        // SQLite URL; a non-UTF-8 path has no representation there, so it is
-        // rejected with the path named rather than panicking on `unwrap`.
-        let db_path = db_path
-            .to_str()
-            .with_context(|| format!("database path is not valid UTF-8: {}", db_path.display()))?;
         Arc::new(History::connect(db_path).await?)
     };
 
@@ -85,29 +70,8 @@ pub async fn run() -> Result<()> {
         return print_sessions(&db).await;
     }
 
-    let llm_providers = if mock_mode.is_some() {
-        providers::LlmProviderRegistry::new()
-    } else {
-        providers::build_registry(&config.providers, &config.models).await?
-    };
-    // Asked before the registry is handed to the session, and before the
-    // terminal is taken over, so a slow provider delays a still-quiet startup
-    // rather than stalling a live frame.
     let cli_config = load_cli_config(&config_path);
     let active_model = config.active_model().to_string();
-    let reasoning_effort = default_reasoning_effort(&config, &active_model);
-    let context_limit = resolve_context_limit(
-        &llm_providers,
-        &active_model,
-        cli_config.ui.context_limit,
-        config
-            .models
-            .get(&active_model)
-            .and_then(|entry| entry.max_context_size),
-    )
-    .await;
-
-    let tools = tools::build_registry();
     let agent_file = agent_file_arg(&args)?;
     let catalog = Arc::new(load_agent_catalog(&config, agent_file.as_deref())?);
     let workspace = env::current_dir()?;
@@ -130,71 +94,33 @@ pub async fn run() -> Result<()> {
         agent_file_name.as_deref(),
     )?;
     let agent_choices = agent_choices(&catalog);
-    let spec: Arc<dyn Agent> = Arc::new(sized_agent(
-        catalog.resolve(&active_agent, &active_model)?,
-        context_limit,
-    ));
-    // Built from config rather than taken from `ExecutionPolicy::default()`,
-    // whose 4 KiB output budget is sized for tests and truncated ordinary
-    // source files mid-read, and whose empty exclusion list left the provider
-    // credential readable by every `bash` command.
-    let mut policy = ExecutionPolicy::new(
-        Duration::from_secs(config.tools.command_timeout_secs),
-        config.tools.max_output_bytes,
-        providers::credential_environment(&config.providers, &config.models),
-    )?
-    .with_max_file_bytes(config.tools.max_file_bytes)?
-    .with_approval(if yolo_requested {
-        ApprovalPolicy::AutoApprove
-    } else {
-        config.tools.approval
-    });
-    if let Some(runner) = &config.tools.sandbox_runner {
-        policy = policy.with_external_runner(ExternalRunnerConfig::new(
-            &runner.executable,
-            runner.args.clone(),
-        )?);
-    }
-    let auto_approve = policy.approval() == ApprovalPolicy::AutoApprove;
-    let runtime_session = session::assemble(
+    let mut runtime_options = RuntimeOptions::new(
         Arc::clone(&db),
-        llm_providers,
-        tools,
-        ExecutionContext::with_policy(workspace.clone(), policy),
-        spec,
-        spec_resolver(Arc::clone(&catalog), config.models.clone(), context_limit),
-    );
-    runtime_session
-        .runner
-        .set_reasoning_effort(reasoning_effort);
+        workspace.clone(),
+        Arc::clone(&catalog),
+        active_agent.clone(),
+        active_model.clone(),
+    )
+    .with_context_limit(cli_config.ui.context_limit)
+    .with_auto_approve(yolo_requested);
+    if mock_mode.is_some() {
+        runtime_options = runtime_options.without_providers();
+    }
+    let runtime_parts = runtime::build(&config, runtime_options).await?;
+    let context_limit = runtime_parts.context_tokens;
+    let reasoning_effort = runtime_parts.reasoning_effort;
+    let auto_approve = runtime_parts.auto_approve;
+    let runtime_session = session::RuntimeSession::new(runtime_parts);
 
     // Resolved after the store is open, since both listing and "latest" need it.
     let (session_id, resumed) = match resume_arg(&args)? {
         Some(target) => {
-            let id = resolve_session(db.as_ref(), target).await?;
-            let state = db.get_state(&id).await?;
-            if matches!(
-                state,
-                pluto_engine::agent::AgentState::AwaitingLlm { .. }
-                    | pluto_engine::agent::AgentState::AwaitingApproval { .. }
-                    | pluto_engine::agent::AgentState::ExecutingTools { .. }
-            ) {
-                let unresolved = match &state {
-                    pluto_engine::agent::AgentState::AwaitingApproval { calls, .. } => {
-                        calls.iter().map(|call| call.id.clone()).collect::<Vec<_>>()
-                    }
-                    pluto_engine::agent::AgentState::ExecutingTools { pending } => {
-                        pending.iter().cloned().collect()
-                    }
-                    pluto_engine::agent::AgentState::AwaitingLlm { .. }
-                    | pluto_engine::agent::AgentState::Faulted(_)
-                    | pluto_engine::agent::AgentState::Idle => Vec::new(),
-                };
-                db.finalize_interruption(&id, &unresolved, InterruptionCause::ProcessEnded)
-                    .await?;
-            }
-            let history = db.load_entries(&id).await?;
-            (id, history)
+            let selector = match target {
+                ResumeTarget::Latest => SessionSelector::Latest,
+                ResumeTarget::Id(id) => SessionSelector::Id(id),
+            };
+            let resumed = db.resume(selector).await?;
+            (resumed.id, resumed.entries)
         }
         None => (uuid::Uuid::new_v4().to_string(), Vec::new()),
     };
@@ -228,80 +154,6 @@ pub async fn run() -> Result<()> {
         auto_approve,
     })
     .await
-}
-
-/// Restore the configured effort, preferring the screenshot's conventional
-/// `high` default when the active model advertises it. A model that has no
-/// effort metadata receives no per-request override, leaving the endpoint's
-/// own default in charge.
-fn default_reasoning_effort(config: &EngineConfig, active_model: &str) -> Option<ReasoningEffort> {
-    let model = config.models.get(active_model)?;
-    let thinking = model.capabilities.iter().any(|capability| {
-        matches!(
-            capability,
-            pluto_engine::config::ModelCapability::Thinking
-                | pluto_engine::config::ModelCapability::AlwaysThinking
-        )
-    }) || !model.support_efforts.is_empty();
-    if !thinking {
-        return None;
-    }
-    let supported = if model.support_efforts.is_empty() {
-        ReasoningEffort::ALL.as_slice()
-    } else {
-        model.support_efforts.as_slice()
-    };
-    config
-        .default_reasoning_effort
-        .filter(|effort| supported.contains(effort))
-        .or_else(|| {
-            supported
-                .contains(&ReasoningEffort::High)
-                .then_some(ReasoningEffort::High)
-        })
-        .or_else(|| supported.first().copied())
-}
-
-/// Give a spec a history budget matched to the window it will be talking to,
-/// unless its author already chose one.
-///
-/// An explicit `[[agents]] max_history_bytes` is a decision and is left alone. A
-/// `None` means nobody said, and the engine's floor (sized for a 32k model) is
-/// the wrong guess for anything larger: it made a million-token model run on a
-/// thirty-two-thousand-token prompt and re-read the same file twenty-eight
-/// times.
-fn sized_agent(mut spec: AgentSpec, context_tokens: u32) -> AgentSpec {
-    spec.max_history_bytes
-        .get_or_insert_with(|| history_budget_bytes(context_tokens));
-    spec
-}
-
-/// Build the resolver that re-derives an `Arc<dyn Agent>` from an
-/// [`AgentSelection`], enabling `set_model` and `set_agent` to hot-swap
-/// mid-session.
-///
-/// It closes over the agent catalog and the model catalog — the two pieces a
-/// selection has to be resolved against and that are not reachable from inside
-/// the runner. Every catalog id is already registered in `LlmProviderRegistry`,
-/// so the swapped spec's provider resolves.
-pub(super) fn spec_resolver(
-    catalog: Arc<AgentCatalog>,
-    models: BTreeMap<String, pluto_engine::config::ModelConfig>,
-    fallback_tokens: u32,
-) -> pluto_engine::agent::SpecResolver {
-    // The budget has to be re-derived per target, or a switch down to a small
-    // model keeps the previous model's window and overflows it — the same class
-    // of mismatch this sizing exists to remove. Only the catalog is consulted:
-    // the resolver is synchronous, so the provider round-trip `resolve_context_limit`
-    // can make at startup is not available here, and startup's answer stands in.
-    Arc::new(move |selection: &AgentSelection| {
-        let spec = catalog.resolve(&selection.agent, &selection.model)?;
-        let window = models
-            .get(&selection.model)
-            .and_then(|entry| entry.max_context_size)
-            .unwrap_or(fallback_tokens);
-        Ok(Arc::new(sized_agent(spec, window)))
-    })
 }
 
 /// Load every agent this run can choose between, in precedence order.
@@ -390,55 +242,6 @@ fn initial_agent(
     Ok(chosen)
 }
 
-/// How long to wait for a provider's model catalog. Startup is blocked on this,
-/// so it is a courtesy timeout, not a retry budget: an unreachable endpoint
-/// costs a moment and falls back rather than holding the terminal.
-const CONTEXT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Resolve the context meter's denominator: `[ui] context_limit` if set, then
-/// the active model's catalog `max_context_size`, then whatever the provider
-/// reports, then the default.
-///
-/// Configuration wins over the provider deliberately. The provider knows the
-/// endpoint's limit, but a person who wrote a number into `config.toml` has a
-/// reason — a self-imposed budget, or a gateway that truncates below what it
-/// advertises — and silently overriding it would make the setting look broken.
-/// The catalog entry sits between the two: it is configuration, but it
-/// describes the model rather than this install, so an explicit `[ui]` value
-/// still overrides it.
-async fn resolve_context_limit(
-    providers: &providers::LlmProviderRegistry,
-    active_provider: &str,
-    configured: Option<u32>,
-    catalog: Option<u32>,
-) -> u32 {
-    if let Some(configured) = configured.or(catalog).filter(|limit| *limit > 0) {
-        return configured;
-    }
-    let Some(provider) = providers.get(active_provider) else {
-        return DEFAULT_CONTEXT_LIMIT;
-    };
-    let reported = tokio::time::timeout(CONTEXT_LOOKUP_TIMEOUT, provider.context_length())
-        .await
-        .unwrap_or_else(|_| {
-            tracing::debug!(
-                provider = active_provider,
-                "context length lookup timed out"
-            );
-            None
-        });
-    choose_context_limit(configured, reported)
-}
-
-/// Pick between what was configured, what the provider reported, and the
-/// built-in default, in that order.
-fn choose_context_limit(configured: Option<u32>, reported: Option<u32>) -> u32 {
-    configured
-        .or(reported)
-        .filter(|limit| *limit > 0)
-        .unwrap_or(DEFAULT_CONTEXT_LIMIT)
-}
-
 /// Number of transcript blocks replayed when resuming.
 ///
 /// The model receives the whole history regardless — that is `load_history`'s
@@ -446,24 +249,6 @@ fn choose_context_limit(configured: Option<u32>, reported: Option<u32>) -> u32 {
 /// scrollback before the prompt appears. Visual replay and model context are
 /// deliberately different lengths.
 pub(super) const RESUMED_BLOCKS_SHOWN: usize = 12;
-
-/// Turn a `--resume` target into a concrete session id.
-async fn resolve_session(db: &History, target: ResumeTarget) -> Result<String> {
-    let sessions = db.list_sessions().await?;
-    match target {
-        ResumeTarget::Latest => sessions
-            .first()
-            .map(|session| session.id.clone())
-            .context("no previous session to resume"),
-        ResumeTarget::Id(id) => {
-            anyhow::ensure!(
-                sessions.iter().any(|session| session.id == id),
-                "unknown session '{id}'; run --sessions to list them"
-            );
-            Ok(id)
-        }
-    }
-}
 
 /// Print stored sessions, most recent first, and exit.
 async fn print_sessions(db: &History) -> Result<()> {
@@ -581,21 +366,7 @@ fn init_tracing(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AgentCatalog, CliConfig, CliState, DEFAULT_CONTEXT_LIMIT, EngineConfig, Path,
-        choose_context_limit, initial_agent,
-    };
-
-    /// Configuration outranks the provider: a number someone wrote down is a
-    /// decision, not a guess. Absent both, the meter keeps its default rather
-    /// than dividing by an invented — or zero — window.
-    #[test]
-    fn configured_limit_outranks_the_reported_one() {
-        assert_eq!(choose_context_limit(Some(65_536), Some(1_000_000)), 65_536);
-        assert_eq!(choose_context_limit(None, Some(1_000_000)), 1_000_000);
-        assert_eq!(choose_context_limit(None, None), DEFAULT_CONTEXT_LIMIT);
-        assert_eq!(choose_context_limit(Some(0), None), DEFAULT_CONTEXT_LIMIT);
-    }
+    use super::{AgentCatalog, CliConfig, CliState, EngineConfig, Path, initial_agent};
 
     fn engine_config(active: &str) -> EngineConfig {
         let toml = format!(

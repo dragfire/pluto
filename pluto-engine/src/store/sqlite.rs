@@ -9,8 +9,8 @@ use crate::{
     agent::AgentState,
     providers::ToolCallId,
     store::{
-        HistoryEntry, HistoryStore, InterruptionCause, Message, Result, Role, SessionSummary,
-        StoreError,
+        HistoryEntry, HistoryError, HistoryStore, InterruptionCause, Message, Result, Role,
+        SessionSummary,
     },
 };
 
@@ -230,7 +230,7 @@ impl HistoryStore for SqliteStore {
                     let cause = || match interruption_cause.as_deref() {
                         Some("user_cancellation") => Ok(InterruptionCause::UserCancellation),
                         Some("process_ended") => Ok(InterruptionCause::ProcessEnded),
-                        other => Err(StoreError::InvalidEntry {
+                        other => Err(HistoryError::InvalidEntry {
                             session_id: session_id.to_string(),
                             detail: format!("unknown interruption cause {other:?}"),
                         }),
@@ -239,7 +239,7 @@ impl HistoryStore for SqliteStore {
                         return Ok(HistoryEntry::TurnInterrupted { cause: cause()? });
                     }
                     if entry_kind == "tool_cancelled" {
-                        let id = tool_call_id.ok_or_else(|| StoreError::InvalidEntry {
+                        let id = tool_call_id.ok_or_else(|| HistoryError::InvalidEntry {
                             session_id: session_id.to_string(),
                             detail: "cancelled tool entry has no tool_call_id".to_string(),
                         })?;
@@ -249,7 +249,7 @@ impl HistoryStore for SqliteStore {
                         });
                     }
                     if entry_kind != "message" {
-                        return Err(StoreError::InvalidEntry {
+                        return Err(HistoryError::InvalidEntry {
                             session_id: session_id.to_string(),
                             detail: format!("unknown entry kind {entry_kind:?}"),
                         });
@@ -257,7 +257,7 @@ impl HistoryStore for SqliteStore {
                     let tool_calls = tool_calls_json
                         .map(|json| {
                             serde_json::from_str(&json).map_err(|source| {
-                                StoreError::InvalidMessage {
+                                HistoryError::InvalidMessage {
                                     session_id: session_id.to_string(),
                                     source,
                                 }
@@ -291,7 +291,7 @@ impl HistoryStore for SqliteStore {
             None
         } else {
             Some(serde_json::to_string(&msg.tool_calls).map_err(|source| {
-                StoreError::Serialization {
+                HistoryError::Serialization {
                     kind: "tool calls",
                     source,
                 }
@@ -312,7 +312,7 @@ impl HistoryStore for SqliteStore {
 
         row_opt
             .map(|row| {
-                serde_json::from_str(&row).map_err(|source| StoreError::InvalidState {
+                serde_json::from_str(&row).map_err(|source| HistoryError::InvalidState {
                     session_id: session_id.to_string(),
                     source,
                 })

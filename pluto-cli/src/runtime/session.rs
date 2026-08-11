@@ -4,10 +4,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use pluto_engine::agent::{Agent, AgentEvent, AgentInput, AgentRunner};
-use pluto_engine::history::History;
-use pluto_engine::providers::LlmProviderRegistry;
-use pluto_engine::tools::{ExecutionContext, ToolRegistry};
+use pluto_engine::agent::{AgentEvent, AgentInput, AgentRunner};
+use pluto_engine::runtime::RuntimeParts;
 
 /// Bound on graceful shutdown: how long a registered background task gets to
 /// notice cancellation and return before `RuntimeSession::shutdown` escalates
@@ -73,46 +71,28 @@ impl ShutdownReport {
 /// exited and dropped everything at once. `own_task` makes that ownership
 /// explicit, and `shutdown` gives it a defined, observable end.
 pub struct RuntimeSession {
-    pub runner: Arc<AgentRunner>,
-    pub event_rx: Option<mpsc::Receiver<AgentEvent>>,
-    pub input_rx: Option<mpsc::Receiver<AgentInput>>,
+    runner: Arc<AgentRunner>,
+    event_rx: Option<mpsc::Receiver<AgentEvent>>,
+    input_rx: Option<mpsc::Receiver<AgentInput>>,
     cancel_tx: watch::Sender<bool>,
     tasks: Vec<(&'static str, JoinHandle<()>)>,
 }
 
-pub fn assemble(
-    store: Arc<History>,
-    providers: LlmProviderRegistry,
-    tools: ToolRegistry,
-    execution_context: ExecutionContext,
-    agent: Arc<dyn Agent>,
-    spec_resolver: pluto_engine::agent::SpecResolver,
-) -> RuntimeSession {
-    let (event_tx, event_rx) = mpsc::channel(1_024);
-    let (input_tx, input_rx) = mpsc::channel(256);
-    let runner = Arc::new(
-        AgentRunner::new(
-            store,
-            providers,
-            tools,
-            execution_context,
-            event_tx,
-            input_tx,
-            agent,
-        )
-        .with_spec_resolver(spec_resolver),
-    );
-
-    RuntimeSession {
-        runner,
-        event_rx: Some(event_rx),
-        input_rx: Some(input_rx),
-        cancel_tx: watch::Sender::new(false),
-        tasks: Vec::new(),
-    }
-}
-
 impl RuntimeSession {
+    pub fn new(parts: RuntimeParts) -> Self {
+        Self {
+            runner: parts.runner,
+            event_rx: Some(parts.event_rx),
+            input_rx: Some(parts.input_rx),
+            cancel_tx: watch::Sender::new(false),
+            tasks: Vec::new(),
+        }
+    }
+
+    pub fn runner(&self) -> &Arc<AgentRunner> {
+        &self.runner
+    }
+
     /// Takes the event channel's receiving half. `None` on a second call —
     /// the channel has exactly one consumer and this makes reuse a checked
     /// error instead of a silent second, dead receiver.

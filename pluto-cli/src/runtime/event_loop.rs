@@ -99,7 +99,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         auto_approve,
     } = args;
     let mut cli_state = cli_state;
-    let runner = Arc::clone(&runtime_session.runner);
+    let runner = Arc::clone(runtime_session.runner());
     let event_rx = runtime_session.take_event_rx()?;
     let input_rx = runtime_session.take_input_rx()?;
 
