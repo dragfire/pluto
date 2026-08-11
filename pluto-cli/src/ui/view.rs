@@ -27,7 +27,8 @@ mod tests {
         Frame, Region, layout, render_history_tail, render_item, render_tool, strip_ansi, wrap_text,
     };
     use crate::ui::model::{
-        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, ToolGroupMember, UiLayout,
+        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLineConfig, ToolGroupMember,
+        UiLayout,
     };
     use crossterm::style::Color;
     use unicode_width::UnicodeWidthStr;
@@ -433,6 +434,51 @@ mod tests {
         assert!(status.find("transcript") < status.find("[build]"));
     }
 
+    /// The status line uses one uniform two-space gap between every visible
+    /// segment and never opens with whitespace. Previously the gap was baked
+    /// into each segment's text, so reordering (or hiding the leading `agent`
+    /// segment) left a stray leading gap and a missing gap once `agent` was no
+    /// longer first.
+    #[test]
+    fn status_line_uses_a_uniform_gap_between_segments() {
+        let screen = Screen::new();
+        let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
+        assert_eq!(status, "[build]  transcript  ctx 0/200k  in 0  out 0");
+    }
+
+    /// Reordering so a non-`agent` segment leads must not open the status line
+    /// with a gap, and `agent` moved into the middle keeps a normal gap before
+    /// it rather than welding it to the previous segment.
+    #[test]
+    fn statusline_reorder_keeps_segment_gaps_consistent() {
+        let mut screen = Screen::new();
+        screen.statusline = StatusLineConfig::from_labels_with_order(
+            Some(
+                &["agent", "layout", "context", "input", "output", "model"].map(String::from),
+            ),
+            Some(&["layout", "agent", "context", "input", "output", "model"].map(String::from)),
+        );
+        let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
+        assert!(!status.starts_with(' '), "status must not open with a gap: {status:?}");
+        assert!(
+            status.contains("transcript  [build]"),
+            "uniform gap before agent mid-line: {status:?}"
+        );
+    }
+
+    /// Hiding the leading `agent` segment must not leave a stray leading gap.
+    #[test]
+    fn statusline_hide_agent_does_not_open_with_a_gap() {
+        let mut screen = Screen::new();
+        screen.statusline = StatusLineConfig::from_labels_with_order(
+            Some(&["layout", "context", "input", "output", "model"].map(String::from)),
+            None,
+        );
+        let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
+        assert!(!status.starts_with(' '), "status must not open with a gap: {status:?}");
+        assert!(status.starts_with("transcript  ctx"), "status: {status:?}");
+    }
+
     /// Once a model is set, the status line reports it between the layout and the
     /// context meter; an unset model stays quiet so model-less screens are
     /// byte-identical to before the feature existed.
@@ -488,7 +534,7 @@ mod tests {
         assert_eq!(fg_of("42"), Some(theme.tool_result));
         assert_eq!(fg_of("7"), Some(theme.reasoning));
         // Structural labels and the context ceiling stay quiet.
-        assert_eq!(fg_of(" transcript"), Some(theme.muted));
+        assert_eq!(fg_of("  transcript"), Some(theme.muted));
         assert_eq!(fg_of("  ctx "), Some(theme.muted));
         assert_eq!(fg_of("/200k"), Some(theme.muted));
         assert_eq!(fg_of("  in "), Some(theme.muted));

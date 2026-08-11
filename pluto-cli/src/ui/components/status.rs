@@ -17,18 +17,39 @@ impl<'state> View<ViewEnv<'state>, TranscriptHints> for StatusView {
     fn render(&self, ctx: &mut ViewContext<'_, 'state>) {
         let screen = ctx.state.screen;
         let theme = ctx.theme;
-        // Spaces are embedded in their segment's text so the plain
-        // concatenation is byte-identical to the old single-string format:
-        // "[plan] transcript  ctx 100/200k  in 42  out 7". `wrap_styled`
-        // keeps every byte when it wraps, so the borders stay preserved too.
-        let parts = screen
+        // Every segment embeds the same leading separator ([GAP]) so the gap
+        // between segments is a property of the segment, not of its position:
+        // reordering the statusline or hiding its usual leading `agent` segment
+        // keeps one uniform two-space gap and never leaves a stray gap at the
+        // start of the line. The first rendered segment has that separator
+        // stripped so the line never *opens* with whitespace. `wrap_styled`
+        // keeps every remaining byte when it wraps, so the borders stay
+        // preserved too.
+        let mut parts = screen
             .statusline_order()
             .filter(|status| screen.statusline_visible(*status))
             .flat_map(|status| status.parts(screen, theme))
             .collect::<Vec<_>>();
+        if let Some(first) = parts.first_mut() {
+            *first = trim_leading_separator(first);
+        }
         for row in wrap_styled(&parts, ctx.width) {
             ctx.push(Region::Status, row, None);
         }
+    }
+}
+
+/// Uniform gap between adjacent status segments, embedded as the leading text
+/// of every segment.
+const GAP: &str = "  ";
+
+/// Drop the leading separator from one span. [`Span::RawAnsi`] never carries
+/// our embedded gap, so it is returned untouched.
+fn trim_leading_separator(span: &Span) -> Span {
+    match span {
+        Span::Plain(text) => Span::Plain(text.trim_start().to_string()),
+        Span::Styled { text, style } => Span::styled(text.trim_start(), *style),
+        Span::RawAnsi(_) => span.clone(),
     }
 }
 
@@ -43,29 +64,31 @@ impl StatusLine {
             // waiting for the turn to end: the user pressed a key, and the
             // status line is where they look to see whether it registered.
             Self::Agent => match &screen.queued_agent {
-                None => vec![styled(&format!("[{}]", screen.agent), theme.status)],
+                None => vec![styled(&format!("{GAP}[{}]", screen.agent), theme.status)],
                 Some(next) => vec![styled(
-                    &format!("[{} \u{2192}{next}]", screen.agent),
+                    &format!("{GAP}[{} \u{2192}{next}]", screen.agent),
                     theme.status,
                 )],
             },
-            Self::Layout => vec![styled(&format!(" {}", screen.layout.label()), theme.muted)],
+            Self::Layout => {
+                vec![styled(&format!("{GAP}{}", screen.layout.label()), theme.muted)]
+            }
             Self::Context => vec![
-                styled("  ctx ", theme.muted),
+                styled(&format!("{GAP}ctx "), theme.muted),
                 styled(&compact(screen.context_tokens), theme.tool_call),
                 styled(&format!("/{}", compact(screen.context_limit)), theme.muted),
             ],
             Self::Input => vec![
-                styled("  in ", theme.muted),
+                styled(&format!("{GAP}in "), theme.muted),
                 styled(&compact(screen.input_tokens), theme.tool_result),
             ],
             Self::Output => vec![
-                styled("  out ", theme.muted),
+                styled(&format!("{GAP}out "), theme.muted),
                 styled(&compact(screen.output_tokens), theme.reasoning),
             ],
             Self::Model if screen.model.is_empty() => Vec::new(),
             Self::Model => vec![
-                styled("  model ", theme.muted),
+                styled(&format!("{GAP}model "), theme.muted),
                 styled(&screen.model, theme.assistant),
             ],
         }

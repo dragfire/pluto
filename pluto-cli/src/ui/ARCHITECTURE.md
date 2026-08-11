@@ -37,7 +37,7 @@ is handed off.
   │        │  Region::InputChrome  (spacer / box rim)       │      = non-Cement count,
   │redrawn │  Region::InputContent ("› /theme d▊")          │      the tail redrawn
   │ every  │  Region::InputChrome  (box bottom)             │      every frame
-  │ frame  │  Region::Status       ("[build] transcript")   │
+  │ frame  │  Region::Status       ("[build]  transcript")   │
   ▼        │                                                │
            └────────────────────────────────────────────────┘
                   caret rows_up derived from line positions
@@ -171,7 +171,7 @@ replaying a capped canonical suffix.
   │   ╭──────────────────────────────────────────╮ │
   │   │ › /theme d▊                              │ │  ── Region::InputChrome YES
   │   ╰──────────────────────────────────────────╯ │      Region::InputContent
-  │   [build] transcript  ctx 0/200k  in 0  out 0│  ── Region::Status       YES
+  │   [build]  transcript  ctx 0/200k  in 0  out 0│  ── Region::Status       YES
   └────────────────────────────────────────────────┘
 ```
 
