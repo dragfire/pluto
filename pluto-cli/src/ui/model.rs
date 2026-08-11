@@ -927,6 +927,21 @@ impl Screen {
         self.auto_approve = enabled;
     }
 
+    /// Toggle automatic host approval from the interactive `/yolo` command.
+    ///
+    /// This is a session preference, so record the transition in the durable
+    /// session-update stream rather than leaving only the status indicator to
+    /// explain why approval prompts changed.
+    pub(crate) fn toggle_auto_approve(&mut self) -> bool {
+        let enabled = !self.auto_approve;
+        self.auto_approve = enabled;
+        self.cement_session_update(format!(
+            "Automatic approvals {}",
+            if enabled { "enabled" } else { "disabled" }
+        ));
+        enabled
+    }
+
     /// Rebuild a transcript from stored messages, newest `limit` blocks kept.
     ///
     /// Only the tail is replayed. The model still receives the whole history —

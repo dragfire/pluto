@@ -258,8 +258,8 @@ pub(crate) fn dispatch(
         }
         DispatchPlan::Yolo => {
             screen.clear_input_and_dismiss();
-            screen.set_auto_approve(true);
-            vec![UiEffect::SetAutoApprove(true)]
+            let enabled = screen.toggle_auto_approve();
+            vec![UiEffect::SetAutoApprove(enabled)]
         }
     };
     Ok(effects)
@@ -475,6 +475,7 @@ mod tests {
     fn dispatch_yolo_enables_auto_approval_and_consumes_the_command() {
         let registry = test_registry();
         let mut screen = Screen::new();
+        screen.start_session("session-id", "stable tip");
         screen.input = "/yolo".into();
 
         let effects = dispatch(
@@ -487,6 +488,31 @@ mod tests {
         assert_eq!(effects, vec![UiEffect::SetAutoApprove(true)]);
         assert!(screen.auto_approve);
         assert!(screen.input_chars().is_empty());
+        assert!(screen.cemented.iter().any(|item| {
+            matches!(
+                &item.content,
+                crate::ui::model::LiveContent::SessionUpdate(message)
+                    if message == "Automatic approvals enabled"
+            )
+        }));
+
+        screen.input = "/yolo".into();
+        let effects = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(CommandId::new(YOLO_COMMAND).unwrap(), vec![]),
+        )
+        .unwrap();
+
+        assert_eq!(effects, vec![UiEffect::SetAutoApprove(false)]);
+        assert!(!screen.auto_approve);
+        assert!(screen.cemented.iter().any(|item| {
+            matches!(
+                &item.content,
+                crate::ui::model::LiveContent::SessionUpdate(message)
+                    if message == "Automatic approvals disabled"
+            )
+        }));
     }
 
     #[test]

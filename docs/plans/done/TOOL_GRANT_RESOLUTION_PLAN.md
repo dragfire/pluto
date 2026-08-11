@@ -5,8 +5,8 @@
 Implemented. The engine now resolves host grants through `GrantResolution`,
 supports per-run `AllowSession` grants keyed by tool and approval reason, and
 honors global `[tools].approval = "auto_approve"`, `--yolo`, and the interactive
-`/yolo` command. The CLI shows the active policy in a protected status-line
-segment, including in Zen mode.
+`/yolo` toggle. The CLI shows the active policy in a protected status-line
+segment, including in Zen mode, and records a session update for every toggle.
 
 ## Context
 

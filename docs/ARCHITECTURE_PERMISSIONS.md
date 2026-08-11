@@ -9,7 +9,9 @@ the explicit `--yolo` flag or interactive `/yolo` command) resolves host
 requirements automatically, and
 `AllowSession` stores a per-run `(tool, ApprovalReason)` grant in
 `AgentRunner`. The interactive UI shows an `approvals auto` status segment
-while automatic approval is active. The session grant is intentionally not
+while automatic approval is active. Interactive `/yolo` toggles that policy
+for the current run and records an `Automatic approvals enabled/disabled`
+session update for each transition. The session grant is intentionally not
 persistent across restarts.
 
 The capability profiles, tool overrides, workspace trust database, config
