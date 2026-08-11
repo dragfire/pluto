@@ -50,6 +50,9 @@ pub fn benchmark_registry() -> Arc<CommandRegistry> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workload {
     Keystroke,
+    /// First Ctrl-C while a slash palette is open: preserve the transient UI
+    /// and composer while adding the timed exit-confirmation row.
+    ExitConfirmation,
     /// A keystroke into a composer already holding a pasted multi-row prompt.
     /// The box wraps to several rows, so every frame re-wraps the prompt and
     /// re-derives the caret from the last of them (`render_input_box`,
@@ -126,6 +129,12 @@ impl RenderCase {
                 screen.on_text_chunk("A stable live answer above the input.".repeat(4));
                 screen.input = "hello worl".to_string();
                 screen.input.push('d');
+            }
+            Workload::ExitConfirmation => {
+                screen.set_input_with_registry("/theme", &registry);
+                screen.arm_exit_confirmation(
+                    std::time::Instant::now() + std::time::Duration::from_secs(60),
+                );
             }
             Workload::WrappedComposer => {
                 screen.on_text_chunk("A stable live answer above the input.".repeat(4));

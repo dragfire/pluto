@@ -565,9 +565,9 @@ async fn handle_ui_message<H: HistoryStore + Send + Sync + 'static>(
             )
         }
         UiMessage::Tick => {
-            let busy = state.screen().is_busy();
+            let needs_draw = state.screen().is_busy() || state.screen().exit_confirmation_visible();
             let _ = state.reduce(UiEvent::Tick);
-            (Vec::new(), PromptDispatch::SubmitToRunner, busy)
+            (Vec::new(), PromptDispatch::SubmitToRunner, needs_draw)
         }
     };
 

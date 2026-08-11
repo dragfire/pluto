@@ -722,7 +722,7 @@ pub enum BusyState {
     Idle,
     /// A turn is running; the composer is locked.
     Busy,
-    /// Ctrl-C was pressed and the engine has been asked to stop, but it has
+    /// Escape was pressed and the engine has been asked to stop, but it has
     /// not yet confirmed (`AgentEvent::TurnCancelled`) — the old task may
     /// still be mid-flight and could still emit events. The composer stays
     /// locked here too: accepting a submission now would race the still-live
@@ -781,6 +781,10 @@ pub struct Screen {
     pub context_limit: u32,
     pub tick: usize,
     busy: BusyState,
+    /// Deadline for the interactive TUI's double-Ctrl-C exit confirmation.
+    /// Kept in the model because every presentation, including fullscreen
+    /// overlays and approval prompts, must render the same transient hint.
+    exit_confirmation_deadline: Option<std::time::Instant>,
     approval: Option<ApprovalState>,
     /// Open slash-command palette. The invariant "open iff input starts with
     /// `/`" is maintained centrally by `refresh_palette` (called from
@@ -845,6 +849,7 @@ impl Screen {
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
             busy: BusyState::Idle,
+            exit_confirmation_deadline: None,
             approval: None,
             palette: None,
             command_error: None,
@@ -1031,6 +1036,39 @@ impl Screen {
     /// Open palette state. Returns `None` when the palette is closed.
     pub fn palette(&self) -> Option<PaletteState> {
         self.palette.clone()
+    }
+
+    pub(crate) fn palette_visible(&self) -> bool {
+        self.palette
+            .as_ref()
+            .is_some_and(|palette| !palette.dismissed)
+    }
+
+    pub(crate) fn arm_exit_confirmation(&mut self, deadline: std::time::Instant) {
+        self.exit_confirmation_deadline = Some(deadline);
+    }
+
+    pub(crate) fn exit_confirmation_active(&self, now: std::time::Instant) -> bool {
+        self.exit_confirmation_deadline
+            .is_some_and(|deadline| now < deadline)
+    }
+
+    pub(crate) fn exit_confirmation_visible(&self) -> bool {
+        self.exit_confirmation_deadline.is_some()
+    }
+
+    pub(crate) fn clear_exit_confirmation(&mut self) -> bool {
+        self.exit_confirmation_deadline.take().is_some()
+    }
+
+    pub(crate) fn expire_exit_confirmation(&mut self, now: std::time::Instant) -> bool {
+        if self
+            .exit_confirmation_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            return self.clear_exit_confirmation();
+        }
+        false
     }
 
     pub fn statusline_editor(&self) -> bool {

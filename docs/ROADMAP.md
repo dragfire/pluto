@@ -60,7 +60,7 @@ label did not survive contact with the implementation. See `pluto-cli/src/ui/ARC
 
 - [x] **Sprint 1 — Core (Layer 0)**: Shipped, differently. `crossterm` for input, `tokio::select!`
       multiplexing keypresses against the `AgentEvent` channel, fully rendered output, and
-      `Ctrl+C` cancellation (`ui/state.rs`). Rendering is Pluto's own `Frame`/`RenderLine`
+      Escape cancellation and timed double-`Ctrl+C` exit (`ui/state.rs`). Rendering is Pluto's own `Frame`/`RenderLine`
       pipeline rather than `ratatui` widgets.
 - [ ] **Sprint 2 — Sidebar (Layer 1)**: Add optional sidebar panel (`sidebar = true` in `pluto.toml`) with live tool tracker + token usage bars. Corresponds to Design B.
 - [ ] **Sprint 3 — Conversation Style (Layer 2)**: Alternative message renderer with role labels and message blocks (`style = "conversation"`). Corresponds to Design C.
@@ -75,7 +75,7 @@ label did not survive contact with the implementation. See `pluto-cli/src/ui/ARC
 ## Future Ideas
 
 - [ ] `RepoMapTool` — make repo map an on-demand tool instead of static system prompt.
-- [ ] `pluto-cli` polish — `.pluto_history` file, error recovery. (Graceful `Ctrl+C` is done; the
+- [ ] `pluto-cli` polish — `.pluto_history` file, error recovery. (Graceful Escape cancellation is done; the
       cancellation path is being upgraded from "UI clears busy immediately" to an acknowledged
       `Busy -> Cancelling -> Idle` protocol — see `docs/plans/ARCHITECTURE_CODE_QUALITY_REVIEW.md`.)
 - [ ] Web UI frontend consuming the `pluto-server` SSE stream.

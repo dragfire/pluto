@@ -3,6 +3,7 @@
 use crate::ui::command::CommandRegistry;
 use crate::ui::components::agent_picker::AgentPickerView;
 use crate::ui::components::approval::ApprovalView;
+use crate::ui::components::exit_confirmation::ExitConfirmationView;
 use crate::ui::components::input::InputView;
 use crate::ui::components::model_picker::ModelPickerView;
 use crate::ui::components::palette::PaletteView;
@@ -64,6 +65,7 @@ fn layout_impl(
                 OverlayState::AgentPicker(_) => AgentPickerView.render(&mut ctx),
             }
         }
+        ExitConfirmationView.render(&mut ctx);
         // A fullscreen overlay may not have an editable input caret, but the
         // renderer still needs a bottom-row anchor to rewind on redraw.
         return FrameBuilder::new(screen.presentation())
@@ -110,6 +112,7 @@ fn layout_impl(
             StatusView.render(&mut ctx);
         }
     }
+    ExitConfirmationView.render(&mut ctx);
 
     let live_height = ctx
         .lines

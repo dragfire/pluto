@@ -15,6 +15,7 @@
 
 pub mod agent_picker;
 pub mod approval;
+pub mod exit_confirmation;
 pub mod input;
 pub mod model_picker;
 pub mod palette;

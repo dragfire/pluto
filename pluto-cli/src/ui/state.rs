@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use pluto_engine::agent::AgentEvent;
 use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
@@ -24,6 +25,8 @@ use pluto_tui::frame::EmissionState;
 use pluto_tui::frame::FramePresentation;
 use pluto_tui::geometry::inline_content_width;
 use pluto_tui::theme::Theme;
+
+const EXIT_CONFIRMATION_WINDOW: Duration = Duration::from_millis(1_500);
 
 /// The owned UI state and reducer.
 pub struct UiState {
@@ -214,14 +217,24 @@ impl Reducer for UiState {
     type Effect = UiEffect;
 
     fn reduce(&mut self, event: Self::Event) -> Vec<Self::Effect> {
+        self.reduce_at(event, Instant::now())
+    }
+}
+
+impl UiState {
+    fn reduce_at(&mut self, event: UiEvent, now: Instant) -> Effects {
         match event {
-            UiEvent::Key(key) => self.reduce_key(key),
-            UiEvent::Paste(text) => self.reduce_paste(text),
+            UiEvent::Key(key) => self.reduce_key(key, now),
+            UiEvent::Paste(text) => {
+                self.model.clear_exit_confirmation();
+                self.reduce_paste(text)
+            }
             UiEvent::Resize { width, height } => {
                 self.size = (width, height);
                 Vec::new()
             }
             UiEvent::Tick => {
+                self.model.expire_exit_confirmation(now);
                 if self.model.is_busy() {
                     self.model.tick();
                 }
@@ -231,24 +244,32 @@ impl Reducer for UiState {
             UiEvent::App(PlutoEvent::Command(command)) => self.reduce_command(command),
         }
     }
-}
 
-impl UiState {
-    /// Dispatch a key event. Controller-level shortcuts (ctrl+c/t/l/o) run
+    /// Dispatch a key event. Controller-level shortcuts (ctrl+c/l/o) run
     /// directly; everything else falls through to the region behaviors, which
     /// perform their own pure transitions over the model. Each behavior returns
     /// the effects its transition implies; they are concatenated in dispatch
     /// order (input first, then palette).
-    fn reduce_key(&mut self, key: Key) -> Effects {
+    fn reduce_key(&mut self, key: Key, now: Instant) -> Effects {
+        if key == Key::Ctrl('c') {
+            if self.model.exit_confirmation_active(now) {
+                self.model.clear_exit_confirmation();
+                return vec![UiEffect::Quit];
+            }
+            self.model
+                .arm_exit_confirmation(now + EXIT_CONFIRMATION_WINDOW);
+            return Vec::new();
+        }
+
+        // A double press is a deliberate gesture. Any other user key cancels
+        // the armed exit, while asynchronous agent/timer/resize traffic does
+        // not make the gesture unreliable under a busy stream.
+        self.model.clear_exit_confirmation();
+
         if self.model.overlay().is_some() {
             return self.model.handle_overlay_key(key);
         }
         if self.model.pending_approval().is_some() {
-            if key == Key::Ctrl('c') {
-                self.model.clear_pending_approval();
-                self.model.begin_cancel();
-                return vec![UiEffect::CancelAgent];
-            }
             match key {
                 Key::Up => self.model.move_approval(-1),
                 Key::Down => self.model.move_approval(1),
@@ -284,17 +305,14 @@ impl UiState {
             return Vec::new();
         }
         match key {
-            Key::Ctrl('c') => {
+            Key::Esc if !self.model.palette_visible() => {
                 if self.model.is_cancelling() {
-                    // A cancel is already outstanding; a second Ctrl-C before
-                    // `TurnCancelled` lands has nothing new to ask the engine
-                    // for and must not re-arm the composer or double-cancel.
                     Vec::new()
                 } else if self.model.is_busy() {
                     self.model.begin_cancel();
                     vec![UiEffect::CancelAgent]
                 } else {
-                    vec![UiEffect::Quit]
+                    Vec::new()
                 }
             }
             // Global agent cycling. Sits alongside the other global chords,
@@ -546,8 +564,8 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_starts_cancelling_without_declaring_idle() {
-        // Regression for the P1 defect: Ctrl-C used to clear `busy`
+    fn escape_starts_cancelling_without_declaring_idle() {
+        // Regression for the P1 defect: cancellation used to clear `busy`
         // immediately, so the UI looked idle/ready while the engine was
         // still tearing down — and a prompt submitted in that window was
         // silently dropped by the engine's FSM. It must now enter an
@@ -556,7 +574,7 @@ mod tests {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("x");
         state.screen_mut().submit_input(); // busy
-        let effects = state.reduce(UiEvent::Key(Key::Ctrl('c')));
+        let effects = state.reduce(UiEvent::Key(Key::Esc));
         assert_eq!(effects, vec![UiEffect::CancelAgent]);
         assert!(
             state.screen().is_busy(),
@@ -577,7 +595,7 @@ mod tests {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("first");
         state.screen_mut().submit_input();
-        state.reduce(UiEvent::Key(Key::Ctrl('c')));
+        state.reduce(UiEvent::Key(Key::Esc));
         assert!(state.screen().is_cancelling());
 
         state
@@ -604,7 +622,7 @@ mod tests {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("x");
         state.screen_mut().submit_input();
-        state.reduce(UiEvent::Key(Key::Ctrl('c')));
+        state.reduce(UiEvent::Key(Key::Esc));
         assert!(state.screen().is_cancelling());
 
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TurnCancelled)));
@@ -627,7 +645,7 @@ mod tests {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("x");
         state.screen_mut().submit_input();
-        state.reduce(UiEvent::Key(Key::Ctrl('c')));
+        state.reduce(UiEvent::Key(Key::Esc));
         assert!(state.screen().is_cancelling());
 
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
@@ -646,28 +664,89 @@ mod tests {
     }
 
     #[test]
-    fn repeated_ctrl_c_while_cancelling_does_not_double_cancel() {
+    fn repeated_escape_while_cancelling_does_not_double_cancel() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("x");
         state.screen_mut().submit_input();
         assert_eq!(
-            state.reduce(UiEvent::Key(Key::Ctrl('c'))),
+            state.reduce(UiEvent::Key(Key::Esc)),
             vec![UiEffect::CancelAgent]
         );
         assert!(
-            state.reduce(UiEvent::Key(Key::Ctrl('c'))).is_empty(),
-            "a second Ctrl-C before TurnCancelled must not re-emit CancelAgent"
+            state.reduce(UiEvent::Key(Key::Esc)).is_empty(),
+            "a second Escape before TurnCancelled must not re-emit CancelAgent"
         );
         assert!(state.screen().is_cancelling());
     }
 
     #[test]
-    fn ctrl_c_quits_when_idle() {
+    fn ctrl_c_requires_a_second_press_inside_the_window() {
         let mut state = UiState::new(test_registry());
+        let now = std::time::Instant::now();
+        assert!(
+            state
+                .reduce_at(UiEvent::Key(Key::Ctrl('c')), now)
+                .is_empty()
+        );
+        assert!(state.screen().exit_confirmation_visible());
         assert_eq!(
-            state.reduce(UiEvent::Key(Key::Ctrl('c'))),
+            state.reduce_at(
+                UiEvent::Key(Key::Ctrl('c')),
+                now + std::time::Duration::from_millis(500),
+            ),
             vec![UiEffect::Quit]
         );
+        assert!(!state.screen().exit_confirmation_visible());
+    }
+
+    #[test]
+    fn expired_ctrl_c_rearms_instead_of_quitting() {
+        let mut state = UiState::new(test_registry());
+        let now = std::time::Instant::now();
+        state.reduce_at(UiEvent::Key(Key::Ctrl('c')), now);
+        state.reduce_at(UiEvent::Tick, now + super::EXIT_CONFIRMATION_WINDOW);
+        assert!(!state.screen().exit_confirmation_visible());
+        assert!(
+            state
+                .reduce_at(
+                    UiEvent::Key(Key::Ctrl('c')),
+                    now + super::EXIT_CONFIRMATION_WINDOW,
+                )
+                .is_empty()
+        );
+        assert!(state.screen().exit_confirmation_visible());
+    }
+
+    #[test]
+    fn other_user_input_disarms_exit_but_agent_events_do_not() {
+        let mut state = UiState::new(test_registry());
+        let now = std::time::Instant::now();
+        state.reduce_at(UiEvent::Key(Key::Ctrl('c')), now);
+        state.reduce_at(
+            UiEvent::App(PlutoEvent::Agent(AgentEvent::StreamUsage {
+                input_tokens: 1,
+                output_tokens: 2,
+            })),
+            now,
+        );
+        assert!(state.screen().exit_confirmation_visible());
+
+        state.reduce_at(UiEvent::Key(Key::Char('x')), now);
+        assert!(!state.screen().exit_confirmation_visible());
+        state.reduce_at(UiEvent::Key(Key::Ctrl('c')), now);
+        state.reduce_at(UiEvent::Paste("paste".into()), now);
+        assert!(!state.screen().exit_confirmation_visible());
+    }
+
+    #[test]
+    fn ctrl_c_arms_exit_without_cancelling_a_busy_turn() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("busy");
+        state.screen_mut().submit_input();
+
+        assert!(state.reduce(UiEvent::Key(Key::Ctrl('c'))).is_empty());
+        assert!(state.screen().is_busy());
+        assert!(!state.screen().is_cancelling());
     }
 
     #[test]
@@ -780,6 +859,41 @@ mod tests {
         assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
         assert!(state.screen().overlay().is_none());
         assert!(state.screen().input_chars().is_empty());
+    }
+
+    #[test]
+    fn escape_closes_a_busy_palette_before_interrupting_the_turn() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("busy");
+        state.screen_mut().submit_input();
+        state
+            .screen_mut()
+            .set_input_with_registry("/theme", &test_registry());
+
+        assert!(state.screen().palette_visible());
+        assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
+        assert!(!state.screen().palette_visible());
+        assert!(state.screen().is_busy());
+        assert!(!state.screen().is_cancelling());
+
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Esc)),
+            vec![UiEffect::CancelAgent]
+        );
+        assert!(state.screen().is_cancelling());
+    }
+
+    #[test]
+    fn ctrl_c_exit_confirmation_preserves_an_open_palette() {
+        let mut state = UiState::new(test_registry());
+        state
+            .screen_mut()
+            .set_input_with_registry("/theme", &test_registry());
+
+        assert!(state.reduce(UiEvent::Key(Key::Ctrl('c'))).is_empty());
+        assert!(state.screen().palette_visible());
+        assert_eq!(state.screen().input_chars(), "/theme");
+        assert!(state.screen().exit_confirmation_visible());
     }
 
     #[test]

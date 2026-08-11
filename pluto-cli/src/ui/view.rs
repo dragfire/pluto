@@ -26,6 +26,7 @@ mod tests {
     use super::{
         Frame, Region, layout, render_history_tail, render_item, render_tool, strip_ansi, wrap_text,
     };
+    use crate::ui::command::test_registry;
     use crate::ui::model::{
         CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLineConfig, ToolGroupMember,
         UiLayout,
@@ -1666,6 +1667,59 @@ mod tests {
             let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
             insta::assert_snapshot!(format!("palette-no-match-{ui_layout:?}"), text.join("\n"));
         }
+    }
+
+    #[test]
+    fn exit_confirmation_renders_without_replacing_palette_or_composer() {
+        for layout_kind in [UiLayout::Transcript, UiLayout::Zen] {
+            let mut screen = Screen::new();
+            screen.layout = layout_kind;
+            screen.set_input_with_registry("/theme", &test_registry());
+            screen.arm_exit_confirmation(
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            );
+
+            let text = layout(&screen, 80, 24, &Theme::dark())
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("Press Ctrl+C again to exit"));
+            assert!(text.contains("› /theme"));
+            assert!(text.contains("↑↓ move"));
+        }
+    }
+
+    #[test]
+    fn exit_confirmation_renders_with_overlay_and_approval() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut overlay = Screen::new();
+        overlay.open_model_picker();
+        overlay.arm_exit_confirmation(deadline);
+        let overlay_text = layout(&overlay, 80, 24, &Theme::dark())
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(overlay_text.contains("Select a model"));
+        assert!(overlay_text.contains("Press Ctrl+C again to exit"));
+
+        let mut approval = Screen::new();
+        approval.on_event(AgentEvent::ApprovalRequested {
+            request_id: "exit-confirmation".into(),
+            calls: vec![],
+        });
+        approval.arm_exit_confirmation(deadline);
+        let approval_text = layout(&approval, 80, 24, &Theme::dark())
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(approval_text.contains("Run these commands?"));
+        assert!(approval_text.contains("Press Ctrl+C again to exit"));
     }
 
     /// The agent picker at three widths, plus the queued-switch status segment.

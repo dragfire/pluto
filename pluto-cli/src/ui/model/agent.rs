@@ -25,7 +25,7 @@ impl Screen {
         self.busy = BusyState::Idle;
     }
 
-    /// Ctrl-C against a real, still-running engine: request cancellation
+    /// Escape against a real, still-running engine: request cancellation
     /// without declaring the turn over. The composer stays locked
     /// (`Screen::is_cancelling`) until `AgentEvent::TurnCancelled` confirms
     /// the actor loop actually reached `Idle` — the old task can still be
@@ -39,7 +39,7 @@ impl Screen {
     }
 
     /// Report activity from the live turn (`Busy`), without downgrading a
-    /// `Cancelling` composer back to plain `Busy`. Once Ctrl-C has been
+    /// `Cancelling` composer back to plain `Busy`. Once Escape has been
     /// pressed, the old task's stray in-flight events (a text chunk already
     /// queued before the cancellation token landed, a tool result racing the
     /// abort) must not make the composer look re-armed — only

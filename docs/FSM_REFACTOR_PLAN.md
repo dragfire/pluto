@@ -55,7 +55,7 @@ This plan supersedes an earlier sketch (a 4-variant `AgentState` with
                               ┌────────────────────────────────────┐
                               │  pluto-cli (driver)                 │
                               │   Enter   ──► agent.prompt(text)    │
-                              │   Ctrl-C  ──► agent.cancel()         │
+                              │   Escape  ──► agent.cancel()         │
                               └──────────────┬─────────────────────┘
                                              │ input_tx (mpsc<AgentInput>) — private
                                              ▼
@@ -415,7 +415,7 @@ All phases ship as **scaffolding only** (`todo!()` bodies) per AGENTS.md, until 
   3. `runner.prompt(input).await` — sends `AgentInput::Prompt(text)` internally.
   4. `Screen::submit_input()` starts the thinking spinner immediately.
   5. **No `db.update_state(AwaitingLlm)`** — that's now `run_loop`'s job.
-- On `Ctrl-C`:
+- On interactive TUI `Escape` (headless mode still uses `Ctrl-C`):
   1. `runner.cancel().await` — sends `AgentInput::CancelRequested` internally.
   2. **No `handle.abort()`** — `run_loop` handles cancellation via `CancellationToken`. Abort is only a forced fallback if `run_loop` itself wedges (remove after verification).
 - **No `AgentPhase`** — the CLI renders directly from `AgentEvent`s via the
@@ -449,8 +449,8 @@ All phases ship as **scaffolding only** (`todo!()` bodies) per AGENTS.md, until 
 - `Agent` exposes `prompt()` / `cancel()` / `subscribe()` — frontends never see `AgentInput` or `input_tx`.
 - `run_loop` is a long-lived actor that reacts only to `AgentInput` on its private channel.
 - Tools run concurrently via `tokio::spawn`.
-- `Ctrl-C` during `AwaitingLlm` saves partial assistant text (in the task) and returns to `Idle`.
-- `Ctrl-C` during `ExecutingTools` aborts all tool tasks and returns to `Idle`.
+- `Escape` during `AwaitingLlm` saves partial assistant text (in the task) and returns to `Idle`.
+- `Escape` during `ExecutingTools` aborts all tool tasks and returns to `Idle`.
 - `Faulted` is recoverable: a `Prompt` after `Faulted` returns to `AwaitingLlm`; a late `LlmFailed` in `Faulted` keeps the original error.
 - No `.expect()` / `panic!()` on provider lookup.
 - `Agent` fields are private; constructed via `new()`.

@@ -14,6 +14,7 @@ fn main() {
     let registry = benchmark_registry();
     for (workload, name) in [
         (Workload::Keystroke, "keystroke"),
+        (Workload::ExitConfirmation, "exit-confirmation"),
         (Workload::StreamingMarkdown, "markdown"),
         (Workload::ToolOutput, "tool"),
         (Workload::LargeToolCancellation, "large-tool-cancellation"),
