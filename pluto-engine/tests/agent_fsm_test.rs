@@ -22,8 +22,8 @@ use pluto_engine::providers::{
 use pluto_engine::registry::Named;
 use pluto_engine::store::{HistoryStore, Message};
 use pluto_engine::tools::{
-    ApprovalReason, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig, Tool, ToolError,
-    ToolOutput, ToolRegistry,
+    ApprovalPolicy, ApprovalReason, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig,
+    GrantResolution, Tool, ToolError, ToolOutput, ToolRegistry,
 };
 
 // ---------------------------------------------------------------------------
@@ -457,7 +457,7 @@ mod transition_awaiting_approval {
             }],
             approval_reasons: HashMap::from([(
                 ToolCallId::from("host-1"),
-                ApprovalReason::ExplicitHostRequest,
+                GrantResolution::NeedsAsk(ApprovalReason::ExplicitHostRequest),
             )]),
         }
     }
@@ -1018,6 +1018,183 @@ mod run_loop_integration {
             }
         ));
         assert_eq!(std::fs::read_to_string(marker).unwrap(), "x");
+
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_approved_batch_never_enters_awaiting_approval() {
+        let workspace = tempfile::tempdir().unwrap();
+        let provider = MockProvider::new(
+            "mock",
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "auto-approve".into(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"printf automatic"}"#.to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+        );
+        let policy = ExecutionPolicy::default().with_approval(ApprovalPolicy::AutoApprove);
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "mock",
+            Arc::new(provider),
+            vec![Arc::new(pluto_engine::tools::bash::BashTool)],
+            ExecutionContext::with_policy(workspace.path().to_path_buf(), policy),
+        );
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("auto-approve", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("run automatically".to_string()))
+            .await
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalRequested { .. } => {
+                        panic!("auto-approved calls must not request approval")
+                    }
+                    event @ AgentEvent::ToolResult { .. } => break event,
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            AgentEvent::ToolResult {
+                status: pluto_engine::agent::ToolStatus::Ok,
+                ..
+            }
+        ));
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn switching_yolo_policy_mid_session_changes_later_tool_grants() {
+        let workspace = tempfile::tempdir().unwrap();
+        let tool_call = |id: &str, command: &str| {
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: id.into(),
+                    name: "bash".to_string(),
+                    args: format!(r#"{{"command":"{command}"}}"#),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ]
+        };
+        let provider = ScriptedProvider::new(vec![
+            tool_call("ask-first", "printf first"),
+            text_turn("first complete"),
+            tool_call("auto-second", "printf second"),
+            text_turn("second complete"),
+            tool_call("ask-third", "printf third"),
+            text_turn("third complete"),
+        ]);
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "scripted",
+            Arc::new(provider),
+            vec![Arc::new(pluto_engine::tools::bash::BashTool)],
+            ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
+        );
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("yolo-toggle", input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("first prompt".to_string()))
+            .await
+            .unwrap();
+        let first_request = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalRequested { request_id, calls } => {
+                        assert_eq!(calls[0].id, "ask-first");
+                        break request_id;
+                    }
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        input_tx
+            .send(AgentInput::ApprovalResolved {
+                request_id: first_request.into(),
+                decision: ApprovalDecision::AllowOnce,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ToolResult { id, status, .. } if id == "ask-first" => {
+                        assert_eq!(status, pluto_engine::agent::ToolStatus::Ok);
+                    }
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    AgentEvent::TurnComplete => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        runner.set_approval_policy(ApprovalPolicy::AutoApprove);
+        input_tx
+            .send(AgentInput::Prompt("second prompt".to_string()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalRequested { .. } => {
+                        panic!("/yolo must suppress a later approval request")
+                    }
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    AgentEvent::ToolResult { id, status, .. } if id == "auto-second" => {
+                        assert_eq!(status, pluto_engine::agent::ToolStatus::Ok);
+                    }
+                    AgentEvent::TurnComplete => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        runner.set_approval_policy(ApprovalPolicy::Ask);
+        input_tx
+            .send(AgentInput::Prompt("third prompt".to_string()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalRequested { request_id, calls } => {
+                        assert_eq!(request_id, "ask-third");
+                        assert_eq!(calls[0].id, "ask-third");
+                        break;
+                    }
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
 
         loop_handle.abort();
     }
@@ -1879,6 +2056,89 @@ tools = "maybe"
                 usage: None,
             },
         ]
+    }
+
+    #[tokio::test]
+    async fn allowing_for_session_suppresses_the_next_call_to_the_same_tool() {
+        let workspace = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "session-first".into(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"printf first"}"#.to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "session-second".into(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"printf second"}"#.to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+        ]);
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "scripted",
+            Arc::new(provider),
+            vec![Arc::new(pluto_engine::tools::bash::BashTool)],
+            ExecutionContext::with_policy(
+                workspace.path().to_path_buf(),
+                ExecutionPolicy::default(),
+            ),
+        );
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("session-grant", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("run twice".to_string()))
+            .await
+            .unwrap();
+
+        let request_id = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalRequested { request_id, .. } => break request_id,
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        input_tx
+            .send(AgentInput::ApprovalResolved {
+                request_id: request_id.into(),
+                decision: ApprovalDecision::AllowSession,
+            })
+            .await
+            .unwrap();
+
+        let second_result_ok = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalRequested { .. } => {
+                        panic!("the session grant must suppress the second prompt")
+                    }
+                    AgentEvent::ToolResult { id, status, .. } if id == "session-second" => {
+                        break status == pluto_engine::agent::ToolStatus::Ok;
+                    }
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(second_result_ok);
+        loop_handle.abort();
     }
 
     /// `max_turns` must be a per-operation budget, not a session-lifetime

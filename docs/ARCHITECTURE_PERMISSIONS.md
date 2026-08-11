@@ -1,5 +1,26 @@
 # Pluto Tool Permission Architecture
 
+## Status
+
+The architecture below is partly aspirational. The implemented permission
+boundary is the engine's `ExecutionRequirement` → `ExecutionGrant` flow:
+`ExecutionPolicy` defaults to `ask`, `[tools].approval = "auto_approve"` (or
+the explicit `--yolo` flag or interactive `/yolo` command) resolves host
+requirements automatically, and
+`AllowSession` stores a per-run `(tool, ApprovalReason)` grant in
+`AgentRunner`. The interactive UI shows an `approvals auto` status segment
+while automatic approval is active. Interactive `/yolo` toggles that policy
+for the current run and records an `Automatic approvals enabled/disabled`
+session update for each transition. The session grant is intentionally not
+persistent across restarts.
+
+The capability profiles, tool overrides, workspace trust database, config
+hashing, TTL grants, shell-less argv matching, and `SecurityManager` described
+in sections 2 Phase 2 onward and 3 are not implemented. Their examples are
+design sketches for a future permission system, not available configuration
+or APIs. The current engine does not load repository-level `pluto.toml`
+permission settings.
+
 ## 1. The Origin Problem: The Bash Sandbox Illusion
 The permission architecture was born out of a critical security flaw in the initial `bash` tool implementation. The tool attempted to sandbox execution using a string blacklist (e.g., blocking `rm -rf /` and `sudo`), which was trivially bypassed by LLMs wrapping commands in `python -c` or downloading remote scripts. 
 

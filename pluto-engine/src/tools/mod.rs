@@ -7,15 +7,17 @@ pub mod search;
 use std::{fmt, sync::Arc};
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::providers::ToolCall;
 use crate::registry::{Named, Registry};
 
-pub use context::{ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
+pub use context::{ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalReason {
     /// The model explicitly requested execution with the host policy.
@@ -23,6 +25,61 @@ pub enum ApprovalReason {
     /// The model requested the default sandbox policy, but no backend can
     /// provide that policy in this runtime.
     SandboxUnavailable,
+}
+
+/// How a call that requires host approval got — or did not get — it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantResolution {
+    /// Policy or a live session grant already covers this call.
+    AutoApproved(ApprovalReason),
+    /// The host must be asked.
+    NeedsAsk(ApprovalReason),
+}
+
+impl Serialize for GrantResolution {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            // Keep the pre-resolution representation readable so a session
+            // paused by an older Pluto can still resume after an upgrade.
+            Self::NeedsAsk(reason) => reason.serialize(serializer),
+            Self::AutoApproved(reason) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("resolution", "auto_approved")?;
+                map.serialize_entry("reason", reason)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GrantResolution {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::String(_) => serde_json::from_value(value)
+                .map(Self::NeedsAsk)
+                .map_err(D::Error::custom),
+            serde_json::Value::Object(object)
+                if object.get("resolution").and_then(serde_json::Value::as_str)
+                    == Some("auto_approved") =>
+            {
+                let reason = object
+                    .get("reason")
+                    .cloned()
+                    .ok_or_else(|| D::Error::custom("auto-approved grant has no reason"))?;
+                serde_json::from_value(reason)
+                    .map(Self::AutoApproved)
+                    .map_err(D::Error::custom)
+            }
+            _ => Err(D::Error::custom("invalid grant resolution")),
+        }
+    }
 }
 
 impl fmt::Display for ApprovalReason {
@@ -283,6 +340,37 @@ mod tests {
         names.sort_unstable();
 
         assert_eq!(names, vec!["list_directory", "read_file", "search_files"]);
+    }
+
+    #[test]
+    fn grant_resolution_keeps_pending_approval_state_backward_compatible() {
+        let needs_ask = GrantResolution::NeedsAsk(ApprovalReason::ExplicitHostRequest);
+        assert_eq!(
+            serde_json::to_value(needs_ask).unwrap(),
+            serde_json::json!("explicit_host_request")
+        );
+        assert_eq!(
+            serde_json::from_value::<GrantResolution>(serde_json::json!("explicit_host_request"))
+                .unwrap(),
+            needs_ask
+        );
+    }
+
+    #[test]
+    fn auto_approved_grants_are_tagged_in_persisted_state() {
+        let resolution = GrantResolution::AutoApproved(ApprovalReason::SandboxUnavailable);
+        let encoded = serde_json::to_value(resolution).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "resolution": "auto_approved",
+                "reason": "sandbox_unavailable"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<GrantResolution>(encoded).unwrap(),
+            resolution
+        );
     }
 
     #[tokio::test]

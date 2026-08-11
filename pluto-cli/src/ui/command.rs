@@ -23,6 +23,7 @@ pub const THEME_SELECT_COMMAND: &str = "pluto.theme.select";
 pub const MODEL_SELECT_COMMAND: &str = "pluto.model.select";
 pub const AGENT_SELECT_COMMAND: &str = "pluto.agent.select";
 pub const STATUSLINE_COMMAND: &str = "pluto.ui.statusline";
+pub const YOLO_COMMAND: &str = "pluto.ui.yolo";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PluginId(Arc<str>);
@@ -723,6 +724,12 @@ pub fn builtin_registry(
             ArgumentSchema::None,
         )?)
         .command(command(
+            YOLO_COMMAND,
+            ["yolo"],
+            "auto-approve host tool execution",
+            ArgumentSchema::None,
+        )?)
+        .command(command(
             EXPAND_COMMAND,
             ["expand"],
             "expand tool output",
@@ -1032,7 +1039,7 @@ mod tests {
     #[test]
     fn builtins_are_catalog_backed_and_deterministic() {
         let registry = test_registry();
-        assert_eq!(registry.commands().len(), 7);
+        assert_eq!(registry.commands().len(), 8);
         assert_eq!(registry.commands()[0].path().display(), "/theme");
         let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
         let ArgumentSchema::Enum(values) = theme.schema() else {
@@ -1062,6 +1069,9 @@ mod tests {
                 .as_ref(),
             "dark"
         );
+        let yolo = parse(&registry, "/yolo").unwrap();
+        assert_eq!(yolo.command().as_str(), YOLO_COMMAND);
+        assert!(yolo.arguments().is_empty());
     }
 
     /// The catalog feeds one `/model` entry per provider/model id, and `parse`

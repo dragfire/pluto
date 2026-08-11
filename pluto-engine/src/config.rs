@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::agent::AgentSpec;
+use crate::tools::ApprovalPolicy;
 use std::collections::BTreeMap;
 use std::fs;
 
@@ -309,6 +310,9 @@ pub struct ToolsConfig {
     /// Without one, sandboxed bash calls fail closed.
     #[serde(default)]
     pub sandbox_runner: Option<SandboxRunnerConfig>,
+    /// How host-execution requirements are resolved before the UI is asked.
+    #[serde(default)]
+    pub approval: ApprovalPolicy,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -340,6 +344,7 @@ impl Default for ToolsConfig {
             max_file_bytes: default_tool_file_bytes(),
             command_timeout_secs: default_tool_command_timeout(),
             sandbox_runner: None,
+            approval: ApprovalPolicy::Ask,
         }
     }
 }
@@ -443,6 +448,7 @@ mod tests {
             assert_eq!(tools.max_file_bytes, 16 * 1024 * 1024);
             assert_eq!(tools.command_timeout_secs, 120);
             assert!(tools.sandbox_runner.is_none());
+            assert_eq!(tools.approval, ApprovalPolicy::Ask);
             // Comfortably past the 4 KiB that caused the paging, and accepted
             // by the policy constructor rather than rejected as too small.
             assert!(tools.max_output_bytes > 16 * 1024);
@@ -466,6 +472,21 @@ mod tests {
         assert_eq!(config.tools.command_timeout_secs, 30);
         // Unset fields keep their default rather than zeroing.
         assert_eq!(config.tools.max_file_bytes, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn approval_policy_is_global_configurable_and_fail_closed_by_default() {
+        let config: EngineConfig = toml::from_str(
+            r#"
+            [agent]
+            active_provider = "lmstudio"
+            [providers]
+            [tools]
+            approval = "auto_approve"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.tools.approval, ApprovalPolicy::AutoApprove);
     }
 
     #[test]

@@ -7,10 +7,9 @@ use pluto_tui::render::{Region, Span};
 use pluto_tui::text::{styled, wrap_styled};
 
 /// Renders the status line:
-/// `[mode] layout  ctx used/limit  in N  out N  model <id>`, one ink per segment
-/// drawn from the theme palette — operating mode in `status`, labels and the
-/// context limit in `muted`, live metrics in accent slots, model id in
-/// `assistant`; the `model` segment appears only when a model is set.
+/// `[mode] layout  ctx used/limit  in N  out N  model <id>  approvals auto`,
+/// one ink per segment drawn from the theme palette. The approval segment only
+/// appears while automatic host approval is active.
 pub struct StatusView;
 
 impl<'state> View<ViewEnv<'state>, TranscriptHints> for StatusView {
@@ -27,7 +26,10 @@ impl<'state> View<ViewEnv<'state>, TranscriptHints> for StatusView {
         // preserved too.
         let mut parts = screen
             .statusline_order()
-            .filter(|status| screen.statusline_visible(*status))
+            .filter(|status| {
+                (screen.layout.shows_status() || *status == StatusLine::Approval)
+                    && screen.statusline_visible(*status)
+            })
             .flat_map(|status| status.parts(screen, theme))
             .collect::<Vec<_>>();
         if let Some(first) = parts.first_mut() {
@@ -103,6 +105,11 @@ impl StatusLine {
             Self::Model => vec![
                 styled(&format!("{GAP}model "), theme.muted),
                 styled(&screen.model, theme.assistant),
+            ],
+            Self::Approval if !screen.auto_approve => Vec::new(),
+            Self::Approval => vec![
+                styled("  approvals ", theme.muted),
+                styled("auto", theme.status),
             ],
         }
     }

@@ -7,6 +7,7 @@ expression: "text.join(\"\\n\")"
   agent       choose an agent
   layout      choose a layout
   statusline  show or hide status-line segments
+  yolo        auto-approve host tool execution
   expand      expand tool output
   quit        exit pluto
   clear       clear the transcript

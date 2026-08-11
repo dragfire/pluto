@@ -1,10 +1,21 @@
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The static policy for calls that require host execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    /// Ask the user before every call unless a live session grant covers it.
+    #[default]
+    Ask,
+    /// Resolve every host-approval requirement without prompting.
+    AutoApprove,
+}
 
 /// An external process that provides the sandbox/container security boundary.
 ///
@@ -44,6 +55,7 @@ pub struct ExecutionPolicy {
     max_file_bytes: usize,
     excluded_environment: Vec<String>,
     external_runner: Option<ExternalRunnerConfig>,
+    approval: Arc<RwLock<ApprovalPolicy>>,
 }
 
 impl ExecutionPolicy {
@@ -66,6 +78,7 @@ impl ExecutionPolicy {
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             excluded_environment,
             external_runner: None,
+            approval: Arc::new(RwLock::new(ApprovalPolicy::Ask)),
         })
     }
 
@@ -99,6 +112,33 @@ impl ExecutionPolicy {
     pub fn external_runner(&self) -> Option<&ExternalRunnerConfig> {
         self.external_runner.as_ref()
     }
+
+    pub fn with_approval(self, approval: ApprovalPolicy) -> Self {
+        *self
+            .approval
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = approval;
+        self
+    }
+
+    pub fn approval(&self) -> ApprovalPolicy {
+        *self
+            .approval
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Change the approval policy for subsequent tool-call resolution.
+    ///
+    /// The policy is shared by clones because the live runner and its
+    /// execution context must observe a slash-command change without
+    /// rebuilding the runner or interrupting an in-flight turn.
+    pub fn set_approval(&self, approval: ApprovalPolicy) {
+        *self
+            .approval
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = approval;
+    }
 }
 
 impl Default for ExecutionPolicy {
@@ -109,6 +149,7 @@ impl Default for ExecutionPolicy {
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             excluded_environment: Vec::new(),
             external_runner: None,
+            approval: Arc::new(RwLock::new(ApprovalPolicy::Ask)),
         }
     }
 }
@@ -331,6 +372,16 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let ctx = ExecutionContext::with_test_policy(temp_dir.path().to_path_buf());
         (temp_dir, ctx)
+    }
+
+    #[test]
+    fn approval_policy_changes_are_visible_through_shared_policy_clones() {
+        let policy = ExecutionPolicy::default();
+        let shared = policy.clone();
+
+        shared.set_approval(ApprovalPolicy::AutoApprove);
+
+        assert_eq!(policy.approval(), ApprovalPolicy::AutoApprove);
     }
 
     /// The deadlock guard, exercised end to end through the structured path: a

@@ -112,6 +112,10 @@ impl UiState {
         self.model.set_reasoning_effort(effort);
     }
 
+    pub fn set_auto_approve(&mut self, enabled: bool) {
+        self.model.set_auto_approve(enabled);
+    }
+
     pub fn set_model_catalog(&mut self, models: &BTreeMap<String, ModelDescriptor>) {
         self.model.set_model_catalog(models);
     }
@@ -287,11 +291,7 @@ impl UiState {
                 Key::Char(character @ '1'..='4') => {
                     let index = character as usize - '1' as usize;
                     self.model.select_approval(index);
-                    if ApprovalAction::from_index(index)
-                        .is_some_and(|action| action != ApprovalAction::AllowSession)
-                    {
-                        return confirm_approval(&mut self.model);
-                    }
+                    return confirm_approval(&mut self.model);
                 }
                 _ => {}
             }
@@ -498,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn approval_navigation_keeps_future_session_action_pending() {
+    fn approval_navigation_emits_a_session_grant_decision() {
         let mut state = UiState::new(test_registry());
         state.reduce(UiEvent::App(PlutoEvent::Agent(
             AgentEvent::ApprovalRequested {
@@ -520,8 +520,14 @@ mod tests {
                 .map(|approval| approval.selected_action()),
             Some(ApprovalAction::AllowSession)
         );
-        assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
-        assert_eq!(state.screen().pending_approval(), Some("approval-session"));
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::ResolveApproval {
+                request_id: "approval-session".to_string(),
+                decision: ApprovalDecision::AllowSession,
+            }]
+        );
+        assert_eq!(state.screen().pending_approval(), None);
     }
 
     #[test]
@@ -1184,7 +1190,9 @@ mod tests {
                 .statusline_order()
                 .map(StatusLine::label)
                 .collect::<Vec<_>>(),
-            vec!["layout", "agent", "context", "input", "output", "model"]
+            vec![
+                "layout", "agent", "context", "input", "output", "model", "approval",
+            ]
         );
         state.reduce(UiEvent::Key(Key::Char(' ')));
         state.reduce(UiEvent::Key(Key::ShiftDown));
@@ -1194,7 +1202,9 @@ mod tests {
                 .statusline_order()
                 .map(StatusLine::label)
                 .collect::<Vec<_>>(),
-            vec!["layout", "context", "agent", "input", "output", "model"]
+            vec![
+                "layout", "context", "agent", "input", "output", "model", "approval",
+            ]
         );
         assert!(!state.screen().statusline_visible(StatusLine::Agent));
     }

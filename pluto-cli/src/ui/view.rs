@@ -138,6 +138,32 @@ mod tests {
     }
 
     #[test]
+    fn golden_auto_approve_status_segment_is_visible() {
+        let mut screen = Screen::new();
+        screen.set_auto_approve(true);
+        screen.set_model("provider/model".to_string());
+        let frame = layout(&screen, 80, 24, &Theme::dark());
+        let text = frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Status)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>();
+        insta::assert_snapshot!(text.join("\n"));
+
+        screen.layout = UiLayout::Zen;
+        let zen = layout(&screen, 80, 24, &Theme::dark());
+        let zen_status = zen
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Status)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(zen_status, "  approvals auto");
+    }
+
+    #[test]
     fn durable_model_change_has_one_separator_after_the_previous_response() {
         let mut screen = Screen::new();
         screen.start_session("session-id", "stable tip");
