@@ -13,7 +13,7 @@ use pluto_engine::providers::{LlmProviderRegistry, openai_compatible};
 use pluto_engine::registry::Registry;
 use pluto_engine::store::SqliteStore;
 use pluto_engine::tools::{
-    ApprovalReason, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig,
+    ApprovalPolicy, ApprovalReason, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig,
 };
 
 use super::session;
@@ -35,6 +35,7 @@ struct RunArgs {
     command_timeout_secs: Option<u64>,
     max_output_bytes: Option<usize>,
     max_file_bytes: Option<usize>,
+    yolo: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -204,7 +205,12 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         runtime.max_output_bytes,
         vec![runtime.api_key_env.clone()],
     )?
-    .with_max_file_bytes(runtime.max_file_bytes)?;
+    .with_max_file_bytes(runtime.max_file_bytes)?
+    .with_approval(if args.yolo {
+        ApprovalPolicy::AutoApprove
+    } else {
+        config.tools.approval
+    });
     if let Some(sandbox_runner) = &runtime.sandbox_runner {
         policy = policy.with_external_runner(ExternalRunnerConfig::new(
             &sandbox_runner.executable,
@@ -381,6 +387,11 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
     let mut index = 0;
     while index < args.len() {
         let flag = &args[index];
+        if flag == "--yolo" {
+            parsed.yolo = true;
+            index += 1;
+            continue;
+        }
         let value = args
             .get(index + 1)
             .with_context(|| format!("missing value for {flag}"))?;
@@ -481,6 +492,18 @@ mod tests {
     use pluto_engine::providers::chat_completions_url;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn parse_args_accepts_yolo_without_consuming_the_next_flag() {
+        let parsed = parse_args(&[
+            "--yolo".to_string(),
+            "--model".to_string(),
+            "test-model".to_string(),
+        ])
+        .unwrap();
+        assert!(parsed.yolo);
+        assert_eq!(parsed.model.as_deref(), Some("test-model"));
+    }
 
     /// An API root must reach the same endpoint here as it does in the TUI.
     /// Passing the resolved `base_url` straight to the provider made an

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use pluto_engine::agent::AgentRunner;
 use pluto_engine::store::HistoryStore;
+use pluto_engine::tools::ApprovalPolicy;
 
 use super::renderer::ActiveRenderer;
 use crate::config::{CliConfig, StatusLinePreferences};
@@ -125,6 +126,14 @@ impl<'a, H: HistoryStore + Send + Sync + 'static> ExecuteContext<'a, H> {
                     self.cli_state.touch_agent(&name, self.workspace);
                 }
                 self.runner.request_agent_switch(&name).await?;
+                ExecutionOutcome::Continue
+            }
+            UiEffect::SetAutoApprove(enabled) => {
+                self.runner.set_approval_policy(if enabled {
+                    ApprovalPolicy::AutoApprove
+                } else {
+                    ApprovalPolicy::Ask
+                });
                 ExecutionOutcome::Continue
             }
             UiEffect::ClearTranscript => {

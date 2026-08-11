@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::AgentError;
 use crate::config::ReasoningEffort;
 use crate::providers::{StopReason, ToolCall, ToolCallId};
-use crate::tools::ApprovalReason;
+use crate::tools::{ApprovalReason, GrantResolution};
 
 // ---------------------------------------------------------------------------
 // Persistent FSM state
@@ -44,7 +44,7 @@ pub enum AgentState {
     AwaitingApproval {
         request_id: ToolCallId,
         calls: Vec<ToolCall>,
-        approval_reasons: HashMap<ToolCallId, ApprovalReason>,
+        approval_reasons: HashMap<ToolCallId, GrantResolution>,
     },
     /// One or more tool calls are running concurrently. `pending` is the set
     /// of tool-call IDs that have not yet reported back via `ToolCompleted` or
@@ -165,6 +165,7 @@ pub enum ToolStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
     AllowOnce,
+    AllowSession,
     Deny,
 }
 

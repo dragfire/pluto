@@ -97,12 +97,47 @@ fn statusline_reordering(c: &mut Criterion) {
     });
 }
 
+fn statusline_auto_approve(c: &mut Criterion) {
+    let registry = production_registry();
+    c.bench_function("ui/statusline/auto_approve_indicator", |bencher| {
+        bencher.iter_batched(
+            || {
+                let mut state = UiState::new(Arc::clone(&registry));
+                state.set_auto_approve(true);
+                state.set_model("provider/model".to_string());
+                state
+            },
+            |mut state| black_box(render(&mut state)),
+            BatchSize::SmallInput,
+        );
+    });
+}
+
+fn yolo_command(c: &mut Criterion) {
+    let registry = production_registry();
+    c.bench_function("ui/command/yolo_dispatch_and_render", |bencher| {
+        bencher.iter_batched(
+            || {
+                let mut state = UiState::new(Arc::clone(&registry));
+                reduce_chars(&mut state, "/yolo");
+                state
+            },
+            |mut state| {
+                black_box(state.reduce(UiEvent::Key(Key::Enter)));
+                black_box(render(&mut state))
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 fn parser(c: &mut Criterion) {
     let registry = production_registry();
     let mut group = c.benchmark_group("command/parser");
     for (name, input) in [
         ("canonical", "/theme kanagawa-wave"),
         ("alias", "/theme dark"),
+        ("yolo", "/yolo"),
         ("unknown", "/missing"),
         ("invalid", "/theme not-a-theme"),
     ] {
@@ -194,6 +229,8 @@ criterion_group!(
     palette_filter,
     palette_navigation,
     statusline_reordering,
+    statusline_auto_approve,
+    yolo_command,
     parser,
     parser_scaling,
     completion_scaling

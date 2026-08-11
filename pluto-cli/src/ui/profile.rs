@@ -411,6 +411,59 @@ pub fn profile_approval_workload(
     Ok(metrics)
 }
 
+/// Profile the persistent status-line indicator used while automatic host
+/// approval is active. The screen and renderer are the production path; input
+/// token changes provide the ordinary status-line redraw shape across frames.
+pub fn profile_auto_approve_status_workload(
+    registry: &CommandRegistry,
+    frames: usize,
+) -> Result<ApprovalWorkloadMetrics> {
+    let size = Size::new(100, 30);
+    let content_width =
+        inline_content_width(size.width).context("auto-approve profile width is too narrow")?;
+    let mut screen = Screen::new();
+    screen.set_auto_approve(true);
+    screen.set_model("provider/model".into());
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = NewDriver::new(CountingBackend::new(size.width, size.height));
+    let mut previous = compiler.compile_layout(
+        view::layout_with_registry(
+            &screen,
+            content_width,
+            size.height,
+            compiler.theme(),
+            registry,
+        ),
+        size,
+    );
+    driver
+        .render(&previous, &RenderFrame::default())
+        .context("production auto-approve initial render failed")?;
+    for input_tokens in 1..=frames {
+        screen.input_tokens = input_tokens as u32;
+        let next = compiler.compile_layout(
+            view::layout_with_registry(
+                &screen,
+                content_width,
+                size.height,
+                compiler.theme(),
+                registry,
+            ),
+            size,
+        );
+        driver
+            .render(&next, &previous)
+            .context("production auto-approve status render failed")?;
+        previous = next;
+    }
+    let work = driver.backend_mut().take_work();
+    Ok(ApprovalWorkloadMetrics {
+        frames: frames + 1,
+        payload_bytes: work.payload_bytes,
+        line_breaks: work.line_breaks,
+    })
+}
+
 /// Profile the production resize-reflow workload and print a one-line summary.
 /// Intended for `pluto --profile-resize`.
 pub fn run_resize_profiler() -> Result<()> {
@@ -451,8 +504,9 @@ pub fn run_resize_profiler() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        profile_approval_workload, profile_large_cement_append_workload,
-        profile_production_resize_workload, profile_theme_switch_workload,
+        profile_approval_workload, profile_auto_approve_status_workload,
+        profile_large_cement_append_workload, profile_production_resize_workload,
+        profile_theme_switch_workload,
     };
     use crate::ui::command::test_registry;
 
@@ -503,6 +557,14 @@ mod tests {
     #[test]
     fn approval_profile_records_navigation_repaints() {
         let metrics = profile_approval_workload(&test_registry(), 4).unwrap();
+        assert_eq!(metrics.frames, 5);
+        assert!(metrics.payload_bytes > 0);
+        assert!(metrics.line_breaks > 0);
+    }
+
+    #[test]
+    fn auto_approve_profile_records_status_repaints() {
+        let metrics = profile_auto_approve_status_workload(&test_registry(), 4).unwrap();
         assert_eq!(metrics.frames, 5);
         assert!(metrics.payload_bytes > 0);
         assert!(metrics.line_breaks > 0);

@@ -106,7 +106,9 @@ fn layout_impl(
             ctx.push_plain(Region::InputChrome, "", None);
         }
         InputView.render(&mut ctx);
-        if screen.layout.shows_status() {
+        // Zen hides ordinary status metrics, but an automatic host-approval
+        // indicator is a security boundary and must remain visible.
+        if screen.layout.shows_status() || screen.auto_approve {
             StatusView.render(&mut ctx);
         }
     }

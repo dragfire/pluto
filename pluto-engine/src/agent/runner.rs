@@ -21,7 +21,9 @@ use crate::providers::{
     LlmProviderRegistry, LlmRequestOptions, StopReason, StreamEvent, ToolCall, ToolCallId,
 };
 use crate::store::{HistoryStore, Message, Role};
-use crate::tools::{ExecutionContext, ToolRegistry};
+use crate::tools::{
+    ApprovalPolicy, ExecutionContext, ExecutionPolicy, GrantResolution, ToolRegistry,
+};
 
 /// Smallest history budget an agent may declare.
 ///
@@ -37,6 +39,21 @@ use crate::tools::{ExecutionContext, ToolRegistry};
 /// Deliberately a floor only: a large explicit budget is the author's decision,
 /// and `MAX_DERIVED_HISTORY_BYTES` already caps the budgets this crate derives.
 const MIN_HISTORY_BYTES: usize = 4 * 1024;
+
+fn resolve_grant(
+    policy: &ExecutionPolicy,
+    session_grants: &HashSet<(String, crate::tools::ApprovalReason)>,
+    tool_name: &str,
+    reason: crate::tools::ApprovalReason,
+) -> GrantResolution {
+    if policy.approval() == ApprovalPolicy::AutoApprove
+        || session_grants.contains(&(tool_name.to_string(), reason))
+    {
+        GrantResolution::AutoApproved(reason)
+    } else {
+        GrantResolution::NeedsAsk(reason)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // AgentRunner (the engine — infrastructure)
@@ -100,6 +117,10 @@ pub struct AgentRunner<H: HistoryStore> {
     /// outside the model identity so a session-only effort change does not
     /// rebuild providers or alter persisted model selection.
     reasoning_effort: RwLock<Option<ReasoningEffort>>,
+    /// Host-execution grants live for this runner only. The tool name and
+    /// reason are both part of the key so a grant for a missing sandbox cannot
+    /// silently authorize a later explicit host request.
+    session_grants: RwLock<HashSet<(String, crate::tools::ApprovalReason)>>,
     /// Messages the last trim dropped, so the user is told once per boundary
     /// move rather than once per turn. History is re-trimmed from scratch on
     /// every call, so the same drop reports itself again and again; only a
@@ -128,6 +149,7 @@ impl<H: HistoryStore> AgentRunner<H> {
             active: RwLock::new(Active { selection, spec }),
             resolver: None,
             reasoning_effort: RwLock::new(None),
+            session_grants: RwLock::new(HashSet::new()),
             trim_reported: AtomicUsize::new(0),
         }
     }
@@ -224,6 +246,14 @@ impl<H: HistoryStore> AgentRunner<H> {
             .reasoning_effort
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = effort;
+    }
+
+    /// Change host-approval resolution for subsequent tool calls. Existing
+    /// calls keep the grant decision made when their LLM response arrived;
+    /// changing the policy never rewrites an approval request already shown to
+    /// the user.
+    pub fn set_approval_policy(&self, policy: ApprovalPolicy) {
+        self.execution_context.policy().set_approval(policy);
     }
 
     fn request_options(&self) -> LlmRequestOptions {
@@ -630,13 +660,25 @@ impl<H: HistoryStore> AgentRunner<H> {
 
             let mut approval_reasons = HashMap::new();
             if let AgentInput::LlmCompleted { calls, .. } = &input {
+                let session_grants = self
+                    .session_grants
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let requirements = calls.iter().try_for_each(|call| {
                     if let Some(reason) = self
                         .tools
                         .execution_requirement(call, &self.execution_context)?
                         .approval_reason()
                     {
-                        approval_reasons.insert(call.id.clone(), reason);
+                        approval_reasons.insert(
+                            call.id.clone(),
+                            resolve_grant(
+                                self.execution_context.policy(),
+                                &session_grants,
+                                &call.name,
+                                reason,
+                            ),
+                        );
                     }
                     Ok::<_, crate::tools::ToolError>(())
                 });
@@ -663,11 +705,18 @@ impl<H: HistoryStore> AgentRunner<H> {
             let mut next = transition(state.clone(), &input);
             if let (AgentState::AwaitingLlm { .. }, AgentInput::LlmCompleted { calls, .. }) =
                 (&previous, &input)
-                && !approval_reasons.is_empty()
+                && approval_reasons
+                    .values()
+                    .any(|resolution| matches!(resolution, GrantResolution::NeedsAsk(_)))
             {
                 let request_id = calls
                     .iter()
-                    .find(|call| approval_reasons.contains_key(&call.id))
+                    .find(|call| {
+                        matches!(
+                            approval_reasons.get(&call.id),
+                            Some(GrantResolution::NeedsAsk(_))
+                        )
+                    })
                     .map(|call| call.id.clone())
                     .ok_or_else(|| {
                         AgentError::Failure("approval set lost its originating call".to_string())
@@ -675,7 +724,7 @@ impl<H: HistoryStore> AgentRunner<H> {
                 next = AgentState::AwaitingApproval {
                     request_id,
                     calls: calls.clone(),
-                    approval_reasons,
+                    approval_reasons: approval_reasons.clone(),
                 };
             }
 
@@ -775,10 +824,22 @@ impl<H: HistoryStore> AgentRunner<H> {
                     );
                     calls_dispatched += calls.len();
                     for call in calls {
+                        let grant = match approval_reasons.get(&call.id) {
+                            Some(GrantResolution::AutoApproved(_)) => {
+                                crate::tools::ExecutionGrant::host_approved()
+                            }
+                            // This arm is unreachable when the state
+                            // transition is correct, but failing closed
+                            // preserves the old host-approval boundary if
+                            // that invariant is ever violated.
+                            Some(GrantResolution::NeedsAsk(_)) | None => {
+                                crate::tools::ExecutionGrant::sandboxed()
+                            }
+                        };
                         let handle = AbortOnDropHandle::new(self.spawn_tool_task(
                             session_id,
                             call.clone(),
-                            crate::tools::ExecutionGrant::sandboxed(),
+                            grant,
                             self.input_tx(),
                         ));
                         tool_handles.insert(call.id.clone(), handle);
@@ -798,13 +859,14 @@ impl<H: HistoryStore> AgentRunner<H> {
                         request_id: request_id.as_str().to_string(),
                         calls: calls
                             .iter()
-                            .filter_map(|call| {
-                                approval_reasons.get(&call.id).map(|reason| ApprovalCall {
+                            .filter_map(|call| match approval_reasons.get(&call.id) {
+                                Some(GrantResolution::NeedsAsk(reason)) => Some(ApprovalCall {
                                     id: call.id.as_str().to_string(),
                                     name: call.name.clone(),
                                     args: call.args.clone(),
                                     reason: *reason,
-                                })
+                                }),
+                                Some(GrantResolution::AutoApproved(_)) | None => None,
                             })
                             .collect(),
                     })
@@ -822,6 +884,19 @@ impl<H: HistoryStore> AgentRunner<H> {
                         decision,
                     },
                 ) if request_id == resolved_id => {
+                    if *decision == ApprovalDecision::AllowSession {
+                        let mut session_grants = self
+                            .session_grants
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for call in calls {
+                            if let Some(GrantResolution::NeedsAsk(reason)) =
+                                approval_reasons.get(&call.id)
+                            {
+                                session_grants.insert((call.name.clone(), *reason));
+                            }
+                        }
+                    }
                     self.emit(AgentEvent::ToolBatch {
                         calls: calls
                             .iter()
@@ -834,17 +909,19 @@ impl<H: HistoryStore> AgentRunner<H> {
                     .await?;
                     calls_dispatched += calls.len();
                     for call in calls {
-                        let grant = if approval_reasons.contains_key(&call.id) {
-                            match decision {
-                                ApprovalDecision::AllowOnce => {
+                        let grant = match approval_reasons.get(&call.id) {
+                            Some(GrantResolution::AutoApproved(_)) => {
+                                crate::tools::ExecutionGrant::host_approved()
+                            }
+                            Some(GrantResolution::NeedsAsk(_)) => match decision {
+                                ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => {
                                     crate::tools::ExecutionGrant::host_approved()
                                 }
                                 ApprovalDecision::Deny => {
                                     crate::tools::ExecutionGrant::host_denied()
                                 }
-                            }
-                        } else {
-                            crate::tools::ExecutionGrant::sandboxed()
+                            },
+                            None => crate::tools::ExecutionGrant::sandboxed(),
                         };
                         let handle = AbortOnDropHandle::new(self.spawn_tool_task(
                             session_id,
@@ -1294,4 +1371,64 @@ async fn save_assistant_turn<H: HistoryStore + ?Sized>(
         )
         .await
         .map_err(AgentError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HashSet, resolve_grant};
+    use crate::tools::{ApprovalPolicy, ApprovalReason, ExecutionPolicy, GrantResolution};
+
+    #[test]
+    fn ask_without_a_session_grant_requires_approval() {
+        let policy = ExecutionPolicy::default();
+        let grants = HashSet::new();
+
+        assert_eq!(
+            resolve_grant(&policy, &grants, "bash", ApprovalReason::SandboxUnavailable,),
+            GrantResolution::NeedsAsk(ApprovalReason::SandboxUnavailable)
+        );
+    }
+
+    #[test]
+    fn auto_approve_resolves_without_a_session_grant() {
+        let policy = ExecutionPolicy::default().with_approval(ApprovalPolicy::AutoApprove);
+        let grants = HashSet::new();
+
+        assert_eq!(
+            resolve_grant(
+                &policy,
+                &grants,
+                "bash",
+                ApprovalReason::ExplicitHostRequest,
+            ),
+            GrantResolution::AutoApproved(ApprovalReason::ExplicitHostRequest)
+        );
+    }
+
+    #[test]
+    fn a_session_grant_matches_the_tool_and_reason() {
+        let policy = ExecutionPolicy::default();
+        let grants = HashSet::from([("bash".to_string(), ApprovalReason::SandboxUnavailable)]);
+
+        assert_eq!(
+            resolve_grant(&policy, &grants, "bash", ApprovalReason::SandboxUnavailable,),
+            GrantResolution::AutoApproved(ApprovalReason::SandboxUnavailable)
+        );
+    }
+
+    #[test]
+    fn a_session_grant_does_not_cross_approval_reasons() {
+        let policy = ExecutionPolicy::default();
+        let grants = HashSet::from([("bash".to_string(), ApprovalReason::SandboxUnavailable)]);
+
+        assert_eq!(
+            resolve_grant(
+                &policy,
+                &grants,
+                "bash",
+                ApprovalReason::ExplicitHostRequest,
+            ),
+            GrantResolution::NeedsAsk(ApprovalReason::ExplicitHostRequest)
+        );
+    }
 }

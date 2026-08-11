@@ -17,7 +17,9 @@ use pluto_engine::agent::{
 use pluto_engine::config::{EngineConfig, ReasoningEffort};
 use pluto_engine::providers;
 use pluto_engine::store::{HistoryStore, SqliteStore};
-use pluto_engine::tools::{self, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
+use pluto_engine::tools::{
+    self, ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig,
+};
 
 use super::event_loop::{RunAppArgs, run_app};
 use super::session;
@@ -58,6 +60,7 @@ pub async fn run() -> Result<()> {
     // failed on, and repeating it here printed the same long path twice in the
     // one message the user actually reads.
     let config = EngineConfig::load(&config_path).context("startup failed")?;
+    let yolo_requested = args.iter().any(|arg| arg == "--yolo");
     let log_level_filter = config.log_level.as_deref().unwrap_or("pluto=debug");
     let _guard = init_tracing(
         project_dirs.data_dir().join("logs"),
@@ -140,13 +143,19 @@ pub async fn run() -> Result<()> {
         config.tools.max_output_bytes,
         providers::credential_environment(&config.providers, &config.models),
     )?
-    .with_max_file_bytes(config.tools.max_file_bytes)?;
+    .with_max_file_bytes(config.tools.max_file_bytes)?
+    .with_approval(if yolo_requested {
+        ApprovalPolicy::AutoApprove
+    } else {
+        config.tools.approval
+    });
     if let Some(runner) = &config.tools.sandbox_runner {
         policy = policy.with_external_runner(ExternalRunnerConfig::new(
             &runner.executable,
             runner.args.clone(),
         )?);
     }
+    let auto_approve = policy.approval() == ApprovalPolicy::AutoApprove;
     let runtime_session = session::assemble(
         Arc::clone(&db),
         llm_providers,
@@ -199,6 +208,7 @@ pub async fn run() -> Result<()> {
         cli_state,
         workspace,
         reasoning_effort,
+        auto_approve,
     })
     .await
 }

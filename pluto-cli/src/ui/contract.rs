@@ -89,6 +89,8 @@ pub enum UiEffect {
         name: String,
         persist: bool,
     },
+    /// Enable automatic host-tool approval for the rest of this run.
+    SetAutoApprove(bool),
     /// `/clear`: the reducer has already dropped the visible transcript from
     /// the model, keeping only the durable session header (the session's id,
     /// model, and tip stay anchored). The executor re-renders the whole screen

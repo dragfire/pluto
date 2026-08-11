@@ -46,6 +46,8 @@ pub(super) struct RunAppArgs<'a> {
     /// The configured model catalog (`[models]`), used to build `/model`.
     pub(super) models: std::collections::BTreeMap<String, ModelDescriptor>,
     pub(super) reasoning_effort: Option<pluto_engine::config::ReasoningEffort>,
+    /// Whether host approval is being resolved automatically for this run.
+    pub(super) auto_approve: bool,
     /// The agent this run starts on, shown in the status line.
     pub(super) agent: String,
     /// Every agent the catalog offers, in cycle order, used to build `/agent`
@@ -94,6 +96,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         cli_state,
         workspace,
         reasoning_effort,
+        auto_approve,
     } = args;
     let mut cli_state = cli_state;
     let runner = Arc::clone(&runtime_session.runner);
@@ -113,6 +116,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     state.set_model(model);
     state.set_model_catalog(&models);
     state.set_reasoning_effort(reasoning_effort);
+    state.set_auto_approve(auto_approve);
     state.set_context_limit(context_limit);
     state.start_session(session_id)?;
     if !resumed.is_empty() {

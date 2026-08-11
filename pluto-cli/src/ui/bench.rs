@@ -85,6 +85,8 @@ pub enum Workload {
     /// Repeated navigation and repainting of the focused approval palette.
     /// The composer is intentionally absent for this workload, matching the
     /// production approval state rather than a normal palette-open screen.
+    /// The persistent status-line state shown while host approval is automatic.
+    AutoApproveStatus,
     /// The `/agent` overlay open over a transcript, with a filter typed into
     /// it. Same inline live-region shape as `ModelPicker`, over the simpler
     /// agent state.
@@ -317,6 +319,10 @@ impl RenderCase {
                         reason: ApprovalReason::ExplicitHostRequest,
                     }],
                 });
+            }
+            Workload::AutoApproveStatus => {
+                screen.set_auto_approve(true);
+                screen.set_model("provider/model".into());
             }
             Workload::FileMutation => {
                 screen.on_event(AgentEvent::ToolStarted {
@@ -894,6 +900,18 @@ mod tests {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::Approval,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn auto_approve_status_workload_exercises_the_persistent_indicator() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::AutoApproveStatus,
             UiLayout::Transcript,
             Size::new(120, 40),
             Arc::clone(&registry),

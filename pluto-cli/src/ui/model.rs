@@ -262,8 +262,9 @@ fn expansion_of(content: &LiveContent) -> Option<LiveContent> {
 /// design (`docs/tui-designs-stress.html`, design A):
 /// - `Transcript`: full chrome — `›` echo prefix, `∴` reasoning, boxed input,
 ///   status line, tool output bodies.
-/// - `Zen`: whitespace-lean — no input box chrome, no status line, reasoning
-///   hidden, tool output bodies suppressed (summaries only).
+/// - `Zen`: whitespace-lean — no input box chrome, no ordinary status line,
+///   reasoning hidden, tool output bodies suppressed (summaries only). The
+///   automatic-approval security indicator remains visible when active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiLayout {
     Transcript,
@@ -309,7 +310,8 @@ impl UiLayout {
         !matches!(self, UiLayout::Zen)
     }
 
-    /// Zen suppresses the status line.
+    /// Zen suppresses ordinary status segments. Security indicators are
+    /// rendered by the layout when they are active.
     pub fn shows_status(self) -> bool {
         !matches!(self, UiLayout::Zen)
     }
@@ -323,16 +325,18 @@ pub enum StatusLine {
     Input,
     Output,
     Model,
+    Approval,
 }
 
 impl StatusLine {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Agent,
         Self::Layout,
         Self::Context,
         Self::Input,
         Self::Output,
         Self::Model,
+        Self::Approval,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -342,6 +346,7 @@ impl StatusLine {
             Self::Input => "input",
             Self::Output => "output",
             Self::Model => "model",
+            Self::Approval => "approval",
         }
     }
 
@@ -362,7 +367,7 @@ impl StatusLine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusLineConfig {
-    order: [StatusLine; 6],
+    order: [StatusLine; 7],
     visible: u8,
 }
 
@@ -613,10 +618,6 @@ pub struct PaletteState {
 }
 
 /// The closed set of actions shown while a tool call awaits approval.
-///
-/// `AllowSession` is intentionally present before the engine supports a
-/// session-scoped grant. Keeping it in the UI makes the affordance stable;
-/// confirming it is a no-op until the engine decision contract grows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalAction {
     AllowOnce,
@@ -772,6 +773,9 @@ pub struct Screen {
     /// none is set (unit-test screens). Purely display/session state.
     pub model: String,
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    /// Whether this run resolves host-execution requirements automatically.
+    /// It is display-only state; the engine owns the actual policy decision.
+    pub(crate) auto_approve: bool,
     model_choices: Vec<ModelChoice>,
     overlay: Option<OverlayState>,
     pending_model_switch: Option<ModelSwitchIntent>,
@@ -836,6 +840,7 @@ impl Screen {
             pending_agent_switch: None,
             model: String::new(),
             reasoning_effort: None,
+            auto_approve: false,
             model_choices: Vec::new(),
             overlay: None,
             pending_model_switch: None,
@@ -894,13 +899,12 @@ impl Screen {
                 self.live = rejected_approval(&approval.calls);
                 ApprovalDecision::Deny
             }
-            // There is no engine decision for a session-scoped grant yet.
-            ApprovalAction::AllowSession => {
-                self.approval = Some(approval);
-                return None;
-            }
+            ApprovalAction::AllowSession => ApprovalDecision::AllowSession,
         };
-        if matches!(action, ApprovalAction::AllowOnce) {
+        if matches!(
+            action,
+            ApprovalAction::AllowOnce | ApprovalAction::AllowSession
+        ) {
             self.live = LiveContent::Empty;
         }
         Some(ApprovalResolution {
@@ -917,6 +921,10 @@ impl Screen {
         if tokens > 0 {
             self.context_limit = tokens;
         }
+    }
+
+    pub fn set_auto_approve(&mut self, enabled: bool) {
+        self.auto_approve = enabled;
     }
 
     /// Rebuild a transcript from stored messages, newest `limit` blocks kept.
@@ -1039,9 +1047,14 @@ impl Screen {
             .is_some_and(|palette| palette.statusline_editor && !palette.dismissed)
     }
     pub fn statusline_visible(&self, status: StatusLine) -> bool {
-        self.statusline_draft
+        let configured = self
+            .statusline_draft
             .unwrap_or(self.statusline)
-            .is_visible(status)
+            .is_visible(status);
+        // Hiding the automatic-approval indicator would make a security
+        // boundary invisible. It remains rendered while active even when an
+        // older persisted statusline preference omitted the new segment.
+        configured || (status == StatusLine::Approval && self.auto_approve)
     }
     pub fn statusline_toggle(&mut self) {
         let selected = self.palette.as_ref().map_or(0, |palette| palette.selected);
@@ -2483,7 +2496,7 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 7);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 8);
         assert!(screen.palette_enter_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/theme ");
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 8);

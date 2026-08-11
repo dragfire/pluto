@@ -5,7 +5,7 @@ use std::fmt;
 use super::{
     AGENT_SELECT_COMMAND, CLEAR_COMMAND, CommandId, CommandInvocation, CommandOrigin,
     CommandRegistry, CompletionItem, EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_SELECT_COMMAND,
-    ParsedArgument, QUIT_COMMAND, THEME_SELECT_COMMAND,
+    ParsedArgument, QUIT_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
 use crate::ui::contract::UiEffect;
 use crate::ui::model::{Screen, UiLayout};
@@ -84,6 +84,7 @@ enum BuiltInCommand {
     Model,
     Agent,
     Clear,
+    Yolo,
 }
 
 enum DispatchPlan {
@@ -94,6 +95,7 @@ enum DispatchPlan {
     Model(String),
     Agent(String),
     Clear,
+    Yolo,
 }
 
 impl fmt::Display for DispatchError {
@@ -125,6 +127,7 @@ pub(crate) fn dispatch(
         MODEL_SELECT_COMMAND => BuiltInCommand::Model,
         AGENT_SELECT_COMMAND => BuiltInCommand::Agent,
         CLEAR_COMMAND => BuiltInCommand::Clear,
+        YOLO_COMMAND => BuiltInCommand::Yolo,
         _ => return Err(DispatchError::UnknownCommand(invocation.command().clone())),
     };
     let plan = match kind {
@@ -192,6 +195,14 @@ pub(crate) fn dispatch(
             }
             DispatchPlan::Clear
         }
+        BuiltInCommand::Yolo => {
+            if !invocation.arguments().is_empty() {
+                return Err(DispatchError::InvalidInvocation(
+                    "yolo accepts no arguments".into(),
+                ));
+            }
+            DispatchPlan::Yolo
+        }
     };
 
     let effects = match plan {
@@ -245,6 +256,11 @@ pub(crate) fn dispatch(
             screen.clear_transcript();
             vec![UiEffect::ClearTranscript]
         }
+        DispatchPlan::Yolo => {
+            screen.clear_input_and_dismiss();
+            screen.set_auto_approve(true);
+            vec![UiEffect::SetAutoApprove(true)]
+        }
     };
     Ok(effects)
 }
@@ -257,7 +273,8 @@ mod tests {
     use crate::ui::command::{
         AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, CommandDescriptor, CommandId,
         CommandInvocation, CommandOrigin, CommandPath, CommandRegistryBuilder,
-        MODEL_SELECT_COMMAND, ParsedArgument, PluginId, builtin_registry, test_registry,
+        MODEL_SELECT_COMMAND, ParsedArgument, PluginId, YOLO_COMMAND, builtin_registry,
+        test_registry,
     };
     use crate::ui::contract::UiEffect;
     use crate::ui::model::{CementedItem, LiveContent, Screen};
@@ -452,5 +469,44 @@ mod tests {
         ));
         assert_eq!(screen.input_chars(), "/clear extra");
         assert!(screen.cemented.is_empty());
+    }
+
+    #[test]
+    fn dispatch_yolo_enables_auto_approval_and_consumes_the_command() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.input = "/yolo".into();
+
+        let effects = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(CommandId::new(YOLO_COMMAND).unwrap(), vec![]),
+        )
+        .unwrap();
+
+        assert_eq!(effects, vec![UiEffect::SetAutoApprove(true)]);
+        assert!(screen.auto_approve);
+        assert!(screen.input_chars().is_empty());
+    }
+
+    #[test]
+    fn yolo_dispatch_rejects_arguments_atomically() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.input = "/yolo extra".into();
+
+        assert!(matches!(
+            dispatch(
+                &registry,
+                &mut screen,
+                CommandInvocation::new(
+                    CommandId::new(YOLO_COMMAND).unwrap(),
+                    vec![ParsedArgument::Unsigned(1)],
+                ),
+            ),
+            Err(DispatchError::InvalidInvocation(_))
+        ));
+        assert!(!screen.auto_approve);
+        assert_eq!(screen.input_chars(), "/yolo extra");
     }
 }
