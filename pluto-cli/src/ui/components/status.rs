@@ -43,12 +43,22 @@ impl<'state> View<ViewEnv<'state>, TranscriptHints> for StatusView {
 /// of every segment.
 const GAP: &str = "  ";
 
-/// Drop the leading separator from one span. [`Span::RawAnsi`] never carries
-/// our embedded gap, so it is returned untouched.
+/// Drop exactly one leading [`GAP`] from a span, leaving anything else alone.
+///
+/// Strips the prefix rather than trimming whitespace: a segment is free to
+/// begin with meaningful space of its own, and `trim_start` would silently eat
+/// that too the moment the segment happened to render first.
+/// [`Span::RawAnsi`] never carries our embedded gap, so it is returned untouched.
 fn trim_leading_separator(span: &Span) -> Span {
     match span {
-        Span::Plain(text) => Span::Plain(text.trim_start().to_string()),
-        Span::Styled { text, style } => Span::styled(text.trim_start(), *style),
+        Span::Plain(text) => match text.strip_prefix(GAP) {
+            Some(rest) => Span::Plain(rest.to_string()),
+            None => span.clone(),
+        },
+        Span::Styled { text, style } => match text.strip_prefix(GAP) {
+            Some(rest) => Span::styled(rest, *style),
+            None => span.clone(),
+        },
         Span::RawAnsi(_) => span.clone(),
     }
 }
@@ -71,7 +81,10 @@ impl StatusLine {
                 )],
             },
             Self::Layout => {
-                vec![styled(&format!("{GAP}{}", screen.layout.label()), theme.muted)]
+                vec![styled(
+                    &format!("{GAP}{}", screen.layout.label()),
+                    theme.muted,
+                )]
             }
             Self::Context => vec![
                 styled(&format!("{GAP}ctx "), theme.muted),

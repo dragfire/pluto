@@ -453,13 +453,14 @@ mod tests {
     fn statusline_reorder_keeps_segment_gaps_consistent() {
         let mut screen = Screen::new();
         screen.statusline = StatusLineConfig::from_labels_with_order(
-            Some(
-                &["agent", "layout", "context", "input", "output", "model"].map(String::from),
-            ),
+            Some(&["agent", "layout", "context", "input", "output", "model"].map(String::from)),
             Some(&["layout", "agent", "context", "input", "output", "model"].map(String::from)),
         );
         let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
-        assert!(!status.starts_with(' '), "status must not open with a gap: {status:?}");
+        assert!(
+            !status.starts_with(' '),
+            "status must not open with a gap: {status:?}"
+        );
         assert!(
             status.contains("transcript  [build]"),
             "uniform gap before agent mid-line: {status:?}"
@@ -475,7 +476,10 @@ mod tests {
             None,
         );
         let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
-        assert!(!status.starts_with(' '), "status must not open with a gap: {status:?}");
+        assert!(
+            !status.starts_with(' '),
+            "status must not open with a gap: {status:?}"
+        );
         assert!(status.starts_with("transcript  ctx"), "status: {status:?}");
     }
 
