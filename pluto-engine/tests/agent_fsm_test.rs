@@ -1079,6 +1079,127 @@ mod run_loop_integration {
     }
 
     #[tokio::test]
+    async fn switching_yolo_policy_mid_session_changes_later_tool_grants() {
+        let workspace = tempfile::tempdir().unwrap();
+        let tool_call = |id: &str, command: &str| {
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: id.into(),
+                    name: "bash".to_string(),
+                    args: format!(r#"{{"command":"{command}"}}"#),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ]
+        };
+        let provider = ScriptedProvider::new(vec![
+            tool_call("ask-first", "printf first"),
+            text_turn("first complete"),
+            tool_call("auto-second", "printf second"),
+            text_turn("second complete"),
+            tool_call("ask-third", "printf third"),
+            text_turn("third complete"),
+        ]);
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "scripted",
+            Arc::new(provider),
+            vec![Arc::new(pluto_engine::tools::bash::BashTool)],
+            ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
+        );
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("yolo-toggle", input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("first prompt".to_string()))
+            .await
+            .unwrap();
+        let first_request = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalRequested { request_id, calls } => {
+                        assert_eq!(calls[0].id, "ask-first");
+                        break request_id;
+                    }
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        input_tx
+            .send(AgentInput::ApprovalResolved {
+                request_id: first_request.into(),
+                decision: ApprovalDecision::AllowOnce,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ToolResult { id, status, .. } if id == "ask-first" => {
+                        assert_eq!(status, pluto_engine::agent::ToolStatus::Ok);
+                    }
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    AgentEvent::TurnComplete => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        runner.set_approval_policy(ApprovalPolicy::AutoApprove);
+        input_tx
+            .send(AgentInput::Prompt("second prompt".to_string()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalRequested { .. } => {
+                        panic!("/yolo must suppress a later approval request")
+                    }
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    AgentEvent::ToolResult { id, status, .. } if id == "auto-second" => {
+                        assert_eq!(status, pluto_engine::agent::ToolStatus::Ok);
+                    }
+                    AgentEvent::TurnComplete => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        runner.set_approval_policy(ApprovalPolicy::Ask);
+        input_tx
+            .send(AgentInput::Prompt("third prompt".to_string()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalRequested { request_id, calls } => {
+                        assert_eq!(request_id, "ask-third");
+                        assert_eq!(calls[0].id, "ask-third");
+                        break;
+                    }
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
     async fn denying_missing_sandbox_returns_recoverable_tool_result() {
         let workspace = tempfile::tempdir().unwrap();
         let marker = workspace.path().join("denied.txt");
