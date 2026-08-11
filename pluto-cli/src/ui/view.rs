@@ -160,7 +160,7 @@ mod tests {
             .map(|line| line.plain_text())
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(zen_status, "  approvals auto");
+        assert_eq!(zen_status, "approvals auto");
     }
 
     #[test]
