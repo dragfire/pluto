@@ -1,0 +1,304 @@
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(40);
+static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
+
+pub fn require_tmux(test_name: &str) -> bool {
+    let available =
+        matches!(Command::new("tmux").arg("-V").output(), Ok(output) if output.status.success());
+    if available {
+        return true;
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "{test_name} requires tmux, but tmux is unavailable in CI"
+    );
+    eprintln!("skipping {test_name}: tmux is unavailable");
+    false
+}
+
+pub struct IsolatedHome {
+    root: tempfile::TempDir,
+}
+
+impl IsolatedHome {
+    pub fn mock_playback() -> Self {
+        Self::with_config(
+            r#"default_model = "mock/mock"
+
+[agent]
+active_provider = "mock"
+
+[models."mock/mock"]
+max_context_size = 200000
+model = "mock"
+provider = "mock"
+
+[models."mock/alternate"]
+max_context_size = 200000
+model = "alternate"
+provider = "mock"
+
+[providers.mock]
+api_key_env = "PLUTO_TEST_API_KEY"
+base_url = "http://localhost:1/v1"
+model = "mock"
+type = "openai"
+"#,
+        )
+    }
+
+    pub fn openai(base_url: &str) -> Self {
+        Self::with_config(&format!(
+            r#"default_model = "test/test-model"
+
+[agent]
+active_provider = "test"
+
+[models."test/test-model"]
+max_context_size = 200000
+model = "test-model"
+provider = "test"
+
+[providers.test]
+api_key_env = "PLUTO_TEST_API_KEY"
+base_url = "{base_url}"
+model = "test-model"
+type = "openai"
+"#
+        ))
+    }
+
+    fn with_config(config: &str) -> Self {
+        let root = tempfile::tempdir().expect("create isolated home");
+        let pluto = root.path().join(".pluto");
+        std::fs::create_dir_all(&pluto).expect("create isolated ~/.pluto");
+        std::fs::write(pluto.join("config.toml"), config).expect("write isolated config");
+        Self { root }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.root.path()
+    }
+}
+
+pub struct LaunchSpec<'a> {
+    pub binary: &'a Path,
+    pub args: Vec<String>,
+    pub workspace: &'a Path,
+    pub width: u16,
+    pub height: u16,
+    pub linger_after_exit: bool,
+}
+
+pub struct TmuxSession {
+    socket: String,
+    _home: IsolatedHome,
+    status_path: PathBuf,
+    pub window: String,
+    pub pane: String,
+}
+
+impl TmuxSession {
+    pub fn start(home: IsolatedHome, spec: LaunchSpec<'_>) -> Result<Self, String> {
+        let status_path = home.path().join("pluto-exit-status");
+        let args = spec
+            .args
+            .iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let linger = if spec.linger_after_exit {
+            "sleep 3; "
+        } else {
+            ""
+        };
+        let command = format!(
+            "cd {} && HOME={} PLUTO_TEST_API_KEY=test-key {} {}; pluto_status=$?; printf '%s\\n' \"$pluto_status\" > {}; {linger}exit $pluto_status",
+            shell_quote_path(spec.workspace),
+            shell_quote_path(home.path()),
+            shell_quote_path(spec.binary),
+            args,
+            shell_quote_path(&status_path),
+        );
+        let socket = format!(
+            "pluto-test-{}-{}",
+            std::process::id(),
+            NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut session = Self {
+            socket,
+            _home: home,
+            status_path,
+            window: String::new(),
+            pane: String::new(),
+        };
+        session.run_checked(&[
+            "new-session",
+            "-d",
+            "-s",
+            "pluto",
+            "-x",
+            &spec.width.to_string(),
+            "-y",
+            &spec.height.to_string(),
+            &command,
+        ])?;
+        let ids = session
+            .run_checked(&[
+                "display-message",
+                "-p",
+                "-t",
+                "pluto",
+                "#{window_id} #{pane_id}",
+            ])
+            .map_err(|error| {
+                let status = std::fs::read_to_string(&session.status_path)
+                    .unwrap_or_else(|status_error| format!("unavailable ({status_error})"));
+                format!("{error}; Pluto exit status: {status:?}")
+            })?;
+        let ids = String::from_utf8_lossy(&ids.stdout);
+        let (window, pane) = ids
+            .trim()
+            .split_once(' ')
+            .ok_or_else(|| format!("tmux reported no window/pane id: {ids:?}"))?;
+        session.window = window.to_string();
+        session.pane = pane.to_string();
+        Ok(session)
+    }
+
+    fn run(&self, args: &[&str]) -> std::io::Result<Output> {
+        Command::new("tmux")
+            .arg("-L")
+            .arg(&self.socket)
+            .arg("-f")
+            .arg("/dev/null")
+            .args(args)
+            .output()
+    }
+
+    pub fn run_checked(&self, args: &[&str]) -> Result<Output, String> {
+        let output = self.run(args).map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(format!(
+                "tmux {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(output)
+    }
+
+    pub fn capture_pane(&self, escapes: bool) -> String {
+        let mut args = vec!["capture-pane", "-p"];
+        if escapes {
+            args.push("-e");
+        }
+        args.extend_from_slice(&["-t", &self.pane, "-S", "-10000"]);
+        self.run_checked(&args)
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_else(|error| format!("<pane unavailable: {error}>"))
+    }
+
+    pub fn capture(&self) -> String {
+        self.capture_pane(false)
+    }
+
+    pub fn capture_until(&self, timeout: Duration, settled: impl Fn(&str) -> bool) -> String {
+        self.capture_pane_until(false, timeout, settled)
+    }
+
+    pub fn capture_pane_until(
+        &self,
+        escapes: bool,
+        timeout: Duration,
+        settled: impl Fn(&str) -> bool,
+    ) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let capture = self.capture_pane(escapes);
+            if settled(&capture) || Instant::now() >= deadline {
+                return capture;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    pub fn send_text(&self, text: &str) -> Result<(), String> {
+        self.run_checked(&["send-keys", "-t", &self.pane, "-l", text])
+            .map(|_| ())
+    }
+    pub fn send_enter(&self) -> Result<(), String> {
+        self.send_key("Enter")
+    }
+    pub fn send_escape(&self) -> Result<(), String> {
+        self.send_key("Escape")
+    }
+    pub fn send_ctrl_c(&self) -> Result<(), String> {
+        self.send_key("C-c")
+    }
+    fn send_key(&self, key: &str) -> Result<(), String> {
+        self.run_checked(&["send-keys", "-t", &self.pane, key])
+            .map(|_| ())
+    }
+
+    pub fn resize(&self, width: u16, height: u16) -> Result<(), String> {
+        let width = width.to_string();
+        let height = height.to_string();
+        self.run_checked(&[
+            "resize-window",
+            "-t",
+            &self.window,
+            "-x",
+            &width,
+            "-y",
+            &height,
+        ])?;
+        self.run_checked(&["resize-pane", "-t", &self.pane, "-x", &width, "-y", &height])
+            .map(|_| ())
+    }
+
+    pub fn child_running(&self) -> bool {
+        !self.status_path.exists()
+    }
+    pub fn exit_status_exists(&self) -> bool {
+        self.status_path.exists()
+    }
+
+    pub fn wait_for_exit(&self, timeout: Duration) -> Result<i32, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(status) = std::fs::read_to_string(&self.status_path) {
+                return status
+                    .trim()
+                    .parse()
+                    .map_err(|error| format!("invalid exit status {status:?}: {error}"));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "Pluto did not exit; child_running={}; pane:\n{}",
+                    self.child_running(),
+                    self.capture()
+                ));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+}
+
+impl Drop for TmuxSession {
+    fn drop(&mut self) {
+        let _ = self.run(&["kill-server"]);
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+fn shell_quote_path(path: &Path) -> String {
+    shell_quote(&path.display().to_string())
+}

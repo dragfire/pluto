@@ -2228,6 +2228,120 @@ tools = "maybe"
         loop_handle.abort();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_during_real_bash_kills_descendant_process_group() {
+        let workspace = tempfile::tempdir().unwrap();
+        let provider = MockProvider::new(
+            "mock",
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "bash-tree".into(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"sleep 600 & echo $! > descendant.pid; wait","execution":"host"}"#.to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+        );
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "mock",
+            Arc::new(provider),
+            vec![Arc::new(pluto_engine::tools::bash::BashTool)],
+            ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
+        );
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("bash-tree-cancel", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("start process tree".to_string()))
+            .await
+            .unwrap();
+
+        let request_id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let AgentEvent::ApprovalRequested { request_id, .. } =
+                    event_rx.recv().await.unwrap()
+                {
+                    break request_id;
+                }
+            }
+        })
+        .await
+        .expect("approval request timed out");
+        input_tx
+            .send(AgentInput::ApprovalResolved {
+                request_id: request_id.into(),
+                decision: ApprovalDecision::AllowOnce,
+            })
+            .await
+            .unwrap();
+
+        let mut collected = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let event = event_rx.recv().await.unwrap();
+                let started = matches!(event, AgentEvent::ToolStarted { .. });
+                collected.push(event);
+                if started {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("ToolStarted timed out; events={collected:?}"));
+
+        let pid_path = workspace.path().join("descendant.pid");
+        let pid = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(contents) = std::fs::read_to_string(&pid_path)
+                    && let Ok(pid) = contents.trim().parse::<libc::pid_t>()
+                {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("descendant PID was not written; events={collected:?}"));
+
+        input_tx.send(AgentInput::CancelRequested).await.unwrap();
+        let cancelled = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("TurnCancelled timed out; pid={pid}; events={collected:?}"))
+            .unwrap();
+        collected.push(cancelled.clone());
+        assert_eq!(cancelled, AgentEvent::TurnCancelled);
+        assert_eq!(
+            runner.state("bash-tree-cancel").await.unwrap(),
+            AgentState::Idle
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                // SAFETY: signal 0 only probes the kernel's process table.
+                let result = unsafe { libc::kill(pid, 0) };
+                if result == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("descendant {pid} survived cancellation; events={collected:?}"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), event_rx.recv())
+                .await
+                .is_err(),
+            "event arrived after cancellation; pid={pid}; events={collected:?}"
+        );
+        loop_handle.abort();
+    }
+
     #[tokio::test]
     async fn disallowed_tool_faults_without_execution() {
         let store = Arc::new(MockStore::new());

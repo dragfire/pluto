@@ -7,153 +7,12 @@
 
 #![cfg(unix)]
 
+pub mod support;
+
 use std::path::Path;
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
-
-struct TmuxServer {
-    socket: String,
-    // Kept alive for the lifetime of the Pluto process running in tmux.
-    _home: IsolatedHome,
-    /// `@n`, the window's own id. Targets are taken from tmux rather than
-    /// written as `pluto:0`, because a window's *index* depends on the
-    /// `base-index` option — a developer with `base-index 1` set has no window
-    /// 0, and every `-t pluto:0` here failed with "can't find window: 0".
-    window: String,
-    /// `%n`, the pane's own id, index-independent for the same reason
-    /// (`pane-base-index`).
-    pane: String,
-}
-
-impl TmuxServer {
-    fn start(workspace: &Path, binary: &Path, fixture: &Path) -> Result<Self, String> {
-        let home = IsolatedHome::new();
-        let command = format!(
-            "cd {} && HOME={} {} --mock-playback {}; pluto_status=$?; sleep 3; exit $pluto_status",
-            shell_quote(workspace),
-            shell_quote(home.path()),
-            shell_quote(binary),
-            shell_quote(fixture),
-        );
-        let socket = format!(
-            "pluto-resize-{}-{}",
-            std::process::id(),
-            NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
-        );
-        let mut server = Self {
-            socket,
-            _home: home,
-            window: String::new(),
-            pane: String::new(),
-        };
-        server.run_checked(&[
-            "new-session",
-            "-d",
-            "-s",
-            "pluto",
-            "-x",
-            "100",
-            "-y",
-            "30",
-            &command,
-        ])?;
-        // Ids, not indices: see the field docs. Asked for once, after the
-        // session exists, and used for every target from here on.
-        let ids = server.run_checked(&[
-            "display-message",
-            "-p",
-            "-t",
-            "pluto",
-            "#{window_id} #{pane_id}",
-        ])?;
-        let ids = String::from_utf8_lossy(&ids.stdout);
-        let (window, pane) = ids
-            .trim()
-            .split_once(' ')
-            .ok_or_else(|| format!("tmux reported no window/pane id: {ids:?}"))?;
-        server.window = window.to_string();
-        server.pane = pane.to_string();
-        Ok(server)
-    }
-
-    fn run(&self, args: &[&str]) -> std::io::Result<Output> {
-        Command::new("tmux")
-            .arg("-L")
-            .arg(&self.socket)
-            // The socket isolates this server's *state*; `-f` isolates its
-            // *configuration*. Without it the run inherits ~/.tmux.conf, and a
-            // regression test for pluto's reflow starts depending on whatever
-            // the developer happens to have set.
-            .arg("-f")
-            .arg("/dev/null")
-            .args(args)
-            .output()
-    }
-
-    fn run_checked(&self, args: &[&str]) -> Result<Output, String> {
-        let output = self.run(args).map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(format!(
-                "tmux {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        Ok(output)
-    }
-
-    /// The pane's full native history, scrollback included. With `escapes`,
-    /// tmux re-emits the SGR sequences it captured, which is the only way to
-    /// see what color a row was actually painted in.
-    fn capture_pane(&self, escapes: bool) -> String {
-        let mut args = vec!["capture-pane", "-p"];
-        if escapes {
-            args.push("-e");
-        }
-        args.extend_from_slice(&["-t", &self.pane, "-S", "-10000"]);
-        let output = self
-            .run_checked(&args)
-            .expect("capture tmux native history");
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    }
-
-    fn capture(&self) -> String {
-        self.capture_pane(false)
-    }
-
-    /// Capture until `settled` accepts what it sees, or `timeout` elapses.
-    ///
-    /// Returns the last capture either way. A timeout therefore falls through
-    /// to the caller's own assertions, which say what was actually wrong with
-    /// the frame — a bare "timed out" would describe nothing.
-    fn capture_until(&self, timeout: Duration, settled: impl Fn(&str) -> bool) -> String {
-        self.capture_pane_until(false, timeout, settled)
-    }
-
-    fn capture_pane_until(
-        &self,
-        escapes: bool,
-        timeout: Duration,
-        settled: impl Fn(&str) -> bool,
-    ) -> String {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let capture = self.capture_pane(escapes);
-            if settled(&capture) || Instant::now() >= deadline {
-                return capture;
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
-    }
-}
-
-/// How often [`TmuxServer::capture_until`] re-reads the pane. Short enough that
-/// the settled frame is caught promptly, long enough that polling is not itself
-/// a load on the machine running the test.
-const POLL_INTERVAL: Duration = Duration::from_millis(40);
+use support::{IsolatedHome, LaunchSpec, TmuxSession, require_tmux};
 
 /// Lines of the first turn, each of which must appear exactly once. Losing one
 /// means a rebuild dropped history; seeing one twice means a rebuild appended
@@ -180,24 +39,13 @@ fn borders_balanced(capture: &str) -> bool {
         })
 }
 
-impl Drop for TmuxServer {
-    fn drop(&mut self) {
-        let _ = self.run(&["kill-server"]);
-    }
-}
-
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
-}
-
 fn occurrences(haystack: &str, needle: &str) -> usize {
     haystack.match_indices(needle).count()
 }
 
 #[test]
 fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
-    if !tmux_available() {
-        eprintln!("skipping tmux resize regression: tmux is unavailable");
+    if !require_tmux("tmux resize regression") {
         return;
     }
 
@@ -212,8 +60,7 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
     // alternate screen goes with it and the capture is empty, so this test
     // used to be racing a shutdown it could not see.
     let fixture = package.join("fixtures/resize-reflow.jsonl");
-    let server =
-        TmuxServer::start(workspace, binary, &fixture).expect("start isolated tmux server");
+    let server = start_playback(workspace, binary, &fixture);
 
     // Wait on the app, not the clock. Under a parallel workspace run, process
     // start and every tmux round trip stretch far enough that a fixed sleep
@@ -230,28 +77,7 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
         // A detached one-pane tmux window has no sibling pane from which
         // `resize-pane` can take cells, so resize the owning window first.
         // The explicit pane resize remains the operation under test.
-        server
-            .run_checked(&[
-                "resize-window",
-                "-t",
-                &server.window,
-                "-x",
-                &width.to_string(),
-                "-y",
-                &height.to_string(),
-            ])
-            .expect("resize tmux window");
-        server
-            .run_checked(&[
-                "resize-pane",
-                "-t",
-                &server.pane,
-                "-x",
-                &width.to_string(),
-                "-y",
-                &height.to_string(),
-            ])
-            .expect("resize tmux pane");
+        server.resize(width, height).expect("resize tmux terminal");
         std::thread::sleep(Duration::from_millis(55));
     }
 
@@ -282,58 +108,19 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
     );
 }
 
-/// Whether tmux is usable here; both tests skip rather than fail without it.
-fn tmux_available() -> bool {
-    matches!(
-        Command::new("tmux").arg("-V").output(),
-        Ok(output) if output.status.success()
+fn start_playback(workspace: &Path, binary: &Path, fixture: &Path) -> TmuxSession {
+    TmuxSession::start(
+        IsolatedHome::mock_playback(),
+        LaunchSpec {
+            binary,
+            args: vec!["--mock-playback".into(), fixture.display().to_string()],
+            workspace,
+            width: 100,
+            height: 30,
+            linger_after_exit: true,
+        },
     )
-}
-
-/// A `HOME` of its own, holding the minimum config `bootstrap::run` demands.
-///
-/// Every tmux scenario uses this home so persisted layout, theme, model, and
-/// resize-reflow settings cannot affect the frame or be changed by the test.
-struct IsolatedHome {
-    root: tempfile::TempDir,
-}
-
-impl IsolatedHome {
-    fn new() -> Self {
-        let root = tempfile::tempdir().expect("temp home");
-        let pluto = root.path().join(".pluto");
-        std::fs::create_dir_all(&pluto).expect("temp ~/.pluto");
-        std::fs::write(
-            pluto.join("config.toml"),
-            r#"default_model = "mock/mock"
-
-[agent]
-active_provider = "mock"
-
-[models."mock/mock"]
-max_context_size = 200000
-model = "mock"
-provider = "mock"
-
-[models."mock/alternate"]
-max_context_size = 200000
-model = "alternate"
-provider = "mock"
-
-[providers.mock]
-api_key_env = "DUMMY_KEY"
-base_url = "http://localhost:1/v1"
-model = "mock"
-type = "openai"
-"#,
-        )
-        .expect("temp config");
-        Self { root }
-    }
-
-    fn path(&self) -> &Path {
-        self.root.path()
-    }
+    .expect("start isolated tmux server")
 }
 
 /// The SGR foreground sequence tmux reports for a theme role, e.g.
@@ -361,8 +148,7 @@ fn role_sequence(
 /// `ActiveRenderer::set_theme` schedules the reflow that purges and replays it.
 #[test]
 fn theme_switch_repaints_cemented_native_history() {
-    if !tmux_available() {
-        eprintln!("skipping tmux theme regression: tmux is unavailable");
+    if !require_tmux("tmux theme regression") {
         return;
     }
 
@@ -377,8 +163,7 @@ fn theme_switch_repaints_cemented_native_history() {
     // Themes resolve relative to the working directory, so the workspace root
     // is not incidental here — from anywhere else the catalog is empty and
     // every switch is rejected.
-    let server =
-        TmuxServer::start(workspace, binary, &fixture).expect("start isolated tmux server");
+    let server = start_playback(workspace, binary, &fixture);
 
     let started = server.capture_until(Duration::from_secs(15), |capture| {
         capture.contains(TURN_ONE[3])
@@ -447,8 +232,7 @@ fn theme_switch_repaints_cemented_native_history() {
 /// blank band before the composer.
 #[test]
 fn model_switch_closes_the_palette_without_a_blank_band() {
-    if !tmux_available() {
-        eprintln!("skipping tmux model-switch regression: tmux is unavailable");
+    if !require_tmux("tmux model-switch regression") {
         return;
     }
 
@@ -458,8 +242,7 @@ fn model_switch_closes_the_palette_without_a_blank_band() {
         .expect("pluto-cli package has a workspace parent");
     let binary = Path::new(env!("CARGO_BIN_EXE_pluto-cli"));
     let fixture = package.join("fixtures/resize-reflow.jsonl");
-    let server =
-        TmuxServer::start(workspace, binary, &fixture).expect("start isolated tmux server");
+    let server = start_playback(workspace, binary, &fixture);
     let started = server.capture_until(Duration::from_secs(15), |capture| {
         capture.contains(TURN_ONE[3])
     });

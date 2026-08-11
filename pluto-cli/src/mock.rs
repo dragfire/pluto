@@ -453,27 +453,34 @@ async fn play_interactive_segment<H: HistoryStore>(
     segment: &FixtureSegment,
     input_rx: &mut mpsc::Receiver<AgentInput>,
     control_tx: &mpsc::Sender<UiCommand>,
-) -> bool {
+) -> InteractiveOutcome {
     let started = tokio::time::Instant::now();
     for line in &segment.lines {
         let delay = line.at_ms.saturating_sub(segment.base_at_ms);
         tokio::select! {
             incoming = input_rx.recv() => match incoming {
-                Some(AgentInput::CancelRequested) => return true,
+                Some(AgentInput::CancelRequested) => return InteractiveOutcome::Cancelled,
                 Some(AgentInput::Prompt(_)) => {}
                 Some(_) => {}
-                None => return false,
+                None => return InteractiveOutcome::Stop,
             },
             _ = tokio::time::sleep_until(started + Duration::from_millis(delay)) => {}
         }
         if !play_line(runner, line, control_tx).await {
-            return false;
+            return InteractiveOutcome::Stop;
         }
         if matches!(line.action, FixtureAction::Quit) {
-            return false;
+            return InteractiveOutcome::Stop;
         }
     }
-    true
+    InteractiveOutcome::Completed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InteractiveOutcome {
+    Completed,
+    Cancelled,
+    Stop,
 }
 
 pub async fn fixture_engine<H: HistoryStore>(
@@ -507,8 +514,14 @@ pub async fn fixture_engine<H: HistoryStore>(
         }
         let segment = &fixture_segments[segment_index % fixture_segments.len()];
         segment_index += 1;
-        if !play_interactive_segment(&runner, segment, &mut input_rx, &control_tx).await {
-            return;
+        match play_interactive_segment(&runner, segment, &mut input_rx, &control_tx).await {
+            InteractiveOutcome::Completed => {}
+            InteractiveOutcome::Cancelled => {
+                if runner.emit(AgentEvent::TurnCancelled).await.is_err() {
+                    return;
+                }
+            }
+            InteractiveOutcome::Stop => return,
         }
     }
 }
@@ -632,11 +645,15 @@ pub async fn mock_engine<H: HistoryStore>(
         script_index += 1;
         let events = events_for(script).into_iter();
 
+        let mut cancelled = false;
         for event in events {
             let should_emit = tokio::select! {
                 incoming = input_rx.recv() => {
                     match incoming {
-                        Some(AgentInput::CancelRequested) => false,
+                        Some(AgentInput::CancelRequested) => {
+                            cancelled = true;
+                            false
+                        },
                         Some(AgentInput::Prompt(_)) => true,
                         Some(_) => true,
                         None => return,
@@ -651,6 +668,9 @@ pub async fn mock_engine<H: HistoryStore>(
             if runner.emit(event).await.is_err() {
                 return;
             }
+        }
+        if cancelled && runner.emit(AgentEvent::TurnCancelled).await.is_err() {
+            return;
         }
     }
 }
@@ -689,11 +709,18 @@ pub fn spawn<H: HistoryStore + 'static>(
 mod tests {
     use super::{
         ALL_FIXTURES, FIXTURES_DIR, FixtureAction, MockMode, MockScript, UNREGISTERED_FIXTURES,
-        events_for, load_all_fixtures, load_fixture, parse_fixture, parse_mode, segments,
+        events_for, fixture_engine, load_all_fixtures, load_fixture, mock_engine, parse_fixture,
+        parse_mode, segments,
     };
     use crate::ui::toolview::call_target;
     use std::path::Path;
-    use pluto_engine::agent::AgentEvent;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use pluto_engine::agent::{Agent, AgentEvent, AgentInput, AgentRunner, AgentSpec, ToolFilter};
+    use pluto_engine::providers::LlmProviderRegistry;
+    use pluto_engine::store::SqliteStore;
+    use pluto_engine::tools::{ExecutionContext, ToolRegistry};
     use pluto_tui::markdown;
     use pluto_tui::render::Span;
     use pluto_tui::theme::Theme;
@@ -708,6 +735,113 @@ mod tests {
                 Some(AgentEvent::TurnComplete | AgentEvent::Error(_))
             ));
         }
+    }
+
+    async fn mock_runner() -> (
+        Arc<AgentRunner<SqliteStore>>,
+        mpsc::Sender<AgentInput>,
+        mpsc::Receiver<AgentInput>,
+        mpsc::Receiver<AgentEvent>,
+    ) {
+        let store = Arc::new(SqliteStore::connect(":memory:").await.unwrap());
+        let (event_tx, event_rx) = mpsc::channel(32);
+        let (input_tx, input_rx) = mpsc::channel(32);
+        let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
+            name: "mock-test".into(),
+            provider: "unused".into(),
+            system_prompt: String::new(),
+            tools: ToolFilter::None,
+            max_turns: 1,
+            max_history_bytes: None,
+        });
+        let runner = Arc::new(AgentRunner::new(
+            store,
+            LlmProviderRegistry::new(),
+            ToolRegistry::new(),
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            event_tx,
+            input_tx.clone(),
+            spec,
+        ));
+        (runner, input_tx, input_rx, event_rx)
+    }
+
+    #[tokio::test]
+    async fn built_in_mock_cancellation_emits_once_and_advances_script() {
+        let (runner, input_tx, input_rx, mut event_rx) = mock_runner().await;
+        let task = tokio::spawn(mock_engine(runner, input_rx));
+        input_tx
+            .send(AgentInput::Prompt("first".into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(AgentEvent::TextChunk(_))
+        ));
+        input_tx.send(AgentInput::CancelRequested).await.unwrap();
+        assert_eq!(event_rx.recv().await, Some(AgentEvent::TurnCancelled));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), event_rx.recv())
+                .await
+                .is_err()
+        );
+
+        input_tx
+            .send(AgentInput::Prompt("second".into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(AgentEvent::ReasoningChunk(_))
+        ));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn fixture_mock_cancellation_emits_once_and_advances_segment() {
+        let fixture_dir = tempfile::tempdir().unwrap();
+        let fixture = fixture_dir.path().join("interactive.jsonl");
+        std::fs::write(
+            &fixture,
+            concat!(
+                "{\"at_ms\":0,\"kind\":\"prompt\",\"text\":\"one\"}\n",
+                "{\"at_ms\":10,\"kind\":\"text_chunk\",\"text\":\"first-start\"}\n",
+                "{\"at_ms\":1000,\"kind\":\"text_chunk\",\"text\":\"first-tail\"}\n",
+                "{\"at_ms\":1100,\"kind\":\"turn_complete\"}\n",
+                "{\"at_ms\":1200,\"kind\":\"prompt\",\"text\":\"two\"}\n",
+                "{\"at_ms\":1210,\"kind\":\"text_chunk\",\"text\":\"second-start\"}\n",
+                "{\"at_ms\":2200,\"kind\":\"turn_complete\"}\n"
+            ),
+        )
+        .unwrap();
+        let (runner, input_tx, input_rx, mut event_rx) = mock_runner().await;
+        let (control_tx, _control_rx) = mpsc::channel(8);
+        let task = tokio::spawn(fixture_engine(runner, fixture, input_rx, control_tx));
+        input_tx
+            .send(AgentInput::Prompt("first".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            event_rx.recv().await,
+            Some(AgentEvent::TextChunk("first-start".into()))
+        );
+        input_tx.send(AgentInput::CancelRequested).await.unwrap();
+        assert_eq!(event_rx.recv().await, Some(AgentEvent::TurnCancelled));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), event_rx.recv())
+                .await
+                .is_err()
+        );
+
+        input_tx
+            .send(AgentInput::Prompt("second".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            event_rx.recv().await,
+            Some(AgentEvent::TextChunk("second-start".into()))
+        );
+        task.abort();
     }
 
     #[test]
