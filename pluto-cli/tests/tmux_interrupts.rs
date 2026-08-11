@@ -147,6 +147,15 @@ async fn cancelled_provider_turn_resumes_idle_with_history_and_accepts_a_new_pro
     resumed.send_text("prompt after process resume").unwrap();
     resumed.send_enter().unwrap();
     wait_for_request_count(&mock_server, 2, &resumed).await;
+    let requests = mock_server.received_requests().await.unwrap();
+    let second_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let second_body = second_body.to_string();
+    assert!(
+        second_body.contains("persist this cancelled prompt")
+            && second_body.contains("interrupted by the user")
+            && second_body.contains("prompt after process resume"),
+        "resumed request omitted durable cancelled-turn context: {second_body}"
+    );
     exit_cleanly(&resumed);
 }
 
@@ -363,6 +372,49 @@ async fn double_ctrl_c_exits_cleanly() {
 
     session.send_ctrl_c().unwrap();
     assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn double_ctrl_c_during_active_turn_persists_process_ended_for_resume() {
+    if !require_tmux("tmux active-turn shutdown resume regression") {
+        return;
+    }
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_delay(Duration::from_secs(60)),
+        )
+        .mount(&mock_server)
+        .await;
+    let workspace = workspace();
+    let home = IsolatedHome::openai(&format!("{}/v1", mock_server.uri()));
+    let first = launch_openai(home.clone(), workspace, Vec::new());
+    first.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    first.send_text("persist active shutdown").unwrap();
+    first.send_enter().unwrap();
+    wait_for_request_count(&mock_server, 1, &first).await;
+
+    first.send_ctrl_c().unwrap();
+    first.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
+    first.send_ctrl_c().unwrap();
+    assert_eq!(first.wait_for_exit(TIMEOUT).unwrap(), 0);
+    drop(first);
+
+    let resumed = launch_openai(home, workspace, vec!["--resume".into()]);
+    let restored = resumed.capture_until(TIMEOUT, |pane| {
+        pane.contains("persist active shutdown")
+            && pane.contains("Interrupted because Pluto exited")
+            && pane.contains("│ ›")
+    });
+    assert!(
+        restored.contains("Interrupted because Pluto exited") && restored.contains("│ ›"),
+        "active shutdown did not restore a durable ProcessEnded marker:\n{restored}"
+    );
+    assert_eq!(mock_server.received_requests().await.unwrap().len(), 1);
+    exit_cleanly(&resumed);
 }
 
 async fn wait_for_request_count(server: &MockServer, expected: usize, session: &TmuxSession) {

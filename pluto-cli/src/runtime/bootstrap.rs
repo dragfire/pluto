@@ -172,11 +172,32 @@ pub async fn run() -> Result<()> {
     let (session_id, resumed) = match resume_arg(&args)? {
         Some(target) => {
             let id = resolve_session(db.as_ref(), target).await?;
-            let history = db.load_history(&id).await?;
-            // A session interrupted mid-turn has no tasks still running, so it
-            // resumes idle rather than waiting on tools that died with it.
-            db.update_state(&id, pluto_engine::agent::AgentState::Idle)
+            let state = db.get_state(&id).await?;
+            if matches!(
+                state,
+                pluto_engine::agent::AgentState::AwaitingLlm { .. }
+                    | pluto_engine::agent::AgentState::AwaitingApproval { .. }
+                    | pluto_engine::agent::AgentState::ExecutingTools { .. }
+            ) {
+                let unresolved = match &state {
+                    pluto_engine::agent::AgentState::AwaitingApproval { calls, .. } => {
+                        calls.iter().map(|call| call.id.clone()).collect::<Vec<_>>()
+                    }
+                    pluto_engine::agent::AgentState::ExecutingTools { pending } => {
+                        pending.iter().cloned().collect()
+                    }
+                    pluto_engine::agent::AgentState::AwaitingLlm { .. }
+                    | pluto_engine::agent::AgentState::Faulted(_)
+                    | pluto_engine::agent::AgentState::Idle => Vec::new(),
+                };
+                db.finalize_interruption(
+                    &id,
+                    &unresolved,
+                    pluto_engine::store::InterruptionCause::ProcessEnded,
+                )
                 .await?;
+            }
+            let history = db.load_entries(&id).await?;
             (id, history)
         }
         None => (uuid::Uuid::new_v4().to_string(), Vec::new()),

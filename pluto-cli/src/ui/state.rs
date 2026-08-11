@@ -133,10 +133,10 @@ impl UiState {
     /// transition — not a reducer path, and never called once the loop runs.
     pub fn restore_transcript(
         &mut self,
-        messages: &[pluto_engine::store::Message],
+        entries: &[pluto_engine::store::HistoryEntry],
         blocks_shown: usize,
     ) {
-        self.model.restore(messages, blocks_shown);
+        self.model.restore_entries(entries, blocks_shown);
     }
 
     /// Normalize the model into a render-ready frame, applying the
@@ -601,6 +601,11 @@ mod tests {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("first");
         state.screen_mut().submit_input();
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolStarted {
+            id: "c1".into(),
+            name: "bash".into(),
+            args: "sleep 30".into(),
+        })));
         state.reduce(UiEvent::Key(Key::Esc));
         assert!(state.screen().is_cancelling());
 
@@ -661,6 +666,16 @@ mod tests {
             state.screen().is_cancelling(),
             "a stray in-flight chunk must not downgrade Cancelling to Busy"
         );
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolResult {
+            id: "c1".into(),
+            name: "bash".into(),
+            output: "cancelled".into(),
+            status: ToolStatus::Cancelled,
+        })));
+        assert!(matches!(
+            &state.screen().live,
+            LiveContent::Spinner { label } if label == "Cancelling"
+        ));
 
         let effects = state.reduce(UiEvent::Key(Key::Enter));
         assert!(

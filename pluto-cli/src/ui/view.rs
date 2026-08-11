@@ -1418,6 +1418,7 @@ mod tests {
             match status {
                 ToolStatus::Ok => assert!(joined.contains("✓"), "{joined}"),
                 ToolStatus::Err => assert!(joined.contains("✗"), "{joined}"),
+                ToolStatus::Cancelled => assert!(joined.contains("⊘"), "{joined}"),
             }
             assert!(joined.contains("Bash"), "{joined}");
             assert!(joined.contains("file1"), "{joined}");

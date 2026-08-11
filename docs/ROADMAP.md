@@ -75,8 +75,7 @@ label did not survive contact with the implementation. See `pluto-cli/src/ui/ARC
 ## Future Ideas
 
 - [ ] `RepoMapTool` — make repo map an on-demand tool instead of static system prompt.
-- [ ] `pluto-cli` polish — `.pluto_history` file, error recovery. (Graceful Escape cancellation is done; the
-      cancellation path is being upgraded from "UI clears busy immediately" to an acknowledged
-      `Busy -> Cancelling -> Idle` protocol — see `docs/plans/ARCHITECTURE_CODE_QUALITY_REVIEW.md`.)
+- [ ] `pluto-cli` polish — `.pluto_history` file and broader provider error recovery. Durable
+      acknowledged cancellation and cross-process interruption recovery are implemented.
 - [ ] Web UI frontend consuming the `pluto-server` SSE stream.
 - [ ] **DAG YAML Orchestration**: Elevate the engine to parse a `pipeline.yaml` DAG graph, deterministically routing execution between specialized agents across a shared `SqliteStore` blackboard (a Rust-native declarative alternative to LangGraph).

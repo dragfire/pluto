@@ -7,7 +7,11 @@ use sqlx::{
 
 use crate::{
     agent::AgentState,
-    store::{HistoryStore, Message, Result, Role, SessionSummary, StoreError},
+    providers::ToolCallId,
+    store::{
+        HistoryEntry, HistoryStore, InterruptionCause, Message, Result, Role, SessionSummary,
+        StoreError,
+    },
 };
 
 pub struct SqliteStore {
@@ -23,8 +27,7 @@ impl SqliteStore {
     /// replacing the old `AwaitingUser`/`Finished` enum. Older rows cannot be
     /// deserialized into the new enum, so the `agent_states` table is wiped
     /// once on the first connect at v1.
-    #[allow(dead_code)]
-    const SCHEMA_VERSION: i64 = 3;
+    const SCHEMA_VERSION: i64 = 4;
 
     pub async fn connect(path: &str) -> Result<Self> {
         let options = SqliteConnectOptions::new()
@@ -61,7 +64,9 @@ impl SqliteStore {
                    content TEXT NOT NULL,
                    tool_call_id TEXT,
                    tool_calls_json TEXT,
-                   reasoning TEXT
+                   reasoning TEXT,
+                   entry_kind TEXT NOT NULL DEFAULT 'message',
+                   interruption_cause TEXT
             )",
         )
         .execute(&pool)
@@ -161,16 +166,49 @@ impl SqliteStore {
             tracing::info!(from = current.max(2), to = 3, "schema migration applied");
         }
 
+        if current < 4 {
+            let has_kind: bool = sqlx::query_scalar(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'entry_kind'",
+            )
+            .fetch_one(pool)
+            .await?;
+            if !has_kind {
+                sqlx::query(
+                    "ALTER TABLE messages ADD COLUMN entry_kind TEXT NOT NULL DEFAULT 'message'",
+                )
+                .execute(pool)
+                .await?;
+            }
+            let has_cause: bool = sqlx::query_scalar(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'interruption_cause'",
+            )
+            .fetch_one(pool)
+            .await?;
+            if !has_cause {
+                sqlx::query("ALTER TABLE messages ADD COLUMN interruption_cause TEXT")
+                    .execute(pool)
+                    .await?;
+            }
+            sqlx::query(
+                "INSERT INTO schema_meta (key, value) VALUES ('version', ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(Self::SCHEMA_VERSION.to_string())
+            .execute(pool)
+            .await?;
+            tracing::info!(from = current.max(3), to = 4, "schema migration applied");
+        }
+
         Ok(())
     }
 }
 
 #[async_trait]
 impl HistoryStore for SqliteStore {
-    async fn load_history(&self, session_id: &str) -> Result<Vec<Message>> {
-        let rows: Vec<(Role, String, Option<String>, Option<String>, Option<String>)> =
+    async fn load_entries(&self, session_id: &str) -> Result<Vec<HistoryEntry>> {
+        let rows: Vec<(Role, String, Option<String>, Option<String>, Option<String>, String, Option<String>)> =
             sqlx::query_as(
-                "SELECT role, content, tool_call_id, tool_calls_json, reasoning
+                "SELECT role, content, tool_call_id, tool_calls_json, reasoning, entry_kind, interruption_cause
              FROM messages WHERE session_id = ? ORDER BY id",
             )
             .bind(session_id)
@@ -179,7 +217,42 @@ impl HistoryStore for SqliteStore {
 
         rows.into_iter()
             .map(
-                |(role, content, tool_call_id, tool_calls_json, reasoning)| {
+                |(
+                    role,
+                    content,
+                    tool_call_id,
+                    tool_calls_json,
+                    reasoning,
+                    entry_kind,
+                    interruption_cause,
+                )| {
+                    let cause = || match interruption_cause.as_deref() {
+                        Some("user_cancellation") => Ok(InterruptionCause::UserCancellation),
+                        Some("process_ended") => Ok(InterruptionCause::ProcessEnded),
+                        other => Err(StoreError::InvalidEntry {
+                            session_id: session_id.to_string(),
+                            detail: format!("unknown interruption cause {other:?}"),
+                        }),
+                    };
+                    if entry_kind == "turn_interrupted" {
+                        return Ok(HistoryEntry::TurnInterrupted { cause: cause()? });
+                    }
+                    if entry_kind == "tool_cancelled" {
+                        let id = tool_call_id.ok_or_else(|| StoreError::InvalidEntry {
+                            session_id: session_id.to_string(),
+                            detail: "cancelled tool entry has no tool_call_id".to_string(),
+                        })?;
+                        return Ok(HistoryEntry::ToolCancelled {
+                            tool_call_id: ToolCallId::new(id),
+                            cause: cause()?,
+                        });
+                    }
+                    if entry_kind != "message" {
+                        return Err(StoreError::InvalidEntry {
+                            session_id: session_id.to_string(),
+                            detail: format!("unknown entry kind {entry_kind:?}"),
+                        });
+                    }
                     let tool_calls = tool_calls_json
                         .map(|json| {
                             serde_json::from_str(&json).map_err(|source| {
@@ -191,13 +264,13 @@ impl HistoryStore for SqliteStore {
                         })
                         .transpose()?
                         .unwrap_or_default();
-                    Ok(Message {
+                    Ok(HistoryEntry::Message(Message {
                         role,
                         content,
                         tool_call_id,
                         tool_calls,
                         reasoning,
-                    })
+                    }))
                 },
             )
             .collect()
@@ -258,6 +331,75 @@ impl HistoryStore for SqliteStore {
         Ok(())
     }
 
+    async fn finalize_interruption(
+        &self,
+        session_id: &str,
+        unresolved: &[ToolCallId],
+        cause: InterruptionCause,
+    ) -> Result<Vec<ToolCallId>> {
+        let mut tx = self.pool.begin().await?;
+        let already_interrupted: bool = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT entry_kind = 'turn_interrupted'
+                FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 1), 0)",
+        )
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if already_interrupted {
+            tx.rollback().await?;
+            return Ok(Vec::new());
+        }
+
+        let cause_text = match cause {
+            InterruptionCause::UserCancellation => "user_cancellation",
+            InterruptionCause::ProcessEnded => "process_ended",
+        };
+        let mut cancelled = Vec::new();
+        for id in unresolved {
+            let has_result: bool = sqlx::query_scalar(
+                "SELECT COUNT(*) > 0 FROM messages
+                 WHERE session_id = ? AND tool_call_id = ?
+                   AND (role = 'tool' OR entry_kind = 'tool_cancelled')",
+            )
+            .bind(session_id)
+            .bind(id.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+            if !has_result {
+                sqlx::query(
+                    "INSERT INTO messages
+                     (session_id, role, content, tool_call_id, entry_kind, interruption_cause)
+                     VALUES (?, 'tool', '', ?, 'tool_cancelled', ?)",
+                )
+                .bind(session_id)
+                .bind(id.as_str())
+                .bind(cause_text)
+                .execute(&mut *tx)
+                .await?;
+                cancelled.push(id.clone());
+            }
+        }
+        sqlx::query(
+            "INSERT INTO messages
+             (session_id, role, content, entry_kind, interruption_cause)
+             VALUES (?, 'system', '', 'turn_interrupted', ?)",
+        )
+        .bind(session_id)
+        .bind(cause_text)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO agent_states (session_id, state_json) VALUES (?, ?)
+             ON CONFLICT(session_id) DO UPDATE SET state_json = excluded.state_json",
+        )
+        .bind(session_id)
+        .bind(Json(AgentState::Idle))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(cancelled)
+    }
+
     async fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         // The opening prompt comes from the session's lowest-id user message,
         // which is the request that started it; ordering is by highest id, the
@@ -302,6 +444,101 @@ mod tests {
             .await
             .unwrap();
         assert!(store.get_state("session").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn interruption_finalization_is_atomic_typed_and_idempotent() {
+        use crate::providers::ToolCallId;
+        use crate::store::{HistoryEntry, InterruptionCause};
+
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        store
+            .update_state(
+                "session",
+                AgentState::ExecutingTools {
+                    pending: [ToolCallId::new("pending".into())].into_iter().collect(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let marked = store
+            .finalize_interruption(
+                "session",
+                &[ToolCallId::new("pending".into())],
+                InterruptionCause::UserCancellation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(marked, vec![ToolCallId::new("pending".into())]);
+        assert_eq!(store.get_state("session").await.unwrap(), AgentState::Idle);
+        assert_eq!(
+            store.load_entries("session").await.unwrap(),
+            vec![
+                HistoryEntry::ToolCancelled {
+                    tool_call_id: ToolCallId::new("pending".into()),
+                    cause: InterruptionCause::UserCancellation,
+                },
+                HistoryEntry::TurnInterrupted {
+                    cause: InterruptionCause::UserCancellation,
+                },
+            ]
+        );
+
+        assert!(
+            store
+                .finalize_interruption(
+                    "session",
+                    &[ToolCallId::new("pending".into())],
+                    InterruptionCause::UserCancellation,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.load_entries("session").await.unwrap().len(), 2);
+        let provider_history = store.load_history("session").await.unwrap();
+        assert_eq!(provider_history[0].role, crate::store::Role::Tool);
+        assert_eq!(provider_history[0].tool_call_id.as_deref(), Some("pending"));
+        assert_eq!(provider_history[1].role, crate::store::Role::System);
+        assert!(
+            provider_history[1]
+                .content
+                .contains("interrupted by the user")
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_tool_results_are_not_rewritten_as_cancelled() {
+        use crate::providers::ToolCallId;
+        use crate::store::{InterruptionCause, Message, Role};
+
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        store
+            .save_message(
+                "session",
+                Message {
+                    role: Role::Tool,
+                    content: "done".into(),
+                    tool_call_id: Some("done".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+            )
+            .await
+            .unwrap();
+        let marked = store
+            .finalize_interruption(
+                "session",
+                &[
+                    ToolCallId::new("done".into()),
+                    ToolCallId::new("pending".into()),
+                ],
+                InterruptionCause::ProcessEnded,
+            )
+            .await
+            .unwrap();
+        assert_eq!(marked, vec![ToolCallId::new("pending".into())]);
     }
 
     /// Every role a conversation uses must survive the round trip it will

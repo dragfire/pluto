@@ -127,8 +127,11 @@ Idle --Prompt--> AwaitingLlm --no calls--> Idle
                                                                           ▼
                                                                    AwaitingLlm
 
-CancelRequested returns an approval/tool operation to Idle; LLM cancellation
-returns to Idle after the streaming task preserves any partial response.
+`CancelRequested` first stops and joins provider/tool work. The runner then
+atomically persists partial output, cancelled results for unresolved calls, a
+typed interruption cause, and `Idle`; only after that commit does it emit
+`TurnCancelled`. The composer therefore remains locked in `Cancelling` until
+the durable history is provider-valid and no cancelled work remains alive.
 ```
 
 - `Idle` — no turn in progress.
@@ -145,7 +148,7 @@ Pure transition logic lives in the standalone `transition(state, input) -> state
 
 When `LlmCompleted` carries a non-empty `calls` list, `run_loop` emits one `AgentEvent::ToolBatch` announcing the whole batch, then calls `self.spawn_tool_task(...)` **once per call** (`agent/runner.rs`, the `AwaitingLlm -> ExecutingTools` arm), each producing its own `tokio::task::JoinHandle` stored in a `HashMap<ToolCallId, JoinHandle>`. This is not `futures::join_all` — the old document's claim was wrong on the specific primitive. The practical difference matters: because each call is an independently-tracked task, `CancelRequested` can `.abort()` each handle individually (`run_loop`'s `ExecutingTools` cancel arm), rather than needing the whole joined future to resolve.
 
-Each `spawn_tool_task` emits `ToolStarted`, calls `ToolRegistry::execute_call` with an unforgeable-in-downstream-crates `ExecutionGrant`, emits `ToolResult`, persists the result as a `Role::Tool` message, and reports `ToolCompleted`/`ToolFailed` back on the input channel. `run_loop` first applies the static `ToolFilter`, then asks each tool for its execution requirement. A batch containing host-bound calls is retained in `AwaitingApproval`; only a matching `ApprovalResolved` can construct the crate-private host grant and dispatch it.
+Each `spawn_tool_task` emits `ToolStarted`, calls `ToolRegistry::execute_call` with an unforgeable-in-downstream-crates `ExecutionGrant`, persists the result as a `Role::Tool` message, emits `ToolResult`, and reports `ToolCompleted`/`ToolFailed` back on the input channel. Persistence precedes the result event so cancellation cannot misclassify a completed call. `run_loop` first applies the static `ToolFilter`, then asks each tool for its execution requirement. A batch containing host-bound calls is retained in `AwaitingApproval`; only a matching `ApprovalResolved` can construct the crate-private host grant and dispatch it.
 
 ## Security posture — read this before assuming isolation
 
@@ -212,7 +215,9 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## Persistence
 
-`pluto-engine/src/store/` defines the `HistoryStore` trait (`load_history`, `save_message`, `get_state`, `update_state`, plus session listing) and `SqliteStore`, a `sqlx`-backed SQLite implementation. `AgentState` is persisted as JSON only on variant change (see FSM section above). On boot, `run_loop` treats a persisted `AwaitingLlm`/`ExecutingTools` state as an interrupted operation from a previous process and immediately coerces it to `Faulted` (`agent/runner.rs`, top of `run_loop`) — there is no live task behind a freshly-loaded in-flight state, so continuing to treat it as live would wedge the session. The doc comment on `run_loop` flags this as an **open item**: this recovery-on-boot behavior is currently masked because the `agent_states` table is wiped at startup (Phase 0); a durable "resume across restarts" story needs a reconcile-on-boot decision before that wipe is relaxed. Treat cross-restart durability as **planned/not implemented**, not as a working feature.
+`pluto-engine/src/store/` defines the `HistoryStore` trait and `SqliteStore`, a `sqlx`-backed SQLite implementation. Schema v4 stores `HistoryEntry::Message`, `ToolCancelled`, and `TurnInterrupted` with a typed `InterruptionCause`. Cancellation finalization is one transaction: it inserts results only for unresolved calls, appends one interruption, and writes `Idle`. Provider assembly converts cancelled calls to matching tool messages and the interruption to a system annotation, preserving tool-call/result ordering.
+
+On boot, persisted `AwaitingLlm`, `AwaitingApproval`, or `ExecutingTools` state is stale because no task survives the old process. Startup reconciles it idempotently with `ProcessEnded` before transcript restoration, restores partial reasoning/content and cancelled tools, and starts the actor in editable `Idle`. It never implicitly restarts provider or tool work. Graceful shutdown uses the same reconciliation path.
 
 ## Providers
 

@@ -196,6 +196,12 @@ impl RenderCase {
                     name: "bash".into(),
                     args: "long-running operation".into(),
                 });
+                screen.on_event(AgentEvent::ToolResult {
+                    id: "cancelled-tool".into(),
+                    name: "bash".into(),
+                    output: "Tool call cancelled because the user interrupted the turn.".into(),
+                    status: ToolStatus::Cancelled,
+                });
                 screen.on_event(AgentEvent::TurnCancelled);
             }
             Workload::Overflow => {

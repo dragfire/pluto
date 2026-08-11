@@ -20,7 +20,7 @@ use pluto_engine::providers::{
     ToolCallId,
 };
 use pluto_engine::registry::Named;
-use pluto_engine::store::{HistoryStore, Message};
+use pluto_engine::store::{HistoryStore, Message, Role};
 use pluto_engine::tools::{
     ApprovalPolicy, ApprovalReason, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig,
     GrantResolution, Tool, ToolError, ToolOutput, ToolRegistry,
@@ -166,11 +166,19 @@ impl MockStore {
 
 #[async_trait]
 impl HistoryStore for MockStore {
-    async fn load_history(
+    async fn load_entries(
         &self,
         _session_id: &str,
-    ) -> std::result::Result<Vec<Message>, pluto_engine::store::StoreError> {
-        Ok(self.messages.lock().unwrap().clone())
+    ) -> std::result::Result<Vec<pluto_engine::store::HistoryEntry>, pluto_engine::store::StoreError>
+    {
+        Ok(self
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .map(pluto_engine::store::HistoryEntry::Message)
+            .collect())
     }
 
     async fn save_message(
@@ -198,6 +206,48 @@ impl HistoryStore for MockStore {
         self.updates
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+
+    async fn finalize_interruption(
+        &self,
+        _session_id: &str,
+        unresolved: &[pluto_engine::providers::ToolCallId],
+        cause: pluto_engine::store::InterruptionCause,
+    ) -> std::result::Result<
+        Vec<pluto_engine::providers::ToolCallId>,
+        pluto_engine::store::StoreError,
+    > {
+        let mut messages = self.messages.lock().unwrap();
+        let cancelled = unresolved
+            .iter()
+            .filter(|id| {
+                !messages.iter().any(|message| {
+                    message.tool_call_id.as_deref() == Some(id.as_str())
+                        && message.role == Role::Tool
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in &cancelled {
+            messages.push(Message {
+                role: Role::Tool,
+                content: cause.tool_result().to_string(),
+                tool_call_id: Some(id.as_str().to_string()),
+                tool_calls: Vec::new(),
+                reasoning: None,
+            });
+        }
+        messages.push(Message {
+            role: Role::System,
+            content: cause.annotation().to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+        });
+        *self.state.lock().unwrap() = AgentState::Idle;
+        self.updates
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(cancelled)
     }
 
     async fn list_sessions(
@@ -1527,10 +1577,10 @@ tools = "maybe"
                 .any(|event| matches!(event, AgentEvent::Error(_)))
         );
         assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
-        // An empty turn is not recorded to history: only the prompt message is
-        // on file, and the notice does not depend on one having been saved.
+        // Reasoning is provider context even when the visible answer is empty.
         let history = runner.history(&session_id).await.unwrap();
-        assert_eq!(history.len(), 1);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].reasoning.as_deref(), Some("thinking…"));
 
         loop_handle.abort();
     }
@@ -2473,12 +2523,27 @@ tools = "maybe"
             }
         }
         input_tx.send(AgentInput::CancelRequested).await.unwrap();
-        let terminal = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(terminal, AgentEvent::TurnCancelled);
+        let mut cancellation_events = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            cancellation_events.push(event.clone());
+            if event == AgentEvent::TurnCancelled {
+                break;
+            }
+        }
+        assert!(matches!(
+            cancellation_events.as_slice(),
+            [
+                AgentEvent::ToolResult {
+                    status: pluto_engine::agent::ToolStatus::Cancelled,
+                    ..
+                },
+                AgentEvent::TurnCancelled
+            ]
+        ));
         assert_eq!(runner.state("tool-cancel").await.unwrap(), AgentState::Idle);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), event_rx.recv())
@@ -2568,12 +2633,25 @@ tools = "maybe"
         .unwrap_or_else(|_| panic!("descendant PID was not written; events={collected:?}"));
 
         input_tx.send(AgentInput::CancelRequested).await.unwrap();
-        let cancelled = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
-            .await
-            .unwrap_or_else(|_| panic!("TurnCancelled timed out; pid={pid}; events={collected:?}"))
-            .unwrap();
-        collected.push(cancelled.clone());
-        assert_eq!(cancelled, AgentEvent::TurnCancelled);
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("TurnCancelled timed out; pid={pid}; events={collected:?}")
+                })
+                .unwrap();
+            collected.push(event.clone());
+            if event == AgentEvent::TurnCancelled {
+                break;
+            }
+        }
+        assert!(matches!(
+            collected.iter().rev().nth(1),
+            Some(AgentEvent::ToolResult {
+                status: pluto_engine::agent::ToolStatus::Cancelled,
+                ..
+            })
+        ));
         assert_eq!(
             runner.state("bash-tree-cancel").await.unwrap(),
             AgentState::Idle
@@ -2695,17 +2773,20 @@ tools = "maybe"
         let loop_handle =
             tokio::spawn(async move { loop_runner.run_loop("recovery", input_rx).await });
 
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), event_rx.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(runner.state("recovery").await.unwrap(), AgentState::Idle);
+        assert!(
+            runner
+                .history("recovery")
                 .await
                 .unwrap()
-                .unwrap(),
-            AgentEvent::Error(message) if message.contains("recovered interrupted operation")
-        ));
-        assert!(matches!(
-            runner.state("recovery").await.unwrap(),
-            AgentState::Faulted(message) if message.contains("recovered interrupted operation")
-        ));
+                .iter()
+                .any(|message| message.content.contains("process ended"))
+        );
         assert_eq!(store.updates.load(Ordering::Relaxed), 1);
         loop_handle.abort();
     }

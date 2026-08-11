@@ -11,7 +11,7 @@ use crate::ui::toolview::is_truncated;
 use crate::ui::command::test_registry;
 use pluto_engine::agent::{ApprovalCall, ApprovalDecision, ToolStatus};
 use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
-use pluto_engine::store::{Message as StoredMessage, Role};
+use pluto_engine::store::{HistoryEntry, Message as StoredMessage, Role};
 
 use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, UiEffect};
@@ -957,11 +957,56 @@ impl Screen {
     /// name and arguments are recovered by matching `tool_call_id` against the
     /// `tool_calls` of the assistant messages seen so far.
     pub fn restore(&mut self, messages: &[StoredMessage], limit: usize) {
+        let entries = messages
+            .iter()
+            .cloned()
+            .map(HistoryEntry::Message)
+            .collect::<Vec<_>>();
+        self.restore_entries(&entries, limit);
+    }
+
+    pub fn restore_entries(&mut self, entries: &[HistoryEntry], limit: usize) {
         let mut dispatched: HashMap<&str, (&str, &str)> = HashMap::new();
         let mut blocks = Vec::new();
-        for message in messages {
+        for entry in entries {
+            let message = match entry {
+                HistoryEntry::Message(message) => message,
+                HistoryEntry::ToolCancelled {
+                    tool_call_id,
+                    cause,
+                } => {
+                    let (name, args) = dispatched
+                        .get(tool_call_id.as_str())
+                        .copied()
+                        .unwrap_or(("tool", ""));
+                    blocks.push(LiveContent::ToolComplete {
+                        name: name.to_string(),
+                        args: args.to_string(),
+                        output: cause.tool_result().to_string(),
+                        status: ToolStatus::Cancelled,
+                    });
+                    continue;
+                }
+                HistoryEntry::TurnInterrupted { cause } => {
+                    blocks.push(LiveContent::Notice(match cause {
+                        pluto_engine::store::InterruptionCause::UserCancellation => {
+                            "Interrupted by user".to_string()
+                        }
+                        pluto_engine::store::InterruptionCause::ProcessEnded => {
+                            "Interrupted because Pluto exited".to_string()
+                        }
+                    }));
+                    continue;
+                }
+            };
             for call in &message.tool_calls {
                 dispatched.insert(call.id.as_str(), (&call.name, &call.args));
+            }
+            if matches!(message.role, Role::Assistant)
+                && let Some(reasoning) = message.reasoning.as_deref()
+                && !reasoning.trim().is_empty()
+            {
+                blocks.push(LiveContent::Reasoning(reasoning.into()));
             }
             let content = match message.role {
                 Role::User => LiveContent::Echo(message.content.clone()),
@@ -2419,6 +2464,44 @@ mod tests {
         assert_eq!(contents[2], &LiveContent::Markdown("Here it is.".into()));
     }
 
+    #[test]
+    fn restoring_shows_cancelled_tools_and_the_interruption_cause() {
+        use pluto_engine::providers::{ToolCall, ToolCallId};
+        use pluto_engine::store::{HistoryEntry, InterruptionCause, Message, Role};
+
+        let entries = vec![
+            HistoryEntry::Message(Message {
+                role: Role::Assistant,
+                content: "partial answer".into(),
+                tool_call_id: None,
+                tool_calls: vec![ToolCall {
+                    id: ToolCallId::new("c1".into()),
+                    name: "bash".into(),
+                    args: "sleep 30".into(),
+                }],
+                reasoning: Some("partial thought".into()),
+            }),
+            HistoryEntry::ToolCancelled {
+                tool_call_id: ToolCallId::new("c1".into()),
+                cause: InterruptionCause::UserCancellation,
+            },
+            HistoryEntry::TurnInterrupted {
+                cause: InterruptionCause::UserCancellation,
+            },
+        ];
+        let mut screen = Screen::new();
+        screen.restore_entries(&entries, 50);
+
+        assert!(matches!(
+            &screen.cemented[2].content,
+            LiveContent::ToolComplete { name, status: ToolStatus::Cancelled, .. } if name == "bash"
+        ));
+        assert_eq!(
+            screen.cemented[3].content,
+            LiveContent::Notice("Interrupted by user".into())
+        );
+    }
+
     /// Only the tail is replayed: the model still receives the whole history,
     /// but the terminal must not be buried before the prompt appears.
     #[test]
@@ -3091,7 +3174,7 @@ mod tests {
         ));
         assert_eq!(
             screen.cemented[1].content,
-            LiveContent::Notice("Interrupted".to_string())
+            LiveContent::Notice("Interrupted by user".to_string())
         );
     }
 

@@ -203,6 +203,7 @@ pub(crate) fn render_tool(
     let (color, marker) = match status {
         ToolStatus::Ok => (theme.tool_result, "✓"),
         ToolStatus::Err => (theme.error, "✗"),
+        ToolStatus::Cancelled => (theme.muted, "⊘"),
     };
     let view = tool_view(name, args, output);
     let truncated = view.is_truncated();

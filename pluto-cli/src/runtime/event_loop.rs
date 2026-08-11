@@ -36,9 +36,9 @@ pub(super) struct RunAppArgs<'a> {
     pub(super) initial_selection: ThemeSelection,
     pub(super) catalog: ThemeCatalog,
     pub(super) mock_mode: Option<mock::MockMode>,
-    /// Messages of a resumed session, replayed into the transcript. Empty for a
+    /// Entries of a resumed session, replayed into the transcript. Empty for a
     /// fresh session.
-    pub(super) resumed: Vec<pluto_engine::store::Message>,
+    pub(super) resumed: Vec<pluto_engine::store::HistoryEntry>,
     /// Context window the status meter counts against, in tokens.
     pub(super) context_limit: u32,
     /// The active model id, shown in the status line and persisted on switch.

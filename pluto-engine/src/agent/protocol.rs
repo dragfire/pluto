@@ -160,6 +160,7 @@ pub enum AgentInput {
 pub enum ToolStatus {
     Ok,
     Err,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

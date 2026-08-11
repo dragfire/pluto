@@ -6,6 +6,7 @@ use thiserror::Error;
 
 use crate::agent::AgentState;
 use crate::providers::ToolCall;
+use crate::providers::ToolCallId;
 
 /// Failures returned by the history-store boundary.
 ///
@@ -22,6 +23,8 @@ pub enum StoreError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("invalid history entry for session {session_id:?}: {detail}")]
+    InvalidEntry { session_id: String, detail: String },
     #[error("invalid agent state for session {session_id:?}: {source}")]
     InvalidState {
         session_id: String,
@@ -59,7 +62,7 @@ pub enum Role {
     Tool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub content: String,
@@ -78,6 +81,72 @@ pub struct Message {
     pub reasoning: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptionCause {
+    UserCancellation,
+    ProcessEnded,
+}
+
+impl InterruptionCause {
+    pub fn annotation(self) -> &'static str {
+        match self {
+            Self::UserCancellation => {
+                "The preceding assistant reasoning, content, and tool activity was interrupted by the user and may be incomplete."
+            }
+            Self::ProcessEnded => {
+                "The preceding assistant reasoning, content, and tool activity was interrupted because the process ended and may be incomplete."
+            }
+        }
+    }
+
+    pub fn tool_result(self) -> &'static str {
+        match self {
+            Self::UserCancellation => "Tool call cancelled because the user interrupted the turn.",
+            Self::ProcessEnded => "Tool call cancelled because the agent process ended.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum HistoryEntry {
+    Message(Message),
+    ToolCancelled {
+        tool_call_id: ToolCallId,
+        cause: InterruptionCause,
+    },
+    TurnInterrupted {
+        cause: InterruptionCause,
+    },
+}
+
+impl HistoryEntry {
+    /// Provider-valid representation. Typed interruption records remain typed
+    /// on disk but become explicit conversation context at this boundary.
+    pub fn into_message(self) -> Message {
+        match self {
+            Self::Message(message) => message,
+            Self::ToolCancelled {
+                tool_call_id,
+                cause,
+            } => Message {
+                role: Role::Tool,
+                content: cause.tool_result().to_string(),
+                tool_call_id: Some(tool_call_id.as_str().to_string()),
+                tool_calls: Vec::new(),
+                reasoning: None,
+            },
+            Self::TurnInterrupted { cause } => Message {
+                role: Role::System,
+                content: cause.annotation().to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+            },
+        }
+    }
+}
+
 /// Enough of a stored session to identify it without loading its messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
@@ -89,10 +158,28 @@ pub struct SessionSummary {
 
 #[async_trait]
 pub trait HistoryStore: Send + Sync {
-    async fn load_history(&self, session_id: &str) -> Result<Vec<Message>>;
+    async fn load_entries(&self, session_id: &str) -> Result<Vec<HistoryEntry>>;
+    async fn load_history(&self, session_id: &str) -> Result<Vec<Message>> {
+        Ok(self
+            .load_entries(session_id)
+            .await?
+            .into_iter()
+            .map(HistoryEntry::into_message)
+            .collect())
+    }
     async fn save_message(&self, session_id: &str, msg: Message) -> Result<()>;
     async fn get_state(&self, session_id: &str) -> Result<AgentState>;
     async fn update_state(&self, session_id: &str, state: AgentState) -> Result<()>;
+
+    /// Atomically close unresolved tool calls, record the interruption, and
+    /// normalize the session to Idle. Repeating the same reconciliation is a
+    /// no-op and returns no calls.
+    async fn finalize_interruption(
+        &self,
+        session_id: &str,
+        unresolved: &[ToolCallId],
+        cause: InterruptionCause,
+    ) -> Result<Vec<ToolCallId>>;
 
     /// Stored sessions, most recently active first.
     ///

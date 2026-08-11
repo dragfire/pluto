@@ -20,7 +20,7 @@ use crate::context::ContextAssembler;
 use crate::providers::{
     LlmProviderRegistry, LlmRequestOptions, StopReason, StreamEvent, ToolCall, ToolCallId,
 };
-use crate::store::{HistoryStore, Message, Role};
+use crate::store::{HistoryStore, InterruptionCause, Message, Role};
 use crate::tools::{
     ApprovalPolicy, ExecutionContext, ExecutionPolicy, GrantResolution, ToolRegistry,
 };
@@ -526,20 +526,18 @@ impl<H: HistoryStore> AgentRunner<H> {
         // The live FSM state, bootstrapped from the store.
         let persisted_state = self.history_store.get_state(session_id).await?;
         let mut state = match persisted_state {
-            AgentState::AwaitingLlm { .. }
+            state @ (AgentState::AwaitingLlm { .. }
             | AgentState::AwaitingApproval { .. }
-            | AgentState::ExecutingTools { .. } => {
-                let recovered = AgentState::Faulted(
-                    "recovered interrupted operation from a previous process".to_string(),
-                );
-                self.history_store
-                    .update_state(session_id, recovered.clone())
-                    .await?;
-                self.emit(AgentEvent::Error(
-                    "recovered interrupted operation from a previous process".to_string(),
-                ))
+            | AgentState::ExecutingTools { .. }) => {
+                let unresolved = unresolved_calls(&state);
+                self.finalize_interrupted_turn(
+                    session_id,
+                    &unresolved,
+                    InterruptionCause::ProcessEnded,
+                    false,
+                )
                 .await?;
-                recovered
+                AgentState::Idle
             }
             state => state,
         };
@@ -616,12 +614,73 @@ impl<H: HistoryStore> AgentRunner<H> {
                         tracing::warn!(tool_call_id = %id.as_str(), %error, "tool task failed while shutting down");
                     }
                 }
-                if !matches!(state, AgentState::Idle) {
-                    self.history_store
-                        .update_state(session_id, AgentState::Idle)
-                        .await?;
+                if matches!(
+                    state,
+                    AgentState::AwaitingLlm { .. }
+                        | AgentState::AwaitingApproval { .. }
+                        | AgentState::ExecutingTools { .. }
+                ) {
+                    let unresolved = unresolved_calls(&state);
+                    self.finalize_interrupted_turn(
+                        session_id,
+                        &unresolved,
+                        InterruptionCause::ProcessEnded,
+                        false,
+                    )
+                    .await?;
                 }
                 break;
+            }
+
+            if matches!(input, AgentInput::CancelRequested) {
+                if matches!(state, AgentState::Idle | AgentState::Faulted(_)) {
+                    continue;
+                }
+                if let Some(token) = llm_cancel.take() {
+                    token.cancel();
+                }
+                if let Some(mut handle) = llm_handle.take()
+                    && let Err(error) = (&mut handle).await
+                    && !error.is_cancelled()
+                {
+                    tracing::warn!(%error, "LLM task failed while cancelling");
+                }
+                for (id, handle) in tool_handles.drain() {
+                    handle.abort();
+                    if let Err(error) = handle.await
+                        && !error.is_cancelled()
+                    {
+                        tracing::warn!(tool_call_id = %id.as_str(), %error, "tool task failed while cancelling");
+                    }
+                }
+                // Inputs accepted while cancellation was unacknowledged belong
+                // to the cancelled operation. In particular, a prompt queued
+                // behind CancelRequested must not spring to life after the
+                // join changes the state to Idle.
+                while let Ok(stale) = input_rx.try_recv() {
+                    tracing::debug!(?stale, "dropping input queued during cancellation");
+                }
+                let unresolved = unresolved_calls(&state);
+                self.finalize_interrupted_turn(
+                    session_id,
+                    &unresolved,
+                    InterruptionCause::UserCancellation,
+                    true,
+                )
+                .await?;
+                state = AgentState::Idle;
+                if let Some(agent) = pending_agent.take() {
+                    let target = AgentSelection::new(agent.clone(), self.selection().model);
+                    let event = match self.apply(target).await {
+                        Ok(()) => AgentEvent::AgentSwitchAccepted { agent },
+                        Err(error) => AgentEvent::AgentSwitchRejected {
+                            agent,
+                            reason: error.to_string(),
+                        },
+                    };
+                    self.emit(event).await?;
+                }
+                continue;
             }
 
             if let AgentInput::Prompt(text) = &input
@@ -686,20 +745,6 @@ impl<H: HistoryStore> AgentRunner<H> {
                     input = AgentInput::LlmFailed(AgentError::from(error));
                     approval_reasons.clear();
                 }
-            }
-
-            match (&state, &input) {
-                (AgentState::AwaitingLlm { .. }, AgentInput::CancelRequested) => {
-                    if let Some(token) = &llm_cancel {
-                        token.cancel();
-                    }
-                }
-                (AgentState::ExecutingTools { .. }, AgentInput::CancelRequested) => {
-                    for (_, handle) in tool_handles.drain() {
-                        handle.abort();
-                    }
-                }
-                _ => {}
             }
 
             let mut next = transition(state.clone(), &input);
@@ -978,9 +1023,6 @@ impl<H: HistoryStore> AgentRunner<H> {
                         }
                     }
                 }
-                (_, AgentState::Idle, AgentInput::LlmCancelled | AgentInput::CancelRequested) => {
-                    self.emit(AgentEvent::TurnCancelled).await?;
-                }
                 _ => {}
             }
 
@@ -1022,6 +1064,41 @@ impl<H: HistoryStore> AgentRunner<H> {
             calls_per_turn = calls_per_turn(calls_dispatched, turns),
             "--- AGENT ACTOR LOOP SHUT DOWN ---"
         );
+        Ok(())
+    }
+
+    async fn finalize_interrupted_turn(
+        &self,
+        session_id: &str,
+        unresolved: &[ToolCallId],
+        cause: InterruptionCause,
+        emit_terminal: bool,
+    ) -> Result<()> {
+        let history = self.history_store.load_history(session_id).await?;
+        let names = history
+            .iter()
+            .flat_map(|message| message.tool_calls.iter())
+            .map(|call| (call.id.clone(), call.name.clone()))
+            .collect::<HashMap<_, _>>();
+        let cancelled = self
+            .history_store
+            .finalize_interruption(session_id, unresolved, cause)
+            .await?;
+        for id in cancelled {
+            self.emit(AgentEvent::ToolResult {
+                name: names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| "tool".to_string()),
+                output: cause.tool_result().to_string(),
+                id: id.as_str().to_string(),
+                status: ToolStatus::Cancelled,
+            })
+            .await?;
+        }
+        if emit_terminal {
+            self.emit(AgentEvent::TurnCancelled).await?;
+        }
         Ok(())
     }
 
@@ -1308,6 +1385,18 @@ impl<H: HistoryStore> AgentRunner<H> {
                     )
                 }
             };
+            this.history_store
+                .save_message(
+                    &session_id,
+                    Message {
+                        role: Role::Tool,
+                        content: output.clone(),
+                        tool_call_id: Some(id.as_str().to_string()),
+                        tool_calls: Vec::new(),
+                        reasoning: None,
+                    },
+                )
+                .await?;
             this.emit(AgentEvent::ToolResult {
                 id: id.as_str().to_string(),
                 name,
@@ -1315,18 +1404,6 @@ impl<H: HistoryStore> AgentRunner<H> {
                 status,
             })
             .await?;
-            this.history_store
-                .save_message(
-                    &session_id,
-                    Message {
-                        role: Role::Tool,
-                        content: output,
-                        tool_call_id: Some(id.as_str().to_string()),
-                        tool_calls: Vec::new(),
-                        reasoning: None,
-                    },
-                )
-                .await?;
             input_tx.send(input).await?;
             Ok(())
         })
@@ -1353,7 +1430,7 @@ async fn save_assistant_turn<H: HistoryStore + ?Sized>(
     reasoning: String,
     tool_calls: Vec<ToolCall>,
 ) -> Result<()> {
-    if content.is_empty() && tool_calls.is_empty() {
+    if content.is_empty() && reasoning.is_empty() && tool_calls.is_empty() {
         return Ok(());
     }
     history_store
@@ -1371,6 +1448,16 @@ async fn save_assistant_turn<H: HistoryStore + ?Sized>(
         )
         .await
         .map_err(AgentError::from)
+}
+
+fn unresolved_calls(state: &AgentState) -> Vec<ToolCallId> {
+    match state {
+        AgentState::AwaitingApproval { calls, .. } => {
+            calls.iter().map(|call| call.id.clone()).collect()
+        }
+        AgentState::ExecutingTools { pending } => pending.iter().cloned().collect(),
+        AgentState::Idle | AgentState::AwaitingLlm { .. } | AgentState::Faulted(_) => Vec::new(),
+    }
 }
 
 #[cfg(test)]

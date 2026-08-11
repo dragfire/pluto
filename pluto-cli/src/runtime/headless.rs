@@ -316,6 +316,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                             status: match status {
                                 ToolStatus::Ok => "ok",
                                 ToolStatus::Err => "error",
+                                ToolStatus::Cancelled => "cancelled",
                             },
                         })?;
                     }

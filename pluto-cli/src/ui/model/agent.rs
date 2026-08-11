@@ -192,6 +192,7 @@ impl Screen {
     /// Resolve a dispatch by its engine id, retaining its original name and
     /// arguments even when concurrently dispatched calls settle out of order.
     pub fn on_tool_result(&mut self, id: &str, name: String, output: String, status: ToolStatus) {
+        let cancelling = matches!(self.busy, BusyState::Cancelling);
         let dispatched = self
             .running
             .iter()
@@ -221,6 +222,11 @@ impl Screen {
             {
                 self.flush_batch();
             }
+            if cancelling {
+                self.live = LiveContent::Spinner {
+                    label: "Cancelling".to_string(),
+                };
+            }
             self.mark_busy();
             return;
         }
@@ -236,6 +242,11 @@ impl Screen {
             status,
         });
         self.settle_live();
+        if cancelling {
+            self.live = LiveContent::Spinner {
+                label: "Cancelling".to_string(),
+            };
+        }
         self.mark_busy();
     }
 
@@ -332,7 +343,7 @@ impl Screen {
         self.cement_live();
         self.running.clear();
         self.live = LiveContent::Empty;
-        self.cement(LiveContent::Notice("Interrupted".to_string()));
+        self.cement(LiveContent::Notice("Interrupted by user".to_string()));
         self.busy = BusyState::Idle;
         self.approval = None;
     }
