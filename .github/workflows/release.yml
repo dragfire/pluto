@@ -24,6 +24,13 @@ jobs:
         run: cargo test --workspace --locked
       - name: Test pluto-tui markdown feature
         run: cargo test -p pluto-tui --all-features --locked
+      - name: Test pluto-tui independent application
+        run: cargo test -p pluto-tui --example todo --locked
+      - name: Enforce pluto-tui application boundary
+        run: |
+          if rg -n '\b(Screen|CommandRegistry|cement_live_separator)\b' pluto-tui/src; then
+            exit 1
+          fi
       - name: Build reproducible release
         env:
           SOURCE_DATE_EPOCH: "0"

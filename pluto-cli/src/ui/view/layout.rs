@@ -8,15 +8,16 @@ use crate::ui::components::model_picker::ModelPickerView;
 use crate::ui::components::palette::PaletteView;
 use crate::ui::components::status::StatusView;
 use crate::ui::components::transcript::TranscriptView;
-use crate::ui::components::{View, ViewContext};
+use crate::ui::components::{View, ViewContext, ViewEnv};
 use crate::ui::model::{LiveContent, Screen};
 use crate::ui::overlay::OverlayState;
 use pluto_tui::theme::Theme;
+use pluto_tui::view::FrameBuilder;
 
 #[cfg(test)]
 use crate::ui::command::test_registry;
 
-use super::{Caret, Frame, FramePresentation, Region, RenderLine};
+use super::{Caret, Frame, FramePresentation, Region};
 
 #[cfg(test)]
 pub fn layout(screen: &Screen, width: u16, term_height: u16, theme: &Theme) -> Frame {
@@ -53,7 +54,8 @@ fn layout_impl(
     include_history: bool,
 ) -> Frame {
     let width = width.max(1);
-    let mut ctx = ViewContext::new(screen, registry, width, theme);
+    let env = ViewEnv { screen, registry };
+    let mut ctx = ViewContext::new(&env, width, theme);
 
     if screen.presentation() == FramePresentation::Fullscreen {
         if let Some(overlay) = screen.overlay() {
@@ -62,17 +64,11 @@ fn layout_impl(
                 OverlayState::AgentPicker(_) => AgentPickerView.render(&mut ctx),
             }
         }
-        let live_height = ctx.lines.len();
-        return Frame {
-            lines: ctx.lines,
-            cement_live: false,
-            live_height,
-            // A fullscreen overlay may not have an editable input caret, but
-            // the renderer still needs a bottom-row anchor to rewind to the
-            // overlay's top on a subsequent redraw.
-            caret: Some(Caret { rows_up: 0, col: 0 }),
-            presentation: screen.presentation(),
-        };
+        // A fullscreen overlay may not have an editable input caret, but the
+        // renderer still needs a bottom-row anchor to rewind on redraw.
+        return FrameBuilder::new(screen.presentation())
+            .fallback_caret(Some(Caret { rows_up: 0, col: 0 }))
+            .finish(ctx);
     }
 
     if include_history {
@@ -103,7 +99,7 @@ fn layout_impl(
     if !approval_visible {
         if needs_input_spacer(
             screen.layout.shows_input_chrome(),
-            ctx.cement_live_separator,
+            ctx.extra.cement_live_separator,
             compact_session_update,
             palette_visible || overlay_visible,
         ) {
@@ -115,26 +111,20 @@ fn layout_impl(
         }
     }
 
-    let input_caret_column = ctx.input_caret_column;
-    let lines = ctx.lines;
-    let live_height = lines
+    let live_height = ctx
+        .lines
         .iter()
         .filter(|line| line.region != Region::Cement)
         .count();
-    let caret = derive_caret(&lines, live_height, input_caret_column, width);
-    let has_live = lines.iter().any(|line| line.region == Region::Live);
+    let has_live = ctx.lines.iter().any(|line| line.region == Region::Live);
     // An inline overlay must remain volatile even when the combined live
     // frame is taller than the viewport; otherwise its rows could be
     // accidentally promoted into transcript history.
     let cement_live = !overlay_visible && has_live && live_height > term_height.max(1) as usize;
 
-    Frame {
-        lines,
-        cement_live,
-        live_height,
-        caret,
-        presentation: FramePresentation::Inline,
-    }
+    FrameBuilder::new(FramePresentation::Inline)
+        .cement_live(cement_live)
+        .finish(ctx)
 }
 
 /// Whether composition needs a blank boundary before the composer.
@@ -193,27 +183,6 @@ pub fn normalize_live_with_registry(
         next = layout_live_with_registry(screen, width, term_height, theme, registry);
     }
     next
-}
-
-/// Derive the cursor from the last composer row. The composer reports the
-/// measured column because a whole-input width cannot locate a wrapped caret.
-fn derive_caret(
-    lines: &[RenderLine],
-    live_height: usize,
-    caret_column: usize,
-    width: u16,
-) -> Option<Caret> {
-    let caret_idx = lines
-        .iter()
-        .rposition(|line| line.region == Region::InputContent)?;
-    let live_before_including_caret = lines[..=caret_idx]
-        .iter()
-        .filter(|line| line.region != Region::Cement)
-        .count();
-    let rows_up = live_height.saturating_sub(live_before_including_caret) as u16;
-    let columns = width.max(4) as usize;
-    let col = caret_column.min(columns.saturating_sub(1)) as u16;
-    Some(Caret { rows_up, col })
 }
 
 #[cfg(test)]

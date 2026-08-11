@@ -4,7 +4,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::ui::command::CommandRegistry;
 use crate::ui::command::dispatch::submit;
-use crate::ui::components::{Behavior, View, ViewContext};
+use crate::ui::components::{Behavior, TranscriptHints, View, ViewContext, ViewEnv};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model::{Screen, UiLayout};
 use pluto_tui::render::{Region, Span};
@@ -13,11 +13,11 @@ use pluto_tui::theme::Theme;
 
 pub struct InputView;
 
-impl View for InputView {
-    fn render(&self, ctx: &mut ViewContext) {
-        let layout = ctx.screen.layout;
+impl<'state> View<ViewEnv<'state>, TranscriptHints> for InputView {
+    fn render(&self, ctx: &mut ViewContext<'_, 'state>) {
+        let layout = ctx.state.screen.layout;
         let (input_lines, caret_column) =
-            render_input_box(&ctx.screen.input, ctx.width, ctx.theme, layout);
+            render_input_box(&ctx.state.screen.input, ctx.width, ctx.theme, layout);
         let input_len = input_lines.len();
         for (index, row) in input_lines.into_iter().enumerate() {
             let boxed = layout.shows_input_chrome();
@@ -28,7 +28,7 @@ impl View for InputView {
             };
             ctx.push(region, row, None);
         }
-        ctx.input_caret_column = caret_column;
+        ctx.caret_column = Some(caret_column as u16);
     }
 }
 
@@ -95,6 +95,10 @@ fn last_row_width(content: &[String]) -> usize {
 pub struct InputBehavior;
 
 impl Behavior for InputBehavior {
+    type State = Screen;
+    type Env = CommandRegistry;
+    type Effect = UiEffect;
+
     fn handle(&self, key: Key, screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiEffect> {
         match key {
             Key::Char(character) => {

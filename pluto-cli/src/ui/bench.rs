@@ -813,6 +813,7 @@ fn new_large_cement_append_cycle(mut case: RenderCase) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{RenderCase, Workload, benchmark_registry, new_end_to_end};
+    use crate::ui::contract::PlutoEvent;
     use crate::ui::frame::ScreenCompile;
     use crate::ui::model::{CementedItem, LiveContent, Screen, UiLayout};
     use std::sync::Arc;
@@ -874,16 +875,16 @@ mod tests {
                 .count();
             // The engine's acknowledgement is what releases the next request;
             // without it the workload would measure the refusal path only.
-            state.reduce(crate::ui::contract::UiEvent::Agent(
+            state.reduce(crate::ui::contract::UiEvent::App(PlutoEvent::Agent(
                 pluto_engine::agent::AgentEvent::AgentSwitchAccepted {
                     agent: "plan".to_string(),
                 },
-            ));
-            state.reduce(crate::ui::contract::UiEvent::Agent(
+            )));
+            state.reduce(crate::ui::contract::UiEvent::App(PlutoEvent::Agent(
                 pluto_engine::agent::AgentEvent::AgentSwitchAccepted {
                     agent: "build".to_string(),
                 },
-            ));
+            )));
         }
         assert_eq!(requested, 16);
     }

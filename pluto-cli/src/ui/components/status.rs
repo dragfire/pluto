@@ -1,7 +1,7 @@
 //! Status region: the token/context summary line below the input box.
 //! Stateless view; no behavior.
 
-use crate::ui::components::{View, ViewContext};
+use crate::ui::components::{TranscriptHints, View, ViewContext, ViewEnv};
 use crate::ui::model::StatusLine;
 use pluto_tui::render::{Region, Span};
 use pluto_tui::text::{styled, wrap_styled};
@@ -13,9 +13,9 @@ use pluto_tui::text::{styled, wrap_styled};
 /// `assistant`; the `model` segment appears only when a model is set.
 pub struct StatusView;
 
-impl View for StatusView {
-    fn render(&self, ctx: &mut ViewContext) {
-        let screen = ctx.screen;
+impl<'state> View<ViewEnv<'state>, TranscriptHints> for StatusView {
+    fn render(&self, ctx: &mut ViewContext<'_, 'state>) {
+        let screen = ctx.state.screen;
         let theme = ctx.theme;
         // Spaces are embedded in their segment's text so the plain
         // concatenation is byte-identical to the old single-string format:

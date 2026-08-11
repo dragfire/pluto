@@ -1,5 +1,14 @@
 # Iteration 2 — `pluto-tui` as a real TUI framework
 
+## Status
+
+Implemented on 2026-08-10. The shipped `View` uses generic parameters rather
+than associated `State`/`Extra` types because Pluto's render environment
+borrows application state and a registry with a per-frame lifetime; expressing
+that environment as an associated type would require a GAT. Static dispatch,
+the two-parameter boundary, and the no-registry composition invariant are
+preserved. The acceptance application is `pluto-tui/examples/todo.rs`.
+
 > Successor to the extraction plan (iteration 1, now executing in
 > `/Users/devajitasem/dev/worktrees/pluto-feat-pluto_tui_refactor`, verified
 > behaviour-preserving: 362 tests before and after, 67 goldens byte-identical).

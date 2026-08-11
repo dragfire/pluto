@@ -18,7 +18,7 @@ use crate::theme::ThemeSelection;
 use crate::ui::agent_picker::AgentChoice;
 use crate::ui::command::builtin_registry;
 use crate::ui::contract::{
-    Key, PromptDispatch, Reducer, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
+    Key, PromptDispatch, Reducer, TICK_INTERVAL, UiCommand, UiEffect, UiEvent, PlutoEvent,
 };
 use crate::ui::model::UiLayout;
 use crate::ui::state::UiState;
@@ -548,7 +548,7 @@ async fn handle_ui_message<H: HistoryStore + Send + Sync + 'static>(
 ) -> Result<(bool, ExecutionOutcome)> {
     let (effects, dispatch, needs_draw) = match message {
         UiMessage::Agent(event) => (
-            state.reduce(UiEvent::Agent(event)),
+            state.reduce(UiEvent::App(PlutoEvent::Agent(event))),
             PromptDispatch::SubmitToRunner,
             true,
         ),
@@ -558,7 +558,11 @@ async fn handle_ui_message<H: HistoryStore + Send + Sync + 'static>(
                 UiCommand::Prompt { dispatch, .. } => *dispatch,
                 _ => PromptDispatch::SubmitToRunner,
             };
-            (state.reduce(UiEvent::Command(command)), dispatch, true)
+            (
+                state.reduce(UiEvent::App(PlutoEvent::Command(command))),
+                dispatch,
+                true,
+            )
         }
         UiMessage::Tick => {
             let busy = state.screen().is_busy();

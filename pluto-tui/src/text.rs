@@ -1,5 +1,5 @@
 //! Shared text utilities for component views: wrapping, truncation, and
-//! structured styling. Pure functions — no `Screen`, no terminal I/O.
+//! structured styling. Pure functions with no application-state or terminal I/O.
 
 use crossterm::style::Color;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};

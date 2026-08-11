@@ -10,7 +10,7 @@ pub(crate) use render::{reasoning_may_clip, render_cemented_block, render_item};
 #[cfg(test)]
 pub(crate) use render::{render_cemented_item, render_tool};
 
-use crate::ui::components::{View, ViewContext};
+use crate::ui::components::{TranscriptHints, View, ViewContext, ViewEnv};
 use pluto_tui::render::Region;
 
 use self::render::render_running;
@@ -20,14 +20,14 @@ use self::render::render_running;
 /// blank row.
 pub struct TranscriptView;
 
-impl View for TranscriptView {
-    fn render(&self, ctx: &mut ViewContext) {
+impl<'state> View<ViewEnv<'state>, TranscriptHints> for TranscriptView {
+    fn render(&self, ctx: &mut ViewContext<'_, 'state>) {
         // 1-based ordinal of each truncated tool in this frame, computed here
         // where the whole cemented list is visible (stable within the frame;
         // also the numbering `/expand <n>` uses — see render_tool).
         let mut truncated_seen = 0usize;
         let mut preceding_block_id = None;
-        for item in &ctx.screen.cemented {
+        for item in &ctx.state.screen.cemented {
             let truncated_ordinal = item.content.is_expandable_tool().then(|| {
                 truncated_seen += 1;
                 truncated_seen
@@ -35,9 +35,9 @@ impl View for TranscriptView {
             let spans = render_cemented_block(
                 item,
                 ctx.width,
-                ctx.screen.tick,
+                ctx.state.screen.tick,
                 ctx.theme,
-                ctx.screen.layout,
+                ctx.state.screen.layout,
                 truncated_ordinal,
             );
             if spans.is_empty() {
@@ -61,8 +61,8 @@ impl View for TranscriptView {
 impl TranscriptView {
     /// Render only volatile transcript content. Resize previews use this path
     /// so their cost and model access are independent of transcript length.
-    pub(crate) fn render_live_only(ctx: &mut ViewContext) {
-        let preceding = ctx.screen.cemented.last().map(|item| item.id);
+    pub(crate) fn render_live_only(ctx: &mut ViewContext<'_, '_>) {
+        let preceding = ctx.state.screen.cemented.last().map(|item| item.id);
         Self::render_live(ctx, preceding, false);
     }
 
@@ -71,13 +71,18 @@ impl TranscriptView {
         preceding_block_id: Option<u64>,
         emit_history_separator: bool,
     ) {
-        let mut live_spans = render_running(ctx.screen, ctx.width, ctx.screen.tick, ctx.theme);
-        live_spans.extend(render_item(
-            &ctx.screen.live,
+        let mut live_spans = render_running(
+            ctx.state.screen,
             ctx.width,
-            ctx.screen.tick,
+            ctx.state.screen.tick,
             ctx.theme,
-            ctx.screen.layout,
+        );
+        live_spans.extend(render_item(
+            &ctx.state.screen.live,
+            ctx.width,
+            ctx.state.screen.tick,
+            ctx.theme,
+            ctx.state.screen.layout,
         ));
         if !live_spans.is_empty()
             && let Some(cement_id) = preceding_block_id
@@ -85,7 +90,7 @@ impl TranscriptView {
             if emit_history_separator {
                 ctx.push_plain(Region::Cement, "", Some(cement_id));
             }
-            ctx.cement_live_separator = true;
+            ctx.extra.cement_live_separator = true;
         }
         for row in live_spans {
             ctx.push(Region::Live, row, None);

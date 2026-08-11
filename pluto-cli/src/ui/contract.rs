@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use pluto_engine::agent::AgentEvent;
 
+pub use pluto_tui::contract::{Key, Reducer};
+
 use crate::ui::model::UiLayout;
 
 /// A UI-directed command from the bridge (the driver / mock engine).
@@ -44,46 +46,14 @@ pub enum PromptDispatch {
     AlreadySubmitted,
 }
 
-/// Everything the outer world can hand the UI. Terminal events, engine events,
-/// and timer ticks are normalised into this trusted boundary type.
+/// Pluto-specific payload carried by the framework's generic event boundary.
 #[derive(Debug, Clone, PartialEq)]
-pub enum UiEvent {
-    /// A raw terminal key press.
-    Key(Key),
-    /// Text pasted by the terminal (already plain). No producer constructs it
-    /// yet: the event pump does not subscribe to crossterm's paste bracketing.
-    #[allow(dead_code)] // TODO(framework): crossterm Paste-event pump wiring
-    Paste(String),
-    /// The terminal was resized.
-    Resize { width: u16, height: u16 },
-    /// The 80 ms progress timer fired.
-    Tick,
-    /// An event produced by the agent.
+pub enum PlutoEvent {
     Agent(AgentEvent),
-    /// A bridge `run::UiCommand` forwarded from the driver.
     Command(UiCommand),
 }
 
-/// A minimal, UI-owned key representation so the rest of the framework never
-/// touches `crossterm::event::KeyEvent`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Key {
-    Char(char),
-    Backspace,
-    Enter,
-    Esc,
-    Tab,
-    BackTab,
-    Up,
-    Down,
-    ShiftUp,
-    ShiftDown,
-    Left,
-    Right,
-    Ctrl(char),
-    Alt(char),
-    Noop,
-}
+pub type UiEvent = pluto_tui::contract::UiEvent<PlutoEvent>;
 
 /// A side effect the UI wants the controller (or application) to perform.
 /// These are strictly separate from UI dictionary mutations; the reducer
@@ -132,18 +102,6 @@ pub enum UiEffect {
 /// Output of `reduce`: the effects the controller must perform. The default
 /// empty vector means "mutated state only, nothing to do externally".
 pub type Effects = Vec<UiEffect>;
-
-/// The core reducer contract. UI state is mutated solely through this. A
-/// concrete `Reducer` implementor returns the effects the controller performs.
-/// Generalised to a trait only because a second real screen now exercises it
-/// (`RootScreen`); state mutations live in the implementor, not here.
-pub trait Reducer {
-    type Event;
-    type Effect;
-
-    /// Apply `Self::Event` to `self` and return the side effects produced.
-    fn reduce(&mut self, event: Self::Event) -> Vec<Self::Effect>;
-}
 
 /// A rate-limit small: how long to debounce a timer-driven intent.
 pub const TICK_INTERVAL: Duration = Duration::from_millis(80);

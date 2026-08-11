@@ -63,9 +63,15 @@
 - UI unit tests + goldens are under `pluto-cli/src/ui/`; framework and markdown
   tests are under `pluto-tui`. Green before merge:
   `cargo test -p pluto-cli`
-  `cargo test -p pluto-tui --all-features`
+  `cargo test -p pluto-tui --all-features --all-targets`
+- `--all-targets` is required because it runs `examples/todo.rs`, the
+  application-independent acceptance test for the `pluto-tui` framework.
 - `--all-features` is required because `markdown` is default-off; without it,
   its 19 tests do not compile.
+- Keep Pluto application types and render-policy fields out of the framework:
+  `rg -n '\b(Screen|CommandRegistry|cement_live_separator)\b' pluto-tui/src`
+  must produce no matches. This boundary check catches application coupling
+  that can compile and pass rendering tests unnoticed.
 - There is **no proptest in this workspace.** Earlier revisions of this file
   claimed a `PROPTEST_CASES=1024` sweep; that command is a no-op. `proptest` is
   not a dependency of any member, and `ui::regression_seeds` is a plain

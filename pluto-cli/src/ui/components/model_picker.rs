@@ -1,14 +1,14 @@
 use pluto_engine::config::ReasoningEffort;
 
-use crate::ui::components::{View, ViewContext};
+use crate::ui::components::{TranscriptHints, View, ViewContext, ViewEnv};
 use pluto_tui::render::{Attributes, Region, RenderLine, Span};
 use pluto_tui::text::{styled, truncate_plain};
 
 pub struct ModelPickerView;
 
-impl View for ModelPickerView {
-    fn render(&self, ctx: &mut ViewContext) {
-        let Some(picker) = ctx.screen.model_picker() else {
+impl<'state> View<ViewEnv<'state>, TranscriptHints> for ModelPickerView {
+    fn render(&self, ctx: &mut ViewContext<'_, 'state>) {
+        let Some(picker) = ctx.state.screen.model_picker() else {
             return;
         };
         let width = ctx.width as usize;
@@ -64,7 +64,7 @@ impl View for ModelPickerView {
             for index in indices {
                 let model = &picker.models()[index];
                 let selected = picker.is_selected_model(index);
-                let current = model.id == ctx.screen.model;
+                let current = model.id == ctx.state.screen.model;
                 let marker = if selected { "›" } else { " " };
                 let current_marker = if current { " ← current" } else { "" };
                 let row = format!(

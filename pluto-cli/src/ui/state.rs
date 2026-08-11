@@ -16,7 +16,7 @@ use crate::ui::command::CommandRegistry;
 use crate::ui::components::Behavior;
 use crate::ui::components::input::InputBehavior;
 use crate::ui::components::palette::PaletteBehavior;
-use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent};
+use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent, PlutoEvent};
 use crate::ui::header_tips::HeaderTips;
 use crate::ui::model::{ApprovalAction, Screen, StatusLineConfig, UiLayout};
 use crate::ui::view;
@@ -227,8 +227,8 @@ impl Reducer for UiState {
                 }
                 Vec::new()
             }
-            UiEvent::Agent(agent) => reduce_agent(&mut self.model, agent),
-            UiEvent::Command(command) => self.reduce_command(command),
+            UiEvent::App(PlutoEvent::Agent(agent)) => reduce_agent(&mut self.model, agent),
+            UiEvent::App(PlutoEvent::Command(command)) => self.reduce_command(command),
         }
     }
 }
@@ -418,7 +418,9 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
 mod tests {
     use super::UiState;
     use crate::ui::command::test_registry;
-    use crate::ui::contract::{Key, PromptDispatch, Reducer, UiCommand, UiEffect, UiEvent};
+    use crate::ui::contract::{
+        Key, PromptDispatch, Reducer, UiCommand, UiEffect, UiEvent, PlutoEvent,
+    };
     use crate::ui::model::{ApprovalAction, CementedItem, LiveContent, StatusLine};
     use pluto_engine::agent::{AgentEvent, ApprovalCall, ApprovalDecision, ToolStatus};
     use pluto_engine::config::{ModelCapability, ModelDescriptor, ReasoningEffort};
@@ -428,15 +430,17 @@ mod tests {
     #[test]
     fn approval_prompt_captures_keys_and_emits_a_scoped_decision() {
         let mut state = UiState::new(test_registry());
-        state.reduce(UiEvent::Agent(AgentEvent::ApprovalRequested {
-            request_id: "call-7".to_string(),
-            calls: vec![ApprovalCall {
-                id: "call-7".to_string(),
-                name: "bash".to_string(),
-                args: r#"{"command":"open browser","execution":"host"}"#.to_string(),
-                reason: ApprovalReason::ExplicitHostRequest,
-            }],
-        }));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ApprovalRequested {
+                request_id: "call-7".to_string(),
+                calls: vec![ApprovalCall {
+                    id: "call-7".to_string(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"open browser","execution":"host"}"#.to_string(),
+                    reason: ApprovalReason::ExplicitHostRequest,
+                }],
+            },
+        )));
 
         assert!(state.screen().approval().is_some());
         assert_eq!(state.screen().live, LiveContent::Empty);
@@ -454,15 +458,17 @@ mod tests {
     #[test]
     fn approval_prompt_explains_when_the_sandbox_backend_is_missing() {
         let mut state = UiState::new(test_registry());
-        state.reduce(UiEvent::Agent(AgentEvent::ApprovalRequested {
-            request_id: "sandbox-1".to_string(),
-            calls: vec![ApprovalCall {
-                id: "sandbox-1".to_string(),
-                name: "bash".to_string(),
-                args: r#"{"command":"printf retained"}"#.to_string(),
-                reason: ApprovalReason::SandboxUnavailable,
-            }],
-        }));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ApprovalRequested {
+                request_id: "sandbox-1".to_string(),
+                calls: vec![ApprovalCall {
+                    id: "sandbox-1".to_string(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"printf retained"}"#.to_string(),
+                    reason: ApprovalReason::SandboxUnavailable,
+                }],
+            },
+        )));
 
         let approval = state.screen().approval().expect("approval state");
         assert_eq!(approval.calls().len(), 1);
@@ -476,15 +482,17 @@ mod tests {
     #[test]
     fn approval_navigation_keeps_future_session_action_pending() {
         let mut state = UiState::new(test_registry());
-        state.reduce(UiEvent::Agent(AgentEvent::ApprovalRequested {
-            request_id: "approval-session".to_string(),
-            calls: vec![ApprovalCall {
-                id: "call-session".to_string(),
-                name: "bash".to_string(),
-                args: r#"{"command":"printf retained"}"#.to_string(),
-                reason: ApprovalReason::ExplicitHostRequest,
-            }],
-        }));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ApprovalRequested {
+                request_id: "approval-session".to_string(),
+                calls: vec![ApprovalCall {
+                    id: "call-session".to_string(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"printf retained"}"#.to_string(),
+                    reason: ApprovalReason::ExplicitHostRequest,
+                }],
+            },
+        )));
 
         state.reduce(UiEvent::Key(Key::Down));
         assert_eq!(
@@ -501,15 +509,17 @@ mod tests {
     #[test]
     fn reject_with_feedback_uses_deny_and_restores_the_composer() {
         let mut state = UiState::new(test_registry());
-        state.reduce(UiEvent::Agent(AgentEvent::ApprovalRequested {
-            request_id: "approval-feedback".to_string(),
-            calls: vec![ApprovalCall {
-                id: "call-feedback".to_string(),
-                name: "bash".to_string(),
-                args: r#"{"command":"ls -la"}"#.to_string(),
-                reason: ApprovalReason::ExplicitHostRequest,
-            }],
-        }));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ApprovalRequested {
+                request_id: "approval-feedback".to_string(),
+                calls: vec![ApprovalCall {
+                    id: "call-feedback".to_string(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"ls -la"}"#.to_string(),
+                    reason: ApprovalReason::ExplicitHostRequest,
+                }],
+            },
+        )));
 
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Char('4'))),
@@ -597,7 +607,7 @@ mod tests {
         state.reduce(UiEvent::Key(Key::Ctrl('c')));
         assert!(state.screen().is_cancelling());
 
-        state.reduce(UiEvent::Agent(AgentEvent::TurnCancelled));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TurnCancelled)));
         assert!(!state.screen().is_busy());
         assert!(!state.screen().is_cancelling());
 
@@ -620,9 +630,9 @@ mod tests {
         state.reduce(UiEvent::Key(Key::Ctrl('c')));
         assert!(state.screen().is_cancelling());
 
-        state.reduce(UiEvent::Agent(AgentEvent::TextChunk(
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
             "tail end".to_string(),
-        )));
+        ))));
         assert!(
             state.screen().is_cancelling(),
             "a stray in-flight chunk must not downgrade Cancelling to Busy"
@@ -728,10 +738,12 @@ mod tests {
 
         assert!(
             state
-                .reduce(UiEvent::Agent(AgentEvent::ModelSwitchAccepted {
-                    id: "dragfire/gpt-5.4".to_string(),
-                    reasoning_effort: Some(ReasoningEffort::Xhigh),
-                }))
+                .reduce(UiEvent::App(PlutoEvent::Agent(
+                    AgentEvent::ModelSwitchAccepted {
+                        id: "dragfire/gpt-5.4".to_string(),
+                        reasoning_effort: Some(ReasoningEffort::Xhigh),
+                    }
+                )))
                 .is_empty()
         );
         assert_eq!(state.screen().model, "dragfire/gpt-5.4");
@@ -745,10 +757,12 @@ mod tests {
     fn active_overlay_consumes_input_before_approval_and_palette() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().open_model_picker();
-        state.reduce(UiEvent::Agent(AgentEvent::ApprovalRequested {
-            request_id: "approval-1".into(),
-            calls: vec![],
-        }));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ApprovalRequested {
+                request_id: "approval-1".into(),
+                calls: vec![],
+            },
+        )));
 
         assert!(state.reduce(UiEvent::Key(Key::Char('n'))).is_empty());
         assert_eq!(state.screen().pending_approval(), Some("approval-1"));
@@ -842,14 +856,18 @@ mod tests {
             true,
         );
 
-        state.reduce(UiEvent::Agent(AgentEvent::ModelSwitchAccepted {
-            id: "provider/stale".into(),
-            reasoning_effort: Some(ReasoningEffort::High),
-        }));
-        state.reduce(UiEvent::Agent(AgentEvent::ModelSwitchRejected {
-            id: "provider/stale".into(),
-            reason: "stale response".into(),
-        }));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ModelSwitchAccepted {
+                id: "provider/stale".into(),
+                reasoning_effort: Some(ReasoningEffort::High),
+            },
+        )));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ModelSwitchRejected {
+                id: "provider/stale".into(),
+                reason: "stale response".into(),
+            },
+        )));
 
         assert_eq!(
             state
@@ -870,10 +888,12 @@ mod tests {
         state
             .screen_mut()
             .request_model_switch("provider/accepted".to_string(), None, true);
-        let effects = state.reduce(UiEvent::Agent(AgentEvent::ModelSwitchAccepted {
-            id: "provider/accepted".to_string(),
-            reasoning_effort: None,
-        }));
+        let effects = state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ModelSwitchAccepted {
+                id: "provider/accepted".to_string(),
+                reasoning_effort: None,
+            },
+        )));
 
         assert_eq!(effects, vec![UiEffect::PersistPreferences]);
         assert_eq!(state.screen().model, "provider/accepted");
@@ -894,10 +914,12 @@ mod tests {
         state
             .screen_mut()
             .request_model_switch("provider/rejected".to_string(), None, true);
-        let effects = state.reduce(UiEvent::Agent(AgentEvent::ModelSwitchRejected {
-            id: "provider/rejected".to_string(),
-            reason: "unknown provider".to_string(),
-        }));
+        let effects = state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ModelSwitchRejected {
+                id: "provider/rejected".to_string(),
+                reason: "unknown provider".to_string(),
+            },
+        )));
 
         assert!(effects.is_empty());
         assert_eq!(state.screen().model, "provider/initial");
@@ -919,10 +941,12 @@ mod tests {
         state
             .screen_mut()
             .request_model_switch("provider/rejected".to_string(), None, true);
-        state.reduce(UiEvent::Agent(AgentEvent::ModelSwitchRejected {
-            id: "provider/rejected".to_string(),
-            reason: "resolver failed".to_string(),
-        }));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ModelSwitchRejected {
+                id: "provider/rejected".to_string(),
+                reason: "resolver failed".to_string(),
+            },
+        )));
 
         assert!(state.screen().is_busy());
         assert!(state.screen().cemented.iter().any(|item| {
@@ -1083,17 +1107,17 @@ mod tests {
     #[test]
     fn agent_events_drive_the_model() {
         let mut state = UiState::new(test_registry());
-        state.reduce(UiEvent::Agent(AgentEvent::ToolStarted {
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolStarted {
             id: "t1".to_string(),
             name: "bash".to_string(),
             args: "ls".to_string(),
-        }));
-        state.reduce(UiEvent::Agent(AgentEvent::ToolResult {
+        })));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolResult {
             id: "t1".to_string(),
             name: "bash".to_string(),
             output: "x".to_string(),
             status: ToolStatus::Ok,
-        }));
+        })));
         assert!(state.screen().is_busy());
     }
 
@@ -1123,7 +1147,7 @@ mod tests {
     fn bridge_quit_returns_effect() {
         let mut state = UiState::new(test_registry());
         assert_eq!(
-            state.reduce(UiEvent::Command(UiCommand::Quit)),
+            state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::Quit))),
             vec![UiEffect::Quit]
         );
     }
@@ -1135,10 +1159,11 @@ mod tests {
         let direct_effects = direct.reduce(UiEvent::Key(Key::Enter));
 
         let mut bridged = UiState::new(test_registry());
-        let bridged_effects = bridged.reduce(UiEvent::Command(UiCommand::Prompt {
-            text: "hello".to_string(),
-            dispatch: PromptDispatch::AlreadySubmitted,
-        }));
+        let bridged_effects =
+            bridged.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::Prompt {
+                text: "hello".to_string(),
+                dispatch: PromptDispatch::AlreadySubmitted,
+            })));
 
         assert_eq!(bridged_effects, direct_effects);
         assert_eq!(
@@ -1164,10 +1189,10 @@ mod tests {
             PromptDispatch::AlreadySubmitted,
         ] {
             let mut state = UiState::new(test_registry());
-            let effects = state.reduce(UiEvent::Command(UiCommand::Prompt {
+            let effects = state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::Prompt {
                 text: "x".to_string(),
                 dispatch,
-            }));
+            })));
             assert_eq!(effects, vec![UiEffect::SubmitPrompt("x".to_string())]);
             assert!(state.screen().is_busy());
         }
@@ -1182,10 +1207,10 @@ mod tests {
         // The legacy bridge handler saved unconditionally; the reducer contract
         // now guarantees no empty submission.
         let mut state = UiState::new(test_registry());
-        let effects = state.reduce(UiEvent::Command(UiCommand::Prompt {
+        let effects = state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::Prompt {
             text: String::new(),
             dispatch: PromptDispatch::AlreadySubmitted,
-        }));
+        })));
         assert!(effects.is_empty());
         assert!(!state.screen().is_busy());
         assert_eq!(state.screen().input_chars(), "");
@@ -1198,7 +1223,7 @@ mod tests {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("x");
         state.screen_mut().submit_input();
-        let effects = state.reduce(UiEvent::Command(UiCommand::Cancel));
+        let effects = state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::Cancel)));
         assert!(effects.is_empty());
         assert!(!state.screen().is_busy());
     }
