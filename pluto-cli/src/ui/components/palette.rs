@@ -2,13 +2,13 @@
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::theme::Theme;
 use crate::ui::command::{ArgumentSchema, CommandRegistry, CompletionItem};
-use crate::ui::components::text::{split_at_width, styled, truncate_plain};
 use crate::ui::components::{Behavior, View, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model::Screen;
-use crate::ui::render::{Attributes, Region, RenderLine};
+use pluto_tui::render::{Attributes, Region, RenderLine};
+use pluto_tui::text::{split_at_width, styled, truncate_plain};
+use pluto_tui::theme::Theme;
 
 pub struct PaletteView;
 

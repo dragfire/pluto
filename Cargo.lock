@@ -3528,6 +3528,7 @@ dependencies = [
  "unicode-width",
  "uuid",
  "pluto-engine",
+ "pluto-tui",
  "vt100",
  "wiremock",
 ]
@@ -3561,6 +3562,22 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wiremock",
+]
+
+[[package]]
+name = "pluto-tui"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "syntect",
+ "thiserror",
+ "tracing",
+ "two-face",
+ "unicode-width",
+ "vt100",
 ]
 
 [[package]]

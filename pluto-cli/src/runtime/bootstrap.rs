@@ -27,10 +27,11 @@ use crate::paths::{
     agents_dir, config_path, db_path, migrate_workspace_config, state_path, pluto_home,
 };
 use crate::state::CliState;
-use crate::theme::{Theme, ThemeCatalog, ThemeSelection, selection_from_config, theme_file_arg};
+use crate::theme::{ThemeSelection, selection_from_config, theme_file_arg};
 use crate::ui;
 use crate::ui::agent_picker::AgentChoice;
 use crate::ui::model::DEFAULT_CONTEXT_LIMIT;
+use pluto_tui::theme::{Theme, ThemeCatalog};
 
 pub async fn run() -> Result<()> {
     dotenv().ok();
@@ -489,7 +490,8 @@ fn resolve_initial_theme(
     config_path: &Path,
 ) -> Result<(Theme, ThemeSelection)> {
     if let Some(path) = theme_file_arg(args)? {
-        let loaded = Theme::load_file(&path)?;
+        let loaded = Theme::load_file(&path)
+            .with_context(|| format!("failed to load theme file {}", path.display()))?;
         return Ok((loaded.theme, ThemeSelection::File(path)));
     }
 

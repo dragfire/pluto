@@ -2,10 +2,10 @@
 
 use serde_json::Value;
 
-use crate::ui::components::text::{styled, wrap_styled};
 use crate::ui::components::{View, ViewContext};
 use crate::ui::model::{ApprovalAction, ApprovalState};
-use crate::ui::render::{Attributes, Region, RenderLine, Span};
+use pluto_tui::render::{Attributes, Region, RenderLine, Span};
+use pluto_tui::text::{styled, wrap_styled};
 
 pub struct ApprovalView;
 

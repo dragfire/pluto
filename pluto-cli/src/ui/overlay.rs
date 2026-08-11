@@ -7,7 +7,7 @@
 use crate::ui::agent_picker::AgentPickerState;
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model_picker::ModelPickerState;
-use crate::ui::render::FramePresentation;
+use pluto_tui::frame::FramePresentation;
 
 /// The currently active overlay.
 ///

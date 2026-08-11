@@ -17,7 +17,7 @@ use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model_picker::{ModelChoice, ModelPickerState};
 use crate::ui::overlay::{OverlayAction, OverlayState};
-use crate::ui::render::FramePresentation;
+use pluto_tui::frame::FramePresentation;
 
 mod agent;
 

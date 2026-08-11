@@ -1,9 +1,9 @@
 //! Scrollback-backed session header rendering.
 
-use crate::theme::Theme;
-use crate::ui::components::text::{styled, wrap_styled};
-use crate::ui::markdown::Row;
-use crate::ui::render::Span;
+use pluto_tui::markdown::Row;
+use pluto_tui::render::Span;
+use pluto_tui::text::{styled, wrap_styled};
+use pluto_tui::theme::Theme;
 
 const LOGO_WIDTH: usize = 11;
 const TWO_COLUMN_MIN_WIDTH: u16 = 56;
@@ -139,8 +139,8 @@ fn tip_rows(tip: &str, width: u16, theme: &Theme) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::{render_session_header, render_session_update};
-    use crate::theme::Theme;
-    use crate::ui::render::Span;
+    use pluto_tui::render::Span;
+    use pluto_tui::theme::Theme;
 
     fn text(rows: Vec<Vec<Span>>) -> String {
         rows.into_iter()

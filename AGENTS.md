@@ -59,9 +59,13 @@
 - Plans for shipped work belong in `docs/plans/done/`. A plan that no longer describes the future gets a `## Status` block saying so, or gets deleted.
 - Do not leave a doc asserting something the code contradicts. A stale doc is worse than a missing one.
 
-## Test gate (pluto-cli UI)
-- UI unit tests + goldens are under `pluto-cli/src/ui/`. Green before merge:
+## Test gate (pluto-cli and pluto-tui UI)
+- UI unit tests + goldens are under `pluto-cli/src/ui/`; framework and markdown
+  tests are under `pluto-tui`. Green before merge:
   `cargo test -p pluto-cli`
+  `cargo test -p pluto-tui --all-features`
+- `--all-features` is required because `markdown` is default-off; without it,
+  its 19 tests do not compile.
 - There is **no proptest in this workspace.** Earlier revisions of this file
   claimed a `PROPTEST_CASES=1024` sweep; that command is a no-op. `proptest` is
   not a dependency of any member, and `ui::regression_seeds` is a plain
@@ -69,7 +73,8 @@
 - Goldens: review/update with `cargo insta review` (committed `.snap` files under `pluto-cli/src/ui/snapshots/`).
 - All targets, including profiling and benchmark targets, must compile:
   `cargo check -p pluto-cli --all-targets`
-- `cargo clippy -p pluto-cli --all-targets -- -D warnings` and `cargo fmt --check` should be clean.
+  `cargo check -p pluto-tui --all-targets`
+- `cargo clippy -p pluto-cli -p pluto-tui --all-targets -- -D warnings` and `cargo fmt --check` should be clean.
 - A bug found through a golden or a manual repro gets a named unit test in `ui::regression_seeds` documenting it, not just a fixed snapshot.
 
 ## Profiling and benchmark gate

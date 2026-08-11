@@ -34,14 +34,14 @@ use syntect::highlighting::{
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 use unicode_width::UnicodeWidthChar;
 
+use crate::render::{Attributes, Span, Style};
 use crate::theme::Theme;
-use crate::ui::render::{Attributes, Span, Style};
 
 /// One rendered terminal row: styled runs, left to right.
-pub(crate) type Row = Vec<Span>;
+pub type Row = Vec<Span>;
 
 /// Render `markdown` into styled rows at most `width` columns wide.
-pub(crate) fn render(markdown: &str, width: u16, theme: &Theme) -> Vec<Row> {
+pub fn render(markdown: &str, width: u16, theme: &Theme) -> Vec<Row> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
@@ -1139,8 +1139,8 @@ fn row_is_blank(row: &Row) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Row, render, syntax_for_language, syntax_set};
+    use crate::render::{Span, Style};
     use crate::theme::Theme;
-    use crate::ui::render::{Span, Style};
 
     fn text(rows: &[Row]) -> Vec<String> {
         rows.iter()

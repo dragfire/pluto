@@ -4,10 +4,10 @@
 //! the live block is stable, otherwise a full redraw or explicit reflow, with
 //! scrollback planned by the watermark in `frame::plan_scrollback`.
 
-use crate::ui::backend::{Backend, ClearMode, TerminalCommand};
-use crate::ui::frame::{EmissionState, complete_emission_state, plan_scrollback};
-use crate::ui::geometry::{InlineViewport, Position, Rect, Size};
-use crate::ui::render::{
+use crate::backend::{Backend, ClearMode, TerminalCommand};
+use crate::frame::{EmissionState, complete_emission_state, plan_scrollback};
+use crate::geometry::{InlineViewport, Position, Rect, Size};
+use crate::render::{
     CursorTarget, Region, RenderFrame, RenderIntent, RenderLine, ScrollbackPlan, encode_line,
 };
 
@@ -547,12 +547,12 @@ fn cement_inline_rows(history_len: usize, area_y: u16, old_area_y: u16) -> usize
 }
 #[cfg(test)]
 mod tests {
-    use super::{NewDriver, complete_emission_state};
-    use crate::ui::backend::{Backend, ClearMode, TerminalCommand, test::TestBackend};
-    use crate::ui::geometry::Position;
-    use crate::ui::geometry::Size;
-    use crate::ui::render::{CursorTarget, Region, RenderFrame, RenderLine};
-    use crate::ui::term::VirtualTerminal;
+    use super::NewDriver;
+    use crate::backend::{Backend, ClearMode, TerminalCommand, test::TestBackend};
+    use crate::frame::complete_emission_state;
+    use crate::geometry::{Position, Size};
+    use crate::render::{CursorTarget, Region, RenderFrame, RenderLine};
+    use crate::term::VirtualTerminal;
 
     /// Three body lines emit exactly two `NewLine` commands — one between each
     /// adjacent pair — and the driver never advances after the final line.

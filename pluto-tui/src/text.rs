@@ -4,10 +4,10 @@
 use crossterm::style::Color;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::ui::render::{Attributes, Span, Style};
+use crate::render::{Attributes, Span, Style};
 
 /// One theme-color `Styled` span.
-pub(crate) fn styled(text: &str, color: Color) -> Span {
+pub fn styled(text: &str, color: Color) -> Span {
     Span::styled(
         text,
         Style {
@@ -19,7 +19,7 @@ pub(crate) fn styled(text: &str, color: Color) -> Span {
 
 /// One theme-color `Styled` span, bolded — the lit half of a two-tone run such
 /// as a tool call's `directory/` + `basename`.
-pub(crate) fn styled_bold(text: &str, color: Color) -> Span {
+pub fn styled_bold(text: &str, color: Color) -> Span {
     Span::styled(
         text,
         Style {
@@ -40,7 +40,7 @@ pub(crate) fn styled_bold(text: &str, color: Color) -> Span {
 /// to break in exactly the same places regardless of how many colors it uses.
 /// The helper keeps every byte of its input — the space it breaks on stays on
 /// the row above — so the inks can be re-applied by byte offset afterwards.
-pub(crate) fn wrap_styled(spans: &[Span], width: u16) -> Vec<Vec<Span>> {
+pub fn wrap_styled(spans: &[Span], width: u16) -> Vec<Vec<Span>> {
     let plain: String = spans.iter().map(Span::text).collect();
     let mut rows = Vec::new();
     let mut start = 0usize;
@@ -94,7 +94,7 @@ fn span_slice(span: &Span, start: usize, end: usize) -> Span {
 /// Takes whole rows rather than single spans: a row may be several spans — a
 /// diff body's muted gutter and its colored line — and blankness is a property
 /// of the row's text, not of any one span in it.
-pub(crate) fn trim_trailing_blank_rows(mut rows: Vec<Vec<Span>>) -> Vec<Vec<Span>> {
+pub fn trim_trailing_blank_rows(mut rows: Vec<Vec<Span>>) -> Vec<Vec<Span>> {
     while matches!(rows.last(), Some(row) if row_text(row).trim().is_empty()) {
         rows.pop();
     }
@@ -102,7 +102,7 @@ pub(crate) fn trim_trailing_blank_rows(mut rows: Vec<Vec<Span>>) -> Vec<Vec<Span
 }
 
 /// Wrap `text` to `width` display columns, then style each line with `color`.
-pub(crate) fn themed_wrapped(text: &str, width: u16, color: Color) -> Vec<Span> {
+pub fn themed_wrapped(text: &str, width: u16, color: Color) -> Vec<Span> {
     wrap_text(text, width)
         .into_iter()
         .map(|line| styled(&line, color))
@@ -112,7 +112,7 @@ pub(crate) fn themed_wrapped(text: &str, width: u16, color: Color) -> Vec<Span> 
 /// Wrap `text` to `width` display columns, breaking on whitespace when a word
 /// would overflow and hard-breaking mid-word otherwise. Each input source line
 /// wraps independently.
-pub(crate) fn wrap_text(text: &str, width: u16) -> Vec<String> {
+pub fn wrap_text(text: &str, width: u16) -> Vec<String> {
     wrap_text_inner(text, width, WrapMode::BreakWords)
 }
 
@@ -279,7 +279,7 @@ impl WrapState {
 
 /// Truncate `text` to at most `max_width` display columns, appending `…` when
 /// it would overflow. Never wraps. The result is at most `max_width` wide.
-pub(crate) fn truncate_plain(text: &str, max_width: usize) -> String {
+pub fn truncate_plain(text: &str, max_width: usize) -> String {
     if UnicodeWidthStr::width(text) <= max_width {
         return text.to_string();
     }
@@ -299,7 +299,7 @@ pub(crate) fn truncate_plain(text: &str, max_width: usize) -> String {
 
 /// Split `text` at the `width`-th display column, on a character boundary.
 /// Returns the prefix (width `<= width`) and the remainder.
-pub(crate) fn split_at_width(text: &str, width: usize) -> (String, String) {
+pub fn split_at_width(text: &str, width: usize) -> (String, String) {
     let mut prefix = String::new();
     let mut prefix_width = 0usize;
     for character in text.chars() {
@@ -318,11 +318,11 @@ pub(crate) fn split_at_width(text: &str, width: usize) -> (String, String) {
 }
 
 /// Strip ANSI SGR/CSI sequences from `text`, leaving plain display text.
-pub use crate::ui::render::strip_ansi;
+pub use crate::render::strip_ansi;
 
 /// Plain text of one rendered row: span text concatenated, ANSI stripped. A row
 /// is a run of styled spans, so assertions about *what* a row says go through
 /// here rather than reaching into span zero.
-pub(crate) fn row_text(row: &[Span]) -> String {
+pub fn row_text(row: &[Span]) -> String {
     row.iter().map(|span| strip_ansi(span.text())).collect()
 }

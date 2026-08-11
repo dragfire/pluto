@@ -1,6 +1,6 @@
-use crate::ui::components::text::{styled, truncate_plain};
 use crate::ui::components::{View, ViewContext};
-use crate::ui::render::{Attributes, Region, RenderLine};
+use pluto_tui::render::{Attributes, Region, RenderLine};
+use pluto_tui::text::{styled, truncate_plain};
 
 pub struct AgentPickerView;
 

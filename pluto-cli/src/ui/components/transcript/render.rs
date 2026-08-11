@@ -1,18 +1,18 @@
 //! Transcript block and item rendering.
 
-use crate::theme::Theme;
-use crate::ui::components::text::{
-    styled, styled_bold, themed_wrapped, trim_trailing_blank_rows, truncate_plain, wrap_styled,
-    wrap_text,
-};
-use crate::ui::geometry::str_width;
-use crate::ui::markdown::{self, Row};
 use crate::ui::model::{
     CementedItem, LiveContent, LiveToolRow, Rail, Screen, ToolGroupMember, UiLayout,
 };
-use crate::ui::render::Span;
 use crate::ui::toolview::{self, tool_view};
 use pluto_engine::agent::ToolStatus;
+use pluto_tui::geometry::str_width;
+use pluto_tui::markdown::{self, Row};
+use pluto_tui::render::Span;
+use pluto_tui::text::{
+    styled, styled_bold, themed_wrapped, trim_trailing_blank_rows, truncate_plain, wrap_styled,
+    wrap_text,
+};
+use pluto_tui::theme::Theme;
 
 use super::header::{render_session_header, render_session_update};
 
@@ -576,8 +576,8 @@ pub(crate) fn render_item(
 #[cfg(test)]
 mod tests {
     use super::{group_headline_spans, pad, render_item};
-    use crate::theme::Theme;
     use crate::ui::model::{LiveContent, UiLayout};
+    use pluto_tui::theme::Theme;
 
     /// The verb gets its own accent while the count and target keep the same
     /// compact spacing as an individual tool headline.

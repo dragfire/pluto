@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime};
-use pluto_cli::theme::Theme;
+use pluto_tui::theme::Theme;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -27,7 +27,8 @@ struct Fingerprint {
 fn main() -> Result<()> {
     let args = parse_args(std::env::args().skip(1))?;
     let mut theme_file = current_theme_file(&args.source)?;
-    Theme::load_file(&theme_file)?;
+    Theme::load_file(&theme_file)
+        .with_context(|| format!("failed to load theme file {}", theme_file.display()))?;
     build_pluto_cli()?;
 
     let binary = pluto_cli_binary()?;
@@ -65,7 +66,9 @@ fn main() -> Result<()> {
         theme_file = next_file;
         current_fingerprint = next_fingerprint;
 
-        if let Err(error) = Theme::load_file(&theme_file) {
+        if let Err(error) = Theme::load_file(&theme_file)
+            .with_context(|| format!("failed to load theme file {}", theme_file.display()))
+        {
             eprintln!("Theme update rejected; playback unchanged: {error:#}");
             continue;
         }

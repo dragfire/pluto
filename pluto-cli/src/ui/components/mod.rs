@@ -19,14 +19,13 @@ pub mod input;
 pub mod model_picker;
 pub mod palette;
 pub mod status;
-pub mod text;
 pub mod transcript;
 
-use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model::Screen;
-use crate::ui::render::{Attributes, Region, RenderLine, Span};
+use pluto_tui::render::{Attributes, Region, RenderLine, Span};
+use pluto_tui::theme::Theme;
 
 /// Everything a view needs to lay out its region: read-only `Screen` access
 /// plus the shared line accumulator. Views mutate `lines` only — never

@@ -8,6 +8,7 @@ default-run = "pluto-cli"
 anyhow = "1.0.102"
 dotenvy = "0.15.7"
 pluto-engine = { version = "0.1.0", path = "../pluto-engine" }
+pluto-tui = { version = "0.1.0", path = "../pluto-tui", features = ["markdown"] }
 tokio = { version = "1.40", features = ["macros", "rt-multi-thread", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

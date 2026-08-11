@@ -14,16 +14,17 @@ use super::session::RuntimeSession;
 use crate::config::CliConfig;
 use crate::control;
 use crate::mock;
-use crate::theme::{Theme, ThemeCatalog, ThemeSelection};
+use crate::theme::ThemeSelection;
 use crate::ui::agent_picker::AgentChoice;
 use crate::ui::command::builtin_registry;
 use crate::ui::contract::{
     Key, PromptDispatch, Reducer, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
 };
-use crate::ui::geometry::{Position, Size, inline_content_width};
 use crate::ui::model::UiLayout;
-use crate::ui::render::RenderIntent;
 use crate::ui::state::UiState;
+use pluto_tui::geometry::{Position, Size, inline_content_width};
+use pluto_tui::render::RenderIntent;
+use pluto_tui::theme::{Theme, ThemeCatalog};
 
 /// Dependencies for the interactive UI loop.
 pub(super) struct RunAppArgs<'a> {

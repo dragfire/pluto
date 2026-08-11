@@ -5,8 +5,8 @@ use std::io::Result;
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::ui::backend::{Backend, ClearMode, TerminalCommand};
-use crate::ui::render::{RenderLine, encode_line};
+use crate::backend::{Backend, ClearMode, TerminalCommand};
+use crate::render::{RenderLine, encode_line};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermOp {
@@ -49,10 +49,10 @@ pub struct VirtualTerminal {
     scrollback: Vec<Vec<char>>,
     cursor_hidden: bool,
     scroll_region: (u16, u16),
-    /// Ops executed since the last `drain_last()` call — used by the renderer
-    /// profiling/assertion harness to inspect per-draw redraw volume.
-    #[cfg(test)]
-    last_ops: Vec<TermOp>,
+    /// Optional operation log used by the profiling/assertion harness. It is
+    /// opt-in because cloning every terminal write would distort the virtual
+    /// renderer's benchmark workload.
+    last_ops: Option<Vec<TermOp>>,
 }
 
 /// Readable text of one cell row. Matches real-terminal semantics: a
@@ -83,8 +83,7 @@ impl VirtualTerminal {
             scrollback: Vec::new(),
             cursor_hidden: false,
             scroll_region: (0, height),
-            #[cfg(test)]
-            last_ops: Vec::new(),
+            last_ops: None,
         }
     }
 
@@ -106,10 +105,19 @@ impl VirtualTerminal {
         self.cursor_hidden
     }
 
-    /// Ops executed since the previous `drain_last()` call, cleared.
-    #[cfg(test)]
+    /// Begin recording terminal operations for subsequent [`Self::drain_last`]
+    /// calls.
+    pub fn start_recording(&mut self) {
+        self.last_ops = Some(Vec::new());
+    }
+
+    /// Ops executed since the previous `drain_last()` call, cleared. Recording
+    /// remains enabled after draining so a test can inspect each draw.
     pub fn drain_last(&mut self) -> Vec<TermOp> {
-        std::mem::take(&mut self.last_ops)
+        match self.last_ops.as_mut() {
+            Some(ops) => std::mem::take(ops),
+            None => Vec::new(),
+        }
     }
 
     /// Current terminal dimensions `(width, height)`.
@@ -212,10 +220,11 @@ impl VirtualTerminal {
         }
     }
 
-    /// Apply a single `TermOp`, recording it for `drain_last()` under test.
+    /// Apply a single `TermOp`, recording it when operation logging is enabled.
     pub fn exec(&mut self, op: &TermOp) -> Result<()> {
-        #[cfg(test)]
-        self.last_ops.push(op.clone());
+        if let Some(ops) = self.last_ops.as_mut() {
+            ops.push(op.clone());
+        }
         match op {
             TermOp::BeginSynchronizedUpdate | TermOp::EndSynchronizedUpdate => {}
             TermOp::HideCursor => self.cursor_hidden = true,
@@ -310,8 +319,8 @@ impl Backend for VirtualTerminal {
 #[cfg(test)]
 mod tests {
     use super::{TermOp, VirtualTerminal};
-    use crate::ui::backend::{Backend, TerminalCommand};
-    use crate::ui::render::{Region, RenderLine};
+    use crate::backend::{Backend, TerminalCommand};
+    use crate::render::{Region, RenderLine};
 
     #[test]
     fn virtual_terminal_clears_old_live_rows() {

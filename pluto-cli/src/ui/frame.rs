@@ -24,60 +24,41 @@
 //! `EmissionState`, and the planner can later be swapped for an alternate-screen
 //! policy without touching the compiler.
 
-use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
-use crate::ui::geometry::{Size, inline_content_width};
 use crate::ui::model::Screen;
-pub use crate::ui::render::FramePresentation;
-use crate::ui::render::{CursorTarget, Region, RenderFrame, RenderLine, ScrollbackPlan};
-
 use crate::ui::view;
+use pluto_tui::frame::FrameCompiler;
+use pluto_tui::geometry::{Size, inline_content_width};
+use pluto_tui::render::RenderFrame;
 
-#[cfg(test)]
-use crate::ui::command::test_registry;
-
-/// Turns a `Screen` + terminal `Size` into a complete, structured `RenderFrame`.
-///
-/// Rendering configuration (`Theme` for colors) is an explicit owned
-/// dependency, never implicit/global, which keeps output deterministic and
-/// testable.
-pub struct FrameCompiler {
-    theme: Theme,
-}
-
-impl FrameCompiler {
-    pub fn new(theme: Theme) -> Self {
-        Self { theme }
-    }
-
-    /// Current theme used by the shared normalization/layout step.
-    pub fn theme(&self) -> &Theme {
-        &self.theme
-    }
-
-    /// Swap the runtime theme (e.g. `UiEffect::SetTheme`).
-    pub fn set_theme(&mut self, theme: Theme) {
-        self.theme = theme;
-    }
-
-    /// Lay out `screen` into a structured `RenderFrame`. Pure: the same inputs
-    /// always yield the same frame; no watermark or cursor state is owned here.
-    ///
-    /// NOTE: framing currently reuses the (single) `view::layout` and carries
-    /// its structured `RenderLine`s directly into the `RenderFrame`, so the new
-    /// pipeline shares one authoritative layout (no diverging ANSI-strip in the
-    /// compile step).
+/// Screen-aware compilation. `pluto-tui` owns the pure `compile_layout`; the
+/// normalize step is app-shaped (it reads `Screen` and the command registry),
+/// so it stays here rather than dragging `Screen` across the crate boundary.
+pub trait ScreenCompile {
     #[cfg(test)]
-    pub fn compile(&self, screen: &Screen, size: Size) -> RenderFrame {
-        let registry = test_registry();
-        self.compile_with_registry(screen, size, &registry)
-    }
-
-    pub fn compile_with_registry(
+    fn compile(&self, screen: &Screen, size: Size) -> RenderFrame;
+    fn compile_with_registry(
         &self,
         screen: &Screen,
-        size: Size,
         registry: &CommandRegistry,
+        size: Size,
+    ) -> RenderFrame;
+}
+
+impl ScreenCompile for FrameCompiler {
+    #[cfg(test)]
+    fn compile(&self, screen: &Screen, size: Size) -> RenderFrame {
+        use crate::ui::command::test_registry;
+
+        let registry = test_registry();
+        self.compile_with_registry(screen, &registry, size)
+    }
+
+    fn compile_with_registry(
+        &self,
+        screen: &Screen,
+        registry: &CommandRegistry,
+        size: Size,
     ) -> RenderFrame {
         let Some(content_width) = inline_content_width(size.width) else {
             return RenderFrame {
@@ -86,112 +67,20 @@ impl FrameCompiler {
             };
         };
         let frame =
-            view::layout_with_registry(screen, content_width, size.height, &self.theme, registry);
+            view::layout_with_registry(screen, content_width, size.height, self.theme(), registry);
         self.compile_layout(frame, size)
     }
-
-    /// Convert an already-normalized layout into the new pipeline's frame.
-    /// This is the production hot path: normalization performs layout once,
-    /// and compilation only changes representation.
-    pub fn compile_layout(&self, frame: view::Frame, size: Size) -> RenderFrame {
-        let lines = frame.lines;
-        let cursor = frame.caret.map(|caret| CursorTarget {
-            rows_up: caret.rows_up,
-            column: caret.col,
-        });
-        RenderFrame {
-            lines,
-            cursor,
-            presentation: frame.presentation,
-            viewport: size,
-        }
-    }
-}
-
-/// Watermark tracking which cement rows have been emitted into scrollback.
-/// The row count is required because layout may append a separator to the
-/// current cement id after that block's content rows were already emitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct EmissionState {
-    pub emitted_cement: u64,
-    pub emitted_rows: usize,
-}
-
-/// Splits a compiled frame into rows that are appended once into scrollback
-/// (`append`) vs. the redrawn live tail (`live_tail`). Stateful only in the
-/// watermark; never inspects frame <-> frame diffs.
-pub fn plan_scrollback(frame: &RenderFrame, state: &mut EmissionState) -> ScrollbackPlan {
-    let mut plan = ScrollbackPlan::default();
-    let mut current_id = None;
-    let mut row_within_id = 0usize;
-    let mut final_state = *state;
-    for line in &frame.lines {
-        match line.region {
-            Region::Cement => {
-                let id = line.cement_id.unwrap_or(0);
-                if current_id != Some(id) {
-                    current_id = Some(id);
-                    row_within_id = 0;
-                }
-                if id > state.emitted_cement
-                    || (id == state.emitted_cement && row_within_id >= state.emitted_rows)
-                {
-                    plan.append.push(line.clone());
-                }
-                row_within_id += 1;
-                if id > final_state.emitted_cement {
-                    final_state = EmissionState {
-                        emitted_cement: id,
-                        emitted_rows: row_within_id,
-                    };
-                } else if id == final_state.emitted_cement {
-                    final_state.emitted_rows = final_state.emitted_rows.max(row_within_id);
-                }
-            }
-            _ => plan.live_tail.push(line.clone()),
-        }
-    }
-    *state = final_state;
-    plan
-}
-
-/// Emission watermark representing the complete logical cement layout.
-///
-/// Resize replay may emit only a capped suffix, but the ordinary append path
-/// must still regard every omitted older item as already reconciled.
-pub fn complete_emission_state(frame: &RenderFrame) -> EmissionState {
-    complete_emission_for_lines(&frame.lines)
-}
-
-pub fn complete_emission_for_lines(lines: &[RenderLine]) -> EmissionState {
-    let mut state = EmissionState::default();
-    let mut current_id = None;
-    let mut rows_for_id = 0usize;
-    for line in lines.iter().filter(|line| line.region == Region::Cement) {
-        let id = line.cement_id.unwrap_or_default();
-        if current_id != Some(id) {
-            current_id = Some(id);
-            rows_for_id = 0;
-        }
-        rows_for_id += 1;
-        if id >= state.emitted_cement {
-            state = EmissionState {
-                emitted_cement: id,
-                emitted_rows: rows_for_id,
-            };
-        }
-    }
-    state
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EmissionState, FrameCompiler, plan_scrollback};
+    use super::ScreenCompile;
+    use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
 
-    use crate::theme::Theme;
-    use crate::ui::geometry::Size;
     use crate::ui::model::{CementedItem, LiveContent, Screen};
-    use crate::ui::render::Region;
+    use pluto_tui::geometry::Size;
+    use pluto_tui::render::Region;
+    use pluto_tui::theme::Theme;
 
     fn compiler() -> FrameCompiler {
         FrameCompiler::new(Theme::dark())

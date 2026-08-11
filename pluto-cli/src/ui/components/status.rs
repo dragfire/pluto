@@ -1,10 +1,10 @@
 //! Status region: the token/context summary line below the input box.
 //! Stateless view; no behavior.
 
-use crate::ui::components::text::{styled, wrap_styled};
 use crate::ui::components::{View, ViewContext};
 use crate::ui::model::StatusLine;
-use crate::ui::render::{Region, Span};
+use pluto_tui::render::{Region, Span};
+use pluto_tui::text::{styled, wrap_styled};
 
 /// Renders the status line:
 /// `[mode] layout  ctx used/limit  in N  out N  model <id>`, one ink per segment
@@ -33,7 +33,11 @@ impl View for StatusView {
 }
 
 impl StatusLine {
-    fn parts(self, screen: &crate::ui::model::Screen, theme: &crate::theme::Theme) -> Vec<Span> {
+    fn parts(
+        self,
+        screen: &crate::ui::model::Screen,
+        theme: &pluto_tui::theme::Theme,
+    ) -> Vec<Span> {
         match self {
             // A queued switch renders inline (`[build →plan]`) rather than
             // waiting for the turn to end: the user pressed a key, and the

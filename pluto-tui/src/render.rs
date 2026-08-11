@@ -20,7 +20,8 @@
 
 use crossterm::style::Color;
 
-use crate::ui::geometry;
+use crate::frame::FramePresentation;
+use crate::geometry;
 
 /// Why a frame is being emitted. Resize preview is deliberately read-only and
 /// live-only; resize reflow replaces native history from the canonical model.
@@ -29,14 +30,6 @@ pub enum RenderIntent {
     Update,
     ResizePreview,
     ResizeReflow,
-}
-
-/// How a frame owns the terminal viewport.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FramePresentation {
-    #[default]
-    Inline,
-    Fullscreen,
 }
 
 /// Text attributes (independent of color).
@@ -342,8 +335,8 @@ pub fn encode_line(line: &RenderLine) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::Region;
     use super::{Attributes, RenderLine, Span, Style, encode_line, encode_span, strip_ansi};
-    use crate::ui::render::Region;
     use crossterm::style::Color;
 
     fn rgb(r: u8, g: u8, b: u8) -> Style {

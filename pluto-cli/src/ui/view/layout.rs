@@ -1,6 +1,5 @@
 //! Region composition and live-layout normalization.
 
-use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
 use crate::ui::components::agent_picker::AgentPickerView;
 use crate::ui::components::approval::ApprovalView;
@@ -12,6 +11,7 @@ use crate::ui::components::transcript::TranscriptView;
 use crate::ui::components::{View, ViewContext};
 use crate::ui::model::{LiveContent, Screen};
 use crate::ui::overlay::OverlayState;
+use pluto_tui::theme::Theme;
 
 #[cfg(test)]
 use crate::ui::command::test_registry;

@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use pluto_engine::config::ModelDescriptor;
 
-use crate::theme::ThemeCatalog;
 use crate::ui::agent_picker::AgentChoice;
+use pluto_tui::theme::ThemeCatalog;
 
 pub const QUIT_COMMAND: &str = "pluto.ui.quit";
 pub const CLEAR_COMMAND: &str = "pluto.ui.clear";

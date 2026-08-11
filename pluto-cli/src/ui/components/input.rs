@@ -2,14 +2,14 @@
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
 use crate::ui::command::dispatch::submit;
-use crate::ui::components::text::{styled, wrap_text};
 use crate::ui::components::{Behavior, View, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model::{Screen, UiLayout};
-use crate::ui::render::{Region, Span};
+use pluto_tui::render::{Region, Span};
+use pluto_tui::text::{styled, wrap_text};
+use pluto_tui::theme::Theme;
 
 pub struct InputView;
 
@@ -113,17 +113,17 @@ impl Behavior for InputBehavior {
 
 #[cfg(test)]
 mod tests {
-    use crate::theme::Theme;
     use crate::ui::command::{
         ArgumentSchema, CommandDescriptor, CommandId, CommandOrigin, CommandParseError,
         CommandPath, CommandRegistryBuilder, GroupDescriptor, GroupId, parse, test_registry,
     };
     use crate::ui::contract::{Key, Reducer, UiEffect, UiEvent};
     use crate::ui::model::Screen;
-    use crate::ui::render::Region;
     use crate::ui::state::UiState;
     use crate::ui::view::layout_with_registry;
     use std::sync::Arc;
+    use pluto_tui::render::Region;
+    use pluto_tui::theme::Theme;
 
     #[test]
     fn selected_no_argument_commands_precede_raw_parse() {

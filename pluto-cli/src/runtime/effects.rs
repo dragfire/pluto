@@ -9,10 +9,11 @@ use super::renderer::ActiveRenderer;
 use crate::config::{CliConfig, StatusLinePreferences};
 use crate::paths::{config_path, state_path};
 use crate::state::CliState;
-use crate::theme::{ThemeCatalog, ThemeSelection};
+use crate::theme::ThemeSelection;
 use crate::ui::contract::{PromptDispatch, UiEffect};
 use crate::ui::model::Screen;
 use crate::ui::model::StatusLine;
+use pluto_tui::theme::ThemeCatalog;
 
 /// Mutable dependencies needed while executing a batch of reducer effects.
 ///

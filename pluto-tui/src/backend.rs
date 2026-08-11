@@ -5,7 +5,7 @@
 
 use std::io::{BufWriter, Write};
 
-use crate::ui::render::{RenderLine, encode_line};
+use crate::render::{RenderLine, encode_line};
 
 /// The rendering policy a backend runs under. The current product behaviour is
 /// main-buffer natural scrollback; alternate-screen is a future policy, not
@@ -212,12 +212,9 @@ impl<W: Write> Backend for CrosstermBackend<W> {
 #[cfg(test)]
 mod encoder_tests {
     use super::{Backend, ClearMode, CrosstermBackend, TerminalCommand};
-    use crate::theme::Theme;
-    use crate::ui::driver::NewDriver;
-    use crate::ui::frame::FrameCompiler;
-    use crate::ui::geometry::Size;
-    use crate::ui::model::Screen;
-    use crate::ui::render::{Region, RenderFrame, RenderLine};
+    use crate::driver::NewDriver;
+    use crate::geometry::Size;
+    use crate::render::{Region, RenderFrame, RenderLine};
 
     fn encoded(ops: &[TerminalCommand], line: Option<&RenderLine>) -> String {
         let mut backend = CrosstermBackend::with_writer(Vec::new());
@@ -342,41 +339,6 @@ mod encoder_tests {
     }
 
     #[test]
-    fn inline_frame_never_sets_vt100_soft_wrap_or_enters_alternate_screen() {
-        let width = 20;
-        let height = 12;
-        let compiler = FrameCompiler::new(Theme::dark());
-        let mut screen = Screen::new();
-        screen.input = "wide live input".to_string();
-        let frame = compiler.compile(&screen, Size::new(width, height));
-        assert!(
-            frame.lines.iter().all(|line| line.display_width() < width),
-            "inline frame reached the terminal's final column: {:?}",
-            frame.lines
-        );
-
-        let backend = CrosstermBackend::with_writer(Vec::new());
-        let mut driver = NewDriver::new(backend);
-        driver.render(&frame, &RenderFrame::default()).unwrap();
-        let bytes = std::mem::take(driver.backend_mut().out.get_mut());
-        assert!(
-            !bytes
-                .windows(b"\x1b[?1049h".len())
-                .any(|window| window == b"\x1b[?1049h"),
-            "inline renderer entered the alternate screen: {bytes:?}"
-        );
-
-        let mut parser = vt100::Parser::new(height, width, 32);
-        parser.process(&bytes);
-        for row in 0..height {
-            assert!(
-                !parser.screen().row_wrapped(row),
-                "row {row} was marked soft-wrapped; bytes={bytes:?}"
-            );
-        }
-    }
-
-    #[test]
     fn explicit_resize_protocol_has_exact_ansi_encoding() {
         let bytes = encoded(
             &[
@@ -412,8 +374,8 @@ mod encoder_tests {
 #[cfg(test)]
 pub mod test {
     use super::{Backend, ScreenMode, TerminalCommand};
-    use crate::ui::render::Region;
-    use crate::ui::render::{RenderLine, encode_line};
+    use crate::render::Region;
+    use crate::render::{RenderLine, encode_line};
 
     /// Records the exact lines + display widths it received.
     #[derive(Clone, Default)]

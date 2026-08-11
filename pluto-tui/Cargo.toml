@@ -1,0 +1,22 @@
+[package]
+name = "pluto-tui"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+markdown = ["dep:pulldown-cmark", "dep:syntect", "dep:two-face"]
+
+[dependencies]
+crossterm = "0.29.0"
+unicode-width = "0.2"
+thiserror = "2"
+tracing = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+pulldown-cmark = { version = "0.13.4", default-features = false, optional = true }
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy"], optional = true }
+two-face = { version = "0.5.2", default-features = false, features = ["syntect-fancy"], optional = true }
+
+[dev-dependencies]
+vt100 = "0.16.2"

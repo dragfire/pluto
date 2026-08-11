@@ -11,7 +11,7 @@ pub(crate) use render::{reasoning_may_clip, render_cemented_block, render_item};
 pub(crate) use render::{render_cemented_item, render_tool};
 
 use crate::ui::components::{View, ViewContext};
-use crate::ui::render::Region;
+use pluto_tui::render::Region;
 
 use self::render::render_running;
 

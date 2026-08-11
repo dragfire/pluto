@@ -254,7 +254,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::{DispatchError, dispatch};
-    use crate::theme::ThemeCatalog;
     use crate::ui::command::{
         AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, CommandDescriptor, CommandId,
         CommandInvocation, CommandOrigin, CommandPath, CommandRegistryBuilder,
@@ -262,6 +261,7 @@ mod tests {
     };
     use crate::ui::contract::UiEffect;
     use crate::ui::model::{CementedItem, LiveContent, Screen};
+    use pluto_tui::theme::ThemeCatalog;
 
     /// `/agent <name>` must behave exactly like `/model`: ask the engine, and
     /// leave the screen showing the old agent until the answer comes back.

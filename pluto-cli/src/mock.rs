@@ -691,12 +691,12 @@ mod tests {
         ALL_FIXTURES, FIXTURES_DIR, FixtureAction, MockMode, MockScript, UNREGISTERED_FIXTURES,
         events_for, load_all_fixtures, load_fixture, parse_fixture, parse_mode, segments,
     };
-    use crate::theme::Theme;
-    use crate::ui::markdown;
-    use crate::ui::render::Span;
     use crate::ui::toolview::call_target;
     use std::path::Path;
     use pluto_engine::agent::AgentEvent;
+    use pluto_tui::markdown;
+    use pluto_tui::render::Span;
+    use pluto_tui::theme::Theme;
 
     #[test]
     fn every_mock_script_has_a_complete_event_sequence() {

@@ -6,15 +6,15 @@ use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
 use pluto_engine::config::ModelDescriptor;
 use pluto_engine::tools::ApprovalReason;
 
-use crate::theme::{Theme, ThemeCatalog};
 use crate::ui::command::{CommandRegistry, builtin_registry};
-use crate::ui::driver::NewDriver;
-use crate::ui::frame::{EmissionState, FrameCompiler, plan_scrollback};
-use crate::ui::geometry::{Position, Size, inline_content_width};
 use crate::ui::model::{Screen, UiLayout};
-use crate::ui::render::{RenderFrame, RenderIntent};
-use crate::ui::term::VirtualTerminal;
 use crate::ui::view;
+use pluto_tui::driver::NewDriver;
+use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
+use pluto_tui::geometry::{Position, Size, inline_content_width};
+use pluto_tui::render::{RenderFrame, RenderIntent};
+use pluto_tui::term::VirtualTerminal;
+use pluto_tui::theme::{Theme, ThemeCatalog};
 
 /// Build the process snapshot used by standalone benchmark binaries.
 ///
@@ -813,14 +813,15 @@ fn new_large_cement_append_cycle(mut case: RenderCase) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{RenderCase, Workload, benchmark_registry, new_end_to_end};
-    use crate::theme::Theme;
-    use crate::ui::driver::NewDriver;
-    use crate::ui::frame::FrameCompiler;
-    use crate::ui::geometry::Size;
+    use crate::ui::frame::ScreenCompile;
     use crate::ui::model::{CementedItem, LiveContent, Screen, UiLayout};
-    use crate::ui::render::RenderFrame;
-    use crate::ui::term::{TermOp, VirtualTerminal};
     use std::sync::Arc;
+    use pluto_tui::driver::NewDriver;
+    use pluto_tui::frame::FrameCompiler;
+    use pluto_tui::geometry::Size;
+    use pluto_tui::render::RenderFrame;
+    use pluto_tui::term::{TermOp, VirtualTerminal};
+    use pluto_tui::theme::Theme;
 
     #[test]
     fn model_picker_workload_exercises_inline_live_redraws() {
@@ -912,14 +913,15 @@ mod tests {
         }
         let compiler = FrameCompiler::new(Theme::dark());
         let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
-        let initial = compiler.compile_with_registry(&screen, size, &registry);
+        driver.backend_mut().start_recording();
+        let initial = compiler.compile_with_registry(&screen, &registry, size);
         driver
             .render(&initial, &RenderFrame::default())
             .expect("initial inline frame");
         driver.backend_mut().drain_last();
 
         screen.open_model_picker();
-        let picker = compiler.compile_with_registry(&screen, size, &registry);
+        let picker = compiler.compile_with_registry(&screen, &registry, size);
         driver
             .render(&picker, &initial)
             .expect("inline picker frame");
@@ -927,7 +929,7 @@ mod tests {
         assert!(!open_ops.contains(&TermOp::ClearVisibleAndScrollback));
 
         screen.handle_overlay_key(crate::ui::contract::Key::Esc);
-        let closed = compiler.compile_with_registry(&screen, size, &registry);
+        let closed = compiler.compile_with_registry(&screen, &registry, size);
         driver
             .render(&closed, &picker)
             .expect("closed inline picker frame");

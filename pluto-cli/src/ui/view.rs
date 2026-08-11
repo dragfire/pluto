@@ -5,29 +5,13 @@ mod history;
 mod layout;
 
 #[cfg(test)]
-pub use crate::ui::components::text::strip_ansi;
-#[cfg(test)]
-pub(crate) use crate::ui::components::text::wrap_text;
-#[cfg(test)]
 pub(crate) use crate::ui::components::transcript::{render_item, render_tool};
-pub use crate::ui::render::{FramePresentation, Region, RenderLine};
-
-/// The layout of the current screen.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Frame {
-    pub lines: Vec<RenderLine>,
-    pub cement_live: bool,
-    pub live_height: usize,
-    pub caret: Option<Caret>,
-    pub presentation: FramePresentation,
-}
-
-/// Terminal cursor position for the input caret.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Caret {
-    pub rows_up: u16,
-    pub col: u16,
-}
+pub use pluto_tui::frame::{Caret, Frame, FramePresentation};
+pub use pluto_tui::render::{Region, RenderLine};
+#[cfg(test)]
+pub use pluto_tui::text::strip_ansi;
+#[cfg(test)]
+pub(crate) use pluto_tui::text::wrap_text;
 
 pub use history::render_history_tail;
 #[cfg(test)]
@@ -42,16 +26,16 @@ mod tests {
     use super::{
         Frame, Region, layout, render_history_tail, render_item, render_tool, strip_ansi, wrap_text,
     };
-    use crate::theme::Theme;
-    use crate::ui::components::text::row_text;
     use crate::ui::model::{
         CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, ToolGroupMember, UiLayout,
     };
-    use crate::ui::render::{Span, encode_line};
     use crossterm::style::Color;
     use unicode_width::UnicodeWidthStr;
     use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolStatus};
     use pluto_engine::tools::ApprovalReason;
+    use pluto_tui::render::{Span, encode_line};
+    use pluto_tui::text::row_text;
+    use pluto_tui::theme::Theme;
 
     fn lines_in(frame: &Frame, region: Region) -> Vec<String> {
         frame
@@ -1177,7 +1161,7 @@ mod tests {
     #[test]
     fn file_mutations_render_as_a_colored_diff() {
         use crate::ui::model::{MAX_DIFF_BODY_LINES, MAX_TOOL_BODY_LINES};
-        use crate::ui::render::Span;
+        use pluto_tui::render::Span;
 
         let hunk = |lines: usize| {
             let body: Vec<String> = (0..lines).map(|i| format!("+added{i}")).collect();

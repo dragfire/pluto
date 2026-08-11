@@ -2,13 +2,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::theme::Theme;
-use crate::ui::backend::CrosstermBackend;
-use crate::ui::driver::NewDriver;
-use crate::ui::frame::FrameCompiler;
-use crate::ui::geometry::{Position, Size, inline_content_width};
-use crate::ui::render::{RenderFrame, RenderIntent};
 use crate::ui::state::UiState;
+use pluto_tui::backend::CrosstermBackend;
+use pluto_tui::driver::NewDriver;
+use pluto_tui::frame::FrameCompiler;
+use pluto_tui::geometry::{Position, Size, inline_content_width};
+use pluto_tui::render::{RenderFrame, RenderIntent};
+use pluto_tui::theme::Theme;
 
 /// The active render pipeline. Built from the new `FrameCompiler` +
 /// `NewDriver` path only.
@@ -284,8 +284,8 @@ impl ActiveRenderer {
 #[cfg(test)]
 mod resize_state_tests {
     use super::{RESIZE_QUIET_PERIOD, TranscriptReflowState};
-    use crate::ui::geometry::Size;
     use std::time::{Duration, Instant};
+    use pluto_tui::geometry::Size;
 
     #[test]
     fn trailing_deadline_moves_and_observed_is_not_reflowed() {
@@ -378,8 +378,8 @@ mod resize_state_tests {
     #[test]
     fn requesting_a_transcript_clear_schedules_the_immediate_reflow() {
         use super::ActiveRenderer;
-        use crate::theme::Theme;
-        use crate::ui::geometry::Position;
+        use pluto_tui::geometry::Position;
+        use pluto_tui::theme::Theme;
 
         let mut renderer =
             ActiveRenderer::new(Theme::dark(), 80, 24, Position::new(0, 0), Some(10_000));

@@ -3,13 +3,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
-use pluto_cli::theme::Theme;
 use pluto_cli::ui::command::{
     ArgumentSchema, CommandDescriptor, CommandId, CommandOrigin, CommandPath, CommandRegistry,
     CommandRegistryBuilder, PluginId, builtin_registry, parse,
 };
 use pluto_cli::ui::contract::{Key, Reducer, UiEvent};
 use pluto_cli::ui::state::UiState;
+use pluto_tui::theme::Theme;
 
 const SIZE: (u16, u16) = (120, 40);
 
@@ -17,7 +17,7 @@ fn production_registry() -> Arc<CommandRegistry> {
     let package_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     Arc::new(
         builtin_registry(
-            &pluto_cli::theme::ThemeCatalog::load(package_root.parent().unwrap_or(package_root)),
+            &pluto_tui::theme::ThemeCatalog::load(package_root.parent().unwrap_or(package_root)),
             &std::collections::BTreeMap::new(),
             // Seeded rather than empty: `/agent` carries an enum schema sized
             // by the catalog, so a zero-entry one would benchmark a palette

@@ -1,21 +1,15 @@
 pub mod agent_picker;
-pub mod backend;
 pub mod bench;
 pub mod command;
 pub mod components;
 pub mod contract;
-pub mod driver;
 pub mod frame;
-pub mod geometry;
 mod header_tips;
-pub mod markdown;
 pub mod model;
 pub mod model_picker;
 pub mod overlay;
 pub mod profile;
-pub mod render;
 pub mod state;
-pub mod term;
 #[cfg(test)]
 pub mod test_utils;
 pub mod toolview;
@@ -23,16 +17,35 @@ pub mod view;
 
 #[cfg(test)]
 mod regression_seeds {
-    use crate::theme::Theme;
+    use std::cell::RefCell;
+    use std::io::Write;
+    use std::rc::Rc;
+
     use crate::ui::command::test_registry;
-    use crate::ui::driver::NewDriver;
-    use crate::ui::frame::FrameCompiler;
-    use crate::ui::geometry::{Size, inline_content_width};
+    use crate::ui::frame::ScreenCompile;
     use crate::ui::model::Screen;
-    use crate::ui::render::{RenderFrame, RenderIntent};
-    use crate::ui::term::{TermOp, VirtualTerminal};
     use crate::ui::test_utils::norm;
     use crate::ui::view;
+    use pluto_tui::backend::CrosstermBackend;
+    use pluto_tui::driver::NewDriver;
+    use pluto_tui::frame::FrameCompiler;
+    use pluto_tui::geometry::{Size, inline_content_width};
+    use pluto_tui::render::{RenderFrame, RenderIntent};
+    use pluto_tui::term::{TermOp, VirtualTerminal};
+    use pluto_tui::theme::Theme;
+
+    struct SharedWriter(Rc<RefCell<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn theme_reflow_of_a_fresh_session_does_not_append_the_header_on_typing() {
@@ -90,6 +103,42 @@ mod regression_seeds {
             1,
             "typing after a theme reflow appended the root header: {terminal:?}"
         );
+    }
+
+    #[test]
+    fn inline_frame_never_sets_vt100_soft_wrap_or_enters_alternate_screen() {
+        let width = 20;
+        let height = 12;
+        let compiler = FrameCompiler::new(Theme::dark());
+        let mut screen = Screen::new();
+        screen.input = "wide live input".to_string();
+        let frame = compiler.compile(&screen, Size::new(width, height));
+        assert!(
+            frame.lines.iter().all(|line| line.display_width() < width),
+            "inline frame reached the terminal's final column: {:?}",
+            frame.lines
+        );
+
+        let output = Rc::new(RefCell::new(Vec::new()));
+        let backend = CrosstermBackend::with_writer(SharedWriter(Rc::clone(&output)));
+        let mut driver = NewDriver::new(backend);
+        driver.render(&frame, &RenderFrame::default()).unwrap();
+        let bytes = output.borrow().clone();
+        assert!(
+            !bytes
+                .windows(b"\x1b[?1049h".len())
+                .any(|window| window == b"\x1b[?1049h"),
+            "inline renderer entered the alternate screen: {bytes:?}"
+        );
+
+        let mut parser = vt100::Parser::new(height, width, 32);
+        parser.process(&bytes);
+        for row in 0..height {
+            assert!(
+                !parser.screen().row_wrapped(row),
+                "row {row} was marked soft-wrapped; bytes={bytes:?}"
+            );
+        }
     }
 
     #[test]
@@ -185,6 +234,7 @@ mod regression_seeds {
         screen.submit_input();
         let compiler = FrameCompiler::new(Theme::dark());
         let mut driver = NewDriver::new(VirtualTerminal::new(initial_width, height));
+        driver.backend_mut().start_recording();
         let initial_content_width =
             inline_content_width(initial_width).expect("fixture has usable inline width");
         let initial = view::normalize(&mut screen, compiler.theme(), initial_content_width, height);

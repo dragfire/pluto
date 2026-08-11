@@ -9,16 +9,16 @@ use anyhow::{Context, Result};
 use pluto_engine::agent::{AgentEvent, ApprovalCall};
 use pluto_engine::tools::ApprovalReason;
 
-use crate::theme::{Theme, ThemeCatalog};
-use crate::ui::backend::{Backend, TerminalCommand};
 use crate::ui::command::{CommandRegistry, builtin_registry};
-use crate::ui::driver::{NewDriver, live_count};
-use crate::ui::frame::{EmissionState, FrameCompiler, plan_scrollback};
-use crate::ui::geometry::{Size, inline_content_width};
 use crate::ui::model::Screen;
-use crate::ui::render::{RenderFrame, RenderIntent, RenderLine, encode_line};
-use crate::ui::term::VirtualTerminal;
 use crate::ui::view;
+use pluto_tui::backend::{Backend, TerminalCommand};
+use pluto_tui::driver::{NewDriver, live_count};
+use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
+use pluto_tui::geometry::{Size, inline_content_width};
+use pluto_tui::render::{RenderFrame, RenderIntent, RenderLine, encode_line};
+use pluto_tui::term::VirtualTerminal;
+use pluto_tui::theme::{Theme, ThemeCatalog};
 
 #[derive(Debug, Default)]
 struct Work {

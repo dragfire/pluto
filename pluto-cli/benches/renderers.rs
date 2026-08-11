@@ -7,8 +7,8 @@ use pluto_cli::ui::bench::{
     RenderCase, Workload, benchmark_registry, compile, new_end_to_end, normalize,
     normalized_layout, plan,
 };
-use pluto_cli::ui::geometry::Size;
 use pluto_cli::ui::model::UiLayout;
+use pluto_tui::geometry::Size;
 
 const CASES: [(Workload, &str); 16] = [
     (Workload::Keystroke, "keystroke"),

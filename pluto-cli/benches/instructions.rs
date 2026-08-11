@@ -4,8 +4,8 @@ use std::sync::Arc;
 use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use pluto_cli::ui::bench::{RenderCase, Workload, benchmark_registry, new_end_to_end};
 use pluto_cli::ui::command::CommandRegistry;
-use pluto_cli::ui::geometry::Size;
 use pluto_cli::ui::model::UiLayout;
+use pluto_tui::geometry::Size;
 
 fn registry() -> Arc<CommandRegistry> {
     benchmark_registry()

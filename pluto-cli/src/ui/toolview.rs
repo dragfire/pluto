@@ -14,10 +14,10 @@
 
 use serde::Deserialize;
 
-use crate::theme::Theme;
-use crate::ui::components::text::{styled, wrap_text};
-use crate::ui::geometry::{char_width, str_width};
-use crate::ui::markdown::Row;
+use pluto_tui::geometry::{char_width, str_width};
+use pluto_tui::markdown::Row;
+use pluto_tui::text::{styled, wrap_text};
+use pluto_tui::theme::Theme;
 
 /// Body lines rendered for an ordinary tool result before truncation.
 pub const MAX_TOOL_BODY_LINES: usize = 3;
@@ -952,8 +952,8 @@ fn diff_color(line: &str, theme: &Theme) -> crossterm::style::Color {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::components::text::row_text;
-    use crate::ui::render::Span;
+    use pluto_tui::render::Span;
+    use pluto_tui::text::row_text;
 
     /// The body's rendered rows as plain text, gutter included.
     fn body(view: &ToolView, width: u16) -> Vec<String> {

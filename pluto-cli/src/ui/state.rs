@@ -12,18 +12,18 @@ use std::sync::Arc;
 use pluto_engine::agent::AgentEvent;
 use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
 
-use crate::theme::Theme;
 use crate::ui::command::CommandRegistry;
 use crate::ui::components::Behavior;
 use crate::ui::components::input::InputBehavior;
 use crate::ui::components::palette::PaletteBehavior;
 use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent};
-use crate::ui::frame::EmissionState;
-use crate::ui::geometry::inline_content_width;
 use crate::ui::header_tips::HeaderTips;
 use crate::ui::model::{ApprovalAction, Screen, StatusLineConfig, UiLayout};
-use crate::ui::render::FramePresentation;
 use crate::ui::view;
+use pluto_tui::frame::EmissionState;
+use pluto_tui::frame::FramePresentation;
+use pluto_tui::geometry::inline_content_width;
+use pluto_tui::theme::Theme;
 
 /// The owned UI state and reducer.
 pub struct UiState {
@@ -417,13 +417,13 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
 #[cfg(test)]
 mod tests {
     use super::UiState;
-    use crate::theme::Theme;
     use crate::ui::command::test_registry;
     use crate::ui::contract::{Key, PromptDispatch, Reducer, UiCommand, UiEffect, UiEvent};
     use crate::ui::model::{ApprovalAction, CementedItem, LiveContent, StatusLine};
     use pluto_engine::agent::{AgentEvent, ApprovalCall, ApprovalDecision, ToolStatus};
     use pluto_engine::config::{ModelCapability, ModelDescriptor, ReasoningEffort};
     use pluto_engine::tools::ApprovalReason;
+    use pluto_tui::theme::Theme;
 
     #[test]
     fn approval_prompt_captures_keys_and_emits_a_scoped_decision() {
@@ -802,7 +802,7 @@ mod tests {
         assert!(frame.caret.is_some());
         assert_eq!(
             frame.presentation,
-            crate::ui::view::FramePresentation::Inline
+            pluto_tui::frame::FramePresentation::Inline
         );
         assert!(emission.emitted_rows > 0);
     }

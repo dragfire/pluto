@@ -1,8 +1,8 @@
 use pluto_engine::config::ReasoningEffort;
 
-use crate::ui::components::text::{styled, truncate_plain};
 use crate::ui::components::{View, ViewContext};
-use crate::ui::render::{Attributes, Region, RenderLine, Span};
+use pluto_tui::render::{Attributes, Region, RenderLine, Span};
+use pluto_tui::text::{styled, truncate_plain};
 
 pub struct ModelPickerView;
 
@@ -42,7 +42,7 @@ impl View for ModelPickerView {
             tabs.push(if index == picker.provider_index() {
                 Span::styled(
                     label,
-                    crate::ui::render::Style {
+                    pluto_tui::render::Style {
                         foreground: Some(ctx.theme.user),
                         attributes: Attributes {
                             reverse: true,
@@ -112,7 +112,7 @@ impl View for ModelPickerView {
             effort.push(if picker.is_selected_effort(option) {
                 Span::styled(
                     format!("[ {label} ] "),
-                    crate::ui::render::Style {
+                    pluto_tui::render::Style {
                         foreground: Some(ctx.theme.status),
                         attributes: Attributes {
                             bold: true,
