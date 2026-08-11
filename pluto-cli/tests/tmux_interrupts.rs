@@ -58,12 +58,14 @@ async fn escape_cancels_provider_request_and_permits_another_prompt() {
     let idle = session.capture_until(TIMEOUT, |pane| {
         pane.contains("first cancellation prompt")
             && pane.contains("│ ›")
+            && pane.contains("Interrupted")
             && !pane.contains("Thinking")
             && !pane.contains("Cancelling")
     });
     assert!(
         idle.contains("first cancellation prompt")
             && idle.contains("│ ›")
+            && idle.contains("Interrupted")
             && !idle.contains("Thinking")
             && !idle.contains("Cancelling"),
         "cancellation did not restore an editable composer; running={}:\n{idle}",
@@ -116,9 +118,9 @@ async fn cancelled_provider_turn_resumes_idle_with_history_and_accepts_a_new_pro
     first.send_enter().unwrap();
     wait_for_request_count(&mock_server, 1, &first).await;
     first.send_escape().unwrap();
-    let cancelled = first.capture_until(TIMEOUT, cancelled_turn_is_idle);
+    let cancelled = first.capture_until(TIMEOUT, cancelled_turn_is_marked_idle);
     assert!(
-        cancelled_turn_is_idle(&cancelled),
+        cancelled_turn_is_marked_idle(&cancelled),
         "cancelled turn did not settle to idle; running={}:\n{cancelled}",
         first.child_running()
     );
@@ -176,12 +178,14 @@ async fn escape_during_real_bash_kills_the_process_tree_and_restores_idle() {
     let cancelled = session.capture_until(TIMEOUT, |pane| {
         pane.contains("run a cancellable process tree")
             && pane.contains("│ ›")
+            && pane.contains("Interrupted")
             && !pane.contains("Thinking")
             && !pane.contains("Cancelling")
             && !pane.contains("Run this command?")
     });
     assert!(
         cancelled.contains("│ ›")
+            && cancelled.contains("Interrupted")
             && !cancelled.contains("Thinking")
             && !cancelled.contains("Cancelling")
             && !cancelled.contains("Run this command?"),
@@ -223,11 +227,12 @@ async fn cancelled_bash_turn_resumes_idle_without_restarting_the_command() {
     let cancelled = first.capture_until(TIMEOUT, |pane| {
         pane.contains("persist this cancelled tool turn")
             && pane.contains("│ ›")
+            && pane.contains("Interrupted")
             && !pane.contains("Thinking")
             && !pane.contains("Cancelling")
     });
     assert!(
-        cancelled.contains("│ ›"),
+        cancelled.contains("│ ›") && cancelled.contains("Interrupted"),
         "tool cancellation did not settle:\n{cancelled}"
     );
     wait_for_process_exit(pid, &first).await;
@@ -526,6 +531,10 @@ fn cancelled_turn_is_idle(pane: &str) -> bool {
         && pane.contains("│ ›")
         && !pane.contains("Thinking")
         && !pane.contains("Cancelling")
+}
+
+fn cancelled_turn_is_marked_idle(pane: &str) -> bool {
+    cancelled_turn_is_idle(pane) && pane.contains("Interrupted")
 }
 
 fn exit_cleanly(session: &TmuxSession) {

@@ -34,6 +34,46 @@ mod regression_seeds {
     use pluto_tui::term::{TermOp, VirtualTerminal};
     use pluto_tui::theme::Theme;
 
+    /// Manual repro: Escape used to replace a partial response with the
+    /// cancelling spinner, then normal completion removed the spinner without
+    /// leaving any evidence that the turn was interrupted.
+    #[test]
+    fn cancellation_preserves_streamed_body_and_marks_the_turn_interrupted() {
+        let mut screen = Screen::new();
+        screen.input = "explain the change".into();
+        screen.submit_input();
+        screen.on_reasoning_chunk("I inspected the reducer. ".into());
+        screen.on_text_chunk("The partial answer remains visible.".into());
+
+        screen.begin_cancel();
+        screen.on_event(pluto_engine::agent::AgentEvent::TurnCancelled);
+
+        let frame = view::layout(&screen, 80, 24, &Theme::dark());
+        let rendered = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("I inspected the reducer."),
+            "interrupted reasoning disappeared: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("The partial answer remains visible."),
+            "interrupted response disappeared: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("Interrupted"),
+            "the transcript does not explain why the turn ended: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("│ ›"),
+            "cancellation did not restore the composer: {rendered:?}"
+        );
+        assert!(!screen.is_busy());
+    }
+
     struct SharedWriter(Rc<RefCell<Vec<u8>>>);
 
     impl Write for SharedWriter {

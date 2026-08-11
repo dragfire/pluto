@@ -14,15 +14,13 @@ use super::{
 };
 
 impl Screen {
-    /// Immediate cancel: flush whatever the turn already produced and go
-    /// straight to `Idle`. Used by the mock/fixture bridge (`UiCommand::Cancel`),
+    /// Immediate cancel: preserve whatever the turn already produced, record
+    /// the interruption, and go straight to `Idle`. Used by the mock/fixture bridge (`UiCommand::Cancel`),
     /// which reconciles a driver that has already cancelled its (synthetic,
     /// single-threaded) runner — there is no live background task racing this
     /// call, so there is nothing to wait for.
     pub fn cancel(&mut self) {
-        self.flush_batch();
-        self.live = LiveContent::Empty;
-        self.busy = BusyState::Idle;
+        self.on_turn_cancelled();
     }
 
     /// Escape against a real, still-running engine: request cancellation
@@ -32,6 +30,10 @@ impl Screen {
     /// mid-flight (in-flight tool `JoinHandle`s, a not-yet-aborted LLM
     /// stream) and could still emit events between now and then.
     pub fn begin_cancel(&mut self) {
+        // The spinner replaces the live region. Cement first so an interrupted
+        // answer or thought remains readable instead of disappearing at the
+        // exact moment the user asks the agent to stop.
+        self.cement_live();
         self.live = LiveContent::Spinner {
             label: "Cancelling".to_string(),
         };
@@ -118,7 +120,8 @@ impl Screen {
                 input_tokens,
                 output_tokens,
             } => self.on_usage(input_tokens, output_tokens),
-            AgentEvent::TurnComplete | AgentEvent::TurnCancelled => self.on_turn_complete(),
+            AgentEvent::TurnComplete => self.on_turn_complete(),
+            AgentEvent::TurnCancelled => self.on_turn_cancelled(),
             // `UiState` consumes model-switch acknowledgements so the screen
             // can commit only after engine acceptance. Keep this lower-level
             // event mapper exhaustive for callers that feed it directly.
@@ -320,6 +323,16 @@ impl Screen {
         self.cement_live();
         self.running.clear();
         self.live = LiveContent::Empty;
+        self.busy = BusyState::Idle;
+        self.approval = None;
+    }
+
+    pub fn on_turn_cancelled(&mut self) {
+        self.flush_batch();
+        self.cement_live();
+        self.running.clear();
+        self.live = LiveContent::Empty;
+        self.cement(LiveContent::Notice("Interrupted".to_string()));
         self.busy = BusyState::Idle;
         self.approval = None;
     }

@@ -81,12 +81,10 @@ pub enum LiveContent {
         name: String,
         args: String,
     },
-    /// A turn completed but produced no text (see `AgentEvent::Notice`):
-    /// rendered in [`Theme::muted`] as a remark, not an error. Unlike
-    /// `Error`, which lives in the live region, this cements on arrival — an
-    /// empty turn has no block of its own to outlive the live region in, and a
-    /// notice that lived only there would vanish with it, re-creating the
-    /// "finished but displayed nothing" state it exists to prevent.
+    /// A durable turn-status remark, such as an empty provider response or an
+    /// explicit interruption. Rendered in [`Theme::muted`], not as an error.
+    /// Unlike `Error`, which lives in the live region, this cements on arrival
+    /// so the explanation cannot vanish when the composer is restored.
     Notice(String),
     Echo(String),
     /// The durable first record of a terminal session. It is cemented before
@@ -3076,8 +3074,7 @@ mod tests {
         );
     }
 
-    /// Cancel flushes held results the same way: they are finished work, not
-    /// the partial stream cancel discards.
+    /// Cancel flushes held results the same way and records why the turn ended.
     #[test]
     fn cancel_cements_held_results() {
         let mut screen = Screen::new();
@@ -3087,11 +3084,15 @@ mod tests {
         screen.cancel();
 
         assert!(!screen.has_held_results());
-        assert_eq!(screen.cemented.len(), 1);
+        assert_eq!(screen.cemented.len(), 2);
         assert!(matches!(
             screen.cemented[0].content,
             LiveContent::ToolComplete { .. }
         ));
+        assert_eq!(
+            screen.cemented[1].content,
+            LiveContent::Notice("Interrupted".to_string())
+        );
     }
 
     /// Expanding a group cements a `ToolGroupExpanded` holding every member's
