@@ -83,6 +83,44 @@
 - `cargo clippy -p pluto-cli -p pluto-tui --all-targets -- -D warnings` and `cargo fmt --check` should be clean.
 - A bug found through a golden or a manual repro gets a named unit test in `ui::regression_seeds` documenting it, not just a fixed snapshot.
 
+## Real-terminal integration gate
+- Real terminal tests live in `pluto-cli/tests/tmux_interrupts.rs` and
+  `pluto-cli/tests/tmux_resize_reflow.rs`; reusable process and terminal setup
+  belongs in `pluto-cli/tests/support/mod.rs`. Run them with:
+  `cargo test -p pluto-cli --test tmux_interrupts -- --nocapture`
+  `cargo test -p pluto-cli --test tmux_resize_reflow -- --nocapture`
+- For every new interactive feature, decide whether a tmux test adds coverage
+  that reducer, actor, provider-parser, or renderer tests cannot. Add one when
+  correctness depends on real key translation, modal input precedence,
+  terminal-native scrollback/reflow, process lifecycle, process-group cleanup,
+  graceful exit, persistence across process restart, or coordination between
+  two or more of those boundaries. Do not duplicate behavior already proven
+  below the terminal boundary merely to increase the E2E count.
+- State-transition E2E tests must assert the contract on both sides of the
+  transition: durable transcript content, visible busy/idle state, composer
+  availability, external side effects, and whether follow-up provider or tool
+  work did or did not start. A pane merely containing expected text is not
+  sufficient evidence that the application reached the correct state.
+- Cancellation coverage must be reconsidered when adding an agent state, a
+  long-running operation, or a modal that intercepts Escape. Cover the
+  materially distinct behavior: provider cancellation, partial-stream
+  persistence, approval rejection versus whole-turn cancellation, tool/task
+  abortion, descendant-process death, post-cancel reuse, and resume without
+  replaying cancelled work. Use focused engine tests where no terminal boundary
+  is involved and tmux tests where keyboard routing or restart behavior matters.
+- Resume-sensitive features must test a second Pluto process against the same
+  isolated home. Assert the restored transcript and normalized state, that no
+  provider request or tool execution restarts implicitly, and that a new prompt
+  still works. A same-process second prompt is useful cancellation coverage but
+  is not resume coverage.
+- Synchronize tmux actions by polling for observable readiness at the shared
+  40 ms interval. Do not type before the editable composer or target modal is
+  visible, do not use fixed stabilization sleeps, and include the last pane
+  capture plus relevant process/request state in timeout failures.
+- Missing tmux may skip locally with a clear reason but is a hard failure when
+  `CI` is set. CI must install tmux; do not weaken the availability check to
+  accommodate a workflow regression.
+
 ## Profiling and benchmark gate
 - For every change affecting UI state transitions, rendering, input handling, command parsing, registries, palette behavior, or another interactive hot path, inspect:
   - `pluto-cli/src/ui/profile.rs`

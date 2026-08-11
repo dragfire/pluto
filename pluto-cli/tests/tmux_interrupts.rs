@@ -3,6 +3,9 @@
 pub mod support;
 
 use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use support::{IsolatedHome, LaunchSpec, TmuxSession, require_tmux};
@@ -84,6 +87,235 @@ async fn escape_cancels_provider_request_and_permits_another_prompt() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_provider_turn_resumes_idle_with_history_and_accepts_a_new_prompt() {
+    if !require_tmux("tmux cancellation resume regression") {
+        return;
+    }
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_delay(Duration::from_secs(60)),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let workspace = workspace();
+    let base_url = format!("{}/v1", mock_server.uri());
+    let home = IsolatedHome::openai(&base_url);
+    let first = launch_openai(home.clone(), workspace, Vec::new());
+    let initial = first.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    assert!(
+        initial.contains("│ ›"),
+        "editable composer did not appear:\n{initial}"
+    );
+
+    first.send_text("persist this cancelled prompt").unwrap();
+    first.send_enter().unwrap();
+    wait_for_request_count(&mock_server, 1, &first).await;
+    first.send_escape().unwrap();
+    let cancelled = first.capture_until(TIMEOUT, cancelled_turn_is_idle);
+    assert!(
+        cancelled_turn_is_idle(&cancelled),
+        "cancelled turn did not settle to idle; running={}:\n{cancelled}",
+        first.child_running()
+    );
+    exit_cleanly(&first);
+    drop(first);
+
+    let resumed = launch_openai(home, workspace, vec!["--resume".into()]);
+    let restored = resumed.capture_until(TIMEOUT, cancelled_turn_is_idle);
+    assert!(
+        cancelled_turn_is_idle(&restored),
+        "resumed cancelled turn was not restored as idle; running={}:\n{restored}",
+        resumed.child_running()
+    );
+    assert_eq!(
+        mock_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .len(),
+        1,
+        "resuming must not replay the cancelled provider request"
+    );
+
+    resumed.send_text("prompt after process resume").unwrap();
+    resumed.send_enter().unwrap();
+    wait_for_request_count(&mock_server, 2, &resumed).await;
+    exit_cleanly(&resumed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escape_during_real_bash_kills_the_process_tree_and_restores_idle() {
+    if !require_tmux("tmux Bash cancellation regression") {
+        return;
+    }
+    let mock_server = MockServer::start().await;
+    let process = tempfile::tempdir().unwrap();
+    let pid_path = process.path().join("descendant.pid");
+    mount_tool_then_reply(&mock_server, bash_wait_command(&pid_path)).await;
+
+    let workspace = workspace();
+    let home = IsolatedHome::openai(&format!("{}/v1", mock_server.uri()));
+    let session = launch_openai(home, workspace, Vec::new());
+    wait_for_initial_composer(&session);
+    session.send_text("run a cancellable process tree").unwrap();
+    session.send_enter().unwrap();
+    let approval = session.capture_until(TIMEOUT, |pane| pane.contains("Run this command?"));
+    assert!(
+        approval.contains("Run this command?"),
+        "approval did not appear:\n{approval}"
+    );
+    session.send_text("1").unwrap();
+    let pid = wait_for_pid(&pid_path, &session).await;
+
+    session.send_escape().unwrap();
+    let cancelled = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("run a cancellable process tree")
+            && pane.contains("│ ›")
+            && !pane.contains("Thinking")
+            && !pane.contains("Cancelling")
+            && !pane.contains("Run this command?")
+    });
+    assert!(
+        cancelled.contains("│ ›")
+            && !cancelled.contains("Thinking")
+            && !cancelled.contains("Cancelling")
+            && !cancelled.contains("Run this command?"),
+        "Bash cancellation did not restore idle; pid={pid}; running={}:\n{cancelled}",
+        session.child_running()
+    );
+    wait_for_process_exit(pid, &session).await;
+    assert!(
+        !cancelled.contains("exit_status:"),
+        "cancelled Bash emitted a late successful tool result:\n{cancelled}"
+    );
+    exit_cleanly(&session);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_bash_turn_resumes_idle_without_restarting_the_command() {
+    if !require_tmux("tmux Bash cancellation resume regression") {
+        return;
+    }
+    let mock_server = MockServer::start().await;
+    let process = tempfile::tempdir().unwrap();
+    let pid_path = process.path().join("descendant.pid");
+    mount_tool_then_reply(&mock_server, bash_wait_command(&pid_path)).await;
+
+    let workspace = workspace();
+    let home = IsolatedHome::openai(&format!("{}/v1", mock_server.uri()));
+    let first = launch_openai(home.clone(), workspace, Vec::new());
+    wait_for_initial_composer(&first);
+    first.send_text("persist this cancelled tool turn").unwrap();
+    first.send_enter().unwrap();
+    let approval = first.capture_until(TIMEOUT, |pane| pane.contains("Run this command?"));
+    assert!(
+        approval.contains("Run this command?"),
+        "approval did not appear:\n{approval}"
+    );
+    first.send_text("1").unwrap();
+    let pid = wait_for_pid(&pid_path, &first).await;
+    first.send_escape().unwrap();
+    let cancelled = first.capture_until(TIMEOUT, |pane| {
+        pane.contains("persist this cancelled tool turn")
+            && pane.contains("│ ›")
+            && !pane.contains("Thinking")
+            && !pane.contains("Cancelling")
+    });
+    assert!(
+        cancelled.contains("│ ›"),
+        "tool cancellation did not settle:\n{cancelled}"
+    );
+    wait_for_process_exit(pid, &first).await;
+    exit_cleanly(&first);
+    drop(first);
+
+    let resumed = launch_openai(home, workspace, vec!["--resume".into()]);
+    let restored = resumed.capture_until(TIMEOUT, |pane| {
+        pane.contains("persist this cancelled tool turn")
+            && pane.contains("│ ›")
+            && !pane.contains("Thinking")
+            && !pane.contains("Cancelling")
+            && !pane.contains("Run this command?")
+    });
+    assert!(
+        restored.contains("persist this cancelled tool turn")
+            && restored.contains("│ ›")
+            && !restored.contains("Thinking")
+            && !restored.contains("Cancelling")
+            && !restored.contains("Run this command?"),
+        "cancelled tool turn did not resume idle; pid={pid}; running={}:\n{restored}",
+        resumed.child_running()
+    );
+    assert_eq!(
+        chat_request_count(&mock_server).await,
+        1,
+        "resume restarted provider/tool work"
+    );
+    assert_process_absent(pid, &resumed);
+
+    resumed.send_text("new prompt after tool resume").unwrap();
+    resumed.send_enter().unwrap();
+    wait_for_request_count(&mock_server, 2, &resumed).await;
+    exit_cleanly(&resumed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
+    if !require_tmux("tmux approval Escape regression") {
+        return;
+    }
+    let mock_server = MockServer::start().await;
+    let marker_dir = tempfile::tempdir().unwrap();
+    let marker = marker_dir.path().join("must-not-exist");
+    mount_tool_then_reply(
+        &mock_server,
+        format!("printf executed > {}", marker.display()),
+    )
+    .await;
+    let session = launch_openai(
+        IsolatedHome::openai(&format!("{}/v1", mock_server.uri())),
+        workspace(),
+        Vec::new(),
+    );
+    wait_for_initial_composer(&session);
+    session
+        .send_text("request a command that I will reject")
+        .unwrap();
+    session.send_enter().unwrap();
+    let approval = session.capture_until(TIMEOUT, |pane| pane.contains("Run this command?"));
+    assert!(
+        approval.contains("Run this command?"),
+        "approval did not appear:\n{approval}"
+    );
+
+    session.send_escape().unwrap();
+    wait_for_request_count(&mock_server, 2, &session).await;
+    let settled = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("rejection acknowledged")
+            && pane.contains("│ ›")
+            && !pane.contains("Run this command?")
+            && !pane.contains("Cancelling")
+    });
+    assert!(
+        settled.contains("rejection acknowledged")
+            && settled.contains("│ ›")
+            && !settled.contains("Run this command?")
+            && !settled.contains("Cancelling"),
+        "Escape did not reject and finish the turn:\n{settled}"
+    );
+    assert!(
+        !marker.exists(),
+        "Escape at approval executed the rejected command"
+    );
+    exit_cleanly(&session);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn double_ctrl_c_exits_cleanly() {
     if !require_tmux("tmux double Ctrl-C regression") {
         return;
@@ -152,6 +384,160 @@ async fn wait_for_request_count(server: &MockServer, expected: usize, session: &
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
+}
+
+async fn chat_request_count(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|request| request.url.path() == "/v1/chat/completions")
+        .count()
+}
+
+async fn mount_tool_then_reply(server: &MockServer, command: String) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |_: &wiremock::Request| {
+            let call = calls.fetch_add(1, Ordering::Relaxed);
+            let body = if call == 0 {
+                tool_call_sse(&command)
+            } else {
+                text_reply_sse("rejection acknowledged")
+            };
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body)
+        })
+        .mount(server)
+        .await;
+}
+
+fn tool_call_sse(command: &str) -> String {
+    let arguments = serde_json::json!({"command": command, "execution": "host"}).to_string();
+    let chunk = serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "e2e-bash",
+                "type": "function",
+                "function": {"name": "bash", "arguments": arguments}
+            }]},
+            "finish_reason": "tool_calls"
+        }]
+    });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+fn text_reply_sse(text: &str) -> String {
+    let chunk = serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"content": text},
+            "finish_reason": "stop"
+        }]
+    });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+fn bash_wait_command(pid_path: &Path) -> String {
+    format!("sleep 600 & echo $! > {}; wait", pid_path.display())
+}
+
+async fn wait_for_pid(path: &Path, session: &TmuxSession) -> i32 {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Ok(contents) = std::fs::read_to_string(path)
+            && let Ok(pid) = contents.trim().parse()
+        {
+            return pid;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "descendant PID was not written; running={}; pane:\n{}",
+                session.child_running(),
+                session.capture()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+async fn wait_for_process_exit(pid: i32, session: &TmuxSession) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if process_is_absent(pid) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "descendant {pid} survived cancellation; running={}; pane:\n{}",
+                session.child_running(),
+                session.capture()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+fn assert_process_absent(pid: i32, session: &TmuxSession) {
+    assert!(
+        process_is_absent(pid),
+        "descendant {pid} restarted or survived; pane:\n{}",
+        session.capture()
+    );
+}
+
+fn process_is_absent(pid: i32) -> bool {
+    !Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn launch_openai(home: IsolatedHome, workspace: &Path, args: Vec<String>) -> TmuxSession {
+    TmuxSession::start(
+        home,
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto-cli")),
+            args,
+            workspace,
+            width: 100,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto in tmux")
+}
+
+fn wait_for_initial_composer(session: &TmuxSession) {
+    let initial = session.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    assert!(
+        initial.contains("│ ›"),
+        "editable composer did not appear:\n{initial}"
+    );
+}
+
+fn cancelled_turn_is_idle(pane: &str) -> bool {
+    pane.contains("persist this cancelled prompt")
+        && pane.contains("│ ›")
+        && !pane.contains("Thinking")
+        && !pane.contains("Cancelling")
+}
+
+fn exit_cleanly(session: &TmuxSession) {
+    session.send_ctrl_c().unwrap();
+    let confirmation =
+        session.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
+    assert!(
+        confirmation.contains("Press Ctrl+C again to exit"),
+        "exit confirmation did not appear:\n{confirmation}"
+    );
+    session.send_ctrl_c().unwrap();
+    assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
 }
 
 fn workspace() -> &'static Path {

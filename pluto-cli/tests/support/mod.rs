@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -22,8 +23,9 @@ pub fn require_tmux(test_name: &str) -> bool {
     false
 }
 
+#[derive(Clone)]
 pub struct IsolatedHome {
-    root: tempfile::TempDir,
+    root: Arc<tempfile::TempDir>,
 }
 
 impl IsolatedHome {
@@ -79,7 +81,9 @@ type = "openai"
         let pluto = root.path().join(".pluto");
         std::fs::create_dir_all(&pluto).expect("create isolated ~/.pluto");
         std::fs::write(pluto.join("config.toml"), config).expect("write isolated config");
-        Self { root }
+        Self {
+            root: Arc::new(root),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -106,7 +110,8 @@ pub struct TmuxSession {
 
 impl TmuxSession {
     pub fn start(home: IsolatedHome, spec: LaunchSpec<'_>) -> Result<Self, String> {
-        let status_path = home.path().join("pluto-exit-status");
+        let launch_id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
+        let status_path = home.path().join(format!("pluto-exit-status-{launch_id}"));
         let args = spec
             .args
             .iter()
@@ -126,11 +131,7 @@ impl TmuxSession {
             args,
             shell_quote_path(&status_path),
         );
-        let socket = format!(
-            "pluto-test-{}-{}",
-            std::process::id(),
-            NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
-        );
+        let socket = format!("pluto-test-{}-{}", std::process::id(), launch_id);
         let mut session = Self {
             socket,
             _home: home,
