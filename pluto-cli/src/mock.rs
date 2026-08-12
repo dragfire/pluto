@@ -250,6 +250,10 @@ const UNREGISTERED_FIXTURES: &[&str] = &[
     // Ends without `Quit` on purpose: the tmux reflow tests need the alt
     // screen to stay up after the last event so the capture can resize it.
     "resize-reflow.jsonl",
+    // The same timeline with the turn held open, so the model-switch test can
+    // land a rejection while the assistant stream is still live. Same reason
+    // for staying out of the combined timeline: no `Quit`.
+    "model-switch.jsonl",
 ];
 
 /// Load every bundled fixture and splice them into a single playable

@@ -13,6 +13,7 @@
 //! predicate) and `components::transcript` (which renders) depend on it.
 
 use serde::Deserialize;
+use std::path::Path;
 
 use pluto_tui::geometry::{char_width, str_width};
 use pluto_tui::markdown::Row;
@@ -984,6 +985,33 @@ impl CallTarget {
     /// The target without its directory, for a group's target list.
     pub(crate) fn short(&self) -> String {
         format!("{}{}", self.name, self.scope)
+    }
+
+    /// The bounded path form used by compact activity rows, relative to the
+    /// workspace root when the call names a path inside it.
+    ///
+    /// A model may pass an absolute path, and under a worktree the root can be
+    /// most of it: `/Users/…/worktrees/pluto-feat-ux_tool_call_reasoning_activity`
+    /// is 58 columns carrying no information, since every path in the session
+    /// shares it. Stripping the root first means the tail heuristic below only
+    /// has to shorten paths that are genuinely deep.
+    pub(crate) fn activity_text_in(&self, workspace_root: Option<&Path>) -> String {
+        let Some(root) = workspace_root else {
+            return self.activity_text();
+        };
+        let joined = format!("{}{}", self.directory, self.name);
+        let Ok(relative) = Path::new(&joined).strip_prefix(root) else {
+            return self.activity_text();
+        };
+        // The root itself relativizes to an empty path; name it rather than
+        // rendering a bare scope with no target.
+        let relative = relative.to_string_lossy();
+        let target = if relative.is_empty() {
+            ".".to_owned()
+        } else {
+            relative.into_owned()
+        };
+        format!("{target}{}", self.scope)
     }
 
     /// The bounded path form used by compact activity rows: two directory

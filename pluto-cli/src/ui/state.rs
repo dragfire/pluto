@@ -47,6 +47,11 @@ impl UiState {
         }
     }
 
+    /// Record the workspace tool-call rows are shown relative to.
+    pub fn set_workspace_root(&mut self, root: impl Into<std::path::PathBuf>) {
+        self.model.set_workspace_root(root);
+    }
+
     /// Read access for the renderer / compositor.
     pub fn screen(&self) -> &Screen {
         &self.model

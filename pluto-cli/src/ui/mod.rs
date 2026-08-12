@@ -1041,6 +1041,57 @@ mod regression_seeds {
         );
     }
 
+    /// Under a worktree the workspace root can be most of an absolute path,
+    /// and every path in the session shares it, so a row that keeps it spends
+    /// its width on the one part that never varies.
+    #[test]
+    fn compact_rows_show_paths_relative_to_the_workspace() {
+        let root = "/Users/dev/worktrees/pluto-feat-ux_tool_call_reasoning_activity";
+        let mut screen = Screen::new();
+        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.set_workspace_root(root);
+        for (id, name, path) in [
+            ("list", "list_directory", root.to_string()),
+            (
+                "read",
+                "read_file",
+                format!("{root}/pluto-cli/src/ui/view.rs"),
+            ),
+        ] {
+            screen.on_event(AgentEvent::ToolStarted {
+                id: id.into(),
+                name: name.into(),
+                args: serde_json::json!({ "absolute_path": path }).to_string(),
+            });
+            screen.on_event(AgentEvent::ToolResult {
+                id: id.into(),
+                name: name.into(),
+                output: "result".into(),
+                status: ToolStatus::Ok,
+            });
+        }
+
+        let lines = compact_frame_lines(&screen, 100);
+        assert!(
+            !lines.iter().any(|line| line.contains("worktrees")),
+            "rows kept the shared prefix: {lines:#?}"
+        );
+        // The root itself is named rather than rendering as an empty target.
+        // The workspace root itself is named rather than rendering as an
+        // empty target, and a folded row reads in past tense under its ✓.
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("✓ Explored 2 calls · ., pluto-cli/src/ui/view.rs")),
+            "rows: {lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("pluto-cli/src/ui/view.rs"))
+        );
+    }
+
     /// A promoted call used to be cemented the moment its result arrived, which
     /// put it *above* the live rail that was still counting it: the same write
     /// rendered twice, and out of order. Found by replaying a real session.

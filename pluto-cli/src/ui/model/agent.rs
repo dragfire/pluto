@@ -217,6 +217,7 @@ impl Screen {
                     args: args.clone(),
                     output: String::new(),
                     status: None,
+                    workspace_root: self.workspace_root.clone(),
                 });
             }
         } else {
@@ -262,6 +263,7 @@ impl Screen {
                         args: args.clone(),
                         output: output.clone(),
                         status: Some(status),
+                        workspace_root: self.workspace_root.clone(),
                     });
                 }
             }

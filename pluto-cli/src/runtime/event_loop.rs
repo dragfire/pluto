@@ -112,6 +112,8 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         cli_config.ui.statusline_order.as_deref(),
         Some(ActivityDetail::from_label(&cli_config.ui.activity_detail).unwrap_or_default()),
     );
+    // Tool-call rows drop this prefix; every path in the session shares it.
+    state.set_workspace_root(workspace.clone());
     state.set_agent(agent);
     state.set_agent_catalog(agents);
     state.set_model(model);

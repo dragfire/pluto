@@ -111,6 +111,11 @@ pub struct ActivityCall {
     pub(crate) args: String,
     pub(crate) output: String,
     pub(crate) status: Option<ToolStatus>,
+    /// The workspace the call ran under, so its row can drop the prefix every
+    /// path in the session shares. Carried per call rather than read at render
+    /// time because a restored session's rows belong to whatever workspace
+    /// they were made in, which need not be the current one.
+    pub(crate) workspace_root: Option<std::sync::Arc<std::path::Path>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -906,6 +911,9 @@ pub struct Screen {
     pending_model_switch: Option<ModelSwitchIntent>,
     pub layout: UiLayout,
     pub activity_detail: ActivityDetail,
+    /// The workspace every tool call in this session resolves against, stamped
+    /// onto each activity call so its row can drop the shared prefix.
+    workspace_root: Option<std::sync::Arc<std::path::Path>>,
     pub statusline: StatusLineConfig,
     statusline_draft: Option<StatusLineConfig>,
     pub context_limit: u32,
@@ -979,6 +987,7 @@ impl Screen {
             // the product bootstrap applies the persisted compact default
             // before any user-visible event arrives.
             activity_detail: ActivityDetail::Verbose,
+            workspace_root: None,
             statusline: StatusLineConfig::default(),
             statusline_draft: None,
             context_limit: DEFAULT_CONTEXT_LIMIT,
@@ -1060,6 +1069,14 @@ impl Screen {
 
     pub fn set_auto_approve(&mut self, enabled: bool) {
         self.auto_approve = enabled;
+    }
+
+    /// Record the workspace every subsequent tool call resolves against.
+    /// Stamped onto each call rather than read at render time: a restored
+    /// session's rows belong to the workspace they were made in, which need
+    /// not be the one running now.
+    pub fn set_workspace_root(&mut self, root: impl Into<std::path::PathBuf>) {
+        self.workspace_root = Some(std::sync::Arc::from(root.into().as_path()));
     }
 
     pub fn set_activity_detail(&mut self, detail: ActivityDetail) -> bool {
@@ -1179,6 +1196,7 @@ impl Screen {
                                 ToolOutcome::Err => ToolStatus::Err,
                                 ToolOutcome::Cancelled => ToolStatus::Cancelled,
                             }),
+                            workspace_root: self.workspace_root.clone(),
                         });
                         continue;
                     }
@@ -1252,6 +1270,7 @@ impl Screen {
                                 ToolOutcome::Err => ToolStatus::Err,
                                 ToolOutcome::Cancelled => ToolStatus::Cancelled,
                             }),
+                            workspace_root: self.workspace_root.clone(),
                         });
                     }
                 }
@@ -1269,6 +1288,7 @@ impl Screen {
                         args: args.to_string(),
                         output: cause.tool_result().to_string(),
                         status: Some(ToolStatus::Cancelled),
+                        workspace_root: self.workspace_root.clone(),
                     });
                 }
                 HistoryEntry::TurnInterrupted { cause } => {

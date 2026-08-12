@@ -597,7 +597,7 @@ fn activity_call_label(call: &ActivityCall) -> String {
 
 fn activity_single_label(call: &ActivityCall) -> String {
     let target = toolview::compact_call_target_with_output(&call.name, &call.args, &call.output)
-        .activity_text();
+        .activity_text_in(call.workspace_root.as_deref());
     let class = toolview::call_class(&call.name);
     let label = match class {
         toolview::CallClass::Opaque { .. } => call.name.clone(),
@@ -614,7 +614,7 @@ fn activity_single_label(call: &ActivityCall) -> String {
 
 fn activity_phase_label(call: &ActivityCall, settled: bool) -> String {
     let target = toolview::compact_call_target_with_output(&call.name, &call.args, &call.output)
-        .activity_text();
+        .activity_text_in(call.workspace_root.as_deref());
     let class = toolview::call_class(&call.name);
     let verb = if settled {
         class.past()
@@ -685,28 +685,23 @@ fn can_join_activity_calls(first: &ActivityCall, next: &ActivityCall) -> bool {
     }
 }
 
-fn activity_group_label(row: &FoldedActivityRow<'_>, settled: bool) -> String {
+/// A folded row is complete by construction — `can_join_activity_calls` only
+/// joins calls that already returned `Ok` — so its label is past tense on the
+/// live rail too. Present tense there paired a `✓` marker with a claim that the
+/// work was still happening.
+fn activity_group_label(row: &FoldedActivityRow<'_>) -> String {
     let first = &row.calls[0];
     let count = row.calls.len();
     let label = match toolview::call_class(&first.name) {
         toolview::CallClass::Explore { .. } => {
             let homogeneous = row.calls.iter().all(|call| call.name == first.name);
             if homogeneous {
-                toolview::group_headline(&first.name, count, !settled)
-            } else if settled {
-                format!("Explored {count} calls")
+                toolview::group_headline(&first.name, count, false)
             } else {
-                format!("Exploring {count} calls…")
+                format!("Explored {count} calls")
             }
         }
-        toolview::CallClass::Opaque { present, past } => {
-            let verb = if settled { past } else { present };
-            format!(
-                "{verb} {} × {count}{}",
-                first.name,
-                if settled { "" } else { "…" }
-            )
-        }
+        toolview::CallClass::Opaque { past, .. } => format!("{past} {} × {count}", first.name),
         toolview::CallClass::Mutate { past, .. } | toolview::CallClass::Shell { past, .. } => {
             format!("{past} {count} calls")
         }
@@ -732,7 +727,8 @@ fn activity_group_label(row: &FoldedActivityRow<'_>, settled: bool) -> String {
 }
 
 fn activity_target(call: &ActivityCall) -> String {
-    toolview::compact_call_target_with_output(&call.name, &call.args, &call.output).activity_text()
+    toolview::compact_call_target_with_output(&call.name, &call.args, &call.output)
+        .activity_text_in(call.workspace_root.as_deref())
 }
 
 /// The span run for one rail row: marker, then label.
@@ -762,7 +758,7 @@ fn activity_row_spans(
         {
             let command =
                 toolview::compact_call_target_with_output(&call.name, &call.args, &call.output)
-                    .activity_text();
+                    .activity_text_in(call.workspace_root.as_deref());
             if !command.trim().is_empty() {
                 let mut spans = vec![
                     styled(&format!("{marker} "), color),
@@ -859,7 +855,7 @@ fn activity_row(
     theme: &Theme,
 ) -> (&'static str, Color, String) {
     if row.calls.len() > 1 {
-        return ("✓", theme.tool_result, activity_group_label(row, settled));
+        return ("✓", theme.tool_result, activity_group_label(row));
     }
     let call = &row.calls[0];
     match call.status {
@@ -1237,6 +1233,7 @@ mod tests {
             args: r#"{"absolute_path":"pluto-tui"}"#.into(),
             output: "src\nCargo.toml".into(),
             status: Some(ToolStatus::Ok),
+            workspace_root: None,
         };
         let activity = ActivityState {
             reasoning: ReasoningState::new(String::new()),
@@ -1264,6 +1261,7 @@ mod tests {
                 args: r#"{"absolute_path":"pluto-tui"}"#.into(),
                 output: String::new(),
                 status: Some(ToolStatus::Ok),
+                workspace_root: None,
             }],
             heading: Some("Inspecting the directory.".into()),
         };
@@ -1293,6 +1291,7 @@ mod tests {
                     args: r#"{"absolute_path":"src/ui/view.rs"}"#.into(),
                     output: "contents".into(),
                     status: Some(ToolStatus::Ok),
+                    workspace_root: None,
                 },
                 ActivityCall {
                     id: "shell".into(),
@@ -1300,6 +1299,7 @@ mod tests {
                     args: r#"{"command":"cargo test -p pluto-cli"}"#.into(),
                     output: String::new(),
                     status: None,
+                    workspace_root: None,
                 },
             ],
             heading: Some("I’ll inspect the layout.".into()),
@@ -1433,6 +1433,7 @@ mod tests {
                     args: r#"{"absolute_path":"src/ui/view.rs"}"#.into(),
                     output: "contents".into(),
                     status: Some(ToolStatus::Ok),
+                    workspace_root: None,
                 },
                 ActivityCall {
                     id: "shell".into(),
@@ -1440,6 +1441,7 @@ mod tests {
                     args: r#"{"command":"cargo test -p pluto-cli"}"#.into(),
                     output: String::new(),
                     status: None,
+                    workspace_root: None,
                 },
             ],
             heading: None,
@@ -1472,6 +1474,7 @@ mod tests {
                 args: r#"{"absolute_path":"src/ui/view.rs"}"#.into(),
                 output: "contents".into(),
                 status: Some(ToolStatus::Ok),
+                workspace_root: None,
             }],
             heading: None,
         };
@@ -1509,6 +1512,7 @@ mod tests {
                 args: r#"{"absolute_path":"src/ui/view.rs"}"#.into(),
                 output: "contents".into(),
                 status: Some(ToolStatus::Ok),
+                workspace_root: None,
             }],
             heading: Some("Fixing the statusline gap.".into()),
         };
@@ -1561,6 +1565,7 @@ mod tests {
                 args: r#"{"command":"cargo test --workspace"}"#.into(),
                 output: "ok".into(),
                 status: Some(status),
+                workspace_root: None,
             }],
             heading: None,
         }
@@ -1625,6 +1630,7 @@ mod tests {
                 .to_string(),
                 output: "ok".into(),
                 status: Some(ToolStatus::Ok),
+                workspace_root: None,
             }],
             heading: None,
         };
@@ -1652,6 +1658,7 @@ mod tests {
                     args: r#"{"absolute_path":"src/ui/view.rs"}"#.into(),
                     output: "contents".into(),
                     status: Some(ToolStatus::Ok),
+                    workspace_root: None,
                 },
                 ActivityCall {
                     id: "shell".into(),
@@ -1659,6 +1666,7 @@ mod tests {
                     args: r#"{"command":"cargo test"}"#.into(),
                     output: "passed".into(),
                     status: Some(ToolStatus::Ok),
+                    workspace_root: None,
                 },
             ],
             heading: Some("The branch is named feat/ux_tool_call_reasoning_activity.".into()),
@@ -1693,6 +1701,7 @@ mod tests {
                     .into(),
                 output: "74 passed".into(),
                 status: Some(ToolStatus::Ok),
+                workspace_root: None,
             }],
             heading: None,
         };
@@ -1718,6 +1727,7 @@ mod tests {
                 ),
                 output: String::new(),
                 status: Some(ToolStatus::Ok),
+                workspace_root: None,
             })
             .collect();
         let activity = ActivityState {
@@ -1752,6 +1762,7 @@ mod tests {
                 } else {
                     ToolStatus::Ok
                 }),
+                workspace_root: None,
             })
             .collect();
         let activity = ActivityState {
@@ -1791,6 +1802,7 @@ mod tests {
             args: format!(r#"{{"query":"issue {index}"}}"#),
             output: String::new(),
             status: Some(ToolStatus::Ok),
+            workspace_root: None,
         })
         .collect();
         let activity = ActivityState {
@@ -1826,6 +1838,7 @@ mod tests {
                 args: r#"{"absolute_path":"pluto-cli/src/ui/view.rs"}"#.into(),
                 output: String::new(),
                 status: Some(ToolStatus::Ok),
+                workspace_root: None,
             },
             ActivityCall {
                 id: "edit".into(),
@@ -1833,6 +1846,7 @@ mod tests {
                 args: r#"{"absolute_path":"pluto-cli/src/ui/components/status.rs"}"#.into(),
                 output: String::new(),
                 status: Some(ToolStatus::Ok),
+                workspace_root: None,
             },
             ActivityCall {
                 id: "read-2".into(),
@@ -1840,6 +1854,7 @@ mod tests {
                 args: r#"{"absolute_path":"pluto-cli/src/ui/model.rs"}"#.into(),
                 output: String::new(),
                 status: Some(ToolStatus::Ok),
+                workspace_root: None,
             },
         ];
         let activity = ActivityState {
@@ -1885,6 +1900,7 @@ mod tests {
                 })
                 .to_string(),
                 status: Some(ToolStatus::Ok),
+                workspace_root: None,
             }],
             heading: None,
         }
@@ -1925,6 +1941,7 @@ mod tests {
                 args: serde_json::json!({ "command": command }).to_string(),
                 output: String::new(),
                 status: Some(ToolStatus::Ok),
+                workspace_root: None,
             }],
             heading: Some("Committing the fix.".into()),
         };
