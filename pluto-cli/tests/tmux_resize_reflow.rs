@@ -260,13 +260,27 @@ fn model_switch_closes_the_palette_without_a_blank_band() {
             "Enter",
         ])
         .expect("type model command");
+    // Wait for the whole shape the assertions below measure, not just for the
+    // notice. The transcript line is already on screen from turn one, so the
+    // condition is that it appears *again* beneath the rejection — which is
+    // still streaming when the notice lands. Polling on the notice alone left
+    // the assertions racing the stream.
+    let rejection = "Model switch to mock/alternate rejected:";
     let capture = server.capture_until(Duration::from_secs(10), |capture| {
-        capture.contains("Model switch to mock/alternate rejected:")
+        let lines = capture.lines().collect::<Vec<_>>();
+        lines
+            .iter()
+            .position(|line| line.contains(rejection))
+            .is_some_and(|update| {
+                lines[update + 1..]
+                    .iter()
+                    .any(|line| line.contains(TURN_ONE[2]))
+            })
     });
     let lines = capture.lines().collect::<Vec<_>>();
     let update = lines
         .iter()
-        .position(|line| line.contains("Model switch to mock/alternate rejected:"))
+        .position(|line| line.contains(rejection))
         .expect("model-switch rejection was not rendered");
     let following = lines[update + 1..]
         .iter()
