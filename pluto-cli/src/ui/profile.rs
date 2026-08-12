@@ -507,7 +507,7 @@ fn profile_compact_activity_workload_with_mode(
     screen.submit_input();
 
     let compiler = FrameCompiler::new(Theme::dark());
-    let mut driver = NewDriver::new(CountingBackend::new(size.width, size.height));
+    let mut driver = FrameDriver::new(CountingBackend::new(size.width, size.height));
     let mut previous = RenderFrame::default();
     let mut metrics = CompactActivityWorkloadMetrics::default();
 
