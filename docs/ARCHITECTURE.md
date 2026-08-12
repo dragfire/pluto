@@ -20,11 +20,12 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 │  runtime/effects.rs     — UiEffect handlers (runner calls, db, theme)  │
 │  runtime/renderer.rs    — frame -> terminal bytes                     │
 │                                                                         │
-│  ui/ (state.rs, contract.rs, command.rs, components/, view.rs,         │
-│       render.rs, frame.rs, backend.rs, driver.rs, term.rs)             │
-│       — reducer-based TUI: UiState::reduce(UiEvent) -> UiEffect,        │
-│         crossterm for terminal I/O and key events, pulldown-cmark      │
-│         (ui/markdown.rs) for markdown -> semantically styled rows      │
+│  ui/ (state.rs, contract.rs, command/, components/, view/,            │
+│       frame.rs, model/, overlay.rs, toolview.rs, profile.rs)           │
+│       — reducer-based TUI: UiState::reduce(UiEvent) -> UiEffect.       │
+│         Screen is the centralized state; components/ holds the         │
+│         region views and behaviors; view/layout.rs composes them.      │
+│         Terminal I/O, span encoding, and markdown live in pluto-tui.   │
 └──────────────────────────────┬──────────────────────────────────────────┘
                                 │ AgentInput::Prompt / CancelRequested
                                 │ (mpsc channel)
@@ -68,10 +69,38 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
+`pluto-cli` additionally depends on `pluto-tui`, which sits beside the flow
+above rather than inside it: it is the terminal framework, not a stage in the
+request path.
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ pluto-tui (library) — application-independent terminal framework       │
+│                                                                         │
+│  view.rs      — ViewContext line accumulator, View, Behavior,          │
+│                  FrameBuilder                                           │
+│  render.rs    — Span / RenderLine / Region and SGR encoding            │
+│  frame.rs     — FrameCompiler: logical frame -> RenderFrame            │
+│  driver.rs    — repaint planning against the previous frame            │
+│  backend.rs   — crossterm terminal writer                              │
+│  term.rs      — VirtualTerminal, the in-process terminal for tests     │
+│  markdown.rs  — pulldown-cmark + syntect; feature `markdown`, which    │
+│                  is default-off and enabled by pluto-cli               │
+│  theme.rs     — Theme, ThemeCatalog, bundled palettes                  │
+│  geometry.rs, text.rs, contract.rs — sizing, width/ANSI helpers, the   │
+│                  Key and Reducer contracts                              │
+│                                                                         │
+│  Constraint: this crate names no Pluto application type. Enforced by   │
+│  the boundary check in AGENTS.md.                                       │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
 Verified against: `pluto-cli/src/runtime/bootstrap.rs`, `session.rs`,
-`event_loop.rs`, `headless.rs`; `pluto-engine/src/agent/`; `providers/mod.rs`;
-`tools/mod.rs`, `tools/context.rs`, `tools/bash.rs`; `runtime.rs`, `history.rs`;
-`config.rs`; `pluto-cli/Cargo.toml` (crossterm 0.29 dependency, no rustyline).
+`event_loop.rs`, `headless.rs`; `pluto-cli/src/ui/mod.rs`; `pluto-engine/src/agent/`;
+`providers/mod.rs`; `tools/mod.rs`, `tools/context.rs`, `tools/bash.rs`;
+`runtime.rs`, `history.rs`; `config.rs`; `pluto-tui/src/lib.rs`;
+`pluto-tui/Cargo.toml` (optional `markdown` feature); `pluto-cli/Cargo.toml`
+(crossterm 0.29 via pluto-tui, no rustyline).
 
 A `repomap` crate exists at the workspace root (`repomap/src/lib.rs`, `RepoMap::scan_workspace()` / `assemble()`) but nothing in `pluto-engine` or `pluto-cli` calls it (`grep -rn repomap pluto-engine/src pluto-cli/src` finds no references). It is not part of the running system — dead code, not a wired-in component. The old document's claim that it feeds the system prompt was false.
 
@@ -227,7 +256,7 @@ On boot, persisted `AwaitingLlm`, `AwaitingApproval`, or `ExecutingTools` state 
 
 ## UI layer
 
-`pluto-cli/src/ui/` is a reducer-style TUI built directly on `crossterm` (terminal control, key events) — **not** `rustyline`. `UiState::reduce(UiEvent) -> UiEffect` is the single dispatcher; component behaviors (`InputBehavior`, `PaletteBehavior`, etc. in `components/`) mutate a centralized `Screen` and return `UiEffect`s that `runtime/effects.rs` executes against the runner, database, theme, or process. Rendering is a `Frame` of region-tagged `RenderLine`s (`Cement` / `Live` / `Palette` / `InputChrome` / `InputContent` / `Status`), composed in `view.rs` and turned into terminal bytes by `render.rs`/`frame.rs`/`backend.rs`. Assistant markdown is rendered by `ui/markdown.rs`, which walks a `pulldown-cmark` pull parser into rows of `Span`s carrying a semantic `Style` that the encoder turns into SGR bytes. `termimad` is **not** used and is not a dependency of any crate in the workspace. `Span::RawAnsi` survives for pre-styled fragments but is no longer how markdown arrives; `ui/markdown.rs` records why that changed. See `pluto-cli/src/ui/ARCHITECTURE.md` for the full rendering pipeline; this document does not restate it.
+`pluto-cli/src/ui/` is a reducer-style TUI built on the `pluto-tui` framework, which is itself built directly on `crossterm` (terminal control, key events) — **not** `rustyline`. `UiState::reduce(UiEvent) -> UiEffect` is the single dispatcher; component behaviors (`InputBehavior`, `PaletteBehavior` in `components/`) mutate a centralized `Screen` and return `UiEffect`s that `runtime/effects.rs` executes against the runner, database, theme, or process. Rendering is a `Frame` of region-tagged `RenderLine`s (`Cement` / `Live` / `Palette` / `InputChrome` / `InputContent` / `Status`), composed in `pluto-cli/src/ui/view/layout.rs` and turned into terminal bytes by `pluto-tui`'s `render.rs`/`frame.rs`/`backend.rs`. Assistant markdown is rendered by `pluto-tui/src/markdown.rs` (behind the crate's default-off `markdown` feature, which pluto-cli enables), which walks a `pulldown-cmark` pull parser into rows of `Span`s carrying a semantic `Style` that the encoder turns into SGR bytes. `termimad` is **not** used and is not a dependency of any crate in the workspace. `Span::RawAnsi` survives for pre-styled fragments but is no longer how markdown arrives; `pluto-tui/src/markdown.rs` records why that changed. See `pluto-cli/src/ui/ARCHITECTURE.md` for the full rendering pipeline; this document does not restate it.
 
 ## Configuration
 

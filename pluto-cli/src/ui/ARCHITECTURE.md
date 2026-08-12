@@ -2,11 +2,21 @@
 
 This document describes how `pluto-cli/src/ui` turns a `Screen` into terminal
 output and how input reaches that model. The relevant layers are the reducer
-and contracts (`state.rs`, `contract.rs`, `command.rs`), component views and
-behaviors (`components/`), layout and render data (`view.rs`, `render.rs`), and
-the structured frame/driver path (`frame.rs`, `backend.rs`, `driver.rs`, and
-the `NewDriver` in `term.rs`'s `VirtualTerminal` `Backend` adapter). The
-committed goldens and UI invariants are the executable cross-check for the
+and contracts (`state.rs`, `contract.rs`, `command/`), component views and
+behaviors (`components/`), layout composition (`view/layout.rs`), and the
+structured frame/driver path.
+
+**Where the files live.** The rendering primitives were extracted into the
+`pluto-tui` crate. Unqualified `render.rs`, `frame.rs`, `driver.rs`,
+`backend.rs`, `term.rs`, `theme.rs`, and `markdown.rs` below mean
+`pluto-tui/src/…`, not `pluto-cli/src/ui/…`. What remains in this directory is
+the Pluto-specific half: `Screen` and its reducer, the command registry, the
+region views in `components/`, `view/layout.rs`, and the app-level `frame.rs`
+(`ScreenCompile`) and `contract.rs` (`UiEvent`/`UiEffect`) that adapt the
+framework's contracts to Pluto's types. Inline `file.rs:NN` line citations
+predate that move and are not currently verified.
+
+The committed goldens and UI invariants are the executable cross-check for the
 diagrams below.
 
 ## The frame: an ordered list of region-tagged render lines
@@ -79,17 +89,26 @@ pub struct RenderLine {
 - `RawAnsi(String)` — an opaque already-styled fragment, passed through
   verbatim. Its display width is computed from the *visible* text, never the
   escape bytes. Assistant markdown no longer arrives this way: it is rendered
-  by `ui/markdown.rs`, which walks a `pulldown-cmark` pull parser into rows of
+  by `markdown.rs`, which walks a `pulldown-cmark` pull parser into rows of
   `Span`s carrying a semantic `Style`. `RawAnsi` survives for other
-  pre-styled fragments; see `ui/markdown.rs`'s header comment for why
+  pre-styled fragments; see `markdown.rs`'s header comment for why
   markdown moved off of it.
 
 Components (in `components/`) emit spans through a `ViewContext` line
 accumulator: `push` takes spans, `push_plain` takes a plain string, and
 `push_line` takes a fully-constructed `RenderLine` (e.g. a palette row carrying
-a line-level `reverse` attribute). `view::layout` composes the four stateless
-views (transcript, palette, input, status) into the flat `RenderLine` list, then
-derives `live_height` and the caret.
+a line-level `reverse` attribute). A component implements `RegionView`, whose
+`render(&self, ctx: &mut ViewContext)` sees the read-only `ViewEnv { screen,
+registry }` and mutates only the context — never UI state. Its defaulted `Out`
+parameter lets a view hand facts back to the compositor rather than writing to a
+shared side channel; `TranscriptView` uses it to report `TranscriptHints`.
+
+`view/layout.rs` composes the eight region views — transcript, approval,
+palette, model picker, agent picker, input, status, exit confirmation — into the
+flat `RenderLine` list, then derives `live_height` and the caret. Which of them
+run depends on the frame: a fullscreen overlay short-circuits to the picker plus
+exit confirmation, and a pending approval owns the live tail and suppresses the
+composer.
 
 Component behavior is separate from rendering. `UiState::reduce` is the single
 dispatcher for `UiEvent`s and delegates transient key handling to behavior
