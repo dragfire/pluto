@@ -95,6 +95,10 @@ request path.
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
+See `pluto-tui/ARCHITECTURE.md` for the framework's own pipeline: the
+cement/live split, the append-once scrollback watermark, the three repaint
+strategies, and the inline viewport geometry. This document does not restate it.
+
 Verified against: `pluto-cli/src/runtime/bootstrap.rs`, `session.rs`,
 `event_loop.rs`, `headless.rs`; `pluto-cli/src/ui/mod.rs`; `pluto-engine/src/agent/`;
 `providers/mod.rs`; `tools/mod.rs`, `tools/context.rs`, `tools/bash.rs`;

@@ -16,6 +16,10 @@ region views in `components/`, `view/layout.rs`, and the app-level `frame.rs`
 framework's contracts to Pluto's types. Inline `file.rs:NN` line citations
 predate that move and are not currently verified.
 
+For the framework side of that boundary — the render pipeline, scrollback
+planning, repaint strategy selection, and terminal geometry — see
+`pluto-tui/ARCHITECTURE.md`. This document covers the Pluto-specific half.
+
 The committed goldens and UI invariants are the executable cross-check for the
 diagrams below.
 
