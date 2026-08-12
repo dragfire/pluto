@@ -42,13 +42,13 @@ follows from that.
         ▼
   ┌──────────────────────────────────────────────────────────┐
   │ Frame               frame.rs        (application layout) │
-  │   lines · cement_live · live_height · caret · presentation│
+  │   lines · cement_live · live_height · caret               │
   └──────────────────────────────────────────────────────────┘
         │  ③ FrameCompiler::compile_layout(frame, size)
         ▼
   ┌──────────────────────────────────────────────────────────┐
   │ RenderFrame         render.rs       (pure, no state)     │
-  │   lines · cursor: CursorTarget · presentation · viewport │
+  │   lines · cursor: CursorTarget · viewport                │
   └──────────────────────────────────────────────────────────┘
         │  ④ plan_scrollback(frame, &mut EmissionState)
         ▼
@@ -161,7 +161,6 @@ against.
 pub struct RenderFrame {
     pub lines: Vec<RenderLine>,
     pub cursor: Option<CursorTarget>,   // rows_up + column, relative
-    pub presentation: FramePresentation,
     pub viewport: Size,
 }
 ```
@@ -228,7 +227,7 @@ pub trait Behavior {
 `FrameBuilder` closes the loop, deriving the two facts the driver needs:
 
 ```rust
-FrameBuilder::new(presentation)
+FrameBuilder::new()
     .cement_live(bool)          // promote the live block into history
     .fallback_caret(Option<Caret>)
     .finish(ctx)                // -> Frame
@@ -463,14 +462,19 @@ needs a real terminal — key translation, process lifecycle, native reflow.
 
 ---
 
-## Known incompleteness
+## Scope: main buffer only
 
-`ScreenMode` and `TerminalCapabilities` in `backend.rs` are defined but not
-consumed, and carry `#[allow(dead_code)]` with a phase-10 TODO naming the
-production stdout backend that would use them. Current behavior is
-main-buffer natural scrollback unconditionally; alternate-screen is a future
-policy, not something the render path implements implicitly today.
+This framework renders into the main buffer, unconditionally. There is no
+screen-mode switch, no capability negotiation, and no alternate-screen support
+anywhere in the crate.
 
-`FramePresentation::Fullscreen` is carried through the pipeline and used by the
-application compositor to short-circuit layout, but the driver does not switch
-buffers for it — a fullscreen frame is still emitted into the main buffer.
+That is a deliberate scope, not an oversight. `ScreenMode`,
+`TerminalCapabilities`, and `FramePresentation::Fullscreen` previously existed
+as unconsumed placeholders for it — none was ever constructed, and the two
+compositor branches that read `Fullscreen` were unreachable. They were removed
+rather than left to rot, per the dead-code rule in `AGENTS.md`.
+
+A second screen — modal dialogs, confirmation prompts, selection lists that
+genuinely own the viewport — would need alternate-screen support that no part
+of this crate implements. Adding it means designing the mode boundary against a
+real consumer, not restoring the placeholder types.

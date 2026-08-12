@@ -7,39 +7,6 @@ use std::io::{BufWriter, Write};
 
 use crate::render::{RenderLine, encode_line};
 
-/// The rendering policy a backend runs under. The current product behaviour is
-/// main-buffer natural scrollback; alternate-screen is a future policy, not
-/// something generic render code keeps implicitly.
-#[allow(dead_code)] // TODO(framework, phase 10): alternate-screen policy for the production stdout backend
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScreenMode {
-    MainBufferScrollback,
-    AlternateScreen,
-}
-
-/// Static terminal capabilities the renderer can query to adapt. Not yet
-/// consumed: capability detection is deferred until the production stdout
-/// backend (phase 10) needs to adapt to the real terminal.
-#[allow(dead_code)] // TODO(framework, phase 10): consumed by capability-adaptive rendering
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TerminalCapabilities {
-    pub true_color: bool,
-    pub unicode: bool,
-    pub alternate_screen: bool,
-    pub mouse: bool,
-}
-
-impl Default for TerminalCapabilities {
-    fn default() -> Self {
-        Self {
-            true_color: true,
-            unicode: true,
-            alternate_screen: false,
-            mouse: false,
-        }
-    }
-}
-
 /// Semantic terminal operations. The backend translates these into ANSI /
 /// Crossterm operations. Line content is carried exclusively through
 /// `Backend::write` as structured `RenderLine`s (span + style), never as
@@ -281,7 +248,6 @@ mod encoder_tests {
                 RenderLine::new(Region::Live, "gamma"),
             ],
             cursor: None,
-            presentation: Default::default(),
             viewport: Size::new(40, 3),
         };
         driver.render(&frame, &RenderFrame::default()).unwrap();
@@ -373,7 +339,7 @@ mod encoder_tests {
 /// UI tests that must not touch a real terminal.
 #[cfg(test)]
 pub mod test {
-    use super::{Backend, ScreenMode, TerminalCommand};
+    use super::{Backend, TerminalCommand};
     use crate::render::Region;
     use crate::render::{RenderLine, encode_line};
 
@@ -416,13 +382,5 @@ pub mod test {
         assert_eq!(backend.lines.len(), 1);
         // No ANSI leak into the recorded model; encoding is a separate step.
         assert_eq!(encode_line(&backend.lines[0]), "hi");
-    }
-
-    #[test]
-    fn backend_is_mode_explicit() {
-        assert_ne!(
-            ScreenMode::MainBufferScrollback,
-            ScreenMode::AlternateScreen
-        );
     }
 }

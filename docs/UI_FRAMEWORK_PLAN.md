@@ -2,12 +2,13 @@
 
 ## Status
 
-Phases 0-6 and 8-11 are implemented. Phase 7 was superseded by the component
-layer (see its section). Phase 10 is complete as specified — the screen-mode
-and capability *policy* is explicit in `backend.rs`; the phase deliberately
-scoped out implementing alternate-screen support, which remains unbuilt and
-unplanned. Phase 12 is partial: the profiling work (items 6-7) is done, the
-markdown render cache (item 4) is not.
+Phases 0-6, 8, 9 and 11 are implemented. Phase 7 was superseded by the
+component layer (see its section). Phase 10 was implemented and then reverted
+(see its section): the screen-mode and capability types were never consumed and
+have been removed, so main-buffer natural scrollback is now the crate's
+unconditional behavior rather than one selectable policy. Alternate-screen
+support remains unbuilt and unplanned. Phase 12 is partial: the profiling work
+(items 6-7) is done, the markdown render cache (item 4) is not.
 
 The success criteria at the end of this document are met for the single
 transcript screen. A second screen — modal dialogs, confirmation prompts,
@@ -647,6 +648,15 @@ backend uses natural scrollback, an alternate screen, or an in-memory
 viewport.
 
 ## Phase 10: Make backend modes explicit
+
+> **Superseded.** `ScreenMode`, `TerminalCapabilities`, and
+> `FramePresentation::Fullscreen` were implemented as described below, then
+> removed: nothing ever constructed them, and the compositor branches reading
+> `Fullscreen` were unreachable. Making the policy explicit in types without a
+> consumer bought nothing and cost two dead branches in the render path. The
+> current behavior — main buffer, natural scrollback, unconditionally — is
+> documented in `pluto-tui/ARCHITECTURE.md`. Alternate-screen support remains
+> unbuilt; design it against a real consumer rather than restoring these types.
 
 The current design assumes main-buffer rendering with natural scrollback. Make
 that a backend policy:

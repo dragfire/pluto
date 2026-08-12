@@ -18,7 +18,7 @@ use pluto_tui::view::FrameBuilder;
 #[cfg(test)]
 use crate::ui::command::test_registry;
 
-use super::{Caret, Frame, FramePresentation, Region};
+use super::{Frame, Region};
 
 #[cfg(test)]
 pub fn layout(screen: &Screen, width: u16, term_height: u16, theme: &Theme) -> Frame {
@@ -56,21 +56,6 @@ fn layout_impl(
 ) -> Frame {
     let width = width.max(1);
     let mut ctx = ViewContext::new(ViewEnv { screen, registry }, width, theme);
-
-    if screen.presentation() == FramePresentation::Fullscreen {
-        if let Some(overlay) = screen.overlay() {
-            match overlay {
-                OverlayState::ModelPicker(_) => ModelPickerView.render(&mut ctx),
-                OverlayState::AgentPicker(_) => AgentPickerView.render(&mut ctx),
-            }
-        }
-        ExitConfirmationView.render(&mut ctx);
-        // A fullscreen overlay may not have an editable input caret, but the
-        // renderer still needs a bottom-row anchor to rewind on redraw.
-        return FrameBuilder::new(screen.presentation())
-            .fallback_caret(Some(Caret { rows_up: 0, col: 0 }))
-            .finish(ctx);
-    }
 
     let hints = if include_history {
         TranscriptView.render(&mut ctx)
@@ -126,9 +111,7 @@ fn layout_impl(
     // accidentally promoted into transcript history.
     let cement_live = !overlay_visible && has_live && live_height > term_height.max(1) as usize;
 
-    FrameBuilder::new(FramePresentation::Inline)
-        .cement_live(cement_live)
-        .finish(ctx)
+    FrameBuilder::new().cement_live(cement_live).finish(ctx)
 }
 
 /// Whether composition needs a blank boundary before the composer.

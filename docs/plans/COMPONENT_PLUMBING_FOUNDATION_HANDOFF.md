@@ -14,13 +14,17 @@ Overlay behavior returns `OverlayAction` values (`Noop`, `Close`, `Emit`, or
 and palette behavior. A future overlay adds its state, view, key handler, and
 one enum/layout registration entry; no dynamic plugin registry is involved.
 
-Frames carry the generic `FramePresentation` marker (`Inline` or
-`Fullscreen`). The model picker is an inline live-region panel rendered below
-cemented transcript rows and above the composer; its navigation and search
-updates use the normal live repaint paths. Layout and `Screen` still assign the
-marker per overlay, so a future overlay that genuinely owns the viewport can
-use `Fullscreen`; the runtime renderer retains the canonical purge/reflow path
-for those presentation transitions.
+The model picker is an inline live-region panel rendered below cemented
+transcript rows and above the composer; its navigation and search updates use
+the normal live repaint paths.
+
+> **Outdated as of the `FramePresentation` removal.** This section previously
+> described a per-overlay `Inline`/`Fullscreen` marker and a renderer
+> purge/reflow path for presentation transitions. Every overlay assigned
+> `Inline`, nothing ever constructed `Fullscreen`, and both branches reading it
+> were unreachable, so the marker and those branches were deleted. An overlay
+> that genuinely owns the viewport now needs alternate-screen support, which
+> `pluto-tui` does not implement — see its `ARCHITECTURE.md`.
 
 The engine exposes `ModelDescriptor` as the provider-neutral catalog DTO. The
 TOML-facing `ModelConfig` remains inside engine configuration/provider setup;

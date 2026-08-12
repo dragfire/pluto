@@ -6,7 +6,7 @@ mod layout;
 
 #[cfg(test)]
 pub(crate) use crate::ui::components::transcript::{render_item, render_tool};
-pub use pluto_tui::frame::{Caret, Frame, FramePresentation};
+pub use pluto_tui::frame::{Caret, Frame};
 pub use pluto_tui::render::{Region, RenderLine};
 #[cfg(test)]
 pub use pluto_tui::text::strip_ansi;

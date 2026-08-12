@@ -20,7 +20,6 @@
 
 use crossterm::style::Color;
 
-use crate::frame::FramePresentation;
 use crate::geometry;
 
 /// Why a frame is being emitted. Resize preview is deliberately read-only and
@@ -191,7 +190,6 @@ pub struct ScrollbackPlan {
 pub struct RenderFrame {
     pub lines: Vec<RenderLine>,
     pub cursor: Option<CursorTarget>,
-    pub presentation: FramePresentation,
     /// Viewport used to compile this frame. Emission needs the height to decide
     /// whether an in-place redraw is safe without querying the backend.
     pub viewport: geometry::Size,

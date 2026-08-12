@@ -7,7 +7,6 @@
 use crate::ui::agent_picker::AgentPickerState;
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model_picker::ModelPickerState;
-use pluto_tui::frame::FramePresentation;
 
 /// The currently active overlay.
 ///
@@ -49,17 +48,6 @@ impl OverlayState {
         match self {
             Self::AgentPicker(picker) => Some(picker),
             Self::ModelPicker(_) => None,
-        }
-    }
-
-    /// Describe how this overlay participates in the terminal frame.
-    ///
-    /// The model picker is a volatile live-region panel. Future overlays that
-    /// genuinely own the viewport can return `Fullscreen` here without making
-    /// the renderer aware of their identity.
-    pub fn presentation(&self) -> FramePresentation {
-        match self {
-            Self::ModelPicker(_) | Self::AgentPicker(_) => FramePresentation::Inline,
         }
     }
 

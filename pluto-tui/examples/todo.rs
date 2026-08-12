@@ -1,7 +1,7 @@
 //! A small, independent application proving the public framework boundary.
 
 use pluto_tui::contract::{Key, Reducer, UiEvent};
-use pluto_tui::frame::{Frame, FramePresentation};
+use pluto_tui::frame::Frame;
 use pluto_tui::render::Region;
 use pluto_tui::text::wrap_text;
 use pluto_tui::theme::Theme;
@@ -191,7 +191,7 @@ fn layout(state: &TodoState, width: u16, theme: &Theme) -> Frame {
     FilterView.render(&mut ctx);
     ComposerView.render(&mut ctx);
     StatusView.render(&mut ctx);
-    FrameBuilder::new(FramePresentation::Inline).finish(ctx)
+    FrameBuilder::new().finish(ctx)
 }
 
 fn main() {

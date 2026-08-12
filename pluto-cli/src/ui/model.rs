@@ -17,7 +17,6 @@ use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model_picker::{ModelChoice, ModelPickerState};
 use crate::ui::overlay::{OverlayAction, OverlayState};
-use pluto_tui::frame::FramePresentation;
 
 mod agent;
 
@@ -1686,12 +1685,6 @@ impl Screen {
 
     pub fn overlay(&self) -> Option<&OverlayState> {
         self.overlay.as_ref()
-    }
-
-    pub fn presentation(&self) -> FramePresentation {
-        self.overlay
-            .as_ref()
-            .map_or(FramePresentation::Inline, OverlayState::presentation)
     }
 
     #[cfg(test)]

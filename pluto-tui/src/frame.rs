@@ -4,14 +4,6 @@ use crate::geometry::Size;
 use crate::render::{CursorTarget, Region, RenderFrame, RenderLine, ScrollbackPlan};
 use crate::theme::Theme;
 
-/// How a frame owns the terminal viewport.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FramePresentation {
-    #[default]
-    Inline,
-    Fullscreen,
-}
-
 /// The layout produced by an application-facing compositor and consumed by
 /// the pure frame compiler.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -20,7 +12,6 @@ pub struct Frame {
     pub cement_live: bool,
     pub live_height: usize,
     pub caret: Option<Caret>,
-    pub presentation: FramePresentation,
 }
 
 /// Terminal cursor position for the input caret.
@@ -61,7 +52,6 @@ impl FrameCompiler {
         RenderFrame {
             lines,
             cursor,
-            presentation: frame.presentation,
             viewport: size,
         }
     }

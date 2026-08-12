@@ -454,15 +454,9 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
         &case.registry,
     );
     let frame = compiler.compile_layout(normalized, case.size);
-    if frame.presentation != previous.presentation {
-        driver
-            .render_reflow_with_emission(&frame, EmissionState::default())
-            .expect("virtual new renderer presentation transition");
-    } else {
-        driver
-            .render(&frame, &previous)
-            .expect("virtual new renderer");
-    }
+    driver
+        .render(&frame, &previous)
+        .expect("virtual new renderer");
     if case.workload == Workload::ModelPicker {
         let mut previous_overlay = frame.clone();
         for character in "model".chars() {

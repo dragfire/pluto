@@ -1,7 +1,7 @@
 //! Generic application view and behavior contracts.
 
 use crate::contract::Key;
-use crate::frame::{Caret, Frame, FramePresentation};
+use crate::frame::{Caret, Frame};
 use crate::render::{Attributes, Region, RenderLine, Span};
 use crate::theme::Theme;
 
@@ -76,15 +76,13 @@ pub trait Behavior {
 /// Application-selected frame metadata around the shared assembly protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameBuilder {
-    presentation: FramePresentation,
     cement_live: bool,
     fallback_caret: Option<Caret>,
 }
 
 impl FrameBuilder {
-    pub fn new(presentation: FramePresentation) -> Self {
+    pub fn new() -> Self {
         Self {
-            presentation,
             cement_live: false,
             fallback_caret: None,
         }
@@ -113,8 +111,13 @@ impl FrameBuilder {
             cement_live: self.cement_live,
             live_height,
             caret,
-            presentation: self.presentation,
         }
+    }
+}
+
+impl Default for FrameBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -143,7 +146,6 @@ pub fn derive_caret(
 mod tests {
     use super::{Behavior, FrameBuilder, View, ViewContext, derive_caret};
     use crate::contract::{Key, Reducer, UiEvent};
-    use crate::frame::FramePresentation;
     use crate::render::Region;
     use crate::theme::Theme;
 
@@ -213,7 +215,7 @@ mod tests {
         ctx.push_plain(Region::Cement, "done", Some(1));
         ctx.push_plain(Region::InputContent, "edit", None);
         ctx.caret_column = Some(4);
-        let frame = FrameBuilder::new(FramePresentation::Inline).finish(ctx);
+        let frame = FrameBuilder::new().finish(ctx);
         assert_eq!(frame.lines.len(), 2);
         assert_eq!(frame.live_height, 1);
         assert_eq!(

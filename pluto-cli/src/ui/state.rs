@@ -22,7 +22,6 @@ use crate::ui::header_tips::HeaderTips;
 use crate::ui::model::{ApprovalAction, Screen, StatusLineConfig, UiLayout};
 use crate::ui::view;
 use pluto_tui::frame::EmissionState;
-use pluto_tui::frame::FramePresentation;
 use pluto_tui::geometry::inline_content_width;
 use pluto_tui::theme::Theme;
 
@@ -179,19 +178,6 @@ impl UiState {
         let Some(content_width) = inline_content_width(width) else {
             return (view::Frame::default(), Default::default(), 0);
         };
-        if self.model.presentation() == FramePresentation::Fullscreen {
-            return (
-                view::layout_live_with_registry(
-                    &self.model,
-                    content_width,
-                    height,
-                    theme,
-                    &self.registry,
-                ),
-                Default::default(),
-                0,
-            );
-        }
         let mut live = view::normalize_live_with_registry(
             &mut self.model,
             theme,
@@ -209,10 +195,6 @@ impl UiState {
     /// The last-reported terminal size.
     pub fn size(&self) -> (u16, u16) {
         self.size
-    }
-
-    pub fn presentation(&self) -> FramePresentation {
-        self.model.presentation()
     }
 }
 
@@ -949,10 +931,6 @@ mod tests {
         assert!(!frame.cement_live);
         assert!(formatted > 0);
         assert!(frame.caret.is_some());
-        assert_eq!(
-            frame.presentation,
-            pluto_tui::frame::FramePresentation::Inline
-        );
         assert!(emission.emitted_rows > 0);
     }
 
