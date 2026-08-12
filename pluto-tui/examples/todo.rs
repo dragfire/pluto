@@ -128,9 +128,9 @@ impl Reducer for TodoState {
 
 struct TodoListView;
 
-impl View<TodoState> for TodoListView {
-    fn render(&self, ctx: &mut ViewContext<'_, TodoState>) {
-        for todo in ctx.state.visible_items() {
+impl View<&TodoState> for TodoListView {
+    fn render(&self, ctx: &mut ViewContext<'_, &TodoState>) {
+        for todo in ctx.env.visible_items() {
             let marker = if todo.done { "x" } else { " " };
             let prefix = format!("[{marker}] #{} ", todo.id);
             for (index, row) in wrap_text(&format!("{prefix}{}", todo.text), ctx.width)
@@ -150,23 +150,19 @@ impl View<TodoState> for TodoListView {
 
 struct FilterView;
 
-impl View<TodoState> for FilterView {
-    fn render(&self, ctx: &mut ViewContext<'_, TodoState>) {
-        if ctx.state.filter_open {
-            ctx.push_plain(
-                Region::Palette,
-                format!("filter: {}", ctx.state.filter),
-                None,
-            );
+impl View<&TodoState> for FilterView {
+    fn render(&self, ctx: &mut ViewContext<'_, &TodoState>) {
+        if ctx.env.filter_open {
+            ctx.push_plain(Region::Palette, format!("filter: {}", ctx.env.filter), None);
         }
     }
 }
 
 struct ComposerView;
 
-impl View<TodoState> for ComposerView {
-    fn render(&self, ctx: &mut ViewContext<'_, TodoState>) {
-        let rows = wrap_text(&format!("> {}", ctx.state.editing), ctx.width);
+impl View<&TodoState> for ComposerView {
+    fn render(&self, ctx: &mut ViewContext<'_, &TodoState>) {
+        let rows = wrap_text(&format!("> {}", ctx.env.editing), ctx.width);
         for row in &rows {
             ctx.push_plain(Region::InputContent, row, None);
         }
@@ -178,19 +174,19 @@ impl View<TodoState> for ComposerView {
 
 struct StatusView;
 
-impl View<TodoState> for StatusView {
-    fn render(&self, ctx: &mut ViewContext<'_, TodoState>) {
-        let visible = ctx.state.visible_items().count();
+impl View<&TodoState> for StatusView {
+    fn render(&self, ctx: &mut ViewContext<'_, &TodoState>) {
+        let visible = ctx.env.visible_items().count();
         ctx.push_plain(
             Region::Status,
-            format!("{visible} visible / {} total", ctx.state.items.len()),
+            format!("{visible} visible / {} total", ctx.env.items.len()),
             None,
         );
     }
 }
 
 fn layout(state: &TodoState, width: u16, theme: &Theme) -> Frame {
-    let mut ctx = ViewContext::<_, ()>::new(state, width, theme);
+    let mut ctx = ViewContext::new(state, width, theme);
     TodoListView.render(&mut ctx);
     FilterView.render(&mut ctx);
     ComposerView.render(&mut ctx);

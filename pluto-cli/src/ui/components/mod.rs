@@ -24,7 +24,7 @@ pub mod transcript;
 
 use crate::ui::command::CommandRegistry;
 use crate::ui::model::Screen;
-pub use pluto_tui::view::{Behavior, View};
+pub use pluto_tui::view::Behavior;
 
 /// Everything a view needs to lay out its region: read-only `Screen` access
 /// plus the shared line accumulator. Views mutate `lines` only — never
@@ -35,10 +35,26 @@ pub struct ViewEnv<'a> {
     pub registry: &'a CommandRegistry,
 }
 
+/// Layout facts the transcript discovers while rendering and the compositor
+/// needs for separator policy. Returned from `render`, not written back through
+/// the context — a view's output belongs in its return type.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TranscriptHints {
     pub cement_live_separator: bool,
 }
 
-pub type ViewContext<'a, 'state> =
-    pluto_tui::view::ViewContext<'a, ViewEnv<'state>, TranscriptHints>;
+pub type ViewContext<'a, 'state> = pluto_tui::view::ViewContext<'a, ViewEnv<'state>>;
+
+/// Pluto's render contract over one screen region.
+///
+/// This is `pluto_tui::view::View` specialized to `ViewEnv`. It exists as its
+/// own trait so no impl has to name a lifetime: the generic form forces
+/// `impl View<ViewEnv<'_>> for X`, because an elided lifetime is not allowed
+/// in an impl header path (E0726). Here the env is baked into the trait, so both
+/// the header and the `&mut ViewContext` argument elide completely.
+///
+/// `Out` is a defaulted type parameter rather than an associated type so the
+/// views that return nothing cost an impl no extra line.
+pub trait RegionView<Out = ()> {
+    fn render(&self, ctx: &mut ViewContext) -> Out;
+}

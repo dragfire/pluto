@@ -6,33 +6,29 @@ use crate::render::{Attributes, Region, RenderLine, Span};
 use crate::theme::Theme;
 
 /// Per-frame view input and render output.
+///
+/// The environment is held *by value*: `E` is expected to be a small `Copy`
+/// bundle of borrows (`ViewEnv { screen, registry }`), not a borrow of one.
+/// Taking `&'a E` instead would make the type a reference to a bag of
+/// references, forcing a second lifetime through every view signature.
 #[derive(Debug)]
-pub struct ViewContext<'a, S: ?Sized, X = ()> {
-    pub state: &'a S,
+pub struct ViewContext<'a, E> {
+    pub env: E,
     pub width: u16,
     pub theme: &'a Theme,
     pub lines: Vec<RenderLine>,
     /// Column on the last row of the view that claimed the caret.
     pub caret_column: Option<u16>,
-    /// Application-owned render output shared between composed views.
-    pub extra: X,
 }
 
-impl<'a, S: ?Sized, X: Default> ViewContext<'a, S, X> {
-    pub fn new(state: &'a S, width: u16, theme: &'a Theme) -> Self {
-        Self::with_extra(state, width, theme, X::default())
-    }
-}
-
-impl<'a, S: ?Sized, X> ViewContext<'a, S, X> {
-    pub fn with_extra(state: &'a S, width: u16, theme: &'a Theme, extra: X) -> Self {
+impl<'a, E> ViewContext<'a, E> {
+    pub fn new(env: E, width: u16, theme: &'a Theme) -> Self {
         Self {
-            state,
+            env,
             width: width.max(1),
             theme,
             lines: Vec::new(),
             caret_column: None,
-            extra,
         }
     }
 
@@ -60,8 +56,12 @@ impl<'a, S: ?Sized, X> ViewContext<'a, S, X> {
 }
 
 /// A statically-dispatched rendering unit over application state.
-pub trait View<S: ?Sized, X = ()> {
-    fn render(&self, ctx: &mut ViewContext<'_, S, X>);
+///
+/// `Out` lets a view hand layout facts back to the compositor. It is a
+/// defaulted type parameter rather than an associated type so the common
+/// `Out = ()` case costs an impl nothing.
+pub trait View<E, Out = ()> {
+    fn render(&self, ctx: &mut ViewContext<E>) -> Out;
 }
 
 /// A statically-dispatched input transition over application state.
@@ -100,7 +100,7 @@ impl FrameBuilder {
         self
     }
 
-    pub fn finish<S: ?Sized, X>(self, ctx: ViewContext<'_, S, X>) -> Frame {
+    pub fn finish<E>(self, ctx: ViewContext<'_, E>) -> Frame {
         let live_height = ctx
             .lines
             .iter()
@@ -157,7 +157,7 @@ mod tests {
     fn view_context_accumulates_lines_for_a_non_screen_state() {
         let state = Counter::default();
         let theme = Theme::dark();
-        let mut ctx = ViewContext::<_, ()>::new(&state, 20, &theme);
+        let mut ctx = ViewContext::new(&state, 20, &theme);
         ctx.push_plain(Region::Cement, "old", Some(1));
         ctx.push_plain(Region::Live, "new", None);
         assert_eq!(ctx.lines[0].plain_text(), "old");
@@ -166,10 +166,10 @@ mod tests {
 
     struct CounterView;
 
-    impl View<Counter> for CounterView {
-        fn render(&self, ctx: &mut ViewContext<'_, Counter>) {
-            ctx.push_plain(Region::InputContent, ctx.state.editing.clone(), None);
-            ctx.caret_column = Some(ctx.state.editing.len() as u16);
+    impl View<&Counter> for CounterView {
+        fn render(&self, ctx: &mut ViewContext<'_, &Counter>) {
+            ctx.push_plain(Region::InputContent, ctx.env.editing.clone(), None);
+            ctx.caret_column = Some(ctx.env.editing.len() as u16);
         }
     }
 
@@ -180,10 +180,10 @@ mod tests {
             editing: "abc".into(),
         };
         let theme = Theme::dark();
-        let mut claimed = ViewContext::<_, ()>::new(&state, 20, &theme);
+        let mut claimed = ViewContext::new(&state, 20, &theme);
         CounterView.render(&mut claimed);
         assert_eq!(claimed.caret_column, Some(3));
-        let untouched = ViewContext::<_, ()>::new(&state, 20, &theme);
+        let untouched = ViewContext::new(&state, 20, &theme);
         assert_eq!(untouched.caret_column, None);
     }
 
@@ -192,7 +192,7 @@ mod tests {
         for (width, requested, expected) in [(1, 2, 2), (20, 7, 7), (80, 79, 79)] {
             let state = Counter::default();
             let theme = Theme::dark();
-            let mut ctx = ViewContext::<_, ()>::new(&state, width, &theme);
+            let mut ctx = ViewContext::new(&state, width, &theme);
             ctx.push_plain(Region::InputContent, "界界", None);
             ctx.push_plain(Region::Status, "status", None);
             assert_eq!(
@@ -209,7 +209,7 @@ mod tests {
     fn frame_builder_assembles_lines_caret_and_live_height() {
         let state = Counter::default();
         let theme = Theme::dark();
-        let mut ctx = ViewContext::<_, ()>::new(&state, 20, &theme);
+        let mut ctx = ViewContext::new(&state, 20, &theme);
         ctx.push_plain(Region::Cement, "done", Some(1));
         ctx.push_plain(Region::InputContent, "edit", None);
         ctx.caret_column = Some(4);

@@ -2,23 +2,23 @@
 
 use serde_json::Value;
 
-use crate::ui::components::{TranscriptHints, View, ViewContext, ViewEnv};
+use crate::ui::components::{RegionView, ViewContext};
 use crate::ui::model::{ApprovalAction, ApprovalState};
 use pluto_tui::render::{Attributes, Region, RenderLine, Span};
 use pluto_tui::text::{styled, wrap_styled};
 
 pub struct ApprovalView;
 
-impl<'state> View<ViewEnv<'state>, TranscriptHints> for ApprovalView {
-    fn render(&self, ctx: &mut ViewContext<'_, 'state>) {
-        let Some(approval) = ctx.state.screen.approval() else {
+impl RegionView for ApprovalView {
+    fn render(&self, ctx: &mut ViewContext) {
+        let Some(approval) = ctx.env.screen.approval() else {
             return;
         };
         render_approval(approval, ctx);
     }
 }
 
-fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext<'_, '_>) {
+fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext) {
     let width = ctx.width.max(1);
     if matches!(ctx.lines.last(), Some(line) if line.region == Region::Cement) {
         ctx.push_plain(Region::Palette, "", None);
@@ -112,7 +112,7 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext<'_, '_>) {
     ctx.push_line(rule(width, ctx.theme.status));
 }
 
-fn push_wrapped(ctx: &mut ViewContext<'_, '_>, spans: Vec<Span>) {
+fn push_wrapped(ctx: &mut ViewContext, spans: Vec<Span>) {
     for row in wrap_styled(&spans, ctx.width.max(1)) {
         ctx.push(Region::Palette, row, None);
     }

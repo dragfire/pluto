@@ -1,12 +1,12 @@
-use crate::ui::components::{TranscriptHints, View, ViewContext, ViewEnv};
+use crate::ui::components::{RegionView, ViewContext};
 use pluto_tui::render::{Attributes, Region, RenderLine};
 use pluto_tui::text::{styled, truncate_plain};
 
 pub struct AgentPickerView;
 
-impl<'state> View<ViewEnv<'state>, TranscriptHints> for AgentPickerView {
-    fn render(&self, ctx: &mut ViewContext<'_, 'state>) {
-        let Some(picker) = ctx.state.screen.agent_picker() else {
+impl RegionView for AgentPickerView {
+    fn render(&self, ctx: &mut ViewContext) {
+        let Some(picker) = ctx.env.screen.agent_picker() else {
             return;
         };
         let width = ctx.width as usize;
@@ -35,7 +35,7 @@ impl<'state> View<ViewEnv<'state>, TranscriptHints> for AgentPickerView {
             for index in indices {
                 let agent = &picker.agents()[index];
                 let selected = picker.is_selected_agent(index);
-                let current = agent.name == ctx.state.screen.agent;
+                let current = agent.name == ctx.env.screen.agent;
                 let marker = if selected { "›" } else { " " };
                 let current_marker = if current { " ← current" } else { "" };
                 let row = format!(

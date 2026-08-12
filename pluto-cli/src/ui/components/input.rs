@@ -4,7 +4,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::ui::command::CommandRegistry;
 use crate::ui::command::dispatch::submit;
-use crate::ui::components::{Behavior, TranscriptHints, View, ViewContext, ViewEnv};
+use crate::ui::components::{Behavior, RegionView, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model::{Screen, UiLayout};
 use pluto_tui::render::{Region, Span};
@@ -13,11 +13,11 @@ use pluto_tui::theme::Theme;
 
 pub struct InputView;
 
-impl<'state> View<ViewEnv<'state>, TranscriptHints> for InputView {
-    fn render(&self, ctx: &mut ViewContext<'_, 'state>) {
-        let layout = ctx.state.screen.layout;
+impl RegionView for InputView {
+    fn render(&self, ctx: &mut ViewContext) {
+        let layout = ctx.env.screen.layout;
         let (input_lines, caret_column) =
-            render_input_box(&ctx.state.screen.input, ctx.width, ctx.theme, layout);
+            render_input_box(&ctx.env.screen.input, ctx.width, ctx.theme, layout);
         let input_len = input_lines.len();
         for (index, row) in input_lines.into_iter().enumerate() {
             let boxed = layout.shows_input_chrome();

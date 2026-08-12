@@ -1,7 +1,7 @@
 //! Status region: the token/context summary line below the input box.
 //! Stateless view; no behavior.
 
-use crate::ui::components::{TranscriptHints, View, ViewContext, ViewEnv};
+use crate::ui::components::{RegionView, ViewContext};
 use crate::ui::model::StatusLine;
 use pluto_tui::render::{Region, Span};
 use pluto_tui::text::{styled, wrap_styled};
@@ -12,9 +12,9 @@ use pluto_tui::text::{styled, wrap_styled};
 /// appears while automatic host approval is active.
 pub struct StatusView;
 
-impl<'state> View<ViewEnv<'state>, TranscriptHints> for StatusView {
-    fn render(&self, ctx: &mut ViewContext<'_, 'state>) {
-        let screen = ctx.state.screen;
+impl RegionView for StatusView {
+    fn render(&self, ctx: &mut ViewContext) {
+        let screen = ctx.env.screen;
         let theme = ctx.theme;
         // Every segment embeds the same leading separator ([GAP]) so the gap
         // between segments is a property of the segment, not of its position:

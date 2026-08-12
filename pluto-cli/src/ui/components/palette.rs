@@ -3,7 +3,7 @@
 use unicode_width::UnicodeWidthStr;
 
 use crate::ui::command::{ArgumentSchema, CommandRegistry, CompletionItem};
-use crate::ui::components::{Behavior, TranscriptHints, View, ViewContext, ViewEnv};
+use crate::ui::components::{Behavior, RegionView, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model::Screen;
 use pluto_tui::render::{Attributes, Region, RenderLine};
@@ -12,9 +12,9 @@ use pluto_tui::theme::Theme;
 
 pub struct PaletteView;
 
-impl<'state> View<ViewEnv<'state>, TranscriptHints> for PaletteView {
-    fn render(&self, ctx: &mut ViewContext<'_, 'state>) {
-        let rows = render_palette(ctx.state.screen, ctx.state.registry, ctx.width, ctx.theme);
+impl RegionView for PaletteView {
+    fn render(&self, ctx: &mut ViewContext) {
+        let rows = render_palette(ctx.env.screen, ctx.env.registry, ctx.width, ctx.theme);
         if rows.is_empty() {
             return;
         }

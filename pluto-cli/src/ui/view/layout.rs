@@ -9,7 +9,7 @@ use crate::ui::components::model_picker::ModelPickerView;
 use crate::ui::components::palette::PaletteView;
 use crate::ui::components::status::StatusView;
 use crate::ui::components::transcript::TranscriptView;
-use crate::ui::components::{View, ViewContext, ViewEnv};
+use crate::ui::components::{RegionView, ViewContext, ViewEnv};
 use crate::ui::model::{LiveContent, Screen};
 use crate::ui::overlay::OverlayState;
 use pluto_tui::theme::Theme;
@@ -55,8 +55,7 @@ fn layout_impl(
     include_history: bool,
 ) -> Frame {
     let width = width.max(1);
-    let env = ViewEnv { screen, registry };
-    let mut ctx = ViewContext::new(&env, width, theme);
+    let mut ctx = ViewContext::new(ViewEnv { screen, registry }, width, theme);
 
     if screen.presentation() == FramePresentation::Fullscreen {
         if let Some(overlay) = screen.overlay() {
@@ -73,11 +72,11 @@ fn layout_impl(
             .finish(ctx);
     }
 
-    if include_history {
-        TranscriptView.render(&mut ctx);
+    let hints = if include_history {
+        TranscriptView.render(&mut ctx)
     } else {
-        TranscriptView::render_live_only(&mut ctx);
-    }
+        TranscriptView::render_live_only(&mut ctx)
+    };
 
     // Approval is a focused palette: it owns the live tail while pending and
     // deliberately suppresses the composer below it.
@@ -101,7 +100,7 @@ fn layout_impl(
     if !approval_visible {
         if needs_input_spacer(
             screen.layout.shows_input_chrome(),
-            ctx.extra.cement_live_separator,
+            hints.cement_live_separator,
             compact_session_update,
             palette_visible || overlay_visible,
         ) {
