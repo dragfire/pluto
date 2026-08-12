@@ -243,7 +243,15 @@ fn model_switch_closes_the_palette_without_a_blank_band() {
         .parent()
         .expect("pluto-cli package has a workspace parent");
     let binary = Path::new(env!("CARGO_BIN_EXE_pluto-cli"));
-    let fixture = package.join("fixtures/resize-reflow.jsonl");
+    // A fixture of its own, identical to `resize-reflow` except that the turn
+    // is held open. What this test proves — that the rejection notice owns
+    // exactly one separator before the live transcript — only exists while the
+    // assistant stream is live: the notice cements *above* the live region,
+    // and that is what puts the transcript beneath it. `resize-reflow` calls
+    // `turn_complete` 200ms after its last chunk, so the send raced completion
+    // and the markdown cemented out from under the assertion. Widening the
+    // window there would have retimed the three other tests sharing it.
+    let fixture = package.join("fixtures/model-switch.jsonl");
     let server = start_playback(workspace, binary, &fixture);
     let started = server.capture_until(Duration::from_secs(15), |capture| {
         capture.contains(TURN_ONE[2])
