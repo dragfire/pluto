@@ -306,7 +306,20 @@ fn first_complete_headline(text: &str) -> Option<String> {
 /// was already typed one line above it. Skipping these lets the pin land on the
 /// first sentence that says something the user does not already know.
 fn is_work_headline(candidate: &str) -> bool {
-    if candidate.is_empty() {
+    // The sentence splitter breaks on `. `, which a period inside a quoted
+    // string also matches, so a rejected sentence can be followed by a
+    // fragment of itself — `fix that".` from a model quoting the prompt back.
+    // A heading has to look like a sentence someone wrote: it starts with a
+    // capital and says more than one word. This also drops bare
+    // acknowledgements such as `Good.`, which are sentences but not headings.
+    let mut characters = candidate.chars();
+    if !characters
+        .next()
+        .is_some_and(|character| character.is_uppercase())
+    {
+        return false;
+    }
+    if candidate.split_whitespace().count() < 2 {
         return false;
     }
     const REQUEST_OPENERS: [&str; 6] = [
@@ -2289,6 +2302,22 @@ mod tests {
         assert_eq!(
             first_complete_headline("The user wants a file. The user is asking for it. "),
             None
+        );
+        // Skipping a restatement must not promote a fragment of it. The
+        // splitter breaks on the period inside the quote, leaving `fix that".`
+        // as the next candidate; it starts lowercase and says one thing.
+        assert_eq!(
+            first_complete_headline(
+                "The user is asking to fix a bug: \"toggling renders an inconsistent gap. \
+                 fix that\". I will read the statusline component. "
+            )
+            .as_deref(),
+            Some("I will read the statusline component.")
+        );
+        // Bare acknowledgements are sentences but not headings.
+        assert_eq!(
+            first_complete_headline("Good. Now I will run the suite. ").as_deref(),
+            Some("Now I will run the suite.")
         );
     }
 

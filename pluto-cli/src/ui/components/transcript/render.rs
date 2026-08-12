@@ -1071,9 +1071,15 @@ fn render_promoted_call(call: &ActivityCall, width: u16, theme: &Theme) -> Vec<R
         Some(ToolStatus::Ok) => {
             render_activity_edit(&call.name, &call.args, &call.output, width, theme)
         }
-        Some(status) => {
-            render_activity_failure(&call.name, &call.args, &call.output, status, width, theme)
-        }
+        Some(status) => render_activity_failure(
+            &call.name,
+            &call.args,
+            &call.output,
+            status,
+            call.workspace_root.as_ref(),
+            width,
+            theme,
+        ),
         None => Vec::new(),
     }
 }
@@ -1177,6 +1183,7 @@ fn render_activity_failure(
     args: &str,
     output: &str,
     status: ToolStatus,
+    workspace_root: Option<&std::sync::Arc<std::path::Path>>,
     width: u16,
     theme: &Theme,
 ) -> Vec<Row> {
@@ -1185,11 +1192,27 @@ fn render_activity_failure(
         ToolStatus::Cancelled => ("⊘", theme.muted),
         ToolStatus::Ok => ("✓", theme.tool_result),
     };
-    let mut rendered = rows(themed_wrapped(
-        &format!("{marker} {}", toolview::call_label(name, args)),
-        width,
-        color,
-    ));
+    // The same bounded headline the rail uses, not the raw `name(args)`
+    // payload: a denied `git commit` carries its whole message in argv, and
+    // cementing that put ~30 lines of commit body into scrollback — the exact
+    // shape compact activity exists to remove. Full argv stays in the
+    // expansion; what belongs here is which call failed, and why.
+    let call = ActivityCall {
+        id: String::new(),
+        name: name.to_owned(),
+        args: args.to_owned(),
+        output: output.to_owned(),
+        status: Some(status),
+        workspace_root: workspace_root.cloned(),
+    };
+    let mut rendered = vec![truncate_middle_spans(
+        &[
+            vec![styled(&format!("{marker} "), color)],
+            vec![styled(&activity_single_label(&call), color)],
+        ]
+        .concat(),
+        width as usize,
+    )];
     // An empty output would otherwise contribute a blank row to scrollback.
     if !output.trim().is_empty() {
         rendered.extend(trim_trailing_blank_rows(rows(themed_wrapped(
@@ -1620,6 +1643,50 @@ mod tests {
         );
     }
 
+    /// A denied `git commit` carries its whole message in argv. Cementing the
+    /// raw payload put ~30 lines of commit body into scrollback — the shape
+    /// compact activity exists to remove — so the promoted failure uses the
+    /// same bounded headline as the rail and keeps argv for the expansion.
+    #[test]
+    fn a_promoted_failure_bounds_its_headline_and_keeps_its_error() {
+        let theme = Theme::dark();
+        let message = "fix(ui): a subject\n\n".to_owned() + &"body line\n".repeat(30);
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![ActivityCall {
+                id: "shell".into(),
+                name: "bash".into(),
+                args: serde_json::json!({
+                    "command": format!("git add -A && git commit -m \"{message}\"")
+                })
+                .to_string(),
+                output: "user denied host execution".into(),
+                status: Some(ToolStatus::Err),
+                workspace_root: None,
+            }],
+            heading: Some("Committing the fix.".into()),
+        };
+        let rendered = render_activity_receipt(&activity, 100, &theme);
+        let lines = rendered
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(
+            lines.iter().all(|line| str_width(line) <= 100),
+            "overflowed: {lines:#?}"
+        );
+        assert!(!lines.iter().any(|line| line.contains("body line")));
+        assert!(lines.iter().any(|line| line.starts_with("✗ Ran $ git add")));
+        // The error still has to be readable; only argv is bounded.
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("user denied host execution"))
+        );
+        // Receipt, promoted headline, error — and nothing else.
+        assert_eq!(lines.len(), 3, "{lines:#?}");
+    }
+
     /// The expansion is where argv lives in full: it must not elide the
     /// command, and it inks it rather than falling back to a raw payload.
     #[test]
@@ -1678,8 +1745,16 @@ mod tests {
             (ToolStatus::Cancelled, theme.muted),
         ] {
             let rendered = render_activity_receipt(&shell_call(status), 120, &theme);
-            let inks = foregrounds(&rendered[0]);
-            assert_eq!(inks, vec![Some(expected)], "{status:?} should be one ink");
+            // One ink, however many spans the row is built from: the marker
+            // and the label are separate spans but must not differ in colour.
+            let inks = foregrounds(&rendered[0])
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                inks,
+                [Some(expected)].into_iter().collect(),
+                "{status:?} should be one ink"
+            );
         }
     }
 
