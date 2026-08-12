@@ -684,12 +684,10 @@ fn can_join_activity_calls(first: &ActivityCall, next: &ActivityCall) -> bool {
                 toolview::CallClass::Explore { .. }
             )
         }
-        toolview::CallClass::Opaque { .. } => {
-            matches!(
-                toolview::call_class(&next.name),
-                toolview::CallClass::Opaque { .. }
-            ) && first.name == next.name
-        }
+        // Unknown and MCP tools have no semantic equivalence we can establish
+        // from their names, so keep every call visible rather than presenting
+        // a consequential operation as a successful aggregate.
+        toolview::CallClass::Opaque { .. } => false,
         toolview::CallClass::Mutate { .. } | toolview::CallClass::Shell { .. } => false,
     }
 }
@@ -1010,6 +1008,34 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_single_activity_call_keeps_its_pinned_heading() {
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![ActivityCall {
+                id: "call-1".into(),
+                name: "list_directory".into(),
+                args: r#"{"absolute_path":"pluto-tui"}"#.into(),
+                output: String::new(),
+                status: Some(ToolStatus::Ok),
+            }],
+            heading: Some("Inspecting the directory.".into()),
+        };
+        let lines = render_activity_receipt(&activity, 80, &Theme::dark())
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            lines,
+            vec![
+                "╭─ Inspecting the directory. · 1 tool",
+                "│ ✓ Listed pluto-tui",
+                "╰─",
+            ]
+        );
+    }
+
+    #[test]
     fn compact_activity_rail_uses_the_active_tool_heading() {
         let activity = ActivityState {
             reasoning: ReasoningState::new("I’ll inspect the layout. Then run the test".into()),
@@ -1299,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn opaque_calls_fold_only_with_adjacent_calls_of_the_same_name() {
+    fn opaque_calls_remain_individual_even_when_names_match() {
         let calls = [
             "mcp__github__search",
             "mcp__github__search",
@@ -1324,16 +1350,19 @@ mod tests {
             .iter()
             .map(|row| row.iter().map(|span| span.text()).collect::<String>())
             .collect::<Vec<_>>();
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("Used mcp__github__search × 2"))
-        );
-        assert!(lines.iter().any(|line| line.contains("mcp__github__issue")));
+        assert!(!lines.iter().any(|line| line.contains("× 2")));
         assert_eq!(
             lines.iter().filter(|line| line.starts_with("│ ")).count(),
+            3
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("mcp__github__search"))
+                .count(),
             2
         );
+        assert!(lines.iter().any(|line| line.contains("mcp__github__issue")));
     }
 
     #[test]
