@@ -922,7 +922,13 @@ fn merge_spans(spans: impl IntoIterator<Item = Span>) -> Row {
 
 /// Highlight each logical source line. The highlighter is intentionally kept
 /// alive across lines: multiline strings and comments depend on parser state.
-fn highlight_code(source: &str, language: Option<&str>, theme: &Theme) -> Vec<Row> {
+///
+/// Public because fenced blocks are not the only place source text appears —
+/// the compact activity rail inks shell commands with the same function so a
+/// command reads identically wherever it is shown. Callers outside a fence are
+/// responsible for caching: a fresh syntect theme and `HighlightLines` are
+/// built per call, which is fine once per code block but not once per frame.
+pub fn highlight_code(source: &str, language: Option<&str>, theme: &Theme) -> Vec<Row> {
     let fallback = Style {
         foreground: Some(theme.tool_call),
         ..Default::default()

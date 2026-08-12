@@ -336,6 +336,131 @@ pub fn truncate_middle(text: &str, width: usize) -> String {
     format!("{left}…{}", right.chars().rev().collect::<String>())
 }
 
+/// [`truncate_middle`] for a run of differently-inked spans: elide the middle
+/// while every surviving fragment keeps the ink it arrived with.
+///
+/// The ellipsis inherits the ink of the fragment it follows so the row never
+/// drops to the terminal's default foreground mid-line. [`Span::RawAnsi`] is
+/// atomic — its escape bytes cannot be split at a display column, so it is kept
+/// whole or dropped.
+pub fn truncate_middle_spans(spans: &[Span], width: usize) -> Vec<Span> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let total: usize = spans.iter().map(span_width).sum();
+    if total <= width {
+        return spans.to_vec();
+    }
+    if width <= 1 {
+        return vec![Span::plain("…")];
+    }
+    let budget = width - 1;
+    let left = take_span_prefix(spans, budget.div_ceil(2));
+    let right = take_span_suffix(spans, budget / 2);
+    let ellipsis = left
+        .last()
+        .or_else(|| right.first())
+        .map(|span| respan(span, "…".to_owned()))
+        .unwrap_or_else(|| Span::plain("…"));
+    let mut truncated = left;
+    truncated.push(ellipsis);
+    truncated.extend(right);
+    truncated
+}
+
+/// Display width of one span, reading through any ANSI escapes it carries.
+fn span_width(span: &Span) -> usize {
+    match span {
+        Span::RawAnsi(text) => UnicodeWidthStr::width(strip_ansi(text).as_str()),
+        Span::Plain(text) => UnicodeWidthStr::width(text.as_str()),
+        Span::Styled { text, .. } => UnicodeWidthStr::width(text.as_str()),
+    }
+}
+
+/// Re-ink `text` with `span`'s style. A raw fragment cannot survive being cut,
+/// so what is left of it is carried as plain text rather than as broken escapes.
+fn respan(span: &Span, text: String) -> Span {
+    match span {
+        Span::Plain(_) | Span::RawAnsi(_) => Span::Plain(text),
+        Span::Styled { style, .. } => Span::styled(text, *style),
+    }
+}
+
+fn take_span_prefix(spans: &[Span], budget: usize) -> Vec<Span> {
+    let mut taken = Vec::new();
+    let mut used = 0;
+    for span in spans {
+        if used >= budget {
+            break;
+        }
+        if let Span::RawAnsi(_) = span {
+            let width = span_width(span);
+            if used + width > budget {
+                break;
+            }
+            used += width;
+            taken.push(span.clone());
+            continue;
+        }
+        let mut text = String::new();
+        let mut fits = true;
+        for character in span.text().chars() {
+            let character_width = char_width(character) as usize;
+            if used + character_width > budget {
+                fits = false;
+                break;
+            }
+            text.push(character);
+            used += character_width;
+        }
+        if !text.is_empty() {
+            taken.push(respan(span, text));
+        }
+        if !fits {
+            break;
+        }
+    }
+    taken
+}
+
+fn take_span_suffix(spans: &[Span], budget: usize) -> Vec<Span> {
+    let mut taken = Vec::new();
+    let mut used = 0;
+    for span in spans.iter().rev() {
+        if used >= budget {
+            break;
+        }
+        if let Span::RawAnsi(_) = span {
+            let width = span_width(span);
+            if used + width > budget {
+                break;
+            }
+            used += width;
+            taken.push(span.clone());
+            continue;
+        }
+        let mut reversed = String::new();
+        let mut fits = true;
+        for character in span.text().chars().rev() {
+            let character_width = char_width(character) as usize;
+            if used + character_width > budget {
+                fits = false;
+                break;
+            }
+            reversed.push(character);
+            used += character_width;
+        }
+        if !reversed.is_empty() {
+            taken.push(respan(span, reversed.chars().rev().collect()));
+        }
+        if !fits {
+            break;
+        }
+    }
+    taken.reverse();
+    taken
+}
+
 /// Split `text` at the `width`-th display column, on a character boundary.
 /// Returns the prefix (width `<= width`) and the remainder.
 pub fn split_at_width(text: &str, width: usize) -> (String, String) {
@@ -368,8 +493,58 @@ pub fn row_text(row: &[Span]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::truncate_middle;
+    use super::{span_width, styled, truncate_middle, truncate_middle_spans};
+    use crate::render::Span;
+    use crossterm::style::Color;
     use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn span_truncation_keeps_each_surviving_fragment_inked() {
+        let spans = vec![
+            styled("✓ ", Color::Green),
+            styled("Ran ", Color::Blue),
+            styled("$ cargo test --workspace", Color::Yellow),
+        ];
+        let plain: String = spans.iter().map(Span::text).collect();
+        let truncated = truncate_middle_spans(&spans, 14);
+        assert_eq!(truncated.iter().map(span_width).sum::<usize>(), 14);
+        // The marker keeps its own ink rather than being flattened into the row.
+        assert_eq!(truncated[0], styled("✓ ", Color::Green));
+        // Whatever survives on each side is a genuine prefix and suffix of the
+        // input, so the row never invents text it did not receive.
+        let text: String = truncated.iter().map(Span::text).collect();
+        let (head, tail) = text.split_once('…').expect("elided row keeps its mark");
+        assert!(plain.starts_with(head), "{head:?} is not a prefix");
+        assert!(plain.ends_with(tail), "{tail:?} is not a suffix");
+        assert!(!head.is_empty() && !tail.is_empty());
+    }
+
+    #[test]
+    fn span_truncation_leaves_fitting_rows_untouched() {
+        let spans = vec![styled("✓ ", Color::Green), styled("Ran", Color::Blue)];
+        assert_eq!(truncate_middle_spans(&spans, 40), spans);
+        assert!(truncate_middle_spans(&spans, 0).is_empty());
+    }
+
+    /// Raw fragments carry escape bytes, so a display-column cut would split an
+    /// escape sequence. They are kept whole or dropped, never halved.
+    #[test]
+    fn span_truncation_never_splits_a_raw_ansi_fragment() {
+        let spans = vec![
+            Span::plain("aaaa"),
+            Span::raw_ansi("\u{1b}[31mRED\u{1b}[0m"),
+            Span::plain("bbbb"),
+        ];
+        for width in 1..12 {
+            let truncated = truncate_middle_spans(&spans, width);
+            for span in &truncated {
+                if let Span::RawAnsi(text) = span {
+                    assert_eq!(text, "\u{1b}[31mRED\u{1b}[0m");
+                }
+            }
+            assert!(truncated.iter().map(span_width).sum::<usize>() <= width);
+        }
+    }
 
     #[test]
     fn middle_truncation_keeps_both_ends_inside_the_budget() {
