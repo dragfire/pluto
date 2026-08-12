@@ -452,6 +452,7 @@ mod tests {
             tool_call_id: None,
             tool_calls: Vec::new(),
             reasoning: reasoning.map(str::to_string),
+            tool_status: None,
         }
     }
 

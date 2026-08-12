@@ -933,6 +933,7 @@ mod usable_registry_tests {
             tool_call_id: None,
             tool_calls: Vec::new(),
             reasoning: None,
+            tool_status: None,
         }];
 
         for provider in providers {
@@ -1027,6 +1028,7 @@ mod usable_registry_tests {
             tool_call_id: None,
             tool_calls: Vec::new(),
             reasoning: None,
+            tool_status: None,
         }];
 
         for provider in [bare, catalog_provider] {

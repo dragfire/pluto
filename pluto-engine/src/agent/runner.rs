@@ -17,7 +17,7 @@ use super::spec::{Agent, ToolFilter};
 use super::{AgentError, Result};
 use crate::config::ReasoningEffort;
 use crate::context::ContextAssembler;
-use crate::history::{History, InterruptionCause, Message, Role};
+use crate::history::{History, InterruptionCause, Message, Role, ToolOutcome};
 use crate::providers::{
     LlmProviderRegistry, LlmRequestOptions, StopReason, StreamEvent, ToolCall, ToolCallId,
 };
@@ -362,6 +362,7 @@ impl AgentRunner {
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     reasoning: None,
+                    tool_status: None,
                 },
             )
             .await
@@ -1396,6 +1397,11 @@ impl AgentRunner {
                         tool_call_id: Some(id.as_str().to_string()),
                         tool_calls: Vec::new(),
                         reasoning: None,
+                        tool_status: Some(match status {
+                            ToolStatus::Ok => ToolOutcome::Ok,
+                            ToolStatus::Err => ToolOutcome::Err,
+                            ToolStatus::Cancelled => ToolOutcome::Cancelled,
+                        }),
                     },
                 )
                 .await?;
@@ -1446,6 +1452,7 @@ async fn save_assistant_turn(
                 // Empty is `None`, not `Some("")`: a provider that sees the
                 // field at all may treat it as a thinking turn.
                 reasoning: (!reasoning.is_empty()).then_some(reasoning),
+                tool_status: None,
             },
         )
         .await

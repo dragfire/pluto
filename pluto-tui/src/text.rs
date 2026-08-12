@@ -4,6 +4,7 @@
 use crossterm::style::Color;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::geometry::char_width;
 use crate::render::{Attributes, Span, Style};
 
 /// One theme-color `Styled` span.
@@ -297,6 +298,44 @@ pub fn truncate_plain(text: &str, max_width: usize) -> String {
     format!("{prefix}…")
 }
 
+/// Truncate `text` to at most `width` display columns by eliding its middle.
+/// Never splits a character and reserves one column for the ellipsis.
+pub fn truncate_middle(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(text) <= width {
+        return text.to_owned();
+    }
+    if width <= 1 {
+        return "…".to_owned();
+    }
+    let budget = width - 1;
+    let left_budget = budget.div_ceil(2);
+    let right_budget = budget / 2;
+    let mut left = String::new();
+    let mut left_width = 0;
+    for character in text.chars() {
+        let character_width = char_width(character) as usize;
+        if left_width + character_width > left_budget {
+            break;
+        }
+        left.push(character);
+        left_width += character_width;
+    }
+    let mut right = String::new();
+    let mut right_width = 0;
+    for character in text.chars().rev() {
+        let character_width = char_width(character) as usize;
+        if right_width + character_width > right_budget {
+            break;
+        }
+        right.push(character);
+        right_width += character_width;
+    }
+    format!("{left}…{}", right.chars().rev().collect::<String>())
+}
+
 /// Split `text` at the `width`-th display column, on a character boundary.
 /// Returns the prefix (width `<= width`) and the remainder.
 pub fn split_at_width(text: &str, width: usize) -> (String, String) {
@@ -325,4 +364,26 @@ pub use crate::render::strip_ansi;
 /// here rather than reaching into span zero.
 pub fn row_text(row: &[Span]) -> String {
     row.iter().map(|span| strip_ansi(span.text())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_middle;
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn middle_truncation_keeps_both_ends_inside_the_budget() {
+        assert_eq!(truncate_middle("abcdefghij", 7), "abc…hij");
+        assert_eq!(truncate_middle("abcdef", 1), "…");
+        assert_eq!(truncate_middle("abcdef", 0), "");
+    }
+
+    #[test]
+    fn middle_truncation_accounts_for_combining_marks_and_wide_text() {
+        for text in ["e\u{301}bcdef", "界界abcdef"] {
+            let truncated = truncate_middle(text, 5);
+            assert!(UnicodeWidthStr::width(truncated.as_str()) <= 5);
+            assert!(truncated.contains('…'));
+        }
+    }
 }

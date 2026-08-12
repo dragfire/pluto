@@ -36,6 +36,7 @@ mod window {
             tool_call_id: None,
             tool_calls: Vec::new(),
             reasoning: None,
+            tool_status: None,
         }
     }
 
@@ -50,6 +51,7 @@ mod window {
                 args: "{}".to_string(),
             }],
             reasoning: None,
+            tool_status: None,
         }
     }
 
@@ -60,6 +62,7 @@ mod window {
             tool_call_id: Some(id.to_string()),
             tool_calls: Vec::new(),
             reasoning: None,
+            tool_status: None,
         }
     }
 

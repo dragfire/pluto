@@ -186,7 +186,7 @@ impl InlineViewport {
 
 /// Display width of a character in cells (0 for combining, 2 for wide).
 pub fn char_width(c: char) -> u16 {
-    (UnicodeWidthChar::width(c).unwrap_or(0) as u16).max(1)
+    UnicodeWidthChar::width(c).unwrap_or(1) as u16
 }
 
 /// Display width of a string in cells.
@@ -209,7 +209,9 @@ pub const fn inline_content_width(terminal_width: u16) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{InlineViewport, Position, Rect, Size, inline_content_width, str_width};
+    use super::{
+        InlineViewport, Position, Rect, Size, char_width, inline_content_width, str_width,
+    };
 
     #[test]
     fn size_and_position_are_plain() {
@@ -232,6 +234,13 @@ mod tests {
     fn width_helpers_respect_wide_chars() {
         assert_eq!(str_width("界界a"), 5);
         assert_eq!(str_width("abc"), 3);
+    }
+
+    #[test]
+    fn char_width_preserves_combining_and_wide_character_widths() {
+        assert_eq!(char_width('e'), 1);
+        assert_eq!(char_width('\u{301}'), 0);
+        assert_eq!(char_width('界'), 2);
     }
 
     #[test]

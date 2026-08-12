@@ -10,7 +10,7 @@ use crate::{
     providers::ToolCallId,
     store::{
         HistoryEntry, HistoryError, HistoryStore, InterruptionCause, Message, Result, Role,
-        SessionSummary,
+        SessionSummary, ToolOutcome,
     },
 };
 
@@ -28,7 +28,7 @@ impl SqliteStore {
     /// replacing the old `AwaitingUser`/`Finished` enum. Older rows cannot be
     /// deserialized into the new enum, so the `agent_states` table is wiped
     /// once on the first connect at v1.
-    const SCHEMA_VERSION: i64 = 4;
+    const SCHEMA_VERSION: i64 = 5;
 
     pub(crate) async fn connect(path: &str) -> Result<Self> {
         let options = SqliteConnectOptions::new()
@@ -66,6 +66,7 @@ impl SqliteStore {
                    tool_call_id TEXT,
                    tool_calls_json TEXT,
                    reasoning TEXT,
+                   tool_status TEXT,
                    entry_kind TEXT NOT NULL DEFAULT 'message',
                    interruption_cause TEXT
             )",
@@ -194,10 +195,31 @@ impl SqliteStore {
                 "INSERT INTO schema_meta (key, value) VALUES ('version', ?)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             )
-            .bind(Self::SCHEMA_VERSION.to_string())
+            .bind("4")
             .execute(pool)
             .await?;
             tracing::info!(from = current.max(3), to = 4, "schema migration applied");
+        }
+
+        if current < 5 {
+            let has_status: bool = sqlx::query_scalar(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'tool_status'",
+            )
+            .fetch_one(pool)
+            .await?;
+            if !has_status {
+                sqlx::query("ALTER TABLE messages ADD COLUMN tool_status TEXT")
+                    .execute(pool)
+                    .await?;
+            }
+            sqlx::query(
+                "INSERT INTO schema_meta (key, value) VALUES ('version', ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(Self::SCHEMA_VERSION.to_string())
+            .execute(pool)
+            .await?;
+            tracing::info!(from = current.max(4), to = 5, "schema migration applied");
         }
 
         Ok(())
@@ -207,9 +229,9 @@ impl SqliteStore {
 #[async_trait]
 impl HistoryStore for SqliteStore {
     async fn load_entries(&self, session_id: &str) -> Result<Vec<HistoryEntry>> {
-        let rows: Vec<(Role, String, Option<String>, Option<String>, Option<String>, String, Option<String>)> =
+        let rows: Vec<(Role, String, Option<String>, Option<String>, Option<String>, Option<String>, String, Option<String>)> =
             sqlx::query_as(
-                "SELECT role, content, tool_call_id, tool_calls_json, reasoning, entry_kind, interruption_cause
+                "SELECT role, content, tool_call_id, tool_calls_json, reasoning, tool_status, entry_kind, interruption_cause
              FROM messages WHERE session_id = ? ORDER BY id",
             )
             .bind(session_id)
@@ -224,6 +246,7 @@ impl HistoryStore for SqliteStore {
                     tool_call_id,
                     tool_calls_json,
                     reasoning,
+                    tool_status,
                     entry_kind,
                     interruption_cause,
                 )| {
@@ -265,12 +288,24 @@ impl HistoryStore for SqliteStore {
                         })
                         .transpose()?
                         .unwrap_or_default();
+                    let tool_status = tool_status
+                        .map(|status| match status.as_str() {
+                            "ok" => Ok(ToolOutcome::Ok),
+                            "err" => Ok(ToolOutcome::Err),
+                            "cancelled" => Ok(ToolOutcome::Cancelled),
+                            other => Err(HistoryError::InvalidEntry {
+                                session_id: session_id.to_string(),
+                                detail: format!("unknown tool status {other:?}"),
+                            }),
+                        })
+                        .transpose()?;
                     Ok(HistoryEntry::Message(Message {
                         role,
                         content,
                         tool_call_id,
                         tool_calls,
                         reasoning,
+                        tool_status,
                     }))
                 },
             )
@@ -280,8 +315,8 @@ impl HistoryStore for SqliteStore {
     async fn save_message(&self, session_id: &str, msg: Message) -> Result<()> {
         sqlx::query(
             "INSERT INTO messages
-             (role, session_id, tool_call_id, content, tool_calls_json, reasoning)
-             VALUES (?, ?, ?, ?, ?, ?)",
+             (role, session_id, tool_call_id, content, tool_calls_json, reasoning, tool_status)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&msg.role)
         .bind(session_id)
@@ -298,6 +333,11 @@ impl HistoryStore for SqliteStore {
             })?)
         })
         .bind(&msg.reasoning)
+        .bind(msg.tool_status.map(|status| match status {
+            ToolOutcome::Ok => "ok",
+            ToolOutcome::Err => "err",
+            ToolOutcome::Cancelled => "cancelled",
+        }))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -524,6 +564,7 @@ mod tests {
                     tool_call_id: Some("done".into()),
                     tool_calls: Vec::new(),
                     reasoning: None,
+                    tool_status: None,
                 },
             )
             .await
@@ -560,6 +601,7 @@ mod tests {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 reasoning: None,
+                tool_status: None,
             },
             Message {
                 role: Role::Assistant,
@@ -571,6 +613,7 @@ mod tests {
                     args: "{}".into(),
                 }],
                 reasoning: Some("weighing it".into()),
+                tool_status: None,
             },
             Message {
                 role: Role::Tool,
@@ -578,6 +621,7 @@ mod tests {
                 tool_call_id: Some("c1".into()),
                 tool_calls: Vec::new(),
                 reasoning: None,
+                tool_status: None,
             },
             Message {
                 role: Role::System,
@@ -585,6 +629,7 @@ mod tests {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 reasoning: None,
+                tool_status: None,
             },
         ];
         for message in &saved {
@@ -602,6 +647,33 @@ mod tests {
         // a thinking model is sent it back or refuses the next request.
         assert_eq!(loaded[1].reasoning.as_deref(), Some("weighing it"));
         assert!(loaded[0].reasoning.is_none());
+    }
+
+    #[tokio::test]
+    async fn tool_outcome_round_trips_as_ui_metadata() {
+        use crate::store::{Message, Role, ToolOutcome};
+
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        store
+            .save_message(
+                "session",
+                Message {
+                    role: Role::Tool,
+                    content: "permission denied".into(),
+                    tool_call_id: Some("c1".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: Some(ToolOutcome::Err),
+                },
+            )
+            .await
+            .unwrap();
+
+        let entries = store.load_entries("session").await.unwrap();
+        let crate::store::HistoryEntry::Message(message) = &entries[0] else {
+            panic!("expected ordinary tool message");
+        };
+        assert_eq!(message.tool_status, Some(ToolOutcome::Err));
     }
 
     /// A store written before the `reasoning` column existed must open and read

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+use crate::ui::model::ActivityDetail;
+
 #[derive(Debug, Deserialize, Default)]
 pub struct CliConfig {
     #[serde(default)]
@@ -42,6 +44,8 @@ pub struct UiConfig {
     pub statusline: Option<Vec<String>>,
     #[serde(default)]
     pub statusline_order: Option<Vec<String>>,
+    #[serde(default = "UiConfig::default_activity_detail")]
+    pub activity_detail: String,
 }
 
 impl Default for UiConfig {
@@ -53,6 +57,7 @@ impl Default for UiConfig {
             context_limit: None,
             statusline: None,
             statusline_order: None,
+            activity_detail: ActivityDetail::default().label().to_string(),
         }
     }
 }
@@ -64,6 +69,10 @@ impl UiConfig {
 
     fn default_resize_reflow_max_rows() -> usize {
         10_000
+    }
+
+    fn default_activity_detail() -> String {
+        ActivityDetail::default().label().to_string()
     }
 
     pub(crate) fn resize_reflow_row_limit(&self) -> Option<usize> {
@@ -252,6 +261,26 @@ impl CliConfig {
         theme_table.insert("name".to_string(), toml::Value::String(theme.to_string()));
         theme_table.remove("file");
 
+        let out = toml::to_string(&doc).context("Failed to serialize config")?;
+        fs::write(path, out).with_context(|| format!("Failed to write config file at {path}"))
+    }
+
+    /// Update only the activity presentation preference, preserving the
+    /// shared engine configuration and all unrelated UI keys.
+    pub fn persist_ui_activity_detail(path: &str, detail: ActivityDetail) -> Result<()> {
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file at {path}"))?;
+        let mut doc: toml::Value = toml::from_str(&content)
+            .with_context(|| format!("Failed to parse config file at {path}"))?;
+        let table = doc.as_table_mut().context("config root must be a table")?;
+        let ui = table
+            .entry("ui")
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+        let ui_table = ui.as_table_mut().context("[ui] must be a table")?;
+        ui_table.insert(
+            "activity_detail".to_string(),
+            toml::Value::String(detail.label().to_string()),
+        );
         let out = toml::to_string(&doc).context("Failed to serialize config")?;
         fs::write(path, out).with_context(|| format!("Failed to write config file at {path}"))
     }

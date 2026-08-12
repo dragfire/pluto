@@ -56,6 +56,91 @@ pub(crate) const MAX_TARGET_COLUMNS: u16 = 120;
 /// tools. Anything else is treated as opaque output.
 const DIFF_TOOLS: [&str; 2] = ["write_file", "edit_file"];
 
+/// Presentation class used by the compact activity rail.
+///
+/// The class is deliberately separate from the existing grouped-tool policy:
+/// the rail preserves chronology and can coalesce a mixed run of exploratory
+/// calls, while the normal transcript still groups only one tool at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallClass {
+    Explore {
+        present: &'static str,
+        past: &'static str,
+        noun: &'static str,
+    },
+    Mutate {
+        present: &'static str,
+        past: &'static str,
+    },
+    Shell {
+        present: &'static str,
+        past: &'static str,
+        completed: &'static str,
+    },
+    Opaque {
+        present: &'static str,
+        past: &'static str,
+    },
+}
+
+/// Classify every tool before the rail decides whether it can fold it.
+pub(crate) fn call_class(name: &str) -> CallClass {
+    match name {
+        "read_file" => CallClass::Explore {
+            present: "Reading",
+            past: "Read",
+            noun: "files",
+        },
+        "search_files" => CallClass::Explore {
+            present: "Searching",
+            past: "Searched",
+            noun: "patterns",
+        },
+        "list_directory" => CallClass::Explore {
+            present: "Listing",
+            past: "Listed",
+            noun: "directories",
+        },
+        "edit_file" => CallClass::Mutate {
+            present: "Editing",
+            past: "Edited",
+        },
+        "write_file" => CallClass::Mutate {
+            present: "Writing",
+            past: "Wrote",
+        },
+        "bash" => CallClass::Shell {
+            present: "Running",
+            past: "Ran",
+            completed: "Bash",
+        },
+        _ => CallClass::Opaque {
+            present: "Using",
+            past: "Used",
+        },
+    }
+}
+
+impl CallClass {
+    pub(crate) fn present(self) -> &'static str {
+        match self {
+            Self::Explore { present, .. }
+            | Self::Mutate { present, .. }
+            | Self::Shell { present, .. }
+            | Self::Opaque { present, .. } => present,
+        }
+    }
+
+    pub(crate) fn past(self) -> &'static str {
+        match self {
+            Self::Explore { past, .. }
+            | Self::Mutate { past, .. }
+            | Self::Shell { past, .. }
+            | Self::Opaque { past, .. } => past,
+        }
+    }
+}
+
 /// Whether this tool's headline is a mutation report.
 ///
 /// Such a headline carries the path and the diff stat as one unit
@@ -95,23 +180,17 @@ pub(crate) struct GroupVerb {
 /// `bash` (whose command is the thing worth reading) are simply not listed —
 /// so there is no second list that could drift out of step with [`DIFF_TOOLS`].
 pub(crate) fn group_verb(name: &str) -> Option<GroupVerb> {
-    match name {
-        "read_file" => Some(GroupVerb {
-            present: "Reading",
-            past: "Read",
-            noun: "files",
+    match call_class(name) {
+        CallClass::Explore {
+            present,
+            past,
+            noun,
+        } => Some(GroupVerb {
+            present,
+            past,
+            noun,
         }),
-        "search_files" => Some(GroupVerb {
-            present: "Searching",
-            past: "Searched",
-            noun: "patterns",
-        }),
-        "list_directory" => Some(GroupVerb {
-            present: "Listing",
-            past: "Listed",
-            noun: "directories",
-        }),
-        _ => None,
+        CallClass::Mutate { .. } | CallClass::Shell { .. } | CallClass::Opaque { .. } => None,
     }
 }
 
@@ -127,10 +206,10 @@ pub(crate) fn is_groupable(name: &str) -> bool {
 /// still the target, but the capitalized label makes it read like its peers.
 /// Mutations and unknown tools remain raw `name(args)` headlines.
 pub(crate) fn call_verb(name: &str) -> Option<&'static str> {
-    if name == "bash" {
-        Some("Bash")
-    } else {
-        group_verb(name).map(|verb| verb.past)
+    match call_class(name) {
+        CallClass::Explore { past, .. } => Some(past),
+        CallClass::Shell { completed, .. } => Some(completed),
+        CallClass::Mutate { .. } | CallClass::Opaque { .. } => None,
     }
 }
 
@@ -740,6 +819,120 @@ pub(crate) fn call_label(name: &str, args: &str) -> String {
     format!("{name}({})", call_target(name, args).text())
 }
 
+/// Summarize a shell command for the one-line activity rail.
+///
+/// This is presentation-only. The original argument payload is still stored
+/// on the activity call and is what the expanded view renders.
+pub(crate) fn shell_summary(command: &str) -> String {
+    let mut command = command.trim_start();
+    while let Some(rest) = command.strip_prefix("cd ") {
+        let Some(separator) = find_unquoted(rest, "&&") else {
+            break;
+        };
+        command = rest[separator + 2..].trim_start();
+    }
+
+    if let Some(pipe) = find_unquoted(command, "|") {
+        command = command[..pipe].trim_end();
+    }
+    elide_quoted_arguments(command)
+}
+
+/// Find an unquoted shell token without pretending to parse shell syntax.
+fn find_unquoted(text: &str, token: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, character) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(open) = quote {
+            if character == open {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(character, '\'' | '"') {
+            quote = Some(character);
+        } else if text[index..].starts_with(token) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Replace oversized quoted argument bodies with one visible ellipsis.
+fn elide_quoted_arguments(text: &str) -> String {
+    const QUOTED_ARGUMENT_LIMIT: usize = 30;
+    let mut result = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some((offset, quote)) = text[cursor..]
+            .char_indices()
+            .find(|(_, character)| matches!(character, '\'' | '"'))
+        else {
+            result.push_str(&text[cursor..]);
+            break;
+        };
+        let start = cursor + offset;
+        result.push_str(&text[cursor..start]);
+        let body_start = start + quote.len_utf8();
+        let Some(end_offset) = find_closing_quote(&text[body_start..], quote) else {
+            result.push_str(&text[start..]);
+            break;
+        };
+        let end = body_start + end_offset;
+        let body = &text[body_start..end];
+        if str_width(body) > QUOTED_ARGUMENT_LIMIT as u16 {
+            result.push('…');
+        } else {
+            result.push_str(&text[start..=end]);
+        }
+        cursor = end + quote.len_utf8();
+    }
+    result
+}
+
+fn find_closing_quote(text: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (index, character) in text.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == quote {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// The compact rail's target. Shell commands are summarized, while ordinary
+/// targets keep the same parser as the full transcript.
+pub(crate) fn compact_call_target(name: &str, args: &str) -> CallTarget {
+    if name == "bash" {
+        #[derive(Deserialize)]
+        struct BashArgs {
+            command: Option<String>,
+        }
+        if let Ok(parsed) = serde_json::from_str::<BashArgs>(args)
+            && let Some(command) = parsed.command.as_deref()
+        {
+            return CallTarget {
+                directory: String::new(),
+                name: shell_summary(command),
+                scope: String::new(),
+            };
+        }
+    }
+    call_target(name, args)
+}
+
 /// What identifies a call, split into the parts the transcript inks
 /// differently.
 ///
@@ -770,6 +963,17 @@ impl CallTarget {
     /// The target without its directory, for a group's target list.
     pub(crate) fn short(&self) -> String {
         format!("{}{}", self.name, self.scope)
+    }
+
+    /// The bounded path form used by compact activity rows: two directory
+    /// components plus the basename, with search scopes retained.
+    pub(crate) fn activity_text(&self) -> String {
+        let target = if self.directory.is_empty() {
+            self.name.clone()
+        } else {
+            path_tail(format!("{}{}", self.directory, self.name))
+        };
+        format!("{target}{}", self.scope)
     }
 
     /// The target as a cemented row shows it: the whole thing cut to
@@ -928,6 +1132,28 @@ fn split_path(path: String) -> (String, String) {
     match path.rfind('/') {
         Some(at) if at + 1 < path.len() => (path[..=at].to_owned(), path[at + 1..].to_owned()),
         _ => (String::new(), path),
+    }
+}
+
+/// Keep the basename and the two directory components immediately before it.
+/// Calling split_path repeatedly keeps path handling identical to the full
+/// transcript's target parser.
+fn path_tail(path: String) -> String {
+    let (directory, basename) = split_path(path);
+    if directory.is_empty() {
+        return basename;
+    }
+    let directory = directory.trim_end_matches('/').to_owned();
+    let (parent, last_directory) = split_path(directory);
+    if parent.is_empty() || last_directory.is_empty() {
+        return format!("{last_directory}/{basename}");
+    }
+    let parent = parent.trim_end_matches('/').to_owned();
+    let (_, second_last_directory) = split_path(parent);
+    if second_last_directory.is_empty() {
+        format!("{last_directory}/{basename}")
+    } else {
+        format!("{second_last_directory}/{last_directory}/{basename}")
     }
 }
 
@@ -1263,6 +1489,55 @@ mod tests {
         for name in ["write_file", "edit_file", "unknown_tool"] {
             assert_eq!(call_verb(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn compact_call_classes_cover_known_and_opaque_tools() {
+        assert!(matches!(
+            call_class("read_file"),
+            CallClass::Explore {
+                present: "Reading",
+                past: "Read",
+                noun: "files"
+            }
+        ));
+        assert!(matches!(
+            call_class("edit_file"),
+            CallClass::Mutate {
+                present: "Editing",
+                past: "Edited"
+            }
+        ));
+        assert!(matches!(
+            call_class("bash"),
+            CallClass::Shell {
+                present: "Running",
+                past: "Ran",
+                completed: "Bash"
+            }
+        ));
+        assert!(matches!(
+            call_class("mcp__github__search"),
+            CallClass::Opaque {
+                present: "Using",
+                past: "Used"
+            }
+        ));
+    }
+
+    #[test]
+    fn shell_summaries_drop_worktree_preambles_pipelines_and_long_quotes() {
+        let command = r#"cd /one && cd '/two' && git commit -m "fix(ui): render a uniformly consistent activity rail" | grep result | head -20"#;
+        assert_eq!(shell_summary(command), "git commit -m …");
+    }
+
+    #[test]
+    fn compact_targets_keep_two_directory_components() {
+        let target = compact_call_target(
+            "read_file",
+            r#"{"absolute_path":"pluto-cli/src/ui/components/status.rs"}"#,
+        );
+        assert_eq!(target.activity_text(), "ui/components/status.rs");
     }
 
     /// A group's targets drop the directory every member shares: the row is

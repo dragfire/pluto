@@ -117,6 +117,7 @@ impl CorpusMessage {
                 })
                 .collect(),
             reasoning: self.reasoning_len.map(|len| "r".repeat(len)),
+            tool_status: None,
         }
     }
 }

@@ -186,6 +186,7 @@ mod regression_seeds {
     use crate::ui::model::Screen;
     use crate::ui::test_utils::norm;
     use crate::ui::view;
+    use pluto_engine::agent::{AgentEvent, ToolStatus};
     use pluto_tui::backend::CrosstermBackend;
     use pluto_tui::driver::FrameDriver;
     use pluto_tui::frame::FrameCompiler;
@@ -959,5 +960,164 @@ mod regression_seeds {
             "splittable content never cemented: {scrollback:?}"
         );
         assert_no_duplicate_scrollback(&scrollback);
+    }
+
+    fn compact_frame_lines(screen: &Screen, width: u16) -> Vec<String> {
+        view::layout(screen, width, 24, &Theme::dark())
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect()
+    }
+
+    #[test]
+    fn compact_long_shell_command_stays_one_rail_row() {
+        let mut screen = Screen::new();
+        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.on_reasoning_chunk("Committing the fix. ".into());
+        let command = "cd /Users/devajitasem/dev/worktrees/pluto-feat-ux_tool_call_reasoning_activity && git commit -m \"fix(ui): render a uniformly consistent activity rail\" | grep result | head";
+        screen.on_event(AgentEvent::ToolStarted {
+            id: "shell".into(),
+            name: "bash".into(),
+            args: serde_json::json!({ "command": command }).to_string(),
+        });
+        screen.on_event(AgentEvent::ToolResult {
+            id: "shell".into(),
+            name: "bash".into(),
+            output: "committed".into(),
+            status: ToolStatus::Ok,
+        });
+
+        let lines = compact_frame_lines(&screen, 80);
+        assert!(
+            lines
+                .iter()
+                .all(|line| pluto_tui::geometry::str_width(line) <= 80)
+        );
+        assert!(!lines.iter().any(|line| line.contains("/Users/devajitasem")));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("│ ✓") || line.starts_with("│ ⠋"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn compact_failed_exploration_breaks_the_fold_run() {
+        let mut screen = Screen::new();
+        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        for (index, status) in [ToolStatus::Ok, ToolStatus::Err, ToolStatus::Ok]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("read-{index}");
+            screen.on_event(AgentEvent::ToolStarted {
+                id: id.clone(),
+                name: "read_file".into(),
+                args: format!(r#"{{"absolute_path":"src/file_{index}.rs"}}"#),
+            });
+            screen.on_event(AgentEvent::ToolResult {
+                id,
+                name: "read_file".into(),
+                output: "result".into(),
+                status,
+            });
+        }
+
+        let lines = compact_frame_lines(&screen, 100);
+        let rail_rows = lines
+            .iter()
+            .filter(|line| line.starts_with("│ "))
+            .collect::<Vec<_>>();
+        assert!(rail_rows.iter().any(|line| line.contains("✗ Read")));
+        assert!(
+            rail_rows
+                .iter()
+                .filter(|line| line.contains("Read"))
+                .count()
+                >= 3
+        );
+    }
+
+    #[test]
+    fn compact_mutation_breaks_exploration_without_coalescing_across_it() {
+        let mut screen = Screen::new();
+        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        let calls = [
+            ("read-1", "read_file", r#"{"absolute_path":"src/one.rs"}"#),
+            (
+                "edit",
+                "edit_file",
+                r#"{"absolute_path":"pluto-cli/src/ui/components/status.rs"}"#,
+            ),
+            ("read-2", "read_file", r#"{"absolute_path":"src/two.rs"}"#),
+        ];
+        for (id, name, args) in calls {
+            screen.on_event(AgentEvent::ToolStarted {
+                id: id.into(),
+                name: name.into(),
+                args: args.into(),
+            });
+            screen.on_event(AgentEvent::ToolResult {
+                id: id.into(),
+                name: name.into(),
+                output: if name == "edit_file" {
+                    serde_json::json!({
+                        "operation": "edit",
+                        "path": "pluto-cli/src/ui/components/status.rs",
+                        "lines_added": 1,
+                        "lines_removed": 1,
+                        "diff": "@@ -1 +1 @@\n-old\n+new"
+                    })
+                    .to_string()
+                } else {
+                    "result".into()
+                },
+                status: ToolStatus::Ok,
+            });
+        }
+
+        let lines = compact_frame_lines(&screen, 120);
+        assert!(lines.iter().any(|line| line.contains("Edited")));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("│ ✓") || line.starts_with("│ ✗"))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn compact_heading_does_not_churn_across_a_reasoning_burst() {
+        let mut screen = Screen::new();
+        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.on_reasoning_chunk("Inspecting the workspace. ".into());
+        let first = compact_frame_lines(&screen, 120)
+            .into_iter()
+            .find(|line| line.starts_with("∴"))
+            .expect("reasoning heading");
+
+        screen.on_reasoning_chunk("Now I will verify the change. ".into());
+        screen.on_event(AgentEvent::ToolStarted {
+            id: "read".into(),
+            name: "read_file".into(),
+            args: r#"{"absolute_path":"src/status.rs"}"#.into(),
+        });
+        screen.on_event(AgentEvent::ToolResult {
+            id: "read".into(),
+            name: "read_file".into(),
+            output: "result".into(),
+            status: ToolStatus::Ok,
+        });
+        let later = compact_frame_lines(&screen, 120)
+            .into_iter()
+            .find(|line| line.starts_with("╭─"))
+            .expect("activity heading");
+        assert!(first.contains("Inspecting the workspace."));
+        assert!(later.contains("Inspecting the workspace."));
+        assert!(!later.contains("Now I will verify"));
     }
 }

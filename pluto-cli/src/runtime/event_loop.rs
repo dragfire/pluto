@@ -20,7 +20,7 @@ use crate::ui::command::builtin_registry;
 use crate::ui::contract::{
     Key, PromptDispatch, Reducer, TICK_INTERVAL, UiCommand, UiEffect, UiEvent, PlutoEvent,
 };
-use crate::ui::model::UiLayout;
+use crate::ui::model::{ActivityDetail, UiLayout};
 use crate::ui::state::UiState;
 use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::RenderIntent;
@@ -106,10 +106,11 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     let mut state = UiState::new(Arc::new(
         builtin_registry(&catalog, &models, &agents).map_err(|error| anyhow::anyhow!(error))?,
     ));
-    state.apply_config_with_statusline(
+    state.apply_config_with_activity_detail(
         UiLayout::from_label(&cli_config.ui.layout),
         cli_config.ui.statusline.as_deref(),
         cli_config.ui.statusline_order.as_deref(),
+        Some(ActivityDetail::from_label(&cli_config.ui.activity_detail).unwrap_or_default()),
     );
     state.set_agent(agent);
     state.set_agent_catalog(agents);

@@ -202,4 +202,7 @@ fn persist_ui_config(screen: &Screen, selection: &ThemeSelection, cli_state: &Cl
     ) {
         tracing::warn!(%error, "failed to persist UI config");
     }
+    if let Err(error) = CliConfig::persist_ui_activity_detail(config_path, screen.activity_detail) {
+        tracing::warn!(%error, "failed to persist activity detail");
+    }
 }

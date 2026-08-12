@@ -10,7 +10,7 @@ use crate::store::{HistoryStore as _, SqliteStore};
 use std::path::Path;
 
 pub use crate::store::{
-    HistoryEntry, HistoryError, InterruptionCause, Message, Role, SessionSummary,
+    HistoryEntry, HistoryError, InterruptionCause, Message, Role, SessionSummary, ToolOutcome,
 };
 
 pub type Result<T> = std::result::Result<T, HistoryError>;
@@ -172,6 +172,7 @@ mod tests {
                     tool_call_id: None,
                     tool_calls: Vec::new(),
                     reasoning: None,
+                    tool_status: None,
                 },
             )
             .await

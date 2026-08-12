@@ -464,6 +464,113 @@ pub fn profile_auto_approve_status_workload(
     })
 }
 
+#[derive(Debug, Default)]
+pub struct CompactActivityWorkloadMetrics {
+    pub frames: usize,
+    pub payload_bytes: usize,
+    pub line_breaks: usize,
+    pub max_frame_rows: usize,
+}
+
+/// Profile the compact activity path while a mixed tool sequence is running.
+///
+/// The workload deliberately uses the ordinary event reducer and renderer
+/// entry points. Its row cap is the behavior being protected: adding more
+/// calls changes the receipt text, not the size of the volatile live block.
+pub fn profile_compact_activity_workload(
+    registry: &CommandRegistry,
+    calls: usize,
+) -> Result<CompactActivityWorkloadMetrics> {
+    profile_compact_activity_workload_with_mode(registry, calls, false)
+}
+
+/// Profile the compact activity path while a long successful read burst runs.
+/// The reducer still receives one production event per call; only the rail
+/// presentation coalesces the resulting chronology.
+pub fn profile_compact_read_burst_workload(
+    registry: &CommandRegistry,
+    calls: usize,
+) -> Result<CompactActivityWorkloadMetrics> {
+    profile_compact_activity_workload_with_mode(registry, calls, true)
+}
+
+fn profile_compact_activity_workload_with_mode(
+    registry: &CommandRegistry,
+    calls: usize,
+    read_burst: bool,
+) -> Result<CompactActivityWorkloadMetrics> {
+    let size = Size::new(100, 30);
+    let content_width =
+        inline_content_width(size.width).context("compact activity profile width is too narrow")?;
+    let mut screen = Screen::new();
+    screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+    screen.submit_input();
+
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = NewDriver::new(CountingBackend::new(size.width, size.height));
+    let mut previous = RenderFrame::default();
+    let mut metrics = CompactActivityWorkloadMetrics::default();
+
+    let mut render = |screen: &mut Screen,
+                      previous: &mut RenderFrame,
+                      metrics: &mut CompactActivityWorkloadMetrics|
+     -> Result<()> {
+        let layout = view::layout_with_registry(
+            screen,
+            content_width,
+            size.height,
+            compiler.theme(),
+            registry,
+        );
+        let frame = compiler.compile_layout(layout, size);
+        metrics.max_frame_rows = metrics.max_frame_rows.max(frame.lines.len());
+        driver
+            .render(&frame, previous)
+            .context("production compact activity render failed")?;
+        *previous = frame;
+        metrics.frames += 1;
+        Ok(())
+    };
+
+    screen.on_event(AgentEvent::ReasoningChunk(
+        "Checking independent inputs before reporting the result.".into(),
+    ));
+    render(&mut screen, &mut previous, &mut metrics)?;
+    for index in 0..calls {
+        let name = if read_burst {
+            "read_file"
+        } else {
+            match index % 4 {
+                0 => "read_file",
+                1 => "search_files",
+                2 => "bash",
+                _ => "list_directory",
+            }
+        };
+        let id = format!("profile-compact-{index}");
+        screen.on_event(AgentEvent::ToolStarted {
+            id: id.clone(),
+            name: name.into(),
+            args: format!(r#"{{"absolute_path":"pluto-cli/src/profile_{index}.rs"}}"#),
+        });
+        render(&mut screen, &mut previous, &mut metrics)?;
+        screen.on_event(AgentEvent::ToolResult {
+            id,
+            name: name.into(),
+            output: format!("profile result {index}"),
+            status: pluto_engine::agent::ToolStatus::Ok,
+        });
+        render(&mut screen, &mut previous, &mut metrics)?;
+    }
+    screen.on_event(AgentEvent::TurnComplete);
+    render(&mut screen, &mut previous, &mut metrics)?;
+
+    let work = driver.backend_mut().take_work();
+    metrics.payload_bytes = work.payload_bytes;
+    metrics.line_breaks = work.line_breaks;
+    Ok(metrics)
+}
+
 /// Profile the production resize-reflow workload and print a one-line summary.
 /// Intended for `pluto --profile-resize`.
 pub fn run_resize_profiler() -> Result<()> {
@@ -505,6 +612,7 @@ pub fn run_resize_profiler() -> Result<()> {
 mod tests {
     use super::{
         profile_approval_workload, profile_auto_approve_status_workload,
+        profile_compact_activity_workload, profile_compact_read_burst_workload,
         profile_large_cement_append_workload, profile_production_resize_workload,
         profile_theme_switch_workload,
     };
@@ -566,6 +674,24 @@ mod tests {
     fn auto_approve_profile_records_status_repaints() {
         let metrics = profile_auto_approve_status_workload(&test_registry(), 4).unwrap();
         assert_eq!(metrics.frames, 5);
+        assert!(metrics.payload_bytes > 0);
+        assert!(metrics.line_breaks > 0);
+    }
+
+    #[test]
+    fn compact_activity_profile_keeps_live_frame_bounded() {
+        let metrics = profile_compact_activity_workload(&test_registry(), 18).unwrap();
+        assert_eq!(metrics.frames, 38);
+        assert!(metrics.max_frame_rows > 0);
+        assert!(metrics.payload_bytes > 0);
+        assert!(metrics.line_breaks > 0);
+    }
+
+    #[test]
+    fn compact_read_burst_profile_keeps_the_live_path_bounded() {
+        let metrics = profile_compact_read_burst_workload(&test_registry(), 64).unwrap();
+        assert_eq!(metrics.frames, 130);
+        assert!(metrics.max_frame_rows > 0);
         assert!(metrics.payload_bytes > 0);
         assert!(metrics.line_breaks > 0);
     }

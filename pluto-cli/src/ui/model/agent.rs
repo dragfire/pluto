@@ -7,10 +7,11 @@ use std::collections::{HashMap, HashSet};
 
 use pluto_engine::agent::{AgentEvent, ToolBatchCall, ToolStatus};
 
-use crate::ui::toolview::{GROUP_MIN, is_groupable};
+use crate::ui::toolview::{GROUP_MIN, is_groupable, is_mutation};
 
 use super::{
-    BusyState, LiveContent, LiveToolRow, Rail, RunningTool, Screen, SettledTool, ToolGroupMember,
+    ActivityCall, ActivityDetail, ActivityState, BusyState, LiveContent, LiveToolRow, Rail,
+    RunningTool, Screen, SettledTool, ToolGroupMember,
 };
 
 impl Screen {
@@ -104,8 +105,12 @@ impl Screen {
             AgentEvent::TextChunk(chunk) => self.on_text_chunk(chunk),
             AgentEvent::ReasoningChunk(chunk) => self.on_reasoning_chunk(chunk),
             AgentEvent::ApprovalRequested { request_id, calls } => {
-                self.cement_live();
-                self.live = LiveContent::Empty;
+                if self.activity_detail == ActivityDetail::Verbose {
+                    self.cement_live();
+                    self.live = LiveContent::Empty;
+                } else if !matches!(self.live, LiveContent::Activity(_)) {
+                    self.live = LiveContent::Activity(ActivityState::new());
+                }
                 self.approval = Some(super::ApprovalState::new(request_id, calls));
             }
             AgentEvent::ToolBatch { calls } => self.on_tool_batch(&calls),
@@ -145,6 +150,17 @@ impl Screen {
     }
 
     pub fn on_text_chunk(&mut self, chunk: String) {
+        if self.activity_detail == ActivityDetail::Compact && !chunk.trim().is_empty() {
+            match &mut self.live {
+                LiveContent::Markdown(text) => text.push_str(&chunk),
+                _ => {
+                    self.cement_live();
+                    self.live = LiveContent::Markdown(chunk);
+                }
+            }
+            self.mark_busy();
+            return;
+        }
         match &mut self.live {
             LiveContent::Markdown(text) => text.push_str(&chunk),
             _ if chunk.trim().is_empty() => {}
@@ -157,6 +173,19 @@ impl Screen {
     }
 
     pub fn on_reasoning_chunk(&mut self, chunk: String) {
+        if self.activity_detail == ActivityDetail::Compact {
+            match &mut self.live {
+                LiveContent::Activity(activity) => activity.push_reasoning(&chunk),
+                _ => {
+                    self.cement_live();
+                    let mut activity = ActivityState::new();
+                    activity.push_reasoning(&chunk);
+                    self.live = LiveContent::Activity(activity);
+                }
+            }
+            self.mark_busy();
+            return;
+        }
         match &mut self.live {
             LiveContent::Reasoning(reasoning) => reasoning.push_str(&chunk),
             _ => {
@@ -176,8 +205,24 @@ impl Screen {
     }
 
     pub fn on_tool_started(&mut self, id: String, name: String, args: String) {
-        self.cement_live();
-        self.live = LiveContent::Empty;
+        if self.activity_detail == ActivityDetail::Compact {
+            if !matches!(self.live, LiveContent::Activity(_)) {
+                self.cement_live();
+                self.live = LiveContent::Activity(ActivityState::new());
+            }
+            if let LiveContent::Activity(activity) = &mut self.live {
+                activity.calls.push(ActivityCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    args: args.clone(),
+                    output: String::new(),
+                    status: None,
+                });
+            }
+        } else {
+            self.cement_live();
+            self.live = LiveContent::Empty;
+        }
         let seq = self.next_tool_seq;
         self.next_tool_seq += 1;
         self.running.push(RunningTool {
@@ -198,6 +243,52 @@ impl Screen {
             .iter()
             .position(|tool| tool.id == id)
             .map(|index| self.running.remove(index));
+        if self.activity_detail == ActivityDetail::Compact {
+            let (resolved_name, args) = dispatched
+                .as_ref()
+                .map(|tool| (tool.name.clone(), tool.args.clone()))
+                .unwrap_or((name.clone(), String::new()));
+            if !matches!(self.live, LiveContent::Activity(_)) {
+                self.live = LiveContent::Activity(ActivityState::new());
+            }
+            if let LiveContent::Activity(activity) = &mut self.live {
+                if let Some(call) = activity.calls.iter_mut().find(|call| call.id == id) {
+                    call.output = output.clone();
+                    call.status = Some(status);
+                } else {
+                    activity.calls.push(ActivityCall {
+                        id: id.to_string(),
+                        name: resolved_name.clone(),
+                        args: args.clone(),
+                        output: output.clone(),
+                        status: Some(status),
+                    });
+                }
+            }
+            // File edits remain individually visible because their diffstat is
+            // actionable. The call also stays in the receipt totals.
+            if status == ToolStatus::Ok && is_mutation(&resolved_name) {
+                self.cement(LiveContent::ActivityEdit {
+                    name: resolved_name,
+                    args,
+                    output,
+                });
+            } else if matches!(status, ToolStatus::Err | ToolStatus::Cancelled) {
+                self.cement(LiveContent::ActivityFailure {
+                    name: resolved_name,
+                    args,
+                    output,
+                    status,
+                });
+            }
+            if cancelling {
+                // Keep the compact chronology alive until cancellation is
+                // confirmed; the final receipt gets the cancellation marker.
+                self.mark_busy();
+            }
+            self.mark_busy();
+            return;
+        }
         if self
             .batch
             .as_ref()
@@ -253,6 +344,11 @@ impl Screen {
     /// Cement a held batch in dispatch order, grouping successful compatible
     /// calls and adding a rail only when multiple blocks remain.
     fn flush_batch(&mut self) {
+        if self.activity_detail == ActivityDetail::Compact {
+            self.batch = None;
+            self.settled.clear();
+            return;
+        }
         self.batch = None;
         if self.settled.is_empty() {
             return;
@@ -320,6 +416,9 @@ impl Screen {
     }
 
     fn settle_live(&mut self) {
+        if self.activity_detail == ActivityDetail::Compact {
+            return;
+        }
         self.live = if self.running.is_empty() && self.settled.is_empty() {
             LiveContent::Spinner {
                 label: "Thinking".to_string(),

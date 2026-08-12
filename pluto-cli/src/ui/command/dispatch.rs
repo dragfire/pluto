@@ -3,12 +3,12 @@
 use std::fmt;
 
 use super::{
-    AGENT_SELECT_COMMAND, CLEAR_COMMAND, CommandId, CommandInvocation, CommandOrigin,
-    CommandRegistry, CompletionItem, EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_SELECT_COMMAND,
-    ParsedArgument, QUIT_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
+    ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, CLEAR_COMMAND, CommandId, CommandInvocation,
+    CommandOrigin, CommandRegistry, CompletionItem, EXPAND_COMMAND, LAYOUT_COMMAND,
+    MODEL_SELECT_COMMAND, ParsedArgument, QUIT_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
 use crate::ui::contract::UiEffect;
-use crate::ui::model::{Screen, UiLayout};
+use crate::ui::model::{ActivityDetail, Screen, UiLayout};
 
 /// Submit the composer contents, resolving an active palette selection before
 /// parsing raw slash-command input.
@@ -85,6 +85,7 @@ enum BuiltInCommand {
     Agent,
     Clear,
     Yolo,
+    Activity,
 }
 
 enum DispatchPlan {
@@ -96,6 +97,7 @@ enum DispatchPlan {
     Agent(String),
     Clear,
     Yolo,
+    Activity(ActivityDetail),
 }
 
 impl fmt::Display for DispatchError {
@@ -128,6 +130,7 @@ pub(crate) fn dispatch(
         AGENT_SELECT_COMMAND => BuiltInCommand::Agent,
         CLEAR_COMMAND => BuiltInCommand::Clear,
         YOLO_COMMAND => BuiltInCommand::Yolo,
+        ACTIVITY_COMMAND => BuiltInCommand::Activity,
         _ => return Err(DispatchError::UnknownCommand(invocation.command().clone())),
     };
     let plan = match kind {
@@ -203,6 +206,17 @@ pub(crate) fn dispatch(
             }
             DispatchPlan::Yolo
         }
+        BuiltInCommand::Activity => {
+            let [ParsedArgument::Enum(value)] = invocation.arguments() else {
+                return Err(DispatchError::InvalidInvocation(
+                    "activity requires one value".into(),
+                ));
+            };
+            let Some(detail) = ActivityDetail::from_label(value) else {
+                return Err(DispatchError::InvalidInvocation(value.to_string()));
+            };
+            DispatchPlan::Activity(detail)
+        }
     };
 
     let effects = match plan {
@@ -260,6 +274,14 @@ pub(crate) fn dispatch(
             screen.clear_input_and_dismiss();
             let enabled = screen.toggle_auto_approve();
             vec![UiEffect::SetAutoApprove(enabled)]
+        }
+        DispatchPlan::Activity(detail) => {
+            screen.clear_input_and_dismiss();
+            screen
+                .set_activity_detail(detail)
+                .then_some(UiEffect::PersistPreferences)
+                .into_iter()
+                .collect()
         }
     };
     Ok(effects)

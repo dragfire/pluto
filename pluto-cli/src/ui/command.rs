@@ -24,6 +24,7 @@ pub const MODEL_SELECT_COMMAND: &str = "pluto.model.select";
 pub const AGENT_SELECT_COMMAND: &str = "pluto.agent.select";
 pub const STATUSLINE_COMMAND: &str = "pluto.ui.statusline";
 pub const YOLO_COMMAND: &str = "pluto.ui.yolo";
+pub const ACTIVITY_COMMAND: &str = "pluto.ui.activity";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PluginId(Arc<str>);
@@ -730,6 +731,15 @@ pub fn builtin_registry(
             ArgumentSchema::None,
         )?)
         .command(command(
+            ACTIVITY_COMMAND,
+            ["activity"],
+            "choose activity detail",
+            ArgumentSchema::Enum(enum_values(&[
+                ("compact", "progressive activity receipts"),
+                ("verbose", "full reasoning and tool calls"),
+            ])?),
+        )?)
+        .command(command(
             EXPAND_COMMAND,
             ["expand"],
             "expand tool output",
@@ -1039,7 +1049,7 @@ mod tests {
     #[test]
     fn builtins_are_catalog_backed_and_deterministic() {
         let registry = test_registry();
-        assert_eq!(registry.commands().len(), 8);
+        assert_eq!(registry.commands().len(), 9);
         assert_eq!(registry.commands()[0].path().display(), "/theme");
         let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
         let ArgumentSchema::Enum(values) = theme.schema() else {

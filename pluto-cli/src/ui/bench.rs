@@ -7,7 +7,7 @@ use pluto_engine::config::ModelDescriptor;
 use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
-use crate::ui::model::{Screen, UiLayout};
+use crate::ui::model::{ActivityDetail, Screen, UiLayout};
 use crate::ui::view;
 use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
@@ -72,6 +72,12 @@ pub enum Workload {
     /// grouping path: mid-batch the live region shows the collapsed
     /// `⠹ Reading N files…` row, and settling cements a single `ToolGroup`.
     ToolBatch,
+    /// A long mixed compact segment: bounded live receipt updates followed by
+    /// cementing and expansion of the deterministic activity transcript.
+    CompactActivity,
+    /// A long successful exploration burst. The fold pass should do more work
+    /// to derive one count while the rendered rail remains one row.
+    CompactReadBurst,
     /// A `write_file` result: the mutation-report path, where the body is a
     /// multi-hunk unified diff walked for its line numbers and rendered over a
     /// gutter (`toolview::ToolView::rows`) rather than as opaque output.
@@ -258,6 +264,54 @@ impl RenderCase {
                 }
                 for index in [3, 0] {
                     screen.on_event(batch_read_result(index));
+                }
+            }
+            Workload::CompactActivity => {
+                screen.activity_detail = ActivityDetail::Compact;
+                screen.on_event(AgentEvent::ReasoningChunk(
+                    "Planning the next set of independent checks. ".into(),
+                ));
+                for index in 0..18 {
+                    let name = match index % 4 {
+                        0 => "read_file",
+                        1 => "search_files",
+                        2 => "bash",
+                        _ => "list_directory",
+                    };
+                    let id = format!("compact-{index}");
+                    screen.on_event(AgentEvent::ToolStarted {
+                        id: id.clone(),
+                        name: name.into(),
+                        args: format!("{{\"path\":\"src/module_{index}.rs\"}}"),
+                    });
+                    screen.on_event(AgentEvent::ToolResult {
+                        id,
+                        name: name.into(),
+                        output: format!("result for compact call {index}"),
+                        status: ToolStatus::Ok,
+                    });
+                }
+            }
+            Workload::CompactReadBurst => {
+                screen.activity_detail = ActivityDetail::Compact;
+                screen.on_event(AgentEvent::ReasoningChunk(
+                    "Inspecting the workspace before reporting the result. ".into(),
+                ));
+                for index in 0..64 {
+                    let id = format!("compact-read-{index}");
+                    screen.on_event(AgentEvent::ToolStarted {
+                        id: id.clone(),
+                        name: "read_file".into(),
+                        args: format!(
+                            r#"{{"absolute_path":"pluto-cli/src/ui/components/file_{index}.rs"}}"#
+                        ),
+                    });
+                    screen.on_event(AgentEvent::ToolResult {
+                        id,
+                        name: "read_file".into(),
+                        output: format!("read result {index}"),
+                        status: ToolStatus::Ok,
+                    });
                 }
             }
             Workload::ThemeSwitch => {
@@ -909,6 +963,30 @@ mod tests {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::Approval,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn compact_activity_workload_exercises_bounded_live_receipts() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::CompactActivity,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn compact_read_burst_workload_exercises_the_fold_pass() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::CompactReadBurst,
             UiLayout::Transcript,
             Size::new(120, 40),
             Arc::clone(&registry),

@@ -28,6 +28,7 @@ impl ContextAssembler<'_> {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 reasoning: None,
+                tool_status: None,
             },
         );
         PreparedContext {

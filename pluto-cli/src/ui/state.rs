@@ -19,7 +19,7 @@ use crate::ui::components::input::InputBehavior;
 use crate::ui::components::palette::PaletteBehavior;
 use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent, PlutoEvent};
 use crate::ui::header_tips::HeaderTips;
-use crate::ui::model::{ApprovalAction, Screen, StatusLineConfig, UiLayout};
+use crate::ui::model::{ActivityDetail, ApprovalAction, Screen, StatusLineConfig, UiLayout};
 use crate::ui::view;
 use pluto_tui::frame::EmissionState;
 use pluto_tui::geometry::inline_content_width;
@@ -78,11 +78,24 @@ impl UiState {
         statusline: Option<&[String]>,
         statusline_order: Option<&[String]>,
     ) {
+        self.apply_config_with_activity_detail(layout, statusline, statusline_order, None);
+    }
+
+    pub fn apply_config_with_activity_detail(
+        &mut self,
+        layout: Option<UiLayout>,
+        statusline: Option<&[String]>,
+        statusline_order: Option<&[String]>,
+        activity_detail: Option<ActivityDetail>,
+    ) {
         if let Some(layout) = layout {
             self.model.layout = layout;
         }
         self.model.statusline =
             StatusLineConfig::from_labels_with_order(statusline, statusline_order);
+        if let Some(detail) = activity_detail {
+            self.model.activity_detail = detail;
+        }
     }
 
     /// Apply the resolved context-window size to the meter. Bootstrap-time,

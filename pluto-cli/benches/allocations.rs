@@ -22,6 +22,8 @@ fn main() {
         (Workload::Resize, "resize"),
         (Workload::LargeCementAppend, "large-cement-append"),
         (Workload::ToolBatch, "tool-batch"),
+        (Workload::CompactActivity, "compact-activity"),
+        (Workload::CompactReadBurst, "compact-read-burst"),
         (Workload::FileMutation, "file-mutation"),
         (Workload::DirectoryListing, "directory-listing"),
         (Workload::ThemeSwitch, "theme-switch"),

@@ -14,14 +14,16 @@ use std::time::Duration;
 
 use support::{IsolatedHome, LaunchSpec, TmuxSession, require_tmux};
 
-/// Lines of the first turn, each of which must appear exactly once. Losing one
-/// means a rebuild dropped history; seeing one twice means a rebuild appended
-/// instead of replacing.
+/// Lines of the first turn, each of which must appear exactly once. Compact
+/// activity keeps provider reasoning private, so the durable receipt replaces
+/// the reasoning headline that older versions exposed. Losing one means a
+/// rebuild dropped history; seeing one twice means a rebuild appended instead
+/// of replacing.
 const TURN_ONE: [&str; 4] = [
     "Inspect the repository and summarize the architecture",
-    "I will inspect the workspace structure first.",
     "The workspace contains a CLI and an",
     "The UI is driven by a value-based screen model",
+    "✓ Ran $ ls pluto-cli",
 ];
 
 /// Whether every box border in `capture` is closed on the line that opens it.
@@ -244,10 +246,10 @@ fn model_switch_closes_the_palette_without_a_blank_band() {
     let fixture = package.join("fixtures/resize-reflow.jsonl");
     let server = start_playback(workspace, binary, &fixture);
     let started = server.capture_until(Duration::from_secs(15), |capture| {
-        capture.contains(TURN_ONE[3])
+        capture.contains(TURN_ONE[2])
     });
     assert!(
-        started.contains(TURN_ONE[3]),
+        started.contains(TURN_ONE[2]),
         "pluto did not start:\n{started}"
     );
 

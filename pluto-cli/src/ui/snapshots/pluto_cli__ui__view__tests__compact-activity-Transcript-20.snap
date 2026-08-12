@@ -1,0 +1,16 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+╭─ Fixing …· 5 tools
+│ ✓ Explor…i/**/*.rs
+│ ✓ Ran $ …pluto-cli
+│ ✓ Read s…/model.rs
+╰─
+
+╭──────────────────╮
+│ ›                │
+╰──────────────────╯
+[build]  transcript
+ ctx 0/200k  in 0
+out 0

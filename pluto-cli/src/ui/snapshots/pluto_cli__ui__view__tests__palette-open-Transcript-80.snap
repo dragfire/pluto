@@ -8,6 +8,7 @@ expression: "text.join(\"\\n\")"
   layout      choose a layout
   statusline  show or hide status-line segments
   yolo        auto-approve host tool execution
+  activity    choose activity detail
   expand      expand tool output
   quit        exit pluto
   clear       clear the transcript

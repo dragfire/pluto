@@ -11,7 +11,7 @@ use crate::ui::toolview::is_truncated;
 use crate::ui::command::test_registry;
 use pluto_engine::agent::{ApprovalCall, ApprovalDecision, ToolStatus};
 use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
-use pluto_engine::history::{HistoryEntry, Message as StoredMessage, Role};
+use pluto_engine::history::{HistoryEntry, Message as StoredMessage, Role, ToolOutcome};
 
 use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, UiEffect};
@@ -28,6 +28,28 @@ pub enum LiveContent {
     },
     Markdown(String),
     Reasoning(ReasoningState),
+    /// Volatile compact activity. The complete call chronology remains in the
+    /// value so a receipt can be expanded without consulting the engine.
+    Activity(ActivityState),
+    /// A settled compact activity receipt. It is append-only like every other
+    /// cemented transcript item; expansion adds a new companion item.
+    ActivityReceipt(ActivityState),
+    ActivityExpanded(ActivityState),
+    /// A successful file mutation promoted out of a compact receipt so its
+    /// path and diffstat remain individually visible.
+    ActivityEdit {
+        name: String,
+        args: String,
+        output: String,
+    },
+    /// Failed/cancelled calls stay visible in compact mode with their exact
+    /// status and output; unlike a receipt this is intentionally not muted.
+    ActivityFailure {
+        name: String,
+        args: String,
+        output: String,
+        status: ToolStatus,
+    },
     ToolComplete {
         name: String,
         args: String,
@@ -95,6 +117,71 @@ pub enum LiveContent {
     },
     /// A compact, append-only notification for a session preference change.
     SessionUpdate(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityCall {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) args: String,
+    pub(crate) output: String,
+    pub(crate) status: Option<ToolStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityState {
+    pub(crate) reasoning: ReasoningState,
+    pub(crate) calls: Vec<ActivityCall>,
+    /// The first complete reasoning sentence is stable for the whole segment.
+    /// The reasoning state remains mutable because verbose expansion shows its
+    /// latest sentence, but the compact rail must not churn while tools run.
+    pub(crate) heading: Option<String>,
+}
+
+impl ActivityState {
+    fn new() -> Self {
+        Self {
+            reasoning: ReasoningState::new(String::new()),
+            calls: Vec::new(),
+            heading: None,
+        }
+    }
+
+    pub(crate) fn push_reasoning(&mut self, chunk: &str) {
+        self.reasoning.push_str(chunk);
+        if self.heading.is_none() {
+            self.heading = first_complete_headline(self.reasoning.text());
+        }
+    }
+
+    fn has_content(&self) -> bool {
+        !self.reasoning.text().trim().is_empty() || !self.calls.is_empty()
+    }
+}
+
+/// Compact activity is independent from the transcript/zen chrome grammar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ActivityDetail {
+    #[default]
+    Compact,
+    Verbose,
+}
+
+impl ActivityDetail {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Verbose => "verbose",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "compact" => Some(Self::Compact),
+            "verbose" => Some(Self::Verbose),
+            _ => None,
+        }
+    }
 }
 
 /// One call folded into a [`LiveContent::ToolGroup`]. No `status`: only
@@ -194,6 +281,33 @@ fn normalize_headline(source: &str) -> String {
     headline.to_string()
 }
 
+/// Find the first sentence boundary in the accumulated reasoning. The verbose
+/// reasoning state intentionally keeps its latest headline, so the compact
+/// segment needs this small forward-only view to avoid losing the first
+/// sentence when one provider chunk contains several.
+fn first_complete_headline(text: &str) -> Option<String> {
+    let mut candidate_start = 0;
+    for (index, character) in text.char_indices() {
+        if character == '\n' {
+            let candidate = normalize_headline(&text[candidate_start..index]);
+            if !candidate.is_empty() {
+                return Some(candidate);
+            }
+            candidate_start = index + character.len_utf8();
+        } else if character.is_whitespace() {
+            let candidate = text[candidate_start..index].trim_end();
+            if matches!(candidate.chars().next_back(), Some('.' | '!' | '?')) {
+                candidate_start = index + character.len_utf8();
+                let normalized = normalize_headline(candidate);
+                if !normalized.is_empty() {
+                    return Some(normalized);
+                }
+            }
+        }
+    }
+    None
+}
+
 impl LiveContent {
     /// Whether this block shows less than it holds, and so carries a `#n`
     /// ordinal and an expand hint. The single definition used by `/expand`
@@ -213,6 +327,7 @@ impl LiveContent {
                 name, args, output, ..
             } => is_truncated(name, args, output),
             LiveContent::ToolGroup { .. } => true,
+            LiveContent::ActivityReceipt(_) => true,
             _ => false,
         }
     }
@@ -250,6 +365,9 @@ fn expansion_of(content: &LiveContent) -> Option<LiveContent> {
         }),
         LiveContent::Reasoning(reasoning) => {
             Some(LiveContent::ReasoningExpanded(reasoning.text().to_string()))
+        }
+        LiveContent::ActivityReceipt(activity) => {
+            Some(LiveContent::ActivityExpanded(activity.clone()))
         }
         _ => None,
     }
@@ -777,6 +895,7 @@ pub struct Screen {
     overlay: Option<OverlayState>,
     pending_model_switch: Option<ModelSwitchIntent>,
     pub layout: UiLayout,
+    pub activity_detail: ActivityDetail,
     pub statusline: StatusLineConfig,
     statusline_draft: Option<StatusLineConfig>,
     pub context_limit: u32,
@@ -846,6 +965,10 @@ impl Screen {
             overlay: None,
             pending_model_switch: None,
             layout: UiLayout::Transcript,
+            // A bare model is kept verbose for framework/unit compatibility;
+            // the product bootstrap applies the persisted compact default
+            // before any user-visible event arrives.
+            activity_detail: ActivityDetail::Verbose,
             statusline: StatusLineConfig::default(),
             statusline_draft: None,
             context_limit: DEFAULT_CONTEXT_LIMIT,
@@ -929,6 +1052,15 @@ impl Screen {
         self.auto_approve = enabled;
     }
 
+    pub fn set_activity_detail(&mut self, detail: ActivityDetail) -> bool {
+        if self.activity_detail == detail {
+            return false;
+        }
+        self.cement_activity_segment();
+        self.activity_detail = detail;
+        true
+    }
+
     /// Toggle automatic host approval from the interactive `/yolo` command.
     ///
     /// This is a session preference, so record the transition in the durable
@@ -965,8 +1097,13 @@ impl Screen {
     }
 
     pub fn restore_entries(&mut self, entries: &[HistoryEntry], limit: usize) {
+        if self.activity_detail == ActivityDetail::Compact {
+            self.restore_compact_entries(entries, limit);
+            return;
+        }
         let mut dispatched: HashMap<&str, (&str, &str)> = HashMap::new();
         let mut blocks = Vec::new();
+        let mut activity = ActivityState::new();
         for entry in entries {
             let message = match entry {
                 HistoryEntry::Message(message) => message,
@@ -1021,18 +1158,33 @@ impl Screen {
                         .as_deref()
                         .and_then(|id| dispatched.get(id).copied())
                         .unwrap_or(("tool", ""));
+                    if self.activity_detail == ActivityDetail::Compact {
+                        activity.calls.push(ActivityCall {
+                            id: message.tool_call_id.clone().unwrap_or_default(),
+                            name: name.to_string(),
+                            args: args.to_string(),
+                            output: message.content.clone(),
+                            status: message.tool_status.map(|status| match status {
+                                ToolOutcome::Ok => ToolStatus::Ok,
+                                ToolOutcome::Err => ToolStatus::Err,
+                                ToolOutcome::Cancelled => ToolStatus::Cancelled,
+                            }),
+                        });
+                        continue;
+                    }
                     LiveContent::ToolComplete {
                         name: name.to_string(),
                         args: args.to_string(),
                         output: message.content.clone(),
-                        // Errors are stored as ordinary content, so a restored
-                        // result cannot be distinguished as having failed.
                         status: ToolStatus::Ok,
                     }
                 }
                 Role::System => continue,
             };
             blocks.push(content);
+        }
+        if self.activity_detail == ActivityDetail::Compact && activity.has_content() {
+            blocks.push(LiveContent::ActivityReceipt(activity));
         }
         for content in blocks
             .into_iter()
@@ -1041,6 +1193,89 @@ impl Screen {
             .rev()
             .collect::<Vec<_>>()
         {
+            self.cement(content);
+        }
+    }
+
+    fn restore_compact_entries(&mut self, entries: &[HistoryEntry], limit: usize) {
+        let mut dispatched: HashMap<&str, (&str, &str)> = HashMap::new();
+        let mut activity = ActivityState::new();
+        let mut blocks = Vec::new();
+        let flush = |activity: &mut ActivityState, blocks: &mut Vec<LiveContent>| {
+            if activity.has_content() {
+                blocks.push(LiveContent::ActivityReceipt(std::mem::replace(
+                    activity,
+                    ActivityState::new(),
+                )));
+            }
+        };
+        for entry in entries {
+            match entry {
+                HistoryEntry::Message(message) => {
+                    for call in &message.tool_calls {
+                        dispatched.insert(call.id.as_str(), (&call.name, &call.args));
+                    }
+                    if message.role == Role::Assistant {
+                        if let Some(reasoning) = message.reasoning.as_deref() {
+                            activity.push_reasoning(reasoning);
+                        }
+                        if !message.content.trim().is_empty() {
+                            flush(&mut activity, &mut blocks);
+                            blocks.push(LiveContent::Markdown(message.content.clone()));
+                        }
+                    } else if message.role == Role::User {
+                        flush(&mut activity, &mut blocks);
+                        blocks.push(LiveContent::Echo(message.content.clone()));
+                    } else if message.role == Role::Tool {
+                        let (name, args) = message
+                            .tool_call_id
+                            .as_deref()
+                            .and_then(|id| dispatched.get(id).copied())
+                            .unwrap_or(("tool", ""));
+                        activity.calls.push(ActivityCall {
+                            id: message.tool_call_id.clone().unwrap_or_default(),
+                            name: name.to_string(),
+                            args: args.to_string(),
+                            output: message.content.clone(),
+                            status: message.tool_status.map(|status| match status {
+                                ToolOutcome::Ok => ToolStatus::Ok,
+                                ToolOutcome::Err => ToolStatus::Err,
+                                ToolOutcome::Cancelled => ToolStatus::Cancelled,
+                            }),
+                        });
+                    }
+                }
+                HistoryEntry::ToolCancelled {
+                    tool_call_id,
+                    cause,
+                } => {
+                    let (name, args) = dispatched
+                        .get(tool_call_id.as_str())
+                        .copied()
+                        .unwrap_or(("tool", ""));
+                    activity.calls.push(ActivityCall {
+                        id: tool_call_id.as_str().to_string(),
+                        name: name.to_string(),
+                        args: args.to_string(),
+                        output: cause.tool_result().to_string(),
+                        status: Some(ToolStatus::Cancelled),
+                    });
+                }
+                HistoryEntry::TurnInterrupted { cause } => {
+                    flush(&mut activity, &mut blocks);
+                    blocks.push(LiveContent::Notice(match cause {
+                        pluto_engine::history::InterruptionCause::UserCancellation => {
+                            "Interrupted by user".to_string()
+                        }
+                        pluto_engine::history::InterruptionCause::ProcessEnded => {
+                            "Interrupted because Pluto exited".to_string()
+                        }
+                    }));
+                }
+            }
+        }
+        flush(&mut activity, &mut blocks);
+        for content in blocks.into_iter().rev().take(limit).rev() {
             self.cement(content);
         }
     }
@@ -1921,10 +2156,29 @@ impl Screen {
             .collect()
     }
 
+    fn cement_activity_segment(&mut self) {
+        let activity = match std::mem::replace(&mut self.live, LiveContent::Empty) {
+            LiveContent::Activity(activity) => activity,
+            other => {
+                self.live = other;
+                return;
+            }
+        };
+        if activity.has_content() {
+            self.cement(LiveContent::ActivityReceipt(activity));
+        }
+    }
+
     pub fn cement_live(&mut self) {
         let content = std::mem::replace(&mut self.live, LiveContent::Empty);
-        if !matches!(content, LiveContent::Empty | LiveContent::Spinner { .. }) {
-            self.cement(content);
+        match content {
+            LiveContent::Activity(activity) if activity.has_content() => {
+                self.cement(LiveContent::ActivityReceipt(activity));
+            }
+            content if !matches!(content, LiveContent::Empty | LiveContent::Spinner { .. }) => {
+                self.cement(content);
+            }
+            _ => {}
         }
     }
 
@@ -1977,8 +2231,8 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::{
-        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Rail, ReasoningState, Screen, UiEffect,
-        UiLayout, paragraph_boundary,
+        ActivityDetail, CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Rail, ReasoningState,
+        Screen, UiEffect, UiLayout, paragraph_boundary,
     };
     use crate::ui::command::test_registry;
     use pluto_engine::agent::{AgentEvent, ToolStatus};
@@ -2001,6 +2255,14 @@ mod tests {
         assert_eq!(reasoning.headline(), Some("Second conclusion!"));
         reasoning.push_str("? ");
         assert_eq!(reasoning.headline(), Some("unfinished tail?"));
+    }
+
+    #[test]
+    fn compact_activity_pins_the_first_complete_reasoning_sentence() {
+        let mut activity = super::ActivityState::new();
+        activity.push_reasoning("First observation. Second conclusion. ");
+        assert_eq!(activity.heading.as_deref(), Some("First observation."));
+        assert_eq!(activity.reasoning.headline(), Some("Second conclusion."));
     }
 
     #[test]
@@ -2141,6 +2403,7 @@ mod tests {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 reasoning: None,
+                tool_status: None,
             }],
             1,
         );
@@ -2427,6 +2690,7 @@ mod tests {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 reasoning: None,
+                tool_status: None,
             },
             StoredMessage {
                 role: Role::Assistant,
@@ -2438,6 +2702,7 @@ mod tests {
                     args: r#"{"absolute_path":"a.rs"}"#.into(),
                 }],
                 reasoning: None,
+                tool_status: None,
             },
             StoredMessage {
                 role: Role::Tool,
@@ -2445,6 +2710,7 @@ mod tests {
                 tool_call_id: Some("c1".into()),
                 tool_calls: Vec::new(),
                 reasoning: None,
+                tool_status: None,
             },
             StoredMessage {
                 role: Role::Assistant,
@@ -2452,6 +2718,7 @@ mod tests {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 reasoning: None,
+                tool_status: None,
             },
         ];
 
@@ -2493,6 +2760,7 @@ mod tests {
                     args: "sleep 30".into(),
                 }],
                 reasoning: Some("partial thought".into()),
+                tool_status: None,
             }),
             HistoryEntry::ToolCancelled {
                 tool_call_id: ToolCallId::new("c1".into()),
@@ -2527,6 +2795,7 @@ mod tests {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 reasoning: None,
+                tool_status: None,
             })
             .collect();
 
@@ -2643,7 +2912,7 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 8);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 9);
         assert!(screen.palette_enter_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/theme ");
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 8);
@@ -3221,5 +3490,60 @@ mod tests {
 
         // The group is recorded as expanded; nothing else is clipped.
         assert!(!screen.expand_latest());
+    }
+
+    #[test]
+    fn compact_activity_spans_sequential_calls_and_cements_at_prose() {
+        let mut screen = Screen::new();
+        screen.activity_detail = ActivityDetail::Compact;
+        screen.on_reasoning_chunk("private thought".into());
+        screen.on_tool_started("read".into(), "read_file".into(), "a.rs".into());
+        screen.on_tool_result(
+            "read",
+            "read_file".into(),
+            "contents".into(),
+            ToolStatus::Ok,
+        );
+        screen.on_tool_started("shell".into(), "bash".into(), "cargo test".into());
+        screen.on_tool_result("shell", "bash".into(), "passed".into(), ToolStatus::Ok);
+
+        assert!(matches!(screen.live, LiveContent::Activity(_)));
+        assert_eq!(screen.cemented.len(), 0);
+
+        screen.on_text_chunk("The answer is ready.".into());
+        assert!(matches!(
+            screen.cemented[0].content,
+            LiveContent::ActivityReceipt(_)
+        ));
+        assert!(matches!(screen.live, LiveContent::Markdown(_)));
+        screen.on_text_chunk(" More detail follows.".into());
+        assert!(matches!(
+            &screen.live,
+            LiveContent::Markdown(text) if text == "The answer is ready. More detail follows."
+        ));
+        assert_eq!(screen.cemented.len(), 1);
+        assert!(screen.expand_latest());
+        assert!(matches!(
+            screen.cemented[1].content,
+            LiveContent::ActivityExpanded(_)
+        ));
+    }
+
+    #[test]
+    fn compact_activity_keeps_full_reasoning_until_expansion() {
+        let mut screen = Screen::new();
+        screen.activity_detail = ActivityDetail::Compact;
+        screen.on_reasoning_chunk("do not show this automatically".into());
+        assert!(matches!(screen.live, LiveContent::Activity(_)));
+        screen.on_turn_complete();
+        assert!(matches!(
+            screen.cemented[0].content,
+            LiveContent::ActivityReceipt(_)
+        ));
+        assert!(screen.expand_latest());
+        assert!(matches!(
+            screen.cemented[1].content,
+            LiveContent::ActivityExpanded(_)
+        ));
     }
 }

@@ -28,8 +28,8 @@ mod tests {
     };
     use crate::ui::command::test_registry;
     use crate::ui::model::{
-        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLineConfig, ToolGroupMember,
-        UiLayout,
+        ActivityDetail, CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLineConfig,
+        ToolGroupMember, UiLayout,
     };
     use crossterm::style::Color;
     use unicode_width::UnicodeWidthStr;
@@ -2074,6 +2074,66 @@ mod tests {
                 let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
                 insta::assert_snapshot!(
                     format!("turn-rail-{ui_layout:?}-{width}"),
+                    text.join("\n")
+                );
+            }
+        }
+    }
+
+    /// Compact activity receipts at the narrow, normal, and wide review
+    /// widths. These snapshots pin one-line coalesced rows and the stable
+    /// heading in both chrome layouts.
+    #[test]
+    fn golden_compact_activity_rail() {
+        use pluto_engine::agent::AgentEvent;
+
+        let calls = [
+            (
+                "read_file",
+                r#"{"absolute_path":"pluto-cli/src/ui/components/status.rs"}"#,
+            ),
+            (
+                "read_file",
+                r#"{"absolute_path":"pluto-cli/src/ui/components/view.rs"}"#,
+            ),
+            (
+                "search_files",
+                r#"{"pattern":"activity","glob":"pluto-cli/src/ui/**/*.rs"}"#,
+            ),
+            ("bash", r#"{"command":"cargo test -p pluto-cli"}"#),
+            (
+                "read_file",
+                r#"{"absolute_path":"pluto-cli/src/ui/model.rs"}"#,
+            ),
+        ];
+        for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
+            for width in [20u16, 80u16, 120u16] {
+                let mut screen = Screen::new();
+                screen.layout = ui_layout;
+                screen.activity_detail = ActivityDetail::Compact;
+                screen.on_event(AgentEvent::ReasoningChunk(
+                    "Fixing the inconsistent statusline gap. ".into(),
+                ));
+                for (index, (name, args)) in calls.iter().enumerate() {
+                    let id = format!("activity-{index}");
+                    screen.on_event(AgentEvent::ToolStarted {
+                        id: id.clone(),
+                        name: (*name).to_string(),
+                        args: (*args).to_string(),
+                    });
+                    screen.on_event(AgentEvent::ToolResult {
+                        id,
+                        name: (*name).to_string(),
+                        output: "ok".into(),
+                        status: ToolStatus::Ok,
+                    });
+                }
+                screen.on_event(AgentEvent::TurnComplete);
+                let frame = layout(&screen, width, 40, &Theme::dark());
+                assert!(frame.lines.iter().all(|line| line.display_width() <= width));
+                let text: Vec<String> = frame.lines.iter().map(|line| line.plain_text()).collect();
+                insta::assert_snapshot!(
+                    format!("compact-activity-{ui_layout:?}-{width}"),
                     text.join("\n")
                 );
             }

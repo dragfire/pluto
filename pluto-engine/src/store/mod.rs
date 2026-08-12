@@ -86,6 +86,18 @@ pub struct Message {
     /// ever carry it.
     #[serde(default)]
     pub reasoning: Option<String>,
+    /// UI/audit outcome for a tool result. It is deliberately absent from
+    /// provider payloads and optional so pre-migration rows remain readable.
+    #[serde(default)]
+    pub tool_status: Option<ToolOutcome>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutcome {
+    Ok,
+    Err,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +154,7 @@ impl HistoryEntry {
                 tool_call_id: Some(tool_call_id.as_str().to_string()),
                 tool_calls: Vec::new(),
                 reasoning: None,
+                tool_status: Some(ToolOutcome::Cancelled),
             },
             Self::TurnInterrupted { cause } => Message {
                 role: Role::System,
@@ -149,6 +162,7 @@ impl HistoryEntry {
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 reasoning: None,
+                tool_status: None,
             },
         }
     }

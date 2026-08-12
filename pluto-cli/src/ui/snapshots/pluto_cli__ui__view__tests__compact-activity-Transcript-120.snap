@@ -1,0 +1,14 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+╭─ Fixing the inconsistent statusline gap. · 5 tools
+│ ✓ Explored 3 calls · ui/components/status.rs, ui/components/view.rs, activity in pluto-cli/src/ui/**/*.rs
+│ ✓ Ran $ cargo test -p pluto-cli
+│ ✓ Read src/ui/model.rs
+╰─
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ›                                                                                                                    │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+[build]  transcript  ctx 0/200k  in 0  out 0

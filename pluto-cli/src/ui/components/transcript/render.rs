@@ -1,16 +1,18 @@
 //! Transcript block and item rendering.
 
 use crate::ui::model::{
-    CementedItem, LiveContent, LiveToolRow, Rail, Screen, ToolGroupMember, UiLayout,
+    ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow, Rail,
+    Screen, ToolGroupMember, UiLayout,
 };
 use crate::ui::toolview::{self, tool_view};
+use crossterm::style::Color;
 use pluto_engine::agent::ToolStatus;
 use pluto_tui::geometry::str_width;
 use pluto_tui::markdown::{self, Row};
 use pluto_tui::render::Span;
 use pluto_tui::text::{
-    styled, styled_bold, themed_wrapped, trim_trailing_blank_rows, truncate_plain, wrap_styled,
-    wrap_text,
+    styled, styled_bold, themed_wrapped, trim_trailing_blank_rows, truncate_middle, truncate_plain,
+    wrap_styled, wrap_text,
 };
 use pluto_tui::theme::Theme;
 
@@ -50,6 +52,11 @@ const TARGET_GAP: usize = 2;
 /// an `/expand` handle, not content, and it may never push the headline around.
 const ORDINAL_GAP: usize = 2;
 
+/// Keep the live rail useful during a long tool barrage without allowing it to
+/// push the composer permanently off-screen. The complete chronology remains
+/// in `ActivityState` and is available through expansion.
+const MAX_LIVE_ACTIVITY_ROWS: usize = 8;
+
 /// One spinner row per in-flight tool call, in dispatch order — except where a
 /// batch dispatched three or more calls to the same groupable tool, which
 /// collapse to a single `⠹ Reading 5 files…` row. `Screen::live_tool_rows`
@@ -63,6 +70,9 @@ const ORDINAL_GAP: usize = 2;
 /// `write_file` of a large file, a `bash` that builds — would then be
 /// indistinguishable from a hung UI.
 pub(crate) fn render_running(screen: &Screen, width: u16, tick: usize, theme: &Theme) -> Vec<Row> {
+    if screen.activity_detail == ActivityDetail::Compact {
+        return Vec::new();
+    }
     let frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
     screen
         .live_tool_rows()
@@ -152,6 +162,17 @@ pub(crate) fn render_cemented_item(
         LiveContent::ToolGroupExpanded { name, members } => {
             render_expanded_group(name, members, width, theme)
         }
+        LiveContent::ActivityReceipt(activity) => render_activity_receipt(activity, width, theme),
+        LiveContent::ActivityExpanded(activity) => render_activity_expanded(activity, width, theme),
+        LiveContent::ActivityEdit { name, args, output } => {
+            render_activity_edit(name, args, output, width, theme)
+        }
+        LiveContent::ActivityFailure {
+            name,
+            args,
+            output,
+            status,
+        } => render_activity_failure(name, args, output, *status, width, theme),
         // Cemented reasoning is settled text: the marker stops animating, and
         // a clipped window earns its `ctrl+o` hint (offered only once thinking
         // is done — the hint would be a moving target mid-stream).
@@ -529,6 +550,11 @@ pub(crate) fn render_item(
         LiveContent::Reasoning(reasoning) => {
             render_reasoning(reasoning.text(), width, theme, Some(tick), false)
         }
+        LiveContent::Activity(activity) => render_activity_live(activity, width, tick, theme),
+        LiveContent::ActivityReceipt(activity) => render_activity_receipt(activity, width, theme),
+        LiveContent::ActivityExpanded(activity) => render_activity_expanded(activity, width, theme),
+        LiveContent::ActivityEdit { .. } => Vec::new(),
+        LiveContent::ActivityFailure { .. } => Vec::new(),
         // Expanded on request, so it renders in both layouts — same override
         // `ToolExpanded` makes.
         LiveContent::ReasoningExpanded(text) => render_expanded_reasoning(text, width, theme),
@@ -574,10 +600,353 @@ pub(crate) fn render_item(
     }
 }
 
+fn activity_call_label(call: &ActivityCall) -> String {
+    toolview::call_label(&call.name, &call.args)
+}
+
+fn activity_single_label(call: &ActivityCall) -> String {
+    let target = toolview::compact_call_target(&call.name, &call.args).activity_text();
+    let class = toolview::call_class(&call.name);
+    let label = match class {
+        toolview::CallClass::Opaque { .. } => call.name.clone(),
+        _ => class.past().to_string(),
+    };
+    if target.is_empty() {
+        label
+    } else if matches!(class, toolview::CallClass::Shell { .. }) {
+        format!("{label} $ {target}")
+    } else {
+        format!("{label} {target}")
+    }
+}
+
+fn activity_phase_label(call: &ActivityCall, settled: bool) -> String {
+    let target = toolview::compact_call_target(&call.name, &call.args).activity_text();
+    let class = toolview::call_class(&call.name);
+    let verb = if settled {
+        class.past()
+    } else {
+        class.present()
+    };
+    if target.is_empty() {
+        verb.to_string()
+    } else if matches!(class, toolview::CallClass::Shell { .. }) {
+        format!("{verb} $ {target}")
+    } else {
+        format!("{verb} {target}")
+    }
+}
+
+fn activity_progress_heading(activity: &ActivityState) -> String {
+    activity
+        .heading
+        .clone()
+        .unwrap_or_else(|| "Working…".to_string())
+}
+
+fn render_activity_live(
+    activity: &ActivityState,
+    width: u16,
+    tick: usize,
+    theme: &Theme,
+) -> Vec<Row> {
+    render_activity_rail(activity, width, tick, theme, false)
+}
+
+struct FoldedActivityRow<'a> {
+    calls: &'a [ActivityCall],
+}
+
+fn fold_activity_calls(calls: &[ActivityCall]) -> Vec<FoldedActivityRow<'_>> {
+    let mut folded = Vec::new();
+    let mut start = 0;
+    while start < calls.len() {
+        let mut end = start + 1;
+        while end < calls.len() && can_join_activity_calls(&calls[start], &calls[end]) {
+            end += 1;
+        }
+        folded.push(FoldedActivityRow {
+            calls: &calls[start..end],
+        });
+        start = end;
+    }
+    folded
+}
+
+fn can_join_activity_calls(first: &ActivityCall, next: &ActivityCall) -> bool {
+    if first.status != Some(ToolStatus::Ok) || next.status != Some(ToolStatus::Ok) {
+        return false;
+    }
+    match toolview::call_class(&first.name) {
+        toolview::CallClass::Explore { .. } => {
+            matches!(
+                toolview::call_class(&next.name),
+                toolview::CallClass::Explore { .. }
+            )
+        }
+        toolview::CallClass::Opaque { .. } => {
+            matches!(
+                toolview::call_class(&next.name),
+                toolview::CallClass::Opaque { .. }
+            ) && first.name == next.name
+        }
+        toolview::CallClass::Mutate { .. } | toolview::CallClass::Shell { .. } => false,
+    }
+}
+
+fn activity_group_label(row: &FoldedActivityRow<'_>, settled: bool) -> String {
+    let first = &row.calls[0];
+    let count = row.calls.len();
+    let label = match toolview::call_class(&first.name) {
+        toolview::CallClass::Explore { .. } => {
+            let homogeneous = row.calls.iter().all(|call| call.name == first.name);
+            if homogeneous {
+                toolview::group_headline(&first.name, count, !settled)
+            } else if settled {
+                format!("Explored {count} calls")
+            } else {
+                format!("Exploring {count} calls…")
+            }
+        }
+        toolview::CallClass::Opaque { present, past } => {
+            let verb = if settled { past } else { present };
+            format!(
+                "{verb} {} × {count}{}",
+                first.name,
+                if settled { "" } else { "…" }
+            )
+        }
+        toolview::CallClass::Mutate { past, .. } | toolview::CallClass::Shell { past, .. } => {
+            format!("{past} {count} calls")
+        }
+    };
+    let targets = row
+        .calls
+        .iter()
+        .map(activity_target)
+        .filter(|target| !target.is_empty())
+        .take(3)
+        .collect::<Vec<_>>();
+    if targets.is_empty() {
+        label
+    } else {
+        let hidden = count.saturating_sub(targets.len());
+        let target_list = if hidden == 0 {
+            targets.join(", ")
+        } else {
+            format!("{}, +{hidden}", targets.join(", "))
+        };
+        format!("{label} · {target_list}")
+    }
+}
+
+fn activity_target(call: &ActivityCall) -> String {
+    toolview::compact_call_target(&call.name, &call.args).activity_text()
+}
+
+fn activity_row(
+    row: &FoldedActivityRow<'_>,
+    settled: bool,
+    tick: usize,
+    theme: &Theme,
+) -> (&'static str, Color, String) {
+    if row.calls.len() > 1 {
+        return ("✓", theme.tool_result, activity_group_label(row, settled));
+    }
+    let call = &row.calls[0];
+    match call.status {
+        Some(ToolStatus::Ok) => ("✓", theme.tool_result, activity_single_label(call)),
+        Some(ToolStatus::Err) => ("✗", theme.error, activity_single_label(call)),
+        Some(ToolStatus::Cancelled) => ("⊘", theme.muted, activity_single_label(call)),
+        None if settled => ("•", theme.muted, activity_single_label(call)),
+        None => (
+            SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
+            theme.tool_call,
+            activity_phase_label(call, false),
+        ),
+    }
+}
+
+fn render_activity_rail(
+    activity: &ActivityState,
+    width: u16,
+    tick: usize,
+    theme: &Theme,
+    settled: bool,
+) -> Vec<Row> {
+    if activity.calls.is_empty() {
+        let marker = if activity.heading.is_some() {
+            "∴"
+        } else {
+            "·"
+        };
+        let color = if activity.heading.is_some() {
+            theme.reasoning
+        } else {
+            theme.assistant
+        };
+        return vec![vec![styled(
+            &truncate_middle(
+                &format!("{marker} {}", activity_progress_heading(activity)),
+                width as usize,
+            ),
+            color,
+        )]];
+    }
+
+    let rows = fold_activity_calls(&activity.calls);
+    let hidden_rows = rows.len().saturating_sub(MAX_LIVE_ACTIVITY_ROWS);
+    let hidden_calls = rows
+        .iter()
+        .take(hidden_rows)
+        .map(|row| row.calls.len())
+        .sum::<usize>();
+    let heading = format!(
+        "╭─ {} · {}",
+        activity_progress_heading(activity),
+        tool_count_label(activity.calls.len())
+    );
+    let mut rendered = vec![vec![styled(
+        &truncate_middle(&heading, width as usize),
+        theme.muted,
+    )]];
+    if hidden_calls > 0 {
+        rendered.push(railed_activity_row(
+            &format!("… +{hidden_calls} earlier calls"),
+            width,
+            theme.muted,
+        ));
+    }
+    for row in rows.iter().skip(hidden_rows) {
+        let (marker, color, label) = activity_row(row, settled, tick, theme);
+        rendered.push(railed_activity_row(
+            &format!("{marker} {label}"),
+            width,
+            color,
+        ));
+    }
+    if !settled && activity.calls.iter().all(|call| call.status.is_some()) {
+        let frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
+        rendered.push(railed_activity_row(
+            &format!("{frame} Thinking about the next step…"),
+            width,
+            theme.assistant,
+        ));
+    }
+    rendered.push(vec![styled(
+        &truncate_middle("╰─", width as usize),
+        theme.muted,
+    )]);
+    rendered
+}
+
+fn railed_activity_row(text: &str, width: u16, color: Color) -> Row {
+    vec![styled(
+        &truncate_middle(&format!("│ {text}"), width as usize),
+        color,
+    )]
+}
+
+fn tool_count_label(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "tool" } else { "tools" })
+}
+
+fn render_activity_receipt(activity: &ActivityState, width: u16, theme: &Theme) -> Vec<Row> {
+    // A heading is part of the receipt once reasoning has established it, even
+    // when the turn made only one call. Legacy/no-heading one-call receipts
+    // retain their bare row so native scrollback and reflow stay unchanged.
+    if activity.calls.len() == 1 && activity.heading.is_none() {
+        let folded = fold_activity_calls(&activity.calls);
+        if let [row] = folded.as_slice() {
+            let (marker, color, label) = activity_row(row, true, 0, theme);
+            return vec![vec![styled(
+                &truncate_middle(&format!("{marker} {label}"), width as usize),
+                color,
+            )]];
+        }
+    }
+    render_activity_rail(activity, width, 0, theme, true)
+}
+
+fn render_activity_expanded(activity: &ActivityState, width: u16, theme: &Theme) -> Vec<Row> {
+    let mut rendered = Vec::new();
+    if !activity.reasoning.text().trim().is_empty() {
+        rendered.extend(rows(themed_wrapped(
+            "↳ reasoning — full text",
+            width,
+            theme.reasoning,
+        )));
+        rendered.extend(
+            wrap_text(activity.reasoning.text(), body_width(width))
+                .into_iter()
+                .map(|line| vec![styled(&format!("  {line}"), theme.reasoning)]),
+        );
+    }
+    for call in &activity.calls {
+        rendered.extend(rows(themed_wrapped(
+            &format!("→ {}", activity_call_label(call)),
+            width,
+            theme.tool_call,
+        )));
+        let marker = match call.status {
+            Some(ToolStatus::Ok) => "✓",
+            Some(ToolStatus::Err) => "✗",
+            Some(ToolStatus::Cancelled) => "⊘",
+            None => "•",
+        };
+        rendered.extend(rows(themed_wrapped(
+            &format!("  {marker} {}", call.output),
+            width,
+            theme.muted,
+        )));
+    }
+    rendered
+}
+
+fn render_activity_edit(
+    name: &str,
+    args: &str,
+    output: &str,
+    width: u16,
+    theme: &Theme,
+) -> Vec<Row> {
+    let view = tool_view(name, args, output);
+    vec![vec![styled(
+        &truncate_middle(
+            &format!("✓ {}", view.headline_with_detail()),
+            width as usize,
+        ),
+        theme.tool_result,
+    )]]
+}
+
+fn render_activity_failure(
+    name: &str,
+    args: &str,
+    output: &str,
+    status: ToolStatus,
+    width: u16,
+    theme: &Theme,
+) -> Vec<Row> {
+    let (marker, color) = match status {
+        ToolStatus::Err => ("✗", theme.error),
+        ToolStatus::Cancelled => ("⊘", theme.muted),
+        ToolStatus::Ok => ("✓", theme.tool_result),
+    };
+    let mut rendered = rows(themed_wrapped(
+        &format!("{marker} {}", toolview::call_label(name, args)),
+        width,
+        color,
+    ));
+    rendered.extend(rows(themed_wrapped(output, width, theme.muted)));
+    rendered
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{group_headline_spans, pad, render_item};
-    use crate::ui::model::{LiveContent, UiLayout};
+    use super::{group_headline_spans, pad, render_activity_receipt, render_item};
+    use crate::ui::model::{ActivityCall, ActivityState, LiveContent, ReasoningState, UiLayout};
+    use pluto_engine::agent::ToolStatus;
     use pluto_tui::theme::Theme;
 
     /// The verb gets its own accent while the count and target keep the same
@@ -613,5 +982,435 @@ mod tests {
         let transcript_initial = render_item(&spinner, 80, 0, &theme, UiLayout::Transcript);
         let transcript_next = render_item(&spinner, 80, 1, &theme, UiLayout::Transcript);
         assert_ne!(transcript_initial, transcript_next);
+    }
+
+    #[test]
+    fn a_single_activity_call_uses_the_existing_verb_and_target() {
+        let call = ActivityCall {
+            id: "call-1".into(),
+            name: "list_directory".into(),
+            args: r#"{"absolute_path":"pluto-tui"}"#.into(),
+            output: "src\nCargo.toml".into(),
+            status: Some(ToolStatus::Ok),
+        };
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![call],
+            heading: None,
+        };
+        let rows = render_item(
+            &LiveContent::ActivityReceipt(activity),
+            80,
+            0,
+            &Theme::dark(),
+            UiLayout::Transcript,
+        );
+        let text: String = rows[0].iter().map(|span| span.text()).collect();
+        assert_eq!(text, "✓ Listed pluto-tui");
+    }
+
+    #[test]
+    fn compact_activity_rail_uses_the_active_tool_heading() {
+        let activity = ActivityState {
+            reasoning: ReasoningState::new("I’ll inspect the layout. Then run the test".into()),
+            calls: vec![
+                ActivityCall {
+                    id: "read".into(),
+                    name: "read_file".into(),
+                    args: r#"{"absolute_path":"src/ui/view.rs"}"#.into(),
+                    output: "contents".into(),
+                    status: Some(ToolStatus::Ok),
+                },
+                ActivityCall {
+                    id: "shell".into(),
+                    name: "bash".into(),
+                    args: r#"{"command":"cargo test -p pluto-cli"}"#.into(),
+                    output: String::new(),
+                    status: None,
+                },
+            ],
+            heading: Some("I’ll inspect the layout.".into()),
+        };
+        let rendered = render_item(
+            &LiveContent::Activity(activity),
+            120,
+            0,
+            &Theme::dark(),
+            UiLayout::Transcript,
+        );
+        let text = rendered
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            text,
+            "╭─ I’ll inspect the layout. · 2 tools\n│ ✓ Read src/ui/view.rs\n│ ⠋ Running $ cargo test -p pluto-cli\n╰─"
+        );
+        assert!(!text.contains("Reviewing results"));
+    }
+
+    #[test]
+    fn compact_reasoning_only_activity_shows_its_headline() {
+        let activity = ActivityState {
+            reasoning: ReasoningState::new("Inspecting the workspace. ".into()),
+            calls: Vec::new(),
+            heading: Some("Inspecting the workspace.".into()),
+        };
+        let rendered = render_item(
+            &LiveContent::Activity(activity),
+            120,
+            0,
+            &Theme::dark(),
+            UiLayout::Transcript,
+        );
+        let text: String = rendered[0].iter().map(|span| span.text()).collect();
+        assert_eq!(text, "∴ Inspecting the workspace.");
+    }
+
+    #[test]
+    fn compact_activity_group_heading_updates_at_reasoning_boundaries() {
+        let mut activity = ActivityState {
+            reasoning: ReasoningState::new("Inspecting the workspace. Next".into()),
+            calls: Vec::new(),
+            heading: Some("Inspecting the workspace.".into()),
+        };
+        let initial = render_item(
+            &LiveContent::Activity(activity.clone()),
+            120,
+            0,
+            &Theme::dark(),
+            UiLayout::Transcript,
+        );
+        let initial_text: String = initial[0].iter().map(|span| span.text()).collect();
+        assert_eq!(initial_text, "∴ Inspecting the workspace.");
+
+        activity.reasoning.push_str(" step. ");
+        let updated = render_item(
+            &LiveContent::Activity(activity),
+            120,
+            0,
+            &Theme::dark(),
+            UiLayout::Transcript,
+        );
+        let updated_text: String = updated[0].iter().map(|span| span.text()).collect();
+        assert_eq!(updated_text, "∴ Inspecting the workspace.");
+    }
+
+    #[test]
+    fn compact_activity_group_falls_back_to_the_running_tool_phase() {
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![
+                ActivityCall {
+                    id: "read".into(),
+                    name: "read_file".into(),
+                    args: r#"{"absolute_path":"src/ui/view.rs"}"#.into(),
+                    output: "contents".into(),
+                    status: Some(ToolStatus::Ok),
+                },
+                ActivityCall {
+                    id: "shell".into(),
+                    name: "bash".into(),
+                    args: r#"{"command":"cargo test -p pluto-cli"}"#.into(),
+                    output: String::new(),
+                    status: None,
+                },
+            ],
+            heading: None,
+        };
+        let rendered = render_item(
+            &LiveContent::Activity(activity),
+            120,
+            0,
+            &Theme::dark(),
+            UiLayout::Transcript,
+        );
+        let text = rendered
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            text,
+            "╭─ Working… · 2 tools\n│ ✓ Read src/ui/view.rs\n│ ⠋ Running $ cargo test -p pluto-cli\n╰─"
+        );
+    }
+
+    #[test]
+    fn compact_activity_rail_shows_progress_between_tool_calls() {
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![ActivityCall {
+                id: "read".into(),
+                name: "read_file".into(),
+                args: r#"{"absolute_path":"src/ui/view.rs"}"#.into(),
+                output: "contents".into(),
+                status: Some(ToolStatus::Ok),
+            }],
+            heading: None,
+        };
+        let rendered = render_item(
+            &LiveContent::Activity(activity),
+            120,
+            0,
+            &Theme::dark(),
+            UiLayout::Transcript,
+        );
+        let text = rendered
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            text,
+            "╭─ Working… · 1 tool\n│ ✓ Read src/ui/view.rs\n│ ⠋ Thinking about the next step…\n╰─"
+        );
+    }
+
+    #[test]
+    fn compact_settled_activity_rail_keeps_call_rows_after_prose_boundary() {
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(
+                "The branch is named feat/ux_tool_call_reasoning_activity.".into(),
+            ),
+            calls: vec![
+                ActivityCall {
+                    id: "read".into(),
+                    name: "read_file".into(),
+                    args: r#"{"absolute_path":"src/ui/view.rs"}"#.into(),
+                    output: "contents".into(),
+                    status: Some(ToolStatus::Ok),
+                },
+                ActivityCall {
+                    id: "shell".into(),
+                    name: "bash".into(),
+                    args: r#"{"command":"cargo test"}"#.into(),
+                    output: "passed".into(),
+                    status: Some(ToolStatus::Ok),
+                },
+            ],
+            heading: Some("The branch is named feat/ux_tool_call_reasoning_activity.".into()),
+        };
+        let rendered = render_item(
+            &LiveContent::ActivityReceipt(activity),
+            120,
+            0,
+            &Theme::dark(),
+            UiLayout::Transcript,
+        );
+        let text = rendered
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            text,
+            "╭─ The branch is named feat/ux_tool_call_reasoning_activity. · 2 tools\n│ ✓ Read src/ui/view.rs\n│ ✓ Ran $ cargo test\n╰─"
+        );
+        assert!(text.contains("feat/ux_tool_call_reasoning_activity"));
+    }
+
+    #[test]
+    fn compact_bash_receipt_uses_a_shell_command_label() {
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![ActivityCall {
+                id: "shell".into(),
+                name: "bash".into(),
+                args: r#"{"command":"cd pluto-tui && cargo test -p pluto-tui --all-targets"}"#
+                    .into(),
+                output: "74 passed".into(),
+                status: Some(ToolStatus::Ok),
+            }],
+            heading: None,
+        };
+        let rendered = render_item(
+            &LiveContent::ActivityReceipt(activity),
+            120,
+            0,
+            &Theme::dark(),
+            UiLayout::Transcript,
+        );
+        let text: String = rendered[0].iter().map(|span| span.text()).collect();
+        assert_eq!(text, "✓ Ran $ cargo test -p pluto-tui --all-targets");
+    }
+
+    #[test]
+    fn compact_activity_coalesces_successful_exploration() {
+        let calls = (0..6)
+            .map(|index| ActivityCall {
+                id: format!("read-{index}"),
+                name: "read_file".into(),
+                args: format!(
+                    r#"{{"absolute_path":"pluto-cli/src/ui/components/file_{index}.rs"}}"#
+                ),
+                output: String::new(),
+                status: Some(ToolStatus::Ok),
+            })
+            .collect();
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls,
+            heading: Some("Fixing the statusline gap.".into()),
+        };
+        let lines = render_activity_receipt(&activity, 120, &Theme::dark())
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("Fixing the statusline gap. · 6 tools"));
+        assert!(lines[1].contains("Read 6 files"));
+        assert!(lines[1].contains("ui/components/file_0.rs"));
+        assert!(lines[1].contains("+3"));
+        assert_eq!(lines.last().map(String::as_str), Some("╰─"));
+    }
+
+    #[test]
+    fn failed_exploration_breaks_a_fold_run() {
+        let calls = ["one.rs", "two.rs", "three.rs"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, path)| ActivityCall {
+                id: format!("read-{index}"),
+                name: "read_file".into(),
+                args: format!(r#"{{"absolute_path":"src/{path}"}}"#),
+                output: String::new(),
+                status: Some(if index == 1 {
+                    ToolStatus::Err
+                } else {
+                    ToolStatus::Ok
+                }),
+            })
+            .collect();
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls,
+            heading: Some("Inspecting the files.".into()),
+        };
+        let lines = render_activity_receipt(&activity, 120, &Theme::dark())
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[1].starts_with("│ ✓ Read"));
+        assert!(lines[2].starts_with("│ ✗ Read"));
+        assert!(lines[3].starts_with("│ ✓ Read"));
+    }
+
+    #[test]
+    fn opaque_calls_fold_only_with_adjacent_calls_of_the_same_name() {
+        let calls = [
+            "mcp__github__search",
+            "mcp__github__search",
+            "mcp__github__issue",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| ActivityCall {
+            id: format!("opaque-{index}"),
+            name: name.into(),
+            args: format!(r#"{{"query":"issue {index}"}}"#),
+            output: String::new(),
+            status: Some(ToolStatus::Ok),
+        })
+        .collect();
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls,
+            heading: Some("Reviewing the remote changes.".into()),
+        };
+        let lines = render_activity_receipt(&activity, 120, &Theme::dark())
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Used mcp__github__search × 2"))
+        );
+        assert!(lines.iter().any(|line| line.contains("mcp__github__issue")));
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with("│ ")).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn mutation_breaks_exploration_and_keeps_its_own_row() {
+        let calls = vec![
+            ActivityCall {
+                id: "read".into(),
+                name: "read_file".into(),
+                args: r#"{"absolute_path":"pluto-cli/src/ui/view.rs"}"#.into(),
+                output: String::new(),
+                status: Some(ToolStatus::Ok),
+            },
+            ActivityCall {
+                id: "edit".into(),
+                name: "edit_file".into(),
+                args: r#"{"absolute_path":"pluto-cli/src/ui/components/status.rs"}"#.into(),
+                output: String::new(),
+                status: Some(ToolStatus::Ok),
+            },
+            ActivityCall {
+                id: "read-2".into(),
+                name: "read_file".into(),
+                args: r#"{"absolute_path":"pluto-cli/src/ui/model.rs"}"#.into(),
+                output: String::new(),
+                status: Some(ToolStatus::Ok),
+            },
+        ];
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls,
+            heading: Some("Fixing the statusline gap.".into()),
+        };
+        let lines = render_activity_receipt(&activity, 120, &Theme::dark())
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Edited ui/components/status.rs"))
+        );
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with("│ ")).count(),
+            3
+        );
+    }
+
+    #[test]
+    fn compact_activity_shell_rows_are_summarized_and_never_wrapped() {
+        let command = "cd /Users/devajitasem/dev/worktrees/pluto-feat-ux_tool_call_reasoning_activity && cd pluto-cli && git commit -m \"fix(ui): render a uniformly consistent activity rail with stable rows\" | grep result | head -20";
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![ActivityCall {
+                id: "shell".into(),
+                name: "bash".into(),
+                args: serde_json::json!({ "command": command }).to_string(),
+                output: String::new(),
+                status: Some(ToolStatus::Ok),
+            }],
+            heading: Some("Committing the fix.".into()),
+        };
+        let lines = render_activity_receipt(&activity, 40, &Theme::dark())
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(
+            lines
+                .iter()
+                .all(|line| pluto_tui::geometry::str_width(line) <= 40)
+        );
+        assert!(lines.iter().any(|line| line.contains("git commit")));
+        assert!(!lines.iter().any(|line| line.contains("cd /Users")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Committing the fix."))
+        );
+        assert_eq!(lines.len(), 3);
     }
 }
