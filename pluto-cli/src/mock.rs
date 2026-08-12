@@ -544,6 +544,11 @@ pub enum MockScript {
     /// `TextChunk`*few → `TurnComplete`. Exercises cement-on-tool-start
     /// and the ToolRunning spinner.
     ToolCall,
+    /// A tool ran and the model then closed without answering:
+    /// `ToolStarted` → `ToolResult` → `ReasoningChunk` → `Notice`. Exercises
+    /// the notice terminating a turn that has cemented tool rails above it —
+    /// the shape that used to end silently and read as a hung UI.
+    ToolCallThenNoReply,
     /// Mid-stream failure: `TextChunk`*few → `Error`. Exercises the
     /// discard-and-show-error path.
     Failure,
@@ -556,6 +561,7 @@ impl MockScript {
         MockScript::StreamingReply,
         MockScript::ReasoningThenReply,
         MockScript::ToolCall,
+        MockScript::ToolCallThenNoReply,
         MockScript::Failure,
     ];
 }
@@ -610,6 +616,25 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
                 output_tokens: 12,
             },
             AgentEvent::TurnComplete,
+        ],
+        MockScript::ToolCallThenNoReply => vec![
+            AgentEvent::ToolStarted {
+                id: "mock-tool-2".to_string(),
+                name: "read_file".to_string(),
+                args: "src/command.rs".to_string(),
+            },
+            AgentEvent::ToolResult {
+                id: "mock-tool-2".to_string(),
+                name: "read_file".to_string(),
+                output: "no such file: src/command.rs".to_string(),
+                status: ToolStatus::Err,
+            },
+            AgentEvent::ReasoningChunk("The file is not where I expected.".to_string()),
+            AgentEvent::StreamUsage {
+                input_tokens: 22,
+                output_tokens: 9,
+            },
+            AgentEvent::Notice("the model ended the turn without a reply".to_string()),
         ],
         MockScript::Failure => vec![
             AgentEvent::TextChunk("This answer will be interrupted while streaming.".to_string()),
@@ -726,10 +751,13 @@ mod tests {
         for script in MockScript::ALL {
             let events = events_for(*script);
             assert!(!events.is_empty());
-            assert!(matches!(
-                events.last(),
-                Some(AgentEvent::TurnComplete | AgentEvent::Error(_))
-            ));
+            assert!(
+                matches!(
+                    events.last(),
+                    Some(AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_))
+                ),
+                "{script:?} must end on a terminal event"
+            );
         }
     }
 

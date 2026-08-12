@@ -542,10 +542,6 @@ impl AgentRunner {
         // CancellationToken for the live LLM task, if any.
         let mut llm_cancel: Option<CancellationToken> = None;
         let mut llm_handle: Option<AbortOnDropHandle<Result<()>>> = None;
-        // Whether the current turn has dispatched tool calls. Reset when a turn
-        // begins; an empty final LLM call that follows tool work must not be
-        // flagged (see the `Idle` arm below).
-        let mut tools_dispatched_this_turn = false;
         // Tool calls dispatched across the whole run, against which `turns` is
         // the divisor. A turn is one LLM round-trip however many calls it
         // dispatches, so this ratio is what says whether the model is batching
@@ -683,10 +679,9 @@ impl AgentRunner {
                 && matches!(state, AgentState::Idle | AgentState::Faulted(_))
             {
                 // A prompt in Idle (or recovering in Faulted) starts a fresh
-                // turn, whose tool usage is not yet known. Recorded through the
-                // same `record_prompt` path a frontend without a live loop
-                // uses, so every accepted prompt is persisted exactly once.
-                tools_dispatched_this_turn = false;
+                // turn. Recorded through the same `record_prompt` path a
+                // frontend without a live loop uses, so every accepted prompt
+                // is persisted exactly once.
                 // `max_turns` is a per-operation budget, not a session-lifetime
                 // one: reset the counters here, at the single point where a
                 // *new, accepted* operation begins. This is deliberately not
@@ -885,7 +880,6 @@ impl AgentRunner {
                         ));
                         tool_handles.insert(call.id.clone(), handle);
                     }
-                    tools_dispatched_this_turn = true;
                 }
                 (
                     AgentState::AwaitingLlm { .. },
@@ -972,7 +966,6 @@ impl AgentRunner {
                         ));
                         tool_handles.insert(call.id.clone(), handle);
                     }
-                    tools_dispatched_this_turn = true;
                 }
                 (
                     _,
@@ -983,14 +976,13 @@ impl AgentRunner {
                         produced_text,
                     },
                 ) if calls.is_empty() => {
-                    if *produced_text || tools_dispatched_this_turn {
-                        // A turn that answered — or one that already did its
-                        // work through tools — is healthy and ends silently.
-                        // Only a first-call empty reply gets a notice: the
-                        // notices exist because an empty live region is
-                        // byte-identical to a hung UI, and a turn that ran
-                        // tools leaves visible activity, so that failure mode
-                        // cannot occur.
+                    if *produced_text {
+                        // A turn that answered is healthy and ends silently.
+                        // Whether tools ran is deliberately not part of this
+                        // decision: a turn that dispatched tools and then
+                        // closed on reasoning alone still leaves the user
+                        // without a reply, and cemented tool rails above a
+                        // silent end read as a turn that is still thinking.
                         self.emit(AgentEvent::TurnComplete).await?;
                     } else {
                         match stop_reason {
@@ -1011,10 +1003,16 @@ impl AgentRunner {
                             }
                             // A normal `EndTurn` (or any other terminal reason)
                             // with nothing to show — e.g. a model that streamed
-                            // only reasoning and stopped.
+                            // only reasoning and stopped. Worded as an event
+                            // rather than as an absence: this notice is the
+                            // only thing telling the user the turn is over, and
+                            // after tool calls the alternative reading is that
+                            // it is still working.
                             Some(_) => {
-                                self.emit(AgentEvent::Notice("no reply".to_string()))
-                                    .await?;
+                                self.emit(AgentEvent::Notice(
+                                    "the model ended the turn without a reply".to_string(),
+                                ))
+                                .await?;
                             }
                         }
                     }

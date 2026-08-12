@@ -88,13 +88,11 @@ impl LlmProvider for MockProvider {
 // ---------------------------------------------------------------------------
 
 /// A mock tool with configurable success/failure and delay.
-#[allow(dead_code)]
 struct MockTool {
     name: &'static str,
     result: Mutex<Option<Result<String>>>,
 }
 
-#[allow(dead_code)]
 impl MockTool {
     fn success(name: &'static str, output: &str) -> Self {
         Self {
@@ -1451,7 +1449,11 @@ tools = "maybe"
                 _ => None,
             })
             .collect();
-        assert_eq!(notices, vec!["no reply"], "events: {events:?}");
+        assert_eq!(
+            notices,
+            vec!["the model ended the turn without a reply"],
+            "events: {events:?}"
+        );
         assert!(
             !events
                 .iter()
@@ -1596,6 +1598,263 @@ tools = "maybe"
         assert_eq!(history.len(), 2);
 
         loop_handle.abort();
+    }
+
+    /// Drives a scripted two-round-trip turn to a terminal event and returns
+    /// everything it saw. The tool round-trip means several events precede the
+    /// end, so tests read the whole sequence rather than the last event.
+    async fn run_scripted_turn(
+        turns: Vec<Vec<StreamEvent>>,
+        tool: Arc<dyn Tool>,
+        session_id: &str,
+    ) -> (Arc<AgentRunner>, Vec<AgentEvent>) {
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "scripted",
+            Arc::new(ScriptedProvider::new(turns)),
+            vec![tool],
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        )
+        .await;
+
+        let runner_clone = Arc::clone(&runner);
+        let sid = session_id.to_string();
+        let loop_handle = tokio::spawn(async move { runner_clone.run_loop(&sid, input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("hi".into()))
+            .await
+            .unwrap();
+
+        let mut events = vec![];
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
+        {
+            events.push(event.clone());
+            if matches!(
+                event,
+                AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+            ) {
+                break;
+            }
+        }
+
+        loop_handle.abort();
+        (runner, events)
+    }
+
+    fn notices(events: &[AgentEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Notice(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Regression: a turn that dispatched tools and then closed on reasoning
+    /// alone. Tool activity is not evidence of a reply — the cemented tool
+    /// rails sit above a turn that silently ended, which reads as one still
+    /// thinking, so the empty final response gets the same notice a
+    /// first-call empty reply gets.
+    #[tokio::test]
+    async fn tool_call_then_reasoning_only_reply_emits_a_notice() {
+        let (runner, events) = run_scripted_turn(
+            vec![
+                vec![
+                    StreamEvent::ToolCalls(vec![ToolCall {
+                        id: "call-1".into(),
+                        name: "probe".to_string(),
+                        args: "{}".to_string(),
+                    }]),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                        usage: None,
+                    },
+                ],
+                vec![
+                    StreamEvent::ReasoningChunk("thinking…".into()),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                        usage: None,
+                    },
+                ],
+            ],
+            Arc::new(MockTool::success("probe", "tool output")),
+            "test-tools-then-no-reply",
+        )
+        .await;
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::ToolStarted { .. })),
+            "events: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::ToolResult {
+                    status: pluto_engine::agent::ToolStatus::Ok,
+                    ..
+                }
+            )),
+            "events: {events:?}"
+        );
+        assert_eq!(
+            notices(&events),
+            vec!["the model ended the turn without a reply"],
+            "events: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TurnComplete)),
+            "an empty turn must not complete as if it answered: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(_)))
+        );
+        assert_eq!(
+            runner.state("test-tools-then-no-reply").await.unwrap(),
+            AgentState::Idle
+        );
+
+        // The tool round-trip stays on file.
+        let history = runner.history("test-tools-then-no-reply").await.unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|message| message.content.contains("tool output")),
+            "history: {history:?}"
+        );
+        // The reasoning-only tail *is* recorded, carrying the reasoning and
+        // nothing else. It is the only trace of why a turn ended without a
+        // reply, and reading it back is how such a session gets diagnosed;
+        // `save_assistant_turn` therefore skips a completion only when its
+        // reasoning is empty too. An assistant message empty of all three is
+        // what must never appear.
+        let tail = history
+            .last()
+            .expect("the reasoning-only completion is on file");
+        assert!(matches!(tail.role, Role::Assistant));
+        assert!(tail.content.trim().is_empty());
+        assert!(tail.tool_calls.is_empty());
+        assert_eq!(tail.reasoning.as_deref(), Some("thinking…"));
+        assert!(
+            !history.iter().any(|message| {
+                matches!(message.role, Role::Assistant)
+                    && message.content.trim().is_empty()
+                    && message.tool_calls.is_empty()
+                    && message.reasoning.is_none()
+            }),
+            "history: {history:?}"
+        );
+    }
+
+    /// The same shape, but the final response was cut off by the token budget
+    /// rather than ending cleanly: real, not a crash, and named as such.
+    #[tokio::test]
+    async fn tool_call_then_truncated_empty_reply_says_it_was_truncated() {
+        let (runner, events) = run_scripted_turn(
+            vec![
+                vec![
+                    StreamEvent::ToolCalls(vec![ToolCall {
+                        id: "call-1".into(),
+                        name: "probe".to_string(),
+                        args: "{}".to_string(),
+                    }]),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                        usage: None,
+                    },
+                ],
+                vec![StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::MaxTokens,
+                    usage: None,
+                }],
+            ],
+            Arc::new(MockTool::failure("probe", "boom")),
+            "test-tools-then-truncated",
+        )
+        .await;
+
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::ToolResult {
+                    status: pluto_engine::agent::ToolStatus::Err,
+                    ..
+                }
+            )),
+            "events: {events:?}"
+        );
+        assert_eq!(
+            notices(&events),
+            vec!["reply truncated"],
+            "events: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TurnComplete))
+        );
+        assert_eq!(
+            runner.state("test-tools-then-truncated").await.unwrap(),
+            AgentState::Idle
+        );
+    }
+
+    /// The healthy shape this fix must leave alone: tools, then a real answer.
+    #[tokio::test]
+    async fn tool_call_then_text_reply_completes_silently() {
+        let (runner, events) = run_scripted_turn(
+            vec![
+                vec![
+                    StreamEvent::ToolCalls(vec![ToolCall {
+                        id: "call-1".into(),
+                        name: "probe".to_string(),
+                        args: "{}".to_string(),
+                    }]),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                        usage: None,
+                    },
+                ],
+                vec![
+                    StreamEvent::TextChunk("an answer".into()),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                        usage: None,
+                    },
+                ],
+            ],
+            Arc::new(MockTool::success("probe", "tool output")),
+            "test-tools-then-text",
+        )
+        .await;
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TurnComplete)),
+            "events: {events:?}"
+        );
+        assert!(notices(&events).is_empty(), "events: {events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Error(_)))
+        );
+        let history = runner.history("test-tools-then-text").await.unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|message| message.content.contains("an answer")),
+            "history: {history:?}"
+        );
     }
 
     /// Cancel during AwaitingLlm saves partial text and returns to Idle.
@@ -2300,10 +2559,14 @@ tools = "maybe"
     }
 
     /// Concurrent tool completion (two ToolCompleted in a row).
+    ///
+    /// Scripted rather than single-shot: the tool batch is one round-trip, and
+    /// the turn only reaches `TurnComplete` if the *second* call answers. A
+    /// single-shot `MockProvider` returns an empty stream there, which is a
+    /// provider that closed without `Done` — an error, not a completion.
     #[tokio::test]
     async fn concurrent_tool_completion() {
-        let provider = MockProvider::new(
-            "mock",
+        let provider = ScriptedProvider::new(vec![
             vec![
                 StreamEvent::ToolCalls(vec![
                     ToolCall {
@@ -2322,7 +2585,14 @@ tools = "maybe"
                     usage: None,
                 },
             ],
-        );
+            vec![
+                StreamEvent::TextChunk("both ran".into()),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                    usage: None,
+                },
+            ],
+        ]);
         let tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(DelayedTool {
                 name: "slow-a",
@@ -2333,7 +2603,13 @@ tools = "maybe"
                 delay: Duration::from_millis(100),
             }),
         ];
-        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(provider, tools).await;
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "scripted",
+            Arc::new(provider),
+            tools,
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        )
+        .await;
         let loop_runner = Arc::clone(&runner);
         let loop_handle =
             tokio::spawn(async move { loop_runner.run_loop("concurrent", input_rx).await });

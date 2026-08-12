@@ -2317,6 +2317,26 @@ mod tests {
         );
     }
 
+    /// A notice ends the turn, so it must leave no tool rendering as running.
+    /// Regression: notices used to be reachable only on a first-call empty
+    /// reply, where nothing had started; a notice can now close a turn that
+    /// dispatched tools, and a call aborted without a result would otherwise
+    /// spin forever under a finished turn.
+    #[test]
+    fn on_notice_clears_a_tool_left_running() {
+        let mut screen = Screen::new();
+        screen.on_tool_started("t-1".to_string(), "bash".to_string(), "ls".to_string());
+        screen.on_notice("no reply".to_string());
+
+        assert!(!screen.is_busy());
+        assert!(screen.running.is_empty());
+        assert!(screen.pending_approval().is_none());
+        assert_eq!(
+            screen.cemented.last().map(|item| &item.content),
+            Some(&LiveContent::Notice("no reply".to_string()))
+        );
+    }
+
     /// Cement is appended to scrollback and never revised, so the overflow
     /// transition may only cut streamed markdown where both halves still render
     /// as they did. Regression: cutting at the byte the stream happened to

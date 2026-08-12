@@ -356,11 +356,18 @@ impl Screen {
         self.approval = None;
     }
 
+    /// A notice ends the turn, so it clears the same in-flight state
+    /// `on_turn_complete` does. A notice can now follow tool execution (a turn
+    /// that ran tools and then closed on reasoning alone), so a call that was
+    /// aborted without ever reporting a result would otherwise keep rendering
+    /// as running under a turn that is over.
     pub fn on_notice(&mut self, message: String) {
         self.flush_batch();
         self.cement_live();
         self.cement(LiveContent::Notice(message));
+        self.running.clear();
         self.busy = BusyState::Idle;
+        self.approval = None;
     }
 
     pub fn on_usage(&mut self, input_tokens: u32, output_tokens: u32) {
