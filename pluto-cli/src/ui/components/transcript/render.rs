@@ -794,7 +794,7 @@ const HIGHLIGHT_CACHE_LIMIT: usize = 64;
 #[derive(Debug)]
 struct CommandHighlights {
     theme: Option<Theme>,
-    spans: HashMap<String, Vec<Span>>,
+    spans: HashMap<String, Vec<Row>>,
 }
 
 thread_local! {
@@ -814,38 +814,39 @@ thread_local! {
 }
 
 /// Ink a shell command with the same highlighter fenced code blocks use, so a
-/// command reads identically in the rail and in the expansion.
-///
-/// The command is flattened to one line first: `shell_summary` can retain a
-/// short quoted body containing a newline, and a rail row is one row.
-fn highlighted_command(command: &str, theme: &Theme) -> Vec<Span> {
-    let single_line = command.replace(['\n', '\r'], " ");
+/// command reads identically in the rail and in the expansion — one row per
+/// source line, memoized because both surfaces re-render every frame.
+fn highlighted_command_rows(command: &str, theme: &Theme) -> Vec<Row> {
     COMMAND_HIGHLIGHTS.with(|cache| {
         let cache = &mut *cache.borrow_mut();
         if cache.theme.as_ref() != Some(theme) {
             cache.spans.clear();
             cache.theme = Some(theme.clone());
         }
-        if let Some(cached) = cache.spans.get(&single_line) {
+        if let Some(cached) = cache.spans.get(command) {
             return cached.clone();
         }
-        let highlighted = highlight_command_uncached(&single_line, theme);
+        let highlighted = markdown::highlight_code(command, Some("bash"), theme);
         if cache.spans.len() >= HIGHLIGHT_CACHE_LIMIT {
             cache.spans.clear();
         }
-        cache.spans.insert(single_line, highlighted.clone());
+        cache.spans.insert(command.to_owned(), highlighted.clone());
         highlighted
     })
 }
 
-fn highlight_command_uncached(single_line: &str, theme: &Theme) -> Vec<Span> {
-    let mut highlighted = markdown::highlight_code(single_line, Some("bash"), theme);
+/// The rail's single-row form. The command is flattened first: `shell_summary`
+/// can retain a short quoted body containing a newline, and a rail row is one
+/// row.
+fn highlighted_command(command: &str, theme: &Theme) -> Vec<Span> {
+    let single_line = command.replace(['\n', '\r'], " ");
+    let mut highlighted = highlighted_command_rows(&single_line, theme);
     if highlighted.len() == 1 {
         return highlighted.remove(0);
     }
     // A multi-row highlight would break the one-row invariant; fall back to the
     // row's own ink rather than silently dropping the rest of the command.
-    vec![styled(single_line, theme.tool_call)]
+    vec![styled(&single_line, theme.tool_call)]
 }
 
 fn activity_row(
@@ -1092,11 +1093,31 @@ fn render_activity_expanded(activity: &ActivityState, width: u16, theme: &Theme)
         );
     }
     for call in &activity.calls {
-        rendered.extend(rows(themed_wrapped(
-            &format!("→ {}", activity_call_label(call)),
-            width,
-            theme.tool_call,
-        )));
+        // The expansion is where argv lives in full, so a shell call is inked
+        // by the same highlighter the rail uses rather than shown as a raw
+        // `bash({…})` payload. Nothing competes for colour here — the outcome
+        // marker sits on the result line below — and the block renders once
+        // per expansion rather than per row per frame.
+        match toolview::shell_command(&call.name, &call.args) {
+            Some(command) => {
+                for (index, line) in highlighted_command_rows(&command, theme)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut spans = vec![styled(
+                        if index == 0 { "→ $ " } else { "    " },
+                        theme.tool_call,
+                    )];
+                    spans.extend(line);
+                    rendered.extend(wrap_styled(&spans, width));
+                }
+            }
+            None => rendered.extend(rows(themed_wrapped(
+                &format!("→ {}", activity_call_label(call)),
+                width,
+                theme.tool_call,
+            ))),
+        }
         let marker = match call.status {
             Some(ToolStatus::Ok) => "✓",
             Some(ToolStatus::Err) => "✗",
@@ -1597,6 +1618,54 @@ mod tests {
             row.len() > 2,
             "command should be highlighted into its own spans, got {row:?}"
         );
+    }
+
+    /// The expansion is where argv lives in full: it must not elide the
+    /// command, and it inks it rather than falling back to a raw payload.
+    #[test]
+    fn the_expansion_shows_full_argv_and_inks_it() {
+        let theme = Theme::dark();
+        let command = "cd /workspace && git commit -m \"a message long enough that the rail would elide it\" | tail -5";
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![ActivityCall {
+                id: "shell".into(),
+                name: "bash".into(),
+                args: serde_json::json!({ "command": command }).to_string(),
+                output: "done".into(),
+                status: Some(ToolStatus::Ok),
+                workspace_root: None,
+            }],
+            heading: None,
+        };
+        let rendered = render_item(
+            &LiveContent::ActivityExpanded(activity.clone()),
+            200,
+            0,
+            &theme,
+            UiLayout::Transcript,
+        );
+        let text = rendered
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains(command), "argv was elided: {text:?}");
+        assert!(
+            !text.contains("bash({"),
+            "fell back to a raw payload: {text:?}"
+        );
+
+        // The command line carries more than one ink; the rail's summarized
+        // form is not what the expansion shows.
+        let command_row = rendered
+            .iter()
+            .find(|row| row.iter().any(|span| span.text().contains("git commit")))
+            .expect("command row");
+        assert!(command_row.len() > 2, "not highlighted: {command_row:?}");
+        let receipt = render_activity_receipt(&activity, 200, &theme);
+        let receipt_text: String = receipt[0].iter().map(|span| span.text()).collect();
+        assert!(receipt_text.contains('…'));
     }
 
     /// A failed row is red precisely so it reads differently; a fully-lit

@@ -934,6 +934,22 @@ pub(crate) fn compact_call_target_with_output(name: &str, args: &str, output: &s
     compact_call_target(name, args)
 }
 
+/// The raw shell command a call was made with, before any summarizing.
+/// The expansion shows argv in full; only the rail elides it.
+pub(crate) fn shell_command(name: &str, args: &str) -> Option<String> {
+    if name != "bash" {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct BashArgs {
+        command: Option<String>,
+    }
+    serde_json::from_str::<BashArgs>(args)
+        .ok()
+        .and_then(|parsed| parsed.command)
+        .filter(|command| !command.trim().is_empty())
+}
+
 /// The compact rail's target. Shell commands are summarized, while ordinary
 /// targets keep the same parser as the full transcript.
 pub(crate) fn compact_call_target(name: &str, args: &str) -> CallTarget {
