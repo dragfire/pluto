@@ -1,4 +1,4 @@
-//! Test-only helpers for the new-pipeline renderer tests. Everything here is
+//! Test-only helpers for the renderer tests. Everything here is
 //! `#[cfg(test)]`, so it never ships.
 
 /// Whitespace + wide-char-copy normalization. Rows are space-padded and

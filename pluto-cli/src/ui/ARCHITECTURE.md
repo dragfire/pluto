@@ -146,14 +146,14 @@ same structured `RenderLine` list, so layout and emission cannot drift.
                                         ▼
                               FrameCompiler::compile
                               ─► plan_scrollback (append-once vs live tail)
-                              ─► NewDriver
+                              ─► FrameDriver
                               ─► Backend::write  (CrosstermBackend<Stdout>,
                                                     or VirtualTerminal under test)
 ```
 
 - **Pipeline** — `FrameCompiler` compiles the layout into a `RenderFrame`,
   `plan_scrollback` splits it into append-once scrollback vs. the redrawn live
-  tail against a monotonic `EmissionState` watermark, and `NewDriver`
+  tail against a monotonic `EmissionState` watermark, and `FrameDriver`
   (driver.rs:40) renders onto any `Backend` (backend.rs:83) as a full redraw
   (rewind to the live top → clear down → emit append++live_tail → park the
   caret).

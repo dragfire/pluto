@@ -210,7 +210,7 @@ fn main() {
 mod tests {
     use super::{TodoEvent, TodoState, layout};
     use pluto_tui::contract::{Key, Reducer, UiEvent};
-    use pluto_tui::driver::NewDriver;
+    use pluto_tui::driver::FrameDriver;
     use pluto_tui::frame::FrameCompiler;
     use pluto_tui::geometry::{Position, Size};
     use pluto_tui::render::RenderFrame;
@@ -241,7 +241,7 @@ mod tests {
             viewport: size,
             ..Default::default()
         };
-        let mut driver = NewDriver::with_viewport(
+        let mut driver = FrameDriver::with_viewport(
             VirtualTerminal::new(40, 8),
             size,
             Position::new(0, 0),

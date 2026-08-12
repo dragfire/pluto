@@ -134,7 +134,7 @@ pub struct RenderLine {
 }
 
 impl RenderLine {
-    #[cfg_attr(not(test), allow(dead_code))] // exercised by tests; new-pipeline geometry
+    #[cfg_attr(not(test), allow(dead_code))] // exercised by tests; frame geometry
     pub fn new(region: Region, text: impl Into<String>) -> Self {
         Self {
             region,
@@ -145,7 +145,7 @@ impl RenderLine {
     }
 
     /// Display width of the whole line, computed from visible span text.
-    #[cfg_attr(not(test), allow(dead_code))] // exercised by tests; new-pipeline geometry
+    #[cfg_attr(not(test), allow(dead_code))] // exercised by tests; frame geometry
     pub fn display_width(&self) -> u16 {
         self.spans.iter().map(Span::display_width).sum()
     }
@@ -153,7 +153,7 @@ impl RenderLine {
     /// The plain (unstyled) text of the whole line: span text concatenated,
     /// with any ANSI in raw fragments stripped. Used for tests and width
     /// checks that inspect content independent of styling.
-    #[cfg_attr(not(test), allow(dead_code))] // exercised by tests and proptests
+    #[cfg_attr(not(test), allow(dead_code))] // exercised by tests
     pub fn plain_text(&self) -> String {
         self.spans
             .iter()
@@ -183,9 +183,9 @@ pub struct ScrollbackPlan {
 }
 
 /// The structure a `FrameCompiler` produces: the full ordered logical view of
-/// the screen (`append ++ live_tail` semantics live in the separate
-/// `ScrollbackPlanner`, not here), plus a relative cursor anchor. Purely
-/// characterizable — no watermark/state lives in the frame.
+/// the screen, plus a relative cursor anchor. The `append ++ live_tail` split
+/// is computed separately by `frame::plan_scrollback` against its watermark, so
+/// this stays purely characterizable — no state lives in the frame itself.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RenderFrame {
     pub lines: Vec<RenderLine>,

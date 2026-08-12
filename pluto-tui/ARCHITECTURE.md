@@ -57,7 +57,7 @@ follows from that.
   │   append   → emitted ONCE into native scrollback         │
   │   live_tail→ redrawn every frame                         │
   └──────────────────────────────────────────────────────────┘
-        │  ⑤ NewDriver picks a repaint strategy
+        │  ⑤ FrameDriver picks a repaint strategy
         ▼
   ┌──────────────────────────────────────────────────────────┐
   │ Backend       command(TerminalCommand) · write(RenderLine)│
@@ -71,7 +71,7 @@ follows from that.
 
 Stages ①–④ are pure. All mutable state in the render path lives in exactly two
 places: the `EmissionState` watermark and the `InlineViewport` geometry, both
-owned by `NewDriver`.
+owned by `FrameDriver`.
 
 ---
 
@@ -83,7 +83,7 @@ owned by `NewDriver`.
 | `view.rs` | `ViewContext`, `View`, `Behavior`, `FrameBuilder`, `derive_caret` |
 | `render.rs` | `Span`, `Style`, `RenderLine`, `Region`, `RenderFrame`, SGR encoding |
 | `frame.rs` | `Frame`, `FrameCompiler`, `EmissionState`, `plan_scrollback` |
-| `driver.rs` | `NewDriver` — repaint strategy selection and emission |
+| `driver.rs` | `FrameDriver` — repaint strategy selection and emission |
 | `backend.rs` | `Backend` trait, `TerminalCommand`, `CrosstermBackend` |
 | `term.rs` | `VirtualTerminal` — in-memory terminal emulator for tests |
 | `geometry.rs` | `Size`, `Rect`, `Position`, `InlineViewport`, width helpers |
@@ -282,7 +282,7 @@ from the canonical model.
 
 ## The driver: three repaint strategies
 
-`NewDriver::render` picks the cheapest correct path. This is where most of the
+`FrameDriver::render` picks the cheapest correct path. This is where most of the
 crate's subtlety lives.
 
 ```text

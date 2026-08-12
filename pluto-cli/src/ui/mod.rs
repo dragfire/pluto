@@ -27,7 +27,7 @@ mod regression_seeds {
     use crate::ui::test_utils::norm;
     use crate::ui::view;
     use pluto_tui::backend::CrosstermBackend;
-    use pluto_tui::driver::NewDriver;
+    use pluto_tui::driver::FrameDriver;
     use pluto_tui::frame::FrameCompiler;
     use pluto_tui::geometry::{Size, inline_content_width};
     use pluto_tui::render::{RenderFrame, RenderIntent};
@@ -93,7 +93,7 @@ mod regression_seeds {
         let mut screen = Screen::new();
         screen.start_session("session", "tip");
         let mut compiler = FrameCompiler::new(Theme::dark());
-        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
 
         let initial = compiler.compile_layout(
             view::normalize(
@@ -161,7 +161,7 @@ mod regression_seeds {
 
         let output = Rc::new(RefCell::new(Vec::new()));
         let backend = CrosstermBackend::with_writer(SharedWriter(Rc::clone(&output)));
-        let mut driver = NewDriver::new(backend);
+        let mut driver = FrameDriver::new(backend);
         driver.render(&frame, &RenderFrame::default()).unwrap();
         let bytes = output.borrow().clone();
         assert!(
@@ -193,7 +193,7 @@ mod regression_seeds {
             screen.cement_live();
         }
         let compiler = FrameCompiler::new(Theme::dark());
-        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
         let initial = compiler.compile_layout(
             view::normalize(&mut screen, compiler.theme(), size.width - 1, size.height),
             size,
@@ -231,7 +231,7 @@ mod regression_seeds {
         screen.start_session("session", "tip");
         screen.set_input("/");
         let compiler = FrameCompiler::new(Theme::dark());
-        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
         let initial = compiler.compile_layout(
             view::normalize(&mut screen, compiler.theme(), size.width - 1, size.height),
             size,
@@ -273,7 +273,7 @@ mod regression_seeds {
         screen.input = "unique cemented resize prompt".into();
         screen.submit_input();
         let compiler = FrameCompiler::new(Theme::dark());
-        let mut driver = NewDriver::new(VirtualTerminal::new(initial_width, height));
+        let mut driver = FrameDriver::new(VirtualTerminal::new(initial_width, height));
         driver.backend_mut().start_recording();
         let initial_content_width =
             inline_content_width(initial_width).expect("fixture has usable inline width");
@@ -375,7 +375,7 @@ mod regression_seeds {
         screen.on_reasoning_chunk("unique reasoning ".into());
         screen.on_reasoning_chunk("transcript".into());
 
-        let mut driver = NewDriver::new(VirtualTerminal::new(80, 20));
+        let mut driver = FrameDriver::new(VirtualTerminal::new(80, 20));
         let mut previous = RenderFrame::default();
         for size in [
             Size::new(34, 10),
@@ -499,7 +499,7 @@ mod regression_seeds {
         let width = inline_content_width(size.width).unwrap();
 
         let mut screen = Screen::new();
-        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
         let mut previous = RenderFrame::default();
 
         let mut render = |screen: &mut Screen, previous: &RenderFrame| {
@@ -624,17 +624,17 @@ mod regression_seeds {
         prompt: &str,
         steps: usize,
         mut step: impl FnMut(&mut Screen, usize),
-        mut after_frame: impl FnMut(usize, &NewDriver<VirtualTerminal>),
-    ) -> NewDriver<VirtualTerminal> {
+        mut after_frame: impl FnMut(usize, &FrameDriver<VirtualTerminal>),
+    ) -> FrameDriver<VirtualTerminal> {
         let compiler = FrameCompiler::new(Theme::dark());
         let registry = test_registry();
         let width = inline_content_width(size.width).unwrap();
         let mut screen = Screen::new();
-        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
         let mut previous = RenderFrame::default();
 
         let render = |screen: &mut Screen,
-                      driver: &mut NewDriver<VirtualTerminal>,
+                      driver: &mut FrameDriver<VirtualTerminal>,
                       previous: &RenderFrame| {
             let layout = view::normalize_with_registry(
                 screen,
@@ -660,7 +660,7 @@ mod regression_seeds {
         driver
     }
 
-    fn normalized_scrollback(driver: &NewDriver<VirtualTerminal>) -> Vec<String> {
+    fn normalized_scrollback(driver: &FrameDriver<VirtualTerminal>) -> Vec<String> {
         driver
             .backend()
             .scrollback_lines()

@@ -1,4 +1,4 @@
-//! Deterministic profiling of the new pipeline's resize-reflow path.
+//! Deterministic profiling of the resize-reflow path.
 //!
 //! This is intentionally an opt-in diagnostic, not a timing assertion: it
 //! counts terminal work and verifies the reflow replay stays within the cap.
@@ -13,7 +13,7 @@ use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::model::Screen;
 use crate::ui::view;
 use pluto_tui::backend::{Backend, TerminalCommand};
-use pluto_tui::driver::{NewDriver, live_count};
+use pluto_tui::driver::{FrameDriver, live_count};
 use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
 use pluto_tui::geometry::{Size, inline_content_width};
 use pluto_tui::render::{RenderFrame, RenderIntent, RenderLine, encode_line};
@@ -111,7 +111,7 @@ pub fn profile_production_resize_workload(
             + "\n```rust\nfn resize_probe(width: u16) -> u16 {\n    width.saturating_sub(2)\n}\n```\n",
     ));
 
-    let mut driver = NewDriver::new(CountingBackend::new(final_size.width, final_size.height));
+    let mut driver = FrameDriver::new(CountingBackend::new(final_size.width, final_size.height));
     let mut previous = RenderFrame::default();
     let mut metrics = ResizeWorkloadMetrics::default();
     for size in [
@@ -200,7 +200,7 @@ pub struct LargeCementAppendMetrics {
 ///
 /// Uses the same injected dependencies and public execution paths as
 /// production (`CountingBackend` + `view::normalize_with_registry` +
-/// `NewDriver::render`), per the profiling gate; no test-only helpers. The
+/// `FrameDriver::render`), per the profiling gate; no test-only helpers. The
 /// scrollback plan is mirrored via the public `plan_scrollback` watermark so
 /// `discontinuity_frames` counts frames whose append outgrows the remaining
 /// live block — the growth-repair's trigger shape.
@@ -213,7 +213,7 @@ pub fn profile_large_cement_append_workload(
     let content_width =
         inline_content_width(size.width).context("append profile width is too narrow")?;
     let mut screen = Screen::new();
-    let mut driver = NewDriver::new(CountingBackend::new(size.width, size.height));
+    let mut driver = FrameDriver::new(CountingBackend::new(size.width, size.height));
     let mut previous = RenderFrame::default();
     let mut emission = EmissionState::default();
     let mut metrics = LargeCementAppendMetrics::default();
@@ -295,7 +295,7 @@ pub fn profile_theme_switch_workload(
         screen.cement_live();
     }
 
-    let mut driver = NewDriver::new(CountingBackend::new(size.width, size.height));
+    let mut driver = FrameDriver::new(CountingBackend::new(size.width, size.height));
     let mut metrics = ThemeSwitchMetrics::default();
 
     let layout = view::normalize_with_registry(
@@ -367,7 +367,7 @@ pub fn profile_approval_workload(
     });
 
     let compiler = FrameCompiler::new(Theme::dark());
-    let mut driver = NewDriver::new(CountingBackend::new(size.width, size.height));
+    let mut driver = FrameDriver::new(CountingBackend::new(size.width, size.height));
     let initial = compiler.compile_layout(
         view::layout_with_registry(
             &screen,
@@ -425,7 +425,7 @@ pub fn profile_auto_approve_status_workload(
     screen.set_auto_approve(true);
     screen.set_model("provider/model".into());
     let compiler = FrameCompiler::new(Theme::dark());
-    let mut driver = NewDriver::new(CountingBackend::new(size.width, size.height));
+    let mut driver = FrameDriver::new(CountingBackend::new(size.width, size.height));
     let mut previous = compiler.compile_layout(
         view::layout_with_registry(
             &screen,

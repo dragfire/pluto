@@ -179,7 +179,7 @@ impl<W: Write> Backend for CrosstermBackend<W> {
 #[cfg(test)]
 mod encoder_tests {
     use super::{Backend, ClearMode, CrosstermBackend, TerminalCommand};
-    use crate::driver::NewDriver;
+    use crate::driver::FrameDriver;
     use crate::geometry::Size;
     use crate::render::{Region, RenderFrame, RenderLine};
 
@@ -233,14 +233,14 @@ mod encoder_tests {
         assert_eq!(encoded(&[], Some(&line)), "payload");
     }
 
-    /// Integration: the new driver drives the real Crossterm encoder end to
+    /// Integration: the frame driver drives the real Crossterm encoder end to
     /// end. Three body lines must produce exactly two CRLF advances and no
     /// trailing advance after the final line — the byte stream shows the full
     /// semantic sequence (hide → clear → write/NewLine/write → show).
     #[test]
     fn new_driver_renders_structured_lines_through_crossterm_backend() {
         let backend = CrosstermBackend::with_writer(Vec::new());
-        let mut driver = NewDriver::new(backend);
+        let mut driver = FrameDriver::new(backend);
         let frame = RenderFrame {
             lines: vec![
                 RenderLine::new(Region::Live, "alpha"),

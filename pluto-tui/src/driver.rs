@@ -1,4 +1,4 @@
-//! The new-pipeline driver (`NewDriver`): renders a compiled `RenderFrame`
+//! The frame driver (`FrameDriver`): renders a compiled `RenderFrame`
 //! onto any `Backend` — the production `CrosstermBackend`, or the
 //! `VirtualTerminal` model under test. It uses a surgical in-place update when
 //! the live block is stable, otherwise a full redraw or explicit reflow, with
@@ -11,7 +11,7 @@ use crate::render::{
     CursorTarget, Region, RenderFrame, RenderIntent, RenderLine, ScrollbackPlan, encode_line,
 };
 
-/// Renders a compiled frame onto any `Backend` through the new pipeline. This
+/// Renders a compiled frame onto any `Backend`. This
 /// selects a surgical in-place update when the live block is stable; otherwise
 /// it redraws (rewind → clear down → emit append++live_tail → park).
 ///
@@ -20,7 +20,7 @@ use crate::render::{
 /// `TerminalCommand::NewLine` between rows — never after the final row), while
 /// cursor/screen state goes through `Backend::command`. Tests bind it to
 /// `VirtualTerminal`; `CrosstermBackend` is the production shape.
-pub struct NewDriver<B> {
+pub struct FrameDriver<B> {
     backend: B,
     emission: EmissionState,
     pending_resize: bool,
@@ -28,7 +28,7 @@ pub struct NewDriver<B> {
     resize_reflow_max_rows: Option<usize>,
 }
 
-impl<B: Backend> NewDriver<B> {
+impl<B: Backend> FrameDriver<B> {
     pub fn new(backend: B) -> Self {
         Self::with_viewport(backend, Size::new(1, 1), Position::new(0, 0), Some(10_000))
     }
@@ -547,7 +547,7 @@ fn cement_inline_rows(history_len: usize, area_y: u16, old_area_y: u16) -> usize
 }
 #[cfg(test)]
 mod tests {
-    use super::NewDriver;
+    use super::FrameDriver;
     use crate::backend::{Backend, ClearMode, TerminalCommand, test::TestBackend};
     use crate::frame::complete_emission_state;
     use crate::geometry::{Position, Size};
@@ -569,7 +569,7 @@ mod tests {
             cursor: None,
             viewport: Size::new(80, 24),
         };
-        let mut driver = NewDriver::new(TestBackend::new());
+        let mut driver = FrameDriver::new(TestBackend::new());
         driver.render(&frame, &RenderFrame::default()).unwrap();
 
         let backend = driver.backend();
@@ -617,7 +617,7 @@ mod tests {
             ],
             ..initial.clone()
         };
-        let mut driver = NewDriver::new(TestBackend::new());
+        let mut driver = FrameDriver::new(TestBackend::new());
         driver.render(&initial, &RenderFrame::default()).unwrap();
         let command_count = driver.backend().commands.len();
         let write_count = driver.backend().lines.len();
@@ -662,7 +662,7 @@ mod tests {
             }),
             viewport: size,
         };
-        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
         driver.render(&initial, &RenderFrame::default()).unwrap();
 
         let resized = RenderFrame {
@@ -776,7 +776,7 @@ mod tests {
     #[test]
     fn every_reflow_backend_failure_attempts_terminal_cleanup() {
         let frame = cleanup_reflow_frame();
-        let mut successful = NewDriver::with_viewport(
+        let mut successful = FrameDriver::with_viewport(
             FailingBackend::default(),
             frame.viewport,
             Position::new(0, 0),
@@ -788,7 +788,7 @@ mod tests {
         let boundary_count = successful.backend().boundaries.len();
 
         for fail_at in 0..boundary_count {
-            let mut driver = NewDriver::with_viewport(
+            let mut driver = FrameDriver::with_viewport(
                 FailingBackend::failing_at(fail_at),
                 frame.viewport,
                 Position::new(0, 0),

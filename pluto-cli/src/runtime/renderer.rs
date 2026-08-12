@@ -4,17 +4,17 @@ use anyhow::Result;
 
 use crate::ui::state::UiState;
 use pluto_tui::backend::CrosstermBackend;
-use pluto_tui::driver::NewDriver;
+use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::FrameCompiler;
 use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::{RenderFrame, RenderIntent};
 use pluto_tui::theme::Theme;
 
 /// The active render pipeline. Built from the new `FrameCompiler` +
-/// `NewDriver` path only.
+/// `FrameDriver` path only.
 pub(super) struct ActiveRenderer {
     compiler: FrameCompiler,
-    driver: NewDriver<CrosstermBackend<std::io::Stdout>>,
+    driver: FrameDriver<CrosstermBackend<std::io::Stdout>>,
     previous: RenderFrame,
     reflow: TranscriptReflowState,
     resize_reflow_max_rows: Option<usize>,
@@ -116,7 +116,7 @@ impl ActiveRenderer {
         let size = Size::new(width, height);
         Self {
             compiler: FrameCompiler::new(theme),
-            driver: NewDriver::with_viewport(
+            driver: FrameDriver::with_viewport(
                 CrosstermBackend::new(),
                 size,
                 initial_cursor,
@@ -206,7 +206,7 @@ impl ActiveRenderer {
         self.reflow.pending_until = Some(now + RESIZE_QUIET_PERIOD);
     }
 
-    /// Normalize/cement once, then emit through the new pipeline.
+    /// Normalize/cement once, then emit through the frame driver.
     /// Rows between the caret and the bottom of the frame last drawn — the
     /// composer's lower border and the status line. Anything printed after the
     /// UI has to clear them, or it lands on top of the frame instead of below

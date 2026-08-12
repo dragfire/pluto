@@ -1,5 +1,5 @@
 //! Terminal operation model and the in-memory `VirtualTerminal` used as the
-//! new pipeline's test/backfill terminal (via its `Backend` adapter).
+//! framework test/backfill terminal (via its `Backend` adapter).
 
 use std::io::Result;
 
@@ -32,7 +32,7 @@ pub enum TermOp {
     ClearLine,
     /// Advance to the start of the next line (CR + LF); at the bottom this
     /// scrolls the region into scrollback. Constructed by the `Backend`
-    /// adapter for the new pipeline.
+    /// adapter for the frame driver.
     Newline,
     Write(String),
 }
@@ -278,7 +278,7 @@ impl VirtualTerminal {
     }
 }
 
-/// Production `Backend` adapter so the new pipeline's driver can target the
+/// Production `Backend` adapter so the frame driver can target the
 /// same `VirtualTerminal` model the renderer drives through `exec`. Each
 /// semantic `TerminalCommand` translates to the matching `TermOp`; line
 /// content reaches the model as a plain `Write`.

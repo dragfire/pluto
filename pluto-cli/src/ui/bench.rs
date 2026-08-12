@@ -9,7 +9,7 @@ use pluto_engine::tools::ApprovalReason;
 use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::model::{Screen, UiLayout};
 use crate::ui::view;
-use pluto_tui::driver::NewDriver;
+use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
 use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::{RenderFrame, RenderIntent};
@@ -234,7 +234,7 @@ impl RenderCase {
                 // Turn 0 begins mid-stream; the cycle driver fires
                 // `TurnComplete` and starts the next turn on each iteration,
                 // so every consolidated frame hits the non-purge large-cement
-                // append path (`NewDriver::render_explicit`) with the live
+                // append path (`FrameDriver::render_explicit`) with the live
                 // block shrinking far below its streaming height.
                 screen.input = "benchmark tall answer turn 0".to_string();
                 screen.submit_input();
@@ -442,7 +442,7 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
         return new_theme_switch_cycle(case);
     }
     let compiler = FrameCompiler::new(Theme::dark());
-    let mut driver = NewDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
+    let mut driver = FrameDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
     let previous = RenderFrame::default();
     let content_width = inline_content_width(case.size.width)
         .expect("benchmark widths have an inline content column");
@@ -456,7 +456,7 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
     let frame = compiler.compile_layout(normalized, case.size);
     driver
         .render(&frame, &previous)
-        .expect("virtual new renderer");
+        .expect("virtual frame driver");
     if case.workload == Workload::ModelPicker {
         let mut previous_overlay = frame.clone();
         for character in "model".chars() {
@@ -563,7 +563,7 @@ fn resize_sizes(final_size: Size) -> [Size; 3] {
 
 fn new_resize_cycle(mut case: RenderCase) -> usize {
     let compiler = FrameCompiler::new(Theme::dark());
-    let mut driver = NewDriver::with_viewport(
+    let mut driver = FrameDriver::with_viewport(
         VirtualTerminal::new(case.size.width, case.size.height),
         case.size,
         Position::new(0, 0),
@@ -614,7 +614,7 @@ const THEME_SWITCH_TURNS: usize = 150;
 /// change — a theme swap has neither.
 fn new_theme_switch_cycle(mut case: RenderCase) -> usize {
     let mut compiler = FrameCompiler::new(Theme::dark());
-    let mut driver = NewDriver::with_viewport(
+    let mut driver = FrameDriver::with_viewport(
         VirtualTerminal::new(case.size.width, case.size.height),
         case.size,
         Position::new(0, 0),
@@ -751,7 +751,7 @@ fn tall_answer(turn: usize) -> String {
 /// `Screen::flush_batch` and cements the group — and its frame.
 fn new_tool_batch_cycle(mut case: RenderCase) -> usize {
     let compiler = FrameCompiler::new(Theme::dark());
-    let mut driver = NewDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
+    let mut driver = FrameDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
     let content_width = inline_content_width(case.size.width)
         .expect("benchmark widths have an inline content column");
     let mut previous = RenderFrame::default();
@@ -785,17 +785,17 @@ fn new_tool_batch_cycle(mut case: RenderCase) -> usize {
 }
 
 /// Drives repeated turn cycles — stream a tall answer, `TurnComplete`, next
-/// prompt — through the ordinary non-purge render path (`NewDriver::render`),
+/// prompt — through the ordinary non-purge render path (`FrameDriver::render`),
 /// so each consolidated frame cements a large append while the live block
 /// shrinks: the discontinuity case repaired by `driver::cement_inline_rows`.
 ///
 /// Profilers must use the same injected dependencies and public execution
 /// paths as production (`VirtualTerminal`, `FrameCompiler`, `view::normalize`,
-/// `NewDriver::render`), with no test-only helpers. Returns the same
+/// `FrameDriver::render`), with no test-only helpers. Returns the same
 /// scrollback + visible row count shape as the other end-to-end workloads.
 fn new_large_cement_append_cycle(mut case: RenderCase) -> usize {
     let compiler = FrameCompiler::new(Theme::dark());
-    let mut driver = NewDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
+    let mut driver = FrameDriver::new(VirtualTerminal::new(case.size.width, case.size.height));
     let content_width = inline_content_width(case.size.width)
         .expect("benchmark widths have an inline content column");
     let mut previous = RenderFrame::default();
@@ -832,7 +832,7 @@ mod tests {
     use crate::ui::frame::ScreenCompile;
     use crate::ui::model::{CementedItem, LiveContent, Screen, UiLayout};
     use std::sync::Arc;
-    use pluto_tui::driver::NewDriver;
+    use pluto_tui::driver::FrameDriver;
     use pluto_tui::frame::FrameCompiler;
     use pluto_tui::geometry::Size;
     use pluto_tui::render::RenderFrame;
@@ -940,7 +940,7 @@ mod tests {
             ));
         }
         let compiler = FrameCompiler::new(Theme::dark());
-        let mut driver = NewDriver::new(VirtualTerminal::new(size.width, size.height));
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
         driver.backend_mut().start_recording();
         let initial = compiler.compile_with_registry(&screen, &registry, size);
         driver

@@ -13,7 +13,7 @@
 //! RenderFrame     carries region/cement info + a relative cursor target
 //!   │
 //!   ▼
-//! ScrollbackPlanner   stateful watermark — which cement rows emit once
+//! plan_scrollback      stateful watermark — which cement rows emit once
 //!   │
 //!   ▼
 //! ScrollbackPlan{ append, live_tail }   → a backend/diff renders it
