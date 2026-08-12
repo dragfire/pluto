@@ -35,7 +35,7 @@ async fn escape_cancels_provider_request_and_permits_another_prompt() {
     let session = TmuxSession::start(
         IsolatedHome::openai(&base_url),
         LaunchSpec {
-            binary: Path::new(env!("CARGO_BIN_EXE_pluto-cli")),
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
             args: Vec::new(),
             workspace,
             width: 100,
@@ -339,7 +339,7 @@ async fn double_ctrl_c_exits_cleanly() {
     let session = TmuxSession::start(
         IsolatedHome::mock_playback(),
         LaunchSpec {
-            binary: Path::new(env!("CARGO_BIN_EXE_pluto-cli")),
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
             args: vec!["--mock-playback".into(), fixture.display().to_string()],
             workspace,
             width: 100,
@@ -559,7 +559,7 @@ fn launch_openai(home: IsolatedHome, workspace: &Path, args: Vec<String>) -> Tmu
     TmuxSession::start(
         home,
         LaunchSpec {
-            binary: Path::new(env!("CARGO_BIN_EXE_pluto-cli")),
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
             args,
             workspace,
             width: 100,

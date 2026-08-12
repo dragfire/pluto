@@ -55,7 +55,7 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
     let workspace = package
         .parent()
         .expect("pluto-cli package has a workspace parent");
-    let binary = Path::new(env!("CARGO_BIN_EXE_pluto-cli"));
+    let binary = Path::new(env!("CARGO_BIN_EXE_pluto"));
     // A fixture of its own, whose last line sits ten minutes out so playback
     // never reaches the `Quit` that `play_automated` sends when a timeline
     // runs dry. `complex.jsonl` quits at 1850 ms — once pluto exits, the
@@ -158,7 +158,7 @@ fn theme_switch_repaints_cemented_native_history() {
     let workspace = package
         .parent()
         .expect("pluto-cli package has a workspace parent");
-    let binary = Path::new(env!("CARGO_BIN_EXE_pluto-cli"));
+    let binary = Path::new(env!("CARGO_BIN_EXE_pluto"));
     // The same never-quitting fixture the resize test uses: playback must
     // outlive the switch, or the alternate screen goes with the process.
     let fixture = package.join("fixtures/resize-reflow.jsonl");
@@ -242,7 +242,7 @@ fn model_switch_closes_the_palette_without_a_blank_band() {
     let workspace = package
         .parent()
         .expect("pluto-cli package has a workspace parent");
-    let binary = Path::new(env!("CARGO_BIN_EXE_pluto-cli"));
+    let binary = Path::new(env!("CARGO_BIN_EXE_pluto"));
     // A fixture of its own, identical to `resize-reflow` except that the turn
     // is held open. What this test proves — that the rejection notice owns
     // exactly one separator before the live transcript — only exists while the

@@ -29,9 +29,9 @@ fn main() -> Result<()> {
     let mut theme_file = current_theme_file(&args.source)?;
     Theme::load_file(&theme_file)
         .with_context(|| format!("failed to load theme file {}", theme_file.display()))?;
-    build_pluto_cli()?;
+    build_pluto()?;
 
-    let binary = pluto_cli_binary()?;
+    let binary = pluto_binary()?;
     let mut child = Some(spawn_playback(&binary, &args.playback_args, &theme_file)?);
     let mut current_fingerprint = fingerprint(&theme_file)?;
 
@@ -120,7 +120,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<WatchArgs> {
             }
             set_source(&mut source, ThemeSource::Downloads(PathBuf::from(path)))?;
         } else {
-            bail!("unknown watcher argument {argument:?}; put pluto-cli arguments after --");
+            bail!("unknown watcher argument {argument:?}; put pluto arguments after --");
         }
         index += 1;
     }
@@ -150,28 +150,28 @@ fn set_source(target: &mut Option<ThemeSource>, source: ThemeSource) -> Result<(
     Ok(())
 }
 
-fn build_pluto_cli() -> Result<()> {
+fn build_pluto() -> Result<()> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let status = Command::new(cargo)
-        .args(["build", "-p", "pluto-cli", "--bin", "pluto-cli"])
+        .args(["build", "-p", "pluto-cli", "--bin", "pluto"])
         .status()
-        .context("failed to invoke cargo build for pluto-cli")?;
+        .context("failed to invoke cargo build for pluto")?;
     if !status.success() {
-        bail!("cargo build for pluto-cli failed with {status}");
+        bail!("cargo build for pluto failed with {status}");
     }
     Ok(())
 }
 
-fn pluto_cli_binary() -> Result<PathBuf> {
+fn pluto_binary() -> Result<PathBuf> {
     let mut path = std::env::current_exe().context("failed to locate watcher executable")?;
     path.set_file_name(if cfg!(windows) {
-        "pluto-cli.exe"
+        "pluto.exe"
     } else {
-        "pluto-cli"
+        "pluto"
     });
     if !path.is_file() {
         bail!(
-            "built pluto-cli executable was not found at {}",
+            "built pluto executable was not found at {}",
             path.display()
         );
     }

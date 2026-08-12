@@ -35,12 +35,12 @@ jobs:
         env:
           SOURCE_DATE_EPOCH: "0"
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/workspace -C link-arg=-Wl,--build-id=none"
-        run: cargo build --locked --release --target x86_64-unknown-linux-musl -p pluto-cli --bin pluto-cli
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl -p pluto-cli --bin pluto
       - name: Package
         shell: bash
         run: |
           set -euo pipefail
-          install -Dm0555 target/x86_64-unknown-linux-musl/release/pluto-cli dist/pluto
+          install -Dm0555 target/x86_64-unknown-linux-musl/release/pluto dist/pluto
           sha256sum dist/pluto > dist/pluto-linux-x86_64.sha256
           {
             printf 'pluto_version=%s\n' "${GITHUB_REF_NAME#v}"
