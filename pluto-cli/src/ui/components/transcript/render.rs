@@ -773,10 +773,19 @@ fn render_activity_rail(
     settled: bool,
 ) -> Vec<Row> {
     if activity.calls.is_empty() {
-        let marker = if activity.heading.is_some() {
-            "∴"
-        } else {
-            "·"
+        // The heading is pinned and no call row exists yet, so this row is the
+        // only thing on screen between the first complete reasoning sentence
+        // and the first dispatched tool — a window that spans the rest of the
+        // thought plus the provider's tail. A static marker there renders an
+        // identical frame every tick and reads as a hung UI, so the marker is
+        // the liveness signal. Settled receipts keep the resting shape.
+        let marker = match (settled, activity.heading.is_some()) {
+            (true, true) => REASONING_FRAMES[0],
+            (true, false) => "·",
+            (false, true) => {
+                REASONING_FRAMES[(tick / REASONING_FRAME_TICKS) % REASONING_FRAMES.len()]
+            }
+            (false, false) => SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
         };
         let color = if activity.heading.is_some() {
             theme.reasoning
@@ -1090,6 +1099,58 @@ mod tests {
             &Theme::dark(),
             UiLayout::Transcript,
         );
+        let text: String = rendered[0].iter().map(|span| span.text()).collect();
+        assert_eq!(text, "∴ Inspecting the workspace.");
+    }
+
+    /// Pinning the heading removed the only changing text from this state, so
+    /// the marker has to carry the motion. Without it the pre-first-tool window
+    /// renders an identical frame every tick and reads as a hung UI.
+    #[test]
+    fn compact_activity_before_any_tool_animates_across_ticks() {
+        let row_text = |activity: &ActivityState, tick: usize| -> String {
+            render_item(
+                &LiveContent::Activity(activity.clone()),
+                120,
+                tick,
+                &Theme::dark(),
+                UiLayout::Transcript,
+            )[0]
+            .iter()
+            .map(|span| span.text())
+            .collect()
+        };
+
+        let with_heading = ActivityState {
+            reasoning: ReasoningState::new("Inspecting the workspace. ".into()),
+            calls: Vec::new(),
+            heading: Some("Inspecting the workspace.".into()),
+        };
+        let resting = row_text(&with_heading, 0);
+        let later = row_text(&with_heading, super::REASONING_FRAME_TICKS);
+        assert_ne!(resting, later);
+        // The pin still holds: only the marker moves.
+        assert!(resting.ends_with(" Inspecting the workspace."));
+        assert!(later.ends_with(" Inspecting the workspace."));
+
+        let without_heading = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: Vec::new(),
+            heading: None,
+        };
+        assert_ne!(row_text(&without_heading, 0), row_text(&without_heading, 1));
+    }
+
+    /// A cemented receipt is settled text: the marker stops moving, so replayed
+    /// scrollback does not depend on the tick it happened to be rendered at.
+    #[test]
+    fn compact_reasoning_only_receipt_rests_regardless_of_tick() {
+        let activity = ActivityState {
+            reasoning: ReasoningState::new("Inspecting the workspace. ".into()),
+            calls: Vec::new(),
+            heading: Some("Inspecting the workspace.".into()),
+        };
+        let rendered = render_activity_receipt(&activity, 120, &Theme::dark());
         let text: String = rendered[0].iter().map(|span| span.text()).collect();
         assert_eq!(text, "∴ Inspecting the workspace.");
     }
