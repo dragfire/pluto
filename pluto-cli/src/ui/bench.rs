@@ -279,10 +279,21 @@ impl RenderCase {
                         _ => "list_directory",
                     };
                     let id = format!("compact-{index}");
+                    // Each tool is given the argument key it actually receives
+                    // in production: a bash call keyed on `path` never reaches
+                    // `shell_summary` or the command highlighter, so the
+                    // workload would miss the rail's most expensive row.
+                    let args = if name == "bash" {
+                        format!(
+                            r#"{{"command":"cd /workspace && cargo test -p pluto-cli module_{index} 2>&1 | tail -20"}}"#
+                        )
+                    } else {
+                        format!(r#"{{"absolute_path":"src/module_{index}.rs"}}"#)
+                    };
                     screen.on_event(AgentEvent::ToolStarted {
                         id: id.clone(),
                         name: name.into(),
-                        args: format!("{{\"path\":\"src/module_{index}.rs\"}}"),
+                        args,
                     });
                     screen.on_event(AgentEvent::ToolResult {
                         id,
