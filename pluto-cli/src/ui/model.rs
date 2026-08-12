@@ -35,21 +35,6 @@ pub enum LiveContent {
     /// cemented transcript item; expansion adds a new companion item.
     ActivityReceipt(ActivityState),
     ActivityExpanded(ActivityState),
-    /// A successful file mutation promoted out of a compact receipt so its
-    /// path and diffstat remain individually visible.
-    ActivityEdit {
-        name: String,
-        args: String,
-        output: String,
-    },
-    /// Failed/cancelled calls stay visible in compact mode with their exact
-    /// status and output; unlike a receipt this is intentionally not muted.
-    ActivityFailure {
-        name: String,
-        args: String,
-        output: String,
-        status: ToolStatus,
-    },
     ToolComplete {
         name: String,
         args: String,
@@ -290,7 +275,7 @@ fn first_complete_headline(text: &str) -> Option<String> {
     for (index, character) in text.char_indices() {
         if character == '\n' {
             let candidate = normalize_headline(&text[candidate_start..index]);
-            if !candidate.is_empty() {
+            if is_work_headline(&candidate) {
                 return Some(candidate);
             }
             candidate_start = index + character.len_utf8();
@@ -299,13 +284,38 @@ fn first_complete_headline(text: &str) -> Option<String> {
             if matches!(candidate.chars().next_back(), Some('.' | '!' | '?')) {
                 candidate_start = index + character.len_utf8();
                 let normalized = normalize_headline(candidate);
-                if !normalized.is_empty() {
+                if is_work_headline(&normalized) {
                     return Some(normalized);
                 }
             }
         }
     }
     None
+}
+
+/// Whether a reasoning sentence describes the *work* rather than the request.
+///
+/// Models routinely open by narrating the prompt back — "The user is asking me
+/// to solve fibonacci in typescript." — and because the heading is pinned for
+/// the whole segment, such a sentence would sit above the rail restating what
+/// was already typed one line above it. Skipping these lets the pin land on the
+/// first sentence that says something the user does not already know.
+fn is_work_headline(candidate: &str) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    const REQUEST_OPENERS: [&str; 6] = [
+        "the user ",
+        "user is ",
+        "user wants ",
+        "the request ",
+        "they want ",
+        "they are asking ",
+    ];
+    let lowered = candidate.to_lowercase();
+    !REQUEST_OPENERS
+        .iter()
+        .any(|opener| lowered.starts_with(opener))
 }
 
 impl LiveContent {
@@ -2230,6 +2240,38 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
+    /// Models routinely open by narrating the prompt back. Because the heading
+    /// is pinned for the whole segment, such a sentence would sit above the
+    /// rail restating what the user typed one line above it.
+    #[test]
+    fn pinned_headings_skip_sentences_that_restate_the_request() {
+        use super::first_complete_headline;
+        assert_eq!(
+            first_complete_headline(
+                "The user is asking me to solve fibonacci in typescript. \
+                 I will write the file and run it. "
+            )
+            .as_deref(),
+            Some("I will write the file and run it.")
+        );
+        assert_eq!(
+            first_complete_headline("The user says \"run it\". Running the script now. ")
+                .as_deref(),
+            Some("Running the script now.")
+        );
+        // A sentence that merely mentions the user is not a restatement.
+        assert_eq!(
+            first_complete_headline("Checking what the user config sets. ").as_deref(),
+            Some("Checking what the user config sets.")
+        );
+        // Nothing but restatement leaves the heading unset, which renders the
+        // neutral `Working…` label rather than an empty rail heading.
+        assert_eq!(
+            first_complete_headline("The user wants a file. The user is asking for it. "),
+            None
+        );
+    }
+
     use super::{
         ActivityDetail, CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Rail, ReasoningState,
         Screen, UiEffect, UiLayout, paragraph_boundary,

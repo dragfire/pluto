@@ -166,15 +166,6 @@ pub(crate) fn render_cemented_item(
         }
         LiveContent::ActivityReceipt(activity) => render_activity_receipt(activity, width, theme),
         LiveContent::ActivityExpanded(activity) => render_activity_expanded(activity, width, theme),
-        LiveContent::ActivityEdit { name, args, output } => {
-            render_activity_edit(name, args, output, width, theme)
-        }
-        LiveContent::ActivityFailure {
-            name,
-            args,
-            output,
-            status,
-        } => render_activity_failure(name, args, output, *status, width, theme),
         // Cemented reasoning is settled text: the marker stops animating, and
         // a clipped window earns its `ctrl+o` hint (offered only once thinking
         // is done — the hint would be a moving target mid-stream).
@@ -555,8 +546,6 @@ pub(crate) fn render_item(
         LiveContent::Activity(activity) => render_activity_live(activity, width, tick, theme),
         LiveContent::ActivityReceipt(activity) => render_activity_receipt(activity, width, theme),
         LiveContent::ActivityExpanded(activity) => render_activity_expanded(activity, width, theme),
-        LiveContent::ActivityEdit { .. } => Vec::new(),
-        LiveContent::ActivityFailure { .. } => Vec::new(),
         // Expanded on request, so it renders in both layouts — same override
         // `ToolExpanded` makes.
         LiveContent::ReasoningExpanded(text) => render_expanded_reasoning(text, width, theme),
@@ -607,7 +596,8 @@ fn activity_call_label(call: &ActivityCall) -> String {
 }
 
 fn activity_single_label(call: &ActivityCall) -> String {
-    let target = toolview::compact_call_target(&call.name, &call.args).activity_text();
+    let target = toolview::compact_call_target_with_output(&call.name, &call.args, &call.output)
+        .activity_text();
     let class = toolview::call_class(&call.name);
     let label = match class {
         toolview::CallClass::Opaque { .. } => call.name.clone(),
@@ -623,7 +613,8 @@ fn activity_single_label(call: &ActivityCall) -> String {
 }
 
 fn activity_phase_label(call: &ActivityCall, settled: bool) -> String {
-    let target = toolview::compact_call_target(&call.name, &call.args).activity_text();
+    let target = toolview::compact_call_target_with_output(&call.name, &call.args, &call.output)
+        .activity_text();
     let class = toolview::call_class(&call.name);
     let verb = if settled {
         class.past()
@@ -741,7 +732,7 @@ fn activity_group_label(row: &FoldedActivityRow<'_>, settled: bool) -> String {
 }
 
 fn activity_target(call: &ActivityCall) -> String {
-    toolview::compact_call_target(&call.name, &call.args).activity_text()
+    toolview::compact_call_target_with_output(&call.name, &call.args, &call.output).activity_text()
 }
 
 /// The span run for one rail row: marker, then label.
@@ -769,7 +760,9 @@ fn activity_row_spans(
                 toolview::CallClass::Shell { .. }
             )
         {
-            let command = toolview::compact_call_target(&call.name, &call.args).activity_text();
+            let command =
+                toolview::compact_call_target_with_output(&call.name, &call.args, &call.output)
+                    .activity_text();
             if !command.trim().is_empty() {
                 let mut spans = vec![
                     styled(&format!("{marker} "), color),
@@ -918,7 +911,35 @@ fn render_activity_rail(
         )]];
     }
 
-    let rows = fold_activity_calls(&activity.calls);
+    let folded = fold_activity_calls(&activity.calls);
+    // While live, every call gets a row: the rail is the only feedback there
+    // is, and hiding an edit or a failure until the segment settles would leave
+    // a long turn silent about exactly the events that matter most. Once
+    // settled they render below in full, so a row here would repeat them.
+    //
+    // The fold runs over the *whole* chronology first and promoted rows are
+    // dropped afterwards, so a promoted call still separates the runs on either
+    // side of it. Filtering before folding would let two reads either side of a
+    // failed read collapse into one row and claim an adjacency that never held.
+    let rows: Vec<&FoldedActivityRow<'_>> = folded
+        .iter()
+        .filter(|row| !(settled && row.calls.iter().all(is_promoted_call)))
+        .collect();
+    if rows.is_empty() {
+        // The count and heading still frame the promoted rows that follow, but
+        // a box drawn around no rows reads as a rendering fault.
+        return vec![vec![styled(
+            &truncate_middle(
+                &format!(
+                    "∴ {} · {}",
+                    activity_progress_heading(activity),
+                    tool_count_label(activity.calls.len())
+                ),
+                width as usize,
+            ),
+            theme.muted,
+        )]];
+    }
     let hidden_rows = rows.len().saturating_sub(MAX_LIVE_ACTIVITY_ROWS);
     let hidden_calls = rows
         .iter()
@@ -982,18 +1003,60 @@ fn tool_count_label(count: usize) -> String {
     format!("{count} {}", if count == 1 { "tool" } else { "tools" })
 }
 
+/// Whether a call is shown in full beneath the receipt rather than as a rail
+/// row. A successful mutation carries a diffstat worth reading and a failure
+/// carries an error the user has to act on; every other call is adequately
+/// described by its one-line row.
+fn is_promoted_call(call: &ActivityCall) -> bool {
+    match call.status {
+        Some(ToolStatus::Ok) => toolview::is_mutation(&call.name),
+        Some(ToolStatus::Err | ToolStatus::Cancelled) => true,
+        None => false,
+    }
+}
+
 fn render_activity_receipt(activity: &ActivityState, width: u16, theme: &Theme) -> Vec<Row> {
+    let promoted: Vec<&ActivityCall> = activity
+        .calls
+        .iter()
+        .filter(|call| is_promoted_call(call))
+        .collect();
+    let lone_call = activity.calls.len() == 1 && activity.heading.is_none();
     // A heading is part of the receipt once reasoning has established it, even
     // when the turn made only one call. Legacy/no-heading one-call receipts
     // retain their bare row so native scrollback and reflow stay unchanged.
-    if activity.calls.len() == 1 && activity.heading.is_none() {
+    if lone_call && promoted.is_empty() {
         let folded = fold_activity_calls(&activity.calls);
         if let [row] = folded.as_slice() {
             let spans = activity_row_spans(row, true, 0, theme);
             return vec![truncate_middle_spans(&spans, width as usize)];
         }
     }
-    render_activity_rail(activity, width, 0, theme, true)
+    // A turn that did one thing and promoted it is fully described by that
+    // block; a receipt above it would only restate a count of one.
+    let mut rendered = if lone_call && promoted.len() == 1 {
+        Vec::new()
+    } else {
+        render_activity_rail(activity, width, 0, theme, true)
+    };
+    // In segment order, below the receipt they belong to.
+    for call in promoted {
+        rendered.extend(render_promoted_call(call, width, theme));
+    }
+    rendered
+}
+
+/// One promoted call, rendered in full beneath the receipt it belongs to.
+fn render_promoted_call(call: &ActivityCall, width: u16, theme: &Theme) -> Vec<Row> {
+    match call.status {
+        Some(ToolStatus::Ok) => {
+            render_activity_edit(&call.name, &call.args, &call.output, width, theme)
+        }
+        Some(status) => {
+            render_activity_failure(&call.name, &call.args, &call.output, status, width, theme)
+        }
+        None => Vec::new(),
+    }
 }
 
 fn render_activity_expanded(activity: &ActivityState, width: u16, theme: &Theme) -> Vec<Row> {
@@ -1039,13 +1102,35 @@ fn render_activity_edit(
     theme: &Theme,
 ) -> Vec<Row> {
     let view = tool_view(name, args, output);
-    vec![vec![styled(
+    let mut rendered = vec![vec![styled(
         &truncate_middle(
             &format!("✓ {}", view.headline_with_detail()),
             width as usize,
         ),
         theme.tool_result,
-    )]]
+    )]];
+    // Show the diff when it fits the budget `tool_view` already sizes for a
+    // mutation; fall back to the diffstat alone when it does not. `+66 -0` is
+    // the whole story for a new file, but for a surgical `+2 -1` it says
+    // nothing actionable, and those are the edits worth reading. The threshold
+    // is the budget the verbose transcript already uses, so this reuses a
+    // decision rather than inventing a second one.
+    if view.is_truncated() {
+        let hidden = view.hidden_lines();
+        let hint = if hidden == 0 {
+            "  … diff truncated · ctrl+o to expand".to_owned()
+        } else {
+            format!("  … +{hidden} lines · ctrl+o to expand")
+        };
+        rendered.extend(rows(themed_wrapped(&hint, width, theme.muted)));
+    } else {
+        rendered.extend(trim_trailing_blank_rows(view.rows(
+            view.len(),
+            body_width(width),
+            theme,
+        )));
+    }
+    rendered
 }
 
 fn render_activity_failure(
@@ -1066,7 +1151,14 @@ fn render_activity_failure(
         width,
         color,
     ));
-    rendered.extend(rows(themed_wrapped(output, width, theme.muted)));
+    // An empty output would otherwise contribute a blank row to scrollback.
+    if !output.trim().is_empty() {
+        rendered.extend(trim_trailing_blank_rows(rows(themed_wrapped(
+            output,
+            width,
+            theme.muted,
+        ))));
+    }
     rendered
 }
 
@@ -1590,10 +1682,17 @@ mod tests {
             .iter()
             .map(|row| row.iter().map(|span| span.text()).collect::<String>())
             .collect::<Vec<_>>();
-        assert_eq!(lines.len(), 5);
-        assert!(lines[1].starts_with("│ ✓ Read"));
-        assert!(lines[2].starts_with("│ ✗ Read"));
-        assert!(lines[3].starts_with("│ ✓ Read"));
+        // The failure is promoted below the receipt with its own marker, and
+        // the reads either side of it stay separate rows: a promoted call no
+        // longer occupies the rail but still breaks the fold run, so the rail
+        // never claims an adjacency the chronology did not have.
+        assert!(lines[0].contains("· 3 tools"));
+        assert_eq!(lines[1], "│ ✓ Read src/one.rs");
+        assert_eq!(lines[2], "│ ✓ Read src/three.rs");
+        assert_eq!(lines[3], "╰─");
+        assert!(lines[4].starts_with("✗ "));
+        assert!(lines[4].contains("two.rs"));
+        assert!(!lines.iter().any(|line| line.starts_with("│ ✗")));
     }
 
     #[test]
@@ -1671,15 +1770,67 @@ mod tests {
             .iter()
             .map(|row| row.iter().map(|span| span.text()).collect::<String>())
             .collect::<Vec<_>>();
-        assert!(
+        // The mutation is promoted out of the rail, so the two reads keep
+        // their own rows rather than folding across it, and the edit itself
+        // renders below with the detail a rail row cannot carry.
+        assert_eq!(
             lines
                 .iter()
-                .any(|line| line.contains("Edited ui/components/status.rs"))
+                .filter(|line| line.starts_with("│ "))
+                .collect::<Vec<_>>(),
+            vec!["│ ✓ Read src/ui/view.rs", "│ ✓ Read src/ui/model.rs"]
         );
-        assert_eq!(
-            lines.iter().filter(|line| line.starts_with("│ ")).count(),
-            3
-        );
+        assert!(lines.iter().any(|line| line.contains("status.rs")));
+        assert!(!lines.iter().any(|line| line.starts_with("│ ✓ Edited")));
+    }
+
+    fn edit_activity(lines_added: usize) -> ActivityState {
+        let diff = (0..lines_added)
+            .map(|index| format!("+line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![ActivityCall {
+                id: "edit".into(),
+                name: "edit_file".into(),
+                args: r#"{"absolute_path":"/abs/root/src/status.rs"}"#.into(),
+                output: serde_json::json!({
+                    "operation": "edit",
+                    "path": "src/status.rs",
+                    "lines_added": lines_added,
+                    "lines_removed": 0,
+                    "diff": format!("@@ -0,0 +1 @@\n{diff}"),
+                })
+                .to_string(),
+                status: Some(ToolStatus::Ok),
+            }],
+            heading: None,
+        }
+    }
+
+    /// A diffstat is the whole story for a new file but says nothing
+    /// actionable for a surgical edit, so a small diff renders inline and a
+    /// large one collapses to the stat plus an expand hint.
+    #[test]
+    fn promoted_edits_show_small_diffs_and_collapse_large_ones() {
+        let theme = Theme::dark();
+        let small = render_activity_receipt(&edit_activity(2), 120, &theme)
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(small.iter().any(|line| line.contains("+line 0")));
+        assert!(!small.iter().any(|line| line.contains("ctrl+o")));
+        // The report's workspace-relative path, not the absolute argument.
+        assert!(small[0].contains("src/status.rs"));
+        assert!(!small.iter().any(|line| line.contains("/abs/root")));
+
+        let large = render_activity_receipt(&edit_activity(400), 120, &theme)
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(large.iter().any(|line| line.contains("ctrl+o to expand")));
+        assert!(large.len() < small.len() + 400);
     }
 
     #[test]

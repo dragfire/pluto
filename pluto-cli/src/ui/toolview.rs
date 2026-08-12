@@ -912,6 +912,27 @@ fn find_closing_quote(text: &str, quote: char) -> Option<usize> {
     None
 }
 
+/// The compact rail's target, given the call's result as well as its arguments.
+///
+/// A mutation's arguments carry whatever path the model wrote, commonly an
+/// absolute one; its *report* carries the same path already stripped of the
+/// workspace root by the engine. Preferring the report keeps a file at the
+/// workspace root reading as `fibonacci.ts` rather than as a row spent entirely
+/// on the worktree directory it lives in.
+pub(crate) fn compact_call_target_with_output(name: &str, args: &str, output: &str) -> CallTarget {
+    if let Some(report) = mutation_report(name, output)
+        && !report.path.trim().is_empty()
+    {
+        let (directory, file) = split_path(report.path);
+        return CallTarget {
+            directory,
+            name: file,
+            scope: String::new(),
+        };
+    }
+    compact_call_target(name, args)
+}
+
 /// The compact rail's target. Shell commands are summarized, while ordinary
 /// targets keep the same parser as the full transcript.
 pub(crate) fn compact_call_target(name: &str, args: &str) -> CallTarget {

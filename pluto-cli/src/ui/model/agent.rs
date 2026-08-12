@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use pluto_engine::agent::{AgentEvent, ToolBatchCall, ToolStatus};
 
-use crate::ui::toolview::{GROUP_MIN, is_groupable, is_mutation};
+use crate::ui::toolview::{GROUP_MIN, is_groupable};
 
 use super::{
     ActivityCall, ActivityDetail, ActivityState, BusyState, LiveContent, LiveToolRow, Rail,
@@ -265,22 +265,12 @@ impl Screen {
                     });
                 }
             }
-            // File edits remain individually visible because their diffstat is
-            // actionable. The call also stays in the receipt totals.
-            if status == ToolStatus::Ok && is_mutation(&resolved_name) {
-                self.cement(LiveContent::ActivityEdit {
-                    name: resolved_name,
-                    args,
-                    output,
-                });
-            } else if matches!(status, ToolStatus::Err | ToolStatus::Cancelled) {
-                self.cement(LiveContent::ActivityFailure {
-                    name: resolved_name,
-                    args,
-                    output,
-                    status,
-                });
-            }
+            // Mutations and failures stay individually visible, but they are
+            // *not* cemented here. Cementing on arrival put them above the live
+            // rail that was still counting them, so the same call rendered
+            // twice and out of order. The receipt derives them from its own
+            // calls when the segment settles, which also gives a restored
+            // session the promoted rows it never used to emit.
             if cancelling {
                 // Keep the compact chronology alive until cancellation is
                 // confirmed; the final receipt gets the cancellation marker.

@@ -1041,6 +1041,70 @@ mod regression_seeds {
         );
     }
 
+    /// A promoted call used to be cemented the moment its result arrived, which
+    /// put it *above* the live rail that was still counting it: the same write
+    /// rendered twice, and out of order. Found by replaying a real session.
+    #[test]
+    fn compact_promoted_calls_render_once_and_below_their_receipt() {
+        let mut screen = Screen::new();
+        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.on_reasoning_chunk("Creating the file. ".into());
+        for (id, name, args, output) in [
+            (
+                "list",
+                "list_directory",
+                r#"{"absolute_path":"."}"#.to_string(),
+                "entries".to_string(),
+            ),
+            (
+                "write",
+                "write_file",
+                r#"{"absolute_path":"/abs/root/fibonacci.ts"}"#.to_string(),
+                serde_json::json!({
+                    "operation": "create",
+                    "path": "fibonacci.ts",
+                    "lines_added": 66,
+                    "lines_removed": 0,
+                    "diff": "@@ -0,0 +1 @@\n+export const fib = 1;"
+                })
+                .to_string(),
+            ),
+        ] {
+            screen.on_event(AgentEvent::ToolStarted {
+                id: id.into(),
+                name: name.into(),
+                args,
+            });
+            screen.on_event(AgentEvent::ToolResult {
+                id: id.into(),
+                name: name.into(),
+                output,
+                status: ToolStatus::Ok,
+            });
+        }
+        screen.on_text_chunk("Created the file.".into());
+
+        let lines = compact_frame_lines(&screen, 100);
+        let mentions = lines
+            .iter()
+            .filter(|line| line.contains("fibonacci.ts"))
+            .collect::<Vec<_>>();
+        assert_eq!(mentions.len(), 1, "rendered twice: {lines:#?}");
+        // The promoted row follows the rail it belongs to, never precedes it.
+        let rail_close = lines
+            .iter()
+            .position(|line| line.starts_with("╰─"))
+            .expect("settled rail");
+        let promoted = lines
+            .iter()
+            .position(|line| line.contains("fibonacci.ts"))
+            .expect("promoted write");
+        assert!(promoted > rail_close, "promoted above its rail: {lines:#?}");
+        // The workspace-relative path from the mutation report, not the
+        // absolute path the model passed in its arguments.
+        assert!(!lines.iter().any(|line| line.contains("/abs/root")));
+    }
+
     #[test]
     fn compact_mutation_breaks_exploration_without_coalescing_across_it() {
         let mut screen = Screen::new();
