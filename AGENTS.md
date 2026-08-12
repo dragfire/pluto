@@ -72,16 +72,33 @@
   `rg -n '\b(Screen|CommandRegistry|cement_live_separator)\b' pluto-tui/src`
   must produce no matches. This boundary check catches application coupling
   that can compile and pass rendering tests unnoticed.
-- There is **no proptest in this workspace.** Earlier revisions of this file
-  claimed a `PROPTEST_CASES=1024` sweep; that command is a no-op. `proptest` is
-  not a dependency of any member, and `ui::regression_seeds` is a plain
-  `#[cfg(test)]` module of named scenarios.
+- `ui::repaint_invariants` is a `proptest` sweep over
+  (step sequence × width × height × layout). Run the heavy pass before merging
+  anything touching layout, the driver, or scrollback planning:
+  `PROPTEST_CASES=1024 cargo test -p pluto-cli repaint_invariants`
+  It asserts five properties: scrollback is append-only, the emission watermark
+  never rewinds, no row reaches the wrap-pending final column, live lines stay
+  on screen in order, and **only cement reaches scrollback**. This sweep existed
+  before, was deleted in `ee70a4f` along with the legacy renderer it was written
+  against, and three of its properties each corresponded to a bug that shipped
+  during its absence (`7c2249e`, `4686995`, `51b87bf`). Do not delete it
+  alongside a harness again — port it.
+- When adding a property here, verify it can fail: reintroduce the bug it
+  claims to catch and confirm the sweep reports it. The over-tall-block
+  property was written twice because the first version passed against a
+  deliberately reintroduced `7c2249e` — the live-fidelity check skips exactly
+  the overflow case, and append-only holds when leaked rows are appended.
+- A proptest failure writes `pluto-cli/proptest-regressions/ui/mod.txt`. Commit
+  it when it records a real defect; delete it when the failure came from a
+  deliberate mutation.
 - Goldens: review/update with `cargo insta review` (committed `.snap` files under `pluto-cli/src/ui/snapshots/`).
 - All targets, including profiling and benchmark targets, must compile:
   `cargo check -p pluto-cli --all-targets`
   `cargo check -p pluto-tui --all-targets`
 - `cargo clippy -p pluto-cli -p pluto-tui --all-targets -- -D warnings` and `cargo fmt --check` should be clean.
-- A bug found through a golden or a manual repro gets a named unit test in `ui::regression_seeds` documenting it, not just a fixed snapshot.
+- A bug found through a golden, a manual repro, or the sweep gets a named unit
+  test in `ui::regression_seeds` documenting it, not just a fixed snapshot. The
+  seed records *what* is guarded; the sweep is *how* it was found. Keep both.
 
 ## Real-terminal integration gate
 - Real terminal tests live in `pluto-cli/tests/tmux_interrupts.rs` and

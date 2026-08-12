@@ -29,6 +29,7 @@ two-face = { version = "0.5.2", default-features = false, features = ["syntect-f
 
 [dev-dependencies]
 insta = "1"
+proptest = "1"
 vt100 = "0.16"
 criterion = "0.8.2"
 iai-callgrind = "0.16.1"
