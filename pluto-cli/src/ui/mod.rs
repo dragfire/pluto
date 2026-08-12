@@ -1105,6 +1105,47 @@ mod regression_seeds {
         assert!(!lines.iter().any(|line| line.contains("/abs/root")));
     }
 
+    /// A turn that ran tools and then closed on reasoning alone used to end in
+    /// silence, leaving a settled rail of successful calls as the last thing on
+    /// screen — indistinguishable from a turn still working. Recorded from
+    /// session cf5eb268, where the model announced its next tool call in
+    /// reasoning and then emitted nothing.
+    #[test]
+    fn compact_notice_closes_a_turn_that_ran_tools_without_replying() {
+        let mut screen = Screen::new();
+        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.on_reasoning_chunk("Running the typescript file. ".into());
+        screen.on_event(AgentEvent::ToolStarted {
+            id: "sh".into(),
+            name: "bash".into(),
+            args: r#"{"command":"npx ts-node fibonacci.ts"}"#.into(),
+        });
+        screen.on_event(AgentEvent::ToolResult {
+            id: "sh".into(),
+            name: "bash".into(),
+            output: "exit status: 0".into(),
+            status: ToolStatus::Ok,
+        });
+        screen.on_reasoning_chunk("Let us check for a package.json. ".into());
+        screen.on_notice("the model ended the turn without a reply".to_string());
+
+        let lines = compact_frame_lines(&screen, 90);
+        let receipt = lines
+            .iter()
+            .position(|line| line.starts_with("╰─"))
+            .expect("the activity segment settles into a receipt");
+        let notice = lines
+            .iter()
+            .position(|line| line == "the model ended the turn without a reply")
+            .expect("the turn says why it ended");
+        assert!(notice > receipt, "notice above its receipt: {lines:#?}");
+        // The turn is over: nothing renders as still running, and the composer
+        // is available for the next prompt.
+        assert!(!screen.is_busy());
+        assert!(screen.running.is_empty());
+        assert!(lines.iter().any(|line| line.contains("›")));
+    }
+
     #[test]
     fn compact_mutation_breaks_exploration_without_coalescing_across_it() {
         let mut screen = Screen::new();
