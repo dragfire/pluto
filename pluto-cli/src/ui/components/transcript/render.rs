@@ -6,13 +6,15 @@ use crate::ui::model::{
 };
 use crate::ui::toolview::{self, tool_view};
 use crossterm::style::Color;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use pluto_engine::agent::ToolStatus;
 use pluto_tui::geometry::str_width;
 use pluto_tui::markdown::{self, Row};
 use pluto_tui::render::Span;
 use pluto_tui::text::{
-    styled, styled_bold, themed_wrapped, trim_trailing_blank_rows, truncate_middle, truncate_plain,
-    wrap_styled, wrap_text,
+    styled, styled_bold, themed_wrapped, trim_trailing_blank_rows, truncate_middle,
+    truncate_middle_spans, truncate_plain, wrap_styled, wrap_text,
 };
 use pluto_tui::theme::Theme;
 
@@ -742,6 +744,121 @@ fn activity_target(call: &ActivityCall) -> String {
     toolview::compact_call_target(&call.name, &call.args).activity_text()
 }
 
+/// The span run for one rail row: marker, then label.
+///
+/// Only a successful shell call splits into more than one ink. The marker keeps
+/// the outcome color in every case, so scanning the rail for the failed row
+/// works on both glyph and color; the command's own ink is layered inside a row
+/// whose outcome is already established at its left edge.
+///
+/// Highlighting is deliberately confined to `Ok`: a cancelled or failed row is
+/// muted or red precisely so it reads differently, and a fully-lit command
+/// would undo that.
+fn activity_row_spans(
+    row: &FoldedActivityRow<'_>,
+    settled: bool,
+    tick: usize,
+    theme: &Theme,
+) -> Vec<Span> {
+    let (marker, color, label) = activity_row(row, settled, tick, theme);
+    if row.calls.len() == 1 {
+        let call = &row.calls[0];
+        if call.status == Some(ToolStatus::Ok)
+            && matches!(
+                toolview::call_class(&call.name),
+                toolview::CallClass::Shell { .. }
+            )
+        {
+            let command = toolview::compact_call_target(&call.name, &call.args).activity_text();
+            if !command.trim().is_empty() {
+                let mut spans = vec![
+                    styled(&format!("{marker} "), color),
+                    styled(
+                        &format!("{} $ ", activity_row_verb(call, settled)),
+                        theme.status,
+                    ),
+                ];
+                spans.extend(highlighted_command(&command, theme));
+                return spans;
+            }
+        }
+    }
+    vec![styled(&format!("{marker} {label}"), color)]
+}
+
+/// The tense-matched verb for a single call's row, without its target.
+fn activity_row_verb(call: &ActivityCall, settled: bool) -> &'static str {
+    let class = toolview::call_class(&call.name);
+    if settled || call.status.is_some() {
+        class.past()
+    } else {
+        class.present()
+    }
+}
+
+/// Distinct commands memoized before the cache is dropped wholesale. The live
+/// rail shows at most [`MAX_LIVE_ACTIVITY_ROWS`], so this holds many turns'
+/// worth; the bound exists to stop a long session growing it without limit.
+const HIGHLIGHT_CACHE_LIMIT: usize = 64;
+
+/// Highlighted command spans and the theme they were inked for.
+#[derive(Debug)]
+struct CommandHighlights {
+    theme: Option<Theme>,
+    spans: HashMap<String, Vec<Span>>,
+}
+
+thread_local! {
+    /// Memo for [`highlighted_command`], keyed by command and scoped to one
+    /// theme. `markdown::highlight_code` re-parses six scope selectors and
+    /// rebuilds a `Highlighter` on every call — measured at ~10x the cost of
+    /// the entire compact-activity render when run per row per frame — and the
+    /// rail re-renders the same handful of commands on every tick.
+    ///
+    /// Keyed render-side rather than stored on `ActivityCall` because the spans
+    /// are theme-dependent: caching them in the model would survive a theme
+    /// switch and leave cemented rows inked for the previous theme.
+    static COMMAND_HIGHLIGHTS: RefCell<CommandHighlights> = RefCell::new(CommandHighlights {
+        theme: None,
+        spans: HashMap::new(),
+    });
+}
+
+/// Ink a shell command with the same highlighter fenced code blocks use, so a
+/// command reads identically in the rail and in the expansion.
+///
+/// The command is flattened to one line first: `shell_summary` can retain a
+/// short quoted body containing a newline, and a rail row is one row.
+fn highlighted_command(command: &str, theme: &Theme) -> Vec<Span> {
+    let single_line = command.replace(['\n', '\r'], " ");
+    COMMAND_HIGHLIGHTS.with(|cache| {
+        let cache = &mut *cache.borrow_mut();
+        if cache.theme.as_ref() != Some(theme) {
+            cache.spans.clear();
+            cache.theme = Some(theme.clone());
+        }
+        if let Some(cached) = cache.spans.get(&single_line) {
+            return cached.clone();
+        }
+        let highlighted = highlight_command_uncached(&single_line, theme);
+        if cache.spans.len() >= HIGHLIGHT_CACHE_LIMIT {
+            cache.spans.clear();
+        }
+        cache.spans.insert(single_line, highlighted.clone());
+        highlighted
+    })
+}
+
+fn highlight_command_uncached(single_line: &str, theme: &Theme) -> Vec<Span> {
+    let mut highlighted = markdown::highlight_code(single_line, Some("bash"), theme);
+    if highlighted.len() == 1 {
+        return highlighted.remove(0);
+    }
+    // A multi-row highlight would break the one-row invariant; fall back to the
+    // row's own ink rather than silently dropping the rest of the command.
+    vec![styled(single_line, theme.tool_call)]
+}
+
 fn activity_row(
     row: &FoldedActivityRow<'_>,
     settled: bool,
@@ -825,11 +942,10 @@ fn render_activity_rail(
         ));
     }
     for row in rows.iter().skip(hidden_rows) {
-        let (marker, color, label) = activity_row(row, settled, tick, theme);
-        rendered.push(railed_activity_row(
-            &format!("{marker} {label}"),
+        rendered.push(railed_activity_spans(
+            activity_row_spans(row, settled, tick, theme),
             width,
-            color,
+            theme,
         ));
     }
     if !settled && activity.calls.iter().all(|call| call.status.is_some()) {
@@ -845,6 +961,14 @@ fn render_activity_rail(
         theme.muted,
     )]);
     rendered
+}
+
+/// Rail a multi-ink row. The gutter is measured inside the width budget, so an
+/// elided command still ends at the same column as every other row.
+fn railed_activity_spans(spans: Vec<Span>, width: u16, theme: &Theme) -> Row {
+    let mut row = vec![styled("│ ", theme.muted)];
+    row.extend(spans);
+    truncate_middle_spans(&row, width as usize)
 }
 
 fn railed_activity_row(text: &str, width: u16, color: Color) -> Row {
@@ -865,11 +989,8 @@ fn render_activity_receipt(activity: &ActivityState, width: u16, theme: &Theme) 
     if activity.calls.len() == 1 && activity.heading.is_none() {
         let folded = fold_activity_calls(&activity.calls);
         if let [row] = folded.as_slice() {
-            let (marker, color, label) = activity_row(row, true, 0, theme);
-            return vec![vec![styled(
-                &truncate_middle(&format!("{marker} {label}"), width as usize),
-                color,
-            )]];
+            let spans = activity_row_spans(row, true, 0, theme);
+            return vec![truncate_middle_spans(&spans, width as usize)];
         }
     }
     render_activity_rail(activity, width, 0, theme, true)
@@ -953,7 +1074,10 @@ fn render_activity_failure(
 mod tests {
     use super::{group_headline_spans, pad, render_activity_receipt, render_item};
     use crate::ui::model::{ActivityCall, ActivityState, LiveContent, ReasoningState, UiLayout};
+    use crossterm::style::Color;
     use pluto_engine::agent::ToolStatus;
+    use pluto_tui::geometry::str_width;
+    use pluto_tui::render::Span;
     use pluto_tui::theme::Theme;
 
     /// The verb gets its own accent while the count and target keep the same
@@ -1253,6 +1377,93 @@ mod tests {
             text,
             "╭─ Working… · 1 tool\n│ ✓ Read src/ui/view.rs\n│ ⠋ Thinking about the next step…\n╰─"
         );
+    }
+
+    fn shell_call(status: ToolStatus) -> ActivityState {
+        ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![ActivityCall {
+                id: "shell".into(),
+                name: "bash".into(),
+                args: r#"{"command":"cargo test --workspace"}"#.into(),
+                output: "ok".into(),
+                status: Some(status),
+            }],
+            heading: None,
+        }
+    }
+
+    fn foregrounds(row: &[Span]) -> Vec<Option<Color>> {
+        row.iter()
+            .map(|span| match span {
+                Span::Styled { style, .. } => style.foreground,
+                Span::Plain(_) | Span::RawAnsi(_) => None,
+            })
+            .collect()
+    }
+
+    /// The marker keeps the outcome color so the rail is still scannable for
+    /// failures, the verb takes the status ink, and the command is highlighted.
+    #[test]
+    fn successful_shell_rows_layer_outcome_verb_and_syntax_ink() {
+        let theme = Theme::dark();
+        let rendered = render_activity_receipt(&shell_call(ToolStatus::Ok), 120, &theme);
+        let row = &rendered[0];
+        let text: String = row.iter().map(|span| span.text()).collect();
+        assert_eq!(text, "✓ Ran $ cargo test --workspace");
+
+        let inks = foregrounds(row);
+        assert_eq!(inks[0], Some(theme.tool_result), "marker keeps the outcome");
+        assert_eq!(inks[1], Some(theme.status), "verb takes the status ink");
+        assert!(
+            row.len() > 2,
+            "command should be highlighted into its own spans, got {row:?}"
+        );
+    }
+
+    /// A failed row is red precisely so it reads differently; a fully-lit
+    /// command would undo that, so highlighting stays off outside `Ok`.
+    #[test]
+    fn failed_and_cancelled_shell_rows_stay_single_ink() {
+        let theme = Theme::dark();
+        for (status, expected) in [
+            (ToolStatus::Err, theme.error),
+            (ToolStatus::Cancelled, theme.muted),
+        ] {
+            let rendered = render_activity_receipt(&shell_call(status), 120, &theme);
+            let inks = foregrounds(&rendered[0]);
+            assert_eq!(inks, vec![Some(expected)], "{status:?} should be one ink");
+        }
+    }
+
+    /// Elision runs over the inked spans, so a long command still ends at the
+    /// row budget without any fragment losing the ink it arrived with.
+    #[test]
+    fn highlighted_shell_rows_still_obey_the_row_budget() {
+        let theme = Theme::dark();
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![ActivityCall {
+                id: "shell".into(),
+                name: "bash".into(),
+                args: serde_json::json!({
+                    "command": "cargo test --workspace --all-features --all-targets -- --nocapture"
+                })
+                .to_string(),
+                output: "ok".into(),
+                status: Some(ToolStatus::Ok),
+            }],
+            heading: None,
+        };
+        for width in [20u16, 40, 80] {
+            let rendered = render_activity_receipt(&activity, width, &theme);
+            let text: String = rendered[0].iter().map(|span| span.text()).collect();
+            assert!(
+                str_width(&text) <= width,
+                "width {width} overflowed with {text:?}"
+            );
+            assert!(rendered[0].iter().all(|span| !span.text().is_empty()));
+        }
     }
 
     #[test]
