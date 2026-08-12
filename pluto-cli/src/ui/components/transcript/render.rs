@@ -875,6 +875,28 @@ fn activity_row(
     }
 }
 
+/// The volatile row shown while no tool is in flight.
+///
+/// `ActivityState` keeps two headlines and they answer different questions:
+/// `heading` is the *first* complete sentence, pinned for the whole segment,
+/// while `reasoning.headline()` is overwritten by each new sentence and so is
+/// the *latest*. The header takes the pin and this row takes the latest, which
+/// is the stable-header/volatile-now split the rail was designed around.
+///
+/// It also makes the row informative rather than merely animated. The spinner
+/// turns on `tick`, so it moves at the same rate whether reasoning tokens are
+/// streaming or the request has stalled; the sentence only changes when the
+/// provider actually emits something. When there is no sentence to show, the
+/// label states the one thing that is true in every branch of this state —
+/// that the turn is waiting on the model — rather than asserting "thinking",
+/// which is precisely what cannot be established here.
+fn activity_now_label(activity: &ActivityState) -> String {
+    match activity.reasoning.headline() {
+        Some(latest) if Some(latest) != activity.heading.as_deref() => latest.to_owned(),
+        _ => "Waiting for the model…".to_owned(),
+    }
+}
+
 fn render_activity_rail(
     activity: &ActivityState,
     width: u16,
@@ -972,7 +994,7 @@ fn render_activity_rail(
     if !settled && activity.calls.iter().all(|call| call.status.is_some()) {
         let frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
         rendered.push(railed_activity_row(
-            &format!("{frame} Thinking about the next step…"),
+            &format!("{frame} {}", activity_now_label(activity)),
             width,
             theme.assistant,
         ));
@@ -1465,10 +1487,69 @@ mod tests {
             .map(|row| row.iter().map(|span| span.text()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
+        // No reasoning has arrived, so the row states the one thing that is
+        // true here — the turn is waiting on the provider — rather than
+        // claiming a thought it cannot observe.
         assert_eq!(
             text,
-            "╭─ Working… · 1 tool\n│ ✓ Read src/ui/view.rs\n│ ⠋ Thinking about the next step…\n╰─"
+            "╭─ Working… · 1 tool\n│ ✓ Read src/ui/view.rs\n│ ⠋ Waiting for the model…\n╰─"
         );
+    }
+
+    /// The spinner turns on `tick` whether or not the provider is emitting, so
+    /// the row carries the latest reasoning sentence to distinguish streaming
+    /// from stalled. The pinned heading above it must not move with it.
+    #[test]
+    fn the_now_row_follows_the_latest_reasoning_sentence() {
+        let mut activity = ActivityState {
+            reasoning: ReasoningState::new("Fixing the statusline gap. ".into()),
+            calls: vec![ActivityCall {
+                id: "read".into(),
+                name: "read_file".into(),
+                args: r#"{"absolute_path":"src/ui/view.rs"}"#.into(),
+                output: "contents".into(),
+                status: Some(ToolStatus::Ok),
+            }],
+            heading: Some("Fixing the statusline gap.".into()),
+        };
+        let now_row = |activity: &ActivityState| -> String {
+            render_item(
+                &LiveContent::Activity(activity.clone()),
+                120,
+                0,
+                &Theme::dark(),
+                UiLayout::Transcript,
+            )
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .find(|line| line.starts_with("│ ⠋"))
+            .expect("volatile row")
+        };
+
+        // The only sentence so far is the pinned one, so repeating it below the
+        // header would say nothing.
+        assert!(now_row(&activity).contains("Waiting for the model…"));
+
+        activity.push_reasoning("Checking whether the snapshots need regenerating. ");
+        let row = now_row(&activity);
+        assert!(row.contains("Checking whether the snapshots need regenerating."));
+
+        activity.push_reasoning("Now running the suite. ");
+        assert!(now_row(&activity).contains("Now running the suite."));
+
+        // The header kept the pin through both.
+        let header = render_item(
+            &LiveContent::Activity(activity),
+            120,
+            0,
+            &Theme::dark(),
+            UiLayout::Transcript,
+        )
+        .iter()
+        .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+        .find(|line| line.starts_with("╭─"))
+        .expect("header");
+        assert!(header.contains("Fixing the statusline gap."));
     }
 
     fn shell_call(status: ToolStatus) -> ActivityState {
