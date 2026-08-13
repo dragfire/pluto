@@ -39,9 +39,9 @@
   <header>
     <h1>Compact activity — rendered session capture</h1>
     <p class="intro">
-      Session <strong>a89f1a61-0ab9-418e-9cc8-16550970bcd7</strong>: a real Pluto coding session
-      that fixed a statusline gap bug across 3 prompts, 59 tool calls and 12 file edits, ending in
-      a denied commit, a retry, and a successful one.
+      Session <strong>255452f2-46a9-4bc3-8ac9-2832668aa8ad</strong>: a real Pluto coding session
+      that implemented an ACP frontend from a single prompt — 154 tool calls, 148 of them
+      successful, 6 failed, ending in a user cancellation.
     </p>
   </header>
   <main>
@@ -55,419 +55,380 @@
 
     <div class="note">
       <b>This page is generated, not drawn.</b> Every line below is the output of
-      <code>view::layout</code> replaying the session's persisted records through
-      <code>Screen</code> in compact mode — the same renderer the terminal uses. An earlier
-      hand-written version of this page drifted from the code and asserted behaviour that had been
-      replaced; regenerating it is how four bugs in this feature were found.
+      <code>view::render_history_tail</code> replaying the session's persisted records through
+      <code>Screen::restore_entries</code> in compact mode — the same renderer and the same resume
+      path the terminal uses. An earlier hand-written version of this page drifted from the code
+      and asserted behaviour that had been replaced; regenerating it is how four bugs in this
+      feature were found.
     </div>
 
     <div class="note">
-      <b>Outcome markers are inferred here.</b> All 59 tool rows in this session carry a
-      <code>NULL</code> tool status: it predates the migration that persists outcomes, so a
-      <em>resumed</em> view of it renders neutral <code>•</code> markers. To show the live shape,
-      this capture infers failure from the recorded output (<code>user denied host execution</code>).
-      Nothing else is synthesised.
+      <b>Outcome markers are real here.</b> Unlike the previous capture, every tool row in this
+      session carries a persisted <code>tool_status</code> — 148 <code>ok</code> and 6
+      <code>err</code> — so the <code>✓</code> and <code>✗</code> markers below are restored, not
+      inferred. Nothing on this page is synthesised.
     </div>
 
     <div class="note">
-      <b>What to look for.</b> Exploration folds into counted rows and never claims an adjacency
-      it did not have — a failed or mutating call breaks the run without occupying it. Shell
-      commands lose their <code>cd</code> preamble, their pipeline tail and any long quoted body,
-      so the denied <code>git commit</code> is two lines rather than the thirty its message would
-      otherwise contribute. Promoted calls render once, below the receipt they belong to. Paths are
-      relative to the workspace. Headings are pinned for a segment and skip sentences that restate
-      the prompt.
+      <b>What to look for.</b> Exploration folds into counted rows and never claims an adjacency it
+      did not have — a failed or mutating call breaks the run without occupying it. The rail caps
+      its visible rows and reports the rest as <code>… +117 earlier calls</code>. Shell commands
+      lose their <code>cd</code> preamble, their pipeline tail and any long quoted body. Promoted
+      calls — successful mutations and failures — render once, below the receipt they belong to,
+      a mutation carrying its diff and a failure carrying the error the user has to act on. Paths
+      are relative to the workspace, and the turn ends with the notice that explains why.
     </div>
 
-    <pre class="term"><span class="rail">∴ Let me acknowledge and ask what they&#x27;d like me to do.</span>
-
-Hey! I&#x27;m ready to help.
-
-I can see I&#x27;m working in the workspace at
-/Users/devajitasem/dev/worktrees/pluto-fix-statusline_gap_segments, but I don&#x27;t have any specific
-task yet.
-
-What would you like me to do? For example:
-
-• Inspect the codebase and summarize what it does
-• Fix a specific bug (the branch name suggests something about statusline gap segments)
-• Add a feature, refactor, or run tests
-
-Let me know and I&#x27;ll get started.
-
-<span class="rail">∴ This is in a workspace called &quot;pluto-fix-statusline_gap_segments&quot;.</span>
-
-Let me inspect the workspace to understand what we&#x27;re working with.
-
-<span class="rail">╭─ Let me look at the statusline-related code. · 2 tools</span>
-<span class="ok">│ ✓ Explored 2 calls · ., statusline</span>
-<span class="rail">╰─</span>
-
-Let me look at the statusline component and search for &quot;gap&quot; and &quot;segment&quot; concepts
-
-<span class="rail">╭─ The key file seems to be `pluto-cli/src/ui/components/status.rs`. · 2 tools</span>
-<span class="ok">│ ✓ Searched 2 patterns · gap, segment</span>
-<span class="rail">╰─</span>
-
-Let me read the statusline component and related config/model code
-
-<span class="rail">╭─ Let me read the model.rs around the StatusLine definitions and the statusline config. · 2 tools</span>
-<span class="ok">│ ✓ Explored 2 calls · ui/components/status.rs, status</span>
-<span class="rail">╰─</span>
-
-Let me read the relevant model.rs sections for StatusLine and StatusLineConfig
-
-<span class="rail">╭─ Now I understand the design. · 2 tools</span>
-<span class="ok">│ ✓ Read 2 files · src/ui/model.rs, src/ui/model.rs</span>
-<span class="rail">╰─</span>
-
-Let me look at the statusline tests and the view rendering
-
-<span class="rail">╭─ Let me look at the git log to understand the context/branch. · 2 tools</span>
-<span class="ok">│ ✓ Explored 2 calls · src/ui/view.rs, statusline_…atusline_order|statusline_parts|statusline_commit</span>
-<span class="rail">╰─</span>
-
-Let me check the git state and recent changes to understand the context of this worktree
-
-<span class="rail">╭─ The branch is `fix/statusline_gap_segments`. · 1 tool</span>
-<span class="ok">│ ✓ Ran $ git log --oneline -15 &amp;&amp; echo &quot;---BRANCH…rent &amp;&amp; echo &quot;---STATUS---&quot; &amp;&amp; git status --short</span>
-<span class="rail">╰─</span>
-
-Let me check the git diff between this branch and where it diverged, and look at how the statusline
-is tested
-
-<span class="rail">╭─ Now I understand the format. · 2 tools</span>
-<span class="ok">│ ✓ Ran $ git log --oneline main..HEAD 2&gt;/dev/null</span>
-<span class="ok">│ ✓ Searched transcript  ctx|\[plan\] transcript|\[build\] transcript|ctx 100/200k|in 42  out 7</span>
-<span class="rail">╰─</span>
-
-Let me look at the model tests for statusline reorder/toggle to understand expected behavior
-
-<span class="rail">╭─ Now let me look at the statusline reorder/toggle test in model.rs. · 2 tools</span>
-<span class="ok">│ ✓ Explored 2 calls · fn .*statusline|statusline_…mit|statusline_cancel|move_entry, src/ui/model.rs</span>
-<span class="rail">╰─</span>
-
-Let me find the statusline tests in model.rs
-
-<span class="rail">╭─ There don&#x27;t seem to be dedicated tests for reordering/toggling in model.rs. · 1 tool</span>
-<span class="ok">│ ✓ Searched statusline|status_line|StatusLine</span>
-<span class="rail">╰─</span>
-
-Let me examine the Span type and wrap_styled in pluto-tui
-
-<span class="rail">╭─ Now I understand the span structure. · 3 tools</span>
-<span class="ok">│ ✓ Explored 3 calls · enum Span|fn styled|pub fn …d, pluto-tui/src/render.rs, pluto-tui/src/text.rs</span>
-<span class="rail">╰─</span>
-
-Let me check the git history for the statusline component to understand the intended design
-
-<span class="rail">╭─ Let me look at the original status.rs before th…t (f3909a7 introduced per-segment ink). · 3 tools</span>
-<span class="ok">│ ✓ Ran $ git log --oneline --all -- pluto-cli/src/ui/components/status.rs</span>
-<span class="ok">│ ✓ Ran $ git show 8a6dcf6 --stat</span>
-<span class="ok">│ ✓ Ran $ git show f3909a7:pluto-cli/src/ui/components/status.rs 2&gt;/dev/null</span>
-<span class="rail">╰─</span>
-
-Let me check the snapshot testing mechanism and the mod.rs test that references the statusline
-
-<span class="rail">╭─ The mod.rs test filters `transcript ctx` (2 spa… the layout→context gap, which stays 2. · 2 tools</span>
-<span class="ok">│ ✓ Ran $ grep -rn &quot;insta&quot; pluto-cli/Cargo.toml pluto-cli/src/ui/view.rs</span>
-<span class="ok">│ ✓ Read src/ui/mod.rs</span>
-<span class="rail">╰─</span>
-
-Let me look at the view.rs test helpers and the status_line test region
-
-<span class="rail">╭─ There are existing tests: `statusline_draft_ren…d `statusline_draft_order_renders_live`. · 1 tool</span>
-<span class="ok">│ ✓ Read src/ui/view.rs</span>
-<span class="rail">╰─</span>
-
-Let me check the imports in view.rs and the lines_in/layout helpers
-
-<span class="rail">╭─ I need to add `StatusLineConfig` (or `StatusLin…if I want to construct a custom config. · 2 tools</span>
-<span class="ok">│ ✓ Ran $ grep -n … pluto-cli/src/ui/view.rs</span>
-<span class="ok">│ ✓ Read src/ui/view.rs</span>
-<span class="rail">╰─</span>
-
-Now I understand the full picture. Let me implement the fix in status.rs. The root cause: each
-segment embeds its leading gap (Layout has 1 space, others 2, Agent none), so the gap is tied to
-segment position. Reordering or toggling moves those embedded spaces around — producing a leading
-gap when Agent isn&#x27;t first and no gap when Agent is in the middle. I&#x27;ll make every segment carry a
-uniform separator and have the renderer strip it from the first rendered segment.
-
-<span class="ok">✓ edit_file(pluto-cli/src/ui/components/status.rs) +26 -5</span>
-  … +32 lines · ctrl+o to expand
-
-Now let me update parts() to give every segment a uniform leading separator
-
-<span class="rail">∴ Now update the `status_line_uses_per_segment_pal…w.rs: `&quot; transcript&quot;` → `&quot; transcript&quot;`. · 1 tool</span>
-<span class="ok">✓ edit_file(pluto-cli/src/ui/components/status.rs) +9 -7</span>
-  … +23 lines · ctrl+o to expand
-
-Now update the palette test that expects the old 1-space layout separator, and add regression tests
-for the reorder/toggle gap behavior
-
-<span class="rail">∴ Now let me add regression tests in view.rs after `statusline_draft_order_renders_live`. · 1 tool</span>
-<span class="ok">✓ edit_file(pluto-cli/src/ui/view.rs) +1 -1</span>
-          @@ -488,7 +488,7 @@
-  488 488          assert_eq!(fg_of(&quot;42&quot;), Some(theme.tool_result));
-  489 489          assert_eq!(fg_of(&quot;7&quot;), Some(theme.reasoning));
-  490 490          // Structural labels and the context ceiling stay quiet.
-  491     -        assert_eq!(fg_of(&quot; transcript&quot;), Some(theme.muted));
-      491 +        assert_eq!(fg_of(&quot;  transcript&quot;), Some(theme.muted));
-  492 492          assert_eq!(fg_of(&quot;  ctx &quot;), Some(theme.muted));
-  493 493          assert_eq!(fg_of(&quot;/200k&quot;), Some(theme.muted));
-  494 494          assert_eq!(fg_of(&quot;  in &quot;), Some(theme.muted));
-
-Let me check the Screen defaults (agent name, tokens) before writing the tests
-
-<span class="rail">╭─ Default agent=&quot;build&quot;, layout=Transcript, context 0/200k, in 0, out 0. · 1 tool</span>
-<span class="ok">│ ✓ Ran $ grep -n &quot;fn new()&quot; pluto-cli/src/ui/model.rs</span>
-<span class="rail">╰─</span>
-
-Now let me add the imports and regression tests
-
-<span class="ok">✓ edit_file(pluto-cli/src/ui/view.rs) +2 -1</span>
-        @@ -27,7 +27,8 @@
-  27 27          Frame, Region, layout, render_history_tail, render_item, render_tool, strip_ansi, 
-        wrap_text,
-  28 28      };
-  29 29      use crate::ui::model::{
-  30    -        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, ToolGroupMember, UiLayout,
-     30 +        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLine, 
-        StatusLineConfig,
-     31 +        ToolGroupMember, UiLayout,
-  31 32      };
-  32 33      use crossterm::style::Color;
-  33 34      use unicode_width::UnicodeWidthStr;
-
-Now let me add the regression tests after statusline_draft_order_renders_live
-
-<span class="rail">∴ Now let me build and run the relevant tests. · 1 tool</span>
-<span class="ok">✓ edit_file(pluto-cli/src/ui/view.rs) +43 -0</span>
-  … +34 lines · ctrl+o to expand
-
-Let me build and run the affected tests
-
-<span class="rail">╭─ Fix the borrowed `style`. · 1 tool</span>
-<span class="ok">│ ✓ Ran $ cargo test -p pluto-cli --lib status_line 2&gt;&amp;1</span>
-<span class="rail">╰─</span>
-
-Let me fix the borrow issue and the minor warnings
-
-<span class="rail">╭─ The status_line tests pass. · 5 tools</span>
-<span class="ok">│ ✓ Ran $ cargo test -p pluto-cli --lib status_line 2&gt;&amp;1</span>
-<span class="ok">│ ✓ Ran $ cargo test -p pluto-cli --lib statusline 2&gt;&amp;1</span>
-<span class="rail">╰─</span>
-<span class="ok">✓ edit_file(pluto-cli/src/ui/components/status.rs) +1 -1</span>
-        @@ -48,7 +48,7 @@
-  48 48  fn trim_leading_separator(span: &amp;Span) -&gt; Span {
-  49 49      match span {
-  50 50          Span::Plain(text) =&gt; Span::Plain(text.trim_start().to_string()),
-  51    -        Span::Styled { text, style } =&gt; Span::styled(text.trim_start(), style),
-     51 +        Span::Styled { text, style } =&gt; Span::styled(text.trim_start(), style.clone()),
-  52 52          Span::RawAnsi(_) =&gt; span.clone(),
-  53 53      }
-  54 54  }
-<span class="ok">✓ edit_file(pluto-cli/src/ui/view.rs) +2 -2</span>
-        @@ -27,8 +27,8 @@
-  27 27          Frame, Region, layout, render_history_tail, render_item, render_tool, strip_ansi, 
-        wrap_text,
-  28 28      };
-  29 29      use crate::ui::model::{
-  30    -        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLine, 
-        StatusLineConfig,
-  31    -        ToolGroupMember, UiLayout,
-     30 +        CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLineConfig, 
-        ToolGroupMember,
-     31 +        UiLayout,
-  32 32      };
-  33 33      use crossterm::style::Color;
-  34 34      use unicode_width::UnicodeWidthStr;
-<span class="ok">✓ edit_file(pluto-cli/src/ui/view.rs) +1 -1</span>
-          @@ -441,7 +441,7 @@
-  441 441      /// longer first.
-  442 442      #[test]
-  443 443      fn status_line_uses_a_uniform_gap_between_segments() {
-  444     -        let mut screen = Screen::new();
-      444 +        let screen = Screen::new();
-  445 445          let status = lines_in(&amp;layout(&amp;screen, 80, 20, &amp;Theme::dark()), 
-          Region::Status).join(&quot; &quot;);
-  446 446          assert_eq!(status, &quot;[build]  transcript  ctx 0/200k  in 0  out 0&quot;);
-  447 447      }
-
-The test setup was wrong — I omitted layout from the labels (so it was hidden). Let me fix it
-
-<span class="rail">╭─ All statusline tests pass. · 2 tools</span>
-<span class="ok">│ ✓ Ran $ cargo test -p pluto-cli --lib statusline 2&gt;&amp;1</span>
-<span class="rail">╰─</span>
-<span class="ok">✓ edit_file(pluto-cli/src/ui/view.rs) +3 -1</span>
-          @@ -453,7 +453,9 @@
-  453 453      fn statusline_reorder_keeps_segment_gaps_consistent() {
-  454 454          let mut screen = Screen::new();
-  455 455          screen.statusline = StatusLineConfig::from_labels_with_order(
-  456     -            Some(&amp;[&quot;agent&quot;, &quot;context&quot;, &quot;input&quot;, &quot;output&quot;, &quot;model&quot;].map(String::from)),
-      456 +            Some(
-      457 +                &amp;[&quot;agent&quot;, &quot;layout&quot;, &quot;context&quot;, &quot;input&quot;, &quot;output&quot;, 
-          &quot;model&quot;].map(String::from),
-      458 +            ),
-  457 459              Some(&amp;[&quot;layout&quot;, &quot;agent&quot;, &quot;context&quot;, &quot;input&quot;, &quot;output&quot;, 
-          &quot;model&quot;].map(String::from)),
-  458 460          );
-  459 461          let status = lines_in(&amp;layout(&amp;screen, 80, 20, &amp;Theme::dark()), 
-          Region::Status).join(&quot; &quot;);
-
-All statusline tests pass. Now let me regenerate the snapshots affected by the uniform gap change
-
-<span class="rail">╭─ All 299 tests pass and snapshots were updated. · 1 tool</span>
-<span class="ok">│ ✓ Ran $ INSTA_UPDATE=always cargo test -p pluto-cli --lib 2&gt;&amp;1</span>
-<span class="rail">╰─</span>
-
-All tests pass. Let me review the snapshot diffs to confirm only the intended spacing change
-occurred
-
-<span class="rail">╭─ Let me review a couple of the snapshot diffs to…ange (adding one space after `[build]`). · 1 tool</span>
-<span class="ok">│ ✓ Ran $ git status --short &amp;&amp; echo &quot;---DIFF---&quot; &amp;&amp; git diff --stat</span>
-<span class="rail">╰─</span>
-
-Let me verify the actual snapshot content changes are only the intended spacing
-
-<span class="rail">╭─ The snapshot changes are exactly the intended c…t` → ` transcript` (2 spaces now muted). · 1 tool</span>
-<span class="ok">│ ✓ Ran $ git diff pluto-cli/src/ui/snapshots/viso…ew__tests__golden_palette_styled_reverse_row.snap</span>
-<span class="rail">╰─</span>
-
-The snapshot changes are exactly the intended uniform-gap change. Let me update the docs that
-reference the old spacing
-
-<span class="rail">╭─ Let me update: · 4 tools</span>
-<span class="ok">│ ✓ Ran $ grep -rn … docs/ pluto-cli/src/ui/ARCHIT… -n &#x27;1,15p&#x27; pluto-cli/src/ui/components/status.rs</span>
-<span class="ok">│ ✓ Ran $ sed -n &#x27;38,42p;172,176p&#x27; pluto-cli/src/ui/ARCHITECTURE.md</span>
-<span class="rail">╰─</span>
-<span class="ok">✓ edit_file(pluto-cli/src/ui/ARCHITECTURE.md) +1 -1</span>
-        @@ -37,7 +37,7 @@
-  37 37    │        │  Region::InputChrome  (spacer / box rim)       │      = non-Cement count,
-  38 38    │redrawn │  Region::InputContent (&quot;› /theme d▊&quot;)          │      the tail redrawn
-  39 39    │ every  │  Region::InputChrome  (box bottom)             │      every frame
-  40    -  │ frame  │  Region::Status       (&quot;[build] transcript&quot;)   │
-     40 +  │ frame  │  Region::Status       (&quot;[build]  transcript&quot;)   │
-  41 41    ▼        │                                                │
-  42 42             └────────────────────────────────────────────────┘
-  43 43                    caret rows_up derived from line positions
-<span class="ok">✓ edit_file(pluto-cli/src/ui/ARCHITECTURE.md) +1 -1</span>
-          @@ -171,7 +171,7 @@
-  171 171    │   ╭──────────────────────────────────────────╮ │
-  172 172    │   │ › /theme d▊                              │ │  ── Region::InputChrome YES
-  173 173    │   ╰──────────────────────────────────────────╯ │      Region::InputContent
-  174     -  │   [build] transcript  ctx 0/200k  in 0  out 0│  ── Region::Status       YES
-      174 +  │   [build]  transcript  ctx 0/200k  in 0  out 0│  ── Region::Status       YES
-  175 175    └────────────────────────────────────────────────┘
-  176 176  ```
-  177 177  
-
-Let me run the full pluto-cli suite once more to confirm everything passes with the committed
-snapshots, and check the whole workspace
-
-<span class="rail">╭─ The whole workspace passes: pluto-cli 299 tests, plus engine, tui, etc. · 2 tools</span>
-<span class="ok">│ ✓ Ran $ cargo test --workspace 2&gt;&amp;1</span>
-<span class="ok">│ ✓ Ran $ cargo test --workspace 2&gt;&amp;1</span>
-<span class="rail">╰─</span>
-
-Let me verify the final status.rs and run clippy on the changed crate
-
-<span class="rail">╭─ The code looks good. · 2 tools</span>
-<span class="ok">│ ✓ Read ui/components/status.rs</span>
-<span class="ok">│ ✓ Ran $ cargo clippy -p pluto-cli --all-targets 2&gt;&amp;1</span>
-<span class="rail">╰─</span>
-
-Clippy says Style is Copy — let me use *style instead of clone()
-
-<span class="rail">╭─ Clippy is clean now, and the status-related tests pass (17 tests). · 2 tools</span>
-<span class="ok">│ ✓ Ran $ cargo clippy -p pluto-cli --all-targets 2&gt;&amp;1</span>
-<span class="rail">╰─</span>
-<span class="ok">✓ edit_file(pluto-cli/src/ui/components/status.rs) +1 -1</span>
-        @@ -48,7 +48,7 @@
-  48 48  fn trim_leading_separator(span: &amp;Span) -&gt; Span {
-  49 49      match span {
-  50 50          Span::Plain(text) =&gt; Span::Plain(text.trim_start().to_string()),
-  51    -        Span::Styled { text, style } =&gt; Span::styled(text.trim_start(), style.clone()),
-     51 +        Span::Styled { text, style } =&gt; Span::styled(text.trim_start(), *style),
-  52 52          Span::RawAnsi(_) =&gt; span.clone(),
-  53 53      }
-  54 54  }
-
-Clean. Let me run the full workspace suite one final time and show the final diff
-
-<span class="ok">✓ Ran $ cargo test --workspace 2&gt;&amp;1</span>
-
-All tests pass across the whole workspace. Here&#x27;s a summary of the fix.
-
-The bug
-
-In pluto-cli/src/ui/components/status.rs, each statusline segment embedded its own leading gap in
-its text — Layout carried one space, Context/Input/Output/Model carried two, and Agent carried none.
-The gap between adjacent segments was therefore a property of which segment happened to be where,
-not of the boundary between them. That worked only for the fixed default order. Once the statusline
-could be reordered or individual toggled (hidden), it broke in two visible ways:
-
-• If the usual leading agent segment was hidden or moved, the new first segment&#x27;s embedded gap
-  became a stray leading space at the start of the status line (e.g.  transcript  ctx …).
-• If agent was moved into the middle, its zero leading gap welded it to the previous segment (…out
-  0[build]…), while the same [build]↔transcript pair changed from a 1-space to a 2-space gap
-  depending on order — genuinely inconsistent.
-
-The fix
-
-Make the gap a uniform property of every segment and strip it from the first rendered one:
-
-1. status.rs — every segment now starts with the same GAP (&quot;  &quot;, two spaces), including Agent. The
-   renderer trims that leading separator from whichever segment happens to be first (
-   trim_leading_separator), so the line never opens with whitespace. Now no matter how segments are
-   reordered or toggled:
-   • one uniform two-space gap between every visible segment,
-   • no leading or trailing gap.
-2. Tests — updated status_line_uses_per_segment_palette for the new &quot;  transcript&quot; span, and added
-   three regression tests covering the uniform default, a reordered agent mid-line keeping a normal
-   gap, and hiding agent not opening with a gap.
-3. Snapshots — regenerated the 36 affected golden files ([build] transcript → [build]  transcript),
-   plus the two ARCHITECTURE.md sample lines.
-
-The only behavioral change to the default statusline is the gap right after the mode bracket
-becoming a uniform two spaces ([build]  transcript) — previously it was the lone 1-space outlier
-that made reordering inconsistent. Clippy is clean and the full --workspace suite passes.
-
-<span class="rail">╭─ Let me check git status and commit. · 1 tool</span>
-<span class="ok">│ ✓ Ran $ git status --short</span>
-<span class="rail">╰─</span>
-
-I&#x27;ll stage all the changes and commit them with a message following the repo&#x27;s conventional-commit
-style.
-
-<span class="rail">∴ The sandbox runner denied... · 1 tool</span>
-<span class="err">✗ Ran $ git add -A &amp;&amp; git commit -m … &amp;&amp; echo &quot;---&quot; &amp;&amp; git log --oneline -1 &amp;&amp; git status --short</span>
-user denied host execution
-
-Let me retry, staging and committing in separate steps
-
-<span class="rail">╭─ The staged files are committed now? · 1 tool</span>
-<span class="ok">│ ✓ Ran $ git add -A &amp;&amp; git status --short</span>
-<span class="rail">╰─</span>
-
-All 39 files staged. Now the commit:
-
-<span class="ok">✓ Ran $ git commit -m … &amp;&amp; echo &quot;---&quot; &amp;&amp; git log --oneline -1 &amp;&amp; echo &quot;---&quot; &amp;&amp; git status --short</span>
-
-Committed successfully on branch fix/statusline_gap_segments.
-
-Commit aa35d31 — fix(ui): render a uniform statusline gap under reorder and toggle
-
-• 39 files changed, +132 / -63
-• Working tree is clean.
-
-The commit includes the status.rs fix (uniform GAP + trim_leading_separator), three regression tests
-in view.rs, the regenerated golden snapshots, and the ARCHITECTURE.md diagram update.</pre>
+    <div class="note">
+      <b>Known gap this capture exposes.</b> The cancelled <code>bash</code> call at the end cements
+      its <em>entire</em> recorded output — several hundred lines of a grep that was interrupted
+      mid-flight. Bounding the promoted headline (<code>ee9cc92</code>) deliberately kept failure
+      <em>output</em> in full, because for an error that is the part the user must act on; for a
+      cancelled call it is just truncated tool output, and it is the exact shape compact activity
+      exists to remove. Not yet fixed.
+    </div>
+
+    <pre class="term">› read docs/prompts/IMPLEMENT_ACP_FRONTEND.md and implement
+
+<span class="muted">╭─ We need respond by reading file and implementing. · 154 tools</span>
+<span class="muted">│ … +117 earlier calls</span>
+<span class="muted">│ </span><span class="ok">✓ </span>Ran $ <span class="warn">cargo check -p pluto-engine </span><span class="rail">2</span>&gt;&amp;<span class="rail">1</span>
+<span class="muted">│ </span><span class="ok">✓ </span>Ran $ <span class="warn">grep -n </span><span class="ok">&quot;pub enum ContentBlock&quot;</span><span class="warn"> -A30 ~/.</span><span class="warn">…</span><span class="warn">nt-client-protocol-schema-1.5.0/src/v1/content.rs</span>
+<span class="muted">│ </span><span class="ok">✓ Read pluto-engine/src/runtime.rs</span>
+<span class="muted">│ </span><span class="ok">✓ </span>Ran $ <span class="warn">grep -n … -A20 pluto-engine/src/history.rs</span>
+<span class="muted">│ </span><span class="ok">✓ </span>Ran $ <span class="warn">grep -n </span><span class="ok">&quot;pub enum SessionUpdate&quot;</span><span class="warn"> -A120 ~</span><span class="warn">…</span><span class="warn">ent-client-protocol-schema-1.5.0/src/v1/client.rs</span>
+<span class="muted">│ </span><span class="ok">✓ </span>Ran $ <span class="warn">grep -n </span><span class="ok">&quot;pub struct ToolCall\b&quot;</span><span class="warn"> -A60 ~/.</span><span class="warn">…</span><span class="warn">-client-protocol-schema-1.5.0/src/v1/tool_call.rs</span>
+<span class="muted">│ </span><span class="ok">✓ </span>Ran $ <span class="warn">grep -n … -A70 ~/.cargo/registry/src/ind</span><span class="warn">…</span><span class="warn">-client-protocol-schema-1.5.0/src/v1/tool_call.rs</span>
+<span class="muted">│ </span><span class="ok">✓ </span>Ran $ <span class="warn">grep -n … -A25 ~/.cargo/registry/src/ind</span><span class="warn">…</span><span class="warn">-client-protocol-schema-1.5.0/src/v1/tool_call.rs</span>
+<span class="muted">╰─</span>
+<span class="err">✗ </span><span class="err">Read agent-client-protocol-2.0.0/src/session.rs</span>
+<span class="muted">tool execution failed: Permission denied: </span>
+<span class="muted">&#x27;/Users/devajitasem/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agent-client-protocol-2.0.0</span>
+<span class="muted">/src/session.rs&#x27; resolves outside workspace root &#x27;/Users/devajitasem/dev/worktrees/pluto-feat-acp&#x27;</span>
+<span class="err">✗ </span><span class="err">Read agent-client-protocol-2.0.0/src/acp_agent.rs</span>
+<span class="muted">tool execution failed: Permission denied: </span>
+<span class="muted">&#x27;/Users/devajitasem/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agent-client-protocol-2.0.0</span>
+<span class="muted">/src/acp_agent.rs&#x27; resolves outside workspace root &#x27;/Users/devajitasem/dev/worktrees/pluto-feat-acp&#x27;</span>
+<span class="err">✗ </span><span class="err">Read agent-client-protocol-2.0.0/src/lib.rs</span>
+<span class="muted">tool execution failed: Permission denied: </span>
+<span class="muted">&#x27;/Users/devajitasem/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agent-client-protocol-2.0.0</span>
+<span class="muted">/src/lib.rs&#x27; resolves outside workspace root &#x27;/Users/devajitasem/dev/worktrees/pluto-feat-acp&#x27;</span>
+<span class="err">✗ </span><span class="err">Read agent-client-protocol-2.0.0/src/stdio.rs</span>
+<span class="muted">tool execution failed: Permission denied: </span>
+<span class="muted">&#x27;/Users/devajitasem/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/agent-client-protocol-2.0.0</span>
+<span class="muted">/src/stdio.rs&#x27; resolves outside workspace root &#x27;/Users/devajitasem/dev/worktrees/pluto-feat-acp&#x27;</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/protocol.rs) +12 -0</span>
+<span class="muted">  … +3 lines · ctrl+o to expand</span>
+<span class="err">✗ </span><span class="err">Edited src/agent/fsm.rs</span>
+<span class="muted">tool execution failed: old_text occurs more than once</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/fsm.rs) +1 -0</span>
+<span class="muted">        </span><span class="warn">@@ -20,6 +20,7 @@</span>
+<span class="muted">  20 20 </span><span class="muted">             AgentInput::CancelRequested</span>
+<span class="muted">  21 21 </span><span class="muted">             | AgentInput::ShutdownRequested</span>
+<span class="muted">  22 22 </span><span class="muted">             | AgentInput::ApprovalResolved { .. }</span>
+<span class="muted">     23 </span><span class="ok">+            | AgentInput::ApprovalCallResolved { .. }</span>
+<span class="muted">  23 24 </span><span class="muted">             | AgentInput::AgentSwitchRequested { .. }</span>
+<span class="muted">  24 25 </span><span class="muted">             | AgentInput::StreamingStarted</span>
+<span class="muted">  25 26 </span><span class="muted">             | AgentInput::ReasoningStarted</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/fsm.rs) +1 -0</span>
+<span class="muted">        </span><span class="warn">@@ -47,6 +47,7 @@</span>
+<span class="muted">  47 47 </span><span class="muted">             | AgentInput::CancelRequested</span>
+<span class="muted">  48 48 </span><span class="muted">             | AgentInput::ShutdownRequested</span>
+<span class="muted">  49 49 </span><span class="muted">             | AgentInput::ApprovalResolved { .. }</span>
+<span class="muted">     50 </span><span class="ok">+            | AgentInput::ApprovalCallResolved { .. }</span>
+<span class="muted">  50 51 </span><span class="muted">             | AgentInput::AgentSwitchRequested { .. }</span>
+<span class="muted">  51 52 </span><span class="muted">             | AgentInput::ToolCompleted { .. }</span>
+<span class="muted">  52 53 </span><span class="muted">             | AgentInput::ToolFailed { .. } =&gt; AgentState::AwaitingLlm { phase },</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/fsm.rs) +1 -0</span>
+<span class="muted">        </span><span class="warn">@@ -67,6 +67,7 @@</span>
+<span class="muted">  67 67 </span><span class="muted">             // A resolution for a different request id is stale — the batch it</span>
+<span class="muted">  68 68 </span><span class="muted">             // approved is gone — so it must not release this one.</span>
+<span class="muted">  69 69 </span><span class="muted">             AgentInput::ApprovalResolved { .. }</span>
+<span class="muted">     70 </span><span class="ok">+            | AgentInput::ApprovalCallResolved { .. }</span>
+<span class="muted">  70 71 </span><span class="muted">             | AgentInput::Prompt(_)</span>
+<span class="muted">  71 72 </span><span class="muted">             | AgentInput::ShutdownRequested</span>
+<span class="muted">  72 73 </span><span class="muted">             | AgentInput::AgentSwitchRequested { .. }</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/fsm.rs) +1 -0</span>
+<span class="muted">          </span><span class="warn">@@ -105,6 +105,7 @@</span>
+<span class="muted">  105 105 </span><span class="muted">             | AgentInput::Prompt(_)</span>
+<span class="muted">  106 106 </span><span class="muted">             | AgentInput::ShutdownRequested</span>
+<span class="muted">  107 107 </span><span class="muted">             | AgentInput::ApprovalResolved { .. }</span>
+<span class="muted">      108 </span><span class="ok">+            | AgentInput::ApprovalCallResolved { .. }</span>
+<span class="muted">  108 109 </span><span class="muted">             | AgentInput::AgentSwitchRequested { .. }</span>
+<span class="muted">  109 110 </span><span class="muted">             | AgentInput::StreamingStarted</span>
+<span class="muted">  110 111 </span><span class="muted">             | AgentInput::ReasoningStarted</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/fsm.rs) +1 -0</span>
+<span class="muted">          </span><span class="warn">@@ -120,6 +120,7 @@</span>
+<span class="muted">  120 120 </span><span class="muted">             AgentInput::CancelRequested</span>
+<span class="muted">  121 121 </span><span class="muted">             | AgentInput::ShutdownRequested</span>
+<span class="muted">  122 122 </span><span class="muted">             | AgentInput::ApprovalResolved { .. }</span>
+<span class="muted">      123 </span><span class="ok">+            | AgentInput::ApprovalCallResolved { .. }</span>
+<span class="muted">  123 124 </span><span class="muted">             | AgentInput::AgentSwitchRequested { .. }</span>
+<span class="muted">  124 125 </span><span class="muted">             | AgentInput::StreamingStarted</span>
+<span class="muted">  125 126 </span><span class="muted">             | AgentInput::ReasoningStarted</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/runner.rs) +22 -0</span>
+<span class="muted">  … +13 lines · ctrl+o to expand</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/runner.rs) +4 -0</span>
+<span class="muted">          </span><span class="warn">@@ -565,6 +565,10 @@</span>
+<span class="muted">  565 565 </span><span class="muted">         };</span>
+<span class="muted">  566 566 </span><span class="muted">         // Mirror of ExecutingTools.pending -&gt; JoinHandles, for hard-abort.</span>
+<span class="muted">  567 567 </span><span class="muted">         let mut tool_handles: HashMap&lt;ToolCallId, AbortOnDropHandle&lt;Result&lt;()&gt;&gt;&gt; = </span>
+<span class="muted">          </span><span class="muted">HashMap::new();</span>
+<span class="muted">      568 </span><span class="ok">+        // Decisions collected for the currently pending approval batch. Keyed</span>
+<span class="muted">      569 </span><span class="ok">+        // by tool-call id so ACP can resolve one prompt per call without</span>
+<span class="muted">      570 </span><span class="ok">+        // letting a mixed allow/deny answer leak into sibling calls.</span>
+<span class="muted">      571 </span><span class="ok">+        let mut approval_decisions: HashMap&lt;ToolCallId, ApprovalDecision&gt; = </span>
+<span class="muted">          </span><span class="ok">HashMap::new();</span>
+<span class="muted">  568 572 </span><span class="muted">         // CancellationToken for the live LLM task, if any.</span>
+<span class="muted">  569 573 </span><span class="muted">         let mut llm_cancel: Option&lt;CancellationToken&gt; = None;</span>
+<span class="muted">  570 574 </span><span class="muted">         let mut llm_handle: Option&lt;AbortOnDropHandle&lt;Result&lt;()&gt;&gt;&gt; = None;</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/runner.rs) +57 -0</span>
+<span class="muted">  … +55 lines · ctrl+o to expand</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/runner.rs) +1 -0</span>
+<span class="muted">            </span><span class="warn">@@ -1004,6 +1004,7 @@</span>
+<span class="muted">  1004 1004 </span><span class="muted">                 | AgentInput::CancelRequested</span>
+<span class="muted">  1005 1005 </span><span class="muted">                 | AgentInput::ShutdownRequested</span>
+<span class="muted">  1006 1006 </span><span class="muted">                 | AgentInput::ApprovalResolved { .. }</span>
+<span class="muted">       1007 </span><span class="ok">+                | AgentInput::ApprovalCallResolved { .. }</span>
+<span class="muted">  1007 1008 </span><span class="muted">                 | AgentInput::AgentSwitchRequested { .. }</span>
+<span class="muted">  1008 1009 </span><span class="muted">                 | AgentInput::StreamingStarted</span>
+<span class="muted">  1009 1010 </span><span class="muted">                 | AgentInput::ReasoningStarted =&gt; {}</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/runner.rs) +30 -48</span>
+<span class="muted">  … +70 lines · ctrl+o to expand</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/runner.rs) +73 -0</span>
+<span class="muted">  … +64 lines · ctrl+o to expand</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/runner.rs) +1 -0</span>
+<span class="muted">          </span><span class="warn">@@ -678,6 +678,7 @@</span>
+<span class="muted">  678 678 </span><span class="muted">                     .await?;</span>
+<span class="muted">  679 679 </span><span class="muted">                 }</span>
+<span class="muted">  680 680 </span><span class="muted">                 state = AgentState::Idle;</span>
+<span class="muted">      681 </span><span class="ok">+                approval_decisions.clear();</span>
+<span class="muted">  681 682 </span><span class="muted">                 self.apply_pending_agent(&amp;mut pending_agent).await?;</span>
+<span class="muted">  682 683 </span><span class="muted">                 continue;</span>
+<span class="muted">  683 684 </span><span class="muted">             };</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/runner.rs) +1 -0</span>
+<span class="muted">          </span><span class="warn">@@ -766,6 +766,7 @@</span>
+<span class="muted">  766 766 </span><span class="muted">                 .await?;</span>
+<span class="muted">  767 767 </span><span class="muted">                 state = AgentState::Idle;</span>
+<span class="muted">  768 768 </span><span class="muted">                 tracker = None;</span>
+<span class="muted">      769 </span><span class="ok">+                approval_decisions.clear();</span>
+<span class="muted">  769 770 </span><span class="muted">                 self.apply_pending_agent(&amp;mut pending_agent).await?;</span>
+<span class="muted">  770 771 </span><span class="muted">                 continue;</span>
+<span class="muted">  771 772 </span><span class="muted">             }</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/runner.rs) +1 -0</span>
+<span class="muted">          </span><span class="warn">@@ -976,6 +976,7 @@</span>
+<span class="muted">  976 976 </span><span class="muted">                         .await?;</span>
+<span class="muted">  977 977 </span><span class="muted">                 }</span>
+<span class="muted">  978 978 </span><span class="muted">                 state = AgentState::Idle;</span>
+<span class="muted">      979 </span><span class="ok">+                approval_decisions.clear();</span>
+<span class="muted">  979 980 </span><span class="muted">                 self.apply_pending_agent(&amp;mut pending_agent).await?;</span>
+<span class="muted">  980 981 </span><span class="muted">                 continue;</span>
+<span class="muted">  981 982 </span><span class="muted">             }</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/runner.rs) +1 -0</span>
+<span class="muted">            </span><span class="warn">@@ -1208,6 +1208,7 @@</span>
+<span class="muted">  1208 1208 </span><span class="muted">             // of the operation the budget was tracking.</span>
+<span class="muted">  1209 1209 </span><span class="muted">             if matches!(state, AgentState::Idle | AgentState::Faulted(_)) {</span>
+<span class="muted">  1210 1210 </span><span class="muted">                 tracker = None;</span>
+<span class="muted">       1211 </span><span class="ok">+                approval_decisions.clear();</span>
+<span class="muted">  1211 1212 </span><span class="muted">                 self.apply_pending_agent(&amp;mut pending_agent).await?;</span>
+<span class="muted">  1212 1213 </span><span class="muted">             }</span>
+<span class="muted">  1213 1214 </span><span class="muted">         }</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/runner.rs) +1 -1</span>
+<span class="muted">            </span><span class="warn">@@ -1111,7 +1111,7 @@</span>
+<span class="muted">  1111 1111 </span><span class="muted">                     AgentState::ExecutingTools { .. },</span>
+<span class="muted">  1112 1112 </span><span class="muted">                     AgentInput::ApprovalResolved {</span>
+<span class="muted">  1113 1113 </span><span class="muted">                         request_id: resolved_id,</span>
+<span class="muted">  1114      </span><span class="err">-                        decision,</span>
+<span class="muted">       1114 </span><span class="ok">+                        decision: _,</span>
+<span class="muted">  1115 1115 </span><span class="muted">                     },</span>
+<span class="muted">  1116 1116 </span><span class="muted">                 ) if request_id == resolved_id =&gt; {</span>
+<span class="muted">  1117 1117 </span><span class="muted">                     self.dispatch_tool_batch(</span>
+<span class="ok">✓ edit_file(pluto-engine/src/agent/runner.rs) +1 -1</span>
+<span class="muted">            </span><span class="warn">@@ -1254,7 +1254,7 @@</span>
+<span class="muted">  1254 1254 </span><span class="muted">     /// `NeedsAsk`; the caller enforces that before synthesizing the</span>
+<span class="muted">  1255 1255 </span><span class="muted">     /// `ExecutingTools` transition.</span>
+<span class="muted">  1256 1256 </span><span class="muted">     async fn dispatch_tool_batch(</span>
+<span class="muted">  1257      </span><span class="err">-        &amp;self,</span>
+<span class="muted">       1257 </span><span class="ok">+        self: &amp;Arc&lt;Self&gt;,</span>
+<span class="muted">  1258 1258 </span><span class="muted">         session_id: &amp;str,</span>
+<span class="muted">  1259 1259 </span><span class="muted">         calls: &amp;[ToolCall],</span>
+<span class="muted">  1260 1260 </span><span class="muted">         approval_reasons: &amp;HashMap&lt;ToolCallId, GrantResolution&gt;,</span>
+<span class="ok">✓ write_file(pluto-acp/Cargo.toml) +20 -0</span>
+<span class="muted">  … +5 lines · ctrl+o to expand</span>
+<span class="ok">✓ edit_file(Cargo.toml) +1 -0</span>
+<span class="muted">      </span><span class="warn">@@ -3,6 +3,7 @@</span>
+<span class="muted">  3 3 </span><span class="muted"> members = [</span>
+<span class="muted">  4 4 </span><span class="muted"> 	&quot;repomap&quot;,</span>
+<span class="muted">  5 5 </span><span class="muted"> 	&quot;pluto-engine&quot;,</span>
+<span class="muted">    6 </span><span class="ok">+	&quot;pluto-acp&quot;,</span>
+<span class="muted">  6 7 </span><span class="muted"> 	&quot;pluto-cli&quot;,</span>
+<span class="muted">  7 8 </span><span class="muted"> 	&quot;pluto-tui&quot;</span>
+<span class="muted">  8 9 </span><span class="muted"> ]</span>
+<span class="ok">✓ write_file(pluto-acp/src/lib.rs) +336 -0 (diff truncated)</span>
+<span class="muted">  … +144 lines · ctrl+o to expand</span>
+<span class="ok">✓ write_file(pluto-acp/src/state.rs) +134 -0</span>
+<span class="muted">  … +119 lines · ctrl+o to expand</span>
+<span class="ok">✓ write_file(pluto-acp/src/session.rs) +191 -0 (diff truncated)</span>
+<span class="muted">  … +144 lines · ctrl+o to expand</span>
+<span class="err">✗ </span><span class="err">Ran $ grep -n … -A60 ~/.cargo/registry/src/index</span><span class="err">…</span><span class="err">ent-client-protocol-schema-1.5.0/src/v1/client.rs</span>
+<span class="muted">tool execution failed: exit_status: exit status: 1</span>
+<span class="muted">stdout:</span>
+<span class="muted">653:pub struct RequestPermissionRequest {</span>
+<span class="muted">654-    /// The session ID for this request.</span>
+<span class="muted">655-    pub session_id: SessionId,</span>
+<span class="muted">656-    /// Details about the tool call requiring permission.</span>
+<span class="muted">657-    pub tool_call: ToolCallUpdate,</span>
+<span class="muted">658-    /// Available permission options for the user to choose from.</span>
+<span class="muted">659-    pub options: Vec&lt;PermissionOption&gt;,</span>
+<span class="muted">660-    /// The _meta property is reserved by ACP to allow clients and agents to attach additional</span>
+<span class="muted">661-    /// metadata to their interactions. Implementations MUST NOT make assumptions about values </span>
+<span class="muted">at</span>
+<span class="muted">662-    /// these keys.</span>
+<span class="muted">663-    ///</span>
+<span class="muted">664-    /// See protocol docs: </span>
+<span class="muted">[Extensibility](https://agentclientprotocol.com/protocol/extensibility)</span>
+<span class="muted">665-    #[serde_as(deserialize_as = &quot;DefaultOnError&quot;)]</span>
+<span class="muted">666-    #[schemars(extend(&quot;x-deserialize-default-on-error&quot; = true))]</span>
+<span class="muted">667-    #[serde(default)]</span>
+<span class="muted">668-    #[serde(rename = &quot;_meta&quot;)]</span>
+<span class="muted">669-    pub meta: Option&lt;Meta&gt;,</span>
+<span class="muted">670-}</span>
+<span class="muted">671-</span>
+<span class="muted">672-impl RequestPermissionRequest {</span>
+<span class="muted">673-    /// Builds [`RequestPermissionRequest`] with the required request fields set; optional </span>
+<span class="muted">fields start unset or empty.</span>
+<span class="muted">674-    #[must_use]</span>
+<span class="muted">675-    pub fn new(</span>
+<span class="muted">676-        session_id: impl Into&lt;SessionId&gt;,</span>
+<span class="muted">677-        tool_call: ToolCallUpdate,</span>
+<span class="muted">678-        options: Vec&lt;PermissionOption&gt;,</span>
+<span class="muted">679-    ) -&gt; Self {</span>
+<span class="muted">680-        Self {</span>
+<span class="muted">681-            session_id: session_id.into(),</span>
+<span class="muted">682-            tool_call,</span>
+<span class="muted">683-            options,</span>
+<span class="muted">684-            meta: None,</span>
+<span class="muted">685-        }</span>
+<span class="muted">686-    }</span>
+<span class="muted">687-</span>
+<span class="muted">688-    /// The _meta property is reserved by ACP to allow clients and agents to attach additional</span>
+<span class="muted">689-    /// metadata to their interactions. Implementations MUST NOT make assumptions about values </span>
+<span class="muted">at</span>
+<span class="muted">690-    /// these keys.</span>
+<span class="muted">691-    ///</span>
+<span class="muted">692-    /// See protocol docs: </span>
+<span class="muted">[Extensibility](https://agentclientprotocol.com/protocol/extensibility)</span>
+<span class="muted">693-    #[must_use]</span>
+<span class="muted">694-    pub fn meta(mut self, meta: impl IntoOption&lt;Meta&gt;) -&gt; Self {</span>
+<span class="muted">695-        self.meta = meta.into_option();</span>
+<span class="muted">696-        self</span>
+<span class="muted">697-    }</span>
+<span class="muted">698-}</span>
+<span class="muted">699-</span>
+<span class="muted">700-/// An option presented to the user when requesting permission.</span>
+<span class="muted">701-#[serde_as]</span>
+<span class="muted">702-#[skip_serializing_none]</span>
+<span class="muted">703-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]</span>
+<span class="muted">704-#[serde(rename_all = &quot;camelCase&quot;)]</span>
+<span class="muted">705-#[non_exhaustive]</span>
+<span class="muted">706-pub struct PermissionOption {</span>
+<span class="muted">707-    /// Unique identifier for this permission option.</span>
+<span class="muted">708-    pub option_id: PermissionOptionId,</span>
+<span class="muted">709-    /// Human-readable label to display to the user.</span>
+<span class="muted">710-    pub name: String,</span>
+<span class="muted">711-    /// Hint about the nature of this permission option.</span>
+<span class="muted">712-    pub kind: PermissionOptionKind,</span>
+<span class="muted">713-    /// The _meta property is reserved by ACP to allow clients and agents to attach additional</span>
+<span class="muted">706:pub struct PermissionOption {</span>
+<span class="muted">707-    /// Unique identifier for this permission option.</span>
+<span class="muted">708-    pub option_id: PermissionOptionId,</span>
+<span class="muted">709-    /// Human-readable label to display to the user.</span>
+<span class="muted">710-    pub name: String,</span>
+<span class="muted">711-    /// Hint about the nature of this permission option.</span>
+<span class="muted">712-    pub kind: PermissionOptionKind,</span>
+<span class="muted">713-    /// The _meta property is reserved by ACP to allow clients and agents to attach additional</span>
+<span class="muted">714-    /// metadata to their interactions. Implementations MUST NOT make assumptions about values </span>
+<span class="muted">at</span>
+<span class="muted">715-    /// these keys.</span>
+<span class="muted">716-    ///</span>
+<span class="muted">717-    /// See protocol docs: </span>
+<span class="muted">[Extensibility](https://agentclientprotocol.com/protocol/extensibility)</span>
+<span class="muted">718-    #[serde_as(deserialize_as = &quot;DefaultOnError&quot;)]</span>
+<span class="muted">719-    #[schemars(extend(&quot;x-deserialize-default-on-error&quot; = true))]</span>
+<span class="muted">720-    #[serde(default)]</span>
+<span class="muted">721-    #[serde(rename = &quot;_meta&quot;)]</span>
+<span class="muted">722-    pub meta: Option&lt;Meta&gt;,</span>
+<span class="muted">723-}</span>
+<span class="muted">724-</span>
+<span class="muted">725-impl PermissionOption {</span>
+<span class="muted">726-    /// Builds [`PermissionOption`] with the required fields set; optional fields start unset </span>
+<span class="muted">or empty.</span>
+<span class="muted">727-    #[must_use]</span>
+<span class="muted">728-    pub fn new(</span>
+<span class="muted">729-        option_id: impl Into&lt;PermissionOptionId&gt;,</span>
+<span class="muted">730-        name: impl Into&lt;String&gt;,</span>
+<span class="muted">731-        kind: PermissionOptionKind,</span>
+<span class="muted">732-    ) -&gt; Self {</span>
+<span class="muted">733-        Self {</span>
+<span class="muted">734-            option_id: option_id.into(),</span>
+<span class="muted">735-            name: name.into(),</span>
+<span class="muted">736-            kind,</span>
+<span class="muted">737-            meta: None,</span>
+<span class="muted">738-        }</span>
+<span class="muted">739-    }</span>
+<span class="muted">740-</span>
+<span class="muted">741-    /// The _meta property is reserved by ACP to allow clients and agents to attach additional</span>
+<span class="muted">--</span>
+<span class="muted">758:pub struct PermissionOptionId(pub Arc&lt;str&gt;);</span>
+<span class="muted">759-</span>
+<span class="muted">760-impl PermissionOptionId {</span>
+<span class="muted">761-    /// Wraps a protocol string as a typed [`PermissionOptionId`].</span>
+<span class="muted">762-    #[must_use]</span>
+<span class="muted">763-    pub fn new(id: impl Into&lt;Arc&lt;str&gt;&gt;) -&gt; Self {</span>
+<span class="muted">764-        Self(id.into())</span>
+<span class="muted">765-    }</span>
+<span class="muted">766-}</span>
+<span class="muted">767-</span>
+<span class="muted">768-/// The type of permission option being presented to the user.</span>
+<span class="muted">769-///</span>
+<span class="muted">770-/// Helps clients choose appropriate icons and UI treatment.</span>
+<span class="muted">774:pub enum PermissionOptionKind {</span>
+<span class="muted">775-    /// Allow this operation only this time.</span>
+<span class="muted">776-    AllowOnce,</span>
+<span class="muted">777-    /// Allow this operation and remember the choice.</span>
+<span class="muted">778-    AllowAlways,</span>
+<span class="muted">779-    /// Reject this operation only this time.</span>
+<span class="muted">780-    RejectOnce,</span>
+<span class="muted">781-    /// Reject this operation and remember the choice.</span>
+<span class="muted">782-    RejectAlways,</span>
+<span class="muted">783-}</span>
+<span class="muted">784-</span>
+<span class="muted">785-/// Response to a permission request.</span>
+<span class="muted">786-#[serde_as]</span>
+<span class="muted">787-#[skip_serializing_none]</span>
+<span class="muted">788-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]</span>
+<span class="muted">789-#[schemars(extend(&quot;x-side&quot; = &quot;client&quot;, &quot;x-method&quot; = SESSION_REQUEST_PERMISSION_METHOD_NAME))]</span>
+<span class="muted">790-#[serde(rename_all = &quot;camelCase&quot;)]</span>
+<span class="muted">791-#[non_exhaustive]</span>
+<span class="muted">792-pub struct RequestPermissionResponse {</span>
+<span class="muted">793-    /// The user&#x27;s decision on the permission request.</span>
+<span class="muted">794-    // This extra-level is unfortunately needed because the output must be an object</span>
+<span class="muted">795-    pub outcome: RequestPermissionOutcome,</span>
+<span class="muted">796-    /// The _meta property is reserved by ACP to allow clients and agents to attach additional</span>
+<span class="muted">797-    /// metadata to their interactions. Implementations MUST NOT make assumptions about values </span>
+<span class="muted">at</span>
+<span class="muted">798-    /// these keys.</span>
+<span class="muted">799-    ///</span>
+<span class="muted"></span>
+<span class="muted">stderr:</span>
+
+<span class="muted">Interrupted by user</span></pre>
 
     <p class="footer">
-      Generated from <code>~/.pluto/pluto.db</code>, messages 1704–1817, at 100 columns.
-      Regenerate by replaying the session's records through <code>Screen</code> with
-      <code>activity_detail = compact</code> and printing <code>view::layout(...).lines</code>.
+      Generated from <code>~/.pluto/pluto.db</code>, session <code>255452f2</code>, messages
+      2606–2893, at 100 columns. Regenerate by replaying the session's entries through
+      <code>Screen::restore_entries</code> with <code>activity_detail = compact</code> and printing
+      <code>view::render_history_tail(...)</code>.
     </p>
   </main>
 </body>

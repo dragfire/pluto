@@ -1158,6 +1158,30 @@ impl Screen {
         self.restore_entries(&entries, limit);
     }
 
+    /// Every rail row this screen holds, cemented and live, as
+    /// `(call id, resolved)`.
+    ///
+    /// Duplication is a property of the whole screen rather than of one region
+    /// — the failure mode is a row frozen in a cemented receipt reappearing in
+    /// a later live rail — so both are walked here and the sweep and the seeds
+    /// share one definition of what a rail row is.
+    #[cfg(test)]
+    pub(crate) fn rail_rows(&self) -> Vec<(String, bool)> {
+        self.cemented
+            .iter()
+            .filter_map(|item| match &item.content {
+                LiveContent::ActivityReceipt(activity) => Some(activity),
+                _ => None,
+            })
+            .chain(match &self.live {
+                LiveContent::Activity(activity) => Some(activity),
+                _ => None,
+            })
+            .flat_map(|activity| activity.calls.iter())
+            .map(|call| (call.id.clone(), call.status.is_some()))
+            .collect()
+    }
+
     pub fn restore_entries(&mut self, entries: &[HistoryEntry], limit: usize) {
         if self.activity_detail == ActivityDetail::Compact {
             self.restore_compact_entries(entries, limit);
@@ -2737,21 +2761,7 @@ mod tests {
     /// the assertions below count across both.
     #[cfg(test)]
     fn rail_rows(screen: &Screen) -> Vec<(String, bool)> {
-        let states = screen
-            .cemented
-            .iter()
-            .filter_map(|item| match &item.content {
-                LiveContent::ActivityReceipt(activity) => Some(activity),
-                _ => None,
-            })
-            .chain(match &screen.live {
-                LiveContent::Activity(activity) => Some(activity),
-                _ => None,
-            });
-        states
-            .flat_map(|activity| activity.calls.iter())
-            .map(|call| (call.id.clone(), call.status.is_some()))
-            .collect()
+        screen.rail_rows()
     }
 
     #[cfg(test)]

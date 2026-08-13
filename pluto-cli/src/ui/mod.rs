@@ -34,8 +34,8 @@ mod repaint_invariants {
     use proptest::prelude::*;
     use unicode_width::UnicodeWidthStr;
 
-    use crate::ui::model::{Screen, UiLayout};
-    use crate::ui::test_utils::{apply, norm, step_strategy};
+    use crate::ui::model::{ActivityDetail, Screen, UiLayout};
+    use crate::ui::test_utils::{Fixture, apply, norm, step_strategy};
     use crate::ui::view;
     use pluto_tui::driver::FrameDriver;
     use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
@@ -51,12 +51,19 @@ mod repaint_invariants {
             width in 10u16..120u16,
             height in 4u16..40u16,
             layout in prop_oneof![Just(UiLayout::Transcript), Just(UiLayout::Zen)],
+            // The rail only exists in compact, so a sweep fixed to the default
+            // (verbose) could never reach the rail invariant below.
+            detail in prop_oneof![
+                Just(ActivityDetail::Compact),
+                Just(ActivityDetail::Verbose),
+            ],
         ) {
             let size = Size::new(width, height);
             let content_width =
                 inline_content_width(width).expect("width strategy starts at 10");
             let mut screen = Screen::new();
             screen.layout = layout;
+            screen.activity_detail = detail;
             let compiler = FrameCompiler::new(Theme::dark());
             let mut driver = FrameDriver::new(VirtualTerminal::new(width, height));
 
@@ -66,18 +73,37 @@ mod repaint_invariants {
             let mut watermark = EmissionState::default();
             let mut previous = RenderFrame::default();
             let mut previous_scrollback: Vec<String> = Vec::new();
+            let mut fixture = Fixture::default();
             // Every cement row the model has ever declared. Scrollback is
             // permanent, so a row that reaches it must have been cement in the
             // frame that emitted it; live rows are redrawn, never durable.
             let mut declared_cement: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
 
-            for step in &steps {
-                apply(&mut screen, step);
+            for (seq, step) in steps.iter().enumerate() {
+                apply(&mut screen, step, seq, &mut fixture);
                 let frame = compiler.compile_layout(
                     view::normalize(&mut screen, compiler.theme(), content_width, height),
                     size,
                 );
+
+                // (7) A call id occupies at most one rail row, across cemented
+                // receipts and the live rail together. Cement is never revised,
+                // so a call cemented mid-flight whose result then lands in a
+                // fresh rail renders twice — once frozen at `•`, once at `✓`.
+                // Three of these in one turn is what shipped.
+                let mut rows_by_id: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for (id, _) in screen.rail_rows() {
+                    *rows_by_id.entry(id).or_default() += 1;
+                }
+                if let Some((id, count)) = rows_by_id.iter().find(|&(_, count)| *count > 1) {
+                    prop_assert!(
+                        false,
+                        "call {id:?} occupies {count} rail rows after {step:?}: {:?}",
+                        screen.rail_rows()
+                    );
+                }
 
                 let before = watermark;
                 let _ = plan_scrollback(&frame, &mut watermark);

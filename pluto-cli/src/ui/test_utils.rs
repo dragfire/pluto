@@ -23,6 +23,16 @@ pub enum Step {
     Reason(String),
     ToolOk,
     ToolErr,
+    /// Dispatch a call and leave it in flight. Separating dispatch from
+    /// resolution is what lets other steps land while a call is unresolved —
+    /// `ToolOk`/`ToolErr` settle immediately, so under them no rail is ever
+    /// cemented mid-flight and the duplication class is unreachable.
+    ToolStart(u8),
+    /// Resolve a call dispatched earlier, possibly many steps later.
+    ToolSettle(u8, bool),
+    /// Escape against a still-running turn.
+    Cancel,
+    TurnCancelled,
     TurnComplete,
     Usage(u32, u32),
     Error(String),
@@ -61,6 +71,15 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
             .boxed(),
         Just(Step::ToolOk).boxed(),
         Just(Step::ToolErr).boxed(),
+        // A small id space on purpose: distinct ids would almost never collide
+        // across a 40-step sequence, and the interesting sequences are the ones
+        // where a call is dispatched, something cements, and it resolves.
+        (0u8..3).prop_map(Step::ToolStart).boxed(),
+        (0u8..3, any::<bool>())
+            .prop_map(|(id, ok)| Step::ToolSettle(id, ok))
+            .boxed(),
+        Just(Step::Cancel).boxed(),
+        Just(Step::TurnCancelled).boxed(),
         Just(Step::TurnComplete).boxed(),
         (0u32..500, 0u32..500)
             .prop_map(|(input, output)| Step::Usage(input, output))
@@ -73,7 +92,47 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
     ]
 }
 
-pub fn apply(screen: &mut Screen, step: &Step) {
+/// Sweep-local dispatch bookkeeping.
+///
+/// Tool call ids are globally unique in production — an engine never issues one
+/// twice, in a turn or across turns. The generator draws from a deliberately
+/// tiny id space so `ToolStart`/`ToolSettle` pair up, so that uniqueness has to
+/// be restored here; without it the sweep reports its own id reuse as a
+/// duplicate rail row, which is an artifact rather than a defect. State lives
+/// in the caller's loop rather than a global, so replay and shrinking stay
+/// deterministic.
+#[derive(Debug, Default)]
+pub struct Fixture {
+    /// Bumped whenever a turn ends, so the next turn's ids are fresh.
+    turn: usize,
+    /// Ids already dispatched in the current turn. An id is spent once used:
+    /// being merely settled does not make it reusable, because production never
+    /// issues the same id twice within a turn either.
+    spent: std::collections::HashSet<u8>,
+}
+
+impl Fixture {
+    fn call_id(&self, id: u8) -> String {
+        format!("t-{}-{id}", self.turn)
+    }
+
+    fn is_in_flight(&self, screen: &Screen, id: u8) -> bool {
+        let id = self.call_id(id);
+        screen.running.iter().any(|tool| tool.id == id)
+    }
+
+    fn end_turn(&mut self) {
+        self.turn += 1;
+        self.spent.clear();
+    }
+}
+
+/// `seq` makes each `ToolOk`/`ToolErr` a distinct dispatch. Reusing one id was
+/// a fixture artifact, not a behaviour: an engine never issues the same tool
+/// call id twice, and the sweep's duplication property reads a repeated id as
+/// the bug it exists to catch. It is the step index, so replay and shrinking
+/// stay deterministic.
+pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture) {
     match step {
         Step::Push(character) => screen.push_char(*character),
         Step::Pop => screen.pop_char(),
@@ -84,12 +143,12 @@ pub fn apply(screen: &mut Screen, step: &Step) {
         Step::Reason(text) => screen.on_event(AgentEvent::ReasoningChunk(text.clone())),
         Step::ToolOk => {
             screen.on_event(AgentEvent::ToolStarted {
-                id: "t".into(),
+                id: format!("t{seq}"),
                 name: "bash".into(),
                 args: "ls".into(),
             });
             screen.on_event(AgentEvent::ToolResult {
-                id: "t".into(),
+                id: format!("t{seq}"),
                 name: "bash".into(),
                 output: "file1\nfile2".into(),
                 status: ToolStatus::Ok,
@@ -97,18 +156,71 @@ pub fn apply(screen: &mut Screen, step: &Step) {
         }
         Step::ToolErr => {
             screen.on_event(AgentEvent::ToolStarted {
-                id: "t".into(),
+                id: format!("t{seq}"),
                 name: "bash".into(),
                 args: "ls".into(),
             });
             screen.on_event(AgentEvent::ToolResult {
-                id: "t".into(),
+                id: format!("t{seq}"),
                 name: "bash".into(),
                 output: "boom".into(),
                 status: ToolStatus::Err,
             });
         }
-        Step::TurnComplete => screen.on_event(AgentEvent::TurnComplete),
+        // The id space is small so start/settle pair up, which means the
+        // generator can also produce sequences no engine emits: a second
+        // dispatch of a live id, or a result for a call that never started.
+        // Those are filtered here rather than asserted on — a fixture that
+        // reuses an id would trip the duplication property with an artifact
+        // instead of a defect.
+        Step::ToolStart(id) if fixture.spent.contains(id) => {}
+        Step::ToolSettle(id, _) if !fixture.is_in_flight(screen, *id) => {}
+        Step::ToolStart(id) => {
+            fixture.spent.insert(*id);
+            screen.on_event(AgentEvent::ToolStarted {
+                id: fixture.call_id(*id),
+                // A mutation so the batch-boundary promotion is in the search space
+                // too; `ToolOk`/`ToolErr` keep the shell path covered.
+                name: if id % 2 == 0 {
+                    "edit_file"
+                } else {
+                    "read_file"
+                }
+                .into(),
+                args: format!(r#"{{"absolute_path":"src/file_{id}.rs"}}"#),
+            })
+        }
+        Step::ToolSettle(id, ok) => screen.on_event(AgentEvent::ToolResult {
+            id: fixture.call_id(*id),
+            name: if id % 2 == 0 {
+                "edit_file"
+            } else {
+                "read_file"
+            }
+            .into(),
+            output: if *ok {
+                serde_json::json!({
+                    "operation": "edit",
+                    "path": format!("src/file_{id}.rs"),
+                    "lines_added": 2,
+                    "lines_removed": 1,
+                    "diff": "@@ -1 +1,2 @@\n-old\n+new\n+more"
+                })
+                .to_string()
+            } else {
+                "boom".into()
+            },
+            status: if *ok { ToolStatus::Ok } else { ToolStatus::Err },
+        }),
+        Step::Cancel => screen.begin_cancel(),
+        Step::TurnCancelled => {
+            screen.on_event(AgentEvent::TurnCancelled);
+            fixture.end_turn();
+        }
+        Step::TurnComplete => {
+            screen.on_event(AgentEvent::TurnComplete);
+            fixture.end_turn();
+        }
         Step::Usage(input_tokens, output_tokens) => screen.on_event(AgentEvent::StreamUsage {
             input_tokens: *input_tokens,
             output_tokens: *output_tokens,
