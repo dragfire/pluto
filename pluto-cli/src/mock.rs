@@ -162,7 +162,7 @@ pub enum FixtureAction {
         output_tokens: u32,
     },
     #[serde(rename = "turn_complete")]
-    OperationComplete,
+    PromptTurnComplete,
     Error {
         message: String,
     },
@@ -201,7 +201,7 @@ impl FixtureAction {
                 input_tokens: *input_tokens,
                 output_tokens: *output_tokens,
             }),
-            Self::OperationComplete => Some(AgentEvent::OperationComplete),
+            Self::PromptTurnComplete => Some(AgentEvent::PromptTurnComplete),
             Self::Error { message } => Some(AgentEvent::Error(message.clone())),
             Self::Prompt { .. } | Self::Cancel | Self::Quit => None,
         }
@@ -521,7 +521,7 @@ pub async fn fixture_engine(
         match play_interactive_segment(&runner, segment, &mut input_rx, &control_tx).await {
             InteractiveOutcome::Completed => {}
             InteractiveOutcome::Cancelled => {
-                if runner.emit(AgentEvent::OperationCancelled).await.is_err() {
+                if runner.emit(AgentEvent::PromptTurnCancelled).await.is_err() {
                     return;
                 }
             }
@@ -539,14 +539,14 @@ const CHUNK_DELAY: Duration = Duration::from_millis(30);
 /// streaming, reasoning, tool calls, errors, and turn completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MockScript {
-    /// Plain answer: `TextChunk`*N → `StreamUsage` → `OperationComplete`.
+    /// Plain answer: `TextChunk`*N → `StreamUsage` → `PromptTurnComplete`.
     StreamingReply,
     /// Reasoning then answer: `ReasoningChunk`*N → `TextChunk`*N →
-    /// `StreamUsage` → `OperationComplete`. Exercises the reason→assistant
+    /// `StreamUsage` → `PromptTurnComplete`. Exercises the reason→assistant
     /// switch (cement reasoning, start streaming).
     ReasoningThenReply,
     /// Tool call flow: `TextChunk`*few → `ToolStarted` → `ToolResult` →
-    /// `TextChunk`*few → `OperationComplete`. Exercises cement-on-tool-start
+    /// `TextChunk`*few → `PromptTurnComplete`. Exercises cement-on-tool-start
     /// and the ToolRunning spinner.
     ToolCall,
     /// A tool ran and the model then closed without answering:
@@ -588,7 +588,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
                 input_tokens: 12,
                 output_tokens: 18,
             },
-            AgentEvent::OperationComplete,
+            AgentEvent::PromptTurnComplete,
         ],
         MockScript::ReasoningThenReply => vec![
             AgentEvent::ReasoningChunk("I will inspect the request first. ".to_string()),
@@ -600,7 +600,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
                 input_tokens: 20,
                 output_tokens: 14,
             },
-            AgentEvent::OperationComplete,
+            AgentEvent::PromptTurnComplete,
         ],
         MockScript::ToolCall => vec![
             AgentEvent::TextChunk("I will check the directory.".to_string()),
@@ -620,7 +620,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
                 input_tokens: 16,
                 output_tokens: 12,
             },
-            AgentEvent::OperationComplete,
+            AgentEvent::PromptTurnComplete,
         ],
         MockScript::ToolCallThenNoReply => vec![
             AgentEvent::ToolStarted {
@@ -717,7 +717,7 @@ pub async fn mock_engine(runner: Arc<AgentRunner>, mut input_rx: mpsc::Receiver<
                 if matches!(event, AgentEvent::Error(_) | AgentEvent::Notice(_)) {
                     terminal_failure = true;
                 }
-                if matches!(event, AgentEvent::OperationComplete) && !pending.is_empty() {
+                if matches!(event, AgentEvent::PromptTurnComplete) && !pending.is_empty() {
                     continue;
                 }
                 if runner.emit(event).await.is_err() {
@@ -727,9 +727,9 @@ pub async fn mock_engine(runner: Arc<AgentRunner>, mut input_rx: mpsc::Receiver<
 
             if cancelled || terminal_failure {
                 let reason = if cancelled {
-                    pluto_engine::agent::SteerRejection::OperationCancelled
+                    pluto_engine::agent::SteerRejection::PromptTurnCancelled
                 } else {
-                    pluto_engine::agent::SteerRejection::OperationTerminated
+                    pluto_engine::agent::SteerRejection::PromptTurnTerminated
                 };
                 while let Some(request) = pending.pop_front() {
                     if runner
@@ -743,7 +743,7 @@ pub async fn mock_engine(runner: Arc<AgentRunner>, mut input_rx: mpsc::Receiver<
                         return;
                     }
                 }
-                if cancelled && runner.emit(AgentEvent::OperationCancelled).await.is_err() {
+                if cancelled && runner.emit(AgentEvent::PromptTurnCancelled).await.is_err() {
                     return;
                 }
                 break;
@@ -824,7 +824,7 @@ mod tests {
                 matches!(
                     events.last(),
                     Some(
-                        AgentEvent::OperationComplete
+                        AgentEvent::PromptTurnComplete
                             | AgentEvent::Notice(_)
                             | AgentEvent::Error(_)
                     )
@@ -867,7 +867,7 @@ mod tests {
             Some(AgentEvent::TextChunk(_))
         ));
         runner.cancel().await.unwrap();
-        assert_eq!(event_rx.recv().await, Some(AgentEvent::OperationCancelled));
+        assert_eq!(event_rx.recv().await, Some(AgentEvent::PromptTurnCancelled));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), event_rx.recv())
                 .await
@@ -913,7 +913,7 @@ mod tests {
             Some(AgentEvent::TextChunk("first-start".into()))
         );
         runner.cancel().await.unwrap();
-        assert_eq!(event_rx.recv().await, Some(AgentEvent::OperationCancelled));
+        assert_eq!(event_rx.recv().await, Some(AgentEvent::PromptTurnCancelled));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), event_rx.recv())
                 .await
@@ -1033,7 +1033,7 @@ mod tests {
                         turn.push_str(text);
                     }
                 }
-                FixtureAction::OperationComplete => turns.push(String::new()),
+                FixtureAction::PromptTurnComplete => turns.push(String::new()),
                 _ => {}
             }
         }

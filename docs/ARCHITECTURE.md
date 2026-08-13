@@ -182,7 +182,7 @@ Idle --Prompt--> AwaitingLlm --no calls--> Idle
 `CancelRequested` first stops and joins provider/tool work. The runner then
 atomically persists partial output, cancelled results for unresolved calls, a
 typed interruption cause, and `Idle`; only after that commit does it emit
-`OperationCancelled`. The composer therefore remains locked in `Cancelling` until
+`PromptTurnCancelled`. The composer therefore remains locked in `Cancelling` until
 the durable history is provider-valid and no cancelled work remains alive.
 ```
 
@@ -245,7 +245,7 @@ Net posture: filesystem tools are confined to the workspace; ordinary shell call
                     (no tool calls) ───┴─── (tool calls present)
                           │                          │
                           ▼                          ▼
-                 AgentEvent::OperationComplete   AgentState: AwaitingLlm -> ExecutingTools
+                 AgentEvent::PromptTurnComplete AgentState: AwaitingLlm -> ExecutingTools
                                              AgentEvent::ToolBatch, then per call:
                                              spawn_tool_task -> ToolRegistry::execute_call
                                              AgentEvent::{ToolStarted,ToolResult}

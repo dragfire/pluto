@@ -82,7 +82,7 @@ async fn escape_cancels_provider_request_and_permits_another_prompt() {
     assert_eq!(chat_request_count(&mock_server).await, 1);
 
     // The rejected steer was restored into the composer, not submitted as a
-    // follow-up automatically. Enter now starts that fresh operation.
+    // follow-up automatically. Enter now starts that fresh prompt turn.
     session.send_enter().unwrap();
     wait_for_request_count(&mock_server, 2, &session).await;
     session.send_ctrl_c().unwrap();
@@ -425,7 +425,7 @@ async fn double_ctrl_c_during_active_turn_persists_process_ended_for_resume() {
     exit_cleanly(&resumed);
 }
 
-/// An operation that exhausts its budget must end like a turn that finished,
+/// A prompt turn that exhausts its budget must end like a turn that finished,
 /// not like one that crashed: the transcript survives, the composer comes back,
 /// no further provider work starts on its own, and a follow-up prompt is
 /// accepted and does start new work.
@@ -440,7 +440,7 @@ async fn budget_exhaustion_restores_the_composer_and_permits_another_prompt() {
     }
     let mock_server = MockServer::start().await;
     // Every response asks for another tool call, so nothing but the budget can
-    // end the operation.
+    // end the prompt turn.
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(
@@ -454,7 +454,7 @@ async fn budget_exhaustion_restores_the_composer_and_permits_another_prompt() {
     let workspace = workspace();
     let base_url = format!("{}/v1", mock_server.uri());
     let session = TmuxSession::start(
-        IsolatedHome::openai_with_round_trip_budget(&base_url, 1),
+        IsolatedHome::openai_with_model_request_budget(&base_url, 1),
         LaunchSpec {
             binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
             args: Vec::new(),
@@ -578,7 +578,7 @@ async fn pending_steers_wait_for_a_real_tool_and_enter_the_next_request_in_order
     });
     assert!(
         settled.contains("steers applied"),
-        "steered operation did not settle:\n{settled}"
+        "steered prompt turn did not settle:\n{settled}"
     );
     exit_cleanly(&session);
 }
@@ -656,9 +656,9 @@ fn tool_call_sse(command: &str) -> String {
 }
 
 /// A `read_file` call rather than a `bash` one: `read_file` needs no approval,
-/// so the operation keeps taking round trips instead of parking in
+/// so the prompt turn keeps taking model requests instead of parking in
 /// `AwaitingApproval` — which is a state the active-time budget deliberately
-/// excludes and the round-trip budget cannot end.
+/// excludes and the model-request budget cannot end.
 fn read_file_sse(path: &str) -> String {
     let arguments = serde_json::json!({"path": path}).to_string();
     let chunk = serde_json::json!({

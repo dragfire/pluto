@@ -253,9 +253,9 @@ impl HistoryStore for SqliteStore {
                     let cause = || match interruption_cause.as_deref() {
                         Some("user_cancellation") => Ok(InterruptionCause::UserCancellation),
                         Some("process_ended") => Ok(InterruptionCause::ProcessEnded),
-                        Some("budget_round_trips") => {
-                            Ok(InterruptionCause::BudgetExhausted(BudgetKind::RoundTrips))
-                        }
+                        Some("budget_round_trips") => Ok(InterruptionCause::BudgetExhausted(
+                            BudgetKind::ModelRequests,
+                        )),
                         Some("budget_active_time") => {
                             Ok(InterruptionCause::BudgetExhausted(BudgetKind::ActiveTime))
                         }
@@ -441,7 +441,7 @@ impl HistoryStore for SqliteStore {
         let cause_text = match cause {
             InterruptionCause::UserCancellation => "user_cancellation",
             InterruptionCause::ProcessEnded => "process_ended",
-            InterruptionCause::BudgetExhausted(BudgetKind::RoundTrips) => "budget_round_trips",
+            InterruptionCause::BudgetExhausted(BudgetKind::ModelRequests) => "budget_round_trips",
             InterruptionCause::BudgetExhausted(BudgetKind::ActiveTime) => "budget_active_time",
             InterruptionCause::BudgetExhausted(BudgetKind::TotalTokens) => "budget_total_tokens",
         };

@@ -23,12 +23,12 @@ impl Screen {
     /// single-threaded) runner — there is no live background task racing this
     /// call, so there is nothing to wait for.
     pub fn cancel(&mut self) {
-        self.on_operation_cancelled();
+        self.on_prompt_turn_cancelled();
     }
 
     /// Escape against a real, still-running engine: request cancellation
     /// without declaring the turn over. The composer stays locked
-    /// (`Screen::is_cancelling`) until `AgentEvent::OperationCancelled` confirms
+    /// (`Screen::is_cancelling`) until `AgentEvent::PromptTurnCancelled` confirms
     /// the actor loop actually reached `Idle` — the old task can still be
     /// mid-flight (in-flight tool `JoinHandle`s, a not-yet-aborted LLM
     /// stream) and could still emit events between now and then.
@@ -48,7 +48,7 @@ impl Screen {
     /// pressed, the old task's stray in-flight events (a text chunk already
     /// queued before the cancellation token landed, a tool result racing the
     /// abort) must not make the composer look re-armed — only
-    /// `AgentEvent::OperationCancelled` (via `on_operation_complete`) may clear
+    /// `AgentEvent::PromptTurnCancelled` (via `on_prompt_turn_complete`) may clear
     /// `Cancelling`.
     fn mark_busy(&mut self) {
         if !matches!(self.busy, BusyState::Cancelling) {
@@ -127,8 +127,8 @@ impl Screen {
                 input_tokens,
                 output_tokens,
             } => self.on_usage(input_tokens, output_tokens),
-            AgentEvent::OperationComplete => self.on_operation_complete(),
-            AgentEvent::OperationCancelled => self.on_operation_cancelled(),
+            AgentEvent::PromptTurnComplete => self.on_prompt_turn_complete(),
+            AgentEvent::PromptTurnCancelled => self.on_prompt_turn_cancelled(),
             AgentEvent::SteerQueued { .. } => {}
             AgentEvent::SteerApplied { id } => self.apply_steer(&id),
             AgentEvent::SteerRejected { id, reason } => self.reject_steer(&id, reason),
@@ -429,7 +429,7 @@ impl Screen {
         };
     }
 
-    pub fn on_operation_complete(&mut self) {
+    pub fn on_prompt_turn_complete(&mut self) {
         self.flush_batch();
         self.cement_live();
         self.running.clear();
@@ -438,7 +438,7 @@ impl Screen {
         self.approval = None;
     }
 
-    pub fn on_operation_cancelled(&mut self) {
+    pub fn on_prompt_turn_cancelled(&mut self) {
         self.flush_batch();
         self.cement_live();
         self.running.clear();
@@ -457,7 +457,7 @@ impl Screen {
     }
 
     /// A notice ends the turn, so it clears the same in-flight state
-    /// `on_operation_complete` does. A notice can now follow tool execution (a turn
+    /// `on_prompt_turn_complete` does. A notice can now follow tool execution (a turn
     /// that ran tools and then closed on reasoning alone), so a call that was
     /// aborted without ever reporting a result would otherwise keep rendering
     /// as running under a turn that is over.
@@ -470,20 +470,20 @@ impl Screen {
         self.approval = None;
     }
 
-    /// The operation used up a budget dimension and stopped.
+    /// The prompt turn used up a budget dimension and stopped.
     ///
     /// Rendered as a notice, not an error: nothing failed, and colouring it red
     /// would tell the user to go looking for a problem that does not exist.
     /// Routed through `on_notice` so it clears exactly the in-flight state a
     /// turn ending normally clears — a tool row left rendering as running under
-    /// a stopped operation is the failure mode this shares with every other
+    /// a stopped prompt turn is the failure mode this shares with every other
     /// terminal event.
     pub fn on_budget_exhausted(&mut self, kind: BudgetKind, limit: u64, usage: &BudgetUsage) {
         self.on_notice(budget_exhausted_message(kind, limit, usage));
     }
 
     /// Nonterminal, so it deliberately does *not* go through `on_notice`: the
-    /// operation is still running, and clearing busy state here would leave the
+    /// prompt turn is still running, and clearing busy state here would leave the
     /// composer editable while the engine is still working.
     pub fn on_budget_warning(&mut self, warning: BudgetWarning) {
         self.cement(LiveContent::Notice(warning.message().to_string()));
@@ -496,30 +496,30 @@ impl Screen {
     }
 }
 
-/// What the user is told when an operation runs out of budget.
+/// What the user is told when a prompt turn runs out of budget.
 ///
 /// Every dimension reports the limit that was hit *and* what was spent, because
-/// the two together are what make the message actionable. For round trips the
-/// calls-per-round-trip ratio is the actionable part: a run that batched well
-/// and still ran out needs a larger limit, while one that spent a round trip
+/// the two together are what make the message actionable. For model requests the
+/// calls-per-model-request ratio is the actionable part: a run that batched well
+/// and still ran out needs a larger limit, while one that spent a model request
 /// per call ran out because it serialized independent work, and raising the
 /// limit would only buy more of the same.
 fn budget_exhausted_message(kind: BudgetKind, limit: u64, usage: &BudgetUsage) -> String {
     let detail = match kind {
-        BudgetKind::RoundTrips => format!(
-            "reached its limit of {limit} provider round trips after {} tool calls ({:.1} per round trip)",
+        BudgetKind::ModelRequests => format!(
+            "reached its limit of {limit} model requests after {} tool calls ({:.1} per model request)",
             usage.tool_calls,
-            usage.calls_per_round_trip()
+            usage.calls_per_model_request()
         ),
         BudgetKind::ActiveTime => format!(
-            "reached its active-time limit of {} after {} round trips and {} tool calls",
+            "reached its active-time limit of {} after {} model requests and {} tool calls",
             format_seconds(limit),
-            usage.round_trips,
+            usage.model_requests,
             usage.tool_calls
         ),
         BudgetKind::TotalTokens => format!(
-            "reached its limit of {limit} tokens after {} round trips ({} in, {} out)",
-            usage.round_trips, usage.reported_input_tokens, usage.reported_output_tokens
+            "reached its limit of {limit} tokens after {} model requests ({} in, {} out)",
+            usage.model_requests, usage.reported_input_tokens, usage.reported_output_tokens
         ),
     };
     format!("Stopped: this request {detail}. Send a follow-up message to continue.")

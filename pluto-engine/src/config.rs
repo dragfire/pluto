@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-use crate::agent::{AgentSpec, OperationBudget};
+use crate::agent::{AgentSpec, PromptTurnBudget};
 use crate::tools::ApprovalPolicy;
 use std::collections::BTreeMap;
 use std::fs;
@@ -196,9 +196,9 @@ pub struct OpenAiRuntimeConfig {
     pub base_url: String,
     #[serde(default = "default_runtime_api_key_env")]
     pub api_key_env: String,
-    /// Per-operation resource limits, as a `[runtime.budget]` table.
+    /// Per-prompt-turn resource limits, as a `[runtime.budget]` table.
     #[serde(default)]
-    pub budget: OperationBudget,
+    pub budget: PromptTurnBudget,
     #[serde(default = "default_runtime_command_timeout")]
     pub command_timeout_secs: u64,
     #[serde(default = "default_runtime_output_bytes")]
@@ -420,7 +420,7 @@ impl EngineConfig {
 /// error for a blanket rejection of every unknown key — including the ones a
 /// newer Pluto writes and this one should ignore.
 fn reject_removed_keys(path: &Path, document: &toml::Table) -> Result<()> {
-    const MAX_TURNS_REPLACEMENT: &str = "budget.max_round_trips";
+    const MAX_TURNS_REPLACEMENT: &str = "budget.max_model_requests";
 
     if let Some(runtime) = document.get("runtime").and_then(toml::Value::as_table)
         && runtime.contains_key("max_turns")
@@ -505,7 +505,7 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("runtime.max_turns"), "{message}");
         assert!(
-            message.contains("runtime.budget.max_round_trips"),
+            message.contains("runtime.budget.max_model_requests"),
             "{message}"
         );
 
@@ -528,11 +528,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_config(
             dir.path(),
-            "[agent]\nactive_provider = \"lmstudio\"\n\n[providers]\n\n[runtime]\nmodel = \"provider/model\"\nsome_future_key = 3\n\n[runtime.budget]\nmax_round_trips = 12\n",
+            "[agent]\nactive_provider = \"lmstudio\"\n\n[providers]\n\n[runtime]\nmodel = \"provider/model\"\nsome_future_key = 3\n\n[runtime.budget]\nmax_model_requests = 12\n",
         );
         let config = EngineConfig::load(&path).expect("unknown keys must not fail the load");
         let runtime = config.runtime.expect("runtime section");
-        assert_eq!(runtime.budget.max_round_trips.get(), 12);
+        assert_eq!(runtime.budget.max_model_requests.get(), 12);
         // The dimensions the file did not name keep their defaults.
         assert_eq!(runtime.budget.max_active_secs, DEFAULT_MAX_ACTIVE_SECS);
     }

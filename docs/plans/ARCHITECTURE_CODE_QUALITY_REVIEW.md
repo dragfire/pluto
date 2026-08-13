@@ -130,7 +130,7 @@ Ctrl-C
   -> AgentInput::CancelRequested
   -> cancel LLM token or abort tool handles
   -> eventual LlmCancelled / immediate tool-state transition
-  -> AgentEvent::TurnCancelled
+  -> AgentEvent::PromptTurnCancelled
 ```
 
 ## Top findings
@@ -272,7 +272,7 @@ Busy
   -> Cancelled/Idle
 ```
 
-Keep submission disabled, or explicitly queue one next prompt, until `TurnCancelled` confirms readiness. Prefer prompt acceptance acknowledgements tied to an operation ID.
+Keep submission disabled, or explicitly queue one next prompt, until `PromptTurnCancelled` confirms readiness. Prefer prompt acceptance acknowledgements tied to an operation ID.
 
 Do not:
 

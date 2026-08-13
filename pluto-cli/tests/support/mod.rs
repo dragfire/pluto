@@ -77,12 +77,12 @@ type = "openai"
     }
 
     /// Like [`IsolatedHome::openai`], but the active agent runs under a
-    /// one-round-trip operation budget.
+    /// one-model-request prompt turn budget.
     ///
     /// A custom `[[agents]]` entry rather than a flag: the budget is agent
     /// configuration, and driving it through the same TOML a user would write
     /// is what makes the test cover the real path.
-    pub fn openai_with_round_trip_budget(base_url: &str, max_round_trips: usize) -> Self {
+    pub fn openai_with_model_request_budget(base_url: &str, max_model_requests: usize) -> Self {
         Self::with_config(&format!(
             r#"default_model = "test/test-model"
 
@@ -96,7 +96,7 @@ provider = ""
 system_prompt = "You are a test agent."
 
 [agents.budget]
-max_round_trips = {max_round_trips}
+max_model_requests = {max_model_requests}
 
 [models."test/test-model"]
 max_context_size = 200000

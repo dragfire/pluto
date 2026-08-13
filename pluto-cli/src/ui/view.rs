@@ -168,7 +168,7 @@ mod tests {
         let mut screen = Screen::new();
         screen.start_session("session-id", "stable tip");
         screen.on_text_chunk("Hello! How can I assist you today?".to_string());
-        screen.on_event(pluto_engine::agent::AgentEvent::OperationComplete);
+        screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete);
         screen.set_model("opencode/deepseek-v4-flash-free".to_string());
         screen.cement_session_metadata_update();
         let lines = layout(&screen, 80, 24, &Theme::dark())
@@ -678,7 +678,7 @@ mod tests {
         );
 
         screen.on_reasoning_chunk("Finishing. ".to_string());
-        screen.on_operation_complete();
+        screen.on_prompt_turn_complete();
         let completed = layout(&screen, 80, 20, &Theme::dark());
         assert!(
             !completed
@@ -1814,10 +1814,10 @@ mod tests {
             });
             screen.on_text_chunk("I started the rewrite and ".to_string());
             screen.on_event(AgentEvent::BudgetExhausted {
-                kind: pluto_engine::agent::BudgetKind::RoundTrips,
+                kind: pluto_engine::agent::BudgetKind::ModelRequests,
                 limit: 800,
                 usage: pluto_engine::agent::BudgetUsage {
-                    round_trips: 800,
+                    model_requests: 800,
                     active_millis: 125_000,
                     tool_calls: 1_600,
                     reported_input_tokens: 12_000,
@@ -2167,7 +2167,7 @@ mod tests {
                         status: ToolStatus::Ok,
                     });
                 }
-                screen.on_event(AgentEvent::OperationComplete);
+                screen.on_event(AgentEvent::PromptTurnComplete);
                 let frame = layout(&screen, width, 40, &Theme::dark());
                 assert!(frame.lines.iter().all(|line| line.display_width() <= width));
                 let text: Vec<String> = frame.lines.iter().map(|line| line.plain_text()).collect();

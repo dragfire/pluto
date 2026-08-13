@@ -1,4 +1,4 @@
-# Operation Budget Redesign
+# Prompt Turn Budget Redesign
 
 ## Status
 
@@ -12,10 +12,10 @@ where the code has since drifted from it, and moved to
 A review pass after the first implementation found four defects, all fixed:
 
 - **Active-time cleanup discarded queued control inputs.** The drain treated
-  every queued `AgentInput` as belonging to the dead operation, but the channel
+  every queued `AgentInput` as belonging to the dead prompt turn, but the channel
   also carries `ShutdownRequested` and `AgentSwitchRequested`. A shutdown
   swallowed there left the actor alive with no sender able to stop it.
-  `drain_operation_inputs` now keeps control inputs in a `deferred` queue the
+  `drain_prompt_turn_inputs` now keeps control inputs in a `deferred` queue the
   loop drains first, and the cancellation path — which had the same hazard —
   goes through it too.
 - **The deadline was not a hard boundary.** `next_wake` is biased towards
@@ -39,19 +39,16 @@ Two deviations from the plan as written, both deliberate:
   and these tests are idle across sqlx pool acquires — both at setup and during
   the history writes that budget termination itself performs. The clock jumps
   past the pool's acquire timeout and the store fails, so the test measures the
-  connection pool rather than the budget. The token and round-trip tests need no
-  clock at all. See `operation_budget` in `pluto-engine/tests/agent_fsm_test.rs`.
+  connection pool rather than the budget. The token and model-request tests need no
+  clock at all. See `prompt_turn_budget` in `pluto-engine/tests/agent_fsm_test.rs`.
   The tracker's own deadline arithmetic is covered deterministically by unit
   tests in `agent::budget`, which need no runtime clock.
-- **`cargo fmt --check` still reports `pluto-cli/src/bin/pluto-theme-watch.rs`.**
-  That diff predates this work and the file is untouched on this branch, per the
-  assumption below. Every file this change did touch is formatted.
-
 ## Summary
 
-Replace the ambiguous `max_turns` fuse with a typed, per-operation budget. This
-is a clean API and configuration break: there is no alias, compatibility parser,
-or deprecation period.
+Replace the ambiguous `max_turns` fuse with a typed, per-prompt-turn budget. The
+Rust API is intentionally renamed. Configuration and the headless flag accept
+the old `max_round_trips` spelling as a compatibility alias, while documentation
+and new callers use `max_model_requests`.
 
 Version 1 enforces three objective limits:
 
@@ -59,9 +56,9 @@ Version 1 enforces three objective limits:
 accepted prompt
       |
       v
-OperationBudgetTracker
+PromptTurnBudgetTracker
       |
-      +-- LLM round trips: 800
+      +-- LLM model requests: 800
       +-- active wall time: 4 hours
       +-- reported tokens: optional
       |
@@ -71,11 +68,11 @@ complete normally OR persist partial work and return to Idle
 
 Budget exhaustion is a controlled terminal outcome, not an agent fault. The
 engine persists coherent history, emits a typed event, and waits for a new
-prompt. Continuing requires explicit user input and starts a fresh operation
+prompt. Continuing requires explicit user input and starts a fresh prompt turn
 budget.
 
 Repeated-tool-call detection is explicitly out of scope. It is a loop breaker,
-not a resource budget, and the hard round-trip and active-time limits already
+not a resource budget, and the hard model-request and active-time limits already
 bound it. Add it separately only with a concrete reproduction and tests that
 show why the resource limits are insufficient.
 
@@ -83,28 +80,28 @@ show why the resource limits are insufficient.
 
 ### Engine types
 
-Add public `OperationBudget`, deriving `Debug`, `Clone`, `Copy`, `PartialEq`,
+Add public `PromptTurnBudget`, deriving `Debug`, `Clone`, `Copy`, `PartialEq`,
 `Eq`, `Serialize`, and `Deserialize`:
 
 ```rust
-pub struct OperationBudget {
-    pub max_round_trips: NonZeroUsize,
+pub struct PromptTurnBudget {
+    pub max_model_requests: NonZeroUsize,
     pub max_active_secs: NonZeroU64,
     pub max_total_tokens: Option<NonZeroU64>,
 }
 ```
 
-Defaults are 800 round trips, 14,400 active seconds, and no token cap. Token
+Defaults are 800 model requests, 14,400 active seconds, and no token cap. Token
 limits are opt-in because provider usage reporting is not guaranteed.
 
 Replace `Agent::max_turns()` with:
 
 ```rust
-fn operation_budget(&self) -> OperationBudget;
+fn prompt_turn_budget(&self) -> PromptTurnBudget;
 ```
 
 Replace `AgentSpec.max_turns` with `AgentSpec.budget`. Built-in build and plan
-agents use `OperationBudget::default()`.
+agents use `PromptTurnBudget::default()`.
 
 Use a normal TOML table in `[[agents]]` entries and Markdown frontmatter:
 
@@ -115,7 +112,7 @@ provider = "openrouter"
 tools = ["read_file", "search_files"]
 
 [agents.budget]
-max_round_trips = 800
+max_model_requests = 800
 max_active_secs = 14400
 max_total_tokens = 1000000
 ```
@@ -128,7 +125,7 @@ block because one file contains one agent:
 name = "reviewer"
 
 [budget]
-max_round_trips = 800
+max_model_requests = 800
 max_active_secs = 14400
 +++
 ```
@@ -143,7 +140,7 @@ The legacy headless `[runtime]` path uses the same nested type:
 model = "provider/model"
 
 [runtime.budget]
-max_round_trips = 800
+max_model_requests = 800
 max_active_secs = 14400
 ```
 
@@ -152,7 +149,7 @@ frontmatter already denies unknown fields and therefore rejects `max_turns`.
 For ordinary engine TOML, add a narrow removed-key check at the configuration
 loading boundary: parse the TOML syntax tree first, detect `max_turns` only in
 the former supported locations (`[runtime]` and each `[[agents]]` item), and
-return a path-qualified error naming the replacement `budget.max_round_trips`.
+return a path-qualified error naming the replacement `budget.max_model_requests`.
 Continue tolerating unrelated unknown keys exactly as today.
 
 ### Headless and Harbor inputs
@@ -160,15 +157,15 @@ Continue tolerating unrelated unknown keys exactly as today.
 Replace headless arguments with:
 
 ```text
---max-round-trips
+--max-model-requests
 --max-active-secs
 --max-total-tokens
 ```
 
 Remove `--max-turns`; the existing unknown-argument path rejects it. Split
 `HeadlessOptions::with_limits` into
-`with_operation_budget(OperationBudget)` and a tool-resource limits method so
-operation policy is not mixed with command timeout and output limits.
+`with_prompt_turn_budget(PromptTurnBudget)` and a tool-resource limits method so
+prompt turn policy is not mixed with command timeout and output limits.
 
 Update Harbor's constructor and command assembly to expose the three new fields
 and remove `max_turns`. Omit `--max-total-tokens` when it is unset.
@@ -179,13 +176,13 @@ Add public event DTOs:
 
 ```rust
 enum BudgetKind {
-    RoundTrips,
+    ModelRequests,
     ActiveTime,
     TotalTokens,
 }
 
 struct BudgetUsage {
-    round_trips: usize,
+    model_requests: usize,
     active_millis: u64,
     tool_calls: usize,
     reported_input_tokens: u64,
@@ -217,25 +214,25 @@ usage to the runner for enforcement.
   check in `runner.rs`, the test fixture in `catalog.rs`, runtime/headless
   option fields, the CLI config preservation fixture, Harbor arguments, and
   documentation.
-- Introduce a private `OperationBudgetTracker`; keep it outside `AgentState`
-  because its counters are operation-local and not restart-resumable.
+- Introduce a private `PromptTurnBudgetTracker`; keep it outside `AgentState`
+  because its counters are prompt-turn-local and not restart-resumable.
 - Construct it when a prompt is accepted from `Idle` or `Faulted`.
-- Snapshot the initiating agent's budget for the entire operation. Agent changes
-  remain queued until the operation reaches a terminal boundary.
+- Snapshot the initiating agent's budget for the entire prompt turn. Agent changes
+  remain queued until the prompt turn reaches a terminal boundary.
 - Destroy it on completion, cancellation, fault, shutdown, or budget exhaustion.
   A later accepted prompt always receives a fresh tracker.
 - Use saturating `u64` arithmetic for token and elapsed-time accounting.
 
 Round-trip semantics remain exact: one round trip is one provider request,
 regardless of streamed chunks or number of tool calls returned. Check the limit
-immediately before spawning a request. Permit exactly `max_round_trips`
+immediately before spawning a request. Permit exactly `max_model_requests`
 requests; if another request would be required, stop before sending it.
 
 ### 2. Active-time scheduler refactor
 
 Treat the timer integration as the highest-risk implementation phase, not an
 incidental runner edit. Isolate it in a reviewable change after the tracker and
-round-trip behavior are green.
+model-request behavior are green.
 
 - Count wall time only while the FSM is in `AwaitingLlm` or `ExecutingTools`.
   Exclude `Idle`, `Faulted`, and `AwaitingApproval` so user latency consumes no
@@ -260,12 +257,12 @@ round-trip behavior are green.
 - Finish through the single budget-exhaustion path exactly once.
 
 Existing provider and command timeouts remain request-specific controls. The
-active-time deadline is the operation-wide preemption mechanism.
+active-time deadline is the prompt-turn-wide preemption mechanism.
 
 ### 3. Token accounting
 
 - Sum reported input and output tokens across provider requests in the current
-  operation.
+  prompt turn.
 - Enforce `max_total_tokens` only when configured.
 - If a response reaches or exceeds the cap and requests tools, do not dispatch
   them. Persist cancelled tool results for every returned call so the assistant
@@ -273,8 +270,8 @@ active-time deadline is the operation-wide preemption mechanism.
 - If the response is already a normal final answer, complete successfully
   because no additional request or tool work will occur.
 - If any response omits usage while a token cap is configured, emit one
-  `BudgetWarning::TokenUsageUnavailable` per operation and continue enforcing
-  round-trip and active-time limits. Do not claim that the token cap was
+  `BudgetWarning::TokenUsageUnavailable` per prompt turn and continue enforcing
+  model-request and active-time limits. Do not claim that the token cap was
   enforced and do not fail solely because usage is unavailable.
 
 ### 4. Controlled termination and persistence
@@ -316,7 +313,9 @@ v1 schema file unchanged as the historical contract; the binary emits v2 only.
 
 Version 2 adds `budget_exhausted` and `warning` to the closed `kind` enum,
 defines their required payload fields, and adds `budget_exhausted` to the
-closed set of allowed `terminal.status` values in its conditional schema.
+closed set of allowed `terminal.status` values in its conditional schema. The
+v2 wire spelling remains `round_trips` for backward compatibility even though
+the Rust API calls the dimension `ModelRequests`.
 Headless output for exhaustion is:
 
 ```json
@@ -348,13 +347,13 @@ nonterminal `warning` event.
 
 ### Configuration and tracker
 
-- Test default and partial `OperationBudget` parsing, optional token omission,
+- Test default and partial `PromptTurnBudget` parsing, optional token omission,
   and rejection of every zero value.
 - Test that `max_turns` is rejected in `[runtime]`, `[[agents]]`, Markdown
   frontmatter, CLI arguments, and Harbor construction while unrelated unknown
   engine keys retain current behavior.
 - Test independent CLI overrides for all three fields.
-- With paused Tokio time, prove exactly N round trips are allowed, approval time
+- With paused Tokio time, prove exactly N model requests are allowed, approval time
   is excluded, active LLM/tool work is preempted, totals saturate safely, and
   missing token usage warns once.
 
@@ -414,7 +413,7 @@ clearly marked as historical.
   universal.
 - Budget exhaustion is expected control flow, not `AgentError` or
   `AgentState::Faulted`.
-- Budget counters are operation-local and are not restored after restart.
+- Budget counters are prompt-turn-local and are not restored after restart.
   Existing restart reconciliation persists interrupted work and requires a new
   prompt, which correctly starts a new budget.
 - The unrelated existing formatting difference in

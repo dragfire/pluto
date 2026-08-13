@@ -33,7 +33,7 @@ impl From<&str> for SteerId {
     }
 }
 
-/// A user message to insert before the operation's next model request.
+/// A user message to insert before the prompt turn's next model request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SteerRequest {
     pub id: SteerId,
@@ -51,12 +51,12 @@ impl SteerRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SteerRejection {
-    NoActiveOperation,
+    NoActivePromptTurn,
     DuplicateId,
     QueueLimit,
     ByteLimit,
-    OperationCancelled,
-    OperationTerminated,
+    PromptTurnCancelled,
+    PromptTurnTerminated,
     PersistenceFailed,
 }
 
@@ -81,12 +81,12 @@ pub enum SteerRejection {
 /// variant change) and are not recovery-critical.
 ///
 /// Stored in the `agent_states` table as serde JSON. Persisted only when the
-/// state **variant** changes (D2) so a crash mid-operation leaves a recoverable
+/// state **variant** changes (D2) so a crash mid-prompt turn leaves a recoverable
 /// record rather than a stuck `AwaitingLlm` row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentState {
-    /// No operation in progress. The agent is waiting for an `AgentInput::Prompt`
-    /// to begin a new operation.
+    /// No prompt turn in progress. The agent is waiting for an `AgentInput::Prompt`
+    /// to begin a new prompt turn.
     Idle,
     /// An LLM stream is in flight. A background `spawn_llm_task` is running.
     AwaitingLlm { phase: LlmPhase },
@@ -107,7 +107,7 @@ pub enum AgentState {
     /// A recoverable failure (network error, unknown provider, a tool call
     /// outside the agent's filter). Recovery: `Faulted + Prompt ->
     /// AwaitingLlm` (D5). Budget exhaustion is deliberately not a fault: an
-    /// operation that spent its allowance did not fail, so it lands in `Idle`.
+    /// prompt turn that spent its allowance did not fail, so it lands in `Idle`.
     /// A late
     /// `LlmFailed` arriving here is dropped — the first error is the root
     /// cause and is kept.
@@ -138,7 +138,7 @@ pub enum LlmPhase {
 /// Split into external and internal variants (D9, marked in the body below):
 /// a frontend reaches only the external ones through `AgentRunner`, since the
 /// internal ones are reports from background tasks and a frontend that could
-/// forge them could drive the FSM into a state no real operation produces.
+/// forge them could drive the FSM into a state no real prompt turn produces.
 ///
 /// `TextChunk`/`ReasoningChunk` are deliberately absent — they are `AgentEvent`s
 /// on the rendering channel, not control flow (D10).
@@ -146,9 +146,9 @@ pub enum LlmPhase {
 pub enum AgentInput {
     // ── External (frontend → engine via AgentRunner::prompt() / AgentRunner::cancel()) ──
     /// A prompt from any source (CLI, CI, web, test). In `Idle` this begins a
-    /// operation; in `Faulted` this recovers; in other states it is dropped+logged.
+    /// prompt turn; in `Faulted` this recovers; in other states it is dropped+logged.
     Prompt(String),
-    /// The frontend requested to cancel the current operation.
+    /// The frontend requested to cancel the current prompt turn.
     CancelRequested,
     /// The owning runtime is shutting down. Unlike cancellation, shutdown
     /// terminates the actor after its in-flight work has been cancelled and
@@ -162,10 +162,10 @@ pub enum AgentInput {
     ///
     /// State-neutral: `run_loop` intercepts it before the FSM runs, so it never
     /// produces a transition. It travels on the input channel anyway because
-    /// only the loop knows whether an operation is in flight and can therefore decide
+    /// only the loop knows whether a prompt turn is in flight and can therefore decide
     /// between applying it now and deferring it to the next `Idle`.
     AgentSwitchRequested { agent: String },
-    /// Queue a user message for the next model request in the active operation.
+    /// Queue a user message for the next model request in the active prompt turn.
     Steer(SteerRequest),
 
     // ── Internal (background tasks → run_loop via private input_tx) ──
@@ -179,7 +179,7 @@ pub enum AgentInput {
     /// token AND on every assistant→reason switch.
     ReasoningStarted,
     /// LLM stream finished successfully. `calls` is the set of tool calls the
-    /// model requested (possibly empty, which may end the operation). `spawn_llm_task`
+    /// model requested (possibly empty, which may end the prompt turn). `spawn_llm_task`
     /// saves accumulated text before sending this.
     LlmCompleted {
         calls: Vec<ToolCall>,
@@ -293,12 +293,12 @@ pub enum AgentEvent {
         input_tokens: u32,
         output_tokens: u32,
     },
-    /// The operation ran out of budget and stopped. Terminal, and *not* an
+    /// The prompt turn ran out of budget and stopped. Terminal, and *not* an
     /// error: partial work is already persisted, the session is back in `Idle`,
     /// and a follow-up prompt continues from durable history under a fresh
     /// budget.
     ///
-    /// Emitted after the cancelled `ToolResult`s for any calls the operation
+    /// Emitted after the cancelled `ToolResult`s for any calls the prompt turn
     /// left unresolved, so a frontend that closes tool rows on their results
     /// has nothing dangling when this arrives.
     BudgetExhausted {
@@ -306,11 +306,11 @@ pub enum AgentEvent {
         limit: u64,
         usage: BudgetUsage,
     },
-    /// A budget could not be enforced as configured. Nonterminal: the operation
+    /// A budget could not be enforced as configured. Nonterminal: the prompt turn
     /// is still running and the remaining budgets still apply.
     BudgetWarning(BudgetWarning),
-    OperationComplete,
-    OperationCancelled,
+    PromptTurnComplete,
+    PromptTurnCancelled,
     SteerQueued {
         id: SteerId,
     },
@@ -340,8 +340,8 @@ pub enum AgentEvent {
     AgentSwitchAccepted {
         agent: String,
     },
-    /// The switch is valid but an operation is in flight, so it will be applied when
-    /// the operation ends.
+    /// The switch is valid but a prompt turn is in flight, so it will be applied when
+    /// the prompt turn ends.
     ///
     /// A distinct variant rather than silence: the user pressed a key and the
     /// agent visibly did not change, and without this the only honest reading of

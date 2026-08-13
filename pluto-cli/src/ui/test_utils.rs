@@ -23,7 +23,7 @@ pub enum Step {
     Reason(String),
     ToolOk,
     ToolErr,
-    OperationComplete,
+    PromptTurnComplete,
     Usage(u32, u32),
     Error(String),
     Tick,
@@ -61,7 +61,7 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
             .boxed(),
         Just(Step::ToolOk).boxed(),
         Just(Step::ToolErr).boxed(),
-        Just(Step::OperationComplete).boxed(),
+        Just(Step::PromptTurnComplete).boxed(),
         (0u32..500, 0u32..500)
             .prop_map(|(input, output)| Step::Usage(input, output))
             .boxed(),
@@ -108,7 +108,7 @@ pub fn apply(screen: &mut Screen, step: &Step) {
                 status: ToolStatus::Err,
             });
         }
-        Step::OperationComplete => screen.on_event(AgentEvent::OperationComplete),
+        Step::PromptTurnComplete => screen.on_event(AgentEvent::PromptTurnComplete),
         Step::Usage(input_tokens, output_tokens) => screen.on_event(AgentEvent::StreamUsage {
             input_tokens: *input_tokens,
             output_tokens: *output_tokens,

@@ -870,7 +870,7 @@ pub enum BusyState {
     /// A turn is running; the composer is locked.
     Busy,
     /// Escape was pressed and the engine has been asked to stop, but it has
-    /// not yet confirmed (`AgentEvent::OperationCancelled`) — the old task may
+    /// not yet confirmed (`AgentEvent::PromptTurnCancelled`) — the old task may
     /// still be mid-flight and could still emit events. The composer stays
     /// locked here too: accepting a submission now would race the still-live
     /// task and, per `transition`'s `AwaitingLlm` arm, get silently dropped
@@ -880,12 +880,16 @@ pub enum BusyState {
 
 fn steer_rejection_message(reason: SteerRejection) -> &'static str {
     match reason {
-        SteerRejection::NoActiveOperation => "The operation ended before this steer was accepted",
+        SteerRejection::NoActivePromptTurn => {
+            "The prompt turn ended before this steer was accepted"
+        }
         SteerRejection::DuplicateId => "This steer was already submitted",
         SteerRejection::QueueLimit => "The pending steer limit was reached",
         SteerRejection::ByteLimit => "The pending steer byte limit was reached",
-        SteerRejection::OperationCancelled => "Pending steer restored after cancellation",
-        SteerRejection::OperationTerminated => "Pending steer restored because the operation ended",
+        SteerRejection::PromptTurnCancelled => "Pending steer restored after cancellation",
+        SteerRejection::PromptTurnTerminated => {
+            "Pending steer restored because the prompt turn ended"
+        }
         SteerRejection::PersistenceFailed => "Pending steer restored after a history write failed",
     }
 }
@@ -3627,7 +3631,7 @@ mod tests {
 
         resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
         resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
-        screen.on_event(AgentEvent::OperationComplete);
+        screen.on_event(AgentEvent::PromptTurnComplete);
 
         assert!(!screen.has_held_results());
         // The roster never closed, so the held results cement individually —
@@ -3737,7 +3741,7 @@ mod tests {
         screen.activity_detail = ActivityDetail::Compact;
         screen.on_reasoning_chunk("do not show this automatically".into());
         assert!(matches!(screen.live, LiveContent::Activity(_)));
-        screen.on_operation_complete();
+        screen.on_prompt_turn_complete();
         assert!(matches!(
             screen.cemented[0].content,
             LiveContent::ActivityReceipt(_)

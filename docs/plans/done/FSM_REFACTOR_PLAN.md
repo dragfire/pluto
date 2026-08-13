@@ -16,7 +16,7 @@ is authoritative on both:
   claim is historical.
 - The `MAX_ITERATIONS = 80` turn-depth guard described in §4 and §7 was replaced
   by the typed per-operation budget in
-  `docs/plans/OPERATION_BUDGET_REDESIGN_PLAN.md`. `max_turns` no longer exists.
+  `docs/plans/done/PROMPT_TURN_BUDGET_REDESIGN_PLAN.md`. `max_turns` no longer exists.
 
 Retained for the §4 transition table, which the FSM tests still reference.
 

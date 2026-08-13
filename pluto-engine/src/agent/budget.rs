@@ -1,7 +1,7 @@
-//! Per-operation resource budget.
+//! Per-prompt-turn resource budget.
 //!
-//! An *operation* is one accepted prompt and everything it causes: every
-//! provider round trip, every tool batch, and the assistant text in between,
+//! An *prompt turn* is one accepted prompt and everything it causes: every
+//! provider model request, every tool batch, and the assistant text in between,
 //! up to the point the FSM returns to `Idle`. The budget bounds that unit of
 //! work — not the session, and not a single request.
 //!
@@ -11,7 +11,7 @@
 //! calls well and one that serialized them hit the same limit after wildly
 //! different amounts of real work.
 //!
-//! Exhaustion is deliberately *not* a fault. The operation stops, its partial
+//! Exhaustion is deliberately *not* a fault. The prompt turn stops, its partial
 //! work is persisted coherently, and the session returns to `Idle` ready for a
 //! follow-up prompt — which starts a completely fresh budget.
 
@@ -25,26 +25,27 @@ use tokio::time::Instant;
 
 use crate::providers::TokenUsage;
 
-/// Default provider round trips per operation.
+/// Default provider model requests per prompt turn.
 ///
 /// Sized for long autonomous runs rather than for a human watching a single
 /// answer appear: the active-time limit is the control that stops a runaway
-/// session in practice, and a low round-trip cap mostly punishes agents that
+/// session in practice, and a low model-request cap mostly punishes agents that
 /// legitimately need many small steps.
 ///
 /// `unwrap` in a const item is evaluated at compile time — a zero here would
 /// fail the build rather than panic a session — so the `NonZero` constants
 /// stay inside the no-unwrap rule for production paths.
-pub const DEFAULT_MAX_ROUND_TRIPS: NonZeroUsize = NonZeroUsize::new(800).unwrap();
+pub const DEFAULT_MAX_MODEL_REQUESTS: NonZeroUsize = NonZeroUsize::new(800).unwrap();
 
-/// Default active wall-clock seconds per operation (4 hours).
+/// Default active wall-clock seconds per prompt turn (4 hours).
 pub const DEFAULT_MAX_ACTIVE_SECS: NonZeroU64 = NonZeroU64::new(14_400).unwrap();
 
 /// Which budget dimension ran out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetKind {
-    RoundTrips,
+    #[serde(rename = "round_trips")]
+    ModelRequests,
     ActiveTime,
     TotalTokens,
 }
@@ -56,7 +57,9 @@ impl BudgetKind {
     /// alongside a display-text change.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::RoundTrips => "round_trips",
+            // Stable v2 event/persistence spelling. The Rust and configuration
+            // APIs use the precise term without invalidating existing streams.
+            Self::ModelRequests => "round_trips",
             Self::ActiveTime => "active_time",
             Self::TotalTokens => "total_tokens",
         }
@@ -65,23 +68,24 @@ impl BudgetKind {
     /// Human-readable dimension name for notices.
     pub fn label(self) -> &'static str {
         match self {
-            Self::RoundTrips => "provider round trips",
+            Self::ModelRequests => "model requests",
             Self::ActiveTime => "active time",
             Self::TotalTokens => "reported tokens",
         }
     }
 }
 
-/// What an operation actually consumed when it stopped.
+/// What a prompt turn actually consumed when it stopped.
 ///
 /// Reported alongside every exhaustion so the notice can say more than "you hit
-/// the limit". `round_trips` against `tool_calls` in particular is the
-/// actionable pair: an operation that spent one round trip per tool call
+/// the limit". `model_requests` against `tool_calls` in particular is the
+/// actionable pair: a prompt turn that spent one model request per tool call
 /// serialized work that could have been batched, and raising the limit would
 /// only buy more of the same.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetUsage {
-    pub round_trips: usize,
+    #[serde(rename = "round_trips")]
+    pub model_requests: usize,
     pub active_millis: u64,
     pub tool_calls: usize,
     pub reported_input_tokens: u64,
@@ -89,13 +93,13 @@ pub struct BudgetUsage {
 }
 
 impl BudgetUsage {
-    /// Tool calls dispatched per provider round trip. Zero round trips reads as
+    /// Tool calls dispatched per provider model request. Zero model requests reads as
     /// zero rather than a division by zero.
-    pub fn calls_per_round_trip(&self) -> f64 {
-        if self.round_trips == 0 {
+    pub fn calls_per_model_request(&self) -> f64 {
+        if self.model_requests == 0 {
             0.0
         } else {
-            self.tool_calls as f64 / self.round_trips as f64
+            self.tool_calls as f64 / self.model_requests as f64
         }
     }
 
@@ -113,8 +117,8 @@ impl BudgetUsage {
 pub enum BudgetWarning {
     /// A token cap is configured but the provider returned a response without
     /// usage. The cap cannot be enforced against that request. Emitted once per
-    /// operation — a provider that omits usage once omits it every time, and
-    /// repeating the warning per round trip would bury the transcript.
+    /// prompt turn — a provider that omits usage once omits it every time, and
+    /// repeating the warning per model request would bury the transcript.
     TokenUsageUnavailable,
 }
 
@@ -129,22 +133,23 @@ impl BudgetWarning {
         match self {
             Self::TokenUsageUnavailable => {
                 "the provider did not report token usage, so the token budget cannot be enforced \
-                 for this operation; round-trip and active-time limits still apply"
+                 for this prompt turn; model-request and active-time limits still apply"
             }
         }
     }
 }
 
-/// Resource limits applied to a single operation.
+/// Resource limits applied to a single prompt turn.
 ///
-/// Every field is `NonZero` so a zero limit — which would mean "an operation
+/// Every field is `NonZero` so a zero limit — which would mean "a prompt turn
 /// may not do anything" — is rejected at deserialization rather than at the
 /// first provider call. That is what retired the old runtime `max_turns == 0`
 /// configuration check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OperationBudget {
-    #[serde(default = "default_max_round_trips")]
-    pub max_round_trips: NonZeroUsize,
+pub struct PromptTurnBudget {
+    #[serde(default = "default_max_model_requests")]
+    #[serde(alias = "max_round_trips")]
+    pub max_model_requests: NonZeroUsize,
     #[serde(default = "default_max_active_secs")]
     pub max_active_secs: NonZeroU64,
     /// Opt-in. Provider usage reporting is not universal, so a defaulted token
@@ -154,25 +159,25 @@ pub struct OperationBudget {
     pub max_total_tokens: Option<NonZeroU64>,
 }
 
-fn default_max_round_trips() -> NonZeroUsize {
-    DEFAULT_MAX_ROUND_TRIPS
+fn default_max_model_requests() -> NonZeroUsize {
+    DEFAULT_MAX_MODEL_REQUESTS
 }
 
 fn default_max_active_secs() -> NonZeroU64 {
     DEFAULT_MAX_ACTIVE_SECS
 }
 
-impl Default for OperationBudget {
+impl Default for PromptTurnBudget {
     fn default() -> Self {
         Self {
-            max_round_trips: default_max_round_trips(),
+            max_model_requests: default_max_model_requests(),
             max_active_secs: default_max_active_secs(),
             max_total_tokens: None,
         }
     }
 }
 
-impl OperationBudget {
+impl PromptTurnBudget {
     pub fn max_active_duration(&self) -> Duration {
         Duration::from_secs(self.max_active_secs.get())
     }
@@ -183,31 +188,31 @@ impl OperationBudget {
     /// path the caller must handle.
     pub fn limit_for(&self, kind: BudgetKind) -> u64 {
         match kind {
-            BudgetKind::RoundTrips => self.max_round_trips.get() as u64,
+            BudgetKind::ModelRequests => self.max_model_requests.get() as u64,
             BudgetKind::ActiveTime => self.max_active_secs.get(),
             BudgetKind::TotalTokens => self.max_total_tokens.map_or(0, NonZeroU64::get),
         }
     }
 }
 
-/// Live accounting for one operation.
+/// Live accounting for one prompt turn.
 ///
 /// Owned by `run_loop` as a plain local rather than stored on `AgentState`,
-/// because the counters are operation-local and explicitly *not* resumable: a
+/// because the counters are prompt turn-local and explicitly *not* resumable: a
 /// restart reconciles interrupted work and requires a new prompt, and that new
 /// prompt correctly starts a new budget. Persisting them would restore a
-/// half-spent budget onto a fresh operation.
+/// half-spent budget onto a fresh prompt turn.
 ///
 /// The tracker only reports; `run_loop` decides. Keeping the terminal decision
 /// out of here is what lets one exhaustion path handle every dimension.
 #[derive(Debug)]
-pub(super) struct OperationBudgetTracker {
-    /// Snapshotted for the whole operation. An agent switch requested mid-turn
-    /// is queued until a terminal boundary, so the budget an operation starts
+pub(super) struct PromptTurnBudgetTracker {
+    /// Snapshotted for the whole prompt turn. An agent switch requested mid-turn
+    /// is queued until a terminal boundary, so the budget a prompt turn starts
     /// under is the budget it finishes under — a limit that changed underneath
-    /// a running operation could retroactively make already-spent work illegal.
-    budget: OperationBudget,
-    round_trips: usize,
+    /// a running prompt turn could retroactively make already-spent work illegal.
+    budget: PromptTurnBudget,
+    model_requests: usize,
     tool_calls: usize,
     reported_input_tokens: u64,
     reported_output_tokens: u64,
@@ -220,11 +225,11 @@ pub(super) struct OperationBudgetTracker {
     token_usage_warned: bool,
 }
 
-impl OperationBudgetTracker {
-    pub(super) fn new(budget: OperationBudget) -> Self {
+impl PromptTurnBudgetTracker {
+    pub(super) fn new(budget: PromptTurnBudget) -> Self {
         Self {
             budget,
-            round_trips: 0,
+            model_requests: 0,
             tool_calls: 0,
             reported_input_tokens: 0,
             reported_output_tokens: 0,
@@ -234,32 +239,32 @@ impl OperationBudgetTracker {
         }
     }
 
-    pub(super) fn budget(&self) -> OperationBudget {
+    pub(super) fn budget(&self) -> PromptTurnBudget {
         self.budget
     }
 
-    /// Whether another provider request fits in the round-trip budget.
+    /// Whether another provider request fits in the model-request budget.
     ///
     /// Asked *before* spawning a request, so the limit is a promise about
-    /// requests actually sent: exactly `max_round_trips` are permitted, and the
+    /// requests actually sent: exactly `max_model_requests` are permitted, and the
     /// one that would exceed it is never dispatched.
-    pub(super) fn has_round_trip_available(&self) -> bool {
-        self.round_trips < self.budget.max_round_trips.get()
+    pub(super) fn has_model_request_available(&self) -> bool {
+        self.model_requests < self.budget.max_model_requests.get()
     }
 
-    pub(super) fn record_round_trip(&mut self) {
-        self.round_trips = self.round_trips.saturating_add(1);
+    pub(super) fn record_model_request(&mut self) {
+        self.model_requests = self.model_requests.saturating_add(1);
     }
 
     pub(super) fn record_dispatched_calls(&mut self, count: usize) {
         self.tool_calls = self.tool_calls.saturating_add(count);
     }
 
-    /// Fold one response's reported usage into the operation total.
+    /// Fold one response's reported usage into the prompt turn total.
     ///
     /// Returns a warning the first time usage is missing while a token cap is
-    /// configured — once per operation, because a provider that omits usage
-    /// omits it on every request and a per-round-trip warning would bury the
+    /// configured — once per prompt turn, because a provider that omits usage
+    /// omits it on every request and a per-model-request warning would bury the
     /// transcript.
     pub(super) fn record_usage(&mut self, usage: Option<&TokenUsage>) -> Option<BudgetWarning> {
         match usage {
@@ -321,7 +326,7 @@ impl OperationBudgetTracker {
     /// The instant at which active time runs out.
     ///
     /// `None` means "no deadline to arm", which covers two cases the caller
-    /// treats identically: the operation is not currently consuming active
+    /// treats identically: the prompt turn is not currently consuming active
     /// time, or the limit is so large it cannot be represented on this clock.
     /// The second is why this returns `Option` rather than clamping — a
     /// `max_active_secs` near `u64::MAX` overflows `Instant::checked_add`, and
@@ -340,7 +345,7 @@ impl OperationBudgetTracker {
 
     pub(super) fn usage(&self, now: Instant) -> BudgetUsage {
         BudgetUsage {
-            round_trips: self.round_trips,
+            model_requests: self.model_requests,
             active_millis: self
                 .active_elapsed(now)
                 .as_millis()
@@ -359,14 +364,14 @@ mod tests {
     #[derive(Debug, Deserialize)]
     struct Wrapper {
         #[serde(default)]
-        budget: OperationBudget,
+        budget: PromptTurnBudget,
     }
 
     #[test]
     fn defaults_apply_when_the_table_is_absent() {
         let parsed: Wrapper = toml::from_str("").expect("empty table is valid");
-        assert_eq!(parsed.budget, OperationBudget::default());
-        assert_eq!(parsed.budget.max_round_trips, DEFAULT_MAX_ROUND_TRIPS);
+        assert_eq!(parsed.budget, PromptTurnBudget::default());
+        assert_eq!(parsed.budget.max_model_requests, DEFAULT_MAX_MODEL_REQUESTS);
         assert_eq!(parsed.budget.max_active_secs, DEFAULT_MAX_ACTIVE_SECS);
         assert!(parsed.budget.max_total_tokens.is_none());
     }
@@ -377,10 +382,17 @@ mod tests {
     #[test]
     fn a_partial_table_overrides_only_the_named_field() {
         let parsed: Wrapper =
-            toml::from_str("[budget]\nmax_round_trips = 12\n").expect("partial table is valid");
-        assert_eq!(parsed.budget.max_round_trips.get(), 12);
+            toml::from_str("[budget]\nmax_model_requests = 12\n").expect("partial table is valid");
+        assert_eq!(parsed.budget.max_model_requests.get(), 12);
         assert_eq!(parsed.budget.max_active_secs, DEFAULT_MAX_ACTIVE_SECS);
         assert!(parsed.budget.max_total_tokens.is_none());
+    }
+
+    #[test]
+    fn legacy_max_round_trips_remains_a_configuration_alias() {
+        let parsed: Wrapper = toml::from_str("[budget]\nmax_round_trips = 12\n")
+            .expect("legacy budget key remains compatible");
+        assert_eq!(parsed.budget.max_model_requests.get(), 12);
     }
 
     #[test]
@@ -395,7 +407,7 @@ mod tests {
 
     #[test]
     fn every_zero_limit_is_rejected() {
-        for field in ["max_round_trips", "max_active_secs", "max_total_tokens"] {
+        for field in ["max_model_requests", "max_active_secs", "max_total_tokens"] {
             let toml = format!("[budget]\n{field} = 0\n");
             let error = toml::from_str::<Wrapper>(&toml)
                 .expect_err("zero must not deserialize into a NonZero limit");
@@ -408,12 +420,12 @@ mod tests {
 
     #[test]
     fn limit_for_reports_the_configured_number() {
-        let budget = OperationBudget {
-            max_round_trips: NonZeroUsize::new(7).unwrap(),
+        let budget = PromptTurnBudget {
+            max_model_requests: NonZeroUsize::new(7).unwrap(),
             max_active_secs: NonZeroU64::new(60).unwrap(),
             max_total_tokens: NonZeroU64::new(500),
         };
-        assert_eq!(budget.limit_for(BudgetKind::RoundTrips), 7);
+        assert_eq!(budget.limit_for(BudgetKind::ModelRequests), 7);
         assert_eq!(budget.limit_for(BudgetKind::ActiveTime), 60);
         assert_eq!(budget.limit_for(BudgetKind::TotalTokens), 500);
         assert_eq!(budget.max_active_duration(), Duration::from_secs(60));
@@ -425,9 +437,9 @@ mod tests {
     /// opposite of what the number asks for.
     #[tokio::test]
     async fn an_unrepresentable_active_limit_arms_no_deadline() {
-        let mut tracker = OperationBudgetTracker::new(OperationBudget {
+        let mut tracker = PromptTurnBudgetTracker::new(PromptTurnBudget {
             max_active_secs: NonZeroU64::MAX,
-            ..OperationBudget::default()
+            ..PromptTurnBudget::default()
         });
         let now = Instant::now();
         tracker.set_active(true, now);
@@ -436,29 +448,29 @@ mod tests {
             tracker.active_deadline().is_none(),
             "an unreachable deadline must arm no timer rather than fire at once"
         );
-        // The operation is still charged for the time it spends, so the usage
+        // The prompt turn is still charged for the time it spends, so the usage
         // report stays truthful even with no deadline to hit.
         assert!(tracker.active_elapsed(now) < Duration::from_secs(1));
     }
 
     /// The ordinary case, for contrast: a representable limit does arm a
-    /// deadline, and only while the operation is active.
+    /// deadline, and only while the prompt turn is active.
     #[tokio::test]
     async fn a_representable_active_limit_arms_a_deadline_only_while_active() {
-        let mut tracker = OperationBudgetTracker::new(OperationBudget {
+        let mut tracker = PromptTurnBudgetTracker::new(PromptTurnBudget {
             max_active_secs: NonZeroU64::new(60).unwrap(),
-            ..OperationBudget::default()
+            ..PromptTurnBudget::default()
         });
         assert!(
             tracker.active_deadline().is_none(),
-            "an idle operation must not be on a clock"
+            "an idle prompt turn must not be on a clock"
         );
 
         let start = Instant::now();
         tracker.set_active(true, start);
         let deadline = tracker
             .active_deadline()
-            .expect("an active operation is timed");
+            .expect("an active prompt turn is timed");
         assert!(deadline >= start + Duration::from_secs(59));
 
         // Leaving the active states banks the elapsed time and disarms the
@@ -472,14 +484,14 @@ mod tests {
         tracker.set_active(true, resumed);
         let deadline = tracker
             .active_deadline()
-            .expect("resumed operations are timed");
+            .expect("resumed prompt turns are timed");
         assert_eq!(deadline, resumed + Duration::from_secs(50));
     }
 
     #[test]
     fn usage_ratios_survive_the_degenerate_cases() {
         let empty = BudgetUsage::default();
-        assert_eq!(empty.calls_per_round_trip(), 0.0);
+        assert_eq!(empty.calls_per_model_request(), 0.0);
         assert_eq!(empty.reported_total_tokens(), 0);
 
         let saturating = BudgetUsage {

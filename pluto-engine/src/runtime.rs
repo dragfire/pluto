@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::agent::{
     Agent, AgentCatalog, AgentCatalogError, AgentError, AgentEvent, AgentInput, AgentRunner,
-    AgentSelection, AgentSpec, OperationBudget, SpecResolver,
+    AgentSelection, AgentSpec, PromptTurnBudget, SpecResolver,
 };
 use crate::config::{EngineConfig, ModelCapability, ReasoningEffort};
 use crate::history::History;
@@ -103,7 +103,7 @@ pub struct HeadlessOptions {
     base_url: String,
     api_key: String,
     api_key_env: String,
-    budget: OperationBudget,
+    budget: PromptTurnBudget,
     command_timeout: Duration,
     max_output_bytes: usize,
     max_file_bytes: usize,
@@ -129,7 +129,7 @@ impl HeadlessOptions {
             base_url: base_url.into(),
             api_key: api_key.into(),
             api_key_env: api_key_env.into(),
-            budget: OperationBudget::default(),
+            budget: PromptTurnBudget::default(),
             command_timeout: Duration::from_secs(30),
             max_output_bytes: 4 * 1024,
             max_file_bytes: 1024 * 1024,
@@ -138,14 +138,14 @@ impl HeadlessOptions {
         }
     }
 
-    /// Per-operation resource limits.
+    /// Per-prompt-turn resource limits.
     ///
     /// Deliberately separate from [`with_tool_limits`](Self::with_tool_limits):
-    /// operation policy ("how much work may this prompt cause") and per-command
+    /// prompt turn policy ("how much work may this prompt cause") and per-command
     /// resource caps ("how long may one shell command run") are set by
     /// different people for different reasons, and the single `with_limits`
     /// they used to share invited passing one when you meant the other.
-    pub fn with_operation_budget(mut self, budget: OperationBudget) -> Self {
+    pub fn with_prompt_turn_budget(mut self, budget: PromptTurnBudget) -> Self {
         self.budget = budget;
         self
     }

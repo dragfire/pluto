@@ -33,8 +33,8 @@ mod history_tests;
 mod replay;
 
 pub use budget::{
-    BudgetKind, BudgetUsage, BudgetWarning, DEFAULT_MAX_ACTIVE_SECS, DEFAULT_MAX_ROUND_TRIPS,
-    OperationBudget,
+    BudgetKind, BudgetUsage, BudgetWarning, DEFAULT_MAX_ACTIVE_SECS, DEFAULT_MAX_MODEL_REQUESTS,
+    PromptTurnBudget,
 };
 pub use catalog::{
     AgentCatalog, AgentCatalogBuilder, AgentCatalogError, AgentDefinition, AgentSource,

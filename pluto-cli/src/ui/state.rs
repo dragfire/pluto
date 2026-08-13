@@ -424,8 +424,8 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
         | AgentEvent::StreamUsage { .. }
         | AgentEvent::BudgetExhausted { .. }
         | AgentEvent::BudgetWarning(_)
-        | AgentEvent::OperationComplete
-        | AgentEvent::OperationCancelled
+        | AgentEvent::PromptTurnComplete
+        | AgentEvent::PromptTurnCancelled
         | AgentEvent::SteerQueued { .. }
         | AgentEvent::SteerApplied { .. }
         | AgentEvent::SteerRejected { .. }
@@ -597,11 +597,11 @@ mod tests {
 
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::SteerRejected {
             id: ids[0].clone(),
-            reason: SteerRejection::OperationCancelled,
+            reason: SteerRejection::PromptTurnCancelled,
         })));
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::SteerRejected {
             id: ids[1].clone(),
-            reason: SteerRejection::OperationCancelled,
+            reason: SteerRejection::PromptTurnCancelled,
         })));
         assert_eq!(state.screen().input_chars(), "first steer\n\nsecond steer");
         assert_eq!(state.screen().pending_steers().count(), 0);
@@ -667,7 +667,7 @@ mod tests {
         // still tearing down — and a prompt submitted in that window was
         // silently dropped by the engine's FSM. It must now enter an
         // explicit `Cancelling` state that stays busy (composer locked)
-        // until `AgentEvent::OperationCancelled` confirms the engine caught up.
+        // until `AgentEvent::PromptTurnCancelled` confirms the engine caught up.
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("x");
         state.screen_mut().submit_input(); // busy
@@ -719,7 +719,7 @@ mod tests {
 
     #[test]
     fn turn_cancelled_recovers_the_composer() {
-        // Recovery: once the engine confirms with `OperationCancelled`, the
+        // Recovery: once the engine confirms with `PromptTurnCancelled`, the
         // composer must accept submissions normally again.
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("x");
@@ -728,7 +728,7 @@ mod tests {
         assert!(state.screen().is_cancelling());
 
         state.reduce(UiEvent::App(PlutoEvent::Agent(
-            AgentEvent::OperationCancelled,
+            AgentEvent::PromptTurnCancelled,
         )));
         assert!(!state.screen().is_busy());
         assert!(!state.screen().is_cancelling());
@@ -744,7 +744,7 @@ mod tests {
         // cancellation (a text chunk sent before the CancellationToken took
         // effect, a tool result racing the abort). Those must not knock the
         // composer from `Cancelling` back to plain `Busy` — only
-        // `OperationCancelled` may clear it, or a race between an in-flight chunk
+        // `PromptTurnCancelled` may clear it, or a race between an in-flight chunk
         // and the confirmation would silently re-arm submission early.
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("x");
@@ -788,7 +788,7 @@ mod tests {
         );
         assert!(
             state.reduce(UiEvent::Key(Key::Esc)).is_empty(),
-            "a second Escape before OperationCancelled must not re-emit CancelAgent"
+            "a second Escape before PromptTurnCancelled must not re-emit CancelAgent"
         );
         assert!(state.screen().is_cancelling());
     }
