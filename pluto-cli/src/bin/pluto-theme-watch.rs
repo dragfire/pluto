@@ -164,16 +164,9 @@ fn build_pluto() -> Result<()> {
 
 fn pluto_binary() -> Result<PathBuf> {
     let mut path = std::env::current_exe().context("failed to locate watcher executable")?;
-    path.set_file_name(if cfg!(windows) {
-        "pluto.exe"
-    } else {
-        "pluto"
-    });
+    path.set_file_name(if cfg!(windows) { "pluto.exe" } else { "pluto" });
     if !path.is_file() {
-        bail!(
-            "built pluto executable was not found at {}",
-            path.display()
-        );
+        bail!("built pluto executable was not found at {}", path.display());
     }
     Ok(path)
 }
