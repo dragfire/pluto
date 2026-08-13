@@ -75,12 +75,30 @@ pub struct ModelCatalog {
 #[serde(default)]
 pub struct CatalogEntry {
     pub id: String,
+    /// Human-facing name. Empty on endpoints that publish only ids.
+    pub name: String,
     pub context_length: Option<u32>,
     pub top_provider: Option<TopProvider>,
+    /// Request parameters the endpoint accepts for this model.
+    ///
+    /// This is the field the synced catalog reads capabilities out of. An
+    /// endpoint that omits it yields an empty list, which reads as "supports
+    /// nothing" — correct, because a catalog that does not say a model takes
+    /// `tools` is not a catalog Pluto can select an agent model from.
+    pub supported_parameters: Vec<String>,
+    pub architecture: Architecture,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct Architecture {
+    pub input_modalities: Vec<String>,
+    pub output_modalities: Vec<String>,
 }
 
 #[derive(Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct TopProvider {
     pub context_length: Option<u32>,
+    pub max_completion_tokens: Option<u32>,
 }

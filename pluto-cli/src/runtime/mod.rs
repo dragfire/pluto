@@ -2,6 +2,7 @@ mod bootstrap;
 mod effects;
 mod event_loop;
 mod headless;
+pub mod models;
 mod renderer;
 mod session;
 
@@ -18,6 +19,9 @@ pub async fn run() -> i32 {
     }
     if args.get(1).is_some_and(|arg| arg == "run") {
         return headless::run(&args[2..]).await;
+    }
+    if args.get(1).is_some_and(|arg| arg == "models") {
+        return models::run(&args[2..]).await;
     }
     match run_tui().await {
         Ok(()) => 0,

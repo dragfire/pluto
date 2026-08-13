@@ -170,7 +170,7 @@ mod tests {
         screen.on_text_chunk("Hello! How can I assist you today?".to_string());
         screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
         screen.set_model("opencode/deepseek-v4-flash-free".to_string());
-        screen.cement_session_metadata_update();
+        screen.cement_session_metadata_update(false);
         let lines = layout(&screen, 80, 24, &Theme::dark())
             .lines
             .into_iter()

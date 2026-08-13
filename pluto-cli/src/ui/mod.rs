@@ -454,7 +454,7 @@ mod regression_seeds {
         driver.render(&initial, &RenderFrame::default()).unwrap();
 
         screen.set_model("after".to_string());
-        screen.cement_session_metadata_update();
+        screen.cement_session_metadata_update(false);
         let changed = compiler.compile_layout(
             view::normalize(&mut screen, compiler.theme(), size.width - 1, size.height),
             size,
@@ -493,7 +493,7 @@ mod regression_seeds {
 
         screen.clear_input_and_dismiss();
         screen.set_model("after".to_string());
-        screen.cement_session_metadata_update();
+        screen.cement_session_metadata_update(false);
         let changed = compiler.compile_layout(
             view::normalize(&mut screen, compiler.theme(), size.width - 1, size.height),
             size,

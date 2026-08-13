@@ -2069,7 +2069,7 @@ impl Screen {
         let persist = intent.persist;
         self.pending_model_switch = None;
         self.set_model(id);
-        self.cement_session_metadata_update();
+        self.cement_session_metadata_update(persist);
         self.set_reasoning_effort(reasoning_effort);
         persist.then_some(UiEffect::PersistPreferences)
     }
@@ -2105,8 +2105,19 @@ impl Screen {
     }
 
     /// Record `/model` after the new id has been accepted by the reducer.
-    pub(crate) fn cement_session_metadata_update(&mut self) {
-        self.cement_session_update(format!("Model changed to {}", self.model));
+    /// Note the new model, and whether the choice outlives the session.
+    ///
+    /// The scope is stated because it is not otherwise observable: a
+    /// session-only switch and a saved one look identical afterwards, and the
+    /// default is now the session-only one. Without this the user has no way
+    /// to tell whether `config.toml` moved short of opening it.
+    pub(crate) fn cement_session_metadata_update(&mut self, persisted: bool) {
+        let scope = if persisted {
+            " (saved to config)"
+        } else {
+            " (this session only)"
+        };
+        self.cement_session_update(format!("Model changed to {}{scope}", self.model));
     }
 
     /// `/clear`: drop the visible transcript, keeping only the durable session
@@ -2511,7 +2522,7 @@ mod tests {
             1,
         );
         screen.set_model("provider/next".to_string());
-        screen.cement_session_metadata_update();
+        screen.cement_session_metadata_update(false);
         screen.accept_agent_switch("plan".to_string());
         screen.set_layout(UiLayout::Zen);
         assert!(matches!(
@@ -2601,7 +2612,7 @@ mod tests {
 
         // The surviving header keeps `cement_session_update` working, so the
         // session continues to narrate itself after the clear.
-        screen.cement_session_metadata_update();
+        screen.cement_session_metadata_update(false);
         assert!(matches!(
             screen.cemented.last().unwrap().content,
             LiveContent::SessionUpdate(_)

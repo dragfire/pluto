@@ -257,7 +257,9 @@ On boot, persisted `AwaitingLlm`, `AwaitingApproval`, or `ExecutingTools` state 
 
 ## Providers
 
-`pluto-engine/src/providers/mod.rs` defines `LlmProvider` (`stream(history, tools) -> TokenStream` plus optional `context_length()`) and `build_registry()`, which builds one provider instance per configured endpoint and per catalog entry in `EngineConfig::models`. Implementations: `openai::OpenAiCompatibleProvider` (used for OpenCode, LM Studio, and any OpenAI-compatible endpoint), `google::GoogleProvider`, `openrouter` (thin wrapper over the OpenAI-compatible client pointed at OpenRouter's API). All speak SSE and parse into the shared `StreamEvent` enum (`TextChunk`, `ReasoningChunk`, `ToolCalls`, `Done{stop_reason, usage}`, `Error`). Credential env vars are read once at registry construction (`OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `DUMMY_KEY` for LM Studio, `OPENCODE_API_KEY`) and the same variable names are what `credential_environment()` feeds to `ExecutionPolicy::excluded_environment` for `bash` to strip.
+`pluto-engine/src/providers/mod.rs` defines `LlmProvider` (`stream(history, tools, options) -> TokenStream`) and `build_registry()`, which builds one provider instance per configured endpoint and per merged catalog entry. Implementations: `openai::OpenAiCompatibleProvider` (used for OpenRouter, OpenCode, LM Studio, and any OpenAI-compatible endpoint), and `openrouter` (a thin constructor over it). There is no working Google provider; `[providers.google]` parses only so it can be rejected at the point of use. All speak SSE and parse into the shared `StreamEvent` enum (`TextChunk`, `ReasoningChunk`, `ToolCalls`, `Done{stop_reason, usage}`, `Error`). Credential env vars are read once at registry construction (`OPENROUTER_API_KEY`, `DUMMY_KEY` for LM Studio, `OPENCODE_API_KEY`) and the same variable names are what `credential_environment()` feeds to `ExecutionPolicy::excluded_environment` for `bash` to strip.
+
+A provider instance is bound to one model and carries that model's capabilities — its `ReasoningStyle` and whether it accepts tools. Request construction reads them rather than branching on the provider's name, because the reasoning wire shape is a property of the model, not the endpoint: one endpoint serves models wanting `reasoning: {effort}`, models wanting `reasoning_effort`, and models that reject both.
 
 ## UI layer
 
@@ -266,6 +268,16 @@ On boot, persisted `AwaitingLlm`, `AwaitingApproval`, or `ExecutingTools` state 
 ## Configuration
 
 `pluto-engine/src/config.rs`'s `EngineConfig` (loaded from `~/.pluto/config.toml`) holds: `providers` (per-endpoint base URL/credential config), `models` (a catalog of selectable model entries, each naming a provider and a wire model id), `default_model`, `tools` (`ToolsConfig` — timeouts, output/file size limits), `agents` (user-defined `AgentSpec`s beyond the built-in `build`/`plan`; see also `~/.pluto/agents/*.md`, documented in `docs/AGENTS_AUTHORING.md`), and `log_level`. There is no `profiles`/`overrides` section in this struct — the old document's claim of "profiles, overrides" tools sections does not match the current shape of `EngineConfig`.
+
+Three files live in `~/.pluto`, and only the first is hand-authored:
+
+| File | Owner | Contents |
+| --- | --- | --- |
+| `config.toml` | the user | providers, catalog overrides, defaults, agents |
+| `state.toml` | Pluto | model/agent MRU, last agent per workspace |
+| `models.toml` | Pluto | the synced provider catalog, written by `pluto models sync` |
+
+`models.toml` holds what a provider says it serves — context and output sizes, capabilities, reasoning style — keyed provider → upstream model id. `EngineConfig::model_descriptors_with` is the single merge point: synced entries first, then `[models.*]` overlaid field by field, then each provider's bare model. The picker, the provider registry, and the context meter all read that one map. Both machine-written files are safe to delete; neither is preserved through a `config.toml` write, which is why they are not folded into it — the preference writer is not format-preserving.
 
 ## What this document does not claim
 

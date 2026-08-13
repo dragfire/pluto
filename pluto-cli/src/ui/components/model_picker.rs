@@ -26,7 +26,7 @@ impl RegionView for ModelPickerView {
         ctx.push_plain(
             Region::Palette,
             truncate_plain(
-                "Tab/Shift+Tab provider • ↑↓ navigate • Enter select • Alt+S session-only • Esc cancel",
+                "Tab/Shift+Tab provider • ↑↓ navigate • Enter session • Alt+S save • Esc cancel",
                 width,
             ),
             None,

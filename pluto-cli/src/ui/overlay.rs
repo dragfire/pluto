@@ -88,12 +88,18 @@ impl OverlayState {
                     picker.search_push(character);
                     OverlayAction::Noop
                 }
+                // Alt+S *saves*; Enter does not. Choosing a model is an
+                // experiment far more often than it is a change of default,
+                // and the preference writer rewrites `config.toml` wholesale
+                // without preserving comments — so making the common key the
+                // persisting one meant trying three models cost the user the
+                // formatting of a file they hand-authored.
                 Key::Alt('s') | Key::Alt('S') => picker
-                    .selection(false)
+                    .selection(true)
                     .map(model_switch_action)
                     .unwrap_or(OverlayAction::Noop),
                 Key::Enter => picker
-                    .selection(true)
+                    .selection(false)
                     .map(model_switch_action)
                     .unwrap_or(OverlayAction::Noop),
                 Key::Ctrl(_) | Key::ShiftUp | Key::ShiftDown | Key::Noop => OverlayAction::Noop,
@@ -167,6 +173,7 @@ mod tests {
             max_context_size: None,
             max_output_size: None,
             reasoning_key: None,
+            ..Default::default()
         }
     }
 

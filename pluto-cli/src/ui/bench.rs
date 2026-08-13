@@ -400,26 +400,38 @@ impl RenderCase {
                 }
             }
             Workload::ModelPicker => {
-                let models = (0..32)
+                // Sized and shaped like a synced catalog, not a hand-written
+                // one. `pluto models sync` returns 342 tool-capable models
+                // from OpenRouter alone, under ids of the form
+                // `provider/vendor/model` — an order of magnitude past the 32
+                // flat ids this used to build, across every path the picker
+                // runs per keystroke: provider tabs, search filtering, and the
+                // visible window.
+                const MODELS: usize = 342;
+                const VENDORS: usize = 12;
+                let providers = ["openrouter", "opencode", "lmstudio"];
+                let models = (0..MODELS)
                     .map(|index| {
-                        let id = format!("provider/model-{index:02}");
+                        let provider = providers[index % providers.len()];
+                        let wire_model = format!("vendor-{:02}/model-{index:03}", index % VENDORS);
+                        let id = format!("{provider}/{wire_model}");
                         (
                             id.clone(),
                             ModelDescriptor {
                                 id,
-                                provider: "provider".into(),
-                                wire_model: format!("model-{index:02}"),
-                                display_name: Some(format!("Model {index:02}")),
-                                capabilities: Vec::new(),
-                                support_efforts: Vec::new(),
+                                provider: provider.into(),
+                                wire_model,
+                                display_name: Some(format!(
+                                    "Vendor {:02}: Model {index:03}",
+                                    index % VENDORS
+                                )),
                                 max_context_size: Some(128_000),
-                                max_output_size: None,
-                                reasoning_key: None,
+                                ..Default::default()
                             },
                         )
                     })
                     .collect();
-                screen.set_model("provider/model-00".into());
+                screen.set_model("openrouter/vendor-00/model-000".into());
                 screen.set_model_catalog(&models);
                 screen.open_model_picker();
             }

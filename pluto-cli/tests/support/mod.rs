@@ -67,6 +67,15 @@ max_context_size = 200000
 model = "test-model"
 provider = "test"
 
+# A second selectable model on the same endpoint, so a switch can be
+# *accepted* rather than rejected for want of a target. Mock playback cannot
+# cover this: it builds no provider registry, so every switch there is
+# rejected before scope is ever decided.
+[models."test/other-model"]
+max_context_size = 200000
+model = "other-model"
+provider = "test"
+
 [providers.test]
 api_key_env = "PLUTO_TEST_API_KEY"
 base_url = "{base_url}"
@@ -142,6 +151,14 @@ pub struct TmuxSession {
     status_path: PathBuf,
     pub window: String,
     pub pane: String,
+}
+
+impl TmuxSession {
+    /// The isolated `$HOME` this session runs against, for tests that assert
+    /// on the files Pluto did — or did not — write.
+    pub fn home(&self) -> &Path {
+        self._home.path()
+    }
 }
 
 impl TmuxSession {

@@ -18,7 +18,7 @@ use super::session;
 use crate::config::{CliConfig, ResumeTarget, agent_arg, agent_file_arg, resume_arg, sessions_arg};
 use crate::mock;
 use crate::paths::{
-    agents_dir, config_path, db_path, migrate_workspace_config, state_path, pluto_home,
+    agents_dir, config_path, db_path, migrate_workspace_config, models_path, state_path, pluto_home,
 };
 use crate::state::CliState;
 use crate::theme::{ThemeSelection, selection_from_config, theme_file_arg};
@@ -94,6 +94,12 @@ pub async fn run() -> Result<()> {
         agent_file_name.as_deref(),
     )?;
     let agent_choices = agent_choices(&catalog);
+    // One read, one merge, one map: the picker, the provider registry and the
+    // context meter all select from the same catalog, so deriving it twice is
+    // how they would come to disagree about what a model supports.
+    let model_cache = pluto_engine::models::load(models_path()?);
+    let model_descriptors = config.model_descriptors_with(&model_cache);
+    spawn_catalog_refresh(&model_cache);
     let mut runtime_options = RuntimeOptions::new(
         Arc::clone(&db),
         workspace.clone(),
@@ -102,7 +108,8 @@ pub async fn run() -> Result<()> {
         active_model.clone(),
     )
     .with_context_limit(cli_config.ui.context_limit)
-    .with_auto_approve(yolo_requested);
+    .with_auto_approve(yolo_requested)
+    .with_models(model_descriptors.clone());
     if mock_mode.is_some() {
         runtime_options = runtime_options.without_providers();
     }
@@ -127,7 +134,6 @@ pub async fn run() -> Result<()> {
     let catalog = ThemeCatalog::load(env::current_dir()?);
     let (initial_theme, initial_selection) =
         resolve_initial_theme(&args, &cli_config, &catalog, &config_path)?;
-    let model_descriptors = config.model_descriptors();
 
     run_app(RunAppArgs {
         runtime_session,
@@ -154,6 +160,42 @@ pub async fn run() -> Result<()> {
         auto_approve,
     })
     .await
+}
+
+/// Refresh a stale model catalog in the background, for the *next* launch.
+///
+/// Detached and best-effort. It deliberately does not swap the running
+/// session's catalog: the provider registry is built once from those
+/// descriptors, so offering newly-synced models mid-session would put entries
+/// in the picker that the registry cannot resolve and that every switch would
+/// reject. Writing the cache and letting the next launch pick it up is the
+/// version of this that cannot be wrong. `pluto models sync` remains the way
+/// to refresh on demand.
+///
+/// Startup never waits on it. Fetching the catalog synchronously at launch is
+/// exactly the three-second network dependency this change removed.
+///
+/// The config is re-read inside the task rather than borrowed: `EngineConfig`
+/// is not `Clone`, and one more file read is nothing beside the request that
+/// follows it.
+fn spawn_catalog_refresh(cache: &pluto_engine::models::ModelsFile) {
+    if !cache.is_stale(crate::runtime::models::STALE_AFTER) {
+        return;
+    }
+    tokio::spawn(async {
+        let Ok(path) = config_path() else {
+            return;
+        };
+        let Ok(config) = EngineConfig::load(&path) else {
+            return;
+        };
+        if crate::runtime::models::refresh_if_stale(&config)
+            .await
+            .is_some()
+        {
+            tracing::info!("model catalog refreshed; the new models appear on next launch");
+        }
+    });
 }
 
 /// Load every agent this run can choose between, in precedence order.

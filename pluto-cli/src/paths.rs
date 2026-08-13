@@ -35,6 +35,17 @@ pub fn state_path() -> Result<PathBuf> {
     Ok(pluto_home()?.join("state.toml"))
 }
 
+/// Path to the synced model catalog, `~/.pluto/models.toml`.
+///
+/// Machine-written like [`state_path`], and for the same reason: it is
+/// regenerated wholesale by `pluto models sync`, so it cannot live in the
+/// hand-authored config without a sync erasing the comments around it. It is
+/// also safe to delete — a missing cache costs the synced model list and
+/// nothing else.
+pub fn models_path() -> Result<PathBuf> {
+    Ok(pluto_home()?.join("models.toml"))
+}
+
 /// One-time upgrade from the old workspace-local layout: if the global config
 /// is absent but a legacy `pluto.toml` sits in the working directory, copy it
 /// into `~/.pluto/config.toml` so an upgrade doesn't silently drop the model

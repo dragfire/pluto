@@ -804,6 +804,7 @@ mod tests {
                     max_context_size: None,
                     max_output_size: None,
                     reasoning_key: None,
+                    ..Default::default()
                 },
             ),
             (
@@ -818,6 +819,7 @@ mod tests {
                     max_context_size: None,
                     max_output_size: None,
                     reasoning_key: None,
+                    ..Default::default()
                 },
             ),
         ]);
@@ -828,8 +830,11 @@ mod tests {
 
         assert_eq!(state.screen().model_picker().unwrap().providers()[0], "All");
         state.reduce(UiEvent::Key(Key::Right));
+        // Enter is the session-scoped key; Alt+S is the one that saves. The
+        // pair used to be the other way round, which made every experiment
+        // rewrite the user's hand-authored `config.toml`.
         assert_eq!(
-            state.reduce(UiEvent::Key(Key::Alt('s'))),
+            state.reduce(UiEvent::Key(Key::Enter)),
             vec![UiEffect::RequestModelSwitch {
                 id: "dragfire/gpt-5.4".to_string(),
                 reasoning_effort: Some(ReasoningEffort::Xhigh),
@@ -1034,7 +1039,37 @@ mod tests {
             matches!(
                 &item.content,
                 LiveContent::SessionUpdate(message)
-                    if message == "Model changed to provider/accepted"
+                    if message == "Model changed to provider/accepted (saved to config)"
+            )
+        }));
+    }
+
+    /// The default scope. `config.toml` is hand-authored and the preference
+    /// writer does not preserve its comments, so an ordinary switch must
+    /// produce no write at all — not a write that happens to be idempotent.
+    #[test]
+    fn a_session_scoped_switch_commits_without_persisting_anything() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_model("provider/initial".to_string());
+        state.screen_mut().start_session("session-id", "stable tip");
+
+        state
+            .screen_mut()
+            .request_model_switch("provider/accepted".to_string(), None, false);
+        let effects = state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ModelSwitchAccepted {
+                id: "provider/accepted".to_string(),
+                reasoning_effort: None,
+            },
+        )));
+
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(state.screen().model, "provider/accepted");
+        assert!(state.screen().cemented.iter().any(|item| {
+            matches!(
+                &item.content,
+                LiveContent::SessionUpdate(message)
+                    if message == "Model changed to provider/accepted (this session only)"
             )
         }));
     }

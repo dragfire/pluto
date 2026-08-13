@@ -452,17 +452,7 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
 }
 
 fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Result<ResolvedRuntime> {
-    let defaults = OpenAiRuntimeConfig {
-        provider_id: "openai-compatible".to_string(),
-        model: String::new(),
-        base_url: "https://api.openai.com/v1/chat/completions".to_string(),
-        api_key_env: "OPENAI_API_KEY".to_string(),
-        budget: OperationBudget::default(),
-        command_timeout_secs: 120,
-        max_output_bytes: 64 * 1024,
-        max_file_bytes: 16 * 1024 * 1024,
-    };
-    let config = config.unwrap_or(defaults);
+    let config = config.unwrap_or_default();
     let resolved = ResolvedRuntime {
         provider_id: args.provider_id.clone().unwrap_or(config.provider_id),
         model: args.model.clone().unwrap_or(config.model),
