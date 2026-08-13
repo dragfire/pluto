@@ -15,6 +15,7 @@ use pluto_engine::runtime::HeadlessOptions;
 use pluto_engine::tools::{ApprovalPolicy, ApprovalReason};
 
 use super::session;
+use crate::config::ensure_config_file;
 use crate::paths::{config_path, migrate_workspace_config};
 
 /// v2 adds the `budget_exhausted` and `warning` kinds. v1 closed `kind` to a
@@ -452,17 +453,7 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
 }
 
 fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Result<ResolvedRuntime> {
-    let defaults = OpenAiRuntimeConfig {
-        provider_id: "openai-compatible".to_string(),
-        model: String::new(),
-        base_url: "https://api.openai.com/v1/chat/completions".to_string(),
-        api_key_env: "OPENAI_API_KEY".to_string(),
-        budget: OperationBudget::default(),
-        command_timeout_secs: 120,
-        max_output_bytes: 64 * 1024,
-        max_file_bytes: 16 * 1024 * 1024,
-    };
-    let config = config.unwrap_or(defaults);
+    let config = config.unwrap_or_default();
     let resolved = ResolvedRuntime {
         provider_id: args.provider_id.clone().unwrap_or(config.provider_id),
         model: args.model.clone().unwrap_or(config.model),
@@ -499,11 +490,8 @@ fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Resul
 fn load_optional_config() -> Result<EngineConfig> {
     migrate_workspace_config()?;
     let config_path = config_path()?;
-    if config_path.exists() {
-        Ok(EngineConfig::load(&config_path)?)
-    } else {
-        Ok(EngineConfig::default())
-    }
+    ensure_config_file(&config_path)?;
+    Ok(EngineConfig::load(&config_path)?)
 }
 
 fn required_path(path: Option<PathBuf>, flag: &str) -> Result<PathBuf> {

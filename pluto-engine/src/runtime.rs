@@ -1,5 +1,6 @@
 //! Construction of a runnable agent from validated engine configuration.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,13 +12,13 @@ use crate::agent::{
     Agent, AgentCatalog, AgentCatalogError, AgentError, AgentEvent, AgentInput, AgentRunner,
     AgentSelection, AgentSpec, OperationBudget, SpecResolver,
 };
-use crate::config::{EngineConfig, ModelCapability, ReasoningEffort};
+use crate::config::{EngineConfig, ModelCapability, ModelDescriptor, ReasoningEffort};
+use crate::credentials::Credentials;
 use crate::history::History;
 use crate::providers::{self, ProviderError};
 use crate::tools::{self, ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
 
 const DEFAULT_CONTEXT_TOKENS: u32 = 200_000;
-const CONTEXT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -44,6 +45,14 @@ pub struct RuntimeOptions {
     context_limit: Option<u32>,
     auto_approve: bool,
     offline: bool,
+    /// The merged catalog this runtime selects from — synced entries overlaid
+    /// with the configured ones. Supplied by the host rather than derived
+    /// here, because reading the cache means knowing where it lives, and the
+    /// engine does not own paths.
+    models: BTreeMap<String, ModelDescriptor>,
+    /// Provider API keys from `~/.pluto/credentials.toml`. Supplied by the
+    /// host for the same reason as `models`: the engine does not own paths.
+    credentials: Credentials,
 }
 
 impl RuntimeOptions {
@@ -63,7 +72,23 @@ impl RuntimeOptions {
             context_limit: None,
             auto_approve: false,
             offline: false,
+            models: BTreeMap::new(),
+            credentials: Credentials::default(),
         }
+    }
+
+    /// Supply the merged model catalog. Without it the runtime knows only the
+    /// providers' bare models, which is the pre-sync state.
+    pub fn with_models(mut self, models: BTreeMap<String, ModelDescriptor>) -> Self {
+        self.models = models;
+        self
+    }
+
+    /// Supply stored provider credentials. Without them only the environment
+    /// and any inline `api_key` are consulted.
+    pub fn with_credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = credentials;
+        self
     }
 
     pub fn with_context_limit(mut self, context_limit: Option<u32>) -> Self {
@@ -242,28 +267,26 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         context_limit,
         auto_approve,
         offline,
+        models,
+        credentials,
     } = options;
 
     let providers = if offline {
         providers::LlmProviderRegistry::new()
     } else {
-        providers::build_registry(&config.providers, &config.models).await?
+        providers::build_registry(&config.providers, &models, &credentials).await?
     };
-    let context_tokens = resolve_context_tokens(
-        &providers,
-        &active_model,
+    let context_tokens = choose_context_tokens(
         context_limit,
-        config
-            .models
+        models
             .get(&active_model)
             .and_then(|model| model.max_context_size),
-    )
-    .await;
+    );
 
     let mut policy = ExecutionPolicy::new(
         Duration::from_secs(config.tools.command_timeout_secs),
         config.tools.max_output_bytes,
-        providers::credential_environment(&config.providers, &config.models),
+        providers::credential_environment(&config.providers, &models),
     )
     .map_err(RuntimeError::Policy)?
     .with_max_file_bytes(config.tools.max_file_bytes)
@@ -284,7 +307,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         catalog.resolve(&active_agent, &active_model)?,
         context_tokens,
     ));
-    let resolver = spec_resolver(Arc::clone(&catalog), config, context_tokens);
+    let resolver = spec_resolver(Arc::clone(&catalog), models.clone(), context_tokens);
     let (event_tx, event_rx) = mpsc::channel(1_024);
     let (input_tx, input_rx) = mpsc::channel(256);
     let runner = Arc::new(
@@ -299,7 +322,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         )
         .with_spec_resolver(resolver),
     );
-    let reasoning_effort = default_reasoning_effort(config, &active_model);
+    let reasoning_effort = default_reasoning_effort(config, &models, &active_model);
     runner.set_reasoning_effort(reasoning_effort);
 
     Ok(RuntimeParts {
@@ -320,10 +343,9 @@ fn sized_agent(mut spec: AgentSpec, context_tokens: u32) -> AgentSpec {
 
 fn spec_resolver(
     catalog: Arc<AgentCatalog>,
-    config: &EngineConfig,
+    models: BTreeMap<String, ModelDescriptor>,
     fallback_tokens: u32,
 ) -> SpecResolver {
-    let models = config.models.clone();
     Arc::new(move |selection: &AgentSelection| {
         let spec = catalog.resolve(&selection.agent, &selection.model)?;
         let window = models
@@ -334,41 +356,31 @@ fn spec_resolver(
     })
 }
 
-async fn resolve_context_tokens(
-    providers: &providers::LlmProviderRegistry,
-    active_model: &str,
-    configured: Option<u32>,
-    catalog: Option<u32>,
-) -> u32 {
-    if let Some(configured) = configured.or(catalog).filter(|limit| *limit > 0) {
-        return configured;
-    }
-    let Some(provider) = providers.get(active_model) else {
-        return DEFAULT_CONTEXT_TOKENS;
-    };
-    let reported = tokio::time::timeout(CONTEXT_LOOKUP_TIMEOUT, provider.context_length())
-        .await
-        .unwrap_or_else(|_| {
-            tracing::debug!(model = active_model, "context length lookup timed out");
-            None
-        });
-    choose_context_tokens(configured, catalog, reported)
-}
-
-fn choose_context_tokens(
-    configured: Option<u32>,
-    catalog: Option<u32>,
-    reported: Option<u32>,
-) -> u32 {
+/// The context window to size the history budget against.
+///
+/// The `[ui] context_limit` a person set wins over what the catalog says,
+/// because it is the only one of the two that expresses an intent.
+///
+/// There is no live lookup here any more. This used to `GET {base}/models`
+/// under a three-second timeout on **every launch**, uncached, purely to learn
+/// a number the endpoint publishes and never changes within a release — three
+/// seconds of startup latency, and a hard dependency on the network for a
+/// context meter. `models.toml` holds that number now, and unlike the probe it
+/// also covers a mid-session switch: the probe only ever ran for the model
+/// that happened to be active at launch.
+fn choose_context_tokens(configured: Option<u32>, catalog: Option<u32>) -> u32 {
     configured
         .or(catalog)
-        .or(reported)
         .filter(|limit| *limit > 0)
         .unwrap_or(DEFAULT_CONTEXT_TOKENS)
 }
 
-fn default_reasoning_effort(config: &EngineConfig, active_model: &str) -> Option<ReasoningEffort> {
-    let model = config.models.get(active_model)?;
+fn default_reasoning_effort(
+    config: &EngineConfig,
+    models: &BTreeMap<String, ModelDescriptor>,
+    active_model: &str,
+) -> Option<ReasoningEffort> {
+    let model = models.get(active_model)?;
     let thinking = model.capabilities.iter().any(|capability| {
         matches!(
             capability,
@@ -399,22 +411,16 @@ mod tests {
     use super::{DEFAULT_CONTEXT_TOKENS, choose_context_tokens};
 
     #[test]
-    fn explicit_context_limit_outranks_catalog_and_provider() {
-        assert_eq!(
-            choose_context_tokens(Some(65_536), Some(128_000), Some(1_000_000)),
-            65_536
-        );
-        assert_eq!(
-            choose_context_tokens(None, Some(128_000), Some(1_000_000)),
-            128_000
-        );
-        assert_eq!(
-            choose_context_tokens(None, None, Some(1_000_000)),
-            1_000_000
-        );
-        assert_eq!(
-            choose_context_tokens(Some(0), None, None),
-            DEFAULT_CONTEXT_TOKENS
-        );
+    fn an_explicit_context_limit_outranks_the_catalog() {
+        assert_eq!(choose_context_tokens(Some(65_536), Some(128_000)), 65_536);
+        assert_eq!(choose_context_tokens(None, Some(128_000)), 128_000);
+    }
+
+    /// A zero is a config mistake, not a window. Honouring it would give the
+    /// history budget nothing to work with.
+    #[test]
+    fn an_unusable_limit_falls_back_to_the_default() {
+        assert_eq!(choose_context_tokens(Some(0), None), DEFAULT_CONTEXT_TOKENS);
+        assert_eq!(choose_context_tokens(None, None), DEFAULT_CONTEXT_TOKENS);
     }
 }

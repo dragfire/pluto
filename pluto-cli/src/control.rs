@@ -20,6 +20,14 @@ pub enum UiCommand {
     },
     Cancel,
     Quit,
+    /// A `/provider add` flow finished. `Ok` carries the transcript summary,
+    /// `Err` the reason the overlay should show so the user can correct it.
+    ///
+    /// Routed as a command rather than mutating the screen from the effect
+    /// executor: effects take `&Screen` and may not write to the model. The
+    /// engine`s model-switch acknowledgement takes the same path, for the same
+    /// reason. Neither variant carries the key.
+    ProviderSetupFinished(Result<String, String>),
 }
 
 impl From<UiCommand> for contract::UiCommand {
@@ -28,6 +36,7 @@ impl From<UiCommand> for contract::UiCommand {
             UiCommand::Prompt { text, dispatch } => Self::Prompt { text, dispatch },
             UiCommand::Cancel => Self::Cancel,
             UiCommand::Quit => Self::Quit,
+            UiCommand::ProviderSetupFinished(outcome) => Self::ProviderSetupFinished(outcome),
         }
     }
 }

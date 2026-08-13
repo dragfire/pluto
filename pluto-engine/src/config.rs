@@ -77,8 +77,17 @@ pub struct EngineConfig {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ModelConfig {
     /// Key in `[providers]` — the endpoint and credential this model uses.
+    ///
+    /// Defaulted rather than required so an entry may override a *synced*
+    /// model without restating its routing: `[models."openrouter/x"]` with
+    /// nothing but `max_context_size` is the common shape of a pin. When no
+    /// synced entry supplies it either, the empty provider is reported by
+    /// `register_catalog` as an unknown provider, at the point of use.
+    #[serde(default)]
     pub provider: String,
-    /// Model identifier as the endpoint expects it on the wire.
+    /// Model identifier as the endpoint expects it on the wire. Defaulted for
+    /// the same reason as `provider`.
+    #[serde(default)]
     pub model: String,
     /// Tokens this model accepts. Feeds the context meter when the UI has no
     /// explicit `context_limit`, so a catalog entry does not have to be
@@ -105,6 +114,23 @@ pub struct ModelConfig {
     /// OpenAI-compatible `reasoning`/`reasoning_content` spellings.
     #[serde(default)]
     pub reasoning_key: Option<String>,
+    /// Wire shape this model expects for the reasoning parameter. Absent means
+    /// "derive it", which is what every hand-written entry predating the
+    /// synced catalog does — see [`ModelDescriptor::from_config`].
+    #[serde(default)]
+    pub reasoning_style: Option<ReasoningStyle>,
+    /// Whether the model accepts a `tools` array. Absent means yes: a catalog
+    /// entry a person wrote by hand was, by construction, written to be used
+    /// by an agent.
+    ///
+    /// There is deliberately no `supports_parallel_tool_calls` beside this.
+    /// OpenRouter advertises `parallel_tool_calls` for only 6 of its 342
+    /// tool-capable models — Claude Sonnet, which certainly accepts it, is not
+    /// among them — so absence from the catalog does not mean the model
+    /// rejects it, and gating on that list would silently serialize almost
+    /// every session one tool call per turn.
+    #[serde(default)]
+    pub supports_tools: Option<bool>,
 }
 
 /// Provider-neutral metadata exposed to frontends for model selection.
@@ -123,12 +149,22 @@ pub struct ModelDescriptor {
     pub max_context_size: Option<u32>,
     pub max_output_size: Option<u32>,
     pub reasoning_key: Option<String>,
+    /// Wire shape for the reasoning parameter. This is a *model* fact, not a
+    /// provider one: the same endpoint serves models that want the nested
+    /// `reasoning: {effort}` object and models that want a flat
+    /// `reasoning_effort` string, and picking by provider name is what made a
+    /// mid-session switch answer 400.
+    pub reasoning_style: ReasoningStyle,
+    pub supports_tools: bool,
 }
 
 impl ModelDescriptor {
     /// Convert one validated catalog entry without exposing the TOML type to
     /// consumers that only need model metadata.
     pub fn from_config(id: impl Into<String>, config: &ModelConfig) -> Self {
+        let reasoning_style = config
+            .reasoning_style
+            .unwrap_or_else(|| derived_reasoning_style(config));
         Self {
             id: id.into(),
             provider: config.provider.clone(),
@@ -139,8 +175,125 @@ impl ModelDescriptor {
             max_context_size: config.max_context_size,
             max_output_size: config.max_output_size,
             reasoning_key: config.reasoning_key.clone(),
+            reasoning_style,
+            // Hand-written entries predate the capability fields, so their
+            // absence has to mean "what Pluto did before" rather than "no".
+            // Defaulting these to false would silently stop sending tools to
+            // every existing install's catalog.
+            supports_tools: config.supports_tools.unwrap_or(true),
         }
     }
+
+    pub fn supports_reasoning(&self) -> bool {
+        self.reasoning_style != ReasoningStyle::None
+    }
+}
+
+/// Hand-written rather than derived: a derived `Default` would zero
+/// `supports_tools`, and a model that is not sent tools cannot run an agent
+/// turn at all. The unknown case has to mean "what Pluto did before the
+/// catalog knew", which is the same choice [`ModelDescriptor::from_config`]
+/// makes for an entry that predates these fields.
+impl Default for ModelDescriptor {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            provider: String::new(),
+            wire_model: String::new(),
+            display_name: None,
+            capabilities: Vec::new(),
+            support_efforts: Vec::new(),
+            max_context_size: None,
+            max_output_size: None,
+            reasoning_key: None,
+            reasoning_style: ReasoningStyle::None,
+            supports_tools: true,
+        }
+    }
+}
+
+/// Lay a hand-written entry over its synced counterpart, field by field.
+///
+/// "Was it written?" is asked of the *TOML* (`ModelConfig`), never of the
+/// converted descriptor: `from_config` fills in derived defaults, so a
+/// descriptor cannot tell an explicit `supports_tools = true` from an absent
+/// one, and using it here would let those defaults quietly overwrite what the
+/// provider actually said.
+fn overlay(
+    cached: ModelDescriptor,
+    written: &ModelConfig,
+    configured: ModelDescriptor,
+) -> ModelDescriptor {
+    ModelDescriptor {
+        // Routing is always the config's: the entry exists to say which
+        // endpoint and wire model this id means.
+        // Routing is the config's when it states any, but an override entry
+        // that only pins a context size leaves `provider`/`model` empty, and
+        // an empty provider routes nowhere. Falling back to the cached
+        // routing is what makes a partial override — the common case — work.
+        id: configured.id,
+        provider: if configured.provider.is_empty() {
+            cached.provider
+        } else {
+            configured.provider
+        },
+        wire_model: if configured.wire_model.is_empty() {
+            cached.wire_model
+        } else {
+            configured.wire_model
+        },
+        display_name: written.display_name.clone().or(cached.display_name),
+        capabilities: if written.capabilities.is_empty() {
+            cached.capabilities
+        } else {
+            configured.capabilities
+        },
+        support_efforts: if written.support_efforts.is_empty() {
+            cached.support_efforts
+        } else {
+            configured.support_efforts
+        },
+        max_context_size: written.max_context_size.or(cached.max_context_size),
+        max_output_size: written.max_output_size.or(cached.max_output_size),
+        reasoning_key: written.reasoning_key.clone().or(cached.reasoning_key),
+        reasoning_style: written.reasoning_style.unwrap_or(cached.reasoning_style),
+        supports_tools: written.supports_tools.unwrap_or(cached.supports_tools),
+    }
+}
+
+/// The reasoning wire shape a hand-written catalog entry implies.
+///
+/// Reproduces exactly what `apply_reasoning_options` used to decide at request
+/// time from the provider name, so an install that has not run
+/// `pluto models sync` keeps behaving as it did. New knowledge arrives on
+/// synced entries, which carry an explicit style.
+fn derived_reasoning_style(config: &ModelConfig) -> ReasoningStyle {
+    let reasons = !config.support_efforts.is_empty()
+        || config.capabilities.iter().any(|capability| {
+            matches!(
+                capability,
+                ModelCapability::Thinking | ModelCapability::AlwaysThinking
+            )
+        });
+    match (reasons, config.provider.as_str()) {
+        (false, _) => ReasoningStyle::None,
+        (true, "openrouter") => ReasoningStyle::Nested,
+        (true, _) => ReasoningStyle::Flat,
+    }
+}
+
+/// How a model wants its reasoning level expressed on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningStyle {
+    /// The model exposes no selectable reasoning parameter. Sending one is the
+    /// single most common cause of a 400 after a mid-session model switch.
+    #[default]
+    None,
+    /// `{"reasoning": {"effort": "..."}}` — OpenRouter's `reasoning` parameter.
+    Nested,
+    /// `{"reasoning_effort": "..."}` — the OpenAI spelling.
+    Flat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +358,25 @@ pub struct OpenAiRuntimeConfig {
     pub max_output_bytes: usize,
     #[serde(default = "default_runtime_file_bytes")]
     pub max_file_bytes: usize,
+}
+
+/// Built from the same `default_*` functions serde uses, so an absent
+/// `[runtime]` section and an absent flag land on identical values. `pluto
+/// run` used to restate all eight literals in its own argument resolver, which
+/// is two copies of one set of defaults and one edit away from disagreeing.
+impl Default for OpenAiRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            provider_id: default_runtime_provider(),
+            model: String::new(),
+            base_url: default_runtime_base_url(),
+            api_key_env: default_runtime_api_key_env(),
+            budget: OperationBudget::default(),
+            command_timeout_secs: default_runtime_command_timeout(),
+            max_output_bytes: default_runtime_output_bytes(),
+            max_file_bytes: default_runtime_file_bytes(),
+        }
+    }
 }
 
 fn default_runtime_provider() -> String {
@@ -361,13 +533,46 @@ impl Default for ToolsConfig {
 }
 
 impl EngineConfig {
-    /// Return the public catalog representation used by frontends.
+    /// The catalog as configured, with nothing synced.
+    ///
+    /// Kept for callers that have no cache to offer. The full catalog comes
+    /// from [`Self::model_descriptors_with`].
     pub fn model_descriptors(&self) -> BTreeMap<String, ModelDescriptor> {
-        let mut descriptors = self
-            .models
-            .iter()
-            .map(|(id, config)| (id.clone(), ModelDescriptor::from_config(id, config)))
+        self.model_descriptors_with(&crate::models::ModelsFile::default())
+    }
+
+    /// The catalog a session selects from: synced entries, overlaid with the
+    /// hand-written ones, plus each provider's bare model.
+    ///
+    /// The single merge point. Nothing else may re-derive descriptors — two
+    /// places deciding what a model supports is how the picker and the request
+    /// builder end up disagreeing, which is the shape of the original bug.
+    ///
+    /// Precedence is config-over-cache, per field: a synced entry supplies
+    /// what the API knows, and any value the user wrote by hand wins over it.
+    /// That keeps `models.toml` safe to regenerate while leaving a pin for the
+    /// cases the API gets wrong.
+    pub fn model_descriptors_with(
+        &self,
+        cache: &crate::models::ModelsFile,
+    ) -> BTreeMap<String, ModelDescriptor> {
+        // A cached model is only offered if its endpoint is configured. The
+        // cache is a record of what a provider serves, not permission to dial
+        // it: registering models for an unconfigured provider would demand a
+        // credential the user never set up and fail the launch over a section
+        // they do not have.
+        let mut descriptors = cache
+            .descriptors()
+            .filter(|(_, descriptor)| self.providers.has_endpoint(&descriptor.provider))
             .collect::<BTreeMap<_, _>>();
+        for (id, config) in &self.models {
+            let configured = ModelDescriptor::from_config(id, config);
+            let merged = match descriptors.remove(id) {
+                Some(cached) => overlay(cached, config, configured),
+                None => configured,
+            };
+            descriptors.insert(id.clone(), merged);
+        }
         for (id, provider, wire_model) in self.providers.selectable_bare_models() {
             descriptors.entry(id.clone()).or_insert(ModelDescriptor {
                 id,
@@ -379,6 +584,8 @@ impl EngineConfig {
                 max_context_size: None,
                 max_output_size: None,
                 reasoning_key: None,
+                reasoning_style: ReasoningStyle::None,
+                supports_tools: true,
             });
         }
         descriptors
@@ -457,6 +664,26 @@ fn reject_removed_keys(path: &Path, document: &toml::Table) -> Result<()> {
 }
 
 impl ProvidersConfig {
+    /// Whether this config has a `[providers.<name>]` section at all.
+    ///
+    /// Presence, not usability: the section is what says "I have an account
+    /// here". Whether its credential resolves is the provider registry's
+    /// question, asked at build time where the error can name the variable.
+    pub fn has_endpoint(&self, name: &str) -> bool {
+        match name {
+            "openrouter" => self.openrouter.is_some(),
+            "opencode" => self.opencode.is_some(),
+            "lmstudio" => self.lmstudio.is_some(),
+            "google" => self.google.is_some(),
+            other => self.additional.contains_key(other),
+        }
+    }
+
+    /// The names of `[providers.*]` sections that are not built-in kinds.
+    pub fn additional_names(&self) -> impl Iterator<Item = &str> {
+        self.additional.keys().map(String::as_str)
+    }
+
     fn selectable_bare_models(&self) -> impl Iterator<Item = (String, String, String)> + '_ {
         let builtins = [
             ("openrouter", self.openrouter.as_ref()),
@@ -487,6 +714,165 @@ mod tests {
         let path = dir.join("pluto.toml");
         fs::write(&path, body).expect("write config");
         path
+    }
+
+    mod merge {
+        use super::*;
+        use crate::models::{CachedModel, ModelsFile};
+
+        const SONNET: &str = "openrouter/anthropic/claude-sonnet-4.5";
+
+        fn cache() -> ModelsFile {
+            let mut file = ModelsFile::default();
+            file.providers.insert(
+                "openrouter".to_string(),
+                BTreeMap::from([(
+                    "anthropic/claude-sonnet-4.5".to_string(),
+                    CachedModel {
+                        display_name: Some("Anthropic: Claude Sonnet 4.5".to_string()),
+                        max_context_size: Some(200_000),
+                        max_output_size: Some(64_000),
+                        capabilities: vec![ModelCapability::ToolUse, ModelCapability::Thinking],
+                        support_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
+                        reasoning_style: ReasoningStyle::Nested,
+                        supports_tools: true,
+                    },
+                )]),
+            );
+            file
+        }
+
+        fn config(body: &str) -> EngineConfig {
+            toml::from_str(body).expect("config parses")
+        }
+
+        const OPENROUTER_ENDPOINT: &str = r#"
+            [agent]
+            active_provider = "openrouter"
+            [providers.openrouter]
+            model = ""
+        "#;
+
+        #[test]
+        fn synced_models_are_selectable_without_any_catalog_entry() {
+            let descriptors = config(OPENROUTER_ENDPOINT).model_descriptors_with(&cache());
+
+            let sonnet = &descriptors[SONNET];
+            assert_eq!(sonnet.provider, "openrouter");
+            assert_eq!(sonnet.wire_model, "anthropic/claude-sonnet-4.5");
+            assert_eq!(sonnet.max_context_size, Some(200_000));
+            assert_eq!(sonnet.reasoning_style, ReasoningStyle::Nested);
+        }
+
+        /// The cache records what a provider serves; it is not permission to
+        /// dial one. Offering a model from an unconfigured endpoint would make
+        /// the registry demand a credential for a section the user never wrote.
+        #[test]
+        fn synced_models_for_an_unconfigured_endpoint_are_not_offered() {
+            let bare = config(
+                r#"
+                [agent]
+                active_provider = "lmstudio"
+                [providers.lmstudio]
+                model = "local"
+            "#,
+            );
+
+            let descriptors = bare.model_descriptors_with(&cache());
+
+            assert!(
+                !descriptors.contains_key(SONNET),
+                "{:?}",
+                descriptors.keys()
+            );
+        }
+
+        /// The point of keeping `[models]`: a value the API gets wrong stays
+        /// pinnable, and a regenerated cache does not undo the pin.
+        #[test]
+        fn a_hand_written_value_wins_over_the_synced_one() {
+            let pinned = config(&format!(
+                r#"
+                {OPENROUTER_ENDPOINT}
+                [models."{SONNET}"]
+                max_context_size = 32768
+            "#
+            ));
+
+            let sonnet = &pinned.model_descriptors_with(&cache())[SONNET];
+
+            assert_eq!(sonnet.max_context_size, Some(32_768));
+        }
+
+        /// An override that pins one field must not blank the rest — including
+        /// the routing, which a partial entry does not restate and without
+        /// which the model routes nowhere.
+        #[test]
+        fn an_override_keeps_every_field_it_does_not_mention() {
+            let pinned = config(&format!(
+                r#"
+                {OPENROUTER_ENDPOINT}
+                [models."{SONNET}"]
+                max_context_size = 32768
+            "#
+            ));
+
+            let sonnet = &pinned.model_descriptors_with(&cache())[SONNET];
+
+            assert_eq!(sonnet.provider, "openrouter");
+            assert_eq!(sonnet.wire_model, "anthropic/claude-sonnet-4.5");
+            assert_eq!(sonnet.max_output_size, Some(64_000));
+            assert_eq!(sonnet.reasoning_style, ReasoningStyle::Nested);
+            assert_eq!(
+                sonnet.display_name.as_deref(),
+                Some("Anthropic: Claude Sonnet 4.5")
+            );
+            assert_eq!(
+                sonnet.support_efforts,
+                vec![ReasoningEffort::Low, ReasoningEffort::High]
+            );
+        }
+
+        /// The escape hatch for the case this whole change is about: if the
+        /// synced style is wrong for an endpoint, saying so must stick.
+        #[test]
+        fn a_pinned_reasoning_style_overrides_the_synced_one() {
+            let pinned = config(&format!(
+                r#"
+                {OPENROUTER_ENDPOINT}
+                [models."{SONNET}"]
+                reasoning_style = "none"
+            "#
+            ));
+
+            let sonnet = &pinned.model_descriptors_with(&cache())[SONNET];
+
+            assert_eq!(sonnet.reasoning_style, ReasoningStyle::None);
+        }
+
+        /// A catalog entry with no synced counterpart is untouched by the
+        /// merge — this is every install that has never run a sync.
+        #[test]
+        fn an_unsynced_catalog_entry_behaves_as_it_always_did() {
+            let hand_written = config(
+                r#"
+                [agent]
+                active_provider = "openrouter"
+                [providers.openrouter]
+                model = ""
+                [models."openrouter/custom"]
+                provider = "openrouter"
+                model = "vendor/custom"
+                capabilities = ["thinking"]
+            "#,
+            );
+
+            let custom =
+                &hand_written.model_descriptors_with(&ModelsFile::default())["openrouter/custom"];
+
+            assert_eq!(custom.reasoning_style, ReasoningStyle::Nested);
+            assert!(custom.supports_tools);
+        }
     }
 
     /// `max_turns` was removed, not renamed. The engine tolerates unknown keys
@@ -733,6 +1119,10 @@ mod tests {
                 max_context_size: Some(1_048_576),
                 max_output_size: Some(32_768),
                 reasoning_key: Some("reasoning_details".into()),
+                // A custom provider that declares thinking gets the flat
+                // spelling: only openrouter is known to take the nested one.
+                reasoning_style: ReasoningStyle::Flat,
+                supports_tools: true,
             }
         );
     }
@@ -790,7 +1180,8 @@ mod tests {
             "#,
         )
         .unwrap();
-        let excluded = providers::credential_environment(&config.providers, &config.models);
+        let excluded =
+            providers::credential_environment(&config.providers, &config.model_descriptors());
         assert!(excluded.contains(&"DUMMY_KEY".to_string()), "{excluded:?}");
         assert!(
             excluded.contains(&"OPENROUTER_API_KEY".to_string()),
@@ -838,7 +1229,8 @@ mod tests {
             "#,
         )
         .unwrap();
-        let excluded = providers::credential_environment(&config.providers, &config.models);
+        let excluded =
+            providers::credential_environment(&config.providers, &config.model_descriptors());
         assert!(
             excluded.contains(&"OPENCODE_API_KEY".to_string()),
             "{excluded:?}"
@@ -866,7 +1258,8 @@ mod tests {
             "#,
         )
         .unwrap();
-        let excluded = providers::credential_environment(&config.providers, &config.models);
+        let excluded =
+            providers::credential_environment(&config.providers, &config.model_descriptors());
         assert!(
             excluded.contains(&"OPENCODE_API_KEY".to_string()),
             "{excluded:?}"
@@ -892,7 +1285,8 @@ mod tests {
             "#,
         )
         .unwrap();
-        let excluded = providers::credential_environment(&config.providers, &config.models);
+        let excluded =
+            providers::credential_environment(&config.providers, &config.model_descriptors());
         let occurrences = excluded
             .iter()
             .filter(|var| *var == "OPENCODE_API_KEY")
@@ -913,10 +1307,10 @@ mod tests {
             let mut models = BTreeMap::new();
             models.insert(
                 "cat/model".to_string(),
-                ModelConfig {
+                ModelDescriptor {
+                    id: "cat/model".to_string(),
                     provider: kind.as_str().to_string(),
-                    model: "m".to_string(),
-                    max_context_size: None,
+                    wire_model: "m".to_string(),
                     ..Default::default()
                 },
             );

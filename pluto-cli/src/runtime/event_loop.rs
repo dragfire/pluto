@@ -21,6 +21,7 @@ use crate::ui::contract::{
     Key, PromptDispatch, Reducer, TICK_INTERVAL, UiCommand, UiEffect, UiEvent, PlutoEvent,
 };
 use crate::ui::model::{ActivityDetail, UiLayout};
+use crate::ui::provider_setup::ProviderOption;
 use crate::ui::state::UiState;
 use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::RenderIntent;
@@ -53,6 +54,8 @@ pub(super) struct RunAppArgs<'a> {
     /// Every agent the catalog offers, in cycle order, used to build `/agent`
     /// and the picker.
     pub(super) agents: Vec<AgentChoice>,
+    /// Built-in providers the `/provider add` overlay can configure.
+    pub(super) providers: Vec<ProviderOption>,
     /// CLI-local machine state (MRU lists). Owned by the effect executor, not
     /// by `ui/`.
     pub(super) cli_state: crate::state::CliState,
@@ -93,6 +96,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         models,
         agent,
         agents,
+        providers,
         cli_state,
         workspace,
         reasoning_effort,
@@ -116,6 +120,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     state.set_workspace_root(workspace.clone());
     state.set_agent(agent);
     state.set_agent_catalog(agents);
+    state.set_provider_catalog(providers);
     state.set_model(model);
     state.set_model_catalog(&models);
     state.set_reasoning_effort(reasoning_effort);
@@ -153,6 +158,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     let mocked = mock_mode.is_some();
     let (ui_tx, mut ui_rx) = mpsc::channel::<UiMessage>(128);
     let (control_tx, control_rx) = mpsc::channel::<control::UiCommand>(16);
+    let effect_control_tx = control_tx.clone();
     let cancel_signal = runtime_session.cancel_signal();
     let loop_task = spawn_agent_loop(
         mock_mode,
@@ -194,6 +200,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
                         &catalog,
                         &mut cli_state,
                         &workspace,
+                        &effect_control_tx,
                     ).await?;
                     (needs_draw, outcome, LoopTimer::None)
                 }
@@ -208,6 +215,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
                         &catalog,
                         &mut cli_state,
                         &workspace,
+                        &effect_control_tx,
                     ).await?;
                     (needs_draw, outcome, LoopTimer::None)
                 }
@@ -508,6 +516,7 @@ async fn handle_terminal_event(
     catalog: &ThemeCatalog,
     cli_state: &mut crate::state::CliState,
     workspace: &std::path::Path,
+    control: &mpsc::Sender<control::UiCommand>,
 ) -> Result<(bool, ExecutionOutcome)> {
     match event {
         crossterm::event::Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press => {
@@ -523,6 +532,7 @@ async fn handle_terminal_event(
                 catalog,
                 cli_state,
                 workspace,
+                control,
             )
             .await
             .map(|outcome| (true, outcome))
@@ -552,6 +562,7 @@ async fn handle_ui_message(
     catalog: &ThemeCatalog,
     cli_state: &mut crate::state::CliState,
     workspace: &std::path::Path,
+    control: &mpsc::Sender<control::UiCommand>,
 ) -> Result<(bool, ExecutionOutcome)> {
     let (effects, dispatch, needs_draw) = match message {
         UiMessage::Agent(event) => (
@@ -589,6 +600,7 @@ async fn handle_ui_message(
         catalog,
         cli_state,
         workspace,
+        control,
     )
     .await
     .map(|outcome| (needs_draw, outcome))
@@ -606,6 +618,7 @@ async fn execute_effects(
     catalog: &ThemeCatalog,
     cli_state: &mut crate::state::CliState,
     workspace: &std::path::Path,
+    control: &mpsc::Sender<control::UiCommand>,
 ) -> Result<ExecutionOutcome> {
     let mut context = ExecuteContext::new(
         runner,
@@ -615,6 +628,7 @@ async fn execute_effects(
         catalog,
         cli_state,
         workspace,
+        control.clone(),
     );
     let mut outcome = ExecutionOutcome::Continue;
     for effect in effects {

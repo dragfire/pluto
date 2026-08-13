@@ -15,6 +15,43 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_config_is_recreated_before_the_tui_starts() {
+    if !require_tmux("tmux missing-config startup regression") {
+        return;
+    }
+
+    let session = TmuxSession::start(
+        IsolatedHome::empty(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace(),
+            width: 100,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto without config.toml");
+
+    let pane = session.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    assert!(
+        pane.contains("│ ›"),
+        "the TUI did not start with a recreated default config:\n{pane}"
+    );
+    let config = std::fs::read_to_string(session.home().join(".pluto/config.toml"))
+        .expect("default config was recreated");
+    assert!(
+        config.contains("active_provider = \"openrouter\""),
+        "default provider was not written:\n{config}"
+    );
+
+    session.send_ctrl_c().unwrap();
+    session.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
+    session.send_ctrl_c().unwrap();
+    assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn escape_cancels_provider_request_and_permits_another_prompt() {
     if !require_tmux("tmux Escape cancellation regression") {
         return;
@@ -717,4 +754,90 @@ fn workspace() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace root")
+}
+
+/// Switching models must not rewrite `config.toml`.
+///
+/// This is the property the session-scoped switch exists to guarantee, and it
+/// cannot be proven below the terminal boundary: the reducer can be asserted
+/// to emit no `PersistPreferences`, but only a real process proves that no
+/// other path — a shutdown flush, an unrelated preference write riding along —
+/// touched the file. The config is compared byte for byte, because the writer
+/// is not format-preserving: a "harmless" rewrite still destroys the comments
+/// and key order of a hand-authored file.
+///
+/// Both halves are asserted together on purpose. Without the `/model save`
+/// case this test would pass just as happily against a build where switching
+/// was broken outright and no write could ever happen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_switch_leaves_config_untouched_and_save_writes_it() {
+    if !require_tmux("tmux model-switch persistence regression") {
+        return;
+    }
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_delay(Duration::from_secs(60)),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let base_url = format!("{}/v1", mock_server.uri());
+    let session = TmuxSession::start(
+        IsolatedHome::openai(&base_url),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace(),
+            width: 100,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto in tmux");
+
+    let config = session.home().join(".pluto/config.toml");
+    let before = std::fs::read(&config).expect("read the isolated config");
+
+    let initial = session.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    assert!(
+        initial.contains("│ ›"),
+        "editable composer did not appear:\n{initial}"
+    );
+
+    session.send_text("/model test/other-model").unwrap();
+    session.send_enter().unwrap();
+    let switched = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Model changed to test/other-model")
+    });
+    assert!(
+        switched.contains("(this session only)"),
+        "the switch did not report its scope:\n{switched}"
+    );
+    assert_eq!(
+        std::fs::read(&config).expect("read the isolated config"),
+        before,
+        "a session-scoped model switch rewrote config.toml"
+    );
+
+    session.send_text("/model save test/test-model").unwrap();
+    session.send_enter().unwrap();
+    let saved = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Model changed to test/test-model")
+    });
+    assert!(
+        saved.contains("(saved to config)"),
+        "the saved switch did not report its scope:\n{saved}"
+    );
+    let after = String::from_utf8(std::fs::read(&config).expect("read the isolated config"))
+        .expect("config is utf-8");
+    assert!(
+        after.contains("default_model = \"test/test-model\""),
+        "`/model save` did not write the model:\n{after}"
+    );
+
+    exit_cleanly(&session);
 }

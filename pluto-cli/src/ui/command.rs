@@ -21,7 +21,11 @@ pub const EXPAND_COMMAND: &str = "pluto.ui.expand";
 pub const LAYOUT_COMMAND: &str = "pluto.ui.layout";
 pub const THEME_SELECT_COMMAND: &str = "pluto.theme.select";
 pub const MODEL_SELECT_COMMAND: &str = "pluto.model.select";
+/// Selects a model *and* writes it to `config.toml`. Distinct from
+/// [`MODEL_SELECT_COMMAND`], which is session-scoped.
+pub const MODEL_SAVE_COMMAND: &str = "pluto.model.save";
 pub const AGENT_SELECT_COMMAND: &str = "pluto.agent.select";
+pub const PROVIDER_ADD_COMMAND: &str = "pluto.provider.add";
 pub const STATUSLINE_COMMAND: &str = "pluto.ui.statusline";
 pub const YOLO_COMMAND: &str = "pluto.ui.yolo";
 pub const ACTIVITY_COMMAND: &str = "pluto.ui.activity";
@@ -696,8 +700,23 @@ pub fn builtin_registry(
         builder.register_command(command(
             MODEL_SELECT_COMMAND,
             ["model"],
-            "choose a model",
+            "choose a model for this session",
+            ArgumentSchema::Enum(EnumSchema::new(model_values.clone())?),
+        )?);
+        // Saving is a separate command rather than a flag on the first: the
+        // argument schema holds exactly one enum value, and widening it to
+        // carry trailing flags would change parsing for every command to give
+        // one of them an option. Two paths cost one registration and keep the
+        // difference visible in the palette.
+        // Built inline rather than through `command`: that closure's path
+        // parameter is fixed to a one-segment array by its first use, and this
+        // is the only two-segment built-in.
+        builder.register_command(CommandDescriptor::new(
+            CommandId::new(MODEL_SAVE_COMMAND)?,
+            CommandPath::new(["model", "save"])?,
+            "choose a model and write it to config.toml",
             ArgumentSchema::Enum(EnumSchema::new(model_values)?),
+            CommandOrigin::BuiltIn,
         )?);
     }
     if !agent_values.is_empty() {
@@ -708,6 +727,19 @@ pub fn builtin_registry(
             ArgumentSchema::Enum(EnumSchema::new(agent_values)?),
         )?);
     }
+    builder.register_group(GroupDescriptor::new(
+        GroupId::new("pluto.provider")?,
+        CommandPath::new(["provider"])?,
+        "manage providers",
+        CommandOrigin::BuiltIn,
+    )?);
+    builder.register_command(CommandDescriptor::new(
+        CommandId::new(PROVIDER_ADD_COMMAND)?,
+        CommandPath::new(["provider", "add"])?,
+        "add a provider and store its credential",
+        ArgumentSchema::None,
+        CommandOrigin::BuiltIn,
+    )?);
     builder
         .command(command(
             LAYOUT_COMMAND,
@@ -1049,7 +1081,7 @@ mod tests {
     #[test]
     fn builtins_are_catalog_backed_and_deterministic() {
         let registry = test_registry();
-        assert_eq!(registry.commands().len(), 9);
+        assert_eq!(registry.commands().len(), 10);
         assert_eq!(registry.commands()[0].path().display(), "/theme");
         let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
         let ArgumentSchema::Enum(values) = theme.schema() else {
@@ -1102,6 +1134,7 @@ mod tests {
                 max_context_size: Some(200_000),
                 max_output_size: None,
                 reasoning_key: None,
+                ..Default::default()
             },
         );
         models.insert(
@@ -1116,6 +1149,7 @@ mod tests {
                 max_context_size: Some(262_144),
                 max_output_size: None,
                 reasoning_key: None,
+                ..Default::default()
             },
         );
         let catalog = ThemeCatalog::load(

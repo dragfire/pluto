@@ -119,6 +119,13 @@ impl UiState {
         self.model.set_agent_catalog(agents);
     }
 
+    pub fn set_provider_catalog(
+        &mut self,
+        providers: Vec<crate::ui::provider_setup::ProviderOption>,
+    ) {
+        self.model.set_provider_catalog(providers);
+    }
+
     /// Record the active model id (status line + `default_model` persistence).
     /// Bootstrap-time write; `/model` dispatches go through the reducer instead.
     pub fn set_model(&mut self, id: String) {
@@ -344,6 +351,16 @@ impl UiState {
     }
 
     fn reduce_paste(&mut self, text: String) -> Effects {
+        if self.model.overlay().is_some() {
+            // Bracketed paste arrives as one event rather than a stream of
+            // `Key::Char`s. Route it through the active overlay or a pasted
+            // credential would fall through to the composer and be cemented
+            // into the transcript.
+            return text
+                .chars()
+                .flat_map(|character| self.model.handle_overlay_key(Key::Char(character)))
+                .collect();
+        }
         self.model.set_input_with_registry(
             format!("{}{text}", self.model.input_chars()),
             &self.registry,
@@ -370,6 +387,13 @@ impl UiState {
                 // the UI only reconciles its model — no `CancelAgent` effect, or
                 // the executor would double-cancel.
                 self.model.cancel();
+                Vec::new()
+            }
+            UiCommand::ProviderSetupFinished(result) => {
+                match result {
+                    Ok(summary) => self.model.finish_provider_setup(&summary),
+                    Err(reason) => self.model.fail_provider_setup(reason),
+                }
                 Vec::new()
             }
             UiCommand::Quit => vec![UiEffect::Quit],
@@ -804,6 +828,7 @@ mod tests {
                     max_context_size: None,
                     max_output_size: None,
                     reasoning_key: None,
+                    ..Default::default()
                 },
             ),
             (
@@ -818,6 +843,7 @@ mod tests {
                     max_context_size: None,
                     max_output_size: None,
                     reasoning_key: None,
+                    ..Default::default()
                 },
             ),
         ]);
@@ -828,8 +854,11 @@ mod tests {
 
         assert_eq!(state.screen().model_picker().unwrap().providers()[0], "All");
         state.reduce(UiEvent::Key(Key::Right));
+        // Enter is the session-scoped key; Alt+S is the one that saves. The
+        // pair used to be the other way round, which made every experiment
+        // rewrite the user's hand-authored `config.toml`.
         assert_eq!(
-            state.reduce(UiEvent::Key(Key::Alt('s'))),
+            state.reduce(UiEvent::Key(Key::Enter)),
             vec![UiEffect::RequestModelSwitch {
                 id: "dragfire/gpt-5.4".to_string(),
                 reasoning_effort: Some(ReasoningEffort::Xhigh),
@@ -871,6 +900,66 @@ mod tests {
         assert_eq!(
             state.screen().model_picker().map(|picker| picker.search()),
             Some("n")
+        );
+    }
+
+    #[test]
+    fn provider_setup_routes_the_key_to_a_masked_effect_only() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_provider_catalog(vec![
+            crate::ui::provider_setup::ProviderOption::new(
+                "openrouter",
+                "Hundreds of models",
+                true,
+                false,
+            ),
+        ]);
+        state.screen_mut().open_provider_setup();
+
+        assert!(state.screen().input_chars().is_empty());
+        assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
+        assert!(
+            state
+                .reduce(UiEvent::Paste("sk-or-test".to_string()))
+                .is_empty()
+        );
+        assert!(state.screen().input_chars().is_empty());
+        assert_eq!(
+            state
+                .screen()
+                .provider_setup()
+                .expect("provider setup")
+                .masked_key(),
+            "••••••••••"
+        );
+
+        let effects = state.reduce(UiEvent::Key(Key::Enter));
+        let [UiEffect::AddProvider { name, api_key }] = effects.as_slice() else {
+            panic!("expected one provider effect: {effects:?}");
+        };
+        assert_eq!(name, "openrouter");
+        assert_eq!(api_key.as_ref().expect("key").expose(), "sk-or-test");
+        assert!(format!("{effects:?}").contains("<redacted>"));
+        assert!(!format!("{effects:?}").contains("sk-or-test"));
+        assert_eq!(
+            state
+                .screen()
+                .provider_setup()
+                .expect("provider setup")
+                .step(),
+            crate::ui::provider_setup::SetupStep::Working
+        );
+
+        state.reduce(UiEvent::App(PlutoEvent::Command(
+            UiCommand::ProviderSetupFinished(Err("bad key".to_string())),
+        )));
+        assert_eq!(
+            state
+                .screen()
+                .provider_setup()
+                .expect("provider setup")
+                .step(),
+            crate::ui::provider_setup::SetupStep::EnterKey
         );
     }
 
@@ -1034,7 +1123,37 @@ mod tests {
             matches!(
                 &item.content,
                 LiveContent::SessionUpdate(message)
-                    if message == "Model changed to provider/accepted"
+                    if message == "Model changed to provider/accepted (saved to config)"
+            )
+        }));
+    }
+
+    /// The default scope. `config.toml` is hand-authored and the preference
+    /// writer does not preserve its comments, so an ordinary switch must
+    /// produce no write at all — not a write that happens to be idempotent.
+    #[test]
+    fn a_session_scoped_switch_commits_without_persisting_anything() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_model("provider/initial".to_string());
+        state.screen_mut().start_session("session-id", "stable tip");
+
+        state
+            .screen_mut()
+            .request_model_switch("provider/accepted".to_string(), None, false);
+        let effects = state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ModelSwitchAccepted {
+                id: "provider/accepted".to_string(),
+                reasoning_effort: None,
+            },
+        )));
+
+        assert!(effects.is_empty(), "{effects:?}");
+        assert_eq!(state.screen().model, "provider/accepted");
+        assert!(state.screen().cemented.iter().any(|item| {
+            matches!(
+                &item.content,
+                LiveContent::SessionUpdate(message)
+                    if message == "Model changed to provider/accepted (this session only)"
             )
         }));
     }
@@ -1124,7 +1243,7 @@ mod tests {
         state.screen_mut().set_input("/");
         assert!(state.screen().palette().is_some());
         assert!(state.reduce(UiEvent::Key(Key::Right)).is_empty());
-        assert_eq!(state.screen().input_chars(), "/theme ");
+        assert_eq!(state.screen().input_chars(), "/provider ");
         assert!(state.reduce(UiEvent::Key(Key::Left)).is_empty());
         assert_eq!(state.screen().input_chars(), "/");
         assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
@@ -1142,11 +1261,12 @@ mod tests {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("/");
         assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
-        assert_eq!(state.screen().input_chars(), "/theme ");
-        state.screen_mut().set_input("/theme ");
-        let effects = state.reduce(UiEvent::Key(Key::Enter));
+        assert_eq!(state.screen().input_chars(), "/provider ");
+        let mut leaf_state = UiState::new(test_registry());
+        leaf_state.screen_mut().set_input("/theme ");
+        let effects = leaf_state.reduce(UiEvent::Key(Key::Enter));
         assert_eq!(effects.len(), 2);
-        assert_eq!(state.screen().input_chars(), "");
+        assert_eq!(leaf_state.screen().input_chars(), "");
     }
 
     #[test]
@@ -1179,9 +1299,16 @@ mod tests {
     #[test]
     fn selecting_statusline_from_the_root_palette_leaves_the_editor_open() {
         let mut state = UiState::new(test_registry());
-        // Three downs, not two: `/agent` now sits between `/theme` and
+        // Four downs: the provider submenu and the other root entries precede
         // `/statusline` in registry order.
-        for key in [Key::Char('/'), Key::Down, Key::Down, Key::Down, Key::Enter] {
+        for key in [
+            Key::Char('/'),
+            Key::Down,
+            Key::Down,
+            Key::Down,
+            Key::Down,
+            Key::Enter,
+        ] {
             state.reduce(UiEvent::Key(key));
         }
         assert!(state.screen().statusline_editor());

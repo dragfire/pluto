@@ -5,7 +5,8 @@ use std::fmt;
 use super::{
     ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, CLEAR_COMMAND, CommandId, CommandInvocation,
     CommandOrigin, CommandRegistry, CompletionItem, EXPAND_COMMAND, LAYOUT_COMMAND,
-    MODEL_SELECT_COMMAND, ParsedArgument, QUIT_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
+    MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, QUIT_COMMAND,
+    THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
 use crate::ui::contract::UiEffect;
 use crate::ui::model::{ActivityDetail, Screen, UiLayout};
@@ -81,8 +82,9 @@ enum BuiltInCommand {
     Theme,
     Expand,
     Quit,
-    Model,
+    Model { persist: bool },
     Agent,
+    ProviderAdd,
     Clear,
     Yolo,
     Activity,
@@ -93,8 +95,9 @@ enum DispatchPlan {
     Theme(String),
     Expand(Option<usize>),
     Quit,
-    Model(String),
+    Model { id: String, persist: bool },
     Agent(String),
+    ProviderAdd,
     Clear,
     Yolo,
     Activity(ActivityDetail),
@@ -126,8 +129,10 @@ pub(crate) fn dispatch(
         THEME_SELECT_COMMAND => BuiltInCommand::Theme,
         EXPAND_COMMAND => BuiltInCommand::Expand,
         QUIT_COMMAND => BuiltInCommand::Quit,
-        MODEL_SELECT_COMMAND => BuiltInCommand::Model,
+        MODEL_SELECT_COMMAND => BuiltInCommand::Model { persist: false },
+        MODEL_SAVE_COMMAND => BuiltInCommand::Model { persist: true },
         AGENT_SELECT_COMMAND => BuiltInCommand::Agent,
+        PROVIDER_ADD_COMMAND => BuiltInCommand::ProviderAdd,
         CLEAR_COMMAND => BuiltInCommand::Clear,
         YOLO_COMMAND => BuiltInCommand::Yolo,
         ACTIVITY_COMMAND => BuiltInCommand::Activity,
@@ -174,13 +179,16 @@ pub(crate) fn dispatch(
             }
             DispatchPlan::Quit
         }
-        BuiltInCommand::Model => {
+        BuiltInCommand::Model { persist } => {
             let [ParsedArgument::Enum(id)] = invocation.arguments() else {
                 return Err(DispatchError::InvalidInvocation(
                     "model requires one value".into(),
                 ));
             };
-            DispatchPlan::Model(id.to_string())
+            DispatchPlan::Model {
+                id: id.to_string(),
+                persist,
+            }
         }
         BuiltInCommand::Agent => {
             let [ParsedArgument::Enum(name)] = invocation.arguments() else {
@@ -189,6 +197,14 @@ pub(crate) fn dispatch(
                 ));
             };
             DispatchPlan::Agent(name.to_string())
+        }
+        BuiltInCommand::ProviderAdd => {
+            if !invocation.arguments().is_empty() {
+                return Err(DispatchError::InvalidInvocation(
+                    "provider add accepts no arguments".into(),
+                ));
+            }
+            DispatchPlan::ProviderAdd
         }
         BuiltInCommand::Clear => {
             if !invocation.arguments().is_empty() {
@@ -244,13 +260,17 @@ pub(crate) fn dispatch(
             screen.clear_input_and_dismiss();
             vec![UiEffect::Quit]
         }
-        DispatchPlan::Model(id) => {
+        DispatchPlan::Model { id, persist } => {
             screen.clear_input_and_dismiss();
             // The engine must accept the switch before the screen or persisted
             // preferences can move. Its acknowledgement returns through the
             // agent event channel and is reduced as the commit event.
+            //
+            // Session-scoped unless `--save` was given: a switch is an
+            // experiment by default, and `config.toml` stays the user's to
+            // edit. See the picker's key handling in `ui::overlay`.
             screen
-                .request_model_switch(id, None, true)
+                .request_model_switch(id, None, persist)
                 .into_iter()
                 .collect()
         }
@@ -262,6 +282,10 @@ pub(crate) fn dispatch(
                 .request_agent_switch(name, true)
                 .into_iter()
                 .collect()
+        }
+        DispatchPlan::ProviderAdd => {
+            screen.open_provider_setup();
+            Vec::new()
         }
         DispatchPlan::Clear => {
             screen.clear_input_and_dismiss();
@@ -294,12 +318,13 @@ mod tests {
     use super::{DispatchError, dispatch};
     use crate::ui::command::{
         AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, CommandDescriptor, CommandId,
-        CommandInvocation, CommandOrigin, CommandPath, CommandRegistryBuilder,
-        MODEL_SELECT_COMMAND, ParsedArgument, PluginId, YOLO_COMMAND, builtin_registry,
-        test_registry,
+        CommandInvocation, CommandOrigin, CommandPath, CommandRegistryBuilder, MODEL_SAVE_COMMAND,
+        MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, PluginId, YOLO_COMMAND,
+        builtin_registry, test_registry,
     };
     use crate::ui::contract::UiEffect;
     use crate::ui::model::{CementedItem, LiveContent, Screen};
+    use crate::ui::provider_setup::ProviderOption;
     use pluto_tui::theme::ThemeCatalog;
 
     /// `/agent <name>` must behave exactly like `/model`: ask the engine, and
@@ -345,6 +370,30 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_provider_add_opens_the_credential_setup_without_an_effect() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.set_provider_catalog(vec![ProviderOption::new(
+            "openrouter",
+            "Hundreds of models",
+            true,
+            false,
+        )]);
+        screen.input = "/provider add".to_string();
+
+        let effects = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(CommandId::new(PROVIDER_ADD_COMMAND).unwrap(), Vec::new()),
+        )
+        .expect("provider dispatch");
+
+        assert!(effects.is_empty());
+        assert!(screen.provider_setup().is_some());
+        assert!(screen.input_chars().is_empty());
+    }
+
+    #[test]
     fn dispatch_model_requests_switch_without_mutating_screen() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -363,6 +412,7 @@ mod tests {
                 max_context_size: Some(200_000),
                 max_output_size: None,
                 reasoning_key: None,
+                ..Default::default()
             },
         );
         let registry = Arc::new(builtin_registry(&catalog, &models, &[]).unwrap());
@@ -383,7 +433,7 @@ mod tests {
             vec![UiEffect::RequestModelSwitch {
                 id: "opencode/deepseek-v4-flash-free".into(),
                 reasoning_effort: None,
-                persist: true,
+                persist: false,
             }]
         );
         assert!(
@@ -391,6 +441,32 @@ mod tests {
             "the request is not an optimistic commit"
         );
         assert!(screen.input_chars().is_empty());
+
+        // `/model save` is the same switch with the opposite scope. Asserted
+        // beside its sibling so the pair cannot silently converge.
+        //
+        // A fresh screen: only one switch may be in flight at a time, so
+        // reusing the one above would return no effects and assert nothing.
+        let mut screen = Screen::new();
+        let saved = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(
+                CommandId::new(MODEL_SAVE_COMMAND).unwrap(),
+                vec![ParsedArgument::Enum(Arc::from(
+                    "opencode/deepseek-v4-flash-free",
+                ))],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            saved,
+            vec![UiEffect::RequestModelSwitch {
+                id: "opencode/deepseek-v4-flash-free".into(),
+                reasoning_effort: None,
+                persist: true,
+            }]
+        );
     }
 
     #[test]

@@ -11,7 +11,8 @@ use futures::Stream;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::{ModelConfig, OpenRouterConfig, ProvidersConfig, ReasoningEffort};
+use crate::config::{ModelDescriptor, OpenRouterConfig, ProvidersConfig, ReasoningEffort};
+use crate::credentials::Credentials;
 use crate::history::Message;
 use crate::registry::{Named, Registry};
 use std::collections::BTreeMap;
@@ -41,6 +42,22 @@ pub enum ProviderError {
         provider: String,
         status: u16,
         body: String,
+    },
+    /// A rejection whose body has been read for the part a person can act on.
+    ///
+    /// Separate from [`Self::Http`] because this string reaches the transcript
+    /// verbatim (`AgentEvent::Error`). A raw provider JSON body wrapped onto
+    /// four terminal lines tells the user that something failed and nothing
+    /// about what to do, which is how "switching models shows a 400" became a
+    /// dead end rather than a fixable mistake.
+    #[error("{provider} rejected the request (HTTP {status}): {message}{hint}")]
+    Rejected {
+        provider: String,
+        status: u16,
+        message: String,
+        /// Pre-formatted with its own leading separator, or empty. Renders
+        /// inline in the message above, so it must carry its own punctuation.
+        hint: String,
     },
     #[error("provider {provider:?} rate limited the request{retry_after}")]
     RateLimited {
@@ -148,18 +165,6 @@ pub trait LlmProvider: Named + Send + Sync {
         tools: &[serde_json::Value],
         options: LlmRequestOptions,
     ) -> Result<TokenStream>;
-
-    /// Tokens this endpoint accepts for the model it is configured with, when
-    /// the provider will say.
-    ///
-    /// `None` means "did not say" — not "unlimited" — so a caller keeps its
-    /// configured value rather than inventing one. Two numbers are easily
-    /// confused here and the useful one is this: what the endpoint will accept
-    /// today, which for a routed or locally-loaded model is often well below
-    /// what the model was trained for.
-    async fn context_length(&self) -> Option<u32> {
-        None
-    }
 }
 
 pub type LlmProviderRegistry = Registry<dyn LlmProvider>;
@@ -267,20 +272,17 @@ impl ProviderKind {
         }
     }
 
-    /// Resolve this kind's credential from the environment, applying its
-    /// anonymous fallback when one exists.
-    fn resolve_key(self) -> Result<String> {
-        match (
-            std::env::var(self.credential_env()),
+    /// Resolve this kind's credential, applying its anonymous fallback when
+    /// one exists.
+    ///
+    /// See [`resolve_credential`] for the order and why it is that order.
+    fn resolve_key(self, credentials: &Credentials) -> Result<String> {
+        resolve_credential(
+            self.as_str(),
+            self.credential_env(),
+            credentials,
             self.anonymous_fallback(),
-        ) {
-            (Ok(key), _) => Ok(key),
-            (Err(_), Some(fallback)) => Ok(fallback.to_string()),
-            (Err(_), None) => Err(ProviderError::Authentication {
-                provider: self.as_str().to_string(),
-                credential: self.credential_env().to_string(),
-            }),
-        }
+        )
     }
 
     /// Build the provider instance for this kind, given the endpoint override
@@ -296,42 +298,49 @@ impl ProviderKind {
         client: &reqwest::Client,
         base_url: Option<&str>,
         model: String,
+        credentials: &Credentials,
     ) -> Result<Arc<dyn LlmProvider>> {
-        self.build_with_key(client, base_url, model, None)
+        self.build_with_key(client, base_url, model, None, credentials)
     }
 
+    /// Build for a bare `[providers.x]` model — one with no catalog entry, and
+    /// therefore no known capabilities. It gets tools (an agent needs them)
+    /// and no reasoning parameter, which is the only choice that cannot be
+    /// rejected. `pluto models sync` is what upgrades it to something better.
     pub(crate) fn build_with_key(
         self,
         client: &reqwest::Client,
         base_url: Option<&str>,
         model: String,
         configured_key: Option<&str>,
+        credentials: &Credentials,
     ) -> Result<Arc<dyn LlmProvider>> {
-        self.build_with_key_and_reasoning(client, base_url, model, configured_key, None, false)
+        let descriptor = ModelDescriptor {
+            wire_model: model,
+            ..ModelDescriptor::default()
+        };
+        self.build_for_model(client, base_url, configured_key, &descriptor, credentials)
     }
 
-    pub(crate) fn build_with_key_and_reasoning(
+    pub(crate) fn build_for_model(
         self,
         client: &reqwest::Client,
         base_url: Option<&str>,
-        model: String,
         configured_key: Option<&str>,
-        reasoning_key: Option<String>,
-        reasoning_supported: bool,
+        descriptor: &ModelDescriptor,
+        credentials: &Credentials,
     ) -> Result<Arc<dyn LlmProvider>> {
         let key = configured_key
             .map(ToOwned::to_owned)
             .map(Ok)
-            .unwrap_or_else(|| self.resolve_key())?;
+            .unwrap_or_else(|| self.resolve_key(credentials))?;
         let base_url = base_url.unwrap_or_else(|| self.default_base_url());
-        Ok(Arc::new(openai_compatible_with_reasoning_key(
+        Ok(Arc::new(openai_compatible_for_model(
             client.clone(),
             base_url,
-            model,
             key,
             self.as_str(),
-            reasoning_key,
-            reasoning_supported,
+            descriptor,
         )))
     }
 }
@@ -361,7 +370,7 @@ impl TryFrom<&str> for ProviderKind {
 /// unexcluded while still being read.
 fn provider_kind_is_configured(
     config: &ProvidersConfig,
-    models: &BTreeMap<String, ModelConfig>,
+    models: &BTreeMap<String, ModelDescriptor>,
     kind: ProviderKind,
 ) -> bool {
     endpoint_config(config, kind).is_some()
@@ -383,7 +392,7 @@ fn provider_kind_is_configured(
 /// appears in `PROVIDER_KINDS` exactly once.
 pub fn credential_environment(
     config: &ProvidersConfig,
-    models: &BTreeMap<String, ModelConfig>,
+    models: &BTreeMap<String, ModelDescriptor>,
 ) -> Vec<String> {
     let mut names = PROVIDER_KINDS
         .into_iter()
@@ -438,35 +447,30 @@ pub fn openai_compatible(
     )
 }
 
-pub fn openai_compatible_with_reasoning_key(
+/// Build a provider bound to one catalog entry, carrying that entry's
+/// capabilities.
+///
+/// The capabilities travel with the provider instance rather than being
+/// re-derived at request time. One instance serves exactly one model (see
+/// [`register_catalog`]), so "what this model accepts" is a property of the
+/// instance, and there is no request-time branch left to get wrong.
+pub fn openai_compatible_for_model(
     client: reqwest::Client,
     base_url: &str,
-    model: String,
     api_key: String,
     name: &'static str,
-    reasoning_key: Option<String>,
-    reasoning_supported: bool,
+    descriptor: &ModelDescriptor,
 ) -> openai::OpenAiCompatibleProvider {
     openai::OpenAiCompatibleProvider::new(
         client,
         chat_completions_url(base_url),
-        model,
+        descriptor.wire_model.clone(),
         api_key,
         name,
     )
-    .with_reasoning_key(reasoning_key)
-    .with_reasoning_support(reasoning_supported)
-}
-
-fn model_supports_reasoning(model: &ModelConfig) -> bool {
-    !model.support_efforts.is_empty()
-        || model.capabilities.iter().any(|capability| {
-            matches!(
-                capability,
-                crate::config::ModelCapability::Thinking
-                    | crate::config::ModelCapability::AlwaysThinking
-            )
-        })
+    .with_reasoning_key(descriptor.reasoning_key.clone())
+    .with_reasoning_style(descriptor.reasoning_style)
+    .with_tool_support(descriptor.supports_tools)
 }
 
 /// The `[providers.<kind>]` section matching a [`ProviderKind`], if the
@@ -479,15 +483,47 @@ fn endpoint_config(config: &ProvidersConfig, kind: ProviderKind) -> Option<&Open
     }
 }
 
-fn provider_key(name: &str, config: &OpenRouterConfig) -> Result<String> {
+fn provider_key(
+    name: &str,
+    config: &OpenRouterConfig,
+    credentials: &Credentials,
+) -> Result<String> {
     if let Some(key) = &config.api_key {
         return Ok(key.clone());
     }
-    let env_name = provider_key_env(name, config);
-    std::env::var(&env_name).map_err(|_| ProviderError::Authentication {
-        provider: name.to_string(),
-        credential: env_name,
-    })
+    resolve_credential(name, &provider_key_env(name, config), credentials, None)
+}
+
+/// Where a provider's API key comes from, in order:
+///
+/// 1. the environment variable — a shell export is how a person overrides a
+///    stored key for one run, or points at a second account, and an override
+///    that loses to a file on disk is not an override;
+/// 2. `~/.pluto/credentials.toml` — what `/provider add` wrote;
+/// 3. the provider's anonymous fallback, where it has one (only `lmstudio`:
+///    a local server authenticates with anything).
+///
+/// A `[providers.x] api_key` in the config outranks all three, and is handled
+/// by the callers that have the config — it is the most explicit statement
+/// available, even though it is the one place a key should not be.
+fn resolve_credential(
+    provider: &str,
+    env_name: &str,
+    credentials: &Credentials,
+    anonymous_fallback: Option<&str>,
+) -> Result<String> {
+    if let Ok(key) = std::env::var(env_name) {
+        return Ok(key);
+    }
+    if let Some(key) = credentials.get(provider) {
+        return Ok(key.to_string());
+    }
+    anonymous_fallback
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| ProviderError::Authentication {
+            provider: provider.to_string(),
+            credential: env_name.to_string(),
+        })
 }
 
 fn provider_key_env(name: &str, config: &OpenRouterConfig) -> String {
@@ -501,7 +537,8 @@ fn register_additional_catalog(
     registry: &mut LlmProviderRegistry,
     client: &reqwest::Client,
     config: &ProvidersConfig,
-    models: &BTreeMap<String, ModelConfig>,
+    models: &BTreeMap<String, ModelDescriptor>,
+    credentials: &Credentials,
 ) -> Result<()> {
     for (provider_name, provider_config) in &config.additional {
         if provider_config.provider_type != "openai" {
@@ -513,49 +550,43 @@ fn register_additional_catalog(
                 ),
             });
         }
-        let key = provider_key(provider_name, provider_config)?;
+        let key = provider_key(provider_name, provider_config, credentials)?;
+        let base_url =
+            provider_config
+                .base_url
+                .as_deref()
+                .ok_or_else(|| ProviderError::Configuration {
+                    provider: provider_name.clone(),
+                    message: "missing base_url".to_string(),
+                })?;
         let entries = models
             .iter()
             .filter(|(_, entry)| entry.provider == *provider_name)
-            .map(|(id, entry)| (id.clone(), entry.model.clone()))
             .collect::<Vec<_>>();
         if entries.is_empty() && !provider_config.model.is_empty() {
-            let provider = openai_compatible_with_reasoning_key(
+            let descriptor = ModelDescriptor {
+                wire_model: provider_config.model.clone(),
+                ..ModelDescriptor::default()
+            };
+            let provider = openai_compatible_for_model(
                 client.clone(),
-                provider_config.base_url.as_deref().ok_or_else(|| {
-                    ProviderError::Configuration {
-                        provider: provider_name.clone(),
-                        message: "missing base_url".to_string(),
-                    }
-                })?,
-                provider_config.model.clone(),
+                base_url,
                 key.clone(),
                 "openai-compatible",
-                None,
-                false,
+                &descriptor,
             );
             registry.register(provider_name.clone(), Arc::new(provider));
             continue;
         }
-        for (id, model) in entries {
-            let reasoning_key = models
-                .get(&id)
-                .and_then(|entry| entry.reasoning_key.clone());
-            let provider = openai_compatible_with_reasoning_key(
+        for (id, descriptor) in entries {
+            let provider = openai_compatible_for_model(
                 client.clone(),
-                provider_config.base_url.as_deref().ok_or_else(|| {
-                    ProviderError::Configuration {
-                        provider: provider_name.clone(),
-                        message: "missing base_url".to_string(),
-                    }
-                })?,
-                model,
+                base_url,
                 key.clone(),
                 "openai-compatible",
-                reasoning_key,
-                models.get(&id).is_some_and(model_supports_reasoning),
+                descriptor,
             );
-            registry.register(id, Arc::new(provider));
+            registry.register(id.clone(), Arc::new(provider));
         }
     }
     Ok(())
@@ -577,7 +608,8 @@ fn register_catalog(
     registry: &mut LlmProviderRegistry,
     client: &reqwest::Client,
     config: &ProvidersConfig,
-    models: &BTreeMap<String, ModelConfig>,
+    models: &BTreeMap<String, ModelDescriptor>,
+    credentials: &Credentials,
 ) -> Result<()> {
     for (id, entry) in models {
         if entry.provider == "google" {
@@ -600,14 +632,8 @@ fn register_catalog(
         let endpoint = endpoint_config(config, kind);
         let base_url = endpoint.and_then(|cfg| cfg.base_url.as_deref());
         let configured_key = endpoint.and_then(|cfg| cfg.api_key.as_deref());
-        let provider = kind.build_with_key_and_reasoning(
-            client,
-            base_url,
-            entry.model.clone(),
-            configured_key,
-            entry.reasoning_key.clone(),
-            model_supports_reasoning(entry),
-        )?;
+        let provider =
+            kind.build_for_model(client, base_url, configured_key, entry, credentials)?;
         registry.register(id.clone(), provider);
     }
     Ok(())
@@ -615,7 +641,8 @@ fn register_catalog(
 
 pub async fn build_registry(
     config: &ProvidersConfig,
-    models: &BTreeMap<String, ModelConfig>,
+    models: &BTreeMap<String, ModelDescriptor>,
+    credentials: &Credentials,
 ) -> Result<LlmProviderRegistry> {
     let mut registry: LlmProviderRegistry = Registry::new();
     let client = reqwest::Client::new();
@@ -626,6 +653,7 @@ pub async fn build_registry(
             oc_cfg.base_url.as_deref(),
             oc_cfg.model.clone(),
             oc_cfg.api_key.as_deref(),
+            credentials,
         );
         if !oc_cfg.model.is_empty() {
             registry.add(provider?);
@@ -638,6 +666,7 @@ pub async fn build_registry(
             or_cfg.base_url.as_deref(),
             or_cfg.model.clone(),
             or_cfg.api_key.as_deref(),
+            credentials,
         );
         if !or_cfg.model.is_empty() {
             registry.add(provider?);
@@ -667,6 +696,7 @@ pub async fn build_registry(
             &client,
             lm_cfg.base_url.as_deref(),
             lm_cfg.model.clone(),
+            credentials,
         )?;
         if !lm_cfg.model.is_empty() {
             registry.add(provider);
@@ -675,10 +705,100 @@ pub async fn build_registry(
 
     // Registered last so a catalog id always wins over a bare provider name
     // that happens to collide with it.
-    register_catalog(&mut registry, &client, config, models)?;
-    register_additional_catalog(&mut registry, &client, config, models)?;
+    register_catalog(&mut registry, &client, config, models, credentials)?;
+    register_additional_catalog(&mut registry, &client, config, models, credentials)?;
 
     Ok(registry)
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    /// A unique variable name per assertion. These tests read the process
+    /// environment, which the whole test binary shares, so a fixed name would
+    /// make them depend on each other's ordering.
+    fn env_name(suffix: &str) -> String {
+        format!("PLUTO_CREDENTIAL_TEST_{suffix}")
+    }
+
+    fn stored(provider: &str, key: &str) -> Credentials {
+        let mut credentials = Credentials::default();
+        credentials.set(provider, key);
+        credentials
+    }
+
+    /// A shell export is how a person points one run at a second account. An
+    /// override that loses to a file on disk is not an override.
+    #[test]
+    fn the_environment_outranks_a_stored_key() {
+        let name = env_name("ENV_WINS");
+        // SAFETY: single-threaded within this test, and the variable name is
+        // unique to it, so no concurrently running test reads it.
+        unsafe { std::env::set_var(&name, "from-env") };
+
+        let resolved = resolve_credential(
+            "openrouter",
+            &name,
+            &stored("openrouter", "from-file"),
+            None,
+        );
+
+        unsafe { std::env::remove_var(&name) };
+        assert_eq!(resolved.unwrap(), "from-env");
+    }
+
+    #[test]
+    fn a_stored_key_is_used_when_the_environment_is_unset() {
+        let resolved = resolve_credential(
+            "openrouter",
+            &env_name("UNSET"),
+            &stored("openrouter", "from-file"),
+            None,
+        );
+
+        assert_eq!(resolved.unwrap(), "from-file");
+    }
+
+    /// A stored key for a *different* provider must not satisfy this one.
+    #[test]
+    fn a_stored_key_is_matched_by_provider() {
+        let resolved = resolve_credential(
+            "openrouter",
+            &env_name("WRONG_PROVIDER"),
+            &stored("opencode", "from-file"),
+            None,
+        );
+
+        assert!(matches!(
+            resolved,
+            Err(ProviderError::Authentication { .. })
+        ));
+    }
+
+    #[test]
+    fn the_anonymous_fallback_applies_last() {
+        let resolved = resolve_credential(
+            "lmstudio",
+            &env_name("ANONYMOUS"),
+            &Credentials::default(),
+            Some("lm-studio"),
+        );
+
+        assert_eq!(resolved.unwrap(), "lm-studio");
+    }
+
+    /// The error names the variable to export, which is the only actionable
+    /// thing about a missing credential.
+    #[test]
+    fn a_missing_credential_names_the_variable() {
+        let name = env_name("MISSING");
+
+        let error = resolve_credential("openrouter", &name, &Credentials::default(), None)
+            .expect_err("no credential is available");
+
+        assert!(error.to_string().contains(&name), "{error}");
+    }
 }
 
 #[cfg(test)]
@@ -686,16 +806,16 @@ mod catalog_tests {
     use super::*;
     use crate::config::GoogleConfig;
 
-    fn catalog(entries: &[(&str, &str, &str)]) -> BTreeMap<String, ModelConfig> {
+    fn catalog(entries: &[(&str, &str, &str)]) -> BTreeMap<String, ModelDescriptor> {
         entries
             .iter()
             .map(|(id, provider, model)| {
                 (
                     (*id).to_string(),
-                    ModelConfig {
+                    ModelDescriptor {
+                        id: (*id).to_string(),
                         provider: (*provider).to_string(),
-                        model: (*model).to_string(),
-                        max_context_size: None,
+                        wire_model: (*model).to_string(),
                         ..Default::default()
                     },
                 )
@@ -726,7 +846,14 @@ mod catalog_tests {
         ]);
 
         let mut registry: LlmProviderRegistry = Registry::new();
-        register_catalog(&mut registry, &reqwest::Client::new(), &config, &models).unwrap();
+        register_catalog(
+            &mut registry,
+            &reqwest::Client::new(),
+            &config,
+            &models,
+            &Credentials::default(),
+        )
+        .unwrap();
 
         assert!(registry.get("local/small").is_some());
         assert!(registry.get("local/large").is_some());
@@ -753,6 +880,7 @@ mod catalog_tests {
             &reqwest::Client::new(),
             &ProvidersConfig::default(),
             &models,
+            &Credentials::default(),
         )
         .unwrap_err()
         .to_string();
@@ -773,6 +901,7 @@ mod catalog_tests {
             &reqwest::Client::new(),
             &ProvidersConfig::default(),
             &models,
+            &Credentials::default(),
         )
         .unwrap_err()
         .to_string();
@@ -839,7 +968,7 @@ mod catalog_tests {
             ..Default::default()
         };
 
-        let registry = build_registry(&config, &BTreeMap::new())
+        let registry = build_registry(&config, &BTreeMap::new(), &Credentials::default())
             .await
             .expect("a stray [providers.google] must not stop the registry building");
         assert!(
@@ -860,6 +989,7 @@ mod catalog_tests {
             &reqwest::Client::new(),
             &ProvidersConfig::default(),
             &models,
+            &Credentials::default(),
         )
         .unwrap_err()
         .to_string();
@@ -1003,6 +1133,7 @@ mod usable_registry_tests {
                 &client,
                 Some(server.uri().as_str()),
                 "shared-model".to_string(),
+                &Credentials::default(),
             )
             .unwrap();
 
@@ -1011,15 +1142,22 @@ mod usable_registry_tests {
         let mut models = BTreeMap::new();
         models.insert(
             "catalog/entry".to_string(),
-            ModelConfig {
+            ModelDescriptor {
+                id: "catalog/entry".to_string(),
                 provider: "lmstudio".to_string(),
-                model: "shared-model".to_string(),
-                max_context_size: None,
+                wire_model: "shared-model".to_string(),
                 ..Default::default()
             },
         );
         let mut registry: LlmProviderRegistry = Registry::new();
-        register_catalog(&mut registry, &client, &config, &models).unwrap();
+        register_catalog(
+            &mut registry,
+            &client,
+            &config,
+            &models,
+            &Credentials::default(),
+        )
+        .unwrap();
         let catalog_provider = registry.get("catalog/entry").unwrap();
 
         let history = vec![Message {
@@ -1056,14 +1194,17 @@ mod usable_registry_tests {
         );
         let models = BTreeMap::from([(
             "dragfire/gpt-5.4".to_string(),
-            ModelConfig {
+            ModelDescriptor {
+                id: "dragfire/gpt-5.4".to_string(),
                 provider: "dragfire".to_string(),
-                model: "gpt-5.4".to_string(),
+                wire_model: "gpt-5.4".to_string(),
                 ..Default::default()
             },
         )]);
 
-        let registry = build_registry(&config, &models).await.unwrap();
+        let registry = build_registry(&config, &models, &Credentials::default())
+            .await
+            .unwrap();
         assert!(registry.get("dragfire/gpt-5.4").is_some());
     }
 
@@ -1080,7 +1221,9 @@ mod usable_registry_tests {
             },
         );
 
-        let registry = build_registry(&config, &BTreeMap::new()).await.unwrap();
+        let registry = build_registry(&config, &BTreeMap::new(), &Credentials::default())
+            .await
+            .unwrap();
         assert!(registry.get("dragfire").is_some());
         assert!(registry.get("openai-compatible").is_none());
     }

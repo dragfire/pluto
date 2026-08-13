@@ -1,0 +1,294 @@
+//! Provider credentials, kept out of the file people share.
+//!
+//! `config.toml` supports an inline `api_key`, and that is how a live key ends
+//! up in the file that gets copied between machines, pasted into an issue, or
+//! committed. This module gives a key somewhere else to live: a separate
+//! machine-owned file with owner-only permissions, which nothing prints and
+//! no other feature writes to.
+//!
+//! It is not a secret store. A local process running as the user can read it,
+//! exactly as it can read `~/.aws/credentials` or a shell profile. What it
+//! buys is that a key is never in the file a person hand-edits and shares.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// A secret that does not print itself.
+///
+/// Exists because an API key has to travel through types that derive `Debug` —
+/// `UiEffect` is logged, compared in tests, and rendered into panic messages —
+/// and a `String` there puts the key in all three. The inner value comes out
+/// only through [`Self::expose`], which is greppable: every place a key is
+/// actually read is one search away.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    /// Read the secret. Named to be conspicuous at the call site.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<T: Into<String>> From<T> for SecretString {
+    fn from(value: T) -> Self {
+        Self(value.into())
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The length is deliberately not shown either: it narrows the search
+        // space for anyone who finds the log, and it is not information the
+        // reader of a debug line needs.
+        formatter.write_str("SecretString(<redacted>)")
+    }
+}
+
+/// `~/.pluto/credentials.toml`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Credentials {
+    /// Provider name -> API key.
+    providers: BTreeMap<String, String>,
+}
+
+impl Credentials {
+    pub fn get(&self, provider: &str) -> Option<&str> {
+        self.providers.get(provider).map(String::as_str)
+    }
+
+    pub fn set(&mut self, provider: impl Into<String>, key: impl Into<String>) {
+        self.providers.insert(provider.into(), key.into());
+    }
+
+    pub fn remove(&mut self, provider: &str) -> bool {
+        self.providers.remove(provider).is_some()
+    }
+
+    /// The providers that have a stored key. Names only — this type never
+    /// hands out every secret it holds at once, so no caller can casually log
+    /// or render the collection.
+    pub fn providers(&self) -> impl Iterator<Item = &str> {
+        self.providers.keys().map(String::as_str)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+}
+
+/// Deliberately hand-written to print nothing. The derived form would put
+/// every stored key into any `{:?}` that touches a config, a runtime, or an
+/// error — including the ones that reach a log file on disk.
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Credentials")
+            .field("providers", &self.providers.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Read stored credentials, degrading to none rather than failing.
+///
+/// A missing file is the normal state. An unreadable one warns and continues:
+/// the env var and the config's own `api_key` are still live, so a damaged
+/// credentials file must not be the thing that stops a session starting.
+pub fn load(path: impl AsRef<Path>) -> Credentials {
+    let path = path.as_ref();
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Credentials::default();
+        }
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not read stored credentials; falling back to the environment"
+            );
+            return Credentials::default();
+        }
+    };
+    match toml::from_str(&content) {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            // The error is logged without the body: a parse failure names a
+            // span, and echoing the line would put the key in the log.
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "stored credentials are unreadable; falling back to the environment"
+            );
+            Credentials::default()
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialWriteError {
+    #[error("unable to serialize credentials")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("unable to write credentials {path}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Write credentials with owner-only permissions.
+///
+/// The mode is set on the temporary file *before* the secret is written to it,
+/// not on the destination afterwards: creating world-readable and chmod-ing
+/// after leaves a window in which the key is readable, and on the destination
+/// path that window is after the rename, when the file is already live.
+pub fn store(
+    path: impl AsRef<Path>,
+    credentials: &Credentials,
+) -> Result<(), CredentialWriteError> {
+    let path = path.as_ref();
+    let body = toml::to_string_pretty(credentials)?;
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let write_error = |source| CredentialWriteError::Write {
+        path: path.to_path_buf(),
+        source,
+    };
+
+    std::fs::create_dir_all(directory).map_err(write_error)?;
+    let temporary = tempfile::NamedTempFile::new_in(directory).map_err(write_error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o600))
+            .map_err(write_error)?;
+    }
+    std::fs::write(temporary.path(), body).map_err(write_error)?;
+    temporary
+        .persist(path)
+        .map_err(|error| write_error(error.error))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_and_reads_back_by_provider() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("credentials.toml");
+        let mut credentials = Credentials::default();
+        credentials.set("openrouter", "sk-or-v1-secret");
+
+        store(&path, &credentials).expect("store");
+        let loaded = load(&path);
+
+        assert_eq!(loaded.get("openrouter"), Some("sk-or-v1-secret"));
+        assert_eq!(loaded.get("opencode"), None);
+    }
+
+    #[test]
+    fn a_missing_file_reads_as_no_credentials() {
+        let directory = tempfile::tempdir().expect("temp dir");
+
+        let loaded = load(directory.path().join("absent.toml"));
+
+        assert!(loaded.is_empty());
+    }
+
+    #[test]
+    fn a_corrupt_file_does_not_stop_a_session_starting() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("credentials.toml");
+        std::fs::write(&path, "not [[ toml").expect("write");
+
+        assert!(load(&path).is_empty());
+    }
+
+    /// The whole point of the separate file. A key written world-readable is
+    /// no better protected than one sitting in `config.toml`.
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("credentials.toml");
+        let mut credentials = Credentials::default();
+        credentials.set("openrouter", "sk-or-v1-secret");
+
+        store(&path, &credentials).expect("store");
+
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "mode was {:o}", mode & 0o777);
+    }
+
+    /// A `{:?}` on a config, a runtime, or an error must not put the key in a
+    /// log file. Debug prints the provider names and nothing else.
+    /// The key travels through `UiEffect`, which derives `Debug` and is
+    /// logged. A `String` there would put the credential in the log file.
+    #[test]
+    fn a_secret_does_not_print_itself() {
+        let secret = SecretString::from("sk-or-v1-secret");
+
+        let rendered = format!("{secret:?}");
+
+        assert!(!rendered.contains("sk-or-v1-secret"), "{rendered}");
+        assert_eq!(secret.expose(), "sk-or-v1-secret");
+    }
+
+    /// Nested inside a container that derives `Debug` — the shape that
+    /// actually occurs — the redaction still has to hold.
+    #[test]
+    fn a_secret_stays_redacted_inside_a_derived_debug() {
+        #[derive(Debug)]
+        #[allow(dead_code, reason = "the fields exist only to be rendered by Debug")]
+        struct Effect {
+            name: &'static str,
+            api_key: Option<SecretString>,
+        }
+
+        let rendered = format!(
+            "{:?}",
+            Effect {
+                name: "openrouter",
+                api_key: Some(SecretString::from("sk-or-v1-secret")),
+            }
+        );
+
+        assert!(!rendered.contains("sk-or-v1-secret"), "{rendered}");
+        assert!(rendered.contains("openrouter"), "{rendered}");
+    }
+
+    #[test]
+    fn debug_never_renders_a_key() {
+        let mut credentials = Credentials::default();
+        credentials.set("openrouter", "sk-or-v1-secret");
+
+        let rendered = format!("{credentials:?}");
+
+        assert!(!rendered.contains("sk-or-v1-secret"), "{rendered}");
+        assert!(rendered.contains("openrouter"), "{rendered}");
+    }
+
+    #[test]
+    fn removing_a_credential_reports_whether_there_was_one() {
+        let mut credentials = Credentials::default();
+        credentials.set("openrouter", "sk-or-v1-secret");
+
+        assert!(credentials.remove("openrouter"));
+        assert!(!credentials.remove("openrouter"));
+        assert!(credentials.is_empty());
+    }
+}

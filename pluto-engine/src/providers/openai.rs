@@ -1,12 +1,12 @@
 use async_trait::async_trait;
 
 use crate::{
-    config::ReasoningEffort,
+    config::{ReasoningEffort, ReasoningStyle},
     history::{Message, Role},
     providers::{
         LlmProvider, LlmRequestOptions, ProviderError, Result, SseStreamParser, StopReason,
         StreamEvent, TokenStream, TokenUsage, ToolCall,
-        openai_types::{ChunkDelta, ModelCatalog, StreamChunk},
+        openai_types::{ChunkDelta, StreamChunk},
         utils::{ThinkSplitter, ToolCallAssembler, stream_sse},
     },
     registry::Named,
@@ -23,7 +23,12 @@ pub struct OpenAiCompatibleProvider {
     api_key: String,
     name: &'static str,
     reasoning_key: Option<String>,
-    reasoning_supported: bool,
+    /// How this *model* wants its reasoning level expressed, or that it wants
+    /// none. Replaces a `reasoning_supported` flag plus a `name == "openrouter"`
+    /// comparison at request time: the endpoint does not decide the spelling,
+    /// the model does, and one endpoint serves models of both shapes.
+    reasoning_style: ReasoningStyle,
+    supports_tools: bool,
 }
 
 impl OpenAiCompatibleProvider {
@@ -41,7 +46,8 @@ impl OpenAiCompatibleProvider {
             api_key,
             name,
             reasoning_key: None,
-            reasoning_supported: false,
+            reasoning_style: ReasoningStyle::None,
+            supports_tools: true,
         }
     }
 
@@ -50,8 +56,13 @@ impl OpenAiCompatibleProvider {
         self
     }
 
-    pub fn with_reasoning_support(mut self, supported: bool) -> Self {
-        self.reasoning_supported = supported;
+    pub fn with_reasoning_style(mut self, style: ReasoningStyle) -> Self {
+        self.reasoning_style = style;
+        self
+    }
+
+    pub fn with_tool_support(mut self, supported: bool) -> Self {
+        self.supports_tools = supported;
         self
     }
 
@@ -303,9 +314,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
             }
         });
 
-        apply_reasoning_options(&mut payload, self.name, self.reasoning_supported, options);
+        apply_reasoning_options(&mut payload, self.reasoning_style, options);
 
-        if !tools.is_empty() {
+        if !tools.is_empty() && self.supports_tools {
             payload["tools"] = serde_json::json!(tools);
             payload["tool_choice"] = serde_json::json!("auto");
             // Sent explicitly rather than left to the default. OpenAI's own
@@ -340,73 +351,139 @@ impl LlmProvider for OpenAiCompatibleProvider {
                     provider: self.name.to_string(),
                     source,
                 })?;
-            tracing::error!(status = %status, body = %error_body, "OpenRouter streaming API error");
+            // Tagged with the provider rather than hard-coded to "OpenRouter":
+            // this path runs for every OpenAI-compatible endpoint, and the log
+            // line named the wrong one for all but one of them.
+            tracing::error!(
+                provider = %self.name,
+                model = %self.model,
+                status = %status,
+                body = %error_body,
+                "streaming API error"
+            );
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 return Err(ProviderError::RateLimited {
                     provider: self.name.to_string(),
                     retry_after: String::new(),
                 });
             }
-            return Err(ProviderError::Http {
-                provider: self.name.to_string(),
-                status: status.as_u16(),
-                body: error_body,
-            });
+            return Err(rejection(self.name, status.as_u16(), &error_body));
         }
         Ok(stream_sse(
             response,
             OpenAiParser::new().with_reasoning_key(self.reasoning_key.clone()),
         ))
     }
+}
 
-    /// Read the context length out of the endpoint's own model catalog.
-    ///
-    /// OpenRouter publishes one per model and another for the endpoint it
-    /// routes to; the routed number wins, since it is the one that will
-    /// actually reject a request. Plain OpenAI-compatible servers list models
-    /// without any size at all, which reads back as `None` — the catalog struct
-    /// is deliberately permissive so both shapes parse.
-    ///
-    /// Every failure is `None`. A context meter is not worth failing a launch
-    /// over, and the caller has a configured value to fall back to.
-    async fn context_length(&self) -> Option<u32> {
-        let response = self
-            .client
-            .get(models_url(&self.endpoint))
-            .bearer_auth(&self.api_key)
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            tracing::debug!(status = %response.status(), "model catalog unavailable");
-            return None;
-        }
-        let catalog: ModelCatalog = response.json().await.ok()?;
-        let entry = catalog.data.iter().find(|entry| entry.id == self.model)?;
-        entry
-            .top_provider
-            .as_ref()
-            .and_then(|provider| provider.context_length)
-            .or(entry.context_length)
+/// Read a rejection body for the one sentence a person can act on.
+///
+/// OpenAI-compatible endpoints answer `{"error": {"message": ...}}`, but not
+/// all of them do — a misdirected base URL famously answers an HTML page. Both
+/// have to produce something legible, because this string is what the
+/// transcript shows.
+fn rejection(provider: &str, status: u16, body: &str) -> ProviderError {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .or_else(|| parsed.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| summarize_opaque_body(body));
+
+    ProviderError::Rejected {
+        provider: provider.to_string(),
+        status,
+        hint: hint_for(status, &message).map_or_else(String::new, |hint| format!(" — {hint}")),
+        message,
     }
 }
 
+/// Longest body excerpt worth putting in a transcript line. Past this it stops
+/// being a message and becomes a wall the real content is lost behind.
+const MAX_OPAQUE_BODY: usize = 200;
+
+fn summarize_opaque_body(body: &str) -> String {
+    let text = body.trim();
+    if text.is_empty() {
+        return "the endpoint returned no message".to_string();
+    }
+    // Collapse markup and newlines: an HTML error page is one long line of
+    // tags around a handful of useful words, and the words are what matters.
+    let flattened = text
+        .split(['<', '>'])
+        .map(str::trim)
+        .filter(|fragment| !fragment.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let flattened = if flattened.is_empty() {
+        text
+    } else {
+        &flattened
+    };
+    match flattened.char_indices().nth(MAX_OPAQUE_BODY) {
+        Some((index, _)) => format!("{}…", &flattened[..index]),
+        None => flattened.to_string(),
+    }
+}
+
+/// The remedy for a rejection Pluto recognizes.
+///
+/// Deliberately narrow. A hint that fires on the wrong error is worse than no
+/// hint: it sends the user to edit a catalog that was never the problem.
+fn hint_for(status: u16, message: &str) -> Option<&'static str> {
+    if status != 400 {
+        return None;
+    }
+    let lowered = message.to_ascii_lowercase();
+    let stale_model = lowered.contains("model")
+        && (lowered.contains("not a valid")
+            || lowered.contains("not found")
+            || lowered.contains("does not exist")
+            || lowered.contains("unknown"));
+    let stale_parameter = lowered.contains("reasoning")
+        || lowered.contains("unrecognized request argument")
+        || lowered.contains("unsupported parameter");
+    if stale_model {
+        Some("this model id is not one the endpoint serves; run `pluto models sync`")
+    } else if stale_parameter {
+        Some(
+            "the request carried a parameter this model rejects; run `pluto models sync` to refresh its capabilities",
+        )
+    } else {
+        None
+    }
+}
+
+/// Add the reasoning parameter, in the spelling this model accepts — or add
+/// nothing at all.
+///
+/// Two rules, each of which was a 400 in the field:
+///
+/// * A model with [`ReasoningStyle::None`] gets no reasoning key. Switching to
+///   a non-reasoning model mid-session used to keep sending one, because the
+///   decision was made from the provider name and every OpenRouter model
+///   looked alike. 87 of OpenRouter's 342 tool-capable models take no
+///   reasoning parameter at all.
+/// * No selected effort means the key is *omitted*, never sent as the string
+///   `"none"`. Endpoints that accept only `low|medium|high` reject `"none"`
+///   outright, and "no preference" is not a level — it is the absence of one.
 fn apply_reasoning_options(
     payload: &mut serde_json::Value,
-    provider_name: &str,
-    reasoning_supported: bool,
+    style: ReasoningStyle,
     options: LlmRequestOptions,
 ) {
-    if !reasoning_supported {
+    let Some(effort) = options.reasoning_effort.map(ReasoningEffort::as_str) else {
         return;
-    }
-    let effort = options
-        .reasoning_effort
-        .map_or("none", ReasoningEffort::as_str);
-    if provider_name == "openrouter" {
-        payload["reasoning"] = serde_json::json!({ "effort": effort });
-    } else {
-        payload["reasoning_effort"] = serde_json::json!(effort);
+    };
+    match style {
+        ReasoningStyle::None => {}
+        ReasoningStyle::Nested => payload["reasoning"] = serde_json::json!({ "effort": effort }),
+        ReasoningStyle::Flat => payload["reasoning_effort"] = serde_json::json!(effort),
     }
 }
 
@@ -428,7 +505,11 @@ fn value_to_text(value: &serde_json::Value) -> Option<String> {
 /// The catalog URL beside a chat-completions URL: `.../v1/chat/completions`
 /// becomes `.../v1/models`. Providers are configured by their completions
 /// endpoint, and this is the sibling every OpenAI-compatible server exposes.
-fn models_url(base_url: &str) -> String {
+///
+/// Shared with the model-sync sources rather than reimplemented there, because
+/// `base_url` may be written either as the API root or as the completions URL
+/// (see [`super::chat_completions_url`]) and both must reach the same catalog.
+pub(crate) fn models_url(base_url: &str) -> String {
     let root = base_url
         .trim_end_matches('/')
         .strip_suffix("/chat/completions")
@@ -440,9 +521,9 @@ fn models_url(base_url: &str) -> String {
 mod tests {
     use super::{
         Message, OpenAiParser, Role, SseStreamParser, StreamEvent, apply_reasoning_options,
-        encode_messages, models_url,
+        encode_messages, models_url, rejection,
     };
-    use crate::config::ReasoningEffort;
+    use crate::config::{ReasoningEffort, ReasoningStyle};
     use crate::providers::LlmRequestOptions;
 
     fn message(role: Role, content: &str, reasoning: Option<&str>) -> Message {
@@ -601,38 +682,99 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn reasoning_effort_uses_the_provider_wire_format_and_off_is_explicit() {
-        let mut openrouter = serde_json::json!({});
+    fn reasoning_payload(
+        style: ReasoningStyle,
+        effort: Option<ReasoningEffort>,
+    ) -> serde_json::Value {
+        let mut payload = serde_json::json!({});
         apply_reasoning_options(
-            &mut openrouter,
-            "openrouter",
-            true,
+            &mut payload,
+            style,
             LlmRequestOptions {
-                reasoning_effort: Some(ReasoningEffort::High),
+                reasoning_effort: effort,
             },
         );
+        payload
+    }
+
+    /// The full matrix, because every cell of it shipped as a 400 at some
+    /// point: the wire spelling is the model's, and the absence of a choice is
+    /// an absent key rather than a level called "none".
+    #[test]
+    fn the_reasoning_parameter_matches_the_models_spelling() {
         assert_eq!(
-            openrouter,
+            reasoning_payload(ReasoningStyle::Nested, Some(ReasoningEffort::High)),
             serde_json::json!({ "reasoning": { "effort": "high" } })
         );
-
-        let mut openai = serde_json::json!({});
-        apply_reasoning_options(
-            &mut openai,
-            "openai-compatible",
-            true,
-            LlmRequestOptions::default(),
+        assert_eq!(
+            reasoning_payload(ReasoningStyle::Flat, Some(ReasoningEffort::High)),
+            serde_json::json!({ "reasoning_effort": "high" })
         );
-        assert_eq!(openai, serde_json::json!({ "reasoning_effort": "none" }));
+    }
 
-        let mut ordinary = serde_json::json!({});
-        apply_reasoning_options(
-            &mut ordinary,
-            "openai-compatible",
-            false,
-            LlmRequestOptions::default(),
+    /// This is the regression. `"none"` is not a reasoning level; endpoints
+    /// that accept only `low|medium|high` answered 400 to it, and Pluto sent
+    /// it on every request where the user had expressed no preference.
+    #[test]
+    fn no_selected_effort_omits_the_key_rather_than_sending_none() {
+        for style in [ReasoningStyle::Nested, ReasoningStyle::Flat] {
+            assert_eq!(reasoning_payload(style, None), serde_json::json!({}));
+        }
+    }
+
+    /// The mid-session switch case: a model that takes no reasoning parameter
+    /// must be sent none, even while a session-level effort is still selected.
+    #[test]
+    fn a_non_reasoning_model_is_sent_no_reasoning_key() {
+        assert_eq!(
+            reasoning_payload(ReasoningStyle::None, Some(ReasoningEffort::High)),
+            serde_json::json!({})
         );
-        assert_eq!(ordinary, serde_json::json!({}));
+        assert_eq!(
+            reasoning_payload(ReasoningStyle::None, None),
+            serde_json::json!({})
+        );
+    }
+
+    #[test]
+    fn a_rejection_reports_the_providers_message_rather_than_its_json() {
+        let error = rejection(
+            "openrouter",
+            400,
+            r#"{"error":{"message":"gpt-9 is not a valid model ID","code":400}}"#,
+        );
+
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("gpt-9 is not a valid model ID"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("pluto models sync"), "{rendered}");
+        assert!(!rendered.contains('{'), "raw JSON leaked: {rendered}");
+    }
+
+    /// An endpoint that answers HTML, or an empty body, still has to produce a
+    /// message — a 404 arriving as a Cloudflare page is not a diagnosis, but
+    /// neither is an empty string.
+    #[test]
+    fn an_unparseable_body_still_names_the_status() {
+        let error = rejection("lmstudio", 502, "<html>Bad Gateway</html>");
+
+        let rendered = error.to_string();
+        assert!(rendered.contains("502"), "{rendered}");
+        assert!(rendered.contains("Bad Gateway"), "{rendered}");
+    }
+
+    #[test]
+    fn an_unsupported_parameter_is_named_with_its_remedy() {
+        let error = rejection(
+            "openrouter",
+            400,
+            r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"#,
+        );
+
+        let rendered = error.to_string();
+        assert!(rendered.contains("reasoning_effort"), "{rendered}");
+        assert!(rendered.contains("pluto models sync"), "{rendered}");
     }
 }

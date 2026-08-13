@@ -1,9 +1,65 @@
+pub mod provider_section;
+
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use crate::ui::model::ActivityDetail;
+
+/// The smallest useful configuration: the built-in agent has a model-shaped
+/// provider target, while no credential or endpoint is invented. This lets
+/// the UI start so the provider-add flow can configure the first real provider.
+const DEFAULT_CONFIG: &str = "\
+# Pluto configuration. Add a provider with /provider add.\n\
+\n\
+[agent]\n\
+active = \"build\"\n\
+active_provider = \"openrouter\"\n\
+\n\
+[providers]\n";
+
+/// Ensure the shared engine/CLI configuration exists.
+///
+/// A missing file is the first-run state, not a parse error. Creation uses
+/// create_new so a concurrent Pluto cannot overwrite a config another
+/// process just created; all existing files, including a user's empty file,
+/// remain untouched.
+pub fn ensure_config_file(path: impl AsRef<Path>) -> Result<bool> {
+    let path = path.as_ref();
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("creating config directory {}", parent.display()))?;
+
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("creating default config {}", path.display()));
+        }
+    };
+
+    if let Err(error) = file
+        .write_all(DEFAULT_CONFIG.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        if let Err(cleanup_error) = fs::remove_file(path) {
+            tracing::warn!(
+                path = %path.display(),
+                %cleanup_error,
+                "could not remove an incomplete default config"
+            );
+        }
+        return Err(error).with_context(|| format!("writing default config {}", path.display()));
+    }
+    Ok(true)
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct CliConfig {
@@ -288,8 +344,24 @@ impl CliConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{CliConfig, StatusLinePreferences};
+    use super::{CliConfig, StatusLinePreferences, ensure_config_file};
     use std::fs;
+
+    #[test]
+    fn a_missing_config_is_created_once_with_startup_defaults() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("config.toml");
+
+        assert!(ensure_config_file(&path).expect("create defaults"));
+        let content = fs::read_to_string(&path).expect("read defaults");
+        let engine = pluto_engine::config::EngineConfig::load(&path).expect("valid defaults");
+
+        assert_eq!(engine.active_model(), "openrouter");
+        assert!(content.contains("active = \"build\""));
+        assert!(content.contains("[providers]"));
+        assert!(!ensure_config_file(&path).expect("existing config is accepted"));
+        assert_eq!(fs::read_to_string(&path).expect("read unchanged"), content);
+    }
 
     #[test]
     fn persist_ui_preserves_unrelated_keys() {
