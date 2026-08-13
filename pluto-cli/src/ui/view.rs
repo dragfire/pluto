@@ -27,10 +27,12 @@ mod tests {
         Frame, Region, layout, render_history_tail, render_item, render_tool, strip_ansi, wrap_text,
     };
     use crate::ui::command::test_registry;
+    use crate::ui::contract::Key;
     use crate::ui::model::{
         ActivityDetail, CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLineConfig,
         ToolGroupMember, UiLayout,
     };
+    use crate::ui::provider_setup::ProviderOption;
     use crossterm::style::Color;
     use unicode_width::UnicodeWidthStr;
     use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolStatus};
@@ -46,6 +48,33 @@ mod tests {
             .filter(|l| l.region == region)
             .map(|l| l.plain_text())
             .collect()
+    }
+
+    #[test]
+    fn provider_key_entry_renders_only_the_mask() {
+        let mut screen = Screen::new();
+        screen.set_provider_catalog(vec![ProviderOption::new(
+            "openrouter",
+            "Hundreds of models",
+            true,
+            false,
+        )]);
+        screen.open_provider_setup();
+        assert!(screen.handle_overlay_key(Key::Enter).is_empty());
+        for character in "sk-or-test".chars() {
+            assert!(screen.handle_overlay_key(Key::Char(character)).is_empty());
+        }
+
+        let frame = layout(&screen, 80, 24, &Theme::dark());
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("••••••••••"), "{text}");
+        assert!(!text.contains("sk-or-test"), "{text}");
+        assert!(screen.input_chars().is_empty());
     }
 
     fn tool_item(id: u64, status: ToolStatus) -> CementedItem {
@@ -1666,11 +1695,13 @@ mod tests {
             insta::assert_snapshot!(format!("palette-filter-{ui_layout:?}"), text.join("\n"));
         }
 
-        // Row index, not a name lookup: `/agent` sits between `/theme` and
-        // `/layout`, so the count is part of what these goldens pin.
+        // Row index, not a name lookup: `/provider` is the first group and
+        // `/agent` still sits between `/theme` and `/layout`, so the count is
+        // part of what these goldens pin.
         for (group, name, downs) in [
-            ("theme", "palette-theme", 0),
-            ("layout", "palette-layout", 2),
+            ("provider", "palette-provider", 0),
+            ("theme", "palette-theme", 1),
+            ("layout", "palette-layout", 3),
         ] {
             let mut screen = Screen::new();
             screen.push_char('/');

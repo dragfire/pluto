@@ -13,6 +13,7 @@ use crate::agent::{
     AgentSelection, AgentSpec, OperationBudget, SpecResolver,
 };
 use crate::config::{EngineConfig, ModelCapability, ModelDescriptor, ReasoningEffort};
+use crate::credentials::Credentials;
 use crate::history::History;
 use crate::providers::{self, ProviderError};
 use crate::tools::{self, ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
@@ -49,6 +50,9 @@ pub struct RuntimeOptions {
     /// here, because reading the cache means knowing where it lives, and the
     /// engine does not own paths.
     models: BTreeMap<String, ModelDescriptor>,
+    /// Provider API keys from `~/.pluto/credentials.toml`. Supplied by the
+    /// host for the same reason as `models`: the engine does not own paths.
+    credentials: Credentials,
 }
 
 impl RuntimeOptions {
@@ -69,6 +73,7 @@ impl RuntimeOptions {
             auto_approve: false,
             offline: false,
             models: BTreeMap::new(),
+            credentials: Credentials::default(),
         }
     }
 
@@ -76,6 +81,13 @@ impl RuntimeOptions {
     /// providers' bare models, which is the pre-sync state.
     pub fn with_models(mut self, models: BTreeMap<String, ModelDescriptor>) -> Self {
         self.models = models;
+        self
+    }
+
+    /// Supply stored provider credentials. Without them only the environment
+    /// and any inline `api_key` are consulted.
+    pub fn with_credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = credentials;
         self
     }
 
@@ -256,12 +268,13 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         auto_approve,
         offline,
         models,
+        credentials,
     } = options;
 
     let providers = if offline {
         providers::LlmProviderRegistry::new()
     } else {
-        providers::build_registry(&config.providers, &models).await?
+        providers::build_registry(&config.providers, &models, &credentials).await?
     };
     let context_tokens = choose_context_tokens(
         context_limit,

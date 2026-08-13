@@ -27,6 +27,8 @@ pub enum UiCommand {
     },
     Cancel,
     Quit,
+    /// See `control::UiCommand::ProviderSetupFinished`.
+    ProviderSetupFinished(Result<String, String>),
 }
 
 /// Whether the bridge already dispatched a `Prompt` to the agent runner and
@@ -98,6 +100,16 @@ pub enum UiEffect {
     /// removes rows already written to terminal scrollback.
     ClearTranscript,
     PersistPreferences,
+    /// Add a provider: check the credential, store it in `credentials.toml`,
+    /// append a `[providers.*]` section, and sync the catalog.
+    ///
+    /// The key travels in this effect and nowhere else — never through
+    /// `Screen::input`, which is cemented to the transcript and persisted.
+    /// `SecretString` keeps it out of the derived `Debug` this enum carries.
+    AddProvider {
+        name: String,
+        api_key: Option<pluto_engine::credentials::SecretString>,
+    },
     Quit,
 }
 

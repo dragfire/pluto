@@ -15,15 +15,20 @@ use pluto_engine::runtime::{self, RuntimeOptions};
 
 use super::event_loop::{RunAppArgs, run_app};
 use super::session;
-use crate::config::{CliConfig, ResumeTarget, agent_arg, agent_file_arg, resume_arg, sessions_arg};
+use crate::config::{
+    CliConfig, ResumeTarget, agent_arg, agent_file_arg, ensure_config_file, resume_arg,
+    sessions_arg,
+};
 use crate::mock;
 use crate::paths::{
-    agents_dir, config_path, db_path, migrate_workspace_config, models_path, state_path, pluto_home,
+    agents_dir, config_path, credentials_path, db_path, migrate_workspace_config, models_path,
+    state_path, pluto_home,
 };
 use crate::state::CliState;
 use crate::theme::{ThemeSelection, selection_from_config, theme_file_arg};
 use crate::ui;
 use crate::ui::agent_picker::AgentChoice;
+use crate::ui::provider_setup::ProviderOption;
 use pluto_tui::theme::{Theme, ThemeCatalog};
 
 pub async fn run() -> Result<()> {
@@ -47,6 +52,7 @@ pub async fn run() -> Result<()> {
     if migrate_workspace_config()? {
         tracing::info!("migrated workspace pluto.toml to ~/.pluto/config.toml");
     }
+    let created_config = ensure_config_file(&config_path)?;
     // No path in this context line: `ConfigError` already names the file it
     // failed on, and repeating it here printed the same long path twice in the
     // one message the user actually reads.
@@ -58,6 +64,9 @@ pub async fn run() -> Result<()> {
         log_level_filter,
         enable_console,
     )?;
+    if created_config {
+        tracing::info!(path = %config_path.display(), "created default configuration");
+    }
 
     let db = if mock_mode.is_some() {
         Arc::new(History::in_memory().await?)
@@ -109,7 +118,8 @@ pub async fn run() -> Result<()> {
     )
     .with_context_limit(cli_config.ui.context_limit)
     .with_auto_approve(yolo_requested)
-    .with_models(model_descriptors.clone());
+    .with_models(model_descriptors.clone())
+    .with_credentials(pluto_engine::credentials::load(credentials_path()?));
     if mock_mode.is_some() {
         runtime_options = runtime_options.without_providers();
     }
@@ -154,6 +164,7 @@ pub async fn run() -> Result<()> {
         models: model_descriptors,
         agent: active_agent,
         agents: agent_choices,
+        providers: provider_choices(&config),
         cli_state,
         workspace,
         reasoning_effort,
@@ -234,6 +245,24 @@ fn agent_choices(catalog: &AgentCatalog) -> Vec<AgentChoice> {
                 definition.name(),
                 definition.description().map(str::to_string),
                 source,
+            )
+        })
+        .collect()
+}
+
+/// Flatten the built-in provider table into the display-only shape consumed by
+/// the setup overlay. Custom endpoints remain available through the CLI form;
+/// the overlay deliberately asks only questions it can answer without another
+/// URL and environment-variable field.
+fn provider_choices(config: &EngineConfig) -> Vec<ProviderOption> {
+    crate::runtime::providers::BUILT_IN_PROVIDERS
+        .into_iter()
+        .map(|choice| {
+            ProviderOption::new(
+                choice.name,
+                choice.description,
+                choice.needs_key,
+                config.providers.has_endpoint(choice.name),
             )
         })
         .collect()

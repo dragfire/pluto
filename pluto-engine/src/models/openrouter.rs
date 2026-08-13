@@ -1,6 +1,7 @@
 use async_trait::async_trait;
+use std::fmt;
 
-use super::{CachedModel, ModelSource, ModelSourceError};
+use super::{CachedModel, CredentialCheck, ModelSource, ModelSourceError};
 use crate::config::{ModelCapability, ReasoningEffort, ReasoningStyle};
 use crate::providers::openai_types::{CatalogEntry, ModelCatalog};
 
@@ -13,12 +14,22 @@ const PARAM_REASONING_EFFORT: &str = "reasoning_effort";
 const PARAM_INCLUDE_REASONING: &str = "include_reasoning";
 
 /// Reads `GET {base_url}/models` from an OpenRouter-shaped endpoint.
-#[derive(Debug)]
 pub struct OpenRouterSource {
     client: reqwest::Client,
     provider: String,
     base_url: String,
     api_key: Option<String>,
+}
+
+impl fmt::Debug for OpenRouterSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenRouterSource")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl OpenRouterSource {
@@ -38,6 +49,15 @@ impl OpenRouterSource {
 
     fn catalog_url(&self) -> String {
         crate::providers::openai::models_url(&self.base_url)
+    }
+
+    /// `GET {root}/key` — OpenRouter's credential endpoint, and the only one
+    /// here that actually authenticates. Derived from the catalog URL so both
+    /// resolve the API root the same way, whichever form `base_url` was
+    /// written in.
+    fn key_url(&self) -> String {
+        let catalog = self.catalog_url();
+        format!("{}/key", catalog.trim_end_matches("/models"))
     }
 }
 
@@ -78,6 +98,47 @@ impl ModelSource for OpenRouterSource {
                     source,
                 })?;
         Ok(catalog.data.iter().filter_map(derive).collect())
+    }
+
+    async fn verify_credential(&self) -> Result<CredentialCheck, ModelSourceError> {
+        // `/key` is an OpenRouter management endpoint, not part of the
+        // OpenAI-compatible contract. OpenCode Zen and arbitrary compatible
+        // gateways may expose `/models` or chat completions without exposing
+        // it; setup must not turn their missing management endpoint into a
+        // network failure. Their credential is checked by the first request.
+        if self.provider != "openrouter" {
+            return Ok(CredentialCheck::Unsupported);
+        }
+        let Some(key) = &self.api_key else {
+            return Ok(CredentialCheck::Unsupported);
+        };
+        let response = self
+            .client
+            .get(self.key_url())
+            .bearer_auth(key)
+            .send()
+            .await
+            .map_err(|source| ModelSourceError::Transport {
+                provider: self.provider.clone(),
+                source,
+            })?;
+        match response.status() {
+            status if status.is_success() => Ok(CredentialCheck::Valid),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                Ok(CredentialCheck::Rejected)
+            }
+            // Anything else is the endpoint having a bad day, not a verdict on
+            // the key. Reporting `Rejected` here would tell someone to go and
+            // re-copy a credential that was fine.
+            status => {
+                tracing::debug!(
+                    provider = %self.provider,
+                    %status,
+                    "credential check was inconclusive"
+                );
+                Ok(CredentialCheck::Unsupported)
+            }
+        }
     }
 }
 
@@ -334,5 +395,86 @@ mod tests {
             url("https://openrouter.ai/api/v1/chat/completions"),
             "https://openrouter.ai/api/v1/models"
         );
+    }
+
+    #[test]
+    fn the_key_url_resolves_the_same_root_as_the_catalog() {
+        let url = |base: &str| {
+            OpenRouterSource::new(reqwest::Client::new(), "openrouter", base, None).key_url()
+        };
+
+        assert_eq!(
+            url("https://openrouter.ai/api/v1"),
+            "https://openrouter.ai/api/v1/key"
+        );
+        assert_eq!(
+            url("https://openrouter.ai/api/v1/chat/completions"),
+            "https://openrouter.ai/api/v1/key"
+        );
+    }
+
+    /// Without a key there is nothing to check, and claiming `Valid` would
+    /// assert a guarantee that was never obtained.
+    #[tokio::test]
+    async fn no_credential_is_unsupported_rather_than_valid() {
+        let source = OpenRouterSource::new(
+            reqwest::Client::new(),
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            None,
+        );
+
+        assert_eq!(
+            source.verify_credential().await.unwrap(),
+            CredentialCheck::Unsupported
+        );
+    }
+
+    #[tokio::test]
+    async fn non_openrouter_sources_do_not_probe_the_openrouter_key_endpoint() {
+        let source = OpenRouterSource::new(
+            reqwest::Client::new(),
+            "opencode",
+            "http://127.0.0.1:1/v1",
+            Some("a-key".to_string()),
+        );
+
+        assert_eq!(
+            source.verify_credential().await.unwrap(),
+            CredentialCheck::Unsupported
+        );
+    }
+
+    /// 401 is a verdict on the key; 500 is the endpoint having a bad day.
+    /// Conflating them would send someone to re-copy a credential that was
+    /// fine.
+    #[tokio::test]
+    async fn only_an_auth_status_rejects_the_key() {
+        for (status, expected) in [
+            (200, CredentialCheck::Valid),
+            (401, CredentialCheck::Rejected),
+            (403, CredentialCheck::Rejected),
+            (500, CredentialCheck::Unsupported),
+            (429, CredentialCheck::Unsupported),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/v1/key"))
+                .respond_with(wiremock::ResponseTemplate::new(status).set_body_string("{}"))
+                .mount(&server)
+                .await;
+            let source = OpenRouterSource::new(
+                reqwest::Client::new(),
+                "openrouter",
+                format!("{}/v1", server.uri()),
+                Some("a-key".to_string()),
+            );
+
+            assert_eq!(
+                source.verify_credential().await.unwrap(),
+                expected,
+                "status {status}"
+            );
+        }
     }
 }

@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use pluto_engine::config::{EngineConfig, ModelDescriptor};
 use pluto_engine::models::{ModelSource, ModelsFile, OpenRouterSource, SyncSummary, apply_sync};
 
+use crate::config::ensure_config_file;
 use crate::paths::{config_path, models_path};
 
 /// How old a cache may be before the TUI refreshes it in the background.
@@ -150,6 +151,7 @@ fn humanize(age: Duration) -> String {
 
 fn load_config() -> Result<EngineConfig> {
     let path = config_path()?;
+    ensure_config_file(&path)?;
     EngineConfig::load(&path).with_context(|| format!("loading {}", path.display()))
 }
 

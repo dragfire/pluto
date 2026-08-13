@@ -33,6 +33,30 @@ pub trait ModelSource: Send + Sync {
 
     /// Fetch the provider's catalog, already filtered and normalized.
     async fn fetch(&self) -> Result<Vec<(String, CachedModel)>, ModelSourceError>;
+
+    /// Ask the provider whether the credential this source holds is usable.
+    ///
+    /// Deliberately not folded into [`Self::fetch`]: OpenRouter serves
+    /// `/models` unauthenticated and answers 200 to a garbage key, so a
+    /// successful sync proves nothing about the credential. Without a separate
+    /// check, a typo'd key is accepted at setup and fails at the first prompt
+    /// — which is the same "find out later" failure the synced catalog exists
+    /// to remove.
+    async fn verify_credential(&self) -> Result<CredentialCheck, ModelSourceError> {
+        Ok(CredentialCheck::Unsupported)
+    }
+}
+
+/// What a provider will say about a credential.
+///
+/// Three-valued rather than a `bool`, because "this provider offers no way to
+/// check" is a real and different answer from "valid" — treating it as valid
+/// would claim a guarantee that was never obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialCheck {
+    Valid,
+    Rejected,
+    Unsupported,
 }
 
 #[derive(Debug, thiserror::Error)]

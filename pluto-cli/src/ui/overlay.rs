@@ -7,6 +7,7 @@
 use crate::ui::agent_picker::AgentPickerState;
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model_picker::ModelPickerState;
+use crate::ui::provider_setup::{ProviderSetupState, SetupStep};
 
 /// The currently active overlay.
 ///
@@ -17,6 +18,10 @@ use crate::ui::model_picker::ModelPickerState;
 pub enum OverlayState {
     ModelPicker(ModelPickerState),
     AgentPicker(AgentPickerState),
+    /// `/provider add`. Hosts its own key entry rather than borrowing the
+    /// composer, because the composer's contents are cemented to the
+    /// transcript and persisted to `pluto.db` — see `ui::provider_setup`.
+    ProviderSetup(ProviderSetupState),
 }
 
 /// Lifecycle result produced by an overlay key handler.
@@ -37,17 +42,35 @@ impl OverlayState {
         Self::AgentPicker(picker)
     }
 
+    pub fn provider_setup(state: ProviderSetupState) -> Self {
+        Self::ProviderSetup(state)
+    }
+
     pub fn model_picker_ref(&self) -> Option<&ModelPickerState> {
         match self {
             Self::ModelPicker(picker) => Some(picker),
-            Self::AgentPicker(_) => None,
+            Self::AgentPicker(_) | Self::ProviderSetup(_) => None,
         }
     }
 
     pub fn agent_picker_ref(&self) -> Option<&AgentPickerState> {
         match self {
             Self::AgentPicker(picker) => Some(picker),
-            Self::ModelPicker(_) => None,
+            Self::ModelPicker(_) | Self::ProviderSetup(_) => None,
+        }
+    }
+
+    pub fn provider_setup_ref(&self) -> Option<&ProviderSetupState> {
+        match self {
+            Self::ProviderSetup(state) => Some(state),
+            Self::ModelPicker(_) | Self::AgentPicker(_) => None,
+        }
+    }
+
+    pub fn provider_setup_mut(&mut self) -> Option<&mut ProviderSetupState> {
+        match self {
+            Self::ProviderSetup(state) => Some(state),
+            Self::ModelPicker(_) | Self::AgentPicker(_) => None,
         }
     }
 
@@ -136,6 +159,59 @@ impl OverlayState {
                 // keys have nothing to mean here. Enumerated rather than
                 // caught, so a new `Key` variant surfaces as a decision.
                 Key::Tab
+                | Key::BackTab
+                | Key::Left
+                | Key::Right
+                | Key::ShiftUp
+                | Key::ShiftDown
+                | Key::Ctrl(_)
+                | Key::Alt(_)
+                | Key::Noop => OverlayAction::Noop,
+            },
+            Self::ProviderSetup(setup) => match key {
+                Key::Esc => {
+                    if setup.back() {
+                        OverlayAction::Close
+                    } else {
+                        OverlayAction::Noop
+                    }
+                }
+                Key::Up if setup.step() == SetupStep::ChooseProvider => {
+                    setup.move_selection(-1);
+                    OverlayAction::Noop
+                }
+                Key::Down if setup.step() == SetupStep::ChooseProvider => {
+                    setup.move_selection(1);
+                    OverlayAction::Noop
+                }
+                Key::Backspace => {
+                    setup.key_pop();
+                    OverlayAction::Noop
+                }
+                // Every printable character goes to the key, including the
+                // ones the other overlays reserve for search. There is no
+                // filtering here to steal them for, and an API key that
+                // silently dropped its `s` would be maddening to debug.
+                Key::Char(character) => {
+                    setup.key_push(character);
+                    OverlayAction::Noop
+                }
+                Key::Enter => match setup.advance() {
+                    // Stays open: the runtime answers with success or a
+                    // failure the user corrects in place.
+                    Some(submission) => OverlayAction::Emit(UiEffect::AddProvider {
+                        name: submission.name,
+                        api_key: submission.api_key,
+                    }),
+                    None => OverlayAction::Noop,
+                },
+                // Enumerated rather than caught: arrows outside the list step,
+                // and every chord, have nothing to mean here, and a new `Key`
+                // variant should surface as a decision rather than silently
+                // becoming a keystroke in someone's credential.
+                Key::Up
+                | Key::Down
+                | Key::Tab
                 | Key::BackTab
                 | Key::Left
                 | Key::Right

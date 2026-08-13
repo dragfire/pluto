@@ -32,9 +32,13 @@ pub(super) struct ExecuteContext<'a> {
     /// and conversation persistence still goes through the runner alone.
     cli_state: &'a mut CliState,
     workspace: &'a Path,
+    /// Where an effect sends work whose result must reach the reducer. Only
+    /// the provider flow uses it today; it is the same route the driver takes.
+    control: tokio::sync::mpsc::Sender<crate::control::UiCommand>,
 }
 
 impl<'a> ExecuteContext<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         runner: &'a Arc<AgentRunner>,
         session_id: &'a str,
@@ -43,6 +47,7 @@ impl<'a> ExecuteContext<'a> {
         catalog: &'a ThemeCatalog,
         cli_state: &'a mut CliState,
         workspace: &'a Path,
+        control: tokio::sync::mpsc::Sender<crate::control::UiCommand>,
     ) -> Self {
         Self {
             runner,
@@ -52,6 +57,7 @@ impl<'a> ExecuteContext<'a> {
             catalog,
             cli_state,
             workspace,
+            control,
         }
     }
 
@@ -149,6 +155,36 @@ impl<'a> ExecuteContext<'a> {
                 persist_ui_config(screen, self.active_theme, self.cli_state);
                 ExecutionOutcome::Continue
             }
+            UiEffect::AddProvider { name, api_key } => {
+                // Spawned, and the result returns as a `UiCommand` the reducer
+                // handles. Effects take `&Screen` and may not write to the
+                // model — the engine's model-switch acknowledgement takes the
+                // same route for the same reason. Awaiting here would also
+                // block the whole event loop for the length of two network
+                // round trips, freezing input and rendering with it.
+                let control = self.control.clone();
+                tokio::spawn(async move {
+                    let outcome = crate::runtime::providers::add(
+                        crate::runtime::providers::ProviderSetup::for_name(&name, api_key),
+                    )
+                    .await
+                    .map(|outcome| describe_setup(&outcome))
+                    // `{error:#}` walks the chain: the useful sentence is
+                    // usually the innermost context, not the outermost.
+                    .map_err(|error| format!("{error:#}"));
+                    if control
+                        .send(crate::control::UiCommand::ProviderSetupFinished(outcome))
+                        .await
+                        .is_err()
+                    {
+                        // The UI is gone, so there is nowhere to report to —
+                        // but the provider may well have been written, and a
+                        // silent drop would leave no record of that at all.
+                        tracing::warn!("provider setup finished after the UI closed");
+                    }
+                });
+                ExecutionOutcome::Continue
+            }
             UiEffect::Quit => ExecutionOutcome::Quit,
         };
         Ok(outcome)
@@ -163,6 +199,20 @@ pub(super) enum ExecutionOutcome {
 
 /// Write the current screen mode/layout and bundled theme back to the global
 /// config, `~/.pluto/config.toml`.
+/// One line for the transcript: what was added, and that a restart is
+/// needed. The restart is stated because the provider registry is built once
+/// at launch, so the new models are not selectable in this session.
+fn describe_setup(outcome: &crate::runtime::providers::SetupOutcome) -> String {
+    let models = match outcome.synced_models {
+        Some(count) => format!(", synced {count} models"),
+        None => String::new(),
+    };
+    format!(
+        "Added provider {}{models} — restart pluto to use it",
+        outcome.name
+    )
+}
+
 fn persist_ui_config(screen: &Screen, selection: &ThemeSelection, cli_state: &CliState) {
     if let Ok(path) = state_path()
         && let Err(error) = cli_state.store(&path)

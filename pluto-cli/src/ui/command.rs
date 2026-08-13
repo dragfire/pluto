@@ -25,6 +25,7 @@ pub const MODEL_SELECT_COMMAND: &str = "pluto.model.select";
 /// [`MODEL_SELECT_COMMAND`], which is session-scoped.
 pub const MODEL_SAVE_COMMAND: &str = "pluto.model.save";
 pub const AGENT_SELECT_COMMAND: &str = "pluto.agent.select";
+pub const PROVIDER_ADD_COMMAND: &str = "pluto.provider.add";
 pub const STATUSLINE_COMMAND: &str = "pluto.ui.statusline";
 pub const YOLO_COMMAND: &str = "pluto.ui.yolo";
 pub const ACTIVITY_COMMAND: &str = "pluto.ui.activity";
@@ -726,6 +727,19 @@ pub fn builtin_registry(
             ArgumentSchema::Enum(EnumSchema::new(agent_values)?),
         )?);
     }
+    builder.register_group(GroupDescriptor::new(
+        GroupId::new("pluto.provider")?,
+        CommandPath::new(["provider"])?,
+        "manage providers",
+        CommandOrigin::BuiltIn,
+    )?);
+    builder.register_command(CommandDescriptor::new(
+        CommandId::new(PROVIDER_ADD_COMMAND)?,
+        CommandPath::new(["provider", "add"])?,
+        "add a provider and store its credential",
+        ArgumentSchema::None,
+        CommandOrigin::BuiltIn,
+    )?);
     builder
         .command(command(
             LAYOUT_COMMAND,
@@ -1067,7 +1081,7 @@ mod tests {
     #[test]
     fn builtins_are_catalog_backed_and_deterministic() {
         let registry = test_registry();
-        assert_eq!(registry.commands().len(), 9);
+        assert_eq!(registry.commands().len(), 10);
         assert_eq!(registry.commands()[0].path().display(), "/theme");
         let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
         let ArgumentSchema::Enum(values) = theme.schema() else {

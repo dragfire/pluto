@@ -3,7 +3,8 @@ source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
 ────────────────────────────────────────────────────────────────────────────────
-▸ theme       choose a theme
+▸ provider    manage providers
+  theme       choose a theme
   agent       choose an agent
   layout      choose a layout
   statusline  show or hide status-line segments

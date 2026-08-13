@@ -679,6 +679,11 @@ impl ProvidersConfig {
         }
     }
 
+    /// The names of `[providers.*]` sections that are not built-in kinds.
+    pub fn additional_names(&self) -> impl Iterator<Item = &str> {
+        self.additional.keys().map(String::as_str)
+    }
+
     fn selectable_bare_models(&self) -> impl Iterator<Item = (String, String, String)> + '_ {
         let builtins = [
             ("openrouter", self.openrouter.as_ref()),

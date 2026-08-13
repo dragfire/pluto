@@ -10,6 +10,7 @@ use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::model::{ActivityDetail, Screen, UiLayout};
+use crate::ui::provider_setup::ProviderOption;
 use crate::ui::view;
 use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
@@ -99,6 +100,10 @@ pub enum Workload {
     /// model overlay. This covers live-region growth/shrink and repainting
     /// through the production frame pipeline.
     ModelPicker,
+    /// Provider selection followed by masked key entry in the onboarding
+    /// overlay. This covers the new modal's own input buffer and its live
+    /// redraw path without ever putting a credential in the composer.
+    ProviderSetup,
     /// Repeated navigation and repainting of the focused approval palette.
     /// The composer is intentionally absent for this workload, matching the
     /// production approval state rather than a normal palette-open screen.
@@ -440,6 +445,13 @@ impl RenderCase {
                 screen.open_agent_picker();
                 screen.handle_overlay_key(crate::ui::contract::Key::Char('r'));
             }
+            Workload::ProviderSetup => {
+                screen.set_provider_catalog(vec![
+                    ProviderOption::new("openrouter", "OpenRouter models", true, false),
+                    ProviderOption::new("opencode", "OpenCode Zen models", true, false),
+                ]);
+                screen.open_provider_setup();
+            }
             Workload::Approval => {
                 screen.on_event(AgentEvent::ApprovalRequested {
                     request_id: "benchmark-approval".into(),
@@ -591,6 +603,28 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
             driver
                 .render(&next, &previous_overlay)
                 .expect("virtual inline overlay redraw");
+            previous_overlay = next;
+        }
+    }
+    if case.workload == Workload::ProviderSetup {
+        let mut previous_overlay = frame.clone();
+        for key in std::iter::once(crate::ui::contract::Key::Enter).chain(
+            "sk-profile-provider-key"
+                .chars()
+                .map(crate::ui::contract::Key::Char),
+        ) {
+            let _ = case.screen.handle_overlay_key(key);
+            let layout = view::layout_with_registry(
+                &case.screen,
+                content_width,
+                case.size.height,
+                compiler.theme(),
+                &case.registry,
+            );
+            let next = compiler.compile_layout(layout, case.size);
+            driver
+                .render(&next, &previous_overlay)
+                .expect("virtual provider setup redraw");
             previous_overlay = next;
         }
     }
@@ -961,6 +995,18 @@ mod tests {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::ModelPicker,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn provider_setup_workload_exercises_masked_key_redraws() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::ProviderSetup,
             UiLayout::Transcript,
             Size::new(120, 40),
             Arc::clone(&registry),

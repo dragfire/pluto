@@ -29,6 +29,14 @@ pub struct IsolatedHome {
 }
 
 impl IsolatedHome {
+    pub fn empty() -> Self {
+        let root = tempfile::tempdir().expect("create isolated home");
+        std::fs::create_dir_all(root.path().join(".pluto")).expect("create isolated ~/.pluto");
+        Self {
+            root: Arc::new(root),
+        }
+    }
+
     pub fn mock_playback() -> Self {
         Self::with_config(
             r#"default_model = "mock/mock"

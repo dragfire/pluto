@@ -5,8 +5,8 @@ use std::fmt;
 use super::{
     ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, CLEAR_COMMAND, CommandId, CommandInvocation,
     CommandOrigin, CommandRegistry, CompletionItem, EXPAND_COMMAND, LAYOUT_COMMAND,
-    MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, ParsedArgument, QUIT_COMMAND, THEME_SELECT_COMMAND,
-    YOLO_COMMAND,
+    MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, QUIT_COMMAND,
+    THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
 use crate::ui::contract::UiEffect;
 use crate::ui::model::{ActivityDetail, Screen, UiLayout};
@@ -84,6 +84,7 @@ enum BuiltInCommand {
     Quit,
     Model { persist: bool },
     Agent,
+    ProviderAdd,
     Clear,
     Yolo,
     Activity,
@@ -96,6 +97,7 @@ enum DispatchPlan {
     Quit,
     Model { id: String, persist: bool },
     Agent(String),
+    ProviderAdd,
     Clear,
     Yolo,
     Activity(ActivityDetail),
@@ -130,6 +132,7 @@ pub(crate) fn dispatch(
         MODEL_SELECT_COMMAND => BuiltInCommand::Model { persist: false },
         MODEL_SAVE_COMMAND => BuiltInCommand::Model { persist: true },
         AGENT_SELECT_COMMAND => BuiltInCommand::Agent,
+        PROVIDER_ADD_COMMAND => BuiltInCommand::ProviderAdd,
         CLEAR_COMMAND => BuiltInCommand::Clear,
         YOLO_COMMAND => BuiltInCommand::Yolo,
         ACTIVITY_COMMAND => BuiltInCommand::Activity,
@@ -194,6 +197,14 @@ pub(crate) fn dispatch(
                 ));
             };
             DispatchPlan::Agent(name.to_string())
+        }
+        BuiltInCommand::ProviderAdd => {
+            if !invocation.arguments().is_empty() {
+                return Err(DispatchError::InvalidInvocation(
+                    "provider add accepts no arguments".into(),
+                ));
+            }
+            DispatchPlan::ProviderAdd
         }
         BuiltInCommand::Clear => {
             if !invocation.arguments().is_empty() {
@@ -272,6 +283,10 @@ pub(crate) fn dispatch(
                 .into_iter()
                 .collect()
         }
+        DispatchPlan::ProviderAdd => {
+            screen.open_provider_setup();
+            Vec::new()
+        }
         DispatchPlan::Clear => {
             screen.clear_input_and_dismiss();
             // The reducer drops the transcript but keeps the session header;
@@ -304,11 +319,12 @@ mod tests {
     use crate::ui::command::{
         AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, CommandDescriptor, CommandId,
         CommandInvocation, CommandOrigin, CommandPath, CommandRegistryBuilder, MODEL_SAVE_COMMAND,
-        MODEL_SELECT_COMMAND, ParsedArgument, PluginId, YOLO_COMMAND, builtin_registry,
-        test_registry,
+        MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, PluginId, YOLO_COMMAND,
+        builtin_registry, test_registry,
     };
     use crate::ui::contract::UiEffect;
     use crate::ui::model::{CementedItem, LiveContent, Screen};
+    use crate::ui::provider_setup::ProviderOption;
     use pluto_tui::theme::ThemeCatalog;
 
     /// `/agent <name>` must behave exactly like `/model`: ask the engine, and
@@ -351,6 +367,30 @@ mod tests {
         .expect_err("agent requires a value");
 
         assert!(matches!(error, DispatchError::InvalidInvocation(_)));
+    }
+
+    #[test]
+    fn dispatch_provider_add_opens_the_credential_setup_without_an_effect() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.set_provider_catalog(vec![ProviderOption::new(
+            "openrouter",
+            "Hundreds of models",
+            true,
+            false,
+        )]);
+        screen.input = "/provider add".to_string();
+
+        let effects = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(CommandId::new(PROVIDER_ADD_COMMAND).unwrap(), Vec::new()),
+        )
+        .expect("provider dispatch");
+
+        assert!(effects.is_empty());
+        assert!(screen.provider_setup().is_some());
+        assert!(screen.input_chars().is_empty());
     }
 
     #[test]

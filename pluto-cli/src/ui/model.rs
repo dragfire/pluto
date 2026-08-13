@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ui::command::{
     AGENT_SELECT_COMMAND, ArgumentSchema, CommandId, CommandParseError, CommandPath,
-    CommandRegistry, CompletionItem, MODEL_SELECT_COMMAND, STATUSLINE_COMMAND,
+    CommandRegistry, CompletionItem, MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND,
+    STATUSLINE_COMMAND,
 };
 use crate::ui::components::transcript::reasoning_may_clip;
 use crate::ui::toolview::is_truncated;
@@ -17,6 +18,7 @@ use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model_picker::{ModelChoice, ModelPickerState};
 use crate::ui::overlay::{OverlayAction, OverlayState};
+use crate::ui::provider_setup::{ProviderOption, ProviderSetupState};
 
 mod agent;
 
@@ -910,6 +912,7 @@ pub struct Screen {
     /// than looking like a dropped keystroke.
     pub(crate) queued_agent: Option<String>,
     agent_choices: Vec<AgentChoice>,
+    provider_choices: Vec<ProviderOption>,
     pending_agent_switch: Option<AgentSwitchIntent>,
     /// The active model id (e.g. `opencode/deepseek-v4-flash-free`), surfaced in
     /// the status line and written back as `default_model` on switch. Empty when
@@ -988,6 +991,7 @@ impl Screen {
             agent: "build".to_string(),
             queued_agent: None,
             agent_choices: Vec::new(),
+            provider_choices: Vec::new(),
             pending_agent_switch: None,
             model: String::new(),
             reasoning_effort: None,
@@ -1654,6 +1658,10 @@ impl Screen {
                     self.open_agent_picker();
                     return true;
                 }
+                if command.as_str() == PROVIDER_ADD_COMMAND {
+                    self.open_provider_setup();
+                    return true;
+                }
                 let descriptor = registry
                     .command(&command)
                     .expect("completion command exists");
@@ -1904,8 +1912,53 @@ impl Screen {
         self.overlay.as_ref()?.model_picker_ref()
     }
 
+    pub fn open_provider_setup(&mut self) {
+        self.palette = None;
+        // The composer is cleared and stays unused for the whole flow: the key
+        // is typed into the overlay's own buffer, never into `input`, because
+        // `submit_input` cements the composer to the transcript and persists
+        // it to `pluto.db`.
+        self.input.clear();
+        self.command_error = None;
+        self.overlay = Some(OverlayState::provider_setup(ProviderSetupState::new(
+            self.provider_choices.clone(),
+        )));
+    }
+
+    pub fn provider_setup(&self) -> Option<&ProviderSetupState> {
+        self.overlay.as_ref()?.provider_setup_ref()
+    }
+
+    /// The provider was added. Close the overlay and record it in the
+    /// transcript, since the setup UI itself leaves no trace.
+    pub fn finish_provider_setup(&mut self, summary: &str) {
+        if matches!(self.overlay, Some(OverlayState::ProviderSetup(_))) {
+            self.overlay = None;
+        }
+        self.cement_session_update(summary.to_string());
+    }
+
+    /// The runtime refused. Hand the reason back to the overlay so the user
+    /// can correct it in place rather than reopening and starting over.
+    pub fn fail_provider_setup(&mut self, reason: String) {
+        match self
+            .overlay
+            .as_mut()
+            .and_then(OverlayState::provider_setup_mut)
+        {
+            Some(setup) => setup.fail(reason),
+            // The overlay was closed under the in-flight request. The result
+            // still has to be visible, or the attempt vanishes silently.
+            None => self.cement_session_update(format!("Adding the provider failed: {reason}")),
+        }
+    }
+
     pub fn set_agent_catalog(&mut self, agents: Vec<AgentChoice>) {
         self.agent_choices = agents;
+    }
+
+    pub fn set_provider_catalog(&mut self, providers: Vec<ProviderOption>) {
+        self.provider_choices = providers;
     }
 
     pub fn agent_choices(&self) -> &[AgentChoice] {
@@ -3026,10 +3079,10 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 9);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 10);
         assert!(screen.palette_enter_with_registry(&registry));
-        assert_eq!(screen.input_chars(), "/theme ");
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 8);
+        assert_eq!(screen.input_chars(), "/provider ");
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 1);
         assert!(screen.palette_left_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/");
     }

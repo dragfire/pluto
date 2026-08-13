@@ -35,6 +35,15 @@ pub fn state_path() -> Result<PathBuf> {
     Ok(pluto_home()?.join("state.toml"))
 }
 
+/// Path to stored provider API keys, `~/.pluto/credentials.toml`.
+///
+/// Separate from `config.toml` so a live key is never in the file people
+/// copy between machines, paste into an issue, or commit. Written owner-only;
+/// see `pluto_engine::credentials`.
+pub fn credentials_path() -> Result<PathBuf> {
+    Ok(pluto_home()?.join("credentials.toml"))
+}
+
 /// Path to the synced model catalog, `~/.pluto/models.toml`.
 ///
 /// Machine-written like [`state_path`], and for the same reason: it is

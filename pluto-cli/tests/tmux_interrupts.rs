@@ -15,6 +15,43 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_config_is_recreated_before_the_tui_starts() {
+    if !require_tmux("tmux missing-config startup regression") {
+        return;
+    }
+
+    let session = TmuxSession::start(
+        IsolatedHome::empty(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace(),
+            width: 100,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto without config.toml");
+
+    let pane = session.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    assert!(
+        pane.contains("│ ›"),
+        "the TUI did not start with a recreated default config:\n{pane}"
+    );
+    let config = std::fs::read_to_string(session.home().join(".pluto/config.toml"))
+        .expect("default config was recreated");
+    assert!(
+        config.contains("active_provider = \"openrouter\""),
+        "default provider was not written:\n{config}"
+    );
+
+    session.send_ctrl_c().unwrap();
+    session.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
+    session.send_ctrl_c().unwrap();
+    assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn escape_cancels_provider_request_and_permits_another_prompt() {
     if !require_tmux("tmux Escape cancellation regression") {
         return;

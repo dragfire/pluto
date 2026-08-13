@@ -9,6 +9,7 @@ pub mod model;
 pub mod model_picker;
 pub mod overlay;
 pub mod profile;
+pub mod provider_setup;
 pub mod state;
 #[cfg(test)]
 pub mod test_utils;
