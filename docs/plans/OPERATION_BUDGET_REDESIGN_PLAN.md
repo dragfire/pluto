@@ -9,6 +9,29 @@ against the current engine, given a `## Status` block recording the two points
 where the code has since drifted from it, and moved to
 `docs/plans/done/FSM_REFACTOR_PLAN.md`.
 
+A review pass after the first implementation found four defects, all fixed:
+
+- **Active-time cleanup discarded queued control inputs.** The drain treated
+  every queued `AgentInput` as belonging to the dead operation, but the channel
+  also carries `ShutdownRequested` and `AgentSwitchRequested`. A shutdown
+  swallowed there left the actor alive with no sender able to stop it.
+  `drain_operation_inputs` now keeps control inputs in a `deferred` queue the
+  loop drains first, and the cancellation path — which had the same hazard —
+  goes through it too.
+- **The deadline was not a hard boundary.** `next_wake` is biased towards
+  inputs, so a ready tool completion beat an expired timer and could spawn the
+  next provider request; a busy queue postponed enforcement indefinitely. An
+  input that arrives after the deadline now only wins if `preempts_budget` says
+  it must (cancel, shutdown, agent switch).
+- **A large `max_active_secs` expired immediately.** `active_deadline` clamped
+  `Instant::checked_add` overflow to *now*, turning the largest expressible
+  budget into instant exhaustion — the opposite of the adjacent comment. It
+  returns `None` (no reachable deadline) instead.
+- **The v2 schema had no conformance test.** `every_emitted_event_kind_conforms_to_the_v2_schema`
+  now writes one record of every kind and terminal status through the production
+  `Recorder`, with payloads built from the engine's own types, and validates
+  them against the published file.
+
 Two deviations from the plan as written, both deliberate:
 
 - **The active-time tests use the real clock with a one-second budget, not a
@@ -18,6 +41,8 @@ Two deviations from the plan as written, both deliberate:
   past the pool's acquire timeout and the store fails, so the test measures the
   connection pool rather than the budget. The token and round-trip tests need no
   clock at all. See `operation_budget` in `pluto-engine/tests/agent_fsm_test.rs`.
+  The tracker's own deadline arithmetic is covered deterministically by unit
+  tests in `agent::budget`, which need no runtime clock.
 - **`cargo fmt --check` still reports `pluto-cli/src/bin/pluto-theme-watch.rs`.**
   That diff predates this work and the file is untouched on this branch, per the
   assumption below. Every file this change did touch is formatted.

@@ -19,8 +19,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-// Tokio's clock, not `std`'s: `tokio::time::pause` then makes the active-time
-// budget testable without sleeping through four real hours.
+// Tokio's clock rather than `std`'s, so the deadline this produces is the same
+// clock `tokio::time::sleep_until` waits on in the actor loop.
 use tokio::time::Instant;
 
 use crate::providers::TokenUsage;
@@ -318,24 +318,24 @@ impl OperationBudgetTracker {
         }
     }
 
-    /// The instant at which active time runs out, or `None` while the
-    /// operation is not consuming it.
+    /// The instant at which active time runs out.
+    ///
+    /// `None` means "no deadline to arm", which covers two cases the caller
+    /// treats identically: the operation is not currently consuming active
+    /// time, or the limit is so large it cannot be represented on this clock.
+    /// The second is why this returns `Option` rather than clamping — a
+    /// `max_active_secs` near `u64::MAX` overflows `Instant::checked_add`, and
+    /// substituting *now* would turn the largest expressible budget into
+    /// immediate exhaustion, which is precisely backwards.
     ///
     /// Recomputed by the caller on every state change rather than pinned once:
     /// a sleep held across an approval pause would fire against time the user
     /// spent deciding, which is exactly the time this budget excludes.
-    pub(super) fn active_deadline(&self, now: Instant) -> Option<Instant> {
+    pub(super) fn active_deadline(&self) -> Option<Instant> {
         let started = self.active_since?;
         let limit = self.budget.max_active_duration();
         let remaining = limit.saturating_sub(self.accumulated_active);
-        Some(
-            started
-                .checked_add(remaining)
-                // A remaining duration large enough to overflow the clock is
-                // unreachable rather than imminent; deferring it to `now` would
-                // fire the deadline immediately, which is the opposite.
-                .unwrap_or(now),
-        )
+        started.checked_add(remaining)
     }
 
     pub(super) fn usage(&self, now: Instant) -> BudgetUsage {
@@ -417,6 +417,63 @@ mod tests {
         assert_eq!(budget.limit_for(BudgetKind::ActiveTime), 60);
         assert_eq!(budget.limit_for(BudgetKind::TotalTokens), 500);
         assert_eq!(budget.max_active_duration(), Duration::from_secs(60));
+    }
+
+    /// A budget large enough to overflow the monotonic clock is unreachable,
+    /// not imminent. Clamping the overflow to *now* used to turn the largest
+    /// expressible `max_active_secs` into immediate exhaustion — the exact
+    /// opposite of what the number asks for.
+    #[tokio::test]
+    async fn an_unrepresentable_active_limit_arms_no_deadline() {
+        let mut tracker = OperationBudgetTracker::new(OperationBudget {
+            max_active_secs: NonZeroU64::MAX,
+            ..OperationBudget::default()
+        });
+        let now = Instant::now();
+        tracker.set_active(true, now);
+
+        assert!(
+            tracker.active_deadline().is_none(),
+            "an unreachable deadline must arm no timer rather than fire at once"
+        );
+        // The operation is still charged for the time it spends, so the usage
+        // report stays truthful even with no deadline to hit.
+        assert!(tracker.active_elapsed(now) < Duration::from_secs(1));
+    }
+
+    /// The ordinary case, for contrast: a representable limit does arm a
+    /// deadline, and only while the operation is active.
+    #[tokio::test]
+    async fn a_representable_active_limit_arms_a_deadline_only_while_active() {
+        let mut tracker = OperationBudgetTracker::new(OperationBudget {
+            max_active_secs: NonZeroU64::new(60).unwrap(),
+            ..OperationBudget::default()
+        });
+        assert!(
+            tracker.active_deadline().is_none(),
+            "an idle operation must not be on a clock"
+        );
+
+        let start = Instant::now();
+        tracker.set_active(true, start);
+        let deadline = tracker
+            .active_deadline()
+            .expect("an active operation is timed");
+        assert!(deadline >= start + Duration::from_secs(59));
+
+        // Leaving the active states banks the elapsed time and disarms the
+        // timer — this is what excludes approval latency from the budget.
+        tracker.set_active(false, start + Duration::from_secs(10));
+        assert!(tracker.active_deadline().is_none());
+        assert_eq!(tracker.active_elapsed(start), Duration::from_secs(10));
+
+        // Resuming charges only the remaining budget.
+        let resumed = start + Duration::from_secs(600);
+        tracker.set_active(true, resumed);
+        let deadline = tracker
+            .active_deadline()
+            .expect("resumed operations are timed");
+        assert_eq!(deadline, resumed + Duration::from_secs(50));
     }
 
     #[test]

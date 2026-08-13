@@ -533,6 +533,141 @@ mod tests {
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// The published schema is a contract with consumers who never compile
+    /// against these types, so it has to be checked against real emitted
+    /// records rather than reviewed by eye.
+    ///
+    /// Records are produced through the same `Recorder` production writes with,
+    /// and every payload is built from the engine's own types
+    /// (`BudgetKind::as_str`, `BudgetUsage`, `BudgetWarning`), so a renamed
+    /// field or a new terminal status fails here instead of silently shipping
+    /// a stream the schema rejects.
+    #[test]
+    fn every_emitted_event_kind_conforms_to_the_v2_schema() {
+        let schema_source = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("workspace root")
+                .join("docs/pluto.events.v2.schema.json"),
+        )
+        .expect("read the published v2 schema");
+        let schema: serde_json::Value =
+            serde_json::from_str(&schema_source).expect("the published schema is valid JSON");
+        assert_eq!(
+            schema["properties"]["schema_version"]["const"], EVENT_SCHEMA,
+            "the schema file and the emitted discriminator disagree"
+        );
+        let validator = jsonschema::validator_for(&schema).expect("compile the v2 schema");
+
+        let usage = pluto_engine::agent::BudgetUsage {
+            round_trips: 800,
+            active_millis: 1_234,
+            tool_calls: 42,
+            reported_input_tokens: 1_000,
+            reported_output_tokens: 200,
+        };
+        let warning = pluto_engine::agent::BudgetWarning::TokenUsageUnavailable;
+
+        // One of every kind the binary can write, including each terminal
+        // status: the schema closes both `kind` and `terminal.status`, so an
+        // unlisted value is a hard failure for a validating consumer.
+        let mut events = vec![
+            EventData::SessionStarted,
+            EventData::UserPrompt {
+                content: "fix it".to_string(),
+            },
+            EventData::AssistantDelta {
+                content: "working".to_string(),
+            },
+            EventData::ToolStarted {
+                id: "c1".to_string(),
+                name: "bash".to_string(),
+                args: "{}".to_string(),
+            },
+            EventData::ToolResult {
+                id: "c1".to_string(),
+                name: "bash".to_string(),
+                output: "ok".to_string(),
+                status: "ok",
+            },
+            EventData::ApprovalDenied {
+                request_id: "r1".to_string(),
+                calls: 1,
+                reasons: vec![ApprovalReason::SandboxUnavailable],
+            },
+            EventData::Usage {
+                input_tokens: 10,
+                output_tokens: 4,
+            },
+            EventData::Warning {
+                warning: warning.as_str(),
+                message: warning.message(),
+            },
+            EventData::BudgetExhausted {
+                budget: pluto_engine::agent::BudgetKind::RoundTrips.as_str(),
+                limit: 800,
+                usage,
+            },
+            EventData::Error {
+                message: "boom".to_string(),
+            },
+        ];
+        for kind in [
+            pluto_engine::agent::BudgetKind::ActiveTime,
+            pluto_engine::agent::BudgetKind::TotalTokens,
+        ] {
+            events.push(EventData::BudgetExhausted {
+                budget: kind.as_str(),
+                limit: 1,
+                usage,
+            });
+        }
+        for status in [
+            "completed",
+            "cancelled",
+            "faulted",
+            "budget_exhausted",
+            "infrastructure_failure",
+        ] {
+            events.push(EventData::Terminal { status });
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let events_path = dir.path().join("events.jsonl");
+        let mut recorder = Recorder::create(
+            &events_path,
+            "session-1".to_string(),
+            ResolvedRuntime {
+                provider_id: "openai-compatible".to_string(),
+                model: "provider/model".to_string(),
+                base_url: "https://example.test/v1".to_string(),
+                api_key_env: "OPENAI_API_KEY".to_string(),
+                budget: OperationBudget::default(),
+                command_timeout_secs: 120,
+                max_output_bytes: 1_024,
+                max_file_bytes: 1_024,
+                sandbox_runner: None,
+            },
+        )
+        .expect("create recorder");
+        let expected = events.len();
+        for event in events {
+            recorder.record(event).expect("record event");
+        }
+        drop(recorder);
+
+        let written = fs::read_to_string(&events_path).expect("read events");
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), expected, "every event must be written");
+        for line in lines {
+            let record: serde_json::Value =
+                serde_json::from_str(line).expect("each line is one JSON object");
+            if let Err(error) = validator.validate(&record) {
+                panic!("emitted record violates the published v2 schema: {error}\n{line}");
+            }
+        }
+    }
+
     #[test]
     fn parse_args_accepts_yolo_without_consuming_the_next_flag() {
         let parsed = parse_args(&[

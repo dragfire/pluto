@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::discriminant;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -553,6 +553,12 @@ impl AgentRunner {
         // life after a restart that has nothing to do with it. A single
         // `Option`, so rapid cycling lands on the last agent asked for.
         let mut pending_agent: Option<String> = None;
+        // Control inputs rescued from a drain, waiting to be processed. A local
+        // queue rather than a re-send on `input_tx`: re-sending would put them
+        // *behind* anything a frontend queued in the meantime, which is the
+        // wrong order for a shutdown, and would deadlock if the channel were
+        // full.
+        let mut deferred: VecDeque<AgentInput> = VecDeque::new();
 
         loop {
             // Charge active time only while the FSM is doing the work the
@@ -574,48 +580,80 @@ impl AgentRunner {
                     ),
                     now,
                 );
-                tracker.active_deadline(now)
+                tracker.active_deadline()
             });
 
-            let mut input = match next_wake(&mut input_rx, deadline).await {
-                Wake::Input(input) => *input,
+            // Control inputs preserved from a previous iteration's cleanup are
+            // owed processing before anything new is read.
+            let wake = match deferred.pop_front() {
+                Some(input) => Wake::Input(Box::new(input)),
+                None => next_wake(&mut input_rx, deadline).await,
+            };
+
+            let input = match wake {
                 Wake::ChannelClosed => break,
-                Wake::Deadline => {
-                    // Preempt whatever is running. The LLM task saves its
-                    // partial text during the join inside this call, so the
-                    // history is already coherent by the time the operation is
-                    // finalized below.
-                    halt_background_work(
-                        &mut llm_cancel,
-                        &mut llm_handle,
-                        &mut tool_handles,
-                        "active-time budget exhausted",
-                    )
-                    .await;
-                    // The completion and cancellation events those tasks just
-                    // produced describe an operation that is already over.
-                    // Delivering them would emit a second terminal event or
-                    // walk the FSM back out of `Idle`.
-                    while let Ok(stale) = input_rx.try_recv() {
-                        tracing::debug!(
-                            ?stale,
-                            "dropping input queued at the active-time deadline"
-                        );
+                Wake::Deadline => None,
+                Wake::Input(input) => {
+                    // The deadline is a boundary, not a suggestion. `next_wake`
+                    // is biased towards inputs, and an input is almost always
+                    // ready at a busy moment, so without this check a stream of
+                    // tool completions would keep winning the race and each one
+                    // could spawn the next provider request — postponing
+                    // enforcement indefinitely while the clock ran on.
+                    //
+                    // Only the inputs that must beat a budget do: the user
+                    // cancelling, the host shutting down, and an agent switch
+                    // (which changes no state and is queued anyway). Everything
+                    // else is internal traffic belonging to an operation that
+                    // is already over, and is dropped with it.
+                    let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+                    match (expired, preempts_budget(&input)) {
+                        (true, false) => {
+                            tracing::debug!(
+                                ?input,
+                                "dropping internal input that lost the active-time deadline"
+                            );
+                            None
+                        }
+                        _ => Some(*input),
                     }
-                    let unresolved = unresolved_calls(&state);
-                    if let Some(spent) = tracker.take() {
-                        self.terminate_for_budget(
-                            session_id,
-                            BudgetKind::ActiveTime,
-                            &spent,
-                            &unresolved,
-                        )
-                        .await?;
-                    }
-                    state = AgentState::Idle;
-                    self.apply_pending_agent(&mut pending_agent).await?;
-                    continue;
                 }
+            };
+
+            let Some(mut input) = input else {
+                // Preempt whatever is running. The LLM task saves its partial
+                // text during the join inside this call, so the history is
+                // already coherent by the time the operation is finalized
+                // below.
+                halt_background_work(
+                    &mut llm_cancel,
+                    &mut llm_handle,
+                    &mut tool_handles,
+                    "active-time budget exhausted",
+                )
+                .await;
+                // The completion and cancellation events those tasks just
+                // produced describe an operation that is already over.
+                // Delivering them would emit a second terminal event or walk
+                // the FSM back out of `Idle`. External control inputs are a
+                // different matter and are kept: a `ShutdownRequested` that
+                // arrived while this cleanup was running is the host asking to
+                // exit, and dropping it leaves the actor idle forever with its
+                // owner waiting on a join that never completes.
+                drain_operation_inputs(&mut input_rx, &mut deferred, "the active-time deadline");
+                let unresolved = unresolved_calls(&state);
+                if let Some(spent) = tracker.take() {
+                    self.terminate_for_budget(
+                        session_id,
+                        BudgetKind::ActiveTime,
+                        &spent,
+                        &unresolved,
+                    )
+                    .await?;
+                }
+                state = AgentState::Idle;
+                self.apply_pending_agent(&mut pending_agent).await?;
+                continue;
             };
             let previous = state.clone();
 
@@ -688,10 +726,9 @@ impl AgentRunner {
                 // Inputs accepted while cancellation was unacknowledged belong
                 // to the cancelled operation. In particular, a prompt queued
                 // behind CancelRequested must not spring to life after the
-                // join changes the state to Idle.
-                while let Ok(stale) = input_rx.try_recv() {
-                    tracing::debug!(?stale, "dropping input queued during cancellation");
-                }
+                // join changes the state to Idle. Shutdown and agent switches
+                // are not part of that operation and survive.
+                drain_operation_inputs(&mut input_rx, &mut deferred, "cancellation");
                 let unresolved = unresolved_calls(&state);
                 self.finalize_interrupted_turn(
                     session_id,
@@ -1599,6 +1636,46 @@ async fn next_wake(input_rx: &mut mpsc::Receiver<AgentInput>, deadline: Option<I
     }
 }
 
+/// Whether an input outranks an expired budget.
+///
+/// Deliberately tiny. Cancellation and shutdown are the user and the host
+/// asking for something they must get regardless of what the engine decided a
+/// microsecond earlier, and an agent switch changes no state at all — it is
+/// intercepted before the FSM and queued to the next boundary. Every other
+/// input is a background task reporting on work the budget has already ended.
+fn preempts_budget(input: &AgentInput) -> bool {
+    matches!(
+        input,
+        AgentInput::CancelRequested
+            | AgentInput::ShutdownRequested
+            | AgentInput::AgentSwitchRequested { .. }
+    )
+}
+
+/// Drop the queued inputs belonging to an operation that just ended, keeping
+/// the control inputs that outlive it.
+///
+/// The input channel carries two very different kinds of traffic: reports from
+/// this operation's background tasks, and external requests from the frontend.
+/// Ending an operation invalidates the first — delivering a `ToolCompleted` for
+/// a call that was just cancelled would walk the FSM back out of `Idle` — but
+/// says nothing about the second. A `ShutdownRequested` swallowed here leaves
+/// the actor running with nobody left to ask it to stop.
+fn drain_operation_inputs(
+    input_rx: &mut mpsc::Receiver<AgentInput>,
+    deferred: &mut VecDeque<AgentInput>,
+    reason: &str,
+) {
+    while let Ok(input) = input_rx.try_recv() {
+        if preempts_budget(&input) {
+            tracing::debug!(?input, reason, "preserving control input across cleanup");
+            deferred.push_back(input);
+        } else {
+            tracing::debug!(?input, reason, "dropping input queued during cleanup");
+        }
+    }
+}
+
 /// Stop every background task belonging to the current operation and wait for
 /// it to finish.
 ///
@@ -1672,8 +1749,74 @@ fn unresolved_calls(state: &AgentState) -> Vec<ToolCallId> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HashSet, resolve_grant};
+    use super::{
+        AgentInput, HashSet, VecDeque, drain_operation_inputs, preempts_budget, resolve_grant,
+    };
+    use crate::providers::ToolCallId;
     use crate::tools::{ApprovalPolicy, ApprovalReason, ExecutionPolicy, GrantResolution};
+    use tokio::sync::mpsc;
+
+    /// Ending an operation invalidates its background traffic but says nothing
+    /// about what the frontend asked for. A `ShutdownRequested` swallowed here
+    /// leaves the actor running with nobody left to stop it, and its owner
+    /// waiting on a join that never completes.
+    #[tokio::test]
+    async fn cleanup_drops_operation_traffic_and_keeps_control_inputs() {
+        let (tx, mut rx) = mpsc::channel(16);
+        for input in [
+            AgentInput::ToolCompleted {
+                id: ToolCallId::from("settled"),
+                result: "output".to_string(),
+            },
+            AgentInput::AgentSwitchRequested {
+                agent: "plan".to_string(),
+            },
+            AgentInput::StreamingStarted,
+            AgentInput::ShutdownRequested,
+            AgentInput::LlmCancelled,
+        ] {
+            tx.send(input).await.expect("queue input");
+        }
+
+        let mut deferred = VecDeque::new();
+        drain_operation_inputs(&mut rx, &mut deferred, "test");
+
+        // Order is preserved: a switch queued before a shutdown is still
+        // applied before the actor stops.
+        assert!(matches!(
+            deferred.pop_front(),
+            Some(AgentInput::AgentSwitchRequested { agent }) if agent == "plan"
+        ));
+        assert!(matches!(
+            deferred.pop_front(),
+            Some(AgentInput::ShutdownRequested)
+        ));
+        assert!(
+            deferred.is_empty(),
+            "only control inputs may survive an operation's cleanup"
+        );
+    }
+
+    /// The tie-break list is deliberately short, and each omission is a
+    /// decision: an input that merely reports on finished work must never be
+    /// able to outrank an expired budget, or a busy queue could postpone
+    /// enforcement indefinitely.
+    #[test]
+    fn only_control_inputs_outrank_an_expired_budget() {
+        assert!(preempts_budget(&AgentInput::CancelRequested));
+        assert!(preempts_budget(&AgentInput::ShutdownRequested));
+        assert!(preempts_budget(&AgentInput::AgentSwitchRequested {
+            agent: "plan".to_string()
+        }));
+
+        assert!(!preempts_budget(&AgentInput::StreamingStarted));
+        assert!(!preempts_budget(&AgentInput::LlmCancelled));
+        assert!(!preempts_budget(&AgentInput::ToolCompleted {
+            id: ToolCallId::from("call"),
+            result: String::new(),
+        }));
+        assert!(!preempts_budget(&AgentInput::Prompt("later".to_string())));
+    }
 
     #[test]
     fn ask_without_a_session_grant_requires_approval() {

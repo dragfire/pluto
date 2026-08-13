@@ -3491,6 +3491,70 @@ tools = "maybe"
             handle.await.unwrap().unwrap();
         }
 
+        /// A shutdown sent anywhere around the active-time deadline stops the
+        /// actor, staggered across the timer so no single interleaving is
+        /// assumed.
+        ///
+        /// This is a liveness check, not the regression guard for the
+        /// input-drain bug it was written alongside. The window in which
+        /// cleanup can swallow a queued control input is the sub-millisecond
+        /// span of `halt_background_work` plus the drain itself, and this test
+        /// verifiably does *not* hit it: reintroducing the bug leaves it
+        /// green, because a shutdown arriving even slightly later is received
+        /// normally on the next pass of the loop. The guard for that bug is
+        /// `runner::tests::cleanup_drops_operation_traffic_and_keeps_control_inputs`,
+        /// which drives the drain directly and does fail when it regresses.
+        /// What this test still earns: it exercises the real actor across the
+        /// deadline and would catch a shutdown path that deadlocks or never
+        /// terminates.
+        #[tokio::test]
+        async fn a_shutdown_racing_the_deadline_still_stops_the_actor() {
+            for offset_millis in [0, 500, 1_000, 1_050, 1_500] {
+                let (_runner, input_tx, event_rx, handle, _store) = build_budgeted_runner(
+                    "blocking",
+                    Arc::new(MockProvider::blocking(
+                        "blocking",
+                        vec![StreamEvent::TextChunk("partial".to_string())],
+                    )),
+                    vec![],
+                    ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+                    seconds_budget(1),
+                )
+                .await;
+
+                input_tx
+                    .send(AgentInput::Prompt("go".to_string()))
+                    .await
+                    .unwrap();
+
+                let sender = input_tx.clone();
+                let shutdown = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(offset_millis)).await;
+                    // The channel may already be closing if the actor stopped
+                    // first; that is a pass, not a failure.
+                    let _ = sender.send(AgentInput::ShutdownRequested).await;
+                });
+
+                let stopped = tokio::time::timeout(Duration::from_secs(10), handle).await;
+                assert!(
+                    stopped.is_ok(),
+                    "the actor never stopped with a shutdown sent {offset_millis}ms in; \
+                     it was most likely dropped during deadline cleanup"
+                );
+                stopped
+                    .expect("joined")
+                    .expect("task did not panic")
+                    .expect("run_loop returned an error");
+
+                shutdown.await.expect("shutdown sender panicked");
+                // `input_tx` was held alive across the join above, so the loop
+                // cannot have exited because every sender was dropped — it
+                // exited on the shutdown.
+                drop(input_tx);
+                drop(event_rx);
+            }
+        }
+
         fn tool_call_turn(id: &str, input_tokens: u32, output_tokens: u32) -> Vec<StreamEvent> {
             vec![
                 StreamEvent::ToolCalls(vec![ToolCall {
