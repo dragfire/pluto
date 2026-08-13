@@ -5,7 +5,7 @@ pub(crate) use sqlite::SqliteStore;
 use std::path::PathBuf;
 use thiserror::Error;
 
-use crate::agent::AgentState;
+use crate::agent::{AgentState, BudgetKind};
 use crate::providers::ToolCall;
 use crate::providers::ToolCallId;
 
@@ -105,6 +105,13 @@ pub enum ToolOutcome {
 pub enum InterruptionCause {
     UserCancellation,
     ProcessEnded,
+    /// The operation exhausted one of its budget dimensions.
+    ///
+    /// Carries the dimension because the annotation is what the *model* reads
+    /// on the next turn: "you ran out of time" and "you ran out of round trips"
+    /// call for different behavior from it, and a single generic string would
+    /// throw that away.
+    BudgetExhausted(BudgetKind),
 }
 
 impl InterruptionCause {
@@ -116,6 +123,15 @@ impl InterruptionCause {
             Self::ProcessEnded => {
                 "The preceding assistant reasoning, content, and tool activity was interrupted because the process ended and may be incomplete."
             }
+            Self::BudgetExhausted(BudgetKind::RoundTrips) => {
+                "The preceding assistant reasoning, content, and tool activity was interrupted because the operation reached its limit on provider round trips and may be incomplete. Continue from here if asked, and prefer batching independent tool calls into a single response."
+            }
+            Self::BudgetExhausted(BudgetKind::ActiveTime) => {
+                "The preceding assistant reasoning, content, and tool activity was interrupted because the operation reached its active-time limit and may be incomplete. Continue from here if asked, and prefer the most direct route to the goal."
+            }
+            Self::BudgetExhausted(BudgetKind::TotalTokens) => {
+                "The preceding assistant reasoning, content, and tool activity was interrupted because the operation reached its token limit and may be incomplete. Continue from here if asked, and keep further tool output narrow."
+            }
         }
     }
 
@@ -123,6 +139,9 @@ impl InterruptionCause {
         match self {
             Self::UserCancellation => "Tool call cancelled because the user interrupted the turn.",
             Self::ProcessEnded => "Tool call cancelled because the agent process ended.",
+            Self::BudgetExhausted(_) => {
+                "Tool call cancelled because the operation exhausted its budget."
+            }
         }
     }
 }

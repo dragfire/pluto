@@ -76,6 +76,42 @@ type = "openai"
         ))
     }
 
+    /// Like [`IsolatedHome::openai`], but the active agent runs under a
+    /// one-round-trip operation budget.
+    ///
+    /// A custom `[[agents]]` entry rather than a flag: the budget is agent
+    /// configuration, and driving it through the same TOML a user would write
+    /// is what makes the test cover the real path.
+    pub fn openai_with_round_trip_budget(base_url: &str, max_round_trips: usize) -> Self {
+        Self::with_config(&format!(
+            r#"default_model = "test/test-model"
+
+[agent]
+active = "capped"
+active_provider = "test"
+
+[[agents]]
+name = "capped"
+provider = ""
+system_prompt = "You are a test agent."
+
+[agents.budget]
+max_round_trips = {max_round_trips}
+
+[models."test/test-model"]
+max_context_size = 200000
+model = "test-model"
+provider = "test"
+
+[providers.test]
+api_key_env = "PLUTO_TEST_API_KEY"
+base_url = "{base_url}"
+model = "test-model"
+type = "openai"
+"#
+        ))
+    }
+
     fn with_config(config: &str) -> Self {
         let root = tempfile::tempdir().expect("create isolated home");
         let pluto = root.path().join(".pluto");

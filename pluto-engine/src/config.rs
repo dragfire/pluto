@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-use crate::agent::AgentSpec;
+use crate::agent::{AgentSpec, OperationBudget};
 use crate::tools::ApprovalPolicy;
 use std::collections::BTreeMap;
 use std::fs;
@@ -25,6 +25,20 @@ pub enum ConfigError {
         path: PathBuf,
         #[source]
         source: toml::de::Error,
+    },
+    /// A key that used to be supported and now has a replacement.
+    ///
+    /// Distinct from `Parse` because the two need different remedies and
+    /// `serde` cannot express this one: the engine deliberately tolerates
+    /// unknown keys (forward compatibility with newer Pluto versions writing
+    /// config an older binary reads), so a removed key would otherwise be
+    /// silently ignored and the user would run under a limit they thought they
+    /// had changed.
+    #[error("{path}: `{key}` was removed; use `{replacement}` instead")]
+    RemovedKey {
+        path: PathBuf,
+        key: String,
+        replacement: String,
     },
 }
 
@@ -182,8 +196,9 @@ pub struct OpenAiRuntimeConfig {
     pub base_url: String,
     #[serde(default = "default_runtime_api_key_env")]
     pub api_key_env: String,
-    #[serde(default = "default_runtime_max_turns")]
-    pub max_turns: usize,
+    /// Per-operation resource limits, as a `[runtime.budget]` table.
+    #[serde(default)]
+    pub budget: OperationBudget,
     #[serde(default = "default_runtime_command_timeout")]
     pub command_timeout_secs: u64,
     #[serde(default = "default_runtime_output_bytes")]
@@ -202,10 +217,6 @@ fn default_runtime_base_url() -> String {
 
 fn default_runtime_api_key_env() -> String {
     "OPENAI_API_KEY".to_string()
-}
-
-fn default_runtime_max_turns() -> usize {
-    80
 }
 
 fn default_runtime_command_timeout() -> u64 {
@@ -387,10 +398,62 @@ impl EngineConfig {
             path: path.clone(),
             source,
         })?;
-        let config: EngineConfig =
-            toml::from_str(&content).map_err(|source| ConfigError::Parse { path, source })?;
+        let document: toml::Table =
+            toml::from_str(&content).map_err(|source| ConfigError::Parse {
+                path: path.clone(),
+                source,
+            })?;
+        reject_removed_keys(&path, &document)?;
+        let config: EngineConfig = document
+            .try_into()
+            .map_err(|source| ConfigError::Parse { path, source })?;
         Ok(config)
     }
+}
+
+/// Reject keys that were removed rather than renamed.
+///
+/// Scoped to the exact locations where each key was once supported, on purpose.
+/// A whole-document search for `max_turns` would also fire on an unrelated key
+/// that happens to share the name inside, say, a provider's extra settings, and
+/// `deny_unknown_fields` on the containing structs would trade this precise
+/// error for a blanket rejection of every unknown key — including the ones a
+/// newer Pluto writes and this one should ignore.
+fn reject_removed_keys(path: &Path, document: &toml::Table) -> Result<()> {
+    const MAX_TURNS_REPLACEMENT: &str = "budget.max_round_trips";
+
+    if let Some(runtime) = document.get("runtime").and_then(toml::Value::as_table)
+        && runtime.contains_key("max_turns")
+    {
+        return Err(ConfigError::RemovedKey {
+            path: path.to_path_buf(),
+            key: "runtime.max_turns".to_string(),
+            replacement: format!("runtime.{MAX_TURNS_REPLACEMENT}"),
+        });
+    }
+
+    if let Some(agents) = document.get("agents").and_then(toml::Value::as_array) {
+        for (index, agent) in agents.iter().enumerate() {
+            let Some(agent) = agent.as_table() else {
+                continue;
+            };
+            if agent.contains_key("max_turns") {
+                // Name the agent rather than only the index: a user with eight
+                // custom agents should not have to count `[[agents]]` blocks.
+                let label = agent.get("name").and_then(toml::Value::as_str).map_or_else(
+                    || format!("agents[{index}]"),
+                    |name| format!("agents.{name}"),
+                );
+                return Err(ConfigError::RemovedKey {
+                    path: path.to_path_buf(),
+                    key: format!("{label}.max_turns"),
+                    replacement: format!("{label}.{MAX_TURNS_REPLACEMENT}"),
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 impl ProvidersConfig {
@@ -417,7 +480,62 @@ impl ProvidersConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::DEFAULT_MAX_ACTIVE_SECS;
     use crate::providers;
+
+    fn write_config(dir: &std::path::Path, body: &str) -> PathBuf {
+        let path = dir.join("pluto.toml");
+        fs::write(&path, body).expect("write config");
+        path
+    }
+
+    /// `max_turns` was removed, not renamed. The engine tolerates unknown keys
+    /// on purpose (a newer Pluto may write config an older binary reads), so
+    /// without this check a stale `max_turns` would be silently ignored and the
+    /// agent would run under a budget the user never chose.
+    #[test]
+    fn the_removed_max_turns_key_is_rejected_with_its_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let path = write_config(
+            dir.path(),
+            "[runtime]\nmodel = \"provider/model\"\nmax_turns = 40\n",
+        );
+        let error = EngineConfig::load(&path).expect_err("runtime.max_turns must be rejected");
+        let message = error.to_string();
+        assert!(message.contains("runtime.max_turns"), "{message}");
+        assert!(
+            message.contains("runtime.budget.max_round_trips"),
+            "{message}"
+        );
+
+        let path = write_config(
+            dir.path(),
+            "[[agents]]\nname = \"reviewer\"\nprovider = \"mock\"\nsystem_prompt = \"x\"\nmax_turns = 40\n",
+        );
+        let error = EngineConfig::load(&path).expect_err("agents max_turns must be rejected");
+        let message = error.to_string();
+        // Named, not indexed: a user with eight custom agents should not have
+        // to count `[[agents]]` blocks to find the one at fault.
+        assert!(message.contains("agents.reviewer.max_turns"), "{message}");
+    }
+
+    /// The removed-key check must not turn into a blanket unknown-key
+    /// rejection: an older binary reading config written by a newer one has to
+    /// keep working.
+    #[test]
+    fn unrelated_unknown_keys_are_still_tolerated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_config(
+            dir.path(),
+            "[agent]\nactive_provider = \"lmstudio\"\n\n[providers]\n\n[runtime]\nmodel = \"provider/model\"\nsome_future_key = 3\n\n[runtime.budget]\nmax_round_trips = 12\n",
+        );
+        let config = EngineConfig::load(&path).expect("unknown keys must not fail the load");
+        let runtime = config.runtime.expect("runtime section");
+        assert_eq!(runtime.budget.max_round_trips.get(), 12);
+        // The dimensions the file did not name keep their defaults.
+        assert_eq!(runtime.budget.max_active_secs, DEFAULT_MAX_ACTIVE_SECS);
+    }
 
     /// The interactive TUI reached tools through `ExecutionPolicy::default()`,
     /// whose 4 KiB budget truncated a 250-line source file mid-read and forced

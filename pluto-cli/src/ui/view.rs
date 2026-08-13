@@ -1791,6 +1791,45 @@ mod tests {
         }
     }
 
+    /// Budget exhaustion after partial work: the streamed answer and the
+    /// completed tool batch above it must survive, the notice must explain
+    /// which limit was hit and how to continue, and the composer must be back.
+    #[test]
+    fn golden_budget_exhausted_after_partial_work() {
+        for width in [40u16, 80u16] {
+            let mut screen = Screen::new();
+            screen.start_session("session-id", "tip");
+            screen.input = "refactor the budget".into();
+            screen.submit_input();
+            screen.on_event(AgentEvent::ToolStarted {
+                id: "read".to_string(),
+                name: "read_file".to_string(),
+                args: r#"{"path":"runner.rs"}"#.to_string(),
+            });
+            screen.on_event(AgentEvent::ToolResult {
+                id: "read".to_string(),
+                name: "read_file".to_string(),
+                output: "fn run_loop() {}".to_string(),
+                status: ToolStatus::Ok,
+            });
+            screen.on_text_chunk("I started the rewrite and ".to_string());
+            screen.on_event(AgentEvent::BudgetExhausted {
+                kind: pluto_engine::agent::BudgetKind::RoundTrips,
+                limit: 800,
+                usage: pluto_engine::agent::BudgetUsage {
+                    round_trips: 800,
+                    active_millis: 125_000,
+                    tool_calls: 1_600,
+                    reported_input_tokens: 12_000,
+                    reported_output_tokens: 3_400,
+                },
+            });
+            let frame = layout(&screen, width, 40, &Theme::dark());
+            let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
+            insta::assert_snapshot!(format!("budget-exhausted-{width}"), text.join("\n"));
+        }
+    }
+
     /// Pin that the selected palette row is actually reversed-video (the ANSI
     /// `\x1b[7m` attribute must be present, not just the `▸` marker).
     #[test]

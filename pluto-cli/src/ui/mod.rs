@@ -235,6 +235,98 @@ mod regression_seeds {
         assert!(!screen.is_busy());
     }
 
+    /// Budget exhaustion is terminal but not a failure. The seed guards the
+    /// whole contract in one place: the transcript survives, a tool that never
+    /// reported a result stops rendering as running, the approval state is
+    /// cleared, and the composer comes back editable.
+    #[test]
+    fn budget_exhaustion_ends_the_turn_without_losing_the_transcript() {
+        let mut screen = Screen::new();
+        screen.input = "audit the call sites".into();
+        screen.submit_input();
+        screen.on_text_chunk("Found them, rewriting now.".into());
+        screen.on_event(AgentEvent::ToolStarted {
+            id: "never-finishes".into(),
+            name: "bash".into(),
+            args: r#"{"command":"cargo build"}"#.into(),
+        });
+        assert!(screen.is_busy());
+
+        screen.on_event(AgentEvent::BudgetExhausted {
+            kind: pluto_engine::agent::BudgetKind::ActiveTime,
+            limit: 14_400,
+            usage: pluto_engine::agent::BudgetUsage {
+                round_trips: 120,
+                active_millis: 14_400_000,
+                tool_calls: 300,
+                reported_input_tokens: 0,
+                reported_output_tokens: 0,
+            },
+        });
+
+        let frame = view::layout(&screen, 80, 24, &Theme::dark());
+        let rendered = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("Found them, rewriting now."),
+            "partial work disappeared: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("active-time limit of 4h"),
+            "the notice must name the dimension and limit: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("Send a follow-up message to continue"),
+            "the notice must say how to continue: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("│ ›"),
+            "exhaustion did not restore the composer: {rendered:?}"
+        );
+        assert!(
+            !screen.is_busy(),
+            "the screen is still busy after a terminal event"
+        );
+    }
+
+    /// A budget *warning* is not terminal. Clearing busy state here would hand
+    /// the composer back while the engine is still streaming.
+    #[test]
+    fn a_budget_warning_leaves_the_turn_running() {
+        let mut screen = Screen::new();
+        screen.input = "keep going".into();
+        screen.submit_input();
+        screen.on_text_chunk("Working.".into());
+
+        screen.on_event(AgentEvent::BudgetWarning(
+            pluto_engine::agent::BudgetWarning::TokenUsageUnavailable,
+        ));
+
+        assert!(
+            screen.is_busy(),
+            "a nonterminal warning must not end the turn"
+        );
+        let frame = view::layout(&screen, 80, 24, &Theme::dark());
+        let rendered = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("did not report token usage"),
+            "the warning must be visible: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("Working."),
+            "the warning displaced the streamed answer: {rendered:?}"
+        );
+    }
+
     struct SharedWriter(Rc<RefCell<Vec<u8>>>);
 
     impl Write for SharedWriter {

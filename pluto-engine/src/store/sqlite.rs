@@ -6,7 +6,7 @@ use sqlx::{
 };
 
 use crate::{
-    agent::AgentState,
+    agent::{AgentState, BudgetKind},
     providers::ToolCallId,
     store::{
         HistoryEntry, HistoryError, HistoryStore, InterruptionCause, Message, Result, Role,
@@ -253,6 +253,15 @@ impl HistoryStore for SqliteStore {
                     let cause = || match interruption_cause.as_deref() {
                         Some("user_cancellation") => Ok(InterruptionCause::UserCancellation),
                         Some("process_ended") => Ok(InterruptionCause::ProcessEnded),
+                        Some("budget_round_trips") => {
+                            Ok(InterruptionCause::BudgetExhausted(BudgetKind::RoundTrips))
+                        }
+                        Some("budget_active_time") => {
+                            Ok(InterruptionCause::BudgetExhausted(BudgetKind::ActiveTime))
+                        }
+                        Some("budget_total_tokens") => {
+                            Ok(InterruptionCause::BudgetExhausted(BudgetKind::TotalTokens))
+                        }
                         other => Err(HistoryError::InvalidEntry {
                             session_id: session_id.to_string(),
                             detail: format!("unknown interruption cause {other:?}"),
@@ -391,9 +400,15 @@ impl HistoryStore for SqliteStore {
             return Ok(Vec::new());
         }
 
+        // These strings are on-disk data, not display text. The column is TEXT
+        // and unconstrained, so new variants need no migration — but a rename
+        // would orphan every row already written with the old spelling.
         let cause_text = match cause {
             InterruptionCause::UserCancellation => "user_cancellation",
             InterruptionCause::ProcessEnded => "process_ended",
+            InterruptionCause::BudgetExhausted(BudgetKind::RoundTrips) => "budget_round_trips",
+            InterruptionCause::BudgetExhausted(BudgetKind::ActiveTime) => "budget_active_time",
+            InterruptionCause::BudgetExhausted(BudgetKind::TotalTokens) => "budget_total_tokens",
         };
         let mut cancelled = Vec::new();
         for id in unresolved {

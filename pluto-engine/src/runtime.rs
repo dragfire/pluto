@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::agent::{
     Agent, AgentCatalog, AgentCatalogError, AgentError, AgentEvent, AgentInput, AgentRunner,
-    AgentSelection, AgentSpec, SpecResolver,
+    AgentSelection, AgentSpec, OperationBudget, SpecResolver,
 };
 use crate::config::{EngineConfig, ModelCapability, ReasoningEffort};
 use crate::history::History;
@@ -103,7 +103,7 @@ pub struct HeadlessOptions {
     base_url: String,
     api_key: String,
     api_key_env: String,
-    max_turns: usize,
+    budget: OperationBudget,
     command_timeout: Duration,
     max_output_bytes: usize,
     max_file_bytes: usize,
@@ -129,7 +129,7 @@ impl HeadlessOptions {
             base_url: base_url.into(),
             api_key: api_key.into(),
             api_key_env: api_key_env.into(),
-            max_turns: 80,
+            budget: OperationBudget::default(),
             command_timeout: Duration::from_secs(30),
             max_output_bytes: 4 * 1024,
             max_file_bytes: 1024 * 1024,
@@ -138,14 +138,25 @@ impl HeadlessOptions {
         }
     }
 
-    pub fn with_limits(
+    /// Per-operation resource limits.
+    ///
+    /// Deliberately separate from [`with_tool_limits`](Self::with_tool_limits):
+    /// operation policy ("how much work may this prompt cause") and per-command
+    /// resource caps ("how long may one shell command run") are set by
+    /// different people for different reasons, and the single `with_limits`
+    /// they used to share invited passing one when you meant the other.
+    pub fn with_operation_budget(mut self, budget: OperationBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Per-command resource caps applied to tool execution.
+    pub fn with_tool_limits(
         mut self,
-        max_turns: usize,
         command_timeout: Duration,
         max_output_bytes: usize,
         max_file_bytes: usize,
     ) -> Self {
-        self.max_turns = max_turns;
         self.command_timeout = command_timeout;
         self.max_output_bytes = max_output_bytes;
         self.max_file_bytes = max_file_bytes;
@@ -197,7 +208,7 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         provider: options.provider_id,
         system_prompt: "You are an expert software engineer operating non-interactively. Complete the requested task in the workspace, verify your work, and use tools as needed.".to_string(),
         tools: crate::agent::ToolFilter::All,
-        max_turns: options.max_turns,
+        budget: options.budget,
         max_history_bytes: None,
     });
     let (event_tx, event_rx) = mpsc::channel(1_024);

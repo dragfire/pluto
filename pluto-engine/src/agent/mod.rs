@@ -13,6 +13,7 @@ use crate::history::HistoryError;
 use crate::providers::ProviderError;
 use crate::tools::ToolError;
 
+mod budget;
 mod catalog;
 mod fsm;
 mod markdown;
@@ -31,6 +32,10 @@ mod history_tests;
 #[path = "replay.rs"]
 mod replay;
 
+pub use budget::{
+    BudgetKind, BudgetUsage, BudgetWarning, DEFAULT_MAX_ACTIVE_SECS, DEFAULT_MAX_ROUND_TRIPS,
+    OperationBudget,
+};
 pub use catalog::{
     AgentCatalog, AgentCatalogBuilder, AgentCatalogError, AgentDefinition, AgentSource,
 };

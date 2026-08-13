@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pluto.dev/schemas/pluto.events.v2.schema.json",
+  "title": "Pluto event stream record",
+  "description": "Adds the budget_exhausted and warning kinds, and the budget_exhausted terminal status. v1 closed `kind` to a fixed enum, so these are not additive to it; v1 remains the historical contract and is no longer emitted.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "sequence",
+    "timestamp",
+    "session_id",
+    "pluto_version",
+    "provider_id",
+    "model_id",
+    "kind"
+  ],
+  "properties": {
+    "schema_version": { "const": "pluto.events/v2" },
+    "sequence": { "type": "integer", "minimum": 1 },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "session_id": { "type": "string", "minLength": 1 },
+    "pluto_version": { "type": "string", "minLength": 1 },
+    "provider_id": { "type": "string", "minLength": 1 },
+    "model_id": { "type": "string", "minLength": 1 },
+    "kind": {
+      "enum": [
+        "session_started",
+        "user_prompt",
+        "assistant_delta",
+        "tool_started",
+        "tool_result",
+        "approval_denied",
+        "usage",
+        "warning",
+        "budget_exhausted",
+        "error",
+        "terminal"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "budget_exhausted" } }, "required": ["kind"] },
+      "then": {
+        "required": ["budget", "limit", "usage"],
+        "properties": {
+          "budget": { "enum": ["round_trips", "active_time", "total_tokens"] },
+          "limit": { "type": "integer", "minimum": 1 },
+          "usage": {
+            "type": "object",
+            "required": [
+              "round_trips",
+              "active_millis",
+              "tool_calls",
+              "reported_input_tokens",
+              "reported_output_tokens"
+            ],
+            "properties": {
+              "round_trips": { "type": "integer", "minimum": 0 },
+              "active_millis": { "type": "integer", "minimum": 0 },
+              "tool_calls": { "type": "integer", "minimum": 0 },
+              "reported_input_tokens": { "type": "integer", "minimum": 0 },
+              "reported_output_tokens": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "warning" } }, "required": ["kind"] },
+      "then": {
+        "required": ["warning", "message"],
+        "properties": {
+          "warning": { "enum": ["token_usage_unavailable"] },
+          "message": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "terminal" } }, "required": ["kind"] },
+      "then": {
+        "required": ["status"],
+        "properties": {
+          "status": {
+            "enum": [
+              "completed",
+              "cancelled",
+              "faulted",
+              "budget_exhausted",
+              "infrastructure_failure"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "additionalProperties": true
+}

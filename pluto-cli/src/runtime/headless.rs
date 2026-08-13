@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
-use pluto_engine::agent::{AgentEvent, ApprovalDecision, ToolStatus};
+use pluto_engine::agent::{AgentEvent, ApprovalDecision, BudgetUsage, OperationBudget, ToolStatus};
 use pluto_engine::config::{EngineConfig, OpenAiRuntimeConfig};
 use pluto_engine::history::History;
 use pluto_engine::runtime::HeadlessOptions;
@@ -16,7 +17,12 @@ use pluto_engine::tools::{ApprovalPolicy, ApprovalReason};
 use super::session;
 use crate::paths::{config_path, migrate_workspace_config};
 
-const EVENT_SCHEMA: &str = "pluto.events/v1";
+/// v2 adds the `budget_exhausted` and `warning` kinds. v1 closed `kind` to a
+/// fixed enum, so those are not an additive change to it — a v1 consumer
+/// validating against the published schema would reject the stream. The v1
+/// schema file stays on disk unchanged as the historical contract; the binary
+/// emits v2 only.
+const EVENT_SCHEMA: &str = "pluto.events/v2";
 
 #[derive(Debug, Default)]
 struct RunArgs {
@@ -28,7 +34,11 @@ struct RunArgs {
     base_url: Option<String>,
     api_key_env: Option<String>,
     provider_id: Option<String>,
-    max_turns: Option<usize>,
+    // Each budget dimension overrides independently: a caller raising the
+    // round-trip ceiling must not silently reset the others to their defaults.
+    max_round_trips: Option<NonZeroUsize>,
+    max_active_secs: Option<NonZeroU64>,
+    max_total_tokens: Option<NonZeroU64>,
     command_timeout_secs: Option<u64>,
     max_output_bytes: Option<usize>,
     max_file_bytes: Option<usize>,
@@ -41,7 +51,7 @@ struct ResolvedRuntime {
     model: String,
     base_url: String,
     api_key_env: String,
-    max_turns: usize,
+    budget: OperationBudget,
     command_timeout_secs: u64,
     max_output_bytes: usize,
     max_file_bytes: usize,
@@ -93,6 +103,17 @@ enum EventData {
     },
     Error {
         message: String,
+    },
+    /// A budget could not be enforced as configured. Nonterminal — the run
+    /// continues and still reaches one of the terminal statuses below.
+    Warning {
+        warning: &'static str,
+        message: &'static str,
+    },
+    BudgetExhausted {
+        budget: &'static str,
+        limit: u64,
+        usage: BudgetUsage,
     },
     Terminal {
         status: &'static str,
@@ -193,8 +214,8 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         api_key,
         runtime.api_key_env.clone(),
     )
-    .with_limits(
-        runtime.max_turns,
+    .with_operation_budget(runtime.budget)
+    .with_tool_limits(
         Duration::from_secs(runtime.command_timeout_secs),
         runtime.max_output_bytes,
         runtime.max_file_bytes,
@@ -288,6 +309,37 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                     AgentEvent::StreamUsage { input_tokens, output_tokens } => {
                         recorder.record(EventData::Usage { input_tokens, output_tokens })?;
                     }
+                    AgentEvent::BudgetWarning(warning) => {
+                        eprintln!("pluto: {}", warning.message());
+                        recorder.record(EventData::Warning {
+                            warning: warning.as_str(),
+                            message: warning.message(),
+                        })?;
+                    }
+                    // Terminal, but not a failure: the run stopped because it
+                    // used its allowance. Distinct from both `completed` and
+                    // `faulted` so a caller can tell "the task is done" from
+                    // "the task needs more budget" without parsing prose, and
+                    // exit code 3 says the same thing to a shell.
+                    AgentEvent::BudgetExhausted { kind, limit, usage } => {
+                        eprintln!(
+                            "pluto: stopped after exhausting its {} budget ({limit})",
+                            kind.label()
+                        );
+                        recorder.record(EventData::BudgetExhausted {
+                            budget: kind.as_str(),
+                            limit,
+                            usage,
+                        })?;
+                        recorder.record(EventData::Terminal { status: "budget_exhausted" })?;
+                        shutdown_actor(&runner, &mut loop_handle).await;
+                        // Partial work is real work: whatever the model
+                        // produced before it ran out still goes to stdout.
+                        let mut stdout = std::io::stdout().lock();
+                        stdout.write_all(final_text.as_bytes())?;
+                        stdout.flush()?;
+                        return Ok(3);
+                    }
                     AgentEvent::TurnComplete => {
                         recorder.record(EventData::Terminal { status: "completed" })?;
                         shutdown_actor(&runner, &mut loop_handle).await;
@@ -370,7 +422,18 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
             "--base-url" => parsed.base_url = Some(value.clone()),
             "--api-key-env" => parsed.api_key_env = Some(value.clone()),
             "--provider-id" => parsed.provider_id = Some(value.clone()),
-            "--max-turns" => parsed.max_turns = Some(value.parse().context("invalid --max-turns")?),
+            // `--max-turns` is gone rather than aliased; the fallthrough
+            // below rejects it by name so a stale wrapper script fails loudly
+            // instead of running under a default budget it never chose.
+            "--max-round-trips" => {
+                parsed.max_round_trips = Some(value.parse().context("invalid --max-round-trips")?)
+            }
+            "--max-active-secs" => {
+                parsed.max_active_secs = Some(value.parse().context("invalid --max-active-secs")?)
+            }
+            "--max-total-tokens" => {
+                parsed.max_total_tokens = Some(value.parse().context("invalid --max-total-tokens")?)
+            }
             "--command-timeout-secs" => {
                 parsed.command_timeout_secs =
                     Some(value.parse().context("invalid --command-timeout-secs")?)
@@ -394,7 +457,7 @@ fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Resul
         model: String::new(),
         base_url: "https://api.openai.com/v1/chat/completions".to_string(),
         api_key_env: "OPENAI_API_KEY".to_string(),
-        max_turns: 80,
+        budget: OperationBudget::default(),
         command_timeout_secs: 120,
         max_output_bytes: 64 * 1024,
         max_file_bytes: 16 * 1024 * 1024,
@@ -405,7 +468,18 @@ fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Resul
         model: args.model.clone().unwrap_or(config.model),
         base_url: args.base_url.clone().unwrap_or(config.base_url),
         api_key_env: args.api_key_env.clone().unwrap_or(config.api_key_env),
-        max_turns: args.max_turns.unwrap_or(config.max_turns),
+        budget: OperationBudget {
+            max_round_trips: args
+                .max_round_trips
+                .unwrap_or(config.budget.max_round_trips),
+            max_active_secs: args
+                .max_active_secs
+                .unwrap_or(config.budget.max_active_secs),
+            // `or` rather than `unwrap_or`: an absent flag must leave a
+            // configured cap alone, and there is no flag spelling that means
+            // "remove the cap".
+            max_total_tokens: args.max_total_tokens.or(config.budget.max_total_tokens),
+        },
         command_timeout_secs: args
             .command_timeout_secs
             .unwrap_or(config.command_timeout_secs),
@@ -509,7 +583,9 @@ mod tests {
             model: Some("cli-model".to_string()),
             base_url: Some("https://cli.example/v1".to_string()),
             api_key_env: Some("CLI_KEY".to_string()),
-            max_turns: Some(7),
+            // Only one budget dimension is overridden, to prove the other two
+            // fall through to configuration rather than being reset.
+            max_round_trips: NonZeroUsize::new(7),
             ..RunArgs::default()
         };
         let runtime = resolve_runtime(
@@ -519,7 +595,11 @@ mod tests {
                 model: "config-model".to_string(),
                 base_url: "https://config.example/v1".to_string(),
                 api_key_env: "CONFIG_KEY".to_string(),
-                max_turns: 40,
+                budget: OperationBudget {
+                    max_round_trips: NonZeroUsize::new(40).unwrap(),
+                    max_active_secs: NonZeroU64::new(900).unwrap(),
+                    max_total_tokens: NonZeroU64::new(5_000),
+                },
                 command_timeout_secs: 60,
                 max_output_bytes: 8_192,
                 max_file_bytes: 1024 * 1024,
@@ -529,8 +609,36 @@ mod tests {
         assert_eq!(runtime.model, "cli-model");
         assert_eq!(runtime.base_url, "https://cli.example/v1");
         assert_eq!(runtime.api_key_env, "CLI_KEY");
-        assert_eq!(runtime.max_turns, 7);
+        assert_eq!(runtime.budget.max_round_trips.get(), 7);
+        assert_eq!(runtime.budget.max_active_secs.get(), 900);
+        assert_eq!(
+            runtime.budget.max_total_tokens.map(NonZeroU64::get),
+            Some(5_000)
+        );
         assert_eq!(runtime.provider_id, "config-provider");
+    }
+
+    /// `--max-turns` was removed, not renamed. The unknown-argument path is
+    /// what makes a stale wrapper script fail loudly rather than silently run
+    /// under a default budget nobody chose.
+    #[test]
+    fn the_removed_max_turns_flag_is_rejected() {
+        let error = parse_args(&["--max-turns".to_string(), "40".to_string()])
+            .expect_err("--max-turns no longer exists");
+        assert!(
+            error.to_string().contains("--max-turns"),
+            "the error must name the rejected flag: {error}"
+        );
+    }
+
+    /// Zero is not a budget. `NonZero` parsing rejects it at the flag rather
+    /// than at the first provider call.
+    #[test]
+    fn a_zero_budget_flag_is_rejected() {
+        assert!(
+            parse_args(&["--max-round-trips".to_string(), "0".to_string()]).is_err(),
+            "zero round trips must not parse"
+        );
     }
 
     #[tokio::test]
@@ -585,7 +693,7 @@ mod tests {
 
         assert_eq!(run_inner(&args).await.unwrap(), 0);
         let recorded = fs::read_to_string(events).unwrap();
-        assert!(recorded.contains("\"schema_version\":\"pluto.events/v1\""));
+        assert!(recorded.contains("\"schema_version\":\"pluto.events/v2\""));
         assert!(recorded.contains("\"status\":\"completed\""));
         assert!(recorded.contains("\"content\":\"done\""));
         assert!(!recorded.contains("private"));

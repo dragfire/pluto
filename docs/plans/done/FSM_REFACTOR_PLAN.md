@@ -1,5 +1,25 @@
 # Event-Driven Agent FSM — Refactor Plan
 
+## Status
+
+Shipped. Every acceptance criterion in §7 is satisfied by the current engine:
+`AgentState`, `LlmPhase`, and `AgentInput` live in
+`pluto-engine/src/agent/protocol.rs`, `run_loop` is a long-lived actor in
+`pluto-engine/src/agent/runner.rs`, tools run concurrently, and the transition
+table is covered by `pluto-engine/tests/agent_fsm_test.rs`.
+
+Two things drifted after this plan landed, and the code — not this document —
+is authoritative on both:
+
+- `AgentState` gained a fifth variant, `AwaitingApproval`, for the tool-approval
+  flow described in `docs/ARCHITECTURE_PERMISSIONS.md`. §3.1's four-variant
+  claim is historical.
+- The `MAX_ITERATIONS = 80` turn-depth guard described in §4 and §7 was replaced
+  by the typed per-operation budget in
+  `docs/plans/OPERATION_BUDGET_REDESIGN_PLAN.md`. `max_turns` no longer exists.
+
+Retained for the §4 transition table, which the FSM tests still reference.
+
 ## 0. Context
 
 This plan supersedes an earlier sketch (a 4-variant `AgentState` with

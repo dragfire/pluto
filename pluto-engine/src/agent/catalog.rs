@@ -339,6 +339,7 @@ fn load(path: &Path, source: AgentSource) -> Result<AgentDefinition, AgentCatalo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::budget::OperationBudget;
 
     fn spec(name: &str, provider: &str) -> AgentSpec {
         AgentSpec {
@@ -346,7 +347,7 @@ mod tests {
             provider: provider.to_string(),
             system_prompt: "prompt".to_string(),
             tools: ToolFilter::All,
-            max_turns: 10,
+            budget: OperationBudget::default(),
             max_history_bytes: None,
         }
     }

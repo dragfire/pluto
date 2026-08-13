@@ -5,7 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use pluto_engine::agent::{AgentEvent, ToolBatchCall, ToolStatus};
+use pluto_engine::agent::{
+    AgentEvent, BudgetKind, BudgetUsage, BudgetWarning, ToolBatchCall, ToolStatus,
+};
 
 use crate::ui::toolview::{GROUP_MIN, is_groupable};
 
@@ -135,6 +137,10 @@ impl Screen {
             | AgentEvent::AgentSwitchAccepted { .. }
             | AgentEvent::AgentSwitchQueued { .. }
             | AgentEvent::AgentSwitchRejected { .. } => {}
+            AgentEvent::BudgetExhausted { kind, limit, usage } => {
+                self.on_budget_exhausted(kind, limit, &usage)
+            }
+            AgentEvent::BudgetWarning(warning) => self.on_budget_warning(warning),
             AgentEvent::Error(message) => self.on_error(message),
             AgentEvent::Notice(message) => self.on_notice(message),
         }
@@ -461,9 +467,69 @@ impl Screen {
         self.approval = None;
     }
 
+    /// The operation used up a budget dimension and stopped.
+    ///
+    /// Rendered as a notice, not an error: nothing failed, and colouring it red
+    /// would tell the user to go looking for a problem that does not exist.
+    /// Routed through `on_notice` so it clears exactly the in-flight state a
+    /// turn ending normally clears — a tool row left rendering as running under
+    /// a stopped operation is the failure mode this shares with every other
+    /// terminal event.
+    pub fn on_budget_exhausted(&mut self, kind: BudgetKind, limit: u64, usage: &BudgetUsage) {
+        self.on_notice(budget_exhausted_message(kind, limit, usage));
+    }
+
+    /// Nonterminal, so it deliberately does *not* go through `on_notice`: the
+    /// operation is still running, and clearing busy state here would leave the
+    /// composer editable while the engine is still working.
+    pub fn on_budget_warning(&mut self, warning: BudgetWarning) {
+        self.cement(LiveContent::Notice(warning.message().to_string()));
+    }
+
     pub fn on_usage(&mut self, input_tokens: u32, output_tokens: u32) {
         self.context_tokens = input_tokens;
         self.input_tokens = self.input_tokens.saturating_add(input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(output_tokens);
+    }
+}
+
+/// What the user is told when an operation runs out of budget.
+///
+/// Every dimension reports the limit that was hit *and* what was spent, because
+/// the two together are what make the message actionable. For round trips the
+/// calls-per-round-trip ratio is the actionable part: a run that batched well
+/// and still ran out needs a larger limit, while one that spent a round trip
+/// per call ran out because it serialized independent work, and raising the
+/// limit would only buy more of the same.
+fn budget_exhausted_message(kind: BudgetKind, limit: u64, usage: &BudgetUsage) -> String {
+    let detail = match kind {
+        BudgetKind::RoundTrips => format!(
+            "reached its limit of {limit} provider round trips after {} tool calls ({:.1} per round trip)",
+            usage.tool_calls,
+            usage.calls_per_round_trip()
+        ),
+        BudgetKind::ActiveTime => format!(
+            "reached its active-time limit of {} after {} round trips and {} tool calls",
+            format_seconds(limit),
+            usage.round_trips,
+            usage.tool_calls
+        ),
+        BudgetKind::TotalTokens => format!(
+            "reached its limit of {limit} tokens after {} round trips ({} in, {} out)",
+            usage.round_trips, usage.reported_input_tokens, usage.reported_output_tokens
+        ),
+    };
+    format!("Stopped: this request {detail}. Send a follow-up message to continue.")
+}
+
+/// Whole units only. A budget is configured in round numbers and read at a
+/// glance; "4h" is what the user set, and "4h 0m 0s" just costs them a second.
+fn format_seconds(seconds: u64) -> String {
+    match (seconds / 3_600, (seconds % 3_600) / 60, seconds % 60) {
+        (0, 0, secs) => format!("{secs}s"),
+        (0, mins, 0) => format!("{mins}m"),
+        (0, mins, secs) => format!("{mins}m {secs}s"),
+        (hours, 0, 0) => format!("{hours}h"),
+        (hours, mins, _) => format!("{hours}h {mins}m"),
     }
 }

@@ -108,12 +108,14 @@ pub struct AutoApprove;   // default; preserves today's behaviour exactly
   spawned task. Acceptable — ACP clients handle concurrent
   `session/request_permission`. Note it in the trait doc rather than serialising.
 
-Also in this phase, a typed turn-limit event. Turn exhaustion currently emits
-`AgentEvent::Error(String)` (`agent.rs:789-801`), which ACP would have to
-string-sniff to report `StopReason::MaxTurnRequests`. Add
-`AgentEvent::TurnLimitExceeded { max_turns, calls_dispatched }`. `AgentEvent` is
-matched exhaustively, so this forces every consumer site to be updated — that is
-the point; expect a `pluto-cli` transcript change and an insta golden update.
+The typed turn-limit event this phase originally proposed has already shipped,
+in a more general form: `docs/plans/OPERATION_BUDGET_REDESIGN_PLAN.md` replaced
+the `max_turns` fuse with a per-operation budget, and exhaustion now emits
+`AgentEvent::BudgetExhausted { kind, limit, usage }` rather than an
+`AgentEvent::Error` for ACP to string-sniff. Map `BudgetKind::RoundTrips` to
+`StopReason::MaxTurnRequests`; the other kinds have no exact ACP counterpart and
+should map to the closest general stop reason rather than being reported as
+errors.
 
 `pluto-cli` and `pluto run` are unaffected behaviourally: neither calls
 `with_approver`, so both get `AutoApprove`.

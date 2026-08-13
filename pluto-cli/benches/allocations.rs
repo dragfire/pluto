@@ -18,6 +18,7 @@ fn main() {
         (Workload::StreamingMarkdown, "markdown"),
         (Workload::ToolOutput, "tool"),
         (Workload::LargeToolCancellation, "large-tool-cancellation"),
+        (Workload::BudgetExhausted, "budget-exhausted"),
         (Workload::Overflow, "overflow"),
         (Workload::Resize, "resize"),
         (Workload::LargeCementAppend, "large-cement-append"),

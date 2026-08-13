@@ -298,7 +298,7 @@ mod tests {
         let path = dir.join("pluto.toml");
         fs::write(
             &path,
-            "[theme]\nname = \"dark\"\n\n[ui]\nresize_reflow_max_rows = 321\n\n[engine]\nmax_turns = 80\n",
+            "[theme]\nname = \"dark\"\n\n[ui]\nresize_reflow_max_rows = 321\n\n[engine]\nactive_provider = \"openrouter\"\n",
         )
         .unwrap();
 
@@ -306,7 +306,7 @@ mod tests {
 
         let content = fs::read_to_string(&path).unwrap();
         assert!(
-            content.contains("max_turns = 80"),
+            content.contains("active_provider = \"openrouter\""),
             "engine key lost:\n{content}"
         );
         assert!(

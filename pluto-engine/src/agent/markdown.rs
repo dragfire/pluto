@@ -10,8 +10,9 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use super::budget::OperationBudget;
 use super::catalog::{AgentCatalogError, AgentDefinition, AgentSource};
-use super::spec::{AgentSpec, ToolFilter, default_max_turns};
+use super::spec::{AgentSpec, ToolFilter};
 
 /// The fence that opens and closes the frontmatter block. `+++` rather than
 /// `---`: the block is TOML, and `---` is the YAML convention. Using the wrong
@@ -22,8 +23,9 @@ const FENCE: &str = "+++";
 /// The settings half of an agent file.
 ///
 /// `deny_unknown_fields` because the failure it prevents is silent: a
-/// `max_tokens = 40` typo for `max_turns` would otherwise parse cleanly and the
-/// agent would run with a limit the author never set.
+/// `max_tokens = 40` typo for `max_history_bytes` would otherwise parse cleanly
+/// and the agent would run with a limit the author never set. It is also what
+/// rejects the removed `max_turns` key here without a dedicated check.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Frontmatter {
@@ -40,8 +42,8 @@ struct Frontmatter {
     description: Option<String>,
     #[serde(default)]
     tools: ToolFilter,
-    #[serde(default = "default_max_turns")]
-    max_turns: usize,
+    #[serde(default)]
+    budget: OperationBudget,
     #[serde(default)]
     max_history_bytes: Option<usize>,
 }
@@ -106,7 +108,7 @@ pub(super) fn parse(
             provider: frontmatter.provider.unwrap_or_default(),
             system_prompt: body.to_string(),
             tools: frontmatter.tools,
-            max_turns: frontmatter.max_turns,
+            budget: frontmatter.budget,
             max_history_bytes: frontmatter.max_history_bytes,
         },
         source,
@@ -165,7 +167,10 @@ fn line_offset(text: &str, n: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use super::*;
+    use crate::agent::budget::DEFAULT_MAX_ACTIVE_SECS;
     use std::path::PathBuf;
 
     fn parse_str(name: &str, contents: &str) -> Result<AgentDefinition, AgentCatalogError> {
@@ -177,7 +182,7 @@ mod tests {
     fn a_full_file_round_trips_into_a_spec() {
         let definition = parse_str(
             "reviewer",
-            "+++\nname = \"reviewer\"\nprovider = \"openrouter\"\ndescription = \"Reviews\"\ntools = [\"read_file\"]\nmax_turns = 40\nmax_history_bytes = 2048\n+++\n\nYou review code.\n",
+            "+++\nname = \"reviewer\"\nprovider = \"openrouter\"\ndescription = \"Reviews\"\ntools = [\"read_file\"]\nmax_history_bytes = 2048\n\n[budget]\nmax_round_trips = 40\nmax_total_tokens = 1000\n+++\n\nYou review code.\n",
         )
         .expect("valid agent file");
 
@@ -190,7 +195,13 @@ mod tests {
             spec.tools,
             ToolFilter::Subset(vec!["read_file".to_string()])
         );
-        assert_eq!(spec.max_turns, 40);
+        assert_eq!(spec.budget.max_round_trips.get(), 40);
+        assert_eq!(
+            spec.budget.max_total_tokens.map(NonZeroU64::get),
+            Some(1000)
+        );
+        // Unnamed dimensions keep their defaults rather than resetting to zero.
+        assert_eq!(spec.budget.max_active_secs, DEFAULT_MAX_ACTIVE_SECS);
         assert_eq!(spec.max_history_bytes, Some(2048));
     }
 
@@ -199,7 +210,7 @@ mod tests {
         let definition = parse_str("reviewer", "+++\n+++\nYou review code.\n").expect("valid");
         assert_eq!(definition.name(), "reviewer");
         assert_eq!(definition.spec().provider, "");
-        assert_eq!(definition.spec().max_turns, default_max_turns());
+        assert_eq!(definition.spec().budget, OperationBudget::default());
         assert_eq!(definition.spec().tools, ToolFilter::All);
     }
 
@@ -213,10 +224,13 @@ mod tests {
 
     #[test]
     fn a_fence_inside_the_body_is_not_a_terminator() {
-        let definition =
-            parse_str("a", "+++\nmax_turns = 3\n+++\nUse +++ carefully.\n").expect("valid");
+        let definition = parse_str(
+            "a",
+            "+++\n[budget]\nmax_round_trips = 3\n+++\nUse +++ carefully.\n",
+        )
+        .expect("valid");
         assert_eq!(definition.spec().system_prompt, "Use +++ carefully.");
-        assert_eq!(definition.spec().max_turns, 3);
+        assert_eq!(definition.spec().budget.max_round_trips.get(), 3);
     }
 
     #[test]
@@ -230,7 +244,10 @@ mod tests {
     #[test]
     fn an_unterminated_fence_is_rejected() {
         assert!(matches!(
-            parse_str("a", "+++\nmax_turns = 3\nYou review code.\n"),
+            parse_str(
+                "a",
+                "+++\n[budget]\nmax_round_trips = 3\nYou review code.\n"
+            ),
             Err(AgentCatalogError::UnterminatedFrontmatter { .. })
         ));
     }
@@ -238,7 +255,7 @@ mod tests {
     #[test]
     fn an_empty_body_is_rejected_because_the_body_is_the_system_prompt() {
         assert!(matches!(
-            parse_str("a", "+++\nmax_turns = 3\n+++\n\n   \n"),
+            parse_str("a", "+++\n[budget]\nmax_round_trips = 3\n+++\n\n   \n"),
             Err(AgentCatalogError::EmptyBody { .. })
         ));
     }
@@ -249,6 +266,36 @@ mod tests {
     fn a_misspelled_key_is_an_error_rather_than_a_setting_that_does_nothing() {
         assert!(matches!(
             parse_str("a", "+++\nmax_tokens = 3\n+++\nPrompt.\n"),
+            Err(AgentCatalogError::Frontmatter { .. })
+        ));
+    }
+
+    /// `max_turns` was removed, not renamed. `deny_unknown_fields` is what
+    /// makes an unmigrated agent file fail loudly here instead of silently
+    /// running on the default budget.
+    #[test]
+    fn the_removed_max_turns_key_is_rejected() {
+        let error = parse_str("a", "+++\nmax_turns = 40\n+++\nPrompt.\n")
+            .expect_err("max_turns no longer exists");
+        let AgentCatalogError::Frontmatter { source, .. } = &error else {
+            panic!("expected a frontmatter parse error, got: {error}");
+        };
+        // The key lives in the parse error, not the wrapper: the wrapper names
+        // the file so the chain reads "which file" then "which key", and a
+        // caller printing only the top line would otherwise send the user
+        // hunting through a file for an unnamed problem.
+        assert!(
+            source.to_string().contains("max_turns"),
+            "the error must name the offending key: {source}"
+        );
+    }
+
+    /// A zero limit would mean "this agent may not do anything". `NonZero`
+    /// rejects it at parse time rather than at the first provider call.
+    #[test]
+    fn a_zero_budget_limit_is_rejected() {
+        assert!(matches!(
+            parse_str("a", "+++\n[budget]\nmax_round_trips = 0\n+++\nPrompt.\n"),
             Err(AgentCatalogError::Frontmatter { .. })
         ));
     }

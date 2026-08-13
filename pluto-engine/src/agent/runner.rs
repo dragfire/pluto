@@ -5,9 +5,11 @@ use std::sync::{Arc, RwLock};
 
 use futures::StreamExt;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
+use super::budget::{BudgetKind, OperationBudgetTracker};
 use super::fsm::transition;
 use super::protocol::{
     AgentEvent, AgentInput, AgentState, ApprovalCall, ApprovalDecision, LlmPhase, ToolBatchCall,
@@ -102,13 +104,13 @@ pub struct AgentRunner {
     execution_context: ExecutionContext,
     event_tx: mpsc::Sender<AgentEvent>,
     input_tx: mpsc::Sender<AgentInput>,
-    /// The behavior definition — which LLM, system prompt, tools, turn limit —
-    /// and the selection it was resolved from.
+    /// The behavior definition — which LLM, system prompt, tools, operation
+    /// budget — and the selection it was resolved from.
     ///
     /// Behind an `RwLock` so a frontend can hot-swap the agent or the model live
     /// without disturbing the actor loop. `run_loop` reads it at LLM-call spawn
-    /// time and at every turn-limit check, so a swap lands on the next turn and
-    /// carries the new agent's `max_turns` with it.
+    /// time and when it snapshots a budget for a newly accepted prompt, so a
+    /// swap lands on the next turn and carries the new agent's budget with it.
     active: RwLock<Active>,
     /// Re-resolves an `Arc<dyn Agent>` for a selection, enabling `set_model` and
     /// `set_agent`. `None` disables switching (unit tests; headless clients that
@@ -419,12 +421,9 @@ impl AgentRunner {
     }
 
     fn validate_configuration(&self) -> Result<()> {
-        if self.spec().max_turns() == 0 {
-            return Err(AgentError::Configuration(format!(
-                "agent '{}' must allow at least one turn",
-                self.spec().name()
-            )));
-        }
+        // No budget check here: every `OperationBudget` limit is a `NonZero`,
+        // so "this agent may not do anything" fails at deserialization rather
+        // than at the first provider call. That is the point of the type.
         if self.spec().max_history_bytes() < MIN_HISTORY_BYTES {
             return Err(AgentError::Configuration(format!(
                 "agent '{}' sets max_history_bytes = {} which is below the {MIN_HISTORY_BYTES}-byte \
@@ -519,7 +518,11 @@ impl AgentRunner {
         );
         self.validate_configuration()?;
 
-        let mut turns = 0usize;
+        // `None` between operations. Constructed when a prompt is accepted and
+        // dropped at every terminal boundary, which is what makes the budget
+        // per-operation rather than per-session: a follow-up prompt always
+        // starts from zero.
+        let mut tracker: Option<OperationBudgetTracker> = None;
         // The live FSM state, bootstrapped from the store.
         let persisted_state = self.history_store.get_state(session_id).await?;
         let mut state = match persisted_state {
@@ -543,12 +546,6 @@ impl AgentRunner {
         // CancellationToken for the live LLM task, if any.
         let mut llm_cancel: Option<CancellationToken> = None;
         let mut llm_handle: Option<AbortOnDropHandle<Result<()>>> = None;
-        // Tool calls dispatched across the whole run, against which `turns` is
-        // the divisor. A turn is one LLM round-trip however many calls it
-        // dispatches, so this ratio is what says whether the model is batching
-        // independent work or spending a round-trip per call — the difference
-        // between `max_turns` buying 80 actions and buying several hundred.
-        let mut calls_dispatched = 0usize;
         // An agent switch asked for while a turn was in flight, waiting for the
         // turn boundary. A loop local rather than runner or FSM state: the loop
         // already owns the authoritative answer to "is a turn running", and a
@@ -557,7 +554,69 @@ impl AgentRunner {
         // `Option`, so rapid cycling lands on the last agent asked for.
         let mut pending_agent: Option<String> = None;
 
-        while let Some(mut input) = input_rx.recv().await {
+        loop {
+            // Charge active time only while the FSM is doing the work the
+            // budget is meant to bound. `Idle` and `Faulted` are not the
+            // operation's time, and `AwaitingApproval` is the *user's* — an
+            // operation must not lose its budget to how long someone took to
+            // read an approval prompt.
+            //
+            // Recomputed at the top of every iteration rather than tracked as
+            // edges: the loop body already moves the state around through
+            // several paths, and a pinned timer that survived one of them would
+            // fire against time this budget excludes.
+            let now = Instant::now();
+            let deadline = tracker.as_mut().and_then(|tracker| {
+                tracker.set_active(
+                    matches!(
+                        state,
+                        AgentState::AwaitingLlm { .. } | AgentState::ExecutingTools { .. }
+                    ),
+                    now,
+                );
+                tracker.active_deadline(now)
+            });
+
+            let mut input = match next_wake(&mut input_rx, deadline).await {
+                Wake::Input(input) => *input,
+                Wake::ChannelClosed => break,
+                Wake::Deadline => {
+                    // Preempt whatever is running. The LLM task saves its
+                    // partial text during the join inside this call, so the
+                    // history is already coherent by the time the operation is
+                    // finalized below.
+                    halt_background_work(
+                        &mut llm_cancel,
+                        &mut llm_handle,
+                        &mut tool_handles,
+                        "active-time budget exhausted",
+                    )
+                    .await;
+                    // The completion and cancellation events those tasks just
+                    // produced describe an operation that is already over.
+                    // Delivering them would emit a second terminal event or
+                    // walk the FSM back out of `Idle`.
+                    while let Ok(stale) = input_rx.try_recv() {
+                        tracing::debug!(
+                            ?stale,
+                            "dropping input queued at the active-time deadline"
+                        );
+                    }
+                    let unresolved = unresolved_calls(&state);
+                    if let Some(spent) = tracker.take() {
+                        self.terminate_for_budget(
+                            session_id,
+                            BudgetKind::ActiveTime,
+                            &spent,
+                            &unresolved,
+                        )
+                        .await?;
+                    }
+                    state = AgentState::Idle;
+                    self.apply_pending_agent(&mut pending_agent).await?;
+                    continue;
+                }
+            };
             let previous = state.clone();
 
             // Intercepted ahead of the FSM: a switch is not a protocol input,
@@ -590,23 +649,13 @@ impl AgentRunner {
             }
 
             if matches!(input, AgentInput::ShutdownRequested) {
-                if let Some(token) = llm_cancel.take() {
-                    token.cancel();
-                }
-                if let Some(mut handle) = llm_handle.take()
-                    && let Err(error) = (&mut handle).await
-                    && !error.is_cancelled()
-                {
-                    tracing::warn!(%error, "LLM task failed while shutting down");
-                }
-                for (id, handle) in tool_handles.drain() {
-                    handle.abort();
-                    if let Err(error) = handle.await
-                        && !error.is_cancelled()
-                    {
-                        tracing::warn!(tool_call_id = %id.as_str(), %error, "tool task failed while shutting down");
-                    }
-                }
+                halt_background_work(
+                    &mut llm_cancel,
+                    &mut llm_handle,
+                    &mut tool_handles,
+                    "shutting down",
+                )
+                .await;
                 if matches!(
                     state,
                     AgentState::AwaitingLlm { .. }
@@ -629,23 +678,13 @@ impl AgentRunner {
                 if matches!(state, AgentState::Idle | AgentState::Faulted(_)) {
                     continue;
                 }
-                if let Some(token) = llm_cancel.take() {
-                    token.cancel();
-                }
-                if let Some(mut handle) = llm_handle.take()
-                    && let Err(error) = (&mut handle).await
-                    && !error.is_cancelled()
-                {
-                    tracing::warn!(%error, "LLM task failed while cancelling");
-                }
-                for (id, handle) in tool_handles.drain() {
-                    handle.abort();
-                    if let Err(error) = handle.await
-                        && !error.is_cancelled()
-                    {
-                        tracing::warn!(tool_call_id = %id.as_str(), %error, "tool task failed while cancelling");
-                    }
-                }
+                halt_background_work(
+                    &mut llm_cancel,
+                    &mut llm_handle,
+                    &mut tool_handles,
+                    "cancelling",
+                )
+                .await;
                 // Inputs accepted while cancellation was unacknowledged belong
                 // to the cancelled operation. In particular, a prompt queued
                 // behind CancelRequested must not spring to life after the
@@ -662,17 +701,8 @@ impl AgentRunner {
                 )
                 .await?;
                 state = AgentState::Idle;
-                if let Some(agent) = pending_agent.take() {
-                    let target = AgentSelection::new(agent.clone(), self.selection().model);
-                    let event = match self.apply(target).await {
-                        Ok(()) => AgentEvent::AgentSwitchAccepted { agent },
-                        Err(error) => AgentEvent::AgentSwitchRejected {
-                            agent,
-                            reason: error.to_string(),
-                        },
-                    };
-                    self.emit(event).await?;
-                }
+                tracker = None;
+                self.apply_pending_agent(&mut pending_agent).await?;
                 continue;
             }
 
@@ -683,15 +713,18 @@ impl AgentRunner {
                 // turn. Recorded through the same `record_prompt` path a
                 // frontend without a live loop uses, so every accepted prompt
                 // is persisted exactly once.
-                // `max_turns` is a per-operation budget, not a session-lifetime
-                // one: reset the counters here, at the single point where a
-                // *new, accepted* operation begins. This is deliberately not
-                // done on every transition into `Faulted` — only on an accepted
-                // prompt that follows one. A fault that resets itself for free
-                // (without a real new prompt behind it) would let a looping
-                // failure defeat the limit permanently.
-                turns = 0;
-                calls_dispatched = 0;
+                // The budget is per-operation, not per-session: a fresh
+                // tracker is built here, at the single point where a *new,
+                // accepted* operation begins. Deliberately not on every
+                // transition into `Faulted` — only on an accepted prompt that
+                // follows one. A fault that reset the budget for free, with no
+                // real prompt behind it, would let a looping failure defeat
+                // the limit permanently.
+                //
+                // The agent's budget is snapshotted now and used for the whole
+                // operation; a switch requested mid-operation stays queued
+                // until the terminal boundary.
+                tracker = Some(OperationBudgetTracker::new(self.spec().operation_budget()));
                 self.record_prompt(session_id, text).await?;
             }
 
@@ -765,29 +798,64 @@ impl AgentRunner {
                 };
             }
 
+            // The dimension that ran out, plus the calls that must be closed as
+            // cancelled so the persisted assistant tool-call message keeps a
+            // reply for every call it made. Resolved before any side effect of
+            // this iteration runs, because stopping means *not* performing them.
+            let mut budget_stop: Option<(BudgetKind, Vec<ToolCallId>)> = None;
+
+            if let AgentInput::LlmCompleted { usage, calls, .. } = &input
+                && let Some(tracker) = tracker.as_mut()
+            {
+                if let Some(warning) = tracker.record_usage(usage.as_ref()) {
+                    self.emit(AgentEvent::BudgetWarning(warning)).await?;
+                }
+                // A response that asks for no tools is a finished answer: the
+                // cap is spent, but nothing further will be spent either, so
+                // the operation completes normally rather than being stopped
+                // one step short of the reply the user is waiting for.
+                if tracker.tokens_exhausted() && !calls.is_empty() {
+                    budget_stop = Some((
+                        BudgetKind::TotalTokens,
+                        calls.iter().map(|call| call.id.clone()).collect(),
+                    ));
+                }
+            }
+
             let entering_llm = !matches!(previous, AgentState::AwaitingLlm { .. })
                 && matches!(next, AgentState::AwaitingLlm { .. });
-            if entering_llm {
-                // Read per turn, not once at boot: a swapped-in agent brings its
-                // own turn budget, and a cached limit would silently run the new
-                // agent under the old one's.
-                let max_turns = self.spec().max_turns();
-                if turns >= max_turns {
-                    // The ratio is the actionable half of this message. A run
-                    // that batched well and still ran out needs a larger limit;
-                    // one that spent a round-trip per call ran out because it
-                    // serialized independent work, and raising the limit would
-                    // only buy more of the same.
-                    let message = format!(
-                        "maximum turn limit ({max_turns}) exhausted after \
-                         {calls_dispatched} tool calls ({:.1} per turn)",
-                        calls_per_turn(calls_dispatched, turns)
-                    );
-                    next = AgentState::Faulted(message.clone());
-                    self.emit(AgentEvent::Error(message)).await?;
+            if entering_llm && budget_stop.is_none() {
+                // `get_or_insert_with` rather than an `if let`: entering
+                // `AwaitingLlm` always happens inside an operation, so a
+                // missing tracker is a bug — and the safe response to that bug
+                // is an enforced budget, not a silently unbounded run.
+                //
+                // The spec is read here, not cached at boot: an agent swapped
+                // in between operations brings its own budget, and a cached
+                // limit would run the new agent under the old one's.
+                let tracker = tracker.get_or_insert_with(|| {
+                    OperationBudgetTracker::new(self.spec().operation_budget())
+                });
+                if tracker.has_round_trip_available() {
+                    tracker.record_round_trip();
                 } else {
-                    turns += 1;
+                    // Checked before the request is spawned, so the limit is a
+                    // promise about requests actually sent.
+                    budget_stop = Some((BudgetKind::RoundTrips, Vec::new()));
                 }
+            }
+
+            if let Some((kind, unresolved)) = budget_stop {
+                // One exit for every dimension: whatever ran out, the operation
+                // closes its unresolved calls, records why it stopped, and
+                // lands in `Idle` ready for a follow-up prompt.
+                if let Some(spent) = tracker.take() {
+                    self.terminate_for_budget(session_id, kind, &spent, &unresolved)
+                        .await?;
+                }
+                state = AgentState::Idle;
+                self.apply_pending_agent(&mut pending_agent).await?;
+                continue;
             }
 
             if discriminant(&state) != discriminant(&next) {
@@ -859,7 +927,9 @@ impl AgentRunner {
                         batch_size = calls.len(),
                         "dispatching tool batch concurrently"
                     );
-                    calls_dispatched += calls.len();
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.record_dispatched_calls(calls.len());
+                    }
                     for call in calls {
                         let grant = match approval_reasons.get(&call.id) {
                             Some(GrantResolution::AutoApproved(_)) => {
@@ -943,7 +1013,9 @@ impl AgentRunner {
                             .collect(),
                     })
                     .await?;
-                    calls_dispatched += calls.len();
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.record_dispatched_calls(calls.len());
+                    }
                     for call in calls {
                         let grant = match approval_reasons.get(&call.id) {
                             Some(GrantResolution::AutoApproved(_)) => {
@@ -975,6 +1047,9 @@ impl AgentRunner {
                         calls,
                         stop_reason,
                         produced_text,
+                        // Already folded into the tracker above; this arm only
+                        // decides how a reply-less turn is announced.
+                        usage: _,
                     },
                 ) if calls.is_empty() => {
                     if *produced_text {
@@ -1023,23 +1098,11 @@ impl AgentRunner {
 
             state = next;
 
-            // The turn boundary a queued switch was waiting for.
-            if matches!(state, AgentState::Idle | AgentState::Faulted(_))
-                && let Some(agent) = pending_agent.take()
-            {
-                // Re-resolved rather than replayed from the resolve done at
-                // queue time: the model may have been switched in between, and
-                // a stale spec would run the new agent against the old model's
-                // provider and history budget.
-                let target = AgentSelection::new(agent.clone(), self.selection().model);
-                let event = match self.apply(target).await {
-                    Ok(()) => AgentEvent::AgentSwitchAccepted { agent },
-                    Err(error) => AgentEvent::AgentSwitchRejected {
-                        agent,
-                        reason: error.to_string(),
-                    },
-                };
-                self.emit(event).await?;
+            // The turn boundary a queued switch was waiting for — and the end
+            // of the operation the budget was tracking.
+            if matches!(state, AgentState::Idle | AgentState::Faulted(_)) {
+                tracker = None;
+                self.apply_pending_agent(&mut pending_agent).await?;
             }
         }
 
@@ -1052,14 +1115,74 @@ impl AgentRunner {
         for (_, handle) in tool_handles {
             handle.abort();
         }
-        tracing::info!(
-            turns,
-            max_turns = self.spec().max_turns(),
-            calls_dispatched,
-            calls_per_turn = calls_per_turn(calls_dispatched, turns),
-            "--- AGENT ACTOR LOOP SHUT DOWN ---"
-        );
+        tracing::info!("--- AGENT ACTOR LOOP SHUT DOWN ---");
         Ok(())
+    }
+
+    /// Apply an agent switch that was queued while a turn was in flight.
+    ///
+    /// Re-resolved rather than replayed from the resolve done at queue time:
+    /// the model may have been switched in between, and a stale spec would run
+    /// the new agent against the old model's provider and history budget.
+    async fn apply_pending_agent(&self, pending: &mut Option<String>) -> Result<()> {
+        let Some(agent) = pending.take() else {
+            return Ok(());
+        };
+        let target = AgentSelection::new(agent.clone(), self.selection().model);
+        let event = match self.apply(target).await {
+            Ok(()) => AgentEvent::AgentSwitchAccepted { agent },
+            Err(error) => AgentEvent::AgentSwitchRejected {
+                agent,
+                reason: error.to_string(),
+            },
+        };
+        self.emit(event).await
+    }
+
+    /// The single exit for an exhausted budget, shared by every dimension.
+    ///
+    /// Not an error and not a fault: the operation is over, but the session is
+    /// healthy. Unresolved calls are closed as cancelled so the persisted
+    /// assistant message keeps a reply for every call it made, a typed
+    /// interruption entry records *why* the work stopped (which the model reads
+    /// as context on the next turn), and the session lands in `Idle` where a
+    /// follow-up prompt starts a fresh budget.
+    ///
+    /// Ordering matters to frontends: the cancelled `ToolResult`s come first,
+    /// so nothing is still rendering as running when `BudgetExhausted` arrives.
+    async fn terminate_for_budget(
+        &self,
+        session_id: &str,
+        kind: BudgetKind,
+        tracker: &OperationBudgetTracker,
+        unresolved: &[ToolCallId],
+    ) -> Result<()> {
+        self.finalize_interrupted_turn(
+            session_id,
+            unresolved,
+            InterruptionCause::BudgetExhausted(kind),
+            false,
+        )
+        .await?;
+        self.history_store
+            .update_state(session_id, AgentState::Idle)
+            .await?;
+        let usage = tracker.usage(Instant::now());
+        tracing::info!(
+            budget = kind.as_str(),
+            limit = tracker.budget().limit_for(kind),
+            round_trips = usage.round_trips,
+            tool_calls = usage.tool_calls,
+            active_millis = usage.active_millis,
+            calls_per_round_trip = usage.calls_per_round_trip(),
+            "operation stopped: budget exhausted"
+        );
+        self.emit(AgentEvent::BudgetExhausted {
+            kind,
+            limit: tracker.budget().limit_for(kind),
+            usage,
+        })
+        .await
     }
 
     async fn finalize_interrupted_turn(
@@ -1222,6 +1345,12 @@ impl AgentRunner {
                                     // why (no `Done` event).
                                     stop_reason: None,
                                     produced_text,
+                                    // Usage rides on `Done`, which never
+                                    // arrived. This request contributes
+                                    // nothing to the token budget — the
+                                    // alternative, refusing to continue, would
+                                    // turn a provider quirk into a failure.
+                                    usage: None,
                                 })
                                 .await?;
                                 return Ok(());
@@ -1259,7 +1388,7 @@ impl AgentRunner {
                                 }
                                 StreamEvent::ToolCalls(mut stream_calls) => calls.append(&mut stream_calls),
                                 StreamEvent::Done { stop_reason, usage } => {
-                                    if let Some(usage) = usage {
+                                    if let Some(usage) = &usage {
                                         this.emit(AgentEvent::StreamUsage {
                                             input_tokens: usage.input_tokens,
                                             output_tokens: usage.output_tokens,
@@ -1289,6 +1418,7 @@ impl AgentRunner {
                                         calls,
                                         stop_reason: Some(stop_reason),
                                         produced_text,
+                                        usage,
                                     })
                                     .await?;
                                     return Ok(());
@@ -1424,11 +1554,82 @@ impl AgentRunner {
 /// call per turn means independent work is being serialized — the system
 /// message tells the model that a response's calls run concurrently (see
 /// [`system_message`]), and this is how you find out whether it listened.
-fn calls_per_turn(calls: usize, turns: usize) -> f64 {
-    if turns == 0 {
-        return 0.0;
+/// Why `run_loop` woke up.
+///
+/// The actor has exactly two sources of work — an input, or the operation
+/// running out of active time — and collapsing them into one type keeps the
+/// `select!` out of the loop body, where transition, persistence, and dispatch
+/// already live.
+#[derive(Debug)]
+enum Wake {
+    Input(Box<AgentInput>),
+    /// The operation's active-time budget expired while the FSM was in a state
+    /// that consumes it.
+    Deadline,
+    /// Every sender is gone; the actor is done.
+    ChannelClosed,
+}
+
+/// Wait for the next input, or for the active-time deadline, whichever lands
+/// first.
+///
+/// `deadline` is `None` whenever the operation is not consuming active time
+/// (`Idle`, `Faulted`, `AwaitingApproval`, or no operation at all), which is
+/// what excludes approval latency from the budget: there is simply no timer
+/// while the user is deciding.
+///
+/// The `select!` is `biased` so a queued input wins a tie with an expiring
+/// deadline. That matters for exactly one case: a cancellation that arrives in
+/// the same poll as the deadline must be handled as a cancellation, because the
+/// user asked for it and cancellation is what they will be told happened.
+async fn next_wake(input_rx: &mut mpsc::Receiver<AgentInput>, deadline: Option<Instant>) -> Wake {
+    let Some(deadline) = deadline else {
+        return match input_rx.recv().await {
+            Some(input) => Wake::Input(Box::new(input)),
+            None => Wake::ChannelClosed,
+        };
+    };
+    tokio::select! {
+        biased;
+        input = input_rx.recv() => match input {
+            Some(input) => Wake::Input(Box::new(input)),
+            None => Wake::ChannelClosed,
+        },
+        () = tokio::time::sleep_until(deadline) => Wake::Deadline,
     }
-    calls as f64 / turns as f64
+}
+
+/// Stop every background task belonging to the current operation and wait for
+/// it to finish.
+///
+/// The LLM task is *cancelled* rather than aborted so it reaches its own
+/// cleanup and saves the partial assistant text it has accumulated; the join
+/// that follows is what makes that saving ordered before the caller persists
+/// anything else. Tool tasks have no such text to keep, so they are aborted and
+/// joined for descendant-process cleanup.
+async fn halt_background_work(
+    llm_cancel: &mut Option<CancellationToken>,
+    llm_handle: &mut Option<AbortOnDropHandle<Result<()>>>,
+    tool_handles: &mut HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>,
+    reason: &str,
+) {
+    if let Some(token) = llm_cancel.take() {
+        token.cancel();
+    }
+    if let Some(mut handle) = llm_handle.take()
+        && let Err(error) = (&mut handle).await
+        && !error.is_cancelled()
+    {
+        tracing::warn!(%error, reason, "LLM task failed while stopping");
+    }
+    for (id, handle) in tool_handles.drain() {
+        handle.abort();
+        if let Err(error) = handle.await
+            && !error.is_cancelled()
+        {
+            tracing::warn!(tool_call_id = %id.as_str(), %error, reason, "tool task failed while stopping");
+        }
+    }
 }
 
 async fn save_assistant_turn(

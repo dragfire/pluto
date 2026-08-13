@@ -29,7 +29,7 @@ from harbor.models.trajectories import (
 )
 
 HARBOR_COMMIT = "97e65926410ba6b9cef15cd5d9bf9a0c700cef26"
-EVENT_SCHEMA = "pluto.events/v1"
+EVENT_SCHEMA = "pluto.events/v2"
 ATIF_SCHEMA = "ATIF-v1.7"
 
 
@@ -65,7 +65,9 @@ class PlutoAgent(BaseInstalledAgent):
         release_sha256: str | None = None,
         base_url: str | None = None,
         api_key_env: str = "OPENAI_API_KEY",
-        max_turns: int = 80,
+        max_round_trips: int = 800,
+        max_active_secs: int = 14400,
+        max_total_tokens: int | None = None,
         command_timeout_secs: int = 120,
         max_output_bytes: int = 65536,
         max_file_bytes: int = 16777216,
@@ -80,7 +82,11 @@ class PlutoAgent(BaseInstalledAgent):
             or "https://api.openai.com/v1/chat/completions"
         )
         self.api_key_env = api_key_env
-        self.max_turns = max_turns
+        self.max_round_trips = max_round_trips
+        self.max_active_secs = max_active_secs
+        # Opt-in: provider usage reporting is not universal, so a default cap
+        # would look like a guarantee it cannot keep.
+        self.max_total_tokens = max_total_tokens
         self.command_timeout_secs = command_timeout_secs
         self.max_output_bytes = max_output_bytes
         self.max_file_bytes = max_file_bytes
@@ -138,34 +144,39 @@ class PlutoAgent(BaseInstalledAgent):
             await environment.upload_file(local_prompt, str(self._PROMPT))
 
         workspace = environment.task_env_config.workdir or "."
-        command = shlex.join(
-            [
-                str(self._BINARY),
-                "run",
-                "--prompt-file",
-                str(self._PROMPT),
-                "--workspace",
-                workspace,
-                "--state-dir",
-                str(self._STATE),
-                "--events",
-                str(self._EVENTS),
-                "--model",
-                self.model_name,
-                "--base-url",
-                self.base_url,
-                "--api-key-env",
-                self.api_key_env,
-                "--max-turns",
-                str(self.max_turns),
-                "--command-timeout-secs",
-                str(self.command_timeout_secs),
-                "--max-output-bytes",
-                str(self.max_output_bytes),
-                "--max-file-bytes",
-                str(self.max_file_bytes),
-            ]
-        )
+        arguments = [
+            str(self._BINARY),
+            "run",
+            "--prompt-file",
+            str(self._PROMPT),
+            "--workspace",
+            workspace,
+            "--state-dir",
+            str(self._STATE),
+            "--events",
+            str(self._EVENTS),
+            "--model",
+            self.model_name,
+            "--base-url",
+            self.base_url,
+            "--api-key-env",
+            self.api_key_env,
+            "--max-round-trips",
+            str(self.max_round_trips),
+            "--max-active-secs",
+            str(self.max_active_secs),
+            "--command-timeout-secs",
+            str(self.command_timeout_secs),
+            "--max-output-bytes",
+            str(self.max_output_bytes),
+            "--max-file-bytes",
+            str(self.max_file_bytes),
+        ]
+        # Omitted when unset rather than passed as a sentinel: the binary reads
+        # an absent flag as "no token cap", which is the default.
+        if self.max_total_tokens is not None:
+            arguments.extend(["--max-total-tokens", str(self.max_total_tokens)])
+        command = shlex.join(arguments)
         result = await self.exec_as_agent(
             environment,
             command=command,
@@ -351,7 +362,10 @@ def trajectory_from_events(
             completion_tokens += value_out
             turn_prompt_tokens += value_in
             turn_completion_tokens += value_out
-        elif kind == "error":
+        elif kind in ("error", "warning"):
+            # Both carry a ready-to-read message and both belong in the
+            # transcript as system steps. They differ only in whether the run
+            # continued, which the terminal status already records.
             flush()
             steps.append(
                 Step(
@@ -359,6 +373,25 @@ def trajectory_from_events(
                     timestamp=record["timestamp"],
                     source="system",
                     message=str(record["message"]),
+                )
+            )
+        elif kind == "budget_exhausted":
+            # Recorded as a system step rather than dropped into the terminal
+            # status alone: a reader comparing runs needs to know the task ran
+            # out of allowance, and which dimension, not just that it stopped.
+            flush()
+            usage = record.get("usage", {})
+            steps.append(
+                Step(
+                    step_id=len(steps) + 1,
+                    timestamp=record["timestamp"],
+                    source="system",
+                    message=(
+                        f"stopped: {record.get('budget')} budget exhausted "
+                        f"(limit {record.get('limit')}, "
+                        f"{usage.get('round_trips', 0)} round trips, "
+                        f"{usage.get('tool_calls', 0)} tool calls)"
+                    ),
                 )
             )
     flush()

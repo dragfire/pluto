@@ -133,8 +133,9 @@ model }` with the `Arc<dyn Agent>` it resolved to, so the two cannot drift.
 `SpecResolver` (built by `bootstrap::spec_resolver` over the agent and model
 catalogs) re-derives the spec for any selection, and both `set_model` and
 `set_agent` funnel through one private `apply`. The history budget is re-derived
-per switch, and `max_turns` is read per turn rather than once at boot, so a
-swapped-in agent runs under its own limits.
+per switch, and the operation budget is snapshotted from the current spec at
+each accepted prompt rather than once at boot, so a swapped-in agent runs under
+its own limits.
 
 `AgentInput::AgentSwitchRequested` is intercepted at the top of `run_loop`
 *before* the FSM and never produces a transition. In `Idle`/`Faulted` it applies
@@ -171,7 +172,7 @@ the durable history is provider-valid and no cancelled work remains alive.
 - `AwaitingLlm { phase }` — an LLM stream is in flight (`spawn_llm_task`); `phase` is a data field (`Connecting` / `Streaming` / `Reasoning`), not a separate state — this collapsed a former three-state `Thinking`/`Streaming`/`Reasoning` split because the transition arms were identical (see the doc comment above `AgentState` in `agent/protocol.rs`).
 - `AwaitingApproval { request_id, calls, host_calls }` — the exact tool-call batch is persisted while the TUI asks whether its host-bound calls may run once. A stale response with another request id is ignored.
 - `ExecutingTools { pending }` — one or more tool calls running concurrently; `pending` is the set of call IDs not yet reported back.
-- `Faulted(String)` — recoverable failure (network error, max-turns exhaustion, unknown provider, a tool call outside the agent's `ToolFilter`). A `Prompt` while `Faulted` starts a fresh turn.
+- `Faulted(String)` — recoverable failure (network error, unknown provider, a tool call outside the agent's `ToolFilter`). A `Prompt` while `Faulted` starts a fresh turn. Budget exhaustion is deliberately *not* here: an operation that used its allowance did not fail, so it persists its partial work and returns to `Idle` with an `AgentEvent::BudgetExhausted` instead (see `agent::budget`).
 
 There is no generic confirmation state for every tool and no separate `Thinking`/`Finished` state. Approval is deliberately narrower: only a tool declaring `ExecutionRequirement::HostApproval` enters `AwaitingApproval`.
 

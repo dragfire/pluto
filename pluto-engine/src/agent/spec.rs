@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::DEFAULT_MAX_HISTORY_BYTES;
+use super::budget::OperationBudget;
 
 // ---------------------------------------------------------------------------
 // Agent behavior specification (trait + TOML adapter)
@@ -95,7 +96,7 @@ impl<'de> Deserialize<'de> for ToolFilter {
 }
 
 /// The behavior interface for an agent. Defines *what* the agent does
-/// (system prompt, which LLM, which tools, turn limit) — not *how* it runs
+/// (system prompt, which LLM, which tools, operation budget) — not *how* it runs
 /// (that's `AgentRunner`'s job).
 ///
 /// `AgentSpec` is the TOML-configurable adapter. Users who need custom
@@ -113,8 +114,13 @@ pub trait Agent: Send + Sync {
     /// Which tools this agent is allowed to use.
     fn allowed_tools(&self) -> ToolFilter;
 
-    /// Maximum LLM turns before the agent is forced into `Faulted`.
-    fn max_turns(&self) -> usize;
+    /// Resource limits for one operation (one accepted prompt and everything
+    /// it causes).
+    ///
+    /// Read per operation rather than cached at boot: an agent swapped in
+    /// mid-session brings its own budget, and a cached limit would run the new
+    /// agent under the old one's.
+    fn operation_budget(&self) -> OperationBudget;
 
     /// Approximate ceiling on conversation bytes per request. Defaulted so an
     /// agent that predates history trimming still gets a bounded prompt rather
@@ -141,7 +147,9 @@ pub const RESERVED_AGENTS: &[&str] = &["build", "plan"];
 /// provider = "claude"
 /// system_prompt = "You are a code reviewer..."
 /// tools = ["read_file"]
-/// max_turns = 40
+///
+/// [agents.budget]
+/// max_round_trips = 400
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSpec {
@@ -150,8 +158,11 @@ pub struct AgentSpec {
     pub system_prompt: String,
     #[serde(default = "ToolFilter::default")]
     pub tools: ToolFilter,
-    #[serde(default = "default_max_turns")]
-    pub max_turns: usize,
+    /// Per-operation resource limits. Defaulted as a whole *and* per field, so
+    /// omitting the table entirely and overriding a single dimension are both
+    /// valid.
+    #[serde(default)]
+    pub budget: OperationBudget,
     /// Conversation bytes per request, or `None` to size it from the serving
     /// model's context window.
     ///
@@ -163,10 +174,6 @@ pub struct AgentSpec {
     /// silently ran on the small-model floor.
     #[serde(default)]
     pub max_history_bytes: Option<usize>,
-}
-
-pub(super) fn default_max_turns() -> usize {
-    80
 }
 
 impl Agent for AgentSpec {
@@ -186,8 +193,8 @@ impl Agent for AgentSpec {
         self.tools.clone()
     }
 
-    fn max_turns(&self) -> usize {
-        self.max_turns
+    fn operation_budget(&self) -> OperationBudget {
+        self.budget
     }
 
     fn max_history_bytes(&self) -> usize {
@@ -211,7 +218,7 @@ impl AgentSpec {
             provider: String::new(),
             system_prompt: "You are an expert software engineer. Inspect the workspace, use the available tools when needed, and make precise, production-grade changes.".to_string(),
             tools: ToolFilter::All,
-            max_turns: default_max_turns(),
+            budget: OperationBudget::default(),
             max_history_bytes: None,
         }
     }
@@ -228,7 +235,7 @@ impl AgentSpec {
                 "list_directory".to_string(),
                 "search_files".to_string(),
             ]),
-            max_turns: default_max_turns(),
+            budget: OperationBudget::default(),
             max_history_bytes: None,
         }
     }

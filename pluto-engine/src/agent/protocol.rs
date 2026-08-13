@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::AgentError;
+use super::budget::{BudgetKind, BudgetUsage, BudgetWarning};
 use crate::config::ReasoningEffort;
-use crate::providers::{StopReason, ToolCall, ToolCallId};
+use crate::providers::{StopReason, TokenUsage, ToolCall, ToolCallId};
 use crate::tools::{ApprovalReason, GrantResolution};
 
 // ---------------------------------------------------------------------------
@@ -51,8 +52,11 @@ pub enum AgentState {
     /// `ToolFailed`. The `run_loop` mirrors this set with a `HashMap<String,
     /// JoinHandle>` for hard-abort on `CancelRequested`.
     ExecutingTools { pending: HashSet<ToolCallId> },
-    /// A recoverable failure (network error, max-turns overflow, unknown
-    /// provider). Recovery: `Faulted + Prompt -> AwaitingLlm` (D5). A late
+    /// A recoverable failure (network error, unknown provider, a tool call
+    /// outside the agent's filter). Recovery: `Faulted + Prompt ->
+    /// AwaitingLlm` (D5). Budget exhaustion is deliberately not a fault: an
+    /// operation that spent its allowance did not fail, so it lands in `Idle`.
+    /// A late
     /// `LlmFailed` arriving here is dropped — the first error is the root
     /// cause and is kept.
     Faulted(String),
@@ -138,6 +142,20 @@ pub enum AgentInput {
         /// whether a message was saved, which `save_assistant_turn` omits for
         /// empty turns) to decide whether to call one out.
         produced_text: bool,
+        /// Provider-reported token usage for *this* request, when the provider
+        /// sent any.
+        ///
+        /// Carried on the input as well as emitted as `AgentEvent::StreamUsage`
+        /// because the two consumers are different: the event is presentation,
+        /// while `run_loop` needs the number to enforce a token budget, and a
+        /// budget that reads its input off the rendering channel would depend
+        /// on a frontend being attached.
+        ///
+        /// `None` when the provider closed the stream without reporting usage.
+        /// That is not an error — most providers report it, some do not — but
+        /// it does mean a configured token cap cannot be enforced against this
+        /// request, which is what `BudgetWarning::TokenUsageUnavailable` says.
+        usage: Option<TokenUsage>,
     },
     /// LLM stream aborted with an unrecoverable error (network, parse, etc.).
     LlmFailed(AgentError),
@@ -221,6 +239,22 @@ pub enum AgentEvent {
         input_tokens: u32,
         output_tokens: u32,
     },
+    /// The operation ran out of budget and stopped. Terminal, and *not* an
+    /// error: partial work is already persisted, the session is back in `Idle`,
+    /// and a follow-up prompt continues from durable history under a fresh
+    /// budget.
+    ///
+    /// Emitted after the cancelled `ToolResult`s for any calls the operation
+    /// left unresolved, so a frontend that closes tool rows on their results
+    /// has nothing dangling when this arrives.
+    BudgetExhausted {
+        kind: BudgetKind,
+        limit: u64,
+        usage: BudgetUsage,
+    },
+    /// A budget could not be enforced as configured. Nonterminal: the operation
+    /// is still running and the remaining budgets still apply.
+    BudgetWarning(BudgetWarning),
     TurnComplete,
     TurnCancelled,
     /// The engine accepted a requested live model switch. Persistence policy is

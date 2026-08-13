@@ -417,6 +417,97 @@ async fn double_ctrl_c_during_active_turn_persists_process_ended_for_resume() {
     exit_cleanly(&resumed);
 }
 
+/// An operation that exhausts its budget must end like a turn that finished,
+/// not like one that crashed: the transcript survives, the composer comes back,
+/// no further provider work starts on its own, and a follow-up prompt is
+/// accepted and does start new work.
+///
+/// This needs the terminal because the contract spans key routing, the live
+/// region, and the composer — the engine test proves the event fires, but not
+/// that the user can type again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budget_exhaustion_restores_the_composer_and_permits_another_prompt() {
+    if !require_tmux("tmux budget exhaustion") {
+        return;
+    }
+    let mock_server = MockServer::start().await;
+    // Every response asks for another tool call, so nothing but the budget can
+    // end the operation.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(read_file_sse("README.md")),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let workspace = workspace();
+    let base_url = format!("{}/v1", mock_server.uri());
+    let session = TmuxSession::start(
+        IsolatedHome::openai_with_round_trip_budget(&base_url, 1),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace,
+            width: 100,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto in tmux");
+
+    wait_for_initial_composer(&session);
+    session.send_text("exhaust the budget").unwrap();
+    session.send_enter().unwrap();
+
+    let stopped = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("Stopped:") && pane.contains("│ ›")
+    });
+    assert!(
+        stopped.contains("exhaust the budget"),
+        "the prompt left the transcript:\n{stopped}"
+    );
+    assert!(
+        stopped.contains("Send a follow-up message to continue"),
+        "the notice does not say how to continue:\n{stopped}"
+    );
+    assert!(
+        stopped.contains("│ ›") && !stopped.contains("Thinking"),
+        "budget exhaustion did not restore an editable composer; running={}:\n{stopped}",
+        session.child_running()
+    );
+
+    // Exactly one request was permitted, and nothing restarted on its own.
+    let after_stop = chat_request_count(&mock_server).await;
+    assert_eq!(
+        after_stop, 1,
+        "the budget allowed a request it should have stopped before sending"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        chat_request_count(&mock_server).await,
+        1,
+        "work restarted without a new prompt"
+    );
+
+    // A follow-up prompt gets a fresh budget and really does start new work.
+    session.send_text("continue please").unwrap();
+    session.send_enter().unwrap();
+    wait_for_request_count(&mock_server, 2, &session).await;
+
+    session.send_ctrl_c().unwrap();
+    let confirmation =
+        session.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
+    assert!(
+        confirmation.contains("Press Ctrl+C again to exit"),
+        "exit confirmation did not appear:\n{confirmation}"
+    );
+    session.send_ctrl_c().unwrap();
+    assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
+}
+
 async fn wait_for_request_count(server: &MockServer, expected: usize, session: &TmuxSession) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -482,6 +573,27 @@ fn tool_call_sse(command: &str) -> String {
                 "id": "e2e-bash",
                 "type": "function",
                 "function": {"name": "bash", "arguments": arguments}
+            }]},
+            "finish_reason": "tool_calls"
+        }]
+    });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+/// A `read_file` call rather than a `bash` one: `read_file` needs no approval,
+/// so the operation keeps taking round trips instead of parking in
+/// `AwaitingApproval` — which is a state the active-time budget deliberately
+/// excludes and the round-trip budget cannot end.
+fn read_file_sse(path: &str) -> String {
+    let arguments = serde_json::json!({"path": path}).to_string();
+    let chunk = serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "e2e-read",
+                "type": "function",
+                "function": {"name": "read_file", "arguments": arguments}
             }]},
             "finish_reason": "tool_calls"
         }]

@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
+use pluto_engine::agent::{
+    AgentEvent, ApprovalCall, BudgetKind, BudgetUsage, ToolBatchCall, ToolStatus,
+};
 use pluto_engine::config::ModelDescriptor;
 use pluto_engine::tools::ApprovalReason;
 
@@ -62,6 +64,12 @@ pub enum Workload {
     StreamingMarkdown,
     ToolOutput,
     LargeToolCancellation,
+    /// An operation stopped by its budget after a completed tool batch and a
+    /// partial answer. A distinct terminal shape from `LargeToolCancellation`:
+    /// it cements a multi-line notice *below* retained streamed content and
+    /// clears running tools in the same frame, so the repaint spans the live
+    /// region rather than replacing it.
+    BudgetExhausted,
     Overflow,
     Resize,
     /// Repeated `TurnComplete` cycles with tall answers through the ordinary
@@ -209,6 +217,38 @@ impl RenderCase {
                     status: ToolStatus::Cancelled,
                 });
                 screen.on_event(AgentEvent::TurnCancelled);
+            }
+            Workload::BudgetExhausted => {
+                screen.input = "audit every call site".to_string();
+                screen.submit_input();
+                screen.on_event(AgentEvent::ToolStarted {
+                    id: "search".into(),
+                    name: "search_files".into(),
+                    args: r#"{"pattern":"max_turns"}"#.into(),
+                });
+                screen.on_event(AgentEvent::ToolResult {
+                    id: "search".into(),
+                    name: "search_files".into(),
+                    output: (0..400)
+                        .map(|line| format!("pluto-engine/src/agent/runner.rs:{line}: match"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    status: ToolStatus::Ok,
+                });
+                screen.on_text_chunk(
+                    "I have found the call sites and started rewriting them, but ".to_string(),
+                );
+                screen.on_event(AgentEvent::BudgetExhausted {
+                    kind: BudgetKind::RoundTrips,
+                    limit: 800,
+                    usage: BudgetUsage {
+                        round_trips: 800,
+                        active_millis: 3_600_000,
+                        tool_calls: 1_240,
+                        reported_input_tokens: 4_000_000,
+                        reported_output_tokens: 900_000,
+                    },
+                });
             }
             Workload::Overflow => {
                 screen.on_text_chunk(

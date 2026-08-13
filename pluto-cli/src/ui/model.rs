@@ -1171,6 +1171,12 @@ impl Screen {
                         pluto_engine::history::InterruptionCause::ProcessEnded => {
                             "Interrupted because Pluto exited".to_string()
                         }
+                        // Restored from history, so the usage numbers the live
+                        // notice carried are gone. The dimension is what a
+                        // reader of an old transcript needs anyway.
+                        pluto_engine::history::InterruptionCause::BudgetExhausted(kind) => {
+                            format!("Stopped: reached the {} limit", kind.label())
+                        }
                     }));
                     continue;
                 }
@@ -1312,6 +1318,12 @@ impl Screen {
                         }
                         pluto_engine::history::InterruptionCause::ProcessEnded => {
                             "Interrupted because Pluto exited".to_string()
+                        }
+                        // Restored from history, so the usage numbers the live
+                        // notice carried are gone. The dimension is what a
+                        // reader of an old transcript needs anyway.
+                        pluto_engine::history::InterruptionCause::BudgetExhausted(kind) => {
+                            format!("Stopped: reached the {} limit", kind.label())
                         }
                     }));
                 }

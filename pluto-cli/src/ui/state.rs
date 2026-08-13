@@ -422,6 +422,8 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
         | AgentEvent::ToolStarted { .. }
         | AgentEvent::ToolResult { .. }
         | AgentEvent::StreamUsage { .. }
+        | AgentEvent::BudgetExhausted { .. }
+        | AgentEvent::BudgetWarning(_)
         | AgentEvent::TurnComplete
         | AgentEvent::TurnCancelled
         | AgentEvent::Error(_)
