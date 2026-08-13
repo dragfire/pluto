@@ -79,6 +79,10 @@ impl<'a> ExecuteContext<'a> {
                 }
                 ExecutionOutcome::Continue
             }
+            UiEffect::SubmitSteer(request) => {
+                self.runner.steer(request).await?;
+                ExecutionOutcome::Continue
+            }
             UiEffect::CancelAgent => {
                 self.runner.cancel().await?;
                 ExecutionOutcome::Continue

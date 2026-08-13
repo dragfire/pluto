@@ -8,6 +8,58 @@ use crate::config::ReasoningEffort;
 use crate::providers::{StopReason, TokenUsage, ToolCall, ToolCallId};
 use crate::tools::{ApprovalReason, GrantResolution};
 
+pub const MAX_PENDING_STEERS: usize = 8;
+pub const MAX_PENDING_STEER_BYTES: usize = 32 * 1024;
+
+/// Identity assigned by a frontend to one steering message.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SteerId(String);
+
+impl SteerId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for SteerId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SteerId {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+/// A user message to insert before the operation's next model request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteerRequest {
+    pub id: SteerId,
+    pub text: String,
+}
+
+impl SteerRequest {
+    pub fn new(id: impl Into<SteerId>, text: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerRejection {
+    NoActiveOperation,
+    DuplicateId,
+    QueueLimit,
+    ByteLimit,
+    OperationCancelled,
+    OperationTerminated,
+    PersistenceFailed,
+}
+
 // ---------------------------------------------------------------------------
 // Persistent FSM state
 // ---------------------------------------------------------------------------
@@ -29,12 +81,12 @@ use crate::tools::{ApprovalReason, GrantResolution};
 /// variant change) and are not recovery-critical.
 ///
 /// Stored in the `agent_states` table as serde JSON. Persisted only when the
-/// state **variant** changes (D2) so a crash mid-turn leaves a recoverable
+/// state **variant** changes (D2) so a crash mid-operation leaves a recoverable
 /// record rather than a stuck `AwaitingLlm` row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentState {
-    /// No turn in progress. The agent is waiting for an `AgentInput::Prompt`
-    /// to begin a new turn.
+    /// No operation in progress. The agent is waiting for an `AgentInput::Prompt`
+    /// to begin a new operation.
     Idle,
     /// An LLM stream is in flight. A background `spawn_llm_task` is running.
     AwaitingLlm { phase: LlmPhase },
@@ -86,7 +138,7 @@ pub enum LlmPhase {
 /// Split into external and internal variants (D9, marked in the body below):
 /// a frontend reaches only the external ones through `AgentRunner`, since the
 /// internal ones are reports from background tasks and a frontend that could
-/// forge them could drive the FSM into a state no real turn produces.
+/// forge them could drive the FSM into a state no real operation produces.
 ///
 /// `TextChunk`/`ReasoningChunk` are deliberately absent — they are `AgentEvent`s
 /// on the rendering channel, not control flow (D10).
@@ -94,7 +146,7 @@ pub enum LlmPhase {
 pub enum AgentInput {
     // ── External (frontend → engine via AgentRunner::prompt() / AgentRunner::cancel()) ──
     /// A prompt from any source (CLI, CI, web, test). In `Idle` this begins a
-    /// turn; in `Faulted` this recovers; in other states it is dropped+logged.
+    /// operation; in `Faulted` this recovers; in other states it is dropped+logged.
     Prompt(String),
     /// The frontend requested to cancel the current operation.
     CancelRequested,
@@ -110,9 +162,11 @@ pub enum AgentInput {
     ///
     /// State-neutral: `run_loop` intercepts it before the FSM runs, so it never
     /// produces a transition. It travels on the input channel anyway because
-    /// only the loop knows whether a turn is in flight and can therefore decide
+    /// only the loop knows whether an operation is in flight and can therefore decide
     /// between applying it now and deferring it to the next `Idle`.
     AgentSwitchRequested { agent: String },
+    /// Queue a user message for the next model request in the active operation.
+    Steer(SteerRequest),
 
     // ── Internal (background tasks → run_loop via private input_tx) ──
     /// Assistant tokens started arriving. Updates `AwaitingLlm.phase` to
@@ -125,22 +179,22 @@ pub enum AgentInput {
     /// token AND on every assistant→reason switch.
     ReasoningStarted,
     /// LLM stream finished successfully. `calls` is the set of tool calls the
-    /// model requested (possibly empty, which ends the turn). `spawn_llm_task`
+    /// model requested (possibly empty, which may end the operation). `spawn_llm_task`
     /// saves accumulated text before sending this.
     LlmCompleted {
         calls: Vec<ToolCall>,
         /// How the stream ended: `Some(reason)` from a `Done` event, `None`
         /// when the provider closed the stream without one — the connection
-        /// just went away. The two cannot be collapsed: an empty turn that
+        /// just went away. The two cannot be collapsed: an empty model request that
         /// ended with a clean `EndTurn` is "no reply", while one whose stream
         /// silently stopped is a failure, and both would otherwise read
         /// identically as an empty live region.
         stop_reason: Option<StopReason>,
-        /// Whether the turn produced any assistant text. Empty turns must not
+        /// Whether the model request produced assistant text. Empty requests must not
         /// pass as normal completions — a model that streams only reasoning
         /// and stops leaves the UI looking hung — so `run_loop` uses this (not
         /// whether a message was saved, which `save_assistant_turn` omits for
-        /// empty turns) to decide whether to call one out.
+        /// empty requests) to decide whether to call one out.
         produced_text: bool,
         /// Provider-reported token usage for *this* request, when the provider
         /// sent any.
@@ -255,8 +309,18 @@ pub enum AgentEvent {
     /// A budget could not be enforced as configured. Nonterminal: the operation
     /// is still running and the remaining budgets still apply.
     BudgetWarning(BudgetWarning),
-    TurnComplete,
-    TurnCancelled,
+    OperationComplete,
+    OperationCancelled,
+    SteerQueued {
+        id: SteerId,
+    },
+    SteerApplied {
+        id: SteerId,
+    },
+    SteerRejected {
+        id: SteerId,
+        reason: SteerRejection,
+    },
     /// The engine accepted a requested live model switch. Persistence policy is
     /// deliberately absent; frontends decide whether the validated selection
     /// should be written to their preferences.
@@ -276,8 +340,8 @@ pub enum AgentEvent {
     AgentSwitchAccepted {
         agent: String,
     },
-    /// The switch is valid but a turn is in flight, so it will be applied when
-    /// the turn ends.
+    /// The switch is valid but an operation is in flight, so it will be applied when
+    /// the operation ends.
     ///
     /// A distinct variant rather than silence: the user pressed a key and the
     /// agent visibly did not change, and without this the only honest reading of
@@ -292,7 +356,7 @@ pub enum AgentEvent {
         reason: String,
     },
     Error(String),
-    /// A turn completed but produced no reply: the model hit its token limit
+    /// A model request completed but produced no reply: the model hit its token limit
     /// before emitting text (`StopReason::MaxTokens`) or simply ended without
     /// text (`StopReason::EndTurn`). Muted, not an error — the stream done,
     /// there is just nothing to show, and an empty live region would otherwise

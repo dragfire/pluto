@@ -23,12 +23,12 @@ impl Screen {
     /// single-threaded) runner — there is no live background task racing this
     /// call, so there is nothing to wait for.
     pub fn cancel(&mut self) {
-        self.on_turn_cancelled();
+        self.on_operation_cancelled();
     }
 
     /// Escape against a real, still-running engine: request cancellation
     /// without declaring the turn over. The composer stays locked
-    /// (`Screen::is_cancelling`) until `AgentEvent::TurnCancelled` confirms
+    /// (`Screen::is_cancelling`) until `AgentEvent::OperationCancelled` confirms
     /// the actor loop actually reached `Idle` — the old task can still be
     /// mid-flight (in-flight tool `JoinHandle`s, a not-yet-aborted LLM
     /// stream) and could still emit events between now and then.
@@ -48,7 +48,7 @@ impl Screen {
     /// pressed, the old task's stray in-flight events (a text chunk already
     /// queued before the cancellation token landed, a tool result racing the
     /// abort) must not make the composer look re-armed — only
-    /// `AgentEvent::TurnCancelled` (via `on_turn_complete`) may clear
+    /// `AgentEvent::OperationCancelled` (via `on_operation_complete`) may clear
     /// `Cancelling`.
     fn mark_busy(&mut self) {
         if !matches!(self.busy, BusyState::Cancelling) {
@@ -127,8 +127,11 @@ impl Screen {
                 input_tokens,
                 output_tokens,
             } => self.on_usage(input_tokens, output_tokens),
-            AgentEvent::TurnComplete => self.on_turn_complete(),
-            AgentEvent::TurnCancelled => self.on_turn_cancelled(),
+            AgentEvent::OperationComplete => self.on_operation_complete(),
+            AgentEvent::OperationCancelled => self.on_operation_cancelled(),
+            AgentEvent::SteerQueued { .. } => {}
+            AgentEvent::SteerApplied { id } => self.apply_steer(&id),
+            AgentEvent::SteerRejected { id, reason } => self.reject_steer(&id, reason),
             // `UiState` consumes model-switch acknowledgements so the screen
             // can commit only after engine acceptance. Keep this lower-level
             // event mapper exhaustive for callers that feed it directly.
@@ -341,7 +344,7 @@ impl Screen {
 
     /// Cement a held batch in dispatch order, grouping successful compatible
     /// calls and adding a rail only when multiple blocks remain.
-    fn flush_batch(&mut self) {
+    pub(super) fn flush_batch(&mut self) {
         if self.activity_detail == ActivityDetail::Compact {
             self.batch = None;
             self.settled.clear();
@@ -426,7 +429,7 @@ impl Screen {
         };
     }
 
-    pub fn on_turn_complete(&mut self) {
+    pub fn on_operation_complete(&mut self) {
         self.flush_batch();
         self.cement_live();
         self.running.clear();
@@ -435,7 +438,7 @@ impl Screen {
         self.approval = None;
     }
 
-    pub fn on_turn_cancelled(&mut self) {
+    pub fn on_operation_cancelled(&mut self) {
         self.flush_batch();
         self.cement_live();
         self.running.clear();
@@ -454,7 +457,7 @@ impl Screen {
     }
 
     /// A notice ends the turn, so it clears the same in-flight state
-    /// `on_turn_complete` does. A notice can now follow tool execution (a turn
+    /// `on_operation_complete` does. A notice can now follow tool execution (a turn
     /// that ran tools and then closed on reasoning alone), so a call that was
     /// aborted without ever reporting a result would otherwise keep rendering
     /// as running under a turn that is over.

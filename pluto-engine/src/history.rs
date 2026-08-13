@@ -130,6 +130,10 @@ impl crate::store::HistoryStore for History {
         self.store.save_message(session_id, message).await
     }
 
+    async fn save_messages(&self, session_id: &str, messages: &[Message]) -> Result<()> {
+        self.store.save_messages(session_id, messages).await
+    }
+
     async fn get_state(&self, session_id: &str) -> Result<AgentState> {
         self.store.get_state(session_id).await
     }

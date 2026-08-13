@@ -10,6 +10,9 @@ use crate::ui::toolview::is_truncated;
 #[cfg(test)]
 use crate::ui::command::test_registry;
 use pluto_engine::agent::{ApprovalCall, ApprovalDecision, ToolStatus};
+use pluto_engine::agent::{
+    MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId, SteerRejection, SteerRequest,
+};
 use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
 use pluto_engine::history::{HistoryEntry, Message as StoredMessage, Role, ToolOutcome};
 
@@ -867,12 +870,30 @@ pub enum BusyState {
     /// A turn is running; the composer is locked.
     Busy,
     /// Escape was pressed and the engine has been asked to stop, but it has
-    /// not yet confirmed (`AgentEvent::TurnCancelled`) — the old task may
+    /// not yet confirmed (`AgentEvent::OperationCancelled`) — the old task may
     /// still be mid-flight and could still emit events. The composer stays
     /// locked here too: accepting a submission now would race the still-live
     /// task and, per `transition`'s `AwaitingLlm` arm, get silently dropped
     /// by the engine rather than started.
     Cancelling,
+}
+
+fn steer_rejection_message(reason: SteerRejection) -> &'static str {
+    match reason {
+        SteerRejection::NoActiveOperation => "The operation ended before this steer was accepted",
+        SteerRejection::DuplicateId => "This steer was already submitted",
+        SteerRejection::QueueLimit => "The pending steer limit was reached",
+        SteerRejection::ByteLimit => "The pending steer byte limit was reached",
+        SteerRejection::OperationCancelled => "Pending steer restored after cancellation",
+        SteerRejection::OperationTerminated => "Pending steer restored because the operation ended",
+        SteerRejection::PersistenceFailed => "Pending steer restored after a history write failed",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingSteer {
+    pub(crate) id: SteerId,
+    pub(crate) text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -898,6 +919,9 @@ pub struct Screen {
     next_tool_seq: u64,
     pub(crate) cemented: Vec<CementedItem>,
     pub input: String,
+    pending_steers: Vec<PendingSteer>,
+    steer_notice: Option<String>,
+    restored_steer_prefix_bytes: usize,
     pub input_tokens: u32,
     pub output_tokens: u32,
     /// The active agent's name, shown in the status line and persisted as
@@ -983,6 +1007,9 @@ impl Screen {
             next_tool_seq: 0,
             cemented: Vec::new(),
             input: String::new(),
+            pending_steers: Vec::new(),
+            steer_notice: None,
+            restored_steer_prefix_bytes: 0,
             input_tokens: 0,
             output_tokens: 0,
             agent: "build".to_string(),
@@ -1815,12 +1842,13 @@ impl Screen {
         // Refuse outside `Idle`: a submission while `Busy` races the live
         // turn and one while `Cancelling` races the still-live old task
         // (`transition`'s `AwaitingLlm` arm silently drops an unexpected
-        // `Prompt`, so accepting it here would just lose it later).
         if self.input.is_empty() || !matches!(self.busy, BusyState::Idle) {
             return None;
         }
 
         let input = std::mem::take(&mut self.input);
+        self.restored_steer_prefix_bytes = 0;
+        self.steer_notice = None;
         self.palette = None;
         self.cement(LiveContent::Echo(input.clone()));
         self.live = LiveContent::Spinner {
@@ -1828,6 +1856,77 @@ impl Screen {
         };
         self.busy = BusyState::Busy;
         Some(input)
+    }
+
+    pub(crate) fn submit_steer(&mut self) -> Option<SteerRequest> {
+        if self.input.is_empty() || !matches!(self.busy, BusyState::Busy) {
+            return None;
+        }
+        if self.pending_steers.len() >= MAX_PENDING_STEERS {
+            self.steer_notice = Some(format!("At most {MAX_PENDING_STEERS} pending steers"));
+            return None;
+        }
+        let pending_bytes = self
+            .pending_steers
+            .iter()
+            .map(|steer| steer.text.len())
+            .sum::<usize>();
+        if pending_bytes.saturating_add(self.input.len()) > MAX_PENDING_STEER_BYTES {
+            self.steer_notice = Some("Pending steers exceed the 32 KiB limit".to_string());
+            return None;
+        }
+
+        let text = std::mem::take(&mut self.input);
+        self.restored_steer_prefix_bytes = 0;
+        let id = SteerId::from(uuid::Uuid::new_v4().to_string());
+        self.pending_steers.push(PendingSteer {
+            id: id.clone(),
+            text: text.clone(),
+        });
+        self.palette = None;
+        self.steer_notice = None;
+        Some(SteerRequest::new(id, text))
+    }
+
+    pub(crate) fn pending_steers(&self) -> impl Iterator<Item = &PendingSteer> {
+        self.pending_steers.iter()
+    }
+
+    pub(crate) fn steer_notice(&self) -> Option<&str> {
+        self.steer_notice.as_deref()
+    }
+
+    pub(crate) fn apply_steer(&mut self, id: &SteerId) {
+        let Some(index) = self.pending_steers.iter().position(|steer| &steer.id == id) else {
+            return;
+        };
+        let steer = self.pending_steers.remove(index);
+        self.flush_batch();
+        self.cement_live();
+        self.cement(LiveContent::Echo(steer.text));
+        self.steer_notice = None;
+    }
+
+    pub(crate) fn reject_steer(&mut self, id: &SteerId, reason: SteerRejection) {
+        let Some(index) = self.pending_steers.iter().position(|steer| &steer.id == id) else {
+            return;
+        };
+        let steer = self.pending_steers.remove(index);
+        let insertion = if self.restored_steer_prefix_bytes == 0 {
+            if self.input.is_empty() {
+                steer.text
+            } else {
+                format!("{}\n\n", steer.text)
+            }
+        } else if self.restored_steer_prefix_bytes == self.input.len() {
+            format!("\n\n{}", steer.text)
+        } else {
+            format!("{}\n\n", steer.text)
+        };
+        let offset = self.restored_steer_prefix_bytes.min(self.input.len());
+        self.input.insert_str(offset, &insertion);
+        self.restored_steer_prefix_bytes = offset + insertion.len();
+        self.steer_notice = Some(steer_rejection_message(reason).to_string());
     }
 
     pub fn is_busy(&self) -> bool {
@@ -3528,7 +3627,7 @@ mod tests {
 
         resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
         resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
-        screen.on_event(AgentEvent::TurnComplete);
+        screen.on_event(AgentEvent::OperationComplete);
 
         assert!(!screen.has_held_results());
         // The roster never closed, so the held results cement individually —
@@ -3638,7 +3737,7 @@ mod tests {
         screen.activity_detail = ActivityDetail::Compact;
         screen.on_reasoning_chunk("do not show this automatically".into());
         assert!(matches!(screen.live, LiveContent::Activity(_)));
-        screen.on_turn_complete();
+        screen.on_operation_complete();
         assert!(matches!(
             screen.cemented[0].content,
             LiveContent::ActivityReceipt(_)

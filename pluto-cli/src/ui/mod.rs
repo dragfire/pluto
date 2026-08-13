@@ -207,7 +207,7 @@ mod regression_seeds {
         screen.on_text_chunk("The partial answer remains visible.".into());
 
         screen.begin_cancel();
-        screen.on_event(pluto_engine::agent::AgentEvent::TurnCancelled);
+        screen.on_event(pluto_engine::agent::AgentEvent::OperationCancelled);
 
         let frame = view::layout(&screen, 80, 24, &Theme::dark());
         let rendered = frame
@@ -677,7 +677,7 @@ mod regression_seeds {
             .unwrap();
 
         screen.on_text_chunk("unique final answer".into());
-        screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
+        screen.on_event(pluto_engine::agent::AgentEvent::OperationComplete);
         let mut live = view::normalize_live_with_registry(
             &mut screen,
             compiler.theme(),
@@ -733,7 +733,7 @@ mod regression_seeds {
     }
 
     /// Large-cement append through the ordinary (non-purge) path: a tall
-    /// streaming answer (~21 live rows) cements at `TurnComplete`, the live
+    /// streaming answer (~21 live rows) cements at `OperationComplete`, the live
     /// block shrinks back to composer + status, and the new live top lands
     /// far below the old one. The append loop's scroll-region evictions must
     /// emit genuine cement only — previously the cleared old-live rows fell
@@ -779,7 +779,7 @@ mod regression_seeds {
                 .collect(),
         );
         previous = render(&mut screen, &previous);
-        screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
+        screen.on_event(pluto_engine::agent::AgentEvent::OperationComplete);
         previous = render(&mut screen, &previous);
 
         // Turn 2: another tall cemented turn forces further evictions, so any
@@ -792,7 +792,7 @@ mod regression_seeds {
                 .collect(),
         );
         previous = render(&mut screen, &previous);
-        screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
+        screen.on_event(pluto_engine::agent::AgentEvent::OperationComplete);
         let _ = render(&mut screen, &previous);
 
         let scrollback = driver
@@ -871,7 +871,7 @@ mod regression_seeds {
     /// Render a stream frame-by-frame into a fixed terminal and return the
     /// driver, so a test can inspect the transcript it left behind. `step` is
     /// called before every frame with the chunk index; `steps` frames are
-    /// rendered, then `TurnComplete` and a final frame.
+    /// rendered, then `OperationComplete` and a final frame.
     fn stream_into_terminal(
         size: Size,
         prompt: &str,
@@ -908,7 +908,7 @@ mod regression_seeds {
             previous = render(&mut screen, &mut driver, &previous);
             after_frame(index, &driver);
         }
-        screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
+        screen.on_event(pluto_engine::agent::AgentEvent::OperationComplete);
         let _ = render(&mut screen, &mut driver, &previous);
         driver
     }
@@ -1270,7 +1270,7 @@ mod regression_seeds {
             status: ToolStatus::Ok,
         });
         screen.on_reasoning_chunk("Let us check for a package.json. ".into());
-        screen.on_notice("the model ended the turn without a reply".to_string());
+        screen.on_notice("the model request ended without a reply".to_string());
 
         let lines = compact_frame_lines(&screen, 90);
         let receipt = lines
@@ -1279,7 +1279,7 @@ mod regression_seeds {
             .expect("the activity segment settles into a receipt");
         let notice = lines
             .iter()
-            .position(|line| line == "the model ended the turn without a reply")
+            .position(|line| line == "the model request ended without a reply")
             .expect("the turn says why it ended");
         assert!(notice > receipt, "notice above its receipt: {lines:#?}");
         // The turn is over: nothing renders as still running, and the composer

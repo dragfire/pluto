@@ -41,8 +41,9 @@ pub use catalog::{
 };
 pub use fsm::transition;
 pub use protocol::{
-    AgentEvent, AgentInput, AgentState, ApprovalCall, ApprovalDecision, LlmPhase, ToolBatchCall,
-    ToolStatus,
+    AgentEvent, AgentInput, AgentState, ApprovalCall, ApprovalDecision, LlmPhase,
+    MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId, SteerRejection, SteerRequest,
+    ToolBatchCall, ToolStatus,
 };
 pub use resolve::resolve_agent;
 pub use runner::{AgentRunner, AgentSelection, SpecResolver};

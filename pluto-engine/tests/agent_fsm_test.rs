@@ -13,7 +13,8 @@ use tokio::sync::mpsc;
 
 use pluto_engine::agent::{
     Agent, AgentEvent, AgentInput, AgentRunner, AgentSpec, AgentState, ApprovalDecision,
-    BudgetKind, BudgetWarning, LlmPhase, OperationBudget, ToolFilter, resolve_agent, transition,
+    BudgetKind, BudgetWarning, LlmPhase, OperationBudget, SteerRequest, ToolFilter, resolve_agent,
+    transition,
 };
 use pluto_engine::history::{History, Message, Role};
 use pluto_engine::providers::{
@@ -1096,7 +1097,7 @@ mod run_loop_integration {
                         assert_eq!(status, pluto_engine::agent::ToolStatus::Ok);
                     }
                     AgentEvent::Error(message) => panic!("unexpected error: {message}"),
-                    AgentEvent::TurnComplete => break,
+                    AgentEvent::OperationComplete => break,
                     _ => {}
                 }
             }
@@ -1119,7 +1120,7 @@ mod run_loop_integration {
                     AgentEvent::ToolResult { id, status, .. } if id == "auto-second" => {
                         assert_eq!(status, pluto_engine::agent::ToolStatus::Ok);
                     }
-                    AgentEvent::TurnComplete => break,
+                    AgentEvent::OperationComplete => break,
                     _ => {}
                 }
             }
@@ -1396,13 +1397,17 @@ tools = "maybe"
             tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
         {
             events.push(event.clone());
-            if matches!(event, AgentEvent::TurnComplete) {
+            if matches!(event, AgentEvent::OperationComplete) {
                 break;
             }
         }
 
         assert!(events.iter().any(|e| matches!(e, AgentEvent::TextChunk(_))));
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnComplete)));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::OperationComplete))
+        );
         assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
         let history = runner.history(&session_id).await.unwrap();
         assert_eq!(history.len(), 2);
@@ -1415,7 +1420,7 @@ tools = "maybe"
     }
 
     /// Reasoning with no reply, ending cleanly (`Done { EndTurn }`): the turn
-    /// surfaces a muted `Notice`, never a `TurnComplete` that would read as a
+    /// surfaces a muted `Notice`, never a `OperationComplete` that would read as a
     /// real answer.
     #[tokio::test]
     async fn reasoning_only_with_end_turn_emits_a_notice() {
@@ -1448,7 +1453,7 @@ tools = "maybe"
             events.push(event.clone());
             if matches!(
                 event,
-                AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+                AgentEvent::OperationComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
             ) {
                 break;
             }
@@ -1469,13 +1474,13 @@ tools = "maybe"
             .collect();
         assert_eq!(
             notices,
-            vec!["the model ended the turn without a reply"],
+            vec!["the model request ended without a reply"],
             "events: {events:?}"
         );
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnComplete)),
+                .any(|event| matches!(event, AgentEvent::OperationComplete)),
             "an empty turn must not complete as if it answered"
         );
         assert!(
@@ -1521,7 +1526,7 @@ tools = "maybe"
             events.push(event.clone());
             if matches!(
                 event,
-                AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+                AgentEvent::OperationComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
             ) {
                 break;
             }
@@ -1542,7 +1547,7 @@ tools = "maybe"
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnComplete))
+                .any(|event| matches!(event, AgentEvent::OperationComplete))
         );
         assert!(
             !events
@@ -1555,7 +1560,7 @@ tools = "maybe"
     }
 
     /// A turn that produced normal text and ended cleanly stays completely
-    /// silent beyond `TurnComplete`: neither a notice nor an error.
+    /// silent beyond `OperationComplete`: neither a notice nor an error.
     #[tokio::test]
     async fn a_text_reply_emits_neither_notice_nor_error() {
         let provider = MockProvider::new(
@@ -1590,7 +1595,7 @@ tools = "maybe"
             events.push(event.clone());
             if matches!(
                 event,
-                AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+                AgentEvent::OperationComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
             ) {
                 break;
             }
@@ -1599,7 +1604,7 @@ tools = "maybe"
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnComplete))
+                .any(|event| matches!(event, AgentEvent::OperationComplete))
         );
         assert!(
             !events
@@ -1650,7 +1655,7 @@ tools = "maybe"
             events.push(event.clone());
             if matches!(
                 event,
-                AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+                AgentEvent::OperationComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
             ) {
                 break;
             }
@@ -1721,13 +1726,13 @@ tools = "maybe"
         );
         assert_eq!(
             notices(&events),
-            vec!["the model ended the turn without a reply"],
+            vec!["the model request ended without a reply"],
             "events: {events:?}"
         );
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnComplete)),
+                .any(|event| matches!(event, AgentEvent::OperationComplete)),
             "an empty turn must not complete as if it answered: {events:?}"
         );
         assert!(
@@ -1817,7 +1822,7 @@ tools = "maybe"
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnComplete))
+                .any(|event| matches!(event, AgentEvent::OperationComplete))
         );
         assert_eq!(
             runner.state("test-tools-then-truncated").await.unwrap(),
@@ -1857,7 +1862,7 @@ tools = "maybe"
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnComplete)),
+                .any(|event| matches!(event, AgentEvent::OperationComplete)),
             "events: {events:?}"
         );
         assert!(notices(&events).is_empty(), "events: {events:?}");
@@ -1912,7 +1917,7 @@ tools = "maybe"
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnCancelled))
+                .any(|event| matches!(event, AgentEvent::OperationCancelled))
         );
 
         loop_handle.abort();
@@ -1975,7 +1980,7 @@ tools = "maybe"
 
     /// The lost-prompt defect, at the actor-loop level: a `Prompt` sent while
     /// `CancelRequested` is still in flight (the engine has not yet reached
-    /// `Idle`/emitted `TurnCancelled`) must be dropped, not silently start a
+    /// `Idle`/emitted `OperationCancelled`) must be dropped, not silently start a
     /// second turn interleaved with the first's teardown. This is the engine
     /// half of the UI's `Busy -> Cancelling -> Idle` contract: the UI relies
     /// on `transition`'s `AwaitingLlm` arm actually dropping a stray `Prompt`
@@ -2005,7 +2010,7 @@ tools = "maybe"
 
         // Back-to-back on the same channel, no gap: exactly the sequence the
         // review called out — CancelRequested, then a new Prompt, before the
-        // engine has reported LlmCancelled/TurnCancelled.
+        // engine has reported LlmCancelled/OperationCancelled.
         input_tx.send(AgentInput::CancelRequested).await.unwrap();
         input_tx
             .send(AgentInput::Prompt("new request".into()))
@@ -2023,11 +2028,11 @@ tools = "maybe"
         // silently started for the dropped prompt.
         assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
 
-        // Exactly one TurnCancelled: the dropped prompt did not trigger a
+        // Exactly one OperationCancelled: the dropped prompt did not trigger a
         // second cancellation or a phantom completion.
         let cancelled_count = events
             .iter()
-            .filter(|event| matches!(event, AgentEvent::TurnCancelled))
+            .filter(|event| matches!(event, AgentEvent::OperationCancelled))
             .count();
         assert_eq!(cancelled_count, 1);
 
@@ -2193,13 +2198,19 @@ tools = "maybe"
     /// consumed once) and `LoopingProvider` (same behavior forever) can't do.
     struct ScriptedProvider {
         scripts: Mutex<std::collections::VecDeque<Vec<StreamEvent>>>,
+        histories: Mutex<Vec<Vec<Message>>>,
     }
 
     impl ScriptedProvider {
         fn new(scripts: Vec<Vec<StreamEvent>>) -> Self {
             Self {
                 scripts: Mutex::new(scripts.into_iter().collect()),
+                histories: Mutex::new(Vec::new()),
             }
+        }
+
+        fn histories(&self) -> Vec<Vec<Message>> {
+            self.histories.lock().unwrap().clone()
         }
     }
 
@@ -2213,13 +2224,14 @@ tools = "maybe"
     impl LlmProvider for ScriptedProvider {
         async fn stream(
             &self,
-            _history: &[Message],
+            history: &[Message],
             _tools: &[serde_json::Value],
             _options: LlmRequestOptions,
         ) -> std::result::Result<TokenStream, ProviderError> {
             // Once the script is exhausted, keep answering with a plain
             // end-turn so a test that over-sends prompts fails loudly on an
             // assertion instead of hanging forever waiting on a dead stream.
+            self.histories.lock().unwrap().push(history.to_vec());
             let events = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| {
                 vec![StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::EndTurn,
@@ -2430,7 +2442,7 @@ tools = "maybe"
                 loop {
                     match event_rx.recv().await.unwrap() {
                         AgentEvent::Error(message) => panic!("unexpected fault: {message}"),
-                        AgentEvent::TurnComplete => break,
+                        AgentEvent::OperationComplete => break,
                         _ => {}
                     }
                 }
@@ -2524,7 +2536,7 @@ tools = "maybe"
                         panic!("the follow-up prompt inherited a spent budget")
                     }
                     AgentEvent::Error(message) => panic!("failed on continuation: {message}"),
-                    AgentEvent::TurnComplete => break,
+                    AgentEvent::OperationComplete => break,
                     _ => {}
                 }
             }
@@ -2601,7 +2613,7 @@ tools = "maybe"
     /// Concurrent tool completion (two ToolCompleted in a row).
     ///
     /// Scripted rather than single-shot: the tool batch is one round-trip, and
-    /// the turn only reaches `TurnComplete` if the *second* call answers. A
+    /// the turn only reaches `OperationComplete` if the *second* call answers. A
     /// single-shot `MockProvider` returns an empty stream there, which is a
     /// provider that closed without `Done` — an error, not a completion.
     #[tokio::test]
@@ -2663,7 +2675,7 @@ tools = "maybe"
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 let event = event_rx.recv().await.unwrap();
-                let complete = matches!(event, AgentEvent::TurnComplete);
+                let complete = matches!(event, AgentEvent::OperationComplete);
                 events.push(event);
                 if complete {
                     break;
@@ -2686,6 +2698,159 @@ tools = "maybe"
         );
         assert!(started_at.elapsed() < Duration::from_millis(190));
         assert_eq!(runner.state("concurrent").await.unwrap(), AgentState::Idle);
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn steers_wait_for_the_tool_batch_and_enter_history_separately_in_order() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "read".into(),
+                    name: "slow-read".to_string(),
+                    args: "{}".to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+            text_turn("steered answer"),
+        ]));
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "scripted",
+            provider.clone(),
+            vec![Arc::new(DelayedTool {
+                name: "slow-read",
+                delay: Duration::from_millis(100),
+            })],
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        )
+        .await;
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("steer-order", input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("initial".to_string()))
+            .await
+            .unwrap();
+        loop {
+            if matches!(
+                event_rx.recv().await.unwrap(),
+                AgentEvent::ToolStarted { .. }
+            ) {
+                break;
+            }
+        }
+        runner
+            .steer(SteerRequest::new("s1", "first steer"))
+            .await
+            .unwrap();
+        runner
+            .steer(SteerRequest::new("s2", "second steer"))
+            .await
+            .unwrap();
+
+        let mut applied = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::SteerApplied { id } => applied.push(id.as_str().to_string()),
+                    AgentEvent::OperationComplete => break,
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(applied, ["s1", "s2"]);
+        let histories = provider.histories();
+        assert_eq!(histories.len(), 2);
+        let users = histories[1]
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(users, ["initial", "first steer", "second steer"]);
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_limits_reject_the_new_message_without_evicting_accepted_ones() {
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "blocking",
+            Arc::new(MockProvider::blocking("blocking", Vec::new())),
+            Vec::new(),
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        )
+        .await;
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("steer-limits", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("initial".into()))
+            .await
+            .unwrap();
+
+        for index in 0..9 {
+            runner
+                .steer(SteerRequest::new(format!("s{index}"), "x"))
+                .await
+                .unwrap();
+        }
+        let mut queued = 0;
+        let rejected = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::SteerQueued { .. } => queued += 1,
+                    AgentEvent::SteerRejected { id, reason } => break (id, reason),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(queued, 8);
+        assert_eq!(rejected.0.as_str(), "s8");
+        assert_eq!(rejected.1, pluto_engine::agent::SteerRejection::QueueLimit);
+
+        input_tx.send(AgentInput::CancelRequested).await.unwrap();
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_byte_limit_counts_utf8_bytes() {
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "blocking-bytes",
+            Arc::new(MockProvider::blocking("blocking-bytes", Vec::new())),
+            Vec::new(),
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        )
+        .await;
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("steer-bytes", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("initial".into()))
+            .await
+            .unwrap();
+        runner
+            .steer(SteerRequest::new("oversized", "界".repeat(10_923)))
+            .await
+            .unwrap();
+        let reason = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let AgentEvent::SteerRejected { reason, .. } = event_rx.recv().await.unwrap() {
+                    break reason;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(reason, pluto_engine::agent::SteerRejection::ByteLimit);
         loop_handle.abort();
     }
 
@@ -2734,7 +2899,7 @@ tools = "maybe"
                 .unwrap()
                 .unwrap();
             cancellation_events.push(event.clone());
-            if event == AgentEvent::TurnCancelled {
+            if event == AgentEvent::OperationCancelled {
                 break;
             }
         }
@@ -2745,7 +2910,7 @@ tools = "maybe"
                     status: pluto_engine::agent::ToolStatus::Cancelled,
                     ..
                 },
-                AgentEvent::TurnCancelled
+                AgentEvent::OperationCancelled
             ]
         ));
         assert_eq!(runner.state("tool-cancel").await.unwrap(), AgentState::Idle);
@@ -2842,11 +3007,11 @@ tools = "maybe"
             let event = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
                 .await
                 .unwrap_or_else(|_| {
-                    panic!("TurnCancelled timed out; pid={pid}; events={collected:?}")
+                    panic!("OperationCancelled timed out; pid={pid}; events={collected:?}")
                 })
                 .unwrap();
             collected.push(event.clone());
-            if event == AgentEvent::TurnCancelled {
+            if event == AgentEvent::OperationCancelled {
                 break;
             }
         }
@@ -3472,7 +3637,7 @@ tools = "maybe"
             let completed = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     match event_rx.recv().await.unwrap() {
-                        AgentEvent::TurnComplete => break,
+                        AgentEvent::OperationComplete => break,
                         AgentEvent::BudgetExhausted { kind, usage, .. } => panic!(
                             "approval latency was charged to the budget: {kind:?}, {usage:?}"
                         ),
@@ -3723,7 +3888,7 @@ tools = "maybe"
                         }
                         // Nonterminal: the operation runs to a normal
                         // completion despite the unenforceable cap.
-                        AgentEvent::TurnComplete => break,
+                        AgentEvent::OperationComplete => break,
                         AgentEvent::BudgetExhausted { kind, .. } => {
                             panic!(
                                 "an unenforceable token cap must not stop the operation: {kind:?}"

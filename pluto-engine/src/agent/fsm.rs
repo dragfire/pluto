@@ -21,6 +21,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
             | AgentInput::AgentSwitchRequested { .. }
+            | AgentInput::Steer(_)
             | AgentInput::StreamingStarted
             | AgentInput::ReasoningStarted
             | AgentInput::LlmCompleted { .. }
@@ -47,6 +48,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
             | AgentInput::AgentSwitchRequested { .. }
+            | AgentInput::Steer(_)
             | AgentInput::ToolCompleted { .. }
             | AgentInput::ToolFailed { .. } => AgentState::AwaitingLlm { phase },
         },
@@ -68,6 +70,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::Prompt(_)
             | AgentInput::ShutdownRequested
             | AgentInput::AgentSwitchRequested { .. }
+            | AgentInput::Steer(_)
             | AgentInput::StreamingStarted
             | AgentInput::ReasoningStarted
             | AgentInput::LlmCompleted { .. }
@@ -103,6 +106,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
             | AgentInput::AgentSwitchRequested { .. }
+            | AgentInput::Steer(_)
             | AgentInput::StreamingStarted
             | AgentInput::ReasoningStarted
             | AgentInput::LlmCompleted { .. }
@@ -117,6 +121,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
             | AgentInput::AgentSwitchRequested { .. }
+            | AgentInput::Steer(_)
             | AgentInput::StreamingStarted
             | AgentInput::ReasoningStarted
             | AgentInput::LlmCompleted { .. }

@@ -8,13 +8,14 @@ use crate::ui::components::{Behavior, RegionView, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model::{Screen, UiLayout};
 use pluto_tui::render::{Region, Span};
-use pluto_tui::text::{styled, wrap_text};
+use pluto_tui::text::{styled, truncate_plain, wrap_text};
 use pluto_tui::theme::Theme;
 
 pub struct InputView;
 
 impl RegionView for InputView {
     fn render(&self, ctx: &mut ViewContext) {
+        render_pending_steers(ctx);
         let layout = ctx.env.screen.layout;
         let (input_lines, caret_column) =
             render_input_box(&ctx.env.screen.input, ctx.width, ctx.theme, layout);
@@ -29,6 +30,52 @@ impl RegionView for InputView {
             ctx.push(region, row, None);
         }
         ctx.caret_column = Some(caret_column as u16);
+    }
+}
+
+fn render_pending_steers(ctx: &mut ViewContext) {
+    let pending = ctx.env.screen.pending_steers().cloned().collect::<Vec<_>>();
+    for steer in &pending {
+        let wrapped = wrap_text(&format!("› {}", steer.text), ctx.width);
+        let clipped = wrapped.len() > 3;
+        for (index, row) in wrapped.into_iter().take(3).enumerate() {
+            let row = if clipped && index == 2 {
+                truncate_plain(&format!("{row}…"), ctx.width as usize)
+            } else {
+                row
+            };
+            ctx.push(
+                Region::InputContent,
+                vec![styled(&row, ctx.theme.user)],
+                None,
+            );
+        }
+    }
+    if !pending.is_empty() {
+        let label = if pending.len() == 1 {
+            "Pending steer · applies before the next model request".to_string()
+        } else {
+            format!(
+                "{} pending steers · apply before the next model request",
+                pending.len()
+            )
+        };
+        for row in wrap_text(&label, ctx.width) {
+            ctx.push(
+                Region::InputContent,
+                vec![styled(&row, ctx.theme.muted)],
+                None,
+            );
+        }
+    }
+    if let Some(notice) = ctx.env.screen.steer_notice() {
+        for row in wrap_text(notice, ctx.width) {
+            ctx.push(
+                Region::InputContent,
+                vec![styled(&row, ctx.theme.muted)],
+                None,
+            );
+        }
     }
 }
 

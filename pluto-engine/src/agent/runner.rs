@@ -12,7 +12,8 @@ use tokio_util::task::AbortOnDropHandle;
 use super::budget::{BudgetKind, OperationBudgetTracker};
 use super::fsm::transition;
 use super::protocol::{
-    AgentEvent, AgentInput, AgentState, ApprovalCall, ApprovalDecision, LlmPhase, ToolBatchCall,
+    AgentEvent, AgentInput, AgentState, ApprovalCall, ApprovalDecision, LlmPhase,
+    MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerRejection, SteerRequest, ToolBatchCall,
     ToolStatus,
 };
 use super::spec::{Agent, ToolFilter};
@@ -341,6 +342,12 @@ impl AgentRunner {
         Ok(())
     }
 
+    /// Queue a user message for the active operation's next model request.
+    pub async fn steer(&self, request: SteerRequest) -> Result<()> {
+        self.input_tx.send(AgentInput::Steer(request)).await?;
+        Ok(())
+    }
+
     /// Persist a user prompt in the session's history.
     ///
     /// The companion to [`prompt`] for callers that submitted without a live
@@ -530,7 +537,7 @@ impl AgentRunner {
             | AgentState::AwaitingApproval { .. }
             | AgentState::ExecutingTools { .. }) => {
                 let unresolved = unresolved_calls(&state);
-                self.finalize_interrupted_turn(
+                self.finalize_interrupted_operation(
                     session_id,
                     &unresolved,
                     InterruptionCause::ProcessEnded,
@@ -553,6 +560,9 @@ impl AgentRunner {
         // life after a restart that has nothing to do with it. A single
         // `Option`, so rapid cycling lands on the last agent asked for.
         let mut pending_agent: Option<String> = None;
+        let mut pending_steers: VecDeque<SteerRequest> = VecDeque::new();
+        let mut steer_ids = HashSet::new();
+        let mut pending_steer_bytes = 0usize;
         // Control inputs rescued from a drain, waiting to be processed. A local
         // queue rather than a re-send on `input_tx`: re-sending would put them
         // *behind* anything a frontend queued in the meantime, which is the
@@ -641,6 +651,12 @@ impl AgentRunner {
                 // exit, and dropping it leaves the actor idle forever with its
                 // owner waiting on a join that never completes.
                 drain_operation_inputs(&mut input_rx, &mut deferred, "the active-time deadline");
+                self.reject_pending_steers(
+                    &mut pending_steers,
+                    &mut pending_steer_bytes,
+                    SteerRejection::OperationTerminated,
+                )
+                .await?;
                 let unresolved = unresolved_calls(&state);
                 if let Some(spent) = tracker.take() {
                     self.terminate_for_budget(
@@ -686,7 +702,46 @@ impl AgentRunner {
                 continue;
             }
 
+            if let AgentInput::Steer(request) = &input {
+                let request = request.clone();
+                let rejection = if matches!(state, AgentState::Idle | AgentState::Faulted(_)) {
+                    Some(SteerRejection::NoActiveOperation)
+                } else if steer_ids.contains(&request.id) {
+                    Some(SteerRejection::DuplicateId)
+                } else if pending_steers.len() >= MAX_PENDING_STEERS {
+                    Some(SteerRejection::QueueLimit)
+                } else if pending_steer_bytes.saturating_add(request.text.len())
+                    > MAX_PENDING_STEER_BYTES
+                {
+                    Some(SteerRejection::ByteLimit)
+                } else {
+                    None
+                };
+                if let Some(reason) = rejection {
+                    self.emit(AgentEvent::SteerRejected {
+                        id: request.id,
+                        reason,
+                    })
+                    .await?;
+                } else {
+                    pending_steer_bytes += request.text.len();
+                    steer_ids.insert(request.id.clone());
+                    self.emit(AgentEvent::SteerQueued {
+                        id: request.id.clone(),
+                    })
+                    .await?;
+                    pending_steers.push_back(request);
+                }
+                continue;
+            }
+
             if matches!(input, AgentInput::ShutdownRequested) {
+                self.reject_pending_steers(
+                    &mut pending_steers,
+                    &mut pending_steer_bytes,
+                    SteerRejection::OperationTerminated,
+                )
+                .await?;
                 halt_background_work(
                     &mut llm_cancel,
                     &mut llm_handle,
@@ -701,7 +756,7 @@ impl AgentRunner {
                         | AgentState::ExecutingTools { .. }
                 ) {
                     let unresolved = unresolved_calls(&state);
-                    self.finalize_interrupted_turn(
+                    self.finalize_interrupted_operation(
                         session_id,
                         &unresolved,
                         InterruptionCause::ProcessEnded,
@@ -723,6 +778,12 @@ impl AgentRunner {
                     "cancelling",
                 )
                 .await;
+                self.reject_pending_steers(
+                    &mut pending_steers,
+                    &mut pending_steer_bytes,
+                    SteerRejection::OperationCancelled,
+                )
+                .await?;
                 // Inputs accepted while cancellation was unacknowledged belong
                 // to the cancelled operation. In particular, a prompt queued
                 // behind CancelRequested must not spring to life after the
@@ -730,7 +791,7 @@ impl AgentRunner {
                 // are not part of that operation and survive.
                 drain_operation_inputs(&mut input_rx, &mut deferred, "cancellation");
                 let unresolved = unresolved_calls(&state);
-                self.finalize_interrupted_turn(
+                self.finalize_interrupted_operation(
                     session_id,
                     &unresolved,
                     InterruptionCause::UserCancellation,
@@ -746,6 +807,7 @@ impl AgentRunner {
             if let AgentInput::Prompt(text) = &input
                 && matches!(state, AgentState::Idle | AgentState::Faulted(_))
             {
+                steer_ids.clear();
                 // A prompt in Idle (or recovering in Faulted) starts a fresh
                 // turn. Recorded through the same `record_prompt` path a
                 // frontend without a live loop uses, so every accepted prompt
@@ -851,7 +913,7 @@ impl AgentRunner {
                 // cap is spent, but nothing further will be spent either, so
                 // the operation completes normally rather than being stopped
                 // one step short of the reply the user is waiting for.
-                if tracker.tokens_exhausted() && !calls.is_empty() {
+                if tracker.tokens_exhausted() && (!calls.is_empty() || !pending_steers.is_empty()) {
                     budget_stop = Some((
                         BudgetKind::TotalTokens,
                         calls.iter().map(|call| call.id.clone()).collect(),
@@ -859,9 +921,27 @@ impl AgentRunner {
                 }
             }
 
+            let steer_boundary = !pending_steers.is_empty()
+                && (matches!((&previous, &next, &input),
+                    (AgentState::AwaitingLlm { .. }, AgentState::Idle, AgentInput::LlmCompleted { calls, .. }) if calls.is_empty())
+                    || matches!(
+                        (&previous, &next, &input),
+                        (
+                            AgentState::ExecutingTools { .. },
+                            AgentState::AwaitingLlm { .. },
+                            AgentInput::ToolCompleted { .. } | AgentInput::ToolFailed { .. }
+                        )
+                    ));
+            if steer_boundary && matches!(next, AgentState::Idle) {
+                next = AgentState::AwaitingLlm {
+                    phase: LlmPhase::Connecting,
+                };
+            }
+
             let entering_llm = !matches!(previous, AgentState::AwaitingLlm { .. })
                 && matches!(next, AgentState::AwaitingLlm { .. });
-            if entering_llm && budget_stop.is_none() {
+            let starting_llm = entering_llm || steer_boundary;
+            if starting_llm && budget_stop.is_none() {
                 // `get_or_insert_with` rather than an `if let`: entering
                 // `AwaitingLlm` always happens inside an operation, so a
                 // missing tracker is a bug — and the safe response to that bug
@@ -883,6 +963,12 @@ impl AgentRunner {
             }
 
             if let Some((kind, unresolved)) = budget_stop {
+                self.reject_pending_steers(
+                    &mut pending_steers,
+                    &mut pending_steer_bytes,
+                    SteerRejection::OperationTerminated,
+                )
+                .await?;
                 // One exit for every dimension: whatever ran out, the operation
                 // closes its unresolved calls, records why it stopped, and
                 // lands in `Idle` ready for a follow-up prompt.
@@ -893,6 +979,21 @@ impl AgentRunner {
                 state = AgentState::Idle;
                 self.apply_pending_agent(&mut pending_agent).await?;
                 continue;
+            }
+
+            if steer_boundary
+                && let Err(error) = self
+                    .apply_pending_steers(session_id, &mut pending_steers, &mut pending_steer_bytes)
+                    .await
+            {
+                self.reject_pending_steers(
+                    &mut pending_steers,
+                    &mut pending_steer_bytes,
+                    SteerRejection::PersistenceFailed,
+                )
+                .await?;
+                self.emit(AgentEvent::Error(error.to_string())).await?;
+                next = AgentState::Faulted(error.to_string());
             }
 
             if discriminant(&state) != discriminant(&next) {
@@ -918,6 +1019,7 @@ impl AgentRunner {
                 // `AgentSwitchRequested` never reach here — both are handled
                 // above and `continue`/`break` out of the body.
                 AgentInput::Prompt(_)
+                | AgentInput::Steer(_)
                 | AgentInput::CancelRequested
                 | AgentInput::ShutdownRequested
                 | AgentInput::ApprovalResolved { .. }
@@ -931,9 +1033,10 @@ impl AgentRunner {
                     _,
                     AgentState::AwaitingLlm { .. },
                     AgentInput::Prompt(_)
+                    | AgentInput::LlmCompleted { .. }
                     | AgentInput::ToolCompleted { .. }
                     | AgentInput::ToolFailed { .. },
-                ) if entering_llm => {
+                ) if starting_llm => {
                     let token = CancellationToken::new();
                     llm_handle = Some(AbortOnDropHandle::new(self.spawn_llm_task(
                         session_id,
@@ -1096,7 +1199,7 @@ impl AgentRunner {
                         // closed on reasoning alone still leaves the user
                         // without a reply, and cemented tool rails above a
                         // silent end read as a turn that is still thinking.
-                        self.emit(AgentEvent::TurnComplete).await?;
+                        self.emit(AgentEvent::OperationComplete).await?;
                     } else {
                         match stop_reason {
                             // The provider closed the stream without a `Done`
@@ -1123,7 +1226,7 @@ impl AgentRunner {
                             // it is still working.
                             Some(_) => {
                                 self.emit(AgentEvent::Notice(
-                                    "the model ended the turn without a reply".to_string(),
+                                    "the model request ended without a reply".to_string(),
                                 ))
                                 .await?;
                             }
@@ -1138,6 +1241,14 @@ impl AgentRunner {
             // The turn boundary a queued switch was waiting for — and the end
             // of the operation the budget was tracking.
             if matches!(state, AgentState::Idle | AgentState::Faulted(_)) {
+                if !pending_steers.is_empty() {
+                    self.reject_pending_steers(
+                        &mut pending_steers,
+                        &mut pending_steer_bytes,
+                        SteerRejection::OperationTerminated,
+                    )
+                    .await?;
+                }
                 tracker = None;
                 self.apply_pending_agent(&mut pending_agent).await?;
             }
@@ -1153,6 +1264,51 @@ impl AgentRunner {
             handle.abort();
         }
         tracing::info!("--- AGENT ACTOR LOOP SHUT DOWN ---");
+        Ok(())
+    }
+
+    async fn apply_pending_steers(
+        &self,
+        session_id: &str,
+        pending: &mut VecDeque<SteerRequest>,
+        pending_bytes: &mut usize,
+    ) -> Result<()> {
+        let messages = pending
+            .iter()
+            .map(|request| Message {
+                role: Role::User,
+                content: request.text.clone(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            })
+            .collect::<Vec<_>>();
+        self.history_store
+            .save_messages(session_id, &messages)
+            .await?;
+        while let Some(request) = pending.pop_front() {
+            self.emit(AgentEvent::SteerApplied { id: request.id })
+                .await?;
+        }
+        *pending_bytes = 0;
+        Ok(())
+    }
+
+    async fn reject_pending_steers(
+        &self,
+        pending: &mut VecDeque<SteerRequest>,
+        pending_bytes: &mut usize,
+        reason: SteerRejection,
+    ) -> Result<()> {
+        while let Some(request) = pending.pop_front() {
+            self.emit(AgentEvent::SteerRejected {
+                id: request.id,
+                reason,
+            })
+            .await?;
+        }
+        *pending_bytes = 0;
         Ok(())
     }
 
@@ -1194,7 +1350,7 @@ impl AgentRunner {
         tracker: &OperationBudgetTracker,
         unresolved: &[ToolCallId],
     ) -> Result<()> {
-        self.finalize_interrupted_turn(
+        self.finalize_interrupted_operation(
             session_id,
             unresolved,
             InterruptionCause::BudgetExhausted(kind),
@@ -1222,7 +1378,7 @@ impl AgentRunner {
         .await
     }
 
-    async fn finalize_interrupted_turn(
+    async fn finalize_interrupted_operation(
         &self,
         session_id: &str,
         unresolved: &[ToolCallId],
@@ -1252,7 +1408,7 @@ impl AgentRunner {
             .await?;
         }
         if emit_terminal {
-            self.emit(AgentEvent::TurnCancelled).await?;
+            self.emit(AgentEvent::OperationCancelled).await?;
         }
         Ok(())
     }
@@ -1649,6 +1805,7 @@ fn preempts_budget(input: &AgentInput) -> bool {
         AgentInput::CancelRequested
             | AgentInput::ShutdownRequested
             | AgentInput::AgentSwitchRequested { .. }
+            | AgentInput::Steer(_)
     )
 }
 

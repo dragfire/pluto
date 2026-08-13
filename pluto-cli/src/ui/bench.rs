@@ -61,6 +61,8 @@ pub enum Workload {
     /// `view::derive_caret`) — and the live region is that many rows taller to
     /// repaint. `Keystroke` is the same path over a single row.
     WrappedComposer,
+    /// Maximum pending-steer stack plus an editable draft.
+    PendingSteers,
     StreamingMarkdown,
     ToolOutput,
     LargeToolCancellation,
@@ -72,7 +74,7 @@ pub enum Workload {
     BudgetExhausted,
     Overflow,
     Resize,
-    /// Repeated `TurnComplete` cycles with tall answers through the ordinary
+    /// Repeated `OperationComplete` cycles with tall answers through the ordinary
     /// non-purge append path — the large-cement discontinuity case repaired
     /// by `driver::cement_inline_rows`.
     LargeCementAppend,
@@ -165,6 +167,18 @@ impl RenderCase {
                 .to_string();
                 screen.input.push('!');
             }
+            Workload::PendingSteers => {
+                screen.input = "initial operation".into();
+                screen.submit_input();
+                for index in 0..pluto_engine::agent::MAX_PENDING_STEERS {
+                    screen.input = format!(
+                        "pending steering message {index}: {}",
+                        "production-sized guidance ".repeat(8)
+                    );
+                    screen.submit_steer();
+                }
+                screen.input = "draft while the pending steers wait".into();
+            }
             Workload::StreamingMarkdown => {
                 screen.input = "render markdown".to_string();
                 screen.submit_input();
@@ -216,7 +230,7 @@ impl RenderCase {
                     output: "Tool call cancelled because the user interrupted the turn.".into(),
                     status: ToolStatus::Cancelled,
                 });
-                screen.on_event(AgentEvent::TurnCancelled);
+                screen.on_event(AgentEvent::OperationCancelled);
             }
             Workload::BudgetExhausted => {
                 screen.input = "audit every call site".to_string();
@@ -278,7 +292,7 @@ impl RenderCase {
             }
             Workload::LargeCementAppend => {
                 // Turn 0 begins mid-stream; the cycle driver fires
-                // `TurnComplete` and starts the next turn on each iteration,
+                // `OperationComplete` and starts the next turn on each iteration,
                 // so every consolidated frame hits the non-purge large-cement
                 // append path (`FrameDriver::render_explicit`) with the live
                 // block shrinking far below its streaming height.
@@ -396,7 +410,7 @@ impl RenderCase {
                     screen.on_text_chunk(format!(
                         "Turn {turn} answer: the file defines the expected symbol.\n"
                     ));
-                    screen.on_event(AgentEvent::TurnComplete);
+                    screen.on_event(AgentEvent::OperationComplete);
                 }
             }
             Workload::ModelPicker => {
@@ -696,7 +710,7 @@ fn new_resize_cycle(mut case: RenderCase) -> usize {
     driver
         .render_reflow_with_emission(&settled, emission)
         .expect("virtual new settled reflow");
-    case.screen.on_event(AgentEvent::TurnComplete);
+    case.screen.on_event(AgentEvent::OperationComplete);
     let (consolidated, emission) =
         reflow_layout(&mut case.screen, &compiler, &case.registry, case.size);
     let consolidated = compiler.compile_layout(consolidated, case.size);
@@ -842,7 +856,7 @@ fn mutation_report() -> String {
 }
 
 /// A tall markdown answer: enough rows to span most of the benchmark
-/// terminal while streaming, so cementing it at `TurnComplete` is a large
+/// terminal while streaming, so cementing it at `OperationComplete` is a large
 /// append that shrinks the live block back to composer + status.
 fn tall_answer(turn: usize) -> String {
     (0..48)
@@ -884,12 +898,12 @@ fn new_tool_batch_cycle(mut case: RenderCase) -> usize {
         case.screen.on_event(batch_read_result(index));
         render(&mut case, &mut previous);
     }
-    case.screen.on_event(AgentEvent::TurnComplete);
+    case.screen.on_event(AgentEvent::OperationComplete);
     render(&mut case, &mut previous);
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
 }
 
-/// Drives repeated turn cycles — stream a tall answer, `TurnComplete`, next
+/// Drives repeated turn cycles — stream a tall answer, `OperationComplete`, next
 /// prompt — through the ordinary non-purge render path (`FrameDriver::render`),
 /// so each consolidated frame cements a large append while the live block
 /// shrinks: the discontinuity case repaired by `driver::cement_inline_rows`.
@@ -908,7 +922,7 @@ fn new_large_cement_append_cycle(mut case: RenderCase) -> usize {
     for turn in 0..4 {
         for complete in [false, true] {
             if complete {
-                case.screen.on_event(AgentEvent::TurnComplete);
+                case.screen.on_event(AgentEvent::OperationComplete);
             }
             let layout = view::normalize_with_registry(
                 &mut case.screen,
@@ -1017,6 +1031,18 @@ mod tests {
             UiLayout::Transcript,
             Size::new(120, 40),
             Arc::clone(&registry),
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn pending_steers_workload_exercises_the_bounded_stack() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::PendingSteers,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            registry,
         ));
         assert!(rows > 0);
     }

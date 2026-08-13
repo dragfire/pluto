@@ -208,6 +208,7 @@ pub(crate) trait HistoryStore: Send + Sync {
             .collect())
     }
     async fn save_message(&self, session_id: &str, msg: Message) -> Result<()>;
+    async fn save_messages(&self, session_id: &str, messages: &[Message]) -> Result<()>;
     async fn get_state(&self, session_id: &str) -> Result<AgentState>;
     async fn update_state(&self, session_id: &str, state: AgentState) -> Result<()>;
 
