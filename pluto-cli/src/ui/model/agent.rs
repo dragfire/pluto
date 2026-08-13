@@ -9,6 +9,7 @@ use pluto_engine::agent::{
     AgentEvent, BudgetKind, BudgetUsage, BudgetWarning, ToolBatchCall, ToolStatus,
 };
 
+use crate::ui::components::transcript::is_promoted_call;
 use crate::ui::toolview::{GROUP_MIN, is_groupable};
 
 use super::{
@@ -33,14 +34,36 @@ impl Screen {
     /// mid-flight (in-flight tool `JoinHandle`s, a not-yet-aborted LLM
     /// stream) and could still emit events between now and then.
     pub fn begin_cancel(&mut self) {
-        // The spinner replaces the live region. Cement first so an interrupted
-        // answer or thought remains readable instead of disappearing at the
-        // exact moment the user asks the agent to stop.
-        self.cement_live();
-        self.live = LiveContent::Spinner {
-            label: "Cancelling".to_string(),
-        };
+        // A rail with calls still in flight stays live. Cementing it here froze
+        // those rows at `•` — cement is never revised, so their results had
+        // nowhere to land and were re-pushed into the next rail, rendering the
+        // same call twice. The calls are still running until `TurnCancelled`
+        // confirms otherwise, and `on_turn_cancelled` cements the final receipt
+        // once they have resolved.
+        if !self.has_unresolved_rail() {
+            // Otherwise the spinner replaces the live region, and cementing
+            // first keeps an interrupted answer or thought readable instead of
+            // dropping it at the exact moment the user asks the agent to stop.
+            self.cement_live();
+            self.live = LiveContent::Spinner {
+                label: "Cancelling".to_string(),
+            };
+        }
         self.busy = BusyState::Cancelling;
+    }
+
+    /// Whether the live region is a rail holding a call that has been
+    /// dispatched and not yet resolved. Such a rail cannot be cemented: its
+    /// unresolved rows would be frozen into scrollback where no later result
+    /// can reach them.
+    pub(crate) fn has_unresolved_rail(&self) -> bool {
+        let LiveContent::Activity(activity) = &self.live else {
+            return false;
+        };
+        activity
+            .calls
+            .iter()
+            .any(|call| call.status.is_none() && self.running.iter().any(|tool| tool.id == call.id))
     }
 
     /// Report activity from the live turn (`Busy`), without downgrading a
@@ -111,6 +134,10 @@ impl Screen {
                     self.cement_live();
                     self.live = LiveContent::Empty;
                 } else if !matches!(self.live, LiveContent::Activity(_)) {
+                    // Overwriting the live region here discarded whatever it
+                    // held — a partial answer streamed just before the approval
+                    // landed vanished without ever reaching scrollback.
+                    self.cement_live();
                     self.live = LiveContent::Activity(ActivityState::new());
                 }
                 self.approval = Some(super::ApprovalState::new(request_id, calls));
@@ -225,6 +252,7 @@ impl Screen {
                     status: None,
                     workspace_root: self.workspace_root.clone(),
                 });
+                self.railed.insert(id.clone());
             }
         } else {
             self.cement_live();
@@ -255,30 +283,58 @@ impl Screen {
                 .as_ref()
                 .map(|tool| (tool.name.clone(), tool.args.clone()))
                 .unwrap_or((name.clone(), String::new()));
-            if !matches!(self.live, LiveContent::Activity(_)) {
-                self.live = LiveContent::Activity(ActivityState::new());
-            }
-            if let LiveContent::Activity(activity) = &mut self.live {
-                if let Some(call) = activity.calls.iter_mut().find(|call| call.id == id) {
-                    call.output = output.clone();
-                    call.status = Some(status);
-                } else {
-                    activity.calls.push(ActivityCall {
-                        id: id.to_string(),
-                        name: resolved_name.clone(),
-                        args: args.clone(),
-                        output: output.clone(),
-                        status: Some(status),
-                        workspace_root: self.workspace_root.clone(),
-                    });
+            // Resolved as an index rather than a `&mut` row: the miss arms need
+            // to reassign `self.live`, which a borrow held across the match
+            // would forbid.
+            let live_row = match &self.live {
+                LiveContent::Activity(activity) => {
+                    activity.calls.iter().position(|call| call.id == id)
+                }
+                _ => None,
+            };
+            match live_row {
+                Some(index) => {
+                    if let LiveContent::Activity(activity) = &mut self.live {
+                        let call = &mut activity.calls[index];
+                        call.output = output.clone();
+                        call.status = Some(status);
+                    }
+                }
+                // The row exists, but in a receipt that is already in terminal
+                // scrollback and cannot be revised. Re-creating it in a fresh
+                // rail is what made the same call render two and three times,
+                // so the update is dropped instead — loudly, because the user
+                // is left looking at an unresolved `•` row.
+                None if self.railed.contains(id) => {
+                    tracing::warn!(
+                        tool_id = id,
+                        tool = %resolved_name,
+                        "tool result arrived after its rail row was cemented; row stays unresolved"
+                    );
+                }
+                None => {
+                    if !matches!(self.live, LiveContent::Activity(_)) {
+                        self.live = LiveContent::Activity(ActivityState::new());
+                    }
+                    if let LiveContent::Activity(activity) = &mut self.live {
+                        activity.calls.push(ActivityCall {
+                            id: id.to_string(),
+                            name: resolved_name.clone(),
+                            args: args.clone(),
+                            output: output.clone(),
+                            status: Some(status),
+                            workspace_root: self.workspace_root.clone(),
+                        });
+                        self.railed.insert(id.to_string());
+                    }
                 }
             }
-            // Mutations and failures stay individually visible, but they are
-            // *not* cemented here. Cementing on arrival put them above the live
-            // rail that was still counting them, so the same call rendered
-            // twice and out of order. The receipt derives them from its own
-            // calls when the segment settles, which also gives a restored
-            // session the promoted rows it never used to emit.
+            // Mutations and failures are never cemented on *arrival*: doing so
+            // put them above the live rail that was still counting them, so the
+            // same call rendered twice and out of order. The batch boundary is
+            // the earliest point at which that cannot happen, because no call
+            // dispatched alongside them is still in flight.
+            self.close_activity_segment_if_settled();
             if cancelling {
                 // Keep the compact chronology alive until cancellation is
                 // confirmed; the final receipt gets the cancellation marker.
@@ -413,6 +469,56 @@ impl Screen {
         self.settle_live();
     }
 
+    /// Cement the live rail once the batch it is showing has fully settled and
+    /// it holds a call worth rendering in full.
+    ///
+    /// A mutation is only a one-line row while its segment is live; the diff
+    /// arrives with the receipt (`is_promoted_call`). Waiting for the *segment*
+    /// meant waiting for the whole turn, so a long turn showed `✓ edited x.rs`
+    /// for minutes with no way to see what changed. The batch boundary shows it
+    /// as soon as it can be shown correctly.
+    ///
+    /// Both conditions matter. Cementing before every dispatched call has
+    /// resolved would freeze `•` rows into scrollback and re-arm the
+    /// duplication `railed` guards against; cementing a read-only batch would
+    /// split the chronology into segments that gained the reader nothing.
+    fn close_activity_segment_if_settled(&mut self) {
+        if !self.running.is_empty() {
+            return;
+        }
+        let LiveContent::Activity(activity) = &self.live else {
+            return;
+        };
+        // Mutations only, not every promoted call. A failure is promoted too,
+        // but it stays in the live rail on purpose — it breaks the fold run
+        // there and is the thing the user is scanning for. Cementing on a
+        // failure would fragment the chronology without showing anything the
+        // rail row does not already say.
+        let has_mutation = activity
+            .calls
+            .iter()
+            .any(|call| is_promoted_call(call) && crate::ui::toolview::is_mutation(&call.name));
+        if !has_mutation {
+            return;
+        }
+        // The reopened rail keeps the heading so the reader sees one continuing
+        // task rather than an unexplained second box. Its reasoning starts
+        // empty: the text belongs to the receipt now, and carrying a copy would
+        // repeat it in the next expansion.
+        let heading = activity.heading.clone();
+        self.batch = None;
+        self.cement_activity_segment();
+        self.live = LiveContent::Activity(ActivityState::resumed(heading));
+    }
+
+    /// Drop the dispatch bookkeeping a finished turn owns. `railed` is scoped to
+    /// the turn for the same reason `running` is: the next turn's calls carry
+    /// fresh ids, and retaining the old set would only grow without bound.
+    fn end_turn_dispatch(&mut self) {
+        self.running.clear();
+        self.railed.clear();
+    }
+
     fn settle_live(&mut self) {
         if self.activity_detail == ActivityDetail::Compact {
             return;
@@ -429,7 +535,7 @@ impl Screen {
     pub fn on_turn_complete(&mut self) {
         self.flush_batch();
         self.cement_live();
-        self.running.clear();
+        self.end_turn_dispatch();
         self.live = LiveContent::Empty;
         self.busy = BusyState::Idle;
         self.approval = None;
@@ -438,7 +544,7 @@ impl Screen {
     pub fn on_turn_cancelled(&mut self) {
         self.flush_batch();
         self.cement_live();
-        self.running.clear();
+        self.end_turn_dispatch();
         self.live = LiveContent::Empty;
         self.cement(LiveContent::Notice("Interrupted by user".to_string()));
         self.busy = BusyState::Idle;
@@ -462,7 +568,7 @@ impl Screen {
         self.flush_batch();
         self.cement_live();
         self.cement(LiveContent::Notice(message));
-        self.running.clear();
+        self.end_turn_dispatch();
         self.busy = BusyState::Idle;
         self.approval = None;
     }

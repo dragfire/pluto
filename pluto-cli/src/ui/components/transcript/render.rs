@@ -1026,7 +1026,7 @@ fn tool_count_label(count: usize) -> String {
 /// row. A successful mutation carries a diffstat worth reading and a failure
 /// carries an error the user has to act on; every other call is adequately
 /// described by its one-line row.
-fn is_promoted_call(call: &ActivityCall) -> bool {
+pub(crate) fn is_promoted_call(call: &ActivityCall) -> bool {
     match call.status {
         Some(ToolStatus::Ok) => toolview::is_mutation(&call.name),
         Some(ToolStatus::Err | ToolStatus::Cancelled) => true,

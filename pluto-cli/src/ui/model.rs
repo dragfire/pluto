@@ -137,6 +137,17 @@ impl ActivityState {
         }
     }
 
+    /// A rail reopened after its predecessor cemented at a batch boundary.
+    /// It inherits the heading so the reader sees one continuing task, but not
+    /// the reasoning, which now belongs to the cemented receipt.
+    fn resumed(heading: Option<String>) -> Self {
+        Self {
+            reasoning: ReasoningState::new(String::new()),
+            calls: Vec::new(),
+            heading,
+        }
+    }
+
     pub(crate) fn push_reasoning(&mut self, chunk: &str) {
         self.reasoning.push_str(chunk);
         if self.heading.is_none() {
@@ -886,6 +897,16 @@ pub struct Screen {
     /// the live region — a running tool cannot be cemented, since cement is
     /// written to terminal scrollback once and never revised.
     pub(crate) running: Vec<RunningTool>,
+    /// Every call id that has already been written into an `ActivityState`
+    /// during this turn, whether that state is still live or has since been
+    /// cemented.
+    ///
+    /// Cement is appended to terminal scrollback and never revised, so a call
+    /// whose row is already cemented cannot be updated in place — and must not
+    /// be re-created in a fresh rail either, which is exactly how the same call
+    /// came to render two and three times. Membership here is the structural
+    /// guard: `on_tool_result` may only push a call this set has never seen.
+    pub(crate) railed: HashSet<String>,
     /// Ids of the open batch, or `None` when nothing is being held.
     ///
     /// Set for every batch of two or more calls (see `on_tool_batch`); a lone
@@ -978,6 +999,7 @@ impl Screen {
             live: LiveContent::Empty,
             context_tokens: 0,
             running: Vec::new(),
+            railed: HashSet::new(),
             batch: None,
             settled: Vec::new(),
             next_tool_seq: 0,
@@ -2255,6 +2277,13 @@ impl Screen {
     pub(crate) fn cement_live_prefix(&mut self) {
         let split = match &self.live {
             LiveContent::Markdown(markdown) => paragraph_boundary(markdown),
+            // An in-flight rail is the activity equivalent of a mid-fence
+            // split: cementing it freezes `•` rows into scrollback that no
+            // later result can revise, and on a short viewport this fires
+            // repeatedly within one turn — which is how the same call reached
+            // three copies. Clipping an oversized tail is recoverable on the
+            // next frame; corrupted scrollback is not.
+            LiveContent::Activity(_) if self.has_unresolved_rail() => return,
             _ => {
                 self.cement_live();
                 return;
@@ -2700,6 +2729,114 @@ mod tests {
         assert_eq!(
             screen.cemented.last().map(|item| &item.content),
             Some(&LiveContent::Notice("no reply".to_string()))
+        );
+    }
+
+    /// Every rail row a screen holds, cemented and live, as `(id, resolved)`.
+    /// Duplication is a property of the whole screen, not of one region, so
+    /// the assertions below count across both.
+    #[cfg(test)]
+    fn rail_rows(screen: &Screen) -> Vec<(String, bool)> {
+        let states = screen
+            .cemented
+            .iter()
+            .filter_map(|item| match &item.content {
+                LiveContent::ActivityReceipt(activity) => Some(activity),
+                _ => None,
+            })
+            .chain(match &screen.live {
+                LiveContent::Activity(activity) => Some(activity),
+                _ => None,
+            });
+        states
+            .flat_map(|activity| activity.calls.iter())
+            .map(|call| (call.id.clone(), call.status.is_some()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn assert_one_row_per_call(screen: &Screen, ids: &[&str]) {
+        let rows = rail_rows(screen);
+        for id in ids {
+            let seen: Vec<&(String, bool)> = rows.iter().filter(|(row, _)| row == id).collect();
+            assert_eq!(
+                seen.len(),
+                1,
+                "{id} should occupy exactly one rail row, got {seen:?} (all rows: {rows:?})"
+            );
+            assert!(seen[0].1, "{id} should be resolved, not frozen at `•`");
+        }
+    }
+
+    /// Escape used to cement the in-flight rail before swapping in the
+    /// cancelling spinner. The frozen rows could never be revised, so each
+    /// arriving result was re-pushed into a fresh rail and the same call
+    /// rendered twice — once as `•`, once as `✓`.
+    #[test]
+    fn cancelling_mid_flight_does_not_duplicate_the_rail() {
+        let mut screen = Screen::new();
+        screen.activity_detail = ActivityDetail::Compact;
+        screen.on_tool_started("t-1".to_string(), "read_file".to_string(), "{}".to_string());
+        screen.on_tool_started("t-2".to_string(), "read_file".to_string(), "{}".to_string());
+
+        screen.begin_cancel();
+        screen.on_tool_result(
+            "t-1",
+            "read_file".to_string(),
+            "ok".to_string(),
+            ToolStatus::Ok,
+        );
+        screen.on_tool_result(
+            "t-2",
+            "read_file".to_string(),
+            "ok".to_string(),
+            ToolStatus::Ok,
+        );
+
+        assert_one_row_per_call(&screen, &["t-1", "t-2"]);
+    }
+
+    /// The live-overflow cement fires whenever the rail outgrows the viewport,
+    /// and on a short terminal it fires repeatedly within one turn. Each firing
+    /// used to cement the unresolved rail and re-arm the re-push, which is how
+    /// a single call reached three copies.
+    #[test]
+    fn repeated_overflow_cement_does_not_triplicate_the_rail() {
+        let mut screen = Screen::new();
+        screen.activity_detail = ActivityDetail::Compact;
+        screen.on_tool_started("t-1".to_string(), "read_file".to_string(), "{}".to_string());
+
+        // Two overflow transitions while the call is still in flight.
+        screen.cement_live_prefix();
+        screen.cement_live_prefix();
+        screen.on_tool_result(
+            "t-1",
+            "read_file".to_string(),
+            "ok".to_string(),
+            ToolStatus::Ok,
+        );
+
+        assert_one_row_per_call(&screen, &["t-1"]);
+    }
+
+    /// An approval arriving mid-stream overwrote the live region outright,
+    /// dropping a partial answer that had never reached scrollback.
+    #[test]
+    fn an_approval_cements_the_partial_answer_it_interrupts() {
+        let mut screen = Screen::new();
+        screen.on_text_chunk("partial answer".to_string());
+        screen.on_event(AgentEvent::ApprovalRequested {
+            request_id: "r-1".to_string(),
+            calls: Vec::new(),
+        });
+
+        assert!(
+            screen
+                .cemented
+                .iter()
+                .any(|item| item.content == LiveContent::Markdown("partial answer".to_string())),
+            "the interrupted answer should be cemented, not dropped: {:?}",
+            screen.cemented
         );
     }
 

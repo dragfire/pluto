@@ -540,10 +540,15 @@ fn profile_compact_activity_workload_with_mode(
         let name = if read_burst {
             "read_file"
         } else {
-            match index % 4 {
+            // The mutation is not decoration: it closes the activity segment,
+            // cementing a receipt and reopening a rail. That is the compact
+            // path's only recurring allocation-and-cement step, so a workload
+            // without it measures the cheap half of production.
+            match index % 5 {
                 0 => "read_file",
                 1 => "search_files",
                 2 => "bash",
+                3 => "edit_file",
                 _ => "list_directory",
             }
         };
@@ -557,7 +562,18 @@ fn profile_compact_activity_workload_with_mode(
         screen.on_event(AgentEvent::ToolResult {
             id,
             name: name.into(),
-            output: format!("profile result {index}"),
+            output: if name == "edit_file" {
+                serde_json::json!({
+                    "operation": "edit",
+                    "path": format!("pluto-cli/src/profile_{index}.rs"),
+                    "lines_added": 3,
+                    "lines_removed": 1,
+                    "diff": "@@ -1,2 +1,4 @@\n-let a = 1;\n+let a = 2;\n+let b = 3;\n+let c = 4;"
+                })
+                .to_string()
+            } else {
+                format!("profile result {index}")
+            },
             status: pluto_engine::agent::ToolStatus::Ok,
         });
         render(&mut screen, &mut previous, &mut metrics)?;

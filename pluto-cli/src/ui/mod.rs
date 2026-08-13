@@ -235,6 +235,54 @@ mod regression_seeds {
         assert!(!screen.is_busy());
     }
 
+    /// Manual repro: on a short terminal a long turn rendered the same tool
+    /// call two and three times. The rail was cemented while its calls were
+    /// still in flight — by Escape, or repeatedly by the live-overflow
+    /// transition — and cement is never revised, so each arriving result was
+    /// re-pushed into a fresh rail beneath the frozen `•` row it belonged to.
+    ///
+    /// The seed asserts on the rendered frame rather than on model state: what
+    /// the user reported is a row appearing twice on screen.
+    #[test]
+    fn a_cancelled_turn_renders_each_tool_call_once() {
+        let mut screen = Screen::new();
+        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.input = "read both call sites".into();
+        screen.submit_input();
+        screen.on_event(AgentEvent::ToolStarted {
+            id: "t-1".into(),
+            name: "read_file".into(),
+            args: r#"{"path":"fsm.rs"}"#.into(),
+        });
+
+        screen.begin_cancel();
+        screen.on_event(AgentEvent::ToolResult {
+            id: "t-1".into(),
+            name: "read_file".into(),
+            output: "ok".into(),
+            status: ToolStatus::Ok,
+        });
+        screen.on_event(AgentEvent::TurnCancelled);
+
+        let frame = view::layout(&screen, 80, 24, &Theme::dark());
+        let occurrences = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .filter(|line| line.contains("fsm.rs"))
+            .count();
+        assert_eq!(
+            occurrences,
+            1,
+            "the call rendered {occurrences} times: {:?}",
+            frame
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+        );
+    }
+
     /// Budget exhaustion is terminal but not a failure. The seed guards the
     /// whole contract in one place: the transcript survives, a tool that never
     /// reported a result stops rendering as running, the approval state is
@@ -1328,13 +1376,188 @@ mod regression_seeds {
         }
 
         let lines = compact_frame_lines(&screen, 120);
-        assert!(lines.iter().any(|line| line.contains("Edited")));
+        // The mutation closes its segment, so its diff is readable while the
+        // turn is still running instead of waiting for the whole turn to end.
+        let receipt = lines
+            .iter()
+            .position(|line| line.contains("status.rs") && line.starts_with("✓"))
+            .unwrap_or_else(|| panic!("the edit is not promoted out of the rail: {lines:#?}"));
+        assert!(
+            lines[receipt..].iter().any(|line| line.contains("+new")),
+            "the promoted edit carries no diff: {lines:#?}"
+        );
+        // The reads either side of it stay in separate rails and are never
+        // coalesced into one row that would claim an adjacency across the
+        // mutation that never held.
+        let one = lines
+            .iter()
+            .position(|line| line.contains("src/one.rs"))
+            .expect("the read before the edit");
+        let two = lines
+            .iter()
+            .position(|line| line.contains("src/two.rs"))
+            .expect("the read after the edit");
+        assert!(
+            one < receipt && receipt < two,
+            "segments out of order: {lines:#?}"
+        );
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with("╭─ ")).count(),
+            2,
+            "the mutation should split the chronology into exactly two rails: {lines:#?}"
+        );
+    }
+
+    /// A parallel batch is one unit. Results arrive out of dispatch order, so
+    /// promoting a mutation the moment its own result lands would interleave
+    /// receipts with reads that were dispatched alongside them — and re-arm the
+    /// duplication, since those siblings are still in flight. The boundary is
+    /// the point at which every member has resolved.
+    #[test]
+    fn a_batch_promotes_its_mutations_together_and_in_dispatch_order() {
+        let mut screen = Screen::new();
+        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        let edit_output = |path: &str| {
+            serde_json::json!({
+                "operation": "edit",
+                "path": path,
+                "lines_added": 1,
+                "lines_removed": 1,
+                "diff": "@@ -1 +1 @@\n-old\n+new"
+            })
+            .to_string()
+        };
+        let dispatch = [
+            ("r-1", "read_file", r#"{"absolute_path":"src/one.rs"}"#),
+            ("e-1", "edit_file", r#"{"absolute_path":"src/alpha.rs"}"#),
+            ("e-2", "edit_file", r#"{"absolute_path":"src/beta.rs"}"#),
+            ("r-2", "read_file", r#"{"absolute_path":"src/two.rs"}"#),
+        ];
+        screen.on_event(AgentEvent::ToolBatch {
+            calls: dispatch
+                .iter()
+                .map(|(id, name, _)| pluto_engine::agent::ToolBatchCall {
+                    id: (*id).into(),
+                    name: (*name).into(),
+                })
+                .collect(),
+        });
+        for (id, name, args) in dispatch {
+            screen.on_event(AgentEvent::ToolStarted {
+                id: id.into(),
+                name: name.into(),
+                args: args.into(),
+            });
+        }
+        // Resolved in reverse: arrival order must not reach the transcript.
+        for (id, name, _) in dispatch.iter().rev() {
+            screen.on_event(AgentEvent::ToolResult {
+                id: (*id).into(),
+                name: (*name).into(),
+                output: if *name == "edit_file" {
+                    edit_output(if *id == "e-1" {
+                        "src/alpha.rs"
+                    } else {
+                        "src/beta.rs"
+                    })
+                } else {
+                    "result".into()
+                },
+                status: ToolStatus::Ok,
+            });
+        }
+
+        let lines = compact_frame_lines(&screen, 120);
+        let promoted = |needle: &str| {
+            lines
+                .iter()
+                .position(|line| line.starts_with("✓") && line.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} was not promoted: {lines:#?}"))
+        };
+        assert!(
+            promoted("alpha.rs") < promoted("beta.rs"),
+            "promoted in arrival order rather than dispatch order: {lines:#?}"
+        );
+        // One boundary, so one receipt: the batch did not fragment per result.
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with("╭─ ")).count(),
+            1,
+            "the batch fragmented into several rails: {lines:#?}"
+        );
+        // Nothing renders twice, and no row is stranded unresolved.
+        for path in ["src/one.rs", "src/two.rs", "alpha.rs", "beta.rs"] {
+            assert_eq!(
+                lines.iter().filter(|line| line.contains(path)).count(),
+                1,
+                "{path} rendered more than once: {lines:#?}"
+            );
+        }
+        assert!(
+            !lines.iter().any(|line| line.starts_with("│ •")),
+            "a call was cemented before it resolved: {lines:#?}"
+        );
+    }
+
+    /// A read-only batch has nothing worth promoting, so it must not pay the
+    /// cost of the split — the chronology stays one rail.
+    #[test]
+    fn a_read_only_batch_does_not_close_its_segment() {
+        let mut screen = Screen::new();
+        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        for index in 0..3 {
+            let id = format!("r-{index}");
+            screen.on_event(AgentEvent::ToolStarted {
+                id: id.clone(),
+                name: "read_file".into(),
+                args: format!(r#"{{"absolute_path":"src/file_{index}.rs"}}"#),
+            });
+            screen.on_event(AgentEvent::ToolResult {
+                id,
+                name: "read_file".into(),
+                output: "result".into(),
+                status: ToolStatus::Ok,
+            });
+        }
+
+        let lines = compact_frame_lines(&screen, 120);
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with("╭─ ")).count(),
+            1,
+            "reads split the rail with nothing to show for it: {lines:#?}"
+        );
+    }
+
+    /// A failed mutation is promoted for its error, not its diffstat, and the
+    /// failure must survive the segment split.
+    #[test]
+    fn a_failed_mutation_is_promoted_with_its_error() {
+        let mut screen = Screen::new();
+        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.on_event(AgentEvent::ToolStarted {
+            id: "e-1".into(),
+            name: "edit_file".into(),
+            args: r#"{"absolute_path":"src/alpha.rs"}"#.into(),
+        });
+        screen.on_event(AgentEvent::ToolResult {
+            id: "e-1".into(),
+            name: "edit_file".into(),
+            output: "permission denied".into(),
+            status: ToolStatus::Err,
+        });
+        screen.on_event(AgentEvent::TurnComplete);
+
+        let lines = compact_frame_lines(&screen, 120);
+        assert!(
+            lines.iter().any(|line| line.contains("permission denied")),
+            "the failure lost its error: {lines:#?}"
+        );
         assert_eq!(
             lines
                 .iter()
-                .filter(|line| line.starts_with("│ ✓") || line.starts_with("│ ✗"))
+                .filter(|line| line.contains("alpha.rs"))
                 .count(),
-            3
+            1,
+            "the failed mutation rendered more than once: {lines:#?}"
         );
     }
 

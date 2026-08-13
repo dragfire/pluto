@@ -6,7 +6,7 @@
 mod header;
 mod render;
 
-pub(crate) use render::{reasoning_may_clip, render_cemented_block, render_item};
+pub(crate) use render::{is_promoted_call, reasoning_may_clip, render_cemented_block, render_item};
 #[cfg(test)]
 pub(crate) use render::{render_cemented_item, render_tool};
 
