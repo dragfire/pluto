@@ -1,0 +1,7 @@
+# Insta goldens under pluto-cli/src/ui/snapshots/ are captures of rendered
+# terminal frames. Trailing spaces in them are the frame's own padding out to
+# the terminal width — content, not sloppiness — so `git diff --check` must not
+# report them. Stripping the spaces would make a golden misrepresent the frame
+# it is pinning, and `cargo insta` would write them straight back on the next
+# accepted snapshot.
+*.snap -whitespace
