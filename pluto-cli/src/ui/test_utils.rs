@@ -32,8 +32,8 @@ pub enum Step {
     ToolSettle(u8, bool),
     /// Escape against a still-running turn.
     Cancel,
-    TurnCancelled,
-    TurnComplete,
+    PromptTurnCancelled,
+    PromptTurnComplete,
     Usage(u32, u32),
     Error(String),
     Tick,
@@ -79,8 +79,8 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
             .prop_map(|(id, ok)| Step::ToolSettle(id, ok))
             .boxed(),
         Just(Step::Cancel).boxed(),
-        Just(Step::TurnCancelled).boxed(),
-        Just(Step::TurnComplete).boxed(),
+        Just(Step::PromptTurnCancelled).boxed(),
+        Just(Step::PromptTurnComplete).boxed(),
         (0u32..500, 0u32..500)
             .prop_map(|(input, output)| Step::Usage(input, output))
             .boxed(),
@@ -213,12 +213,12 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
             status: if *ok { ToolStatus::Ok } else { ToolStatus::Err },
         }),
         Step::Cancel => screen.begin_cancel(),
-        Step::TurnCancelled => {
-            screen.on_event(AgentEvent::TurnCancelled);
+        Step::PromptTurnCancelled => {
+            screen.on_event(AgentEvent::PromptTurnCancelled);
             fixture.end_turn();
         }
-        Step::TurnComplete => {
-            screen.on_event(AgentEvent::TurnComplete);
+        Step::PromptTurnComplete => {
+            screen.on_event(AgentEvent::PromptTurnComplete);
             fixture.end_turn();
         }
         Step::Usage(input_tokens, output_tokens) => screen.on_event(AgentEvent::StreamUsage {

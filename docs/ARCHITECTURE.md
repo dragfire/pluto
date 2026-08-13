@@ -148,6 +148,24 @@ unrelated restart.
 
 ## Agent state machine (verified: `pluto-engine/src/agent/protocol.rs`)
 
+### Operation and steering terminology
+
+An **operation** begins with an idle prompt and ends at completion,
+cancellation, fault, or budget exhaustion. A **model request** is one provider
+stream within that operation; a **tool batch** is the set of calls returned by
+one model request. New protocol names use these terms rather than the ambiguous
+"turn".
+
+While an operation is active, frontends may submit up to eight ordered steering
+messages (32 KiB total UTF-8 payload). The actor keeps them in process-local
+memory while the current model request and its resulting tool batch finish. At
+the next model-request boundary it transactionally stores each steer as a
+separate user message, acknowledges each id, and starts one request over the
+updated history. Steering remains inside the existing operation and therefore
+does not reset its budget or apply a deferred agent switch. Undelivered steers
+are rejected on cancellation or terminal failure and never replay after a
+restart.
+
 The real `AgentState` enum has five variants:
 
 ```text
@@ -164,7 +182,7 @@ Idle --Prompt--> AwaitingLlm --no calls--> Idle
 `CancelRequested` first stops and joins provider/tool work. The runner then
 atomically persists partial output, cancelled results for unresolved calls, a
 typed interruption cause, and `Idle`; only after that commit does it emit
-`TurnCancelled`. The composer therefore remains locked in `Cancelling` until
+`PromptTurnCancelled`. The composer therefore remains locked in `Cancelling` until
 the durable history is provider-valid and no cancelled work remains alive.
 ```
 
@@ -227,7 +245,7 @@ Net posture: filesystem tools are confined to the workspace; ordinary shell call
                     (no tool calls) ───┴─── (tool calls present)
                           │                          │
                           ▼                          ▼
-                 AgentEvent::TurnComplete   AgentState: AwaitingLlm -> ExecutingTools
+                 AgentEvent::PromptTurnComplete AgentState: AwaitingLlm -> ExecutingTools
                                              AgentEvent::ToolBatch, then per call:
                                              spawn_tool_task -> ToolRegistry::execute_call
                                              AgentEvent::{ToolStarted,ToolResult}

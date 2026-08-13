@@ -47,8 +47,8 @@ Why this is the right seam:
 
 `run_loop` already knows. `agent.rs:670-677` handles a `Prompt` arriving in `Idle`/`Faulted` and
 explicitly resets `tools_dispatched_this_turn` — that block *is* "a new task begins here". A task
-ends at the `LlmCompleted` arm with no calls (`agent.rs:791-830`, which emits `TurnComplete`), at
-`TurnCancelled` (`:840`), or at loop-exit cleanup (`:848-860`).
+ends at the `LlmCompleted` arm with no calls (`agent.rs:791-830`, which emits `PromptTurnComplete`), at
+`PromptTurnCancelled` (`:840`), or at loop-exit cleanup (`:848-860`).
 
 `ExploreHandle::begin_task(prompt)` is called from the first; `end_task()` from the others. All three
 sites must be covered or sessions leak across tasks — asserted by a test that runs three prompts and

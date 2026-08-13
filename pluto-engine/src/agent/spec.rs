@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::DEFAULT_MAX_HISTORY_BYTES;
-use super::budget::OperationBudget;
+use super::budget::PromptTurnBudget;
 
 // ---------------------------------------------------------------------------
 // Agent behavior specification (trait + TOML adapter)
@@ -96,7 +96,7 @@ impl<'de> Deserialize<'de> for ToolFilter {
 }
 
 /// The behavior interface for an agent. Defines *what* the agent does
-/// (system prompt, which LLM, which tools, operation budget) — not *how* it runs
+/// (system prompt, which LLM, which tools, prompt turn budget) — not *how* it runs
 /// (that's `AgentRunner`'s job).
 ///
 /// `AgentSpec` is the TOML-configurable adapter. Users who need custom
@@ -114,13 +114,13 @@ pub trait Agent: Send + Sync {
     /// Which tools this agent is allowed to use.
     fn allowed_tools(&self) -> ToolFilter;
 
-    /// Resource limits for one operation (one accepted prompt and everything
+    /// Resource limits for one prompt turn (one accepted prompt and everything
     /// it causes).
     ///
-    /// Read per operation rather than cached at boot: an agent swapped in
+    /// Read per prompt turn rather than cached at boot: an agent swapped in
     /// mid-session brings its own budget, and a cached limit would run the new
     /// agent under the old one's.
-    fn operation_budget(&self) -> OperationBudget;
+    fn prompt_turn_budget(&self) -> PromptTurnBudget;
 
     /// Approximate ceiling on conversation bytes per request. Defaulted so an
     /// agent that predates history trimming still gets a bounded prompt rather
@@ -149,7 +149,7 @@ pub const RESERVED_AGENTS: &[&str] = &["build", "plan"];
 /// tools = ["read_file"]
 ///
 /// [agents.budget]
-/// max_round_trips = 400
+/// max_model_requests = 400
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSpec {
@@ -158,11 +158,11 @@ pub struct AgentSpec {
     pub system_prompt: String,
     #[serde(default = "ToolFilter::default")]
     pub tools: ToolFilter,
-    /// Per-operation resource limits. Defaulted as a whole *and* per field, so
+    /// Per-prompt-turn resource limits. Defaulted as a whole *and* per field, so
     /// omitting the table entirely and overriding a single dimension are both
     /// valid.
     #[serde(default)]
-    pub budget: OperationBudget,
+    pub budget: PromptTurnBudget,
     /// Conversation bytes per request, or `None` to size it from the serving
     /// model's context window.
     ///
@@ -193,7 +193,7 @@ impl Agent for AgentSpec {
         self.tools.clone()
     }
 
-    fn operation_budget(&self) -> OperationBudget {
+    fn prompt_turn_budget(&self) -> PromptTurnBudget {
         self.budget
     }
 
@@ -218,7 +218,7 @@ impl AgentSpec {
             provider: String::new(),
             system_prompt: "You are an expert software engineer. Inspect the workspace, use the available tools when needed, and make precise, production-grade changes.".to_string(),
             tools: ToolFilter::All,
-            budget: OperationBudget::default(),
+            budget: PromptTurnBudget::default(),
             max_history_bytes: None,
         }
     }
@@ -235,7 +235,7 @@ impl AgentSpec {
                 "list_directory".to_string(),
                 "search_files".to_string(),
             ]),
-            budget: OperationBudget::default(),
+            budget: PromptTurnBudget::default(),
             max_history_bytes: None,
         }
     }

@@ -13,7 +13,8 @@ use tokio::sync::mpsc;
 
 use pluto_engine::agent::{
     Agent, AgentEvent, AgentInput, AgentRunner, AgentSpec, AgentState, ApprovalDecision,
-    BudgetKind, BudgetWarning, LlmPhase, OperationBudget, ToolFilter, resolve_agent, transition,
+    BudgetKind, BudgetWarning, LlmPhase, PromptTurnBudget, SteerRequest, ToolFilter, resolve_agent,
+    transition,
 };
 use pluto_engine::history::{History, Message, Role};
 use pluto_engine::providers::{
@@ -26,14 +27,14 @@ use pluto_engine::tools::{
     GrantResolution, Tool, ToolError, ToolOutput, ToolRegistry,
 };
 
-/// A budget whose round-trip limit is the thing under test and whose other
+/// A budget whose model-request limit is the thing under test and whose other
 /// dimensions are effectively unreachable, so a test that means to exercise the
-/// round-trip limit cannot accidentally trip the active-time one first.
-fn round_trip_budget(max_round_trips: usize) -> OperationBudget {
-    OperationBudget {
-        max_round_trips: std::num::NonZeroUsize::new(max_round_trips)
-            .expect("tests must ask for at least one round trip"),
-        ..OperationBudget::default()
+/// model-request limit cannot accidentally trip the active-time one first.
+fn model_request_budget(max_model_requests: usize) -> PromptTurnBudget {
+    PromptTurnBudget {
+        max_model_requests: std::num::NonZeroUsize::new(max_model_requests)
+            .expect("tests must ask for at least one model request"),
+        ..PromptTurnBudget::default()
     }
 }
 
@@ -176,7 +177,7 @@ fn resolves_built_in_and_custom_agents() {
         provider: "review-provider".to_string(),
         system_prompt: "review".to_string(),
         tools: ToolFilter::None,
-        budget: OperationBudget::default(),
+        budget: PromptTurnBudget::default(),
         max_history_bytes: None,
     };
     assert_eq!(
@@ -199,7 +200,7 @@ fn rejects_reserved_or_duplicate_custom_agent_names() {
         provider: "provider".to_string(),
         system_prompt: "test".to_string(),
         tools: ToolFilter::All,
-        budget: OperationBudget::default(),
+        budget: PromptTurnBudget::default(),
         max_history_bytes: None,
     };
     assert!(resolve_agent("build", "provider", &[reserved]).is_err());
@@ -209,7 +210,7 @@ fn rejects_reserved_or_duplicate_custom_agent_names() {
         provider: "provider".to_string(),
         system_prompt: "test".to_string(),
         tools: ToolFilter::All,
-        budget: OperationBudget::default(),
+        budget: PromptTurnBudget::default(),
         max_history_bytes: None,
     };
     assert!(resolve_agent("review", "provider", &[custom.clone(), custom]).is_err());
@@ -758,7 +759,7 @@ mod run_loop_integration {
             provider: provider_id.to_string(),
             system_prompt: "You are a test agent.".to_string(),
             tools: ToolFilter::All,
-            budget: OperationBudget::default(),
+            budget: PromptTurnBudget::default(),
             max_history_bytes: None,
         });
         let runner = Arc::new(AgentRunner::new(
@@ -789,7 +790,7 @@ mod run_loop_integration {
             provider: "mock".to_string(),
             system_prompt: "You are a test agent.".to_string(),
             tools: ToolFilter::All,
-            budget: OperationBudget::default(),
+            budget: PromptTurnBudget::default(),
             max_history_bytes: Some(1),
         });
         let runner = Arc::new(AgentRunner::new(
@@ -1096,7 +1097,7 @@ mod run_loop_integration {
                         assert_eq!(status, pluto_engine::agent::ToolStatus::Ok);
                     }
                     AgentEvent::Error(message) => panic!("unexpected error: {message}"),
-                    AgentEvent::TurnComplete => break,
+                    AgentEvent::PromptTurnComplete => break,
                     _ => {}
                 }
             }
@@ -1119,7 +1120,7 @@ mod run_loop_integration {
                     AgentEvent::ToolResult { id, status, .. } if id == "auto-second" => {
                         assert_eq!(status, pluto_engine::agent::ToolStatus::Ok);
                     }
-                    AgentEvent::TurnComplete => break,
+                    AgentEvent::PromptTurnComplete => break,
                     _ => {}
                 }
             }
@@ -1303,11 +1304,11 @@ system_prompt = "hi"
 tools = "all"
 
 [budget]
-max_round_trips = 40
+max_model_requests = 40
 "#;
         let spec: AgentSpec = toml::from_str(toml).unwrap();
         assert_eq!(spec.tools, ToolFilter::All);
-        assert_eq!(spec.budget.max_round_trips.get(), 40);
+        assert_eq!(spec.budget.max_model_requests.get(), 40);
     }
 
     #[test]
@@ -1346,7 +1347,7 @@ system_prompt = "hi"
 "#;
         let spec: AgentSpec = toml::from_str(toml).unwrap();
         assert_eq!(spec.tools, ToolFilter::All);
-        assert_eq!(spec.budget, OperationBudget::default());
+        assert_eq!(spec.budget, PromptTurnBudget::default());
     }
 
     #[test]
@@ -1396,13 +1397,17 @@ tools = "maybe"
             tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
         {
             events.push(event.clone());
-            if matches!(event, AgentEvent::TurnComplete) {
+            if matches!(event, AgentEvent::PromptTurnComplete) {
                 break;
             }
         }
 
         assert!(events.iter().any(|e| matches!(e, AgentEvent::TextChunk(_))));
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnComplete)));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::PromptTurnComplete))
+        );
         assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
         let history = runner.history(&session_id).await.unwrap();
         assert_eq!(history.len(), 2);
@@ -1415,7 +1420,7 @@ tools = "maybe"
     }
 
     /// Reasoning with no reply, ending cleanly (`Done { EndTurn }`): the turn
-    /// surfaces a muted `Notice`, never a `TurnComplete` that would read as a
+    /// surfaces a muted `Notice`, never a `PromptTurnComplete` that would read as a
     /// real answer.
     #[tokio::test]
     async fn reasoning_only_with_end_turn_emits_a_notice() {
@@ -1448,7 +1453,7 @@ tools = "maybe"
             events.push(event.clone());
             if matches!(
                 event,
-                AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+                AgentEvent::PromptTurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
             ) {
                 break;
             }
@@ -1469,13 +1474,13 @@ tools = "maybe"
             .collect();
         assert_eq!(
             notices,
-            vec!["the model ended the turn without a reply"],
+            vec!["the model request ended without a reply"],
             "events: {events:?}"
         );
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnComplete)),
+                .any(|event| matches!(event, AgentEvent::PromptTurnComplete)),
             "an empty turn must not complete as if it answered"
         );
         assert!(
@@ -1521,7 +1526,7 @@ tools = "maybe"
             events.push(event.clone());
             if matches!(
                 event,
-                AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+                AgentEvent::PromptTurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
             ) {
                 break;
             }
@@ -1542,7 +1547,7 @@ tools = "maybe"
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnComplete))
+                .any(|event| matches!(event, AgentEvent::PromptTurnComplete))
         );
         assert!(
             !events
@@ -1555,7 +1560,7 @@ tools = "maybe"
     }
 
     /// A turn that produced normal text and ended cleanly stays completely
-    /// silent beyond `TurnComplete`: neither a notice nor an error.
+    /// silent beyond `PromptTurnComplete`: neither a notice nor an error.
     #[tokio::test]
     async fn a_text_reply_emits_neither_notice_nor_error() {
         let provider = MockProvider::new(
@@ -1590,7 +1595,7 @@ tools = "maybe"
             events.push(event.clone());
             if matches!(
                 event,
-                AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+                AgentEvent::PromptTurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
             ) {
                 break;
             }
@@ -1599,7 +1604,7 @@ tools = "maybe"
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnComplete))
+                .any(|event| matches!(event, AgentEvent::PromptTurnComplete))
         );
         assert!(
             !events
@@ -1618,8 +1623,8 @@ tools = "maybe"
         loop_handle.abort();
     }
 
-    /// Drives a scripted two-round-trip turn to a terminal event and returns
-    /// everything it saw. The tool round-trip means several events precede the
+    /// Drives a scripted two-model-request turn to a terminal event and returns
+    /// everything it saw. The tool model-request means several events precede the
     /// end, so tests read the whole sequence rather than the last event.
     async fn run_scripted_turn(
         turns: Vec<Vec<StreamEvent>>,
@@ -1650,7 +1655,7 @@ tools = "maybe"
             events.push(event.clone());
             if matches!(
                 event,
-                AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+                AgentEvent::PromptTurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
             ) {
                 break;
             }
@@ -1721,13 +1726,13 @@ tools = "maybe"
         );
         assert_eq!(
             notices(&events),
-            vec!["the model ended the turn without a reply"],
+            vec!["the model request ended without a reply"],
             "events: {events:?}"
         );
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnComplete)),
+                .any(|event| matches!(event, AgentEvent::PromptTurnComplete)),
             "an empty turn must not complete as if it answered: {events:?}"
         );
         assert!(
@@ -1740,7 +1745,7 @@ tools = "maybe"
             AgentState::Idle
         );
 
-        // The tool round-trip stays on file.
+        // The tool model-request stays on file.
         let history = runner.history("test-tools-then-no-reply").await.unwrap();
         assert!(
             history
@@ -1817,7 +1822,7 @@ tools = "maybe"
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnComplete))
+                .any(|event| matches!(event, AgentEvent::PromptTurnComplete))
         );
         assert_eq!(
             runner.state("test-tools-then-truncated").await.unwrap(),
@@ -1857,7 +1862,7 @@ tools = "maybe"
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnComplete)),
+                .any(|event| matches!(event, AgentEvent::PromptTurnComplete)),
             "events: {events:?}"
         );
         assert!(notices(&events).is_empty(), "events: {events:?}");
@@ -1912,7 +1917,7 @@ tools = "maybe"
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::TurnCancelled))
+                .any(|event| matches!(event, AgentEvent::PromptTurnCancelled))
         );
 
         loop_handle.abort();
@@ -1975,7 +1980,7 @@ tools = "maybe"
 
     /// The lost-prompt defect, at the actor-loop level: a `Prompt` sent while
     /// `CancelRequested` is still in flight (the engine has not yet reached
-    /// `Idle`/emitted `TurnCancelled`) must be dropped, not silently start a
+    /// `Idle`/emitted `PromptTurnCancelled`) must be dropped, not silently start a
     /// second turn interleaved with the first's teardown. This is the engine
     /// half of the UI's `Busy -> Cancelling -> Idle` contract: the UI relies
     /// on `transition`'s `AwaitingLlm` arm actually dropping a stray `Prompt`
@@ -2005,7 +2010,7 @@ tools = "maybe"
 
         // Back-to-back on the same channel, no gap: exactly the sequence the
         // review called out — CancelRequested, then a new Prompt, before the
-        // engine has reported LlmCancelled/TurnCancelled.
+        // engine has reported LlmCancelled/PromptTurnCancelled.
         input_tx.send(AgentInput::CancelRequested).await.unwrap();
         input_tx
             .send(AgentInput::Prompt("new request".into()))
@@ -2023,11 +2028,11 @@ tools = "maybe"
         // silently started for the dropped prompt.
         assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
 
-        // Exactly one TurnCancelled: the dropped prompt did not trigger a
+        // Exactly one PromptTurnCancelled: the dropped prompt did not trigger a
         // second cancellation or a phantom completion.
         let cancelled_count = events
             .iter()
-            .filter(|event| matches!(event, AgentEvent::TurnCancelled))
+            .filter(|event| matches!(event, AgentEvent::PromptTurnCancelled))
             .count();
         assert_eq!(cancelled_count, 1);
 
@@ -2110,10 +2115,10 @@ tools = "maybe"
 
     /// Round-trip exhaustion is a controlled stop, not a fault: the session
     /// lands in `Idle` with a typed `BudgetExhausted` event and no
-    /// `AgentEvent::Error`, because nothing went wrong — the operation simply
+    /// `AgentEvent::Error`, because nothing went wrong — the prompt turn simply
     /// used its allowance.
     #[tokio::test]
-    async fn round_trip_exhaustion_stops_the_operation_in_idle() {
+    async fn model_request_exhaustion_stops_the_prompt_turn_in_idle() {
         let store = Arc::new(History::in_memory().await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.add(Arc::new(LoopingProvider {
@@ -2138,13 +2143,13 @@ tools = "maybe"
                 provider: "looping".to_string(),
                 system_prompt: "test".to_string(),
                 tools: ToolFilter::All,
-                budget: round_trip_budget(2),
+                budget: model_request_budget(2),
                 max_history_bytes: None,
             }),
         ));
         let loop_runner = Arc::clone(&runner);
         let loop_handle =
-            tokio::spawn(async move { loop_runner.run_loop("round-trips", input_rx).await });
+            tokio::spawn(async move { loop_runner.run_loop("model requests", input_rx).await });
 
         input_tx
             .send(AgentInput::Prompt("loop".to_string()))
@@ -2167,19 +2172,19 @@ tools = "maybe"
             }
         })
         .await
-        .expect("the operation must stop on its own");
+        .expect("the prompt turn must stop on its own");
 
-        assert_eq!(kind, BudgetKind::RoundTrips);
+        assert_eq!(kind, BudgetKind::ModelRequests);
         assert_eq!(limit, 2);
         // Exactly the configured number of provider requests were sent — the
         // third was never dispatched.
-        assert_eq!(usage.round_trips, 2);
+        assert_eq!(usage.model_requests, 2);
         assert!(
             usage.tool_calls > 0,
-            "the looping provider dispatches a tool per round trip"
+            "the looping provider dispatches a tool per model request"
         );
         assert_eq!(
-            runner.state("round-trips").await.unwrap(),
+            runner.state("model requests").await.unwrap(),
             AgentState::Idle,
             "an exhausted budget returns the session to Idle, ready for a follow-up prompt"
         );
@@ -2188,18 +2193,24 @@ tools = "maybe"
 
     /// A provider whose response to each successive `stream()` call is drawn
     /// from a pre-scripted queue, one entry per call. Lets a single test drive
-    /// several distinct operations (e.g. "loop forever" then "answer once")
+    /// several distinct prompt turns (e.g. "loop forever" then "answer once")
     /// through the same session, which `MockProvider` (single fixed script,
     /// consumed once) and `LoopingProvider` (same behavior forever) can't do.
     struct ScriptedProvider {
         scripts: Mutex<std::collections::VecDeque<Vec<StreamEvent>>>,
+        histories: Mutex<Vec<Vec<Message>>>,
     }
 
     impl ScriptedProvider {
         fn new(scripts: Vec<Vec<StreamEvent>>) -> Self {
             Self {
                 scripts: Mutex::new(scripts.into_iter().collect()),
+                histories: Mutex::new(Vec::new()),
             }
+        }
+
+        fn histories(&self) -> Vec<Vec<Message>> {
+            self.histories.lock().unwrap().clone()
         }
     }
 
@@ -2213,13 +2224,14 @@ tools = "maybe"
     impl LlmProvider for ScriptedProvider {
         async fn stream(
             &self,
-            _history: &[Message],
+            history: &[Message],
             _tools: &[serde_json::Value],
             _options: LlmRequestOptions,
         ) -> std::result::Result<TokenStream, ProviderError> {
             // Once the script is exhausted, keep answering with a plain
             // end-turn so a test that over-sends prompts fails loudly on an
             // assertion instead of hanging forever waiting on a dead stream.
+            self.histories.lock().unwrap().push(history.to_vec());
             let events = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| {
                 vec![StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::EndTurn,
@@ -2235,7 +2247,7 @@ tools = "maybe"
     }
 
     /// Loops with tool calls for its first `threshold` invocations (to drive
-    /// an operation past a small round-trip budget), then answers plainly forever
+    /// a prompt turn past a small model-request budget), then answers plainly forever
     /// after — so one long-lived `run_loop` actor can be driven through a
     /// fault and a subsequent, genuinely-answerable recovery prompt without
     /// restarting the actor or swapping providers mid-session.
@@ -2377,19 +2389,19 @@ tools = "maybe"
         loop_handle.abort();
     }
 
-    /// The budget is per-operation, not session-lifetime: several sequential
+    /// The budget is per-prompt-turn, not session-lifetime: several sequential
     /// prompts, each far under the limit, must all succeed. Before the
     /// original fix, the counter was declared once outside the input loop and
     /// only ever incremented, so this session died partway through even
     /// though no single prompt came close to the limit. The tracker keeps that
     /// property by construction — it is rebuilt on every accepted prompt.
     #[tokio::test]
-    async fn multi_prompt_budget_is_per_operation_not_session_lifetime() {
+    async fn multi_prompt_budget_is_per_prompt_turn_not_session_lifetime() {
         let store = Arc::new(History::in_memory().await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
-        // A two-round-trip budget; five prompts each take exactly one.
+        // A two-model-request budget; five prompts each take exactly one.
         // Session-lifetime accounting would exhaust the budget on the third
-        // prompt; per-operation accounting must let all five through.
+        // prompt; per-prompt-turn accounting must let all five through.
         let scripts = (0..5).map(|i| text_turn(&format!("reply {i}"))).collect();
         providers.add(Arc::new(ScriptedProvider::new(scripts)));
         let mut tools: ToolRegistry = Registry::new();
@@ -2411,7 +2423,7 @@ tools = "maybe"
                 provider: "scripted".to_string(),
                 system_prompt: "test".to_string(),
                 tools: ToolFilter::All,
-                budget: round_trip_budget(2),
+                budget: model_request_budget(2),
                 max_history_bytes: None,
             }),
         ));
@@ -2430,7 +2442,7 @@ tools = "maybe"
                 loop {
                     match event_rx.recv().await.unwrap() {
                         AgentEvent::Error(message) => panic!("unexpected fault: {message}"),
-                        AgentEvent::TurnComplete => break,
+                        AgentEvent::PromptTurnComplete => break,
                         _ => {}
                     }
                 }
@@ -2447,7 +2459,7 @@ tools = "maybe"
         loop_handle.abort();
     }
 
-    /// An operation stopped by its budget can be continued by a follow-up
+    /// A prompt turn stopped by its budget can be continued by a follow-up
     /// prompt, which gets an entirely fresh budget.
     ///
     /// This is the continuation contract: the engine never resumes stopped work
@@ -2456,7 +2468,7 @@ tools = "maybe"
     async fn a_follow_up_prompt_gets_a_fresh_budget() {
         // One long-lived actor, one `run_loop` invocation, so the tracker is
         // the exact in-process state under test — not reset for free by
-        // spawning a new task. The budget allows 2 round trips and the
+        // spawning a new task. The budget allows 2 model requests and the
         // provider loops with tool calls for its first 2 stream() calls,
         // guaranteeing exhaustion on the first prompt; every call after that
         // answers plainly, so the second prompt only succeeds if the loop
@@ -2486,7 +2498,7 @@ tools = "maybe"
                 provider: "fault-then-recover".to_string(),
                 system_prompt: "test".to_string(),
                 tools: ToolFilter::All,
-                budget: round_trip_budget(2),
+                budget: model_request_budget(2),
                 max_history_bytes: None,
             }),
         ));
@@ -2508,7 +2520,7 @@ tools = "maybe"
         })
         .await
         .unwrap();
-        assert_eq!(exhausted, BudgetKind::RoundTrips);
+        assert_eq!(exhausted, BudgetKind::ModelRequests);
         assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
 
         // Same actor, same input channel: a follow-up prompt continuing the
@@ -2524,7 +2536,7 @@ tools = "maybe"
                         panic!("the follow-up prompt inherited a spent budget")
                     }
                     AgentEvent::Error(message) => panic!("failed on continuation: {message}"),
-                    AgentEvent::TurnComplete => break,
+                    AgentEvent::PromptTurnComplete => break,
                     _ => {}
                 }
             }
@@ -2536,12 +2548,12 @@ tools = "maybe"
         loop_handle.abort();
     }
 
-    /// A single operation that genuinely exceeds its round-trip budget still
-    /// stops. This is the safety-limit half of the per-operation reset: the
+    /// A single prompt turn that genuinely exceeds its model-request budget still
+    /// stops. This is the safety-limit half of the per-prompt-turn reset: the
     /// tracker is rebuilt once, at the accepted prompt, and never again inside
-    /// the same operation just because round trips keep accumulating.
+    /// the same prompt turn just because model requests keep accumulating.
     #[tokio::test]
-    async fn a_single_operation_exceeding_its_budget_still_stops() {
+    async fn a_single_prompt_turn_exceeding_its_budget_still_stops() {
         let store = Arc::new(History::in_memory().await.unwrap());
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.add(Arc::new(LoopingProvider {
@@ -2566,7 +2578,7 @@ tools = "maybe"
                 provider: "looping".to_string(),
                 system_prompt: "test".to_string(),
                 tools: ToolFilter::All,
-                budget: round_trip_budget(3),
+                budget: model_request_budget(3),
                 max_history_bytes: None,
             }),
         ));
@@ -2590,9 +2602,9 @@ tools = "maybe"
         })
         .await
         .unwrap();
-        assert_eq!(kind, BudgetKind::RoundTrips);
+        assert_eq!(kind, BudgetKind::ModelRequests);
         assert_eq!(limit, 3);
-        assert_eq!(usage.round_trips, 3);
+        assert_eq!(usage.model_requests, 3);
         assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
 
         loop_handle.abort();
@@ -2600,8 +2612,8 @@ tools = "maybe"
 
     /// Concurrent tool completion (two ToolCompleted in a row).
     ///
-    /// Scripted rather than single-shot: the tool batch is one round-trip, and
-    /// the turn only reaches `TurnComplete` if the *second* call answers. A
+    /// Scripted rather than single-shot: the tool batch is one model-request, and
+    /// the turn only reaches `PromptTurnComplete` if the *second* call answers. A
     /// single-shot `MockProvider` returns an empty stream there, which is a
     /// provider that closed without `Done` — an error, not a completion.
     #[tokio::test]
@@ -2663,7 +2675,7 @@ tools = "maybe"
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 let event = event_rx.recv().await.unwrap();
-                let complete = matches!(event, AgentEvent::TurnComplete);
+                let complete = matches!(event, AgentEvent::PromptTurnComplete);
                 events.push(event);
                 if complete {
                     break;
@@ -2686,6 +2698,159 @@ tools = "maybe"
         );
         assert!(started_at.elapsed() < Duration::from_millis(190));
         assert_eq!(runner.state("concurrent").await.unwrap(), AgentState::Idle);
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn steers_wait_for_the_tool_batch_and_enter_history_separately_in_order() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![ToolCall {
+                    id: "read".into(),
+                    name: "slow-read".to_string(),
+                    args: "{}".to_string(),
+                }]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+            text_turn("steered answer"),
+        ]));
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "scripted",
+            provider.clone(),
+            vec![Arc::new(DelayedTool {
+                name: "slow-read",
+                delay: Duration::from_millis(100),
+            })],
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        )
+        .await;
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("steer-order", input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("initial".to_string()))
+            .await
+            .unwrap();
+        loop {
+            if matches!(
+                event_rx.recv().await.unwrap(),
+                AgentEvent::ToolStarted { .. }
+            ) {
+                break;
+            }
+        }
+        runner
+            .steer(SteerRequest::new("s1", "first steer"))
+            .await
+            .unwrap();
+        runner
+            .steer(SteerRequest::new("s2", "second steer"))
+            .await
+            .unwrap();
+
+        let mut applied = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::SteerApplied { id } => applied.push(id.as_str().to_string()),
+                    AgentEvent::PromptTurnComplete => break,
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(applied, ["s1", "s2"]);
+        let histories = provider.histories();
+        assert_eq!(histories.len(), 2);
+        let users = histories[1]
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(users, ["initial", "first steer", "second steer"]);
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_limits_reject_the_new_message_without_evicting_accepted_ones() {
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "blocking",
+            Arc::new(MockProvider::blocking("blocking", Vec::new())),
+            Vec::new(),
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        )
+        .await;
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("steer-limits", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("initial".into()))
+            .await
+            .unwrap();
+
+        for index in 0..9 {
+            runner
+                .steer(SteerRequest::new(format!("s{index}"), "x"))
+                .await
+                .unwrap();
+        }
+        let mut queued = 0;
+        let rejected = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::SteerQueued { .. } => queued += 1,
+                    AgentEvent::SteerRejected { id, reason } => break (id, reason),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(queued, 8);
+        assert_eq!(rejected.0.as_str(), "s8");
+        assert_eq!(rejected.1, pluto_engine::agent::SteerRejection::QueueLimit);
+
+        input_tx.send(AgentInput::CancelRequested).await.unwrap();
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_byte_limit_counts_utf8_bytes() {
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "blocking-bytes",
+            Arc::new(MockProvider::blocking("blocking-bytes", Vec::new())),
+            Vec::new(),
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+        )
+        .await;
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("steer-bytes", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("initial".into()))
+            .await
+            .unwrap();
+        runner
+            .steer(SteerRequest::new("oversized", "界".repeat(10_923)))
+            .await
+            .unwrap();
+        let reason = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let AgentEvent::SteerRejected { reason, .. } = event_rx.recv().await.unwrap() {
+                    break reason;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(reason, pluto_engine::agent::SteerRejection::ByteLimit);
         loop_handle.abort();
     }
 
@@ -2734,7 +2899,7 @@ tools = "maybe"
                 .unwrap()
                 .unwrap();
             cancellation_events.push(event.clone());
-            if event == AgentEvent::TurnCancelled {
+            if event == AgentEvent::PromptTurnCancelled {
                 break;
             }
         }
@@ -2745,7 +2910,7 @@ tools = "maybe"
                     status: pluto_engine::agent::ToolStatus::Cancelled,
                     ..
                 },
-                AgentEvent::TurnCancelled
+                AgentEvent::PromptTurnCancelled
             ]
         ));
         assert_eq!(runner.state("tool-cancel").await.unwrap(), AgentState::Idle);
@@ -2842,11 +3007,11 @@ tools = "maybe"
             let event = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
                 .await
                 .unwrap_or_else(|_| {
-                    panic!("TurnCancelled timed out; pid={pid}; events={collected:?}")
+                    panic!("PromptTurnCancelled timed out; pid={pid}; events={collected:?}")
                 })
                 .unwrap();
             collected.push(event.clone());
-            if event == AgentEvent::TurnCancelled {
+            if event == AgentEvent::PromptTurnCancelled {
                 break;
             }
         }
@@ -2917,7 +3082,7 @@ tools = "maybe"
                 provider: "mock".to_string(),
                 system_prompt: "test".to_string(),
                 tools: ToolFilter::None,
-                budget: round_trip_budget(2),
+                budget: model_request_budget(2),
                 max_history_bytes: None,
             }),
         ));
@@ -3035,7 +3200,7 @@ tools = "maybe"
         fn spec(
             name: &str,
             provider: &str,
-            max_round_trips: usize,
+            max_model_requests: usize,
             tools: ToolFilter,
         ) -> Arc<dyn Agent> {
             Arc::new(AgentSpec {
@@ -3043,7 +3208,7 @@ tools = "maybe"
                 provider: provider.to_string(),
                 system_prompt: format!("You are {name}."),
                 tools,
-                budget: round_trip_budget(max_round_trips),
+                budget: model_request_budget(max_model_requests),
                 max_history_bytes: None,
             })
         }
@@ -3246,7 +3411,7 @@ tools = "maybe"
                     .with_spec_resolver(Arc::new(
                         |selection: &pluto_engine::agent::AgentSelection| {
                             match selection.agent.as_str() {
-                                // One round trip, and every tool allowed so the
+                                // One model request, and every tool allowed so the
                                 // budget is the only thing that can stop the loop.
                                 "capped" => Ok(spec("capped", "mock", 1, ToolFilter::All)),
                                 other => Err(format!("unknown agent: {other}").into()),
@@ -3274,7 +3439,7 @@ tools = "maybe"
                 matches!(
                     &exhausted,
                     AgentEvent::BudgetExhausted { kind, limit, .. }
-                        if *kind == BudgetKind::RoundTrips && *limit == 1
+                        if *kind == BudgetKind::ModelRequests && *limit == 1
                 ),
                 "the swapped-in agent's limit of 1 should govern, got {exhausted:?}"
             );
@@ -3283,7 +3448,7 @@ tools = "maybe"
             handle.await.unwrap().unwrap();
         }
     }
-    /// The dimensions that cannot be driven by round-trip counting alone:
+    /// The dimensions that cannot be driven by model-request counting alone:
     /// wall-clock preemption, approval exclusion, and token accounting.
     ///
     /// The two active-time tests run on the real clock with a one-second
@@ -3294,7 +3459,7 @@ tools = "maybe"
     /// budget termination itself performs. The clock jumps past the pool's
     /// acquire timeout and the store fails, which tests the pool rather than
     /// the budget. One real second is the honest trade.
-    mod operation_budget {
+    mod prompt_turn_budget {
         use super::*;
 
         async fn build_budgeted_runner(
@@ -3302,7 +3467,7 @@ tools = "maybe"
             provider: Arc<dyn LlmProvider>,
             tools: Vec<Arc<dyn Tool>>,
             context: ExecutionContext,
-            budget: OperationBudget,
+            budget: PromptTurnBudget,
         ) -> (
             Arc<AgentRunner>,
             mpsc::Sender<AgentInput>,
@@ -3342,10 +3507,10 @@ tools = "maybe"
             (runner, input_tx, event_rx, handle, store)
         }
 
-        fn seconds_budget(secs: u64) -> OperationBudget {
-            OperationBudget {
+        fn seconds_budget(secs: u64) -> PromptTurnBudget {
+            PromptTurnBudget {
                 max_active_secs: std::num::NonZeroU64::new(secs).expect("nonzero"),
-                ..OperationBudget::default()
+                ..PromptTurnBudget::default()
             }
         }
 
@@ -3357,7 +3522,7 @@ tools = "maybe"
             let (runner, input_tx, mut event_rx, handle, _store) = build_budgeted_runner(
                 "blocking",
                 // Streams one chunk, then never finishes. Only the deadline can
-                // end this operation.
+                // end this prompt turn.
                 Arc::new(MockProvider::blocking(
                     "blocking",
                     vec![StreamEvent::TextChunk("partial answer".to_string())],
@@ -3385,7 +3550,7 @@ tools = "maybe"
                 }
             })
             .await
-            .expect("the deadline must end the operation");
+            .expect("the deadline must end the prompt turn");
 
             assert_eq!(kind, BudgetKind::ActiveTime);
             assert_eq!(limit, 1);
@@ -3401,7 +3566,7 @@ tools = "maybe"
                 history
                     .iter()
                     .any(|message| message.content.contains("partial answer")),
-                "the streamed text must be persisted before the operation stops: {history:?}"
+                "the streamed text must be persisted before the prompt turn stops: {history:?}"
             );
 
             input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
@@ -3409,8 +3574,8 @@ tools = "maybe"
         }
 
         /// Time spent waiting for a human to answer an approval prompt is the
-        /// user's, not the operation's. Advancing the clock well past the limit
-        /// while parked in `AwaitingApproval` must not end the operation.
+        /// user's, not the prompt turn's. Advancing the clock well past the limit
+        /// while parked in `AwaitingApproval` must not end the prompt turn.
         #[tokio::test]
         async fn approval_latency_does_not_consume_active_time() {
             let workspace = tempfile::tempdir().unwrap();
@@ -3472,7 +3637,7 @@ tools = "maybe"
             let completed = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     match event_rx.recv().await.unwrap() {
-                        AgentEvent::TurnComplete => break,
+                        AgentEvent::PromptTurnComplete => break,
                         AgentEvent::BudgetExhausted { kind, usage, .. } => panic!(
                             "approval latency was charged to the budget: {kind:?}, {usage:?}"
                         ),
@@ -3484,7 +3649,7 @@ tools = "maybe"
             .await;
             assert!(
                 completed.is_ok(),
-                "the operation must finish after approval"
+                "the prompt turn must finish after approval"
             );
 
             input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
@@ -3502,7 +3667,7 @@ tools = "maybe"
         /// verifiably does *not* hit it: reintroducing the bug leaves it
         /// green, because a shutdown arriving even slightly later is received
         /// normally on the next pass of the loop. The guard for that bug is
-        /// `runner::tests::cleanup_drops_operation_traffic_and_keeps_control_inputs`,
+        /// `runner::tests::cleanup_drops_prompt_turn_traffic_and_keeps_control_inputs`,
         /// which drives the drain directly and does fail when it regresses.
         /// What this test still earns: it exercises the real actor across the
         /// deadline and would catch a shutdown path that deadlocks or never
@@ -3590,9 +3755,9 @@ tools = "maybe"
                     delay: Duration::ZERO,
                 })],
                 ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
-                OperationBudget {
+                PromptTurnBudget {
                     max_total_tokens: std::num::NonZeroU64::new(1_000),
-                    ..OperationBudget::default()
+                    ..PromptTurnBudget::default()
                 },
             )
             .await;
@@ -3630,7 +3795,7 @@ tools = "maybe"
                 }
             })
             .await
-            .expect("the token cap must stop the operation");
+            .expect("the token cap must stop the prompt turn");
 
             assert!(
                 cancelled_result,
@@ -3663,13 +3828,13 @@ tools = "maybe"
         }
 
         /// A provider that reports no usage cannot be held to a token cap. That
-        /// is worth saying once — and only once, or a long operation buries its
+        /// is worth saying once — and only once, or a long prompt turn buries its
         /// own transcript under the same warning.
         #[tokio::test]
-        async fn missing_token_usage_warns_once_per_operation() {
+        async fn missing_token_usage_warns_once_per_prompt_turn() {
             let (_runner, input_tx, mut event_rx, handle, _store) = build_budgeted_runner(
                 "scripted",
-                // Three round trips, none reporting usage: two tool turns and
+                // Three model requests, none reporting usage: two tool turns and
                 // a final answer.
                 Arc::new(ScriptedProvider::new(vec![
                     vec![
@@ -3701,9 +3866,9 @@ tools = "maybe"
                     delay: Duration::ZERO,
                 })],
                 ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
-                OperationBudget {
+                PromptTurnBudget {
                     max_total_tokens: std::num::NonZeroU64::new(1_000),
-                    ..OperationBudget::default()
+                    ..PromptTurnBudget::default()
                 },
             )
             .await;
@@ -3721,12 +3886,12 @@ tools = "maybe"
                             assert_eq!(warning, BudgetWarning::TokenUsageUnavailable);
                             warnings += 1;
                         }
-                        // Nonterminal: the operation runs to a normal
+                        // Nonterminal: the prompt turn runs to a normal
                         // completion despite the unenforceable cap.
-                        AgentEvent::TurnComplete => break,
+                        AgentEvent::PromptTurnComplete => break,
                         AgentEvent::BudgetExhausted { kind, .. } => {
                             panic!(
-                                "an unenforceable token cap must not stop the operation: {kind:?}"
+                                "an unenforceable token cap must not stop the prompt turn: {kind:?}"
                             )
                         }
                         AgentEvent::Error(message) => panic!("unexpected error: {message}"),
@@ -3735,7 +3900,7 @@ tools = "maybe"
                 }
             })
             .await
-            .expect("the operation must complete");
+            .expect("the prompt turn must complete");
 
             assert_eq!(warnings, 1, "the warning must be emitted exactly once");
 

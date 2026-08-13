@@ -66,6 +66,7 @@ pub enum UiEffect {
     /// agent runner — never to a store — and `PromptDispatch` decides which of
     /// submission/record the runner is responsible for.
     SubmitPrompt(String),
+    SubmitSteer(pluto_engine::agent::SteerRequest),
     CancelAgent,
     ResolveApproval {
         request_id: String,

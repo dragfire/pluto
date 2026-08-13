@@ -15,8 +15,8 @@ Tip: tip
 
 I started the rewrite and
 
-Stopped: this request reached its limit of 800 provider round trips after 1600 
-tool calls (2.0 per round trip). Send a follow-up message to continue.
+Stopped: this request reached its limit of 800 model requests after 1600 tool 
+calls (2.0 per model request). Send a follow-up message to continue.
 
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ›                                                                            │

@@ -53,6 +53,11 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
     }
 
     if !screen.input.starts_with('/') {
+        if screen.is_busy() {
+            return screen
+                .submit_steer()
+                .map_or_else(Vec::new, |request| vec![UiEffect::SubmitSteer(request)]);
+        }
         return screen
             .submit_input()
             .map_or_else(Vec::new, |input| vec![UiEffect::SubmitPrompt(input)]);

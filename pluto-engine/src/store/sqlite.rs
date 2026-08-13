@@ -253,9 +253,9 @@ impl HistoryStore for SqliteStore {
                     let cause = || match interruption_cause.as_deref() {
                         Some("user_cancellation") => Ok(InterruptionCause::UserCancellation),
                         Some("process_ended") => Ok(InterruptionCause::ProcessEnded),
-                        Some("budget_round_trips") => {
-                            Ok(InterruptionCause::BudgetExhausted(BudgetKind::RoundTrips))
-                        }
+                        Some("budget_round_trips") => Ok(InterruptionCause::BudgetExhausted(
+                            BudgetKind::ModelRequests,
+                        )),
                         Some("budget_active_time") => {
                             Ok(InterruptionCause::BudgetExhausted(BudgetKind::ActiveTime))
                         }
@@ -352,6 +352,41 @@ impl HistoryStore for SqliteStore {
         Ok(())
     }
 
+    async fn save_messages(&self, session_id: &str, messages: &[Message]) -> Result<()> {
+        let mut transaction = self.pool.begin().await?;
+        for msg in messages {
+            sqlx::query(
+                "INSERT INTO messages
+                 (role, session_id, tool_call_id, content, tool_calls_json, reasoning, tool_status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&msg.role)
+            .bind(session_id)
+            .bind(&msg.tool_call_id)
+            .bind(&msg.content)
+            .bind(if msg.tool_calls.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&msg.tool_calls).map_err(|source| {
+                    HistoryError::Serialization {
+                        kind: "tool calls",
+                        source,
+                    }
+                })?)
+            })
+            .bind(&msg.reasoning)
+            .bind(msg.tool_status.map(|status| match status {
+                ToolOutcome::Ok => "ok",
+                ToolOutcome::Err => "err",
+                ToolOutcome::Cancelled => "cancelled",
+            }))
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
     async fn get_state(&self, session_id: &str) -> Result<AgentState> {
         let row_opt: Option<String> =
             sqlx::query_scalar("SELECT state_json FROM agent_states WHERE session_id = ?")
@@ -406,7 +441,7 @@ impl HistoryStore for SqliteStore {
         let cause_text = match cause {
             InterruptionCause::UserCancellation => "user_cancellation",
             InterruptionCause::ProcessEnded => "process_ended",
-            InterruptionCause::BudgetExhausted(BudgetKind::RoundTrips) => "budget_round_trips",
+            InterruptionCause::BudgetExhausted(BudgetKind::ModelRequests) => "budget_round_trips",
             InterruptionCause::BudgetExhausted(BudgetKind::ActiveTime) => "budget_active_time",
             InterruptionCause::BudgetExhausted(BudgetKind::TotalTokens) => "budget_total_tokens",
         };

@@ -161,7 +161,8 @@ pub enum FixtureAction {
         input_tokens: u32,
         output_tokens: u32,
     },
-    TurnComplete,
+    #[serde(rename = "turn_complete")]
+    PromptTurnComplete,
     Error {
         message: String,
     },
@@ -200,7 +201,7 @@ impl FixtureAction {
                 input_tokens: *input_tokens,
                 output_tokens: *output_tokens,
             }),
-            Self::TurnComplete => Some(AgentEvent::TurnComplete),
+            Self::PromptTurnComplete => Some(AgentEvent::PromptTurnComplete),
             Self::Error { message } => Some(AgentEvent::Error(message.clone())),
             Self::Prompt { .. } | Self::Cancel | Self::Quit => None,
         }
@@ -520,7 +521,7 @@ pub async fn fixture_engine(
         match play_interactive_segment(&runner, segment, &mut input_rx, &control_tx).await {
             InteractiveOutcome::Completed => {}
             InteractiveOutcome::Cancelled => {
-                if runner.emit(AgentEvent::TurnCancelled).await.is_err() {
+                if runner.emit(AgentEvent::PromptTurnCancelled).await.is_err() {
                     return;
                 }
             }
@@ -538,14 +539,14 @@ const CHUNK_DELAY: Duration = Duration::from_millis(30);
 /// streaming, reasoning, tool calls, errors, and turn completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MockScript {
-    /// Plain answer: `TextChunk`*N → `StreamUsage` → `TurnComplete`.
+    /// Plain answer: `TextChunk`*N → `StreamUsage` → `PromptTurnComplete`.
     StreamingReply,
     /// Reasoning then answer: `ReasoningChunk`*N → `TextChunk`*N →
-    /// `StreamUsage` → `TurnComplete`. Exercises the reason→assistant
+    /// `StreamUsage` → `PromptTurnComplete`. Exercises the reason→assistant
     /// switch (cement reasoning, start streaming).
     ReasoningThenReply,
     /// Tool call flow: `TextChunk`*few → `ToolStarted` → `ToolResult` →
-    /// `TextChunk`*few → `TurnComplete`. Exercises cement-on-tool-start
+    /// `TextChunk`*few → `PromptTurnComplete`. Exercises cement-on-tool-start
     /// and the ToolRunning spinner.
     ToolCall,
     /// A tool ran and the model then closed without answering:
@@ -587,7 +588,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
                 input_tokens: 12,
                 output_tokens: 18,
             },
-            AgentEvent::TurnComplete,
+            AgentEvent::PromptTurnComplete,
         ],
         MockScript::ReasoningThenReply => vec![
             AgentEvent::ReasoningChunk("I will inspect the request first. ".to_string()),
@@ -599,7 +600,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
                 input_tokens: 20,
                 output_tokens: 14,
             },
-            AgentEvent::TurnComplete,
+            AgentEvent::PromptTurnComplete,
         ],
         MockScript::ToolCall => vec![
             AgentEvent::TextChunk("I will check the directory.".to_string()),
@@ -619,7 +620,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
                 input_tokens: 16,
                 output_tokens: 12,
             },
-            AgentEvent::TurnComplete,
+            AgentEvent::PromptTurnComplete,
         ],
         MockScript::ToolCallThenNoReply => vec![
             AgentEvent::ToolStarted {
@@ -638,7 +639,7 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
                 input_tokens: 22,
                 output_tokens: 9,
             },
-            AgentEvent::Notice("the model ended the turn without a reply".to_string()),
+            AgentEvent::Notice("the model request ended without a reply".to_string()),
         ],
         MockScript::Failure => vec![
             AgentEvent::TextChunk("This answer will be interrupted while streaming.".to_string()),
@@ -665,37 +666,101 @@ pub async fn mock_engine(runner: Arc<AgentRunner>, mut input_rx: mpsc::Receiver<
         if !matches!(input, AgentInput::Prompt(_)) {
             continue;
         }
-
-        let script = MockScript::ALL[script_index % MockScript::ALL.len()];
-        script_index += 1;
-        let events = events_for(script).into_iter();
-
+        let mut pending = std::collections::VecDeque::new();
+        let mut pending_bytes = 0usize;
         let mut cancelled = false;
-        for event in events {
-            let should_emit = tokio::select! {
-                incoming = input_rx.recv() => {
-                    match incoming {
-                        Some(AgentInput::CancelRequested) => {
-                            cancelled = true;
-                            false
-                        },
-                        Some(AgentInput::Prompt(_)) => true,
-                        Some(_) => true,
-                        None => return,
+        loop {
+            let script = MockScript::ALL[script_index % MockScript::ALL.len()];
+            script_index += 1;
+            let mut terminal_failure = false;
+            for event in events_for(script) {
+                let should_emit = tokio::select! {
+                    incoming = input_rx.recv() => {
+                        match incoming {
+                            Some(AgentInput::CancelRequested) => {
+                                cancelled = true;
+                                false
+                            }
+                            Some(AgentInput::Steer(request)) => {
+                                let reason = if pending.len() >= pluto_engine::agent::MAX_PENDING_STEERS {
+                                    Some(pluto_engine::agent::SteerRejection::QueueLimit)
+                                } else if pending_bytes.saturating_add(request.text.len())
+                                    > pluto_engine::agent::MAX_PENDING_STEER_BYTES
+                                {
+                                    Some(pluto_engine::agent::SteerRejection::ByteLimit)
+                                } else {
+                                    None
+                                };
+                                if let Some(reason) = reason {
+                                    if runner.emit(AgentEvent::SteerRejected { id: request.id, reason }).await.is_err() {
+                                        return;
+                                    }
+                                } else {
+                                    pending_bytes += request.text.len();
+                                    if runner.emit(AgentEvent::SteerQueued { id: request.id.clone() }).await.is_err() {
+                                        return;
+                                    }
+                                    pending.push_back(request);
+                                }
+                                true
+                            }
+                            Some(_) => true,
+                            None => return,
+                        }
+                    }
+                    _ = tokio::time::sleep(CHUNK_DELAY) => true,
+                };
+
+                if !should_emit {
+                    break;
+                }
+                if matches!(event, AgentEvent::Error(_) | AgentEvent::Notice(_)) {
+                    terminal_failure = true;
+                }
+                if matches!(event, AgentEvent::PromptTurnComplete) && !pending.is_empty() {
+                    continue;
+                }
+                if runner.emit(event).await.is_err() {
+                    return;
+                }
+            }
+
+            if cancelled || terminal_failure {
+                let reason = if cancelled {
+                    pluto_engine::agent::SteerRejection::PromptTurnCancelled
+                } else {
+                    pluto_engine::agent::SteerRejection::PromptTurnTerminated
+                };
+                while let Some(request) = pending.pop_front() {
+                    if runner
+                        .emit(AgentEvent::SteerRejected {
+                            id: request.id,
+                            reason,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
                     }
                 }
-                _ = tokio::time::sleep(CHUNK_DELAY) => true,
-            };
-
-            if !should_emit {
+                if cancelled && runner.emit(AgentEvent::PromptTurnCancelled).await.is_err() {
+                    return;
+                }
                 break;
             }
-            if runner.emit(event).await.is_err() {
-                return;
+            if pending.is_empty() {
+                break;
             }
-        }
-        if cancelled && runner.emit(AgentEvent::TurnCancelled).await.is_err() {
-            return;
+            while let Some(request) = pending.pop_front() {
+                if runner
+                    .emit(AgentEvent::SteerApplied { id: request.id })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            pending_bytes = 0;
         }
     }
 }
@@ -758,7 +823,11 @@ mod tests {
             assert!(
                 matches!(
                     events.last(),
-                    Some(AgentEvent::TurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_))
+                    Some(
+                        AgentEvent::PromptTurnComplete
+                            | AgentEvent::Notice(_)
+                            | AgentEvent::Error(_)
+                    )
                 ),
                 "{script:?} must end on a terminal event"
             );
@@ -798,7 +867,7 @@ mod tests {
             Some(AgentEvent::TextChunk(_))
         ));
         runner.cancel().await.unwrap();
-        assert_eq!(event_rx.recv().await, Some(AgentEvent::TurnCancelled));
+        assert_eq!(event_rx.recv().await, Some(AgentEvent::PromptTurnCancelled));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), event_rx.recv())
                 .await
@@ -844,7 +913,7 @@ mod tests {
             Some(AgentEvent::TextChunk("first-start".into()))
         );
         runner.cancel().await.unwrap();
-        assert_eq!(event_rx.recv().await, Some(AgentEvent::TurnCancelled));
+        assert_eq!(event_rx.recv().await, Some(AgentEvent::PromptTurnCancelled));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), event_rx.recv())
                 .await
@@ -964,7 +1033,7 @@ mod tests {
                         turn.push_str(text);
                     }
                 }
-                FixtureAction::TurnComplete => turns.push(String::new()),
+                FixtureAction::PromptTurnComplete => turns.push(String::new()),
                 _ => {}
             }
         }

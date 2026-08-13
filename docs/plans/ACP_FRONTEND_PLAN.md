@@ -109,10 +109,10 @@ pub struct AutoApprove;   // default; preserves today's behaviour exactly
   `session/request_permission`. Note it in the trait doc rather than serialising.
 
 The typed turn-limit event this phase originally proposed has already shipped,
-in a more general form: `docs/plans/OPERATION_BUDGET_REDESIGN_PLAN.md` replaced
-the `max_turns` fuse with a per-operation budget, and exhaustion now emits
+in a more general form: `docs/plans/done/PROMPT_TURN_BUDGET_REDESIGN_PLAN.md` replaced
+the `max_turns` fuse with a per-prompt-turn budget, and exhaustion now emits
 `AgentEvent::BudgetExhausted { kind, limit, usage }` rather than an
-`AgentEvent::Error` for ACP to string-sniff. Map `BudgetKind::RoundTrips` to
+`AgentEvent::Error` for ACP to string-sniff. Map `BudgetKind::ModelRequests` to
 `StopReason::MaxTurnRequests`; the other kinds have no exact ACP counterpart and
 should map to the closest general stop reason rather than being reported as
 errors.
@@ -178,7 +178,7 @@ Internals:
   block kinds), `runner.prompt(text)`, then await the forwarder's turn-terminal
   signal and return the `StopReason`.
 - **`session/cancel`** — `runner.cancel()`; the turn resolves via
-  `TurnCancelled`.
+  `PromptTurnCancelled`.
 - **`session/load`** — `History::resume(SessionSelector::Id(session_id))`, replayed as
   `session/update` notifications per spec, then resume. Nearly free: sessions are
   already sqlite-backed and keyed by string id.
@@ -200,8 +200,8 @@ the pinned crate:
 | `ToolResult{Err}` | `tool_call_update` → failed |
 | `StreamUsage` | `_meta` on an update, or dropped |
 | `Notice` | `agent_message_chunk` |
-| `TurnComplete` | resolve prompt, `StopReason::EndTurn` |
-| `TurnCancelled` | resolve prompt, `StopReason::Cancelled` |
+| `PromptTurnComplete` | resolve prompt, `StopReason::EndTurn` |
+| `PromptTurnCancelled` | resolve prompt, `StopReason::Cancelled` |
 | `TurnLimitExceeded` | resolve prompt, `StopReason::MaxTurnRequests` |
 | `Error` | resolve prompt with a JSON-RPC error |
 

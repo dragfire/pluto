@@ -20,7 +20,7 @@ tools = ["read_file", "search_files"]
 max_history_bytes = 200000        # optional; omit to size from the model window
 
 [budget]                          # optional; every field defaults on its own
-max_round_trips = 400
+max_model_requests = 400
 max_active_secs = 3600
 max_total_tokens = 2000000        # optional; omit for no token cap
 +++
@@ -40,16 +40,16 @@ paragraphs, lists, and a diff-readable history.
 | `provider` | unpinned | Unpinned agents follow whatever model is active, which keeps "which agent" and "which model" independent choices. A value pins the agent to one model regardless of `/model`. |
 | `description` | none | Shown beside the name in `/agent` and the picker. |
 | `tools` | `"all"` | `"all"`, `"none"`, or a list of tool names. Registered tools: `read_file`, `list_directory`, `write_file`, `edit_file`, `search_files`, `bash`. |
-| `budget` | see below | Per-operation resource limits. A TOML table, so it must come after every scalar key in the block. |
+| `budget` | see below | Per-prompt-turn resource limits. A TOML table, so it must come after every scalar key in the block. |
 | `max_history_bytes` | derived | Omit it: the budget is then sized from the serving model's context window, and re-sized on every model switch. |
 
 An unknown key is an error, not a silently ignored setting — a `max_tokens` typo
 for `max_history_bytes` would otherwise run the agent under a limit nobody chose.
 The same rule is what rejects the removed `max_turns` key.
 
-### The operation budget
+### The prompt turn budget
 
-An *operation* is one prompt and everything it causes: every provider round
+An *prompt turn* is one prompt and everything it causes: every provider round
 trip, every tool batch, and the assistant text in between, up to the point the
 agent goes idle. The budget bounds that unit of work — not the session, and not
 a single request. Each field defaults independently, so overriding one dimension
@@ -57,7 +57,7 @@ leaves the others alone.
 
 | Key | Default | Notes |
 |---|---|---|
-| `max_round_trips` | 800 | Provider requests, regardless of how many tool calls each returns. Batching well is therefore rewarded. |
+| `max_model_requests` | 800 | Provider requests, regardless of how many tool calls each returns. Batching well is therefore rewarded. |
 | `max_active_secs` | 14400 (4h) | Wall time spent *working*. Time waiting for you to answer an approval prompt is excluded. |
 | `max_total_tokens` | none | Opt-in, and best-effort: not every provider reports usage, and one that does not gets a warning rather than a false guarantee. |
 

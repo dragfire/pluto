@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use super::budget::OperationBudget;
+use super::budget::PromptTurnBudget;
 use super::catalog::{AgentCatalogError, AgentDefinition, AgentSource};
 use super::spec::{AgentSpec, ToolFilter};
 
@@ -43,7 +43,7 @@ struct Frontmatter {
     #[serde(default)]
     tools: ToolFilter,
     #[serde(default)]
-    budget: OperationBudget,
+    budget: PromptTurnBudget,
     #[serde(default)]
     max_history_bytes: Option<usize>,
 }
@@ -182,7 +182,7 @@ mod tests {
     fn a_full_file_round_trips_into_a_spec() {
         let definition = parse_str(
             "reviewer",
-            "+++\nname = \"reviewer\"\nprovider = \"openrouter\"\ndescription = \"Reviews\"\ntools = [\"read_file\"]\nmax_history_bytes = 2048\n\n[budget]\nmax_round_trips = 40\nmax_total_tokens = 1000\n+++\n\nYou review code.\n",
+            "+++\nname = \"reviewer\"\nprovider = \"openrouter\"\ndescription = \"Reviews\"\ntools = [\"read_file\"]\nmax_history_bytes = 2048\n\n[budget]\nmax_model_requests = 40\nmax_total_tokens = 1000\n+++\n\nYou review code.\n",
         )
         .expect("valid agent file");
 
@@ -195,7 +195,7 @@ mod tests {
             spec.tools,
             ToolFilter::Subset(vec!["read_file".to_string()])
         );
-        assert_eq!(spec.budget.max_round_trips.get(), 40);
+        assert_eq!(spec.budget.max_model_requests.get(), 40);
         assert_eq!(
             spec.budget.max_total_tokens.map(NonZeroU64::get),
             Some(1000)
@@ -210,7 +210,7 @@ mod tests {
         let definition = parse_str("reviewer", "+++\n+++\nYou review code.\n").expect("valid");
         assert_eq!(definition.name(), "reviewer");
         assert_eq!(definition.spec().provider, "");
-        assert_eq!(definition.spec().budget, OperationBudget::default());
+        assert_eq!(definition.spec().budget, PromptTurnBudget::default());
         assert_eq!(definition.spec().tools, ToolFilter::All);
     }
 
@@ -226,11 +226,11 @@ mod tests {
     fn a_fence_inside_the_body_is_not_a_terminator() {
         let definition = parse_str(
             "a",
-            "+++\n[budget]\nmax_round_trips = 3\n+++\nUse +++ carefully.\n",
+            "+++\n[budget]\nmax_model_requests = 3\n+++\nUse +++ carefully.\n",
         )
         .expect("valid");
         assert_eq!(definition.spec().system_prompt, "Use +++ carefully.");
-        assert_eq!(definition.spec().budget.max_round_trips.get(), 3);
+        assert_eq!(definition.spec().budget.max_model_requests.get(), 3);
     }
 
     #[test]
@@ -246,7 +246,7 @@ mod tests {
         assert!(matches!(
             parse_str(
                 "a",
-                "+++\n[budget]\nmax_round_trips = 3\nYou review code.\n"
+                "+++\n[budget]\nmax_model_requests = 3\nYou review code.\n"
             ),
             Err(AgentCatalogError::UnterminatedFrontmatter { .. })
         ));
@@ -255,7 +255,7 @@ mod tests {
     #[test]
     fn an_empty_body_is_rejected_because_the_body_is_the_system_prompt() {
         assert!(matches!(
-            parse_str("a", "+++\n[budget]\nmax_round_trips = 3\n+++\n\n   \n"),
+            parse_str("a", "+++\n[budget]\nmax_model_requests = 3\n+++\n\n   \n"),
             Err(AgentCatalogError::EmptyBody { .. })
         ));
     }
@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn a_zero_budget_limit_is_rejected() {
         assert!(matches!(
-            parse_str("a", "+++\n[budget]\nmax_round_trips = 0\n+++\nPrompt.\n"),
+            parse_str("a", "+++\n[budget]\nmax_model_requests = 0\n+++\nPrompt.\n"),
             Err(AgentCatalogError::Frontmatter { .. })
         ));
     }

@@ -33,16 +33,17 @@ mod history_tests;
 mod replay;
 
 pub use budget::{
-    BudgetKind, BudgetUsage, BudgetWarning, DEFAULT_MAX_ACTIVE_SECS, DEFAULT_MAX_ROUND_TRIPS,
-    OperationBudget,
+    BudgetKind, BudgetUsage, BudgetWarning, DEFAULT_MAX_ACTIVE_SECS, DEFAULT_MAX_MODEL_REQUESTS,
+    PromptTurnBudget,
 };
 pub use catalog::{
     AgentCatalog, AgentCatalogBuilder, AgentCatalogError, AgentDefinition, AgentSource,
 };
 pub use fsm::transition;
 pub use protocol::{
-    AgentEvent, AgentInput, AgentState, ApprovalCall, ApprovalDecision, LlmPhase, ToolBatchCall,
-    ToolStatus,
+    AgentEvent, AgentInput, AgentState, ApprovalCall, ApprovalDecision, LlmPhase,
+    MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId, SteerRejection, SteerRequest,
+    ToolBatchCall, ToolStatus,
 };
 pub use resolve::resolve_agent;
 pub use runner::{AgentRunner, AgentSelection, SpecResolver};

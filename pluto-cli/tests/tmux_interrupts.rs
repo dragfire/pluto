@@ -91,9 +91,16 @@ async fn escape_cancels_provider_request_and_permits_another_prompt() {
     session.send_enter().unwrap();
     wait_for_request_count(&mock_server, 1, &session).await;
 
+    session
+        .send_text("steer restored after cancellation")
+        .unwrap();
+    session.send_enter().unwrap();
+    session.capture_until(TIMEOUT, |pane| pane.contains("Pending steer"));
+
     session.send_escape().unwrap();
     let idle = session.capture_until(TIMEOUT, |pane| {
         pane.contains("first cancellation prompt")
+            && pane.contains("steer restored after cancellation")
             && pane.contains("│ ›")
             && pane.contains("Interrupted")
             && !pane.contains("Thinking")
@@ -101,6 +108,7 @@ async fn escape_cancels_provider_request_and_permits_another_prompt() {
     });
     assert!(
         idle.contains("first cancellation prompt")
+            && idle.contains("steer restored after cancellation")
             && idle.contains("│ ›")
             && idle.contains("Interrupted")
             && !idle.contains("Thinking")
@@ -108,10 +116,10 @@ async fn escape_cancels_provider_request_and_permits_another_prompt() {
         "cancellation did not restore an editable composer; running={}:\n{idle}",
         session.child_running()
     );
+    assert_eq!(chat_request_count(&mock_server).await, 1);
 
-    session
-        .send_text("second prompt after cancellation")
-        .unwrap();
+    // The rejected steer was restored into the composer, not submitted as a
+    // follow-up automatically. Enter now starts that fresh prompt turn.
     session.send_enter().unwrap();
     wait_for_request_count(&mock_server, 2, &session).await;
     session.send_ctrl_c().unwrap();
@@ -454,7 +462,7 @@ async fn double_ctrl_c_during_active_turn_persists_process_ended_for_resume() {
     exit_cleanly(&resumed);
 }
 
-/// An operation that exhausts its budget must end like a turn that finished,
+/// A prompt turn that exhausts its budget must end like a turn that finished,
 /// not like one that crashed: the transcript survives, the composer comes back,
 /// no further provider work starts on its own, and a follow-up prompt is
 /// accepted and does start new work.
@@ -469,7 +477,7 @@ async fn budget_exhaustion_restores_the_composer_and_permits_another_prompt() {
     }
     let mock_server = MockServer::start().await;
     // Every response asks for another tool call, so nothing but the budget can
-    // end the operation.
+    // end the prompt turn.
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(
@@ -483,7 +491,7 @@ async fn budget_exhaustion_restores_the_composer_and_permits_another_prompt() {
     let workspace = workspace();
     let base_url = format!("{}/v1", mock_server.uri());
     let session = TmuxSession::start(
-        IsolatedHome::openai_with_round_trip_budget(&base_url, 1),
+        IsolatedHome::openai_with_model_request_budget(&base_url, 1),
         LaunchSpec {
             binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
             args: Vec::new(),
@@ -543,6 +551,73 @@ async fn budget_exhaustion_restores_the_composer_and_permits_another_prompt() {
     );
     session.send_ctrl_c().unwrap();
     assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_steers_wait_for_a_real_tool_and_enter_the_next_request_in_order() {
+    if !require_tmux("tmux prompt steering") {
+        return;
+    }
+    let mock_server = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |_: &wiremock::Request| {
+            let body = if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                tool_call_sse("sleep 1")
+            } else {
+                text_reply_sse("steers applied")
+            };
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body)
+        })
+        .mount(&mock_server)
+        .await;
+
+    let base_url = format!("{}/v1", mock_server.uri());
+    let session = launch_openai(
+        IsolatedHome::openai(&base_url),
+        workspace(),
+        vec!["--yolo".into()],
+    );
+    wait_for_initial_composer(&session);
+    session.send_text("start tool work").unwrap();
+    session.send_enter().unwrap();
+    wait_for_request_count(&mock_server, 1, &session).await;
+    session.capture_until(TIMEOUT, |pane| pane.contains("sleep 1"));
+
+    session.send_text("first steer").unwrap();
+    session.send_enter().unwrap();
+    let pending = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("first steer") && pane.contains("Pending steer")
+    });
+    assert!(
+        pending.contains("Pending steer"),
+        "steer was not shown pending:\n{pending}"
+    );
+    session.send_text("second steer").unwrap();
+    session.send_enter().unwrap();
+    wait_for_request_count(&mock_server, 2, &session).await;
+
+    let requests = mock_server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let users = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| message["content"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(users, ["start tool work", "first steer", "second steer"]);
+    let settled = session.capture_until(TIMEOUT, |pane| {
+        pane.contains("steers applied") && !pane.contains("Pending steer")
+    });
+    assert!(
+        settled.contains("steers applied"),
+        "steered prompt turn did not settle:\n{settled}"
+    );
+    exit_cleanly(&session);
 }
 
 async fn wait_for_request_count(server: &MockServer, expected: usize, session: &TmuxSession) {
@@ -618,9 +693,9 @@ fn tool_call_sse(command: &str) -> String {
 }
 
 /// A `read_file` call rather than a `bash` one: `read_file` needs no approval,
-/// so the operation keeps taking round trips instead of parking in
+/// so the prompt turn keeps taking model requests instead of parking in
 /// `AwaitingApproval` — which is a state the active-time budget deliberately
-/// excludes and the round-trip budget cannot end.
+/// excludes and the model-request budget cannot end.
 fn read_file_sse(path: &str) -> String {
     let arguments = serde_json::json!({"path": path}).to_string();
     let chunk = serde_json::json!({

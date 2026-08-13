@@ -196,7 +196,7 @@ Strategy:
 - Generate random sequences (length 1–40) of `Screen` transitions:
   `push_char` (ASCII + wide chars like `界`), `pop_char`, `submit_input`,
   `on_event(TextChunk | ReasoningChunk | ToolStarted | ToolResult |
-  TurnComplete | StreamUsage | Error)`, `tick`, `cycle_layout`, `toggle_mode`.
+  PromptTurnComplete | StreamUsage | Error)`, `tick`, `cycle_layout`, `toggle_mode`.
   Also randomize terminal size per sequence: width 10–120, height 4–40
   (height < live region exercises `cement_live`).
 - After each transition, run the real `Renderer::draw` against a

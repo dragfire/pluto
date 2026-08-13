@@ -149,7 +149,7 @@ pub fn profile_production_resize_workload(
 
     for post_consolidation in [false, true] {
         if post_consolidation {
-            screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
+            screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete);
         }
         let started = Instant::now();
         let content_width =
@@ -195,7 +195,7 @@ pub struct LargeCementAppendMetrics {
 }
 
 /// Profile the ordinary non-purge append path on large-cement frames: tall
-/// answers cementing at `TurnComplete` while the live block shrinks — the
+/// answers cementing at `PromptTurnComplete` while the live block shrinks — the
 /// growth-repair case handled by `driver::cement_inline_rows`.
 ///
 /// Uses the same injected dependencies and public execution paths as
@@ -230,7 +230,7 @@ pub fn profile_large_cement_append_workload(
         );
         for complete in [false, true] {
             if complete {
-                screen.on_event(pluto_engine::agent::AgentEvent::TurnComplete);
+                screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete);
             }
             let layout = view::normalize_with_registry(
                 &mut screen,
@@ -578,7 +578,7 @@ fn profile_compact_activity_workload_with_mode(
         });
         render(&mut screen, &mut previous, &mut metrics)?;
     }
-    screen.on_event(AgentEvent::TurnComplete);
+    screen.on_event(AgentEvent::PromptTurnComplete);
     render(&mut screen, &mut previous, &mut metrics)?;
 
     let work = driver.backend_mut().take_work();

@@ -8,7 +8,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
-use pluto_engine::agent::{AgentEvent, ApprovalDecision, BudgetUsage, OperationBudget, ToolStatus};
+use pluto_engine::agent::{
+    AgentEvent, ApprovalDecision, BudgetUsage, PromptTurnBudget, ToolStatus,
+};
 use pluto_engine::config::{EngineConfig, OpenAiRuntimeConfig};
 use pluto_engine::history::History;
 use pluto_engine::runtime::HeadlessOptions;
@@ -36,8 +38,8 @@ struct RunArgs {
     api_key_env: Option<String>,
     provider_id: Option<String>,
     // Each budget dimension overrides independently: a caller raising the
-    // round-trip ceiling must not silently reset the others to their defaults.
-    max_round_trips: Option<NonZeroUsize>,
+    // model-request ceiling must not silently reset the others to their defaults.
+    max_model_requests: Option<NonZeroUsize>,
     max_active_secs: Option<NonZeroU64>,
     max_total_tokens: Option<NonZeroU64>,
     command_timeout_secs: Option<u64>,
@@ -52,7 +54,7 @@ struct ResolvedRuntime {
     model: String,
     base_url: String,
     api_key_env: String,
-    budget: OperationBudget,
+    budget: PromptTurnBudget,
     command_timeout_secs: u64,
     max_output_bytes: usize,
     max_file_bytes: usize,
@@ -215,7 +217,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         api_key,
         runtime.api_key_env.clone(),
     )
-    .with_operation_budget(runtime.budget)
+    .with_prompt_turn_budget(runtime.budget)
     .with_tool_limits(
         Duration::from_secs(runtime.command_timeout_secs),
         runtime.max_output_bytes,
@@ -341,7 +343,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         stdout.flush()?;
                         return Ok(3);
                     }
-                    AgentEvent::TurnComplete => {
+                    AgentEvent::PromptTurnComplete => {
                         recorder.record(EventData::Terminal { status: "completed" })?;
                         shutdown_actor(&runner, &mut loop_handle).await;
                         let mut stdout = std::io::stdout().lock();
@@ -349,7 +351,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         stdout.flush()?;
                         return Ok(0);
                     }
-                    AgentEvent::TurnCancelled => {
+                    AgentEvent::PromptTurnCancelled => {
                         recorder.record(EventData::Terminal { status: "cancelled" })?;
                         shutdown_actor(&runner, &mut loop_handle).await;
                         return Ok(130);
@@ -360,7 +362,10 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                     | AgentEvent::ModelSwitchRejected { .. }
                     | AgentEvent::AgentSwitchAccepted { .. }
                     | AgentEvent::AgentSwitchQueued { .. }
-                    | AgentEvent::AgentSwitchRejected { .. } => {}
+                    | AgentEvent::AgentSwitchRejected { .. }
+                    | AgentEvent::SteerQueued { .. }
+                    | AgentEvent::SteerApplied { .. }
+                    | AgentEvent::SteerRejected { .. } => {}
                     // An empty reply is still a completed turn in headless
                     // terms (nothing to write), but it must not vanish without
                     // a trace — surface the reason on stderr, then finish.
@@ -426,8 +431,9 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
             // `--max-turns` is gone rather than aliased; the fallthrough
             // below rejects it by name so a stale wrapper script fails loudly
             // instead of running under a default budget it never chose.
-            "--max-round-trips" => {
-                parsed.max_round_trips = Some(value.parse().context("invalid --max-round-trips")?)
+            "--max-model-requests" | "--max-round-trips" => {
+                parsed.max_model_requests =
+                    Some(value.parse().context("invalid --max-model-requests")?)
             }
             "--max-active-secs" => {
                 parsed.max_active_secs = Some(value.parse().context("invalid --max-active-secs")?)
@@ -459,10 +465,10 @@ fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Resul
         model: args.model.clone().unwrap_or(config.model),
         base_url: args.base_url.clone().unwrap_or(config.base_url),
         api_key_env: args.api_key_env.clone().unwrap_or(config.api_key_env),
-        budget: OperationBudget {
-            max_round_trips: args
-                .max_round_trips
-                .unwrap_or(config.budget.max_round_trips),
+        budget: PromptTurnBudget {
+            max_model_requests: args
+                .max_model_requests
+                .unwrap_or(config.budget.max_model_requests),
             max_active_secs: args
                 .max_active_secs
                 .unwrap_or(config.budget.max_active_secs),
@@ -548,7 +554,7 @@ mod tests {
         let validator = jsonschema::validator_for(&schema).expect("compile the v2 schema");
 
         let usage = pluto_engine::agent::BudgetUsage {
-            round_trips: 800,
+            model_requests: 800,
             active_millis: 1_234,
             tool_calls: 42,
             reported_input_tokens: 1_000,
@@ -592,7 +598,7 @@ mod tests {
                 message: warning.message(),
             },
             EventData::BudgetExhausted {
-                budget: pluto_engine::agent::BudgetKind::RoundTrips.as_str(),
+                budget: pluto_engine::agent::BudgetKind::ModelRequests.as_str(),
                 limit: 800,
                 usage,
             },
@@ -630,7 +636,7 @@ mod tests {
                 model: "provider/model".to_string(),
                 base_url: "https://example.test/v1".to_string(),
                 api_key_env: "OPENAI_API_KEY".to_string(),
-                budget: OperationBudget::default(),
+                budget: PromptTurnBudget::default(),
                 command_timeout_secs: 120,
                 max_output_bytes: 1_024,
                 max_file_bytes: 1_024,
@@ -708,7 +714,7 @@ mod tests {
             api_key_env: Some("CLI_KEY".to_string()),
             // Only one budget dimension is overridden, to prove the other two
             // fall through to configuration rather than being reset.
-            max_round_trips: NonZeroUsize::new(7),
+            max_model_requests: NonZeroUsize::new(7),
             ..RunArgs::default()
         };
         let runtime = resolve_runtime(
@@ -718,8 +724,8 @@ mod tests {
                 model: "config-model".to_string(),
                 base_url: "https://config.example/v1".to_string(),
                 api_key_env: "CONFIG_KEY".to_string(),
-                budget: OperationBudget {
-                    max_round_trips: NonZeroUsize::new(40).unwrap(),
+                budget: PromptTurnBudget {
+                    max_model_requests: NonZeroUsize::new(40).unwrap(),
                     max_active_secs: NonZeroU64::new(900).unwrap(),
                     max_total_tokens: NonZeroU64::new(5_000),
                 },
@@ -732,7 +738,7 @@ mod tests {
         assert_eq!(runtime.model, "cli-model");
         assert_eq!(runtime.base_url, "https://cli.example/v1");
         assert_eq!(runtime.api_key_env, "CLI_KEY");
-        assert_eq!(runtime.budget.max_round_trips.get(), 7);
+        assert_eq!(runtime.budget.max_model_requests.get(), 7);
         assert_eq!(runtime.budget.max_active_secs.get(), 900);
         assert_eq!(
             runtime.budget.max_total_tokens.map(NonZeroU64::get),
@@ -759,9 +765,16 @@ mod tests {
     #[test]
     fn a_zero_budget_flag_is_rejected() {
         assert!(
-            parse_args(&["--max-round-trips".to_string(), "0".to_string()]).is_err(),
-            "zero round trips must not parse"
+            parse_args(&["--max-model-requests".to_string(), "0".to_string()]).is_err(),
+            "zero model requests must not parse"
         );
+    }
+
+    #[test]
+    fn the_legacy_max_round_trips_flag_remains_an_alias() {
+        let parsed = parse_args(&["--max-round-trips".to_string(), "7".to_string()])
+            .expect("legacy flag remains compatible");
+        assert_eq!(parsed.max_model_requests.map(NonZeroUsize::get), Some(7));
     }
 
     #[tokio::test]

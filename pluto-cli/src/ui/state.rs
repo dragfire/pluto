@@ -448,8 +448,11 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
         | AgentEvent::StreamUsage { .. }
         | AgentEvent::BudgetExhausted { .. }
         | AgentEvent::BudgetWarning(_)
-        | AgentEvent::TurnComplete
-        | AgentEvent::TurnCancelled
+        | AgentEvent::PromptTurnComplete
+        | AgentEvent::PromptTurnCancelled
+        | AgentEvent::SteerQueued { .. }
+        | AgentEvent::SteerApplied { .. }
+        | AgentEvent::SteerRejected { .. }
         | AgentEvent::Error(_)
         | AgentEvent::Notice(_)) => {
             model.on_event(event);
@@ -466,7 +469,10 @@ mod tests {
         Key, PromptDispatch, Reducer, UiCommand, UiEffect, UiEvent, PlutoEvent,
     };
     use crate::ui::model::{ApprovalAction, CementedItem, LiveContent, StatusLine};
-    use pluto_engine::agent::{AgentEvent, ApprovalCall, ApprovalDecision, ToolStatus};
+    use crate::ui::view;
+    use pluto_engine::agent::{
+        AgentEvent, ApprovalCall, ApprovalDecision, SteerRejection, ToolStatus,
+    };
     use pluto_engine::config::{ModelCapability, ModelDescriptor, ReasoningEffort};
     use pluto_engine::tools::ApprovalReason;
     use pluto_tui::theme::Theme;
@@ -596,13 +602,96 @@ mod tests {
     }
 
     #[test]
+    fn busy_enter_queues_separate_steers_and_rejections_restore_them_in_order() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("initial");
+        state.reduce(UiEvent::Key(Key::Enter));
+
+        let mut ids = Vec::new();
+        for text in ["first steer", "second steer"] {
+            state.screen_mut().set_input(text);
+            let effects = state.reduce(UiEvent::Key(Key::Enter));
+            let [UiEffect::SubmitSteer(request)] = effects.as_slice() else {
+                panic!("busy Enter did not submit a steer: {effects:?}");
+            };
+            ids.push(request.id.clone());
+        }
+        assert_eq!(state.screen().pending_steers().count(), 2);
+        assert!(state.screen().input_chars().is_empty());
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::SteerRejected {
+            id: ids[0].clone(),
+            reason: SteerRejection::PromptTurnCancelled,
+        })));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::SteerRejected {
+            id: ids[1].clone(),
+            reason: SteerRejection::PromptTurnCancelled,
+        })));
+        assert_eq!(state.screen().input_chars(), "first steer\n\nsecond steer");
+        assert_eq!(state.screen().pending_steers().count(), 0);
+    }
+
+    #[test]
+    fn pending_steer_is_volatile_until_the_engine_applies_it() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("initial");
+        state.reduce(UiEvent::Key(Key::Enter));
+        state.screen_mut().set_input("focus the parser");
+        let effects = state.reduce(UiEvent::Key(Key::Enter));
+        let [UiEffect::SubmitSteer(request)] = effects.as_slice() else {
+            panic!("expected steer effect: {effects:?}");
+        };
+        let id = request.id.clone();
+
+        assert!(!state.screen().cemented.iter().any(
+            |item| matches!(&item.content, LiveContent::Echo(text) if text == "focus the parser")
+        ));
+        let pending =
+            view::layout_with_registry(state.screen(), 80, 30, &Theme::dark(), &test_registry())
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+                .join("\n");
+        assert!(pending.contains("focus the parser"));
+        assert!(pending.contains("applies before the next model request"));
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
+            "current answer".to_string(),
+        ))));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::SteerApplied {
+            id,
+        })));
+        assert_eq!(state.screen().pending_steers().count(), 0);
+        assert!(state.screen().cemented.iter().any(
+            |item| matches!(&item.content, LiveContent::Echo(text) if text == "focus the parser")
+        ));
+        let answer = state
+            .screen()
+            .cemented
+            .iter()
+            .position(|item| matches!(&item.content, LiveContent::Markdown(text) if text == "current answer"))
+            .unwrap();
+        let steer = state
+            .screen()
+            .cemented
+            .iter()
+            .position(|item| matches!(&item.content, LiveContent::Echo(text) if text == "focus the parser"))
+            .unwrap();
+        assert!(
+            answer < steer,
+            "the completed response must precede its steer"
+        );
+    }
+
+    #[test]
     fn escape_starts_cancelling_without_declaring_idle() {
         // Regression for the P1 defect: cancellation used to clear `busy`
         // immediately, so the UI looked idle/ready while the engine was
         // still tearing down — and a prompt submitted in that window was
         // silently dropped by the engine's FSM. It must now enter an
         // explicit `Cancelling` state that stays busy (composer locked)
-        // until `AgentEvent::TurnCancelled` confirms the engine caught up.
+        // until `AgentEvent::PromptTurnCancelled` confirms the engine caught up.
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("x");
         state.screen_mut().submit_input(); // busy
@@ -654,7 +743,7 @@ mod tests {
 
     #[test]
     fn turn_cancelled_recovers_the_composer() {
-        // Recovery: once the engine confirms with `TurnCancelled`, the
+        // Recovery: once the engine confirms with `PromptTurnCancelled`, the
         // composer must accept submissions normally again.
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("x");
@@ -662,7 +751,9 @@ mod tests {
         state.reduce(UiEvent::Key(Key::Esc));
         assert!(state.screen().is_cancelling());
 
-        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TurnCancelled)));
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::PromptTurnCancelled,
+        )));
         assert!(!state.screen().is_busy());
         assert!(!state.screen().is_cancelling());
 
@@ -677,7 +768,7 @@ mod tests {
         // cancellation (a text chunk sent before the CancellationToken took
         // effect, a tool result racing the abort). Those must not knock the
         // composer from `Cancelling` back to plain `Busy` — only
-        // `TurnCancelled` may clear it, or a race between an in-flight chunk
+        // `PromptTurnCancelled` may clear it, or a race between an in-flight chunk
         // and the confirmation would silently re-arm submission early.
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("x");
@@ -721,7 +812,7 @@ mod tests {
         );
         assert!(
             state.reduce(UiEvent::Key(Key::Esc)).is_empty(),
-            "a second Escape before TurnCancelled must not re-emit CancelAgent"
+            "a second Escape before PromptTurnCancelled must not re-emit CancelAgent"
         );
         assert!(state.screen().is_cancelling());
     }
