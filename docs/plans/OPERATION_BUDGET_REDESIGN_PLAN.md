@@ -46,6 +46,7 @@ Two deviations from the plan as written, both deliberate:
 - **`cargo fmt --check` still reports `pluto-cli/src/bin/pluto-theme-watch.rs`.**
   That diff predates this work and the file is untouched on this branch, per the
   assumption below. Every file this change did touch is formatted.
+  (No longer reachable: that binary was removed on `fix/rail_duplication`.)
 
 ## Summary
 
@@ -419,4 +420,4 @@ clearly marked as historical.
   prompt, which correctly starts a new budget.
 - The unrelated existing formatting difference in
   `pluto-cli/src/bin/pluto-theme-watch.rs` is not part of this work; report it if
-  it still blocks `cargo fmt --check`.
+  it still blocks `cargo fmt --check`. (Since resolved by deleting that binary.)
