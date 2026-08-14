@@ -129,6 +129,32 @@ type = "openai"
         ))
     }
 
+    /// A home with a usable provider and catalog but **no** `default_model`.
+    ///
+    /// The state `/provider add` leaves behind, and the state an install
+    /// reaches after picking a model session-only: everything is dialable and
+    /// nothing is selected. No server is needed — startup builds a client, it
+    /// does not call one.
+    pub fn without_a_selected_model() -> Self {
+        Self::with_config(
+            r#"[agent]
+active = "build"
+active_provider = ""
+
+[providers.test]
+base_url = "http://localhost:1/v1"
+api_key = "test-key"
+model = ""
+type = "openai"
+
+[models."test/model-a"]
+provider = "test"
+model = "model-a"
+max_context_size = 200000
+"#,
+        )
+    }
+
     fn with_config(config: &str) -> Self {
         let root = tempfile::tempdir().expect("create isolated home");
         let pluto = root.path().join(".pluto");

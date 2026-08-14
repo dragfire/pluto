@@ -54,6 +54,13 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
     }
 
     if !screen.input.starts_with('/') {
+        // Refused before `submit_input`, so the prompt is never cemented or
+        // persisted: there is no turn behind it, and the engine would answer
+        // it with `unknown provider` rather than with anything useful.
+        if let Some(block) = screen.prompt_block() {
+            screen.refuse_blocked_prompt(block);
+            return Vec::new();
+        }
         if screen.is_busy() {
             return screen
                 .submit_steer()

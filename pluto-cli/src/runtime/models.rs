@@ -168,7 +168,7 @@ fn sources(config: &EngineConfig, requested: Option<&str>) -> Result<Vec<Box<dyn
     // second provider slots into; nothing above this function knows which
     // provider it is talking to.
     if requested.is_none_or(|name| name == "openrouter")
-        && let Some(openrouter) = &config.providers.openrouter
+        && let Some(openrouter) = config.providers.get("openrouter")
     {
         sources.push(Box::new(OpenRouterSource::new(
             client,

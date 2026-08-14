@@ -11,6 +11,35 @@
 - **Verify external API signatures before writing code**: read the actual docs or source for return types, enum variants, and trait bounds. Do not infer from summaries or web-search snippets.
 - Report honestly. If tests fail, show the output. If you skipped a gate, say which and why.
 
+## Design-before-code
+For any new integration, tool, provider, or configurable subsystem:
+
+1. Identify what is stable and what is provider/vendor-specific.
+2. Keep wire types and protocol details private to an adapter. A type named
+   after one vendor that every vendor deserializes into is not an adapter type
+   — `OpenRouterConfig` was the shape behind lmstudio and every custom
+   endpoint before it became `EndpointConfig`.
+3. Expose a small provider-neutral domain interface.
+4. If configuration selects implementations, use a typed registry/factory.
+   Classify a configured name into a closed enum **once**, and match it
+   exhaustively; the same name compared with `==` at three call sites is three
+   chances to forget one.
+5. Unknown configuration must return a typed error; never panic or silently
+   fall back. One unusable entry must not discard the usable ones beside it:
+   collect per-item failures and report them.
+6. Do not expose an extension point unless selection and failure behavior are
+   real.
+7. Keep secrets out of Debug, logs, errors, tool environments, and serialized
+   output. State deliberate omissions from the credential-hiding list, or the
+   next reader cannot tell them from oversights.
+8. Before editing, state the boundary, the extension point, and the failure
+   modes — in the plan or the PR, not silently to yourself. "I thought about
+   it" does not satisfy this.
+9. After editing, review the design for unnecessary coupling and accidental
+   hardcoding. Check the direction of every new dependency: a module that
+   *decides* something must not import the words from the module that only
+   renders them.
+
 ## Rust Conventions
 
 ### Conversions
@@ -59,6 +88,26 @@
 - Plans for shipped work belong in `docs/plans/done/`. A plan that no longer describes the future gets a `## Status` block saying so, or gets deleted.
 - Do not leave a doc asserting something the code contradicts. A stale doc is worse than a missing one.
 
+## Tests written for a specific bug
+Applies everywhere, not only to the proptest sweep below.
+
+- Verify the test can fail: reintroduce the bug it claims to catch, confirm the
+  test reports it, then restore. A test written against an already-fixed defect
+  is a guess about what the defect was.
+- Do not supply the value whose *use* is in question. A test shaped `f(g())`,
+  where the defect is that `f` ignores `g`, proves only that `g` round-trips
+  and passes against the bug it was written for. Drive the real entry point —
+  the key handler, the reducer, the command — and assert what it emitted.
+  Both tests guarding "the first model choice is saved" were written this way
+  and both passed against the reintroduced defect.
+- Match the test to the boundary the bug crosses. Three defects in the
+  onboarding work were invisible to every unit test and caught only at the
+  terminal: a loop started one step too early, a choice that was never
+  persisted, and a first run that opened on an error. If a bug is only
+  observable across a process, a restart, or real key routing, a unit test
+  asserting the predicate is documentation, not a guard — write both and say
+  which is which.
+
 ## Test gate (pluto-cli and pluto-tui UI)
 - UI unit tests + goldens are under `pluto-cli/src/ui/`; framework and markdown
   tests are under `pluto-tui`. Green before merge:
@@ -83,10 +132,10 @@
   against, and three of its properties each corresponded to a bug that shipped
   during its absence (`7c2249e`, `4686995`, `51b87bf`). Do not delete it
   alongside a harness again — port it.
-- When adding a property here, verify it can fail: reintroduce the bug it
-  claims to catch and confirm the sweep reports it. The over-tall-block
-  property was written twice because the first version passed against a
-  deliberately reintroduced `7c2249e` — the live-fidelity check skips exactly
+- The "verify it can fail" rule above applies to properties too, and here it
+  bites hardest: a property can pass for a reason unrelated to what it claims.
+  The over-tall-block property was written twice because the first passed
+  against a deliberately reintroduced `7c2249e` — the live-fidelity check skips exactly
   the overflow case, and append-only holds when leaked rows are appended.
 - A proptest failure writes `pluto-cli/proptest-regressions/ui/mod.txt`. Commit
   it when it records a real defect; delete it when the failure came from a
@@ -125,11 +174,15 @@
   abortion, descendant-process death, post-cancel reuse, and resume without
   replaying cancelled work. Use focused engine tests where no terminal boundary
   is involved and tmux tests where keyboard routing or restart behavior matters.
-- Resume-sensitive features must test a second Pluto process against the same
-  isolated home. Assert the restored transcript and normalized state, that no
-  provider request or tool execution restarts implicitly, and that a new prompt
-  still works. A same-process second prompt is useful cancellation coverage but
-  is not resume coverage.
+- Anything that must survive a restart — a resumed session, a persisted
+  preference, a completed setup — must test a second Pluto process against the
+  same isolated home. For resume, assert the restored transcript and normalized
+  state, that no provider request or tool execution restarts implicitly, and
+  that a new prompt still works; a same-process second prompt is useful
+  cancellation coverage but is not resume coverage. For persisted state, assert
+  the file *and* what the next launch does with it: a first model choice that
+  was applied for the session only left the picker reopening on every launch
+  forever, and the first session looked perfectly correct throughout.
 - Synchronize tmux actions by polling for observable readiness at the shared
   40 ms interval. Do not type before the editable composer or target modal is
   visible, do not use fixed stabilization sleeps, and include the last pane

@@ -431,29 +431,40 @@ fn default_active_agent() -> String {
     "build".to_string()
 }
 
+/// The `[providers.*]` table: every declared endpoint, keyed by section name.
+///
+/// One map, not a field per built-in provider. The typed fields were a second
+/// list of provider names living beside the closed [`ProviderKind`] that
+/// actually owns them, and the two could not be kept in agreement by the
+/// compiler: adding a provider meant editing the struct, `has_endpoint`,
+/// `selectable_bare_models` and `endpoint_config`, and forgetting one of them
+/// compiled. Section *names* now come from the config, which is the only thing
+/// that knows them; per-provider *defaults* (base URL, credential variable,
+/// anonymous fallback) come from `ProviderKind`, which is the only thing that
+/// can know those. Each fact is stated once.
+///
+/// A section naming a provider that is not implemented — `google` — parses
+/// like any other and is rejected at the point of use by the provider
+/// registry, which is where the message can say what to do about it.
+///
+/// [`ProviderKind`]: crate::providers::ProviderKind
 #[derive(Debug, Deserialize, Default)]
-pub struct ProvidersConfig {
-    pub openrouter: Option<OpenRouterConfig>,
-    /// Parsed but not usable: there is no working Google provider behind it.
-    /// Kept as a field (rather than dropped from the struct) so a config
-    /// containing `[providers.google]` is recognized and rejected with a
-    /// clear error by `providers::build_registry`, instead of being silently
-    /// ignored by serde's default unknown-field tolerance.
-    pub google: Option<GoogleConfig>,
-    pub lmstudio: Option<OpenRouterConfig>,
-    /// OpenCode Zen — OpenAI-compatible, credential in `OPENCODE_API_KEY`.
-    pub opencode: Option<OpenRouterConfig>,
-    /// Additional named OpenAI-compatible providers. This keeps the provider
-    /// namespace open for entries such as `[providers.dragfire]` without
-    /// weakening the closed built-in provider registry.
-    #[serde(flatten)]
-    pub additional: BTreeMap<String, OpenRouterConfig>,
-}
+#[serde(transparent)]
+pub struct ProvidersConfig(BTreeMap<String, EndpointConfig>);
 
-/// An OpenAI-compatible endpoint: where to reach it, and the model to ask for
-/// when no catalog entry names one.
+/// One `[providers.<name>]` section: where to reach an OpenAI-compatible
+/// endpoint, and the model to ask for when no catalog entry names one.
+///
+/// Named for what it is, not for the first vendor that used it. As
+/// `OpenRouterConfig` it was already the type behind *every* provider —
+/// opencode, lmstudio and every custom endpoint deserialized into it — so the
+/// name claimed a vendor relationship the type does not have, and reading
+/// `providers.lmstudio: OpenRouterConfig` invited the conclusion that lmstudio
+/// went through OpenRouter. The genuinely OpenRouter-specific code is the
+/// catalog sync in `runtime::models` and the `providers::openrouter` adapter,
+/// which keep the name because they earn it.
 #[derive(Debug, Deserialize)]
-pub struct OpenRouterConfig {
+pub struct EndpointConfig {
     #[serde(default)]
     pub model: String,
     pub base_url: Option<String>,
@@ -465,7 +476,7 @@ pub struct OpenRouterConfig {
     pub api_key_env: Option<String>,
 }
 
-impl Default for OpenRouterConfig {
+impl Default for EndpointConfig {
     fn default() -> Self {
         Self {
             model: String::new(),
@@ -479,13 +490,6 @@ impl Default for OpenRouterConfig {
 
 fn default_provider_type() -> String {
     "openai".to_string()
-}
-
-/// Shape of `[providers.google]`, retained only so the section is
-/// distinguishable from an unknown key. See [`ProvidersConfig::google`].
-#[derive(Debug, Deserialize)]
-pub struct GoogleConfig {
-    pub model: String,
 }
 
 /// Limits applied when tools execute.
@@ -680,43 +684,52 @@ fn reject_removed_keys(path: &Path, document: &toml::Table) -> Result<()> {
 }
 
 impl ProvidersConfig {
+    /// The `[providers.<name>]` section with this name, if declared.
+    pub fn get(&self, name: &str) -> Option<&EndpointConfig> {
+        self.0.get(name)
+    }
+
+    /// Every declared section, name and endpoint, in name order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &EndpointConfig)> {
+        self.0.iter().map(|(name, config)| (name.as_str(), config))
+    }
+
+    /// Every `[providers.<name>]` section this config declares.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
+    /// Whether the config declares no `[providers.*]` section at all.
+    ///
+    /// This is the first-run state: not "a provider is misconfigured" but
+    /// "no account has been named yet", which the CLI answers with onboarding
+    /// rather than with a configuration error.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether this config has a `[providers.<name>]` section at all.
     ///
     /// Presence, not usability: the section is what says "I have an account
     /// here". Whether its credential resolves is the provider registry's
     /// question, asked at build time where the error can name the variable.
     pub fn has_endpoint(&self, name: &str) -> bool {
-        match name {
-            "openrouter" => self.openrouter.is_some(),
-            "opencode" => self.opencode.is_some(),
-            "lmstudio" => self.lmstudio.is_some(),
-            "google" => self.google.is_some(),
-            other => self.additional.contains_key(other),
-        }
+        self.0.contains_key(name)
     }
 
-    /// The names of `[providers.*]` sections that are not built-in kinds.
-    pub fn additional_names(&self) -> impl Iterator<Item = &str> {
-        self.additional.keys().map(String::as_str)
+    /// Declare a section programmatically. For tests and for hosts assembling
+    /// a config without a file; the file path goes through `Deserialize`.
+    pub fn insert(&mut self, name: impl Into<String>, config: EndpointConfig) {
+        self.0.insert(name.into(), config);
     }
 
+    /// Each endpoint that names its own model, as one selectable catalog
+    /// entry `(id, provider, model)`. An endpoint without a model offers
+    /// nothing to select: its models come from `[models.*]` instead.
     fn selectable_bare_models(&self) -> impl Iterator<Item = (String, String, String)> + '_ {
-        let builtins = [
-            ("openrouter", self.openrouter.as_ref()),
-            ("opencode", self.opencode.as_ref()),
-            ("lmstudio", self.lmstudio.as_ref()),
-        ]
-        .into_iter()
-        .filter_map(|(name, config)| {
-            let config = config.filter(|config| !config.model.is_empty())?;
-            Some((name.to_string(), name.to_string(), config.model.clone()))
-        });
-        let additional = self
-            .additional
-            .iter()
+        self.iter()
             .filter(|(_, config)| !config.model.is_empty())
-            .map(|(name, config)| (name.clone(), name.clone(), config.model.clone()));
-        builtins.chain(additional)
+            .map(|(name, config)| (name.to_string(), name.to_string(), config.model.clone()))
     }
 }
 
@@ -1092,7 +1105,10 @@ mod tests {
         )
         .unwrap();
 
-        let provider = &config.providers.additional["dragfire"];
+        let provider = config
+            .providers
+            .get("dragfire")
+            .expect("the custom section is declared");
         assert_eq!(provider.provider_type, "openai");
         assert_eq!(provider.api_key_env.as_deref(), Some("DRAGFIRE_API_KEY"));
         assert_eq!(config.default_reasoning_effort, Some(ReasoningEffort::High));
@@ -1228,7 +1244,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert!(config.providers.google.is_some());
+        assert!(config.providers.has_endpoint("google"));
     }
 
     /// The OpenCode key must be hidden from tools on the same terms as every

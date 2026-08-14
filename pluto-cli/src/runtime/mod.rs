@@ -4,7 +4,9 @@ mod effects;
 mod event_loop;
 mod headless;
 pub mod models;
+mod onboarding;
 pub mod providers;
+mod reload;
 mod renderer;
 mod session;
 

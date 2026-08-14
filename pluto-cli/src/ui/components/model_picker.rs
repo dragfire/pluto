@@ -23,10 +23,17 @@ impl RegionView for ModelPickerView {
             vec![styled("Select a model ", ctx.theme.status), search_hint],
             None,
         );
+        // The hint states what Enter actually does in this session. A footer
+        // reading "Enter session" while Enter saves is worse than no footer:
+        // it is the one place the user looks to find out.
         ctx.push_plain(
             Region::Palette,
             truncate_plain(
-                "Tab/Shift+Tab provider • ↑↓ navigate • Enter session • Alt+S save • Esc cancel",
+                if picker.persists_on_enter() {
+                    "Tab/Shift+Tab provider • ↑↓ navigate • Enter save • Esc cancel"
+                } else {
+                    "Tab/Shift+Tab provider • ↑↓ navigate • Enter session • Alt+S save • Esc cancel"
+                },
                 width,
             ),
             None,
@@ -59,7 +66,17 @@ impl RegionView for ModelPickerView {
 
         let (indices, remaining) = picker.visible_indices(8);
         if indices.is_empty() {
-            ctx.push_plain(Region::Palette, "  no matching models", None);
+            // An empty catalog and an over-narrow search read identically as
+            // "no matching models", but only one of them has a remedy.
+            ctx.push_plain(
+                Region::Palette,
+                if picker.models().is_empty() {
+                    "  no models yet — run /provider add to configure one"
+                } else {
+                    "  no matching models"
+                },
+                None,
+            );
         } else {
             for index in indices {
                 let model = &picker.models()[index];

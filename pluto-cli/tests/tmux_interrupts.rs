@@ -14,8 +14,17 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The first run of a fresh install.
+///
+/// The default config used to name `openrouter` with no section behind it, so
+/// every clean install opened with `invalid agent configuration: unknown
+/// provider: openrouter` — an error about a provider the user never chose,
+/// and no mention of the flow that fixes it. Asserted through the terminal
+/// because the contract spans the config writer, the provider registry, the
+/// reducer's refusal and the overlay: each half passes its own unit tests
+/// while the session as a whole opens on an error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn missing_config_is_recreated_before_the_tui_starts() {
+async fn a_first_run_offers_provider_setup_instead_of_an_unknown_provider_error() {
     if !require_tmux("tmux missing-config startup regression") {
         return;
     }
@@ -33,22 +42,131 @@ async fn missing_config_is_recreated_before_the_tui_starts() {
     )
     .expect("launch Pluto without config.toml");
 
-    let pane = session.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    let pane = session.capture_until(TIMEOUT, |pane| pane.contains("Add a provider"));
     assert!(
-        pane.contains("│ ›"),
-        "the TUI did not start with a recreated default config:\n{pane}"
+        pane.contains("Add a provider"),
+        "the provider form did not open on a first run:\n{pane}"
     );
+    assert!(
+        pane.contains("No model provider yet"),
+        "the first run did not explain itself:\n{pane}"
+    );
+    assert!(
+        !pane.contains("unknown provider"),
+        "the first run still reports an error about a provider nobody chose:\n{pane}"
+    );
+
     let config = std::fs::read_to_string(session.home().join(".pluto/config.toml"))
         .expect("default config was recreated");
     assert!(
-        config.contains("active_provider = \"openrouter\""),
-        "default provider was not written:\n{config}"
+        config.contains("active_provider = \"\""),
+        "the default config must name no provider it does not configure:\n{config}"
+    );
+    assert!(
+        !config.contains("[providers.") && config.contains("[providers]"),
+        "the default config must invent no provider section:\n{config}"
+    );
+
+    // Dismissing the form leaves a session that refuses prompts rather than
+    // sending them somewhere that does not exist, and keeps what was typed.
+    session.send_escape().unwrap();
+    session.capture_until(TIMEOUT, |pane| !pane.contains("Add a provider"));
+    session.send_text("hello").unwrap();
+    session.send_enter().unwrap();
+    let pane = session.capture_until(TIMEOUT, |pane| pane.contains("Not sent"));
+    assert!(
+        pane.contains("/provider add"),
+        "the refusal must name the remedy:\n{pane}"
+    );
+    assert!(
+        pane.contains("│ › hello"),
+        "the refused prompt must stay in the composer:\n{pane}"
     );
 
     session.send_ctrl_c().unwrap();
     session.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
     session.send_ctrl_c().unwrap();
     assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
+}
+
+/// Onboarding has to *finish*, and finishing spans a process restart.
+///
+/// A config with providers and no `default_model` opens the model picker. If
+/// that choice is applied for the session only, nothing is written and the
+/// picker opens again on the next launch, and the one after that — the
+/// install is configured and never done. Asserted across two processes
+/// against the same home because the defect is invisible inside one: the
+/// first session looks perfectly correct.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn choosing_the_first_model_is_saved_and_the_next_launch_skips_the_picker() {
+    if !require_tmux("tmux first-model persistence regression") {
+        return;
+    }
+    let home = IsolatedHome::without_a_selected_model();
+    let spec = |home: IsolatedHome| {
+        TmuxSession::start(
+            home,
+            LaunchSpec {
+                binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+                args: Vec::new(),
+                workspace: workspace(),
+                width: 100,
+                height: 30,
+                linger_after_exit: false,
+            },
+        )
+        .expect("launch Pluto")
+    };
+
+    let first = spec(home.clone());
+    let pane = first.capture_until(TIMEOUT, |pane| pane.contains("Select a model"));
+    assert!(
+        pane.contains("No model selected"),
+        "an unselected session did not say so:\n{pane}"
+    );
+    assert!(
+        pane.contains("Enter save"),
+        "the footer must say what Enter does when it saves:\n{pane}"
+    );
+
+    first.send_enter().unwrap();
+    let pane = first.capture_until(TIMEOUT, |pane| pane.contains("Model changed to"));
+    assert!(
+        pane.contains("(saved to config)"),
+        "the first choice must be saved, not applied for one session:\n{pane}"
+    );
+
+    let config = std::fs::read_to_string(first.home().join(".pluto/config.toml"))
+        .expect("read the isolated config");
+    assert!(
+        config.contains("default_model = \"test/model-a\""),
+        "the choice did not reach config.toml:\n{config}"
+    );
+    first.send_ctrl_c().unwrap();
+    first.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
+    first.send_ctrl_c().unwrap();
+    assert_eq!(first.wait_for_exit(TIMEOUT).unwrap(), 0);
+
+    // The second process is the point: a saved choice means no picker, and a
+    // composer that is ready for a prompt rather than for another decision.
+    let second = spec(home);
+    let pane = second.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    assert!(
+        !pane.contains("Select a model"),
+        "the picker reopened despite a saved model:\n{pane}"
+    );
+    assert!(
+        !pane.contains("No model selected"),
+        "the session still reports nothing selected:\n{pane}"
+    );
+    assert!(
+        pane.contains("test/model-a"),
+        "the saved model is not the active one:\n{pane}"
+    );
+    second.send_ctrl_c().unwrap();
+    second.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
+    second.send_ctrl_c().unwrap();
+    assert_eq!(second.wait_for_exit(TIMEOUT).unwrap(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -774,6 +774,63 @@ mod run_loop_integration {
         (runner, input_tx, input_rx, event_rx)
     }
 
+    /// A provider configured mid-session becomes usable without restarting.
+    ///
+    /// The registry used to be built once at launch, so the first run of a
+    /// fresh install ended with "restart pluto to use it" — the first thing a
+    /// new user had to do was quit. `reload_providers` swaps the registry and
+    /// the resolver together, and the selection that failed before the reload
+    /// succeeds after it.
+    #[tokio::test]
+    async fn reloading_providers_makes_a_previously_unknown_provider_selectable() {
+        let store = Arc::new(History::in_memory().await.unwrap());
+        let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(256);
+        let (input_tx, _input_rx) = mpsc::channel::<AgentInput>(256);
+        let spec = |provider: &str| -> Arc<dyn Agent> {
+            Arc::new(AgentSpec {
+                name: "test".to_string(),
+                provider: provider.to_string(),
+                system_prompt: "You are a test agent.".to_string(),
+                tools: ToolFilter::All,
+                budget: PromptTurnBudget::default(),
+                max_history_bytes: None,
+            })
+        };
+        // The unconfigured state: a runner with nothing registered and a
+        // resolver that can still name the model the user is about to pick.
+        let resolver: pluto_engine::agent::SpecResolver =
+            Arc::new(move |selection: &pluto_engine::agent::AgentSelection| {
+                Ok(spec(&selection.model))
+            });
+        let runner = Arc::new(
+            AgentRunner::new(
+                store,
+                Registry::new(),
+                Registry::new(),
+                ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+                event_tx,
+                input_tx,
+                spec("mock"),
+            )
+            .with_spec_resolver(resolver.clone()),
+        );
+
+        let before = runner
+            .set_model("mock")
+            .await
+            .expect_err("nothing is registered yet");
+        assert!(before.to_string().contains("mock"), "{before}");
+
+        let mut providers: LlmProviderRegistry = Registry::new();
+        providers.register("mock", Arc::new(MockProvider::new("mock", vec![])));
+        runner.reload_providers(providers, resolver);
+
+        runner
+            .set_model("mock")
+            .await
+            .expect("the reloaded provider is selectable");
+    }
+
     /// A budget too small to hold a system prompt plus one user message cannot
     /// produce a working turn: trimming succeeds and the model is handed an
     /// empty conversation, so the failure is silent rather than loud. Startup

@@ -120,8 +120,29 @@ pub async fn run() -> Result<()> {
     if mock_mode.is_some() {
         runtime_options = runtime_options.without_providers();
     }
+    // Providers that cannot be built no longer fail this call: they arrive on
+    // `RuntimeParts` as failures, so a bad section degrades to a line in the
+    // transcript instead of an abort before the terminal is even set up.
     let runtime_parts = runtime::build(&config, runtime_options).await?;
+    let provider_state = super::onboarding::ProviderState::classify(&config, &runtime_parts);
+    // The pickers select from what can be dialed, not from what the config
+    // mentions: an entry whose provider failed to build is a choice that
+    // every switch would reject.
+    let model_descriptors =
+        super::onboarding::selectable(model_descriptors, &runtime_parts.provider_failures);
     let context_limit = runtime_parts.context_tokens;
+    // Built here, while `catalog` is still the agent catalog: the theme
+    // catalog shadows the name further down.
+    let reloader = super::reload::ProviderReloader::new(
+        Arc::clone(&catalog),
+        cli_config.ui.context_limit,
+        context_limit,
+        super::reload::ReloadPaths {
+            config: config_path.clone(),
+            models: models_path()?,
+            credentials: credentials_path()?,
+        },
+    );
     let reasoning_effort = runtime_parts.reasoning_effort;
     let auto_approve = runtime_parts.auto_approve;
     let runtime_session = session::RuntimeSession::new(runtime_parts);
@@ -161,6 +182,8 @@ pub async fn run() -> Result<()> {
         agent: active_agent,
         agents: agent_choices,
         providers: provider_choices(&config),
+        provider_state,
+        reloader,
         cli_state,
         workspace,
         reasoning_effort,

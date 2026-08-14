@@ -73,6 +73,18 @@ pub struct ModelPickerState {
     search: String,
     effort_index: usize,
     current_effort: Option<ReasoningEffort>,
+    /// Whether Enter saves the choice as well as applying it.
+    ///
+    /// Enter is normally session-only: choosing a model is an experiment far
+    /// more often than a change of default, and the preference writer rewrites
+    /// `config.toml` wholesale without preserving comments, so making the
+    /// common key the persisting one costs a hand-authored file its formatting
+    /// after three experiments. That reasoning protects an *existing* default.
+    /// When there is none — a first run, or any session that opened the picker
+    /// because nothing was selected — there is nothing to protect, and a
+    /// session-only choice guarantees the picker opens again on every launch
+    /// forever.
+    persist_on_enter: bool,
 }
 
 impl ModelPickerState {
@@ -81,6 +93,10 @@ impl ModelPickerState {
         current_model: &str,
         current_effort: Option<ReasoningEffort>,
     ) -> Self {
+        // Derived from the current selection rather than passed in: "there is
+        // no model yet" is exactly the condition, and deriving it here means
+        // every entry point to the picker agrees without being told.
+        let persist_on_enter = current_model.is_empty();
         let mut providers = BTreeSet::new();
         providers.extend(models.iter().map(|model| model.provider.clone()));
         let mut providers = providers.into_iter().collect::<Vec<_>>();
@@ -98,9 +114,15 @@ impl ModelPickerState {
             search: String::new(),
             effort_index: 0,
             current_effort,
+            persist_on_enter,
         };
         state.sync_effort();
         state
+    }
+
+    /// Whether Enter saves as well as applies. See `persist_on_enter`.
+    pub fn persists_on_enter(&self) -> bool {
+        self.persist_on_enter
     }
 
     pub fn models(&self) -> &[ModelChoice] {
@@ -258,6 +280,51 @@ impl ModelPickerState {
                     .position(|option| option.is_some_and(|effort| effort == ReasoningEffort::High))
                     .unwrap_or(0)
             });
+    }
+}
+
+#[cfg(test)]
+mod persist_tests {
+    use super::*;
+
+    fn choices() -> Vec<ModelChoice> {
+        vec![ModelChoice {
+            id: "provider/model".to_string(),
+            display_name: "Model".to_string(),
+            provider: "provider".to_string(),
+            support_efforts: Vec::new(),
+            capabilities: Vec::new(),
+        }]
+    }
+
+    /// A first run must not need a keystroke nobody mentioned. With no model
+    /// configured, Enter saves the choice — otherwise `default_model` stays
+    /// unset, and the picker opens again on the next launch, and the one
+    /// after that.
+    #[test]
+    fn enter_saves_when_there_is_no_model_to_protect() {
+        let picker = ModelPickerState::new(choices(), "", None);
+        assert!(picker.persists_on_enter());
+        assert_eq!(
+            picker
+                .selection(picker.persists_on_enter())
+                .map(|s| s.persist),
+            Some(true)
+        );
+    }
+
+    /// With a model already chosen, Enter stays session-only: trying three
+    /// models must not rewrite a hand-authored `config.toml` three times.
+    #[test]
+    fn enter_stays_session_only_once_a_model_is_set() {
+        let picker = ModelPickerState::new(choices(), "provider/model", None);
+        assert!(!picker.persists_on_enter());
+        assert_eq!(
+            picker
+                .selection(picker.persists_on_enter())
+                .map(|s| s.persist),
+            Some(false)
+        );
     }
 }
 

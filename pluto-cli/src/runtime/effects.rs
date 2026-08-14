@@ -41,6 +41,15 @@ pub(super) struct EffectDeps {
 }
 
 impl EffectDeps {
+    /// The theme catalog these dependencies own.
+    ///
+    /// Rebuilding the command registry after a provider reload needs the same
+    /// catalog `builtin_registry` was first built from; borrowing it here
+    /// keeps one owner rather than a second copy that could drift.
+    pub(super) fn theme_catalog(&self) -> &ThemeCatalog {
+        &self.catalog
+    }
+
     pub(super) fn new(
         runner: Arc<AgentRunner>,
         session_id: impl Into<String>,
@@ -240,18 +249,18 @@ pub(super) enum ExecutionOutcome {
 
 /// Write the current screen mode/layout and bundled theme back to the global
 /// config, `~/.pluto/config.toml`.
-/// One line for the transcript: what was added, and that a restart is
-/// needed. The restart is stated because the provider registry is built once
-/// at launch, so the new models are not selectable in this session.
+/// One line for the transcript: what was added.
+///
+/// No restart is mentioned any more. The registry used to be built once at
+/// launch, which made the provider the user had just configured unusable until
+/// they quit; `apply_provider_reload` rebuilds it in place, so the next line
+/// the user sees is the model picker rather than an instruction to start over.
 fn describe_setup(outcome: &crate::runtime::providers::SetupOutcome) -> String {
     let models = match outcome.synced_models {
         Some(count) => format!(", synced {count} models"),
         None => String::new(),
     };
-    format!(
-        "Added provider {}{models} — restart pluto to use it",
-        outcome.name
-    )
+    format!("Added provider {}{models}", outcome.name)
 }
 
 fn persist_ui_config(screen: &Screen, selection: &ThemeSelection, cli_state: &CliState) {
