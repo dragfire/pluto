@@ -3,13 +3,14 @@
 use std::fmt;
 
 use super::{
-    ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, CLEAR_COMMAND, CommandId, CommandInvocation,
-    CommandOrigin, CommandRegistry, CompletionItem, EXPAND_COMMAND, LAYOUT_COMMAND,
-    MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, QUIT_COMMAND,
-    THEME_SELECT_COMMAND, YOLO_COMMAND,
+    ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, CLEAR_COMMAND, COMPACT_COMMAND, CommandId,
+    CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem, EXPAND_COMMAND,
+    LAYOUT_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument,
+    QUIT_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
 use crate::ui::contract::UiEffect;
 use crate::ui::model::{ActivityDetail, Screen, UiLayout};
+use pluto_engine::config::CompactionMode;
 
 /// Submit the composer contents, resolving an active palette selection before
 /// parsing raw slash-command input.
@@ -93,6 +94,7 @@ enum BuiltInCommand {
     Clear,
     Yolo,
     Activity,
+    Compact,
 }
 
 enum DispatchPlan {
@@ -106,6 +108,7 @@ enum DispatchPlan {
     Clear,
     Yolo,
     Activity(ActivityDetail),
+    Compact(CompactionMode),
 }
 
 impl fmt::Display for DispatchError {
@@ -141,6 +144,7 @@ pub(crate) fn dispatch(
         CLEAR_COMMAND => BuiltInCommand::Clear,
         YOLO_COMMAND => BuiltInCommand::Yolo,
         ACTIVITY_COMMAND => BuiltInCommand::Activity,
+        COMPACT_COMMAND => BuiltInCommand::Compact,
         _ => return Err(DispatchError::UnknownCommand(invocation.command().clone())),
     };
     let plan = match kind {
@@ -238,6 +242,18 @@ pub(crate) fn dispatch(
             };
             DispatchPlan::Activity(detail)
         }
+        BuiltInCommand::Compact => {
+            let [ParsedArgument::Enum(value)] = invocation.arguments() else {
+                return Err(DispatchError::InvalidInvocation(
+                    "compact requires auto or off".into(),
+                ));
+            };
+            DispatchPlan::Compact(match value.as_ref() {
+                "auto" => CompactionMode::Auto,
+                "off" => CompactionMode::Off,
+                _ => return Err(DispatchError::InvalidInvocation(value.to_string())),
+            })
+        }
     };
 
     let effects = match plan {
@@ -311,6 +327,17 @@ pub(crate) fn dispatch(
                 .then_some(UiEffect::PersistPreferences)
                 .into_iter()
                 .collect()
+        }
+        DispatchPlan::Compact(mode) => {
+            screen.clear_input_and_dismiss();
+            let label = match mode {
+                CompactionMode::Auto => "auto",
+                CompactionMode::Off => "off",
+            };
+            screen.on_event(pluto_engine::agent::AgentEvent::Notice(format!(
+                "Context compaction set to {label}; applies to the next provider request. Explicit agent max_history_bytes caps still apply."
+            )));
+            vec![UiEffect::SetCompaction(mode)]
         }
     };
     Ok(effects)

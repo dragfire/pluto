@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -6,6 +6,7 @@ use pluto_engine::agent::AgentRunner;
 use pluto_engine::tools::ApprovalPolicy;
 
 use super::renderer::ActiveRenderer;
+use super::session::TaskRegistrar;
 use crate::config::{CliConfig, StatusLinePreferences};
 use crate::paths::{config_path, state_path};
 use crate::state::CliState;
@@ -15,55 +16,52 @@ use crate::ui::model::Screen;
 use crate::ui::model::StatusLine;
 use pluto_tui::theme::ThemeCatalog;
 
-/// Mutable dependencies needed while executing a batch of reducer effects.
+/// The dependencies effect execution draws on that never change over a run.
+///
+/// Built once by `run_app` and borrowed for the life of the loop. Kept apart
+/// from [`HostState`] along the one seam that matters to the borrow checker:
+/// everything here is read, everything there is written, so the loop can go on
+/// touching the renderer directly between effect batches.
 ///
 /// The executor talks to the engine only through the `AgentRunner` — never to
 /// a store directly. Prompt submission *and* prompt persistence live behind
 /// it; the concrete history service is a bootstrap/session concern and never
 /// crosses into the UI layer.
-pub(super) struct ExecuteContext<'a> {
-    runner: &'a Arc<AgentRunner>,
-    session_id: &'a str,
-    renderer: &'a mut ActiveRenderer,
-    active_theme: &'a mut ThemeSelection,
-    catalog: &'a ThemeCatalog,
-    /// CLI-local machine state (MRU lists), written on the same effect that
-    /// persists preferences. Not a persistence backend: `ui/` still names no store,
-    /// and conversation persistence still goes through the runner alone.
-    cli_state: &'a mut CliState,
-    workspace: &'a Path,
+pub(super) struct EffectDeps {
+    runner: Arc<AgentRunner>,
+    session_id: String,
+    catalog: ThemeCatalog,
+    workspace: PathBuf,
     /// Where an effect sends work whose result must reach the reducer. Only
     /// the provider flow uses it today; it is the same route the driver takes.
     control: tokio::sync::mpsc::Sender<crate::control::UiCommand>,
+    /// Where an effect hands a task it spawned, so the session owns it and
+    /// shutdown can account for it.
+    tasks: TaskRegistrar,
 }
 
-impl<'a> ExecuteContext<'a> {
-    #[allow(clippy::too_many_arguments)]
+impl EffectDeps {
     pub(super) fn new(
-        runner: &'a Arc<AgentRunner>,
-        session_id: &'a str,
-        renderer: &'a mut ActiveRenderer,
-        active_theme: &'a mut ThemeSelection,
-        catalog: &'a ThemeCatalog,
-        cli_state: &'a mut CliState,
-        workspace: &'a Path,
+        runner: Arc<AgentRunner>,
+        session_id: impl Into<String>,
+        catalog: ThemeCatalog,
+        workspace: impl Into<PathBuf>,
         control: tokio::sync::mpsc::Sender<crate::control::UiCommand>,
+        tasks: TaskRegistrar,
     ) -> Self {
         Self {
             runner,
-            session_id,
-            renderer,
-            active_theme,
+            session_id: session_id.into(),
             catalog,
-            cli_state,
-            workspace,
+            workspace: workspace.into(),
             control,
+            tasks,
         }
     }
-
     pub(super) async fn execute(
-        &mut self,
+        &self,
         effect: UiEffect,
+        host: &mut HostState,
         dispatch: PromptDispatch,
         screen: &Screen,
     ) -> Result<ExecutionOutcome> {
@@ -81,7 +79,7 @@ impl<'a> ExecuteContext<'a> {
                     // that record step is the executor's one remaining job.
                     // Through the runner, not a store, so the UI layer stays
                     // store-free.
-                    self.runner.record_prompt(self.session_id, &text).await?;
+                    self.runner.record_prompt(&self.session_id, &text).await?;
                 }
                 ExecutionOutcome::Continue
             }
@@ -102,8 +100,8 @@ impl<'a> ExecuteContext<'a> {
             }
             UiEffect::SetTheme { slug } => {
                 if let Ok(loaded) = self.catalog.resolve(ThemeSelection::Bundled(slug.clone())) {
-                    self.renderer.set_theme(loaded.theme);
-                    *self.active_theme = ThemeSelection::Bundled(slug);
+                    host.renderer.set_theme(loaded.theme);
+                    host.active_theme = ThemeSelection::Bundled(slug);
                 } else {
                     tracing::warn!("theme switch rejected");
                 }
@@ -116,7 +114,7 @@ impl<'a> ExecuteContext<'a> {
                 persist,
             } => {
                 if persist {
-                    self.cli_state.touch_model(&id);
+                    host.cli_state.touch_model(&id);
                 }
                 // The engine validates and swaps first, then announces the
                 // result on the same event channel the reducer consumes. The
@@ -132,7 +130,7 @@ impl<'a> ExecuteContext<'a> {
                 // recorded here rather than on acceptance because it records
                 // what the user asked for, which is true either way.
                 if persist {
-                    self.cli_state.touch_agent(&name, self.workspace);
+                    host.cli_state.touch_agent(&name, &self.workspace);
                 }
                 self.runner.request_agent_switch(&name).await?;
                 ExecutionOutcome::Continue
@@ -145,6 +143,12 @@ impl<'a> ExecuteContext<'a> {
                 });
                 ExecutionOutcome::Continue
             }
+            UiEffect::SetCompaction(mode) => {
+                self.runner.set_compaction_mode(mode);
+                let path = config_path()?;
+                CliConfig::persist_compaction(&path, mode)?;
+                ExecutionOutcome::Continue
+            }
             UiEffect::ClearTranscript => {
                 // The reducer already reduced `screen` to its session header.
                 // Nothing external to do — but the terminal still holds the old
@@ -152,11 +156,11 @@ impl<'a> ExecuteContext<'a> {
                 // never reclaim them (emit-once watermark, scrollback planned
                 // monotonically). Force the reflow/purge path, the only render
                 // that rewrites the screen from the model.
-                self.renderer.request_transcript_clear();
+                host.renderer.request_transcript_clear();
                 ExecutionOutcome::Continue
             }
             UiEffect::PersistPreferences => {
-                persist_ui_config(screen, self.active_theme, self.cli_state);
+                persist_ui_config(screen, &host.active_theme, &host.cli_state);
                 ExecutionOutcome::Continue
             }
             UiEffect::AddProvider { name, api_key } => {
@@ -167,7 +171,7 @@ impl<'a> ExecuteContext<'a> {
                 // block the whole event loop for the length of two network
                 // round trips, freezing input and rendering with it.
                 let control = self.control.clone();
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
                     let outcome = crate::runtime::providers::add(
                         crate::runtime::providers::ProviderSetup::for_name(&name, api_key),
                     )
@@ -187,11 +191,44 @@ impl<'a> ExecuteContext<'a> {
                         tracing::warn!("provider setup finished after the UI closed");
                     }
                 });
+                // Handed to the session rather than detached: this writes
+                // `~/.pluto/config.toml`, and a quit during it used to be
+                // reported as a clean shutdown with the write still in flight.
+                self.tasks.register("provider_setup", task);
                 ExecutionOutcome::Continue
             }
             UiEffect::Quit => ExecutionOutcome::Quit,
         };
         Ok(outcome)
+    }
+}
+
+/// The host-side state effects write to, as distinct from the UI model the
+/// reducer owns.
+///
+/// `renderer` is public to the runtime module because `run_app`'s own resize
+/// and repaint arms drive it directly, between the effect batches that also
+/// reach it.
+pub(super) struct HostState {
+    pub(super) renderer: ActiveRenderer,
+    pub(super) active_theme: ThemeSelection,
+    /// CLI-local machine state (MRU lists), written on the same effect that
+    /// persists preferences. Not a persistence backend: `ui/` still names no store,
+    /// and conversation persistence still goes through the runner alone.
+    pub(super) cli_state: CliState,
+}
+
+impl HostState {
+    pub(super) fn new(
+        renderer: ActiveRenderer,
+        active_theme: ThemeSelection,
+        cli_state: CliState,
+    ) -> Self {
+        Self {
+            renderer,
+            active_theme,
+            cli_state,
+        }
     }
 }
 

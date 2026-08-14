@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use super::DEFAULT_MAX_HISTORY_BYTES;
 use super::budget::PromptTurnBudget;
+use super::{DEFAULT_MAX_HISTORY_BYTES, ResolvedHistoryBudget};
 
 // ---------------------------------------------------------------------------
 // Agent behavior specification (trait + TOML adapter)
@@ -133,6 +133,16 @@ pub trait Agent: Send + Sync {
     fn max_history_bytes(&self) -> usize {
         DEFAULT_MAX_HISTORY_BYTES
     }
+
+    /// Preserve whether the limit came from an agent or runtime model sizing.
+    /// Existing custom implementations remain explicit by default.
+    fn resolved_history_budget(&self) -> ResolvedHistoryBudget {
+        ResolvedHistoryBudget::Explicit(self.max_history_bytes())
+    }
+
+    fn context_window_tokens(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Reserved agent names — users cannot define agents with these names in TOML.
@@ -199,6 +209,19 @@ impl Agent for AgentSpec {
 
     fn max_history_bytes(&self) -> usize {
         self.max_history_bytes.unwrap_or(DEFAULT_MAX_HISTORY_BYTES)
+    }
+
+    fn resolved_history_budget(&self) -> ResolvedHistoryBudget {
+        self.max_history_bytes.map_or(
+            ResolvedHistoryBudget::Automatic {
+                // Direct `AgentSpec` runners have no catalog resolver. Keep
+                // their historical unknown-model fallback; runtime-resolved
+                // agents replace this with catalog or configured metadata.
+                context_tokens: 200_000,
+                max_output_tokens: None,
+            },
+            ResolvedHistoryBudget::Explicit,
+        )
     }
 }
 

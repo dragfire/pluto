@@ -22,9 +22,9 @@ mod system_prompt {
 #[cfg(test)]
 mod window {
     use crate::context::{
-        BYTES_PER_TOKEN, DEFAULT_MAX_HISTORY_BYTES, MAX_DERIVED_HISTORY_BYTES,
-        RETAINED_TOOL_RESULT_BUDGET_SHARE, RETAINED_TOOL_RESULTS, TrimOutcome,
-        history_budget_bytes, history_budget_tokens, message_bytes, trim_history,
+        BYTES_PER_TOKEN, DEFAULT_MAX_HISTORY_BYTES, RETAINED_TOOL_RESULT_BUDGET_SHARE,
+        RETAINED_TOOL_RESULTS, ResolvedHistoryBudget, TrimOutcome, history_budget_bytes,
+        history_budget_tokens, message_bytes, trim_history,
     };
     use crate::providers::{ToolCall, ToolCallId};
     use crate::store::{Message, Role};
@@ -476,31 +476,30 @@ mod window {
     }
 
     #[test]
-    fn the_budget_tracks_the_window_between_its_clamps() {
-        // A small window cannot push the budget below the floor.
-        assert_eq!(history_budget_bytes(8_000), DEFAULT_MAX_HISTORY_BYTES);
+    fn the_automatic_budget_reserves_output_safety_and_overhead() {
         assert_eq!(history_budget_bytes(0), DEFAULT_MAX_HISTORY_BYTES);
-        // A huge one cannot push it past the derived ceiling.
-        assert_eq!(history_budget_bytes(1_000_000), MAX_DERIVED_HISTORY_BYTES);
-        assert_eq!(history_budget_bytes(u32::MAX), MAX_DERIVED_HISTORY_BYTES);
-
-        // In between it follows the window, and leaves room for the system
-        // message, the tool schemas, and the completion.
-        let window = 200_000u32;
-        let budget = history_budget_bytes(window);
-        assert!(budget > DEFAULT_MAX_HISTORY_BYTES && budget < MAX_DERIVED_HISTORY_BYTES);
-        assert!(
-            budget < window as usize * BYTES_PER_TOKEN,
-            "no headroom left"
+        assert_eq!(
+            ResolvedHistoryBudget::automatic_bytes(200_000, Some(20_000), 3_000, 6_000),
+            Some((200_000 - 20_000 - 2_000 - 3_000) * BYTES_PER_TOKEN)
+        );
+        assert_eq!(
+            ResolvedHistoryBudget::automatic_bytes(100_000, None, 0, 0),
+            Some((100_000 - 25_000 - 1_024) * BYTES_PER_TOKEN)
+        );
+        assert_eq!(
+            ResolvedHistoryBudget::automatic_bytes(2_000, Some(1_000), 0, 0),
+            None
         );
     }
 
     #[test]
-    fn the_meter_denominator_is_the_budget_not_the_window() {
-        // The bug this replaced: a 1M window meter that never left 3%.
-        let tokens = history_budget_tokens(1_000_000);
-        assert_eq!(tokens as usize, MAX_DERIVED_HISTORY_BYTES / BYTES_PER_TOKEN);
-        assert!(tokens < 1_000_000);
+    fn a_large_window_is_not_clamped_to_one_megabyte() {
+        let budget = history_budget_bytes(1_048_576);
+        assert!(budget > 1024 * 1024, "{budget}");
+        assert_eq!(
+            history_budget_tokens(1_048_576) as usize,
+            budget / BYTES_PER_TOKEN
+        );
     }
 
     #[test]

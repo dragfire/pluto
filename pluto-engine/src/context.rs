@@ -14,12 +14,51 @@ use crate::history::{Message, Role};
 pub(crate) struct ContextAssembler<'a> {
     pub(crate) system_prompt: &'a str,
     pub(crate) workspace_root: &'a Path,
-    pub(crate) budget: usize,
+    pub(crate) budget: Option<usize>,
 }
+
+/// Provenance-aware history retention policy resolved for a running agent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResolvedHistoryBudget {
+    Automatic {
+        context_tokens: u32,
+        max_output_tokens: Option<u32>,
+    },
+    Explicit(usize),
+}
+
+impl ResolvedHistoryBudget {
+    pub fn automatic_bytes(
+        context_tokens: u32,
+        max_output_tokens: Option<u32>,
+        system_bytes: usize,
+        tool_schema_bytes: usize,
+    ) -> Option<usize> {
+        let window = context_tokens as usize;
+        let output =
+            max_output_tokens.map_or_else(|| (window / 4).min(32_768), |tokens| tokens as usize);
+        let safety = (window / 100).clamp(1_024, 8_192);
+        let overhead_tokens = system_bytes
+            .saturating_add(tool_schema_bytes)
+            .div_ceil(BYTES_PER_TOKEN);
+        window
+            .checked_sub(
+                output
+                    .saturating_add(safety)
+                    .saturating_add(overhead_tokens),
+            )
+            .map(|tokens| tokens.saturating_mul(BYTES_PER_TOKEN))
+            .filter(|bytes| *bytes >= MIN_AUTOMATIC_HISTORY_BYTES)
+    }
+}
+
+const MIN_AUTOMATIC_HISTORY_BYTES: usize = 4 * 1024;
 
 impl ContextAssembler<'_> {
     pub(crate) fn assemble(&self, mut history: Vec<Message>) -> PreparedContext {
-        let trim = trim_history(&mut history, self.budget);
+        let trim = self.budget.map_or_else(TrimOutcome::default, |budget| {
+            trim_history(&mut history, budget)
+        });
         history.insert(
             0,
             Message {
@@ -99,15 +138,6 @@ pub const BYTES_PER_TOKEN: usize = 3;
 /// Share of the window the conversation may occupy. The remainder covers what
 /// the budget does not count: the system message, the tool schemas (which grow
 /// with the registry, not the conversation), and the completion itself.
-const HISTORY_WINDOW_PERCENT: usize = 70;
-
-/// Ceiling on a *derived* budget. A catalog entry advertising a million tokens
-/// would otherwise make every turn a multi-megabyte billed request, which is a
-/// surprise nobody asked for by writing down their model's real window. An
-/// explicit `max_history_bytes` is honoured above this — the clamp constrains an
-/// inference, not a decision.
-pub const MAX_DERIVED_HISTORY_BYTES: usize = 1024 * 1024;
-
 /// The conversation byte budget for a model advertising `context_tokens`.
 ///
 /// Sizing this from the real window is the difference between an agent that
@@ -115,16 +145,11 @@ pub const MAX_DERIVED_HISTORY_BYTES: usize = 1024 * 1024;
 /// trim drops the evidence of its own earlier work, so a budget far below the
 /// window turns exploration into a loop.
 pub fn history_budget_bytes(context_tokens: u32) -> usize {
-    let usable = (context_tokens as usize / 100) * HISTORY_WINDOW_PERCENT;
-    usable
-        .saturating_mul(BYTES_PER_TOKEN)
-        .clamp(DEFAULT_MAX_HISTORY_BYTES, MAX_DERIVED_HISTORY_BYTES)
+    ResolvedHistoryBudget::automatic_bytes(context_tokens, None, 0, 0)
+        .unwrap_or(DEFAULT_MAX_HISTORY_BYTES)
 }
 
-/// [`history_budget_bytes`] expressed back in tokens — the point at which the
-/// conversation starts being dropped, which is the honest denominator for a
-/// context meter. The model's raw window is not: a meter against it reads 3%
-/// full while the engine discards most of every request.
+/// Compatibility helper for callers that need the derived history threshold.
 pub fn history_budget_tokens(context_tokens: u32) -> u32 {
     (history_budget_bytes(context_tokens) / BYTES_PER_TOKEN)
         .try_into()

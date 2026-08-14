@@ -126,12 +126,22 @@ impl StatusLine {
 /// `200000 → "200k"` from escalating to `0.2M`.
 fn compact(count: u32) -> String {
     if count >= 1_000_000 {
-        let m = count / 1_000_000;
-        let tenths = (count / 100_000) % 10;
-        if tenths == 0 {
-            format!("{m}M")
+        let (whole, fraction, digits) = if count < 10_000_000 {
+            let rounded = (count + 5_000) / 10_000;
+            (rounded / 100, rounded % 100, 2)
         } else {
-            format!("{m}.{tenths}M")
+            let truncated = count / 100_000;
+            (truncated / 10, truncated % 10, 1)
+        };
+        if fraction == 0 {
+            format!("{whole}M")
+        } else if digits == 1 || fraction % 10 == 0 {
+            format!(
+                "{whole}.{}M",
+                if digits == 1 { fraction } else { fraction / 10 }
+            )
+        } else {
+            format!("{whole}.{fraction:02}M")
         }
     } else if count >= 1000 {
         let k = count / 1000;
@@ -170,6 +180,7 @@ mod tests {
         assert_eq!(compact(1_000_000), "1M");
         assert_eq!(compact(1_500_000), "1.5M");
         assert_eq!(compact(2_000_000), "2M");
+        assert_eq!(compact(1_048_576), "1.05M");
         assert_eq!(compact(999_999_999), "999.9M");
         // A count that merely reaches a millionth of the way there stays a k.
         assert_eq!(compact(999_999), "999.9k");
