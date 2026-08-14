@@ -208,12 +208,37 @@ pub struct LaunchSpec<'a> {
     pub linger_after_exit: bool,
 }
 
+/// Output that means *Pluto* failed, as distinct from a tool or a provider
+/// reporting a domain failure the session then handles.
+///
+/// Checked on every capture rather than per assertion. A test only sees what
+/// its author thought to assert, so an error line nobody predicted sat on
+/// screen while every assertion passed: 48 of the 50 capture sites in these
+/// suites checked for nothing of the sort, and the first run shipped opening
+/// on `invalid agent configuration: unknown provider:` for exactly that
+/// reason. This is the mechanical form of a person noticing a red line.
+///
+/// Deliberately narrow. `✗` is not here: it is also how a failed tool call
+/// renders, which several tests legitimately produce. These five have no
+/// legitimate appearance in a healthy session.
+const APPLICATION_FAILURE_MARKERS: [&str; 5] = [
+    "invalid agent configuration",
+    "unknown provider",
+    "panicked at",
+    "RUST_BACKTRACE",
+    "internal error",
+];
+
 pub struct TmuxSession {
     socket: String,
     _home: IsolatedHome,
     status_path: PathBuf,
     pub window: String,
     pub pane: String,
+    /// Failure markers this test has declared it expects. Behind a `Mutex`
+    /// because capturing takes `&self`, and a test may permit a marker after
+    /// the session is already running.
+    permitted_failures: std::sync::Mutex<Vec<&'static str>>,
 }
 
 impl TmuxSession {
@@ -249,6 +274,7 @@ impl TmuxSession {
         );
         let socket = format!("pluto-test-{}-{}", std::process::id(), launch_id);
         let mut session = Self {
+            permitted_failures: std::sync::Mutex::new(Vec::new()),
             socket,
             _home: home,
             status_path,
@@ -316,9 +342,43 @@ impl TmuxSession {
             args.push("-e");
         }
         args.extend_from_slice(&["-t", &self.pane, "-S", "-10000"]);
-        self.run_checked(&args)
+        let capture = self
+            .run_checked(&args)
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-            .unwrap_or_else(|error| format!("<pane unavailable: {error}>"))
+            .unwrap_or_else(|error| format!("<pane unavailable: {error}>"));
+        self.reject_application_failure(&capture);
+        capture
+    }
+
+    /// Fail the test if the pane shows Pluto itself failing.
+    ///
+    /// Panics rather than returning, so the failure is attributed to the
+    /// capture that first saw it instead of to whatever assertion happened to
+    /// run afterwards.
+    fn reject_application_failure(&self, capture: &str) {
+        let permitted = self
+            .permitted_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(marker) = APPLICATION_FAILURE_MARKERS
+            .iter()
+            .find(|marker| capture.contains(**marker) && !permitted.contains(*marker))
+        else {
+            return;
+        };
+        panic!(
+            "the pane shows Pluto failing ({marker:?}); if this test means to \
+             produce it, call `permit_failure({marker:?})` first:\n{capture}"
+        );
+    }
+
+    /// Allow one marker for the rest of this session, for a test whose subject
+    /// *is* that failure.
+    pub fn permit_failure(&self, marker: &'static str) {
+        self.permitted_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(marker);
     }
 
     pub fn capture(&self) -> String {

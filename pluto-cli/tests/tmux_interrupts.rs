@@ -207,6 +207,104 @@ async fn a_broken_section_warns_without_costing_the_working_provider() {
     assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
 }
 
+/// Everything the UI calls persistent, checked as one class.
+///
+/// Written against the *class* rather than the case, because the case was
+/// caught by a person: a first model choice reported `(this session only)`,
+/// wrote no `default_model`, and reopened the picker on every launch forever
+/// — and the session it happened in looked perfectly correct. Any setting
+/// that claims to persist can fail the same way, so each is applied in one
+/// process and asserted in the next.
+///
+/// Both halves matter. The file proves the write happened; the second launch
+/// proves the write is the one the next session reads. A test that checked
+/// only the file would pass against a value nothing loads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_persisted_setting_survives_a_restart() {
+    if !require_tmux("tmux persistence regression") {
+        return;
+    }
+    let home = IsolatedHome::without_a_selected_model();
+    let launch = |home: IsolatedHome| {
+        TmuxSession::start(
+            home,
+            LaunchSpec {
+                binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+                args: Vec::new(),
+                workspace: workspace(),
+                width: 100,
+                height: 30,
+                linger_after_exit: false,
+            },
+        )
+        .expect("launch Pluto")
+    };
+
+    let first = launch(home.clone());
+    // The model picker opens by itself here: nothing is selected yet.
+    first.capture_until(TIMEOUT, |pane| pane.contains("Select a model"));
+    first.send_enter().unwrap();
+    first.capture_until(TIMEOUT, |pane| pane.contains("Model changed to"));
+
+    // Asserted here, before any other setting is touched. Every preference
+    // write persists `default_model` from the live screen, so a later
+    // `/layout` would save the model as a side effect and this test would pass
+    // against a first choice that was never saved on its own — which is the
+    // defect it exists to catch.
+    let after_model = std::fs::read_to_string(first.home().join(".pluto/config.toml"))
+        .expect("read the isolated config");
+    assert!(
+        after_model.contains("default_model = \"test/model-a\""),
+        "the first model choice was not saved by choosing it:\n{after_model}"
+    );
+
+    // Zen is observed by what it removes: the status line is not rendered in
+    // that layout, so the word "zen" never appears on screen. Waiting for the
+    // word would match the echo of the command that was just typed and prove
+    // only that the keystrokes arrived.
+    first.send_text("/layout zen").unwrap();
+    first.send_enter().unwrap();
+    first.capture_until(TIMEOUT, |pane| !pane.contains("[build]"));
+
+    first.send_text("/compact off").unwrap();
+    first.send_enter().unwrap();
+    first.capture_until(TIMEOUT, |pane| pane.contains("compaction set to off"));
+
+    let config = std::fs::read_to_string(first.home().join(".pluto/config.toml"))
+        .expect("read the isolated config");
+    for expected in ["layout = \"zen\"", "compaction = \"off\""] {
+        assert!(
+            config.contains(expected),
+            "a setting the UI reported as saved is not in config.toml: {expected}\n{config}"
+        );
+    }
+
+    first.send_ctrl_c().unwrap();
+    first.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
+    first.send_ctrl_c().unwrap();
+    assert_eq!(first.wait_for_exit(TIMEOUT).unwrap(), 0);
+
+    // The half a file check cannot make: that the next session reads them.
+    let second = launch(home);
+    let pane = second.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    assert!(
+        !pane.contains("Select a model") && !pane.contains("No model selected"),
+        "the saved model did not survive the restart:\n{pane}"
+    );
+    assert!(
+        pane.contains("test/model-a"),
+        "the restored session is not on the saved model:\n{pane}"
+    );
+    assert!(
+        !pane.contains("[build]"),
+        "the saved layout did not survive the restart — zen renders no status line:\n{pane}"
+    );
+    second.send_ctrl_c().unwrap();
+    second.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
+    second.send_ctrl_c().unwrap();
+    assert_eq!(second.wait_for_exit(TIMEOUT).unwrap(), 0);
+}
+
 /// Onboarding has to *finish*, and finishing spans a process restart.
 ///
 /// A config with providers and no `default_model` opens the model picker. If
