@@ -20,7 +20,7 @@ use pluto_engine::runtime::{ProviderReadiness, RuntimeParts};
 
 /// What this run has to talk to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ProviderState {
+pub(crate) enum ProviderState {
     /// At least one provider is registered and the active selection resolves
     /// to one. `warnings` names any *other* declared provider that could not
     /// be built — the session is usable, and the broken one is still worth
@@ -59,19 +59,19 @@ impl ProviderState {
     }
 
     /// Whether a prompt can be answered at all this session.
-    pub(super) fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         matches!(self, Self::Ready { .. })
     }
 
     /// Whether the missing half is a model rather than a provider — the
     /// picker, not the form.
-    pub(super) fn needs_model(&self) -> bool {
+    pub(crate) fn needs_model(&self) -> bool {
         matches!(self, Self::NoModel { .. })
     }
 
     /// Lines to cement under the session header, in order. A `Ready` state
     /// with nothing broken has nothing to say.
-    pub(super) fn notices(&self) -> Vec<String> {
+    pub(crate) fn notices(&self) -> Vec<String> {
         match self {
             Self::Ready { warnings } => warnings.iter().map(describe_failure).collect(),
             Self::NoModel { warnings } => warnings

@@ -1,0 +1,23 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+╭───────────┬──────────────────────────────────────────────────────────────────╮
+│ ◉  >_  ◉  │ model    not set                                                 │
+│   PLUTO   │ session  7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa                    │
+╰───────────┴──────────────────────────────────────────────────────────────────╯
+Tip: stable tip
+
+• No model provider yet — add one below, or press Esc and run /provider add 
+later.
+────────────────────────────────────────────────────────────────────────────────
+Add a provider
+↑↓ choose • Enter continue • Esc cancel
+
+› openrouter — Hundreds of models behind one key
+  lmstudio — A local LM Studio server
+────────────────────────────────────────────────────────────────────────────────
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ›                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build]  transcript  ctx 0/200k  in 0  out 0

@@ -129,6 +129,35 @@ type = "openai"
         ))
     }
 
+    /// A home whose only provider cannot be built: the section is declared and
+    /// carries no `base_url`, so nothing is dialable.
+    ///
+    /// Distinct from [`IsolatedHome::empty`]: that is a first run with nothing
+    /// configured, this is a configuration that is wrong. The two need
+    /// different sentences, and the wrong one is worse than none.
+    pub fn with_an_unusable_provider() -> Self {
+        Self::with_config(
+            r#"[agent]
+active = "build"
+active_provider = ""
+
+[providers.acme]
+model = "acme-model"
+api_key = "test-key"
+"#,
+        )
+    }
+
+    /// Like [`IsolatedHome::openai`], plus a second section that cannot be
+    /// built. One bad section must not take the working one with it.
+    pub fn openai_beside_a_broken_provider(base_url: &str) -> Self {
+        let mut config =
+            std::fs::read_to_string(Self::openai(base_url).path().join(".pluto/config.toml"))
+                .expect("read the generated openai config");
+        config.push_str("\n[providers.broken]\nmodel = \"nope\"\napi_key = \"test-key\"\n");
+        Self::with_config(&config)
+    }
+
     /// A home with a usable provider and catalog but **no** `default_model`.
     ///
     /// The state `/provider add` leaves behind, and the state an install

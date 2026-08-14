@@ -89,6 +89,124 @@ async fn a_first_run_offers_provider_setup_instead_of_an_unknown_provider_error(
     assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
 }
 
+/// A configuration that is wrong, rather than absent.
+///
+/// This used to be the worst of the failures: `runtime::build` returned the
+/// provider error out of `bootstrap::run`, so the process printed one line and
+/// exited before the terminal was ever set up — the `/provider` form that
+/// fixes the problem could not be reached from the failure that required it.
+/// The session must start, name the section and what it is missing, and offer
+/// the form.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unusable_provider_starts_the_session_and_names_the_reason() {
+    if !require_tmux("tmux unusable-provider startup regression") {
+        return;
+    }
+    let session = TmuxSession::start(
+        IsolatedHome::with_an_unusable_provider(),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace(),
+            width: 100,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto against an unusable provider");
+
+    let pane = session.capture_until(TIMEOUT, |pane| pane.contains("No usable model provider"));
+    assert!(
+        pane.contains("acme") && pane.contains("missing base_url"),
+        "the reason must name the section and what it lacks:\n{pane}"
+    );
+    assert!(
+        pane.contains("Add a provider"),
+        "the remedy must be on screen beside the explanation:\n{pane}"
+    );
+    assert!(
+        !pane.contains("unknown provider"),
+        "a broken section must not surface as an agent configuration error:\n{pane}"
+    );
+
+    // The session is live, not a corpse holding an error: it refuses prompts
+    // deliberately and says why.
+    session.send_escape().unwrap();
+    session.capture_until(TIMEOUT, |pane| !pane.contains("Add a provider"));
+    session.send_text("hello").unwrap();
+    session.send_enter().unwrap();
+    let pane = session.capture_until(TIMEOUT, |pane| pane.contains("Not sent"));
+    assert!(
+        pane.contains("│ › hello"),
+        "the prompt was discarded:\n{pane}"
+    );
+
+    session.send_ctrl_c().unwrap();
+    session.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
+    session.send_ctrl_c().unwrap();
+    assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
+}
+
+/// One bad section must not take the working ones with it.
+///
+/// `build_registry` used to return on the first failure, so a
+/// `[providers.broken]` discarded a perfectly good endpoint beside it and
+/// aborted the process. The session must run on what works, and still say
+/// which provider it left out — asserted by completing a real turn against
+/// the working endpoint while the warning is on screen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broken_section_warns_without_costing_the_working_provider() {
+    if !require_tmux("tmux partial-provider-failure regression") {
+        return;
+    }
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(text_reply_sse("answered anyway")),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let session = TmuxSession::start(
+        IsolatedHome::openai_beside_a_broken_provider(&format!("{}/v1", mock_server.uri())),
+        LaunchSpec {
+            binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+            args: Vec::new(),
+            workspace: workspace(),
+            width: 100,
+            height: 30,
+            linger_after_exit: false,
+        },
+    )
+    .expect("launch Pluto with one working and one broken provider");
+
+    let pane = session.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    assert!(
+        pane.contains("broken"),
+        "the unusable section must still be reported:\n{pane}"
+    );
+    assert!(
+        !pane.contains("Add a provider") && !pane.contains("Select a model"),
+        "a usable session must not be sent into onboarding:\n{pane}"
+    );
+
+    session.send_text("hello").unwrap();
+    session.send_enter().unwrap();
+    let pane = session.capture_until(TIMEOUT, |pane| pane.contains("answered anyway"));
+    assert!(
+        pane.contains("answered anyway"),
+        "the working provider must still serve a turn:\n{pane}"
+    );
+
+    session.send_ctrl_c().unwrap();
+    session.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
+    session.send_ctrl_c().unwrap();
+    assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
+}
+
 /// Onboarding has to *finish*, and finishing spans a process restart.
 ///
 /// A config with providers and no `default_model` opens the model picker. If
