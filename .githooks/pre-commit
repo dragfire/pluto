@@ -1,0 +1,11 @@
+#!/bin/sh
+# The fast gate, before every commit. See AGENTS.md and xtask/src/main.rs.
+#
+# Versioned and activated with `core.hooksPath` rather than living in
+# `.git/hooks`, which is not versioned: a hook nobody else has is not a gate.
+# `core.hooksPath` is repository config, so one `git config` covers every
+# worktree at once.
+#
+# Bypass with `git commit --no-verify` when you mean to, which should be rare
+# enough to feel deliberate.
+exec cargo xtask fast

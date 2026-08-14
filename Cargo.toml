@@ -5,6 +5,17 @@ members = [
 	"pluto-engine",
 	"pluto-acp",
 	"pluto-cli",
+	"pluto-tui",
+	"xtask"
+]
+
+# `cargo build`/`cargo test` with no `-p` skip the task runner: it is tooling
+# for this repo, not part of the product.
+default-members = [
+	"repomap",
+	"pluto-engine",
+	"pluto-acp",
+	"pluto-cli",
 	"pluto-tui"
 ]
 
