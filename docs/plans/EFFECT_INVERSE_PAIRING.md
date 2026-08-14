@@ -4,7 +4,8 @@
 
 Implemented. All three findings below are fixed in the tree; the "Rejected"
 section records what was considered and deliberately not done, so the same
-ground does not get re-surveyed.
+ground does not get re-surveyed. The one item left out of scope — the
+swappable provider registry — has since shipped separately; see that section.
 
 Companion to `ARCHITECTURE_CODE_QUALITY_REVIEW.md`, which tracks the same class
 of finding from an earlier snapshot and is itself only partially implemented.
@@ -142,15 +143,25 @@ and writing a file. The report was able to lie.
   user asks rather than at first use, and the check in `validate_configuration`
   is a preflight. This was already right.
 
-## Deliberately out of scope
+## Deliberately out of scope — since shipped
 
-`LlmProviderRegistry` is moved by value into `AgentRunner` and is immutable
-thereafter, so `/provider add` prints **"restart pluto to use it"** in two
-places (`runtime/effects.rs`, `runtime/providers.rs`). This is §1.2.3's
-coarse-grained workaround exactly, and it is the highest user-visible value of
-anything the review turned up — but making the registry swappable changes
-`AgentRunner` ownership and is a feature, not cleanup. Left for a separate
-piece of work.
+This section identified the swappable registry as *"the highest user-visible
+value of anything the review turned up"* and left it for separate work. That
+work has since landed (`feat/provider_onboarding`), so the description below no
+longer matches the tree and is kept only for the reasoning that led to it.
+
+`LlmProviderRegistry` was moved by value into `AgentRunner` and immutable
+thereafter, so `/provider add` printed **"restart pluto to use it"** in two
+places (`runtime/effects.rs`, `runtime/providers.rs`). This was §1.2.3's
+coarse-grained workaround exactly — but making the registry swappable changes
+`AgentRunner` ownership and is a feature, not cleanup.
+
+What replaced it: `llm_providers` and `resolver` sit behind `RwLock` with a
+single write path, `AgentRunner::reload_providers`, which swaps both together
+because a resolver and the registry it resolves into are only meaningful as a
+set. `runtime::reload_providers` rebuilds the provider half from a re-read
+config. The TUI message is gone; `pluto providers add` keeps its own wording,
+since that path really does end in a separate process.
 
 ## Prior art in the tree
 
