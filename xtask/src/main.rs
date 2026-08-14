@@ -1,0 +1,323 @@
+//! The repo's gate, as a program.
+//!
+//! AGENTS.md documents what has to be green before a change lands. Until this
+//! existed, that list was enforced by whoever remembered it: there is no CI on
+//! push (`.github/workflows/release.yml` fires on `v*` tags only), so every
+//! run of the gate was a voluntary act. Four defects shipped in one session
+//! that the documented gate would have caught.
+//!
+//! Stated once here, so the git hook, an agent hook, and a person at a
+//! terminal all run the same thing and cannot drift from each other or from
+//! the document.
+
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+/// One command in a stage, with the reason it is in the gate.
+struct Step {
+    /// Shown while running and in the summary.
+    label: &'static str,
+    program: &'static str,
+    args: &'static [&'static str],
+    /// Environment applied to this step only.
+    env: &'static [(&'static str, &'static str)],
+}
+
+const fn cargo(label: &'static str, args: &'static [&'static str]) -> Step {
+    Step {
+        label,
+        program: "cargo",
+        args,
+        env: &[],
+    }
+}
+
+/// Formatting and lint, then the tests that run in seconds.
+///
+/// The tier a pre-commit hook and an agent hook run. It is deliberately short:
+/// a gate that takes a minute gets bypassed, and a bypassed gate is worse than
+/// no gate because it is still believed.
+const FAST: &[Step] = &[
+    cargo("fmt", &["fmt", "--check"]),
+    cargo(
+        "clippy",
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    ),
+    cargo("engine tests", &["test", "-p", "pluto-engine"]),
+    cargo("cli unit tests", &["test", "-p", "pluto-cli", "--lib"]),
+    cargo(
+        "tui tests",
+        &["test", "-p", "pluto-tui", "--all-features", "--all-targets"],
+    ),
+];
+
+/// Everything `FAST` runs, plus the suites that need a terminal or a build of
+/// every target. The tier to run before a change lands.
+const FULL: &[Step] = &[
+    cargo("cli all tests", &["test", "-p", "pluto-cli"]),
+    cargo(
+        "cli targets",
+        &["check", "-p", "pluto-cli", "--all-targets"],
+    ),
+    cargo(
+        "tui targets",
+        &["check", "-p", "pluto-tui", "--all-targets"],
+    ),
+];
+
+/// The sweeps that are too slow to run per change.
+///
+/// Run when a branch merges into `master` (see [`merge`]), which is the point
+/// where being wrong stops being cheap. The sweep itself runs at proptest's
+/// default case count in every `cargo test -p pluto-cli`, so this is an
+/// intensity escalation, not the only time it runs.
+const DEEP: &[Step] = &[Step {
+    label: "repaint sweep (1024 cases)",
+    program: "cargo",
+    args: &["test", "-p", "pluto-cli", "repaint_invariants"],
+    env: &[("PROPTEST_CASES", "1024")],
+}];
+
+fn main() -> ExitCode {
+    let stage = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "fast".to_string());
+    let steps: Vec<&Step> = match stage.as_str() {
+        "fast" => FAST.iter().collect(),
+        "full" => FAST.iter().chain(FULL).collect(),
+        "deep" => FAST.iter().chain(FULL).chain(DEEP).collect(),
+        "merge" => {
+            let Some(branch) = std::env::args().nth(2) else {
+                eprintln!("usage: cargo xtask merge <branch>");
+                return ExitCode::FAILURE;
+            };
+            return merge(&branch);
+        }
+        "help" | "--help" | "-h" => return usage(),
+        other => {
+            eprintln!("unknown stage {other:?}");
+            return usage();
+        }
+    };
+
+    let started = Instant::now();
+    for step in steps {
+        if let Err(failure) = run(step) {
+            eprintln!("\n✗ {} failed after {:.1}s", step.label, elapsed(started));
+            eprintln!("  {failure}");
+            eprintln!("  reproduce: {}", command_line(step));
+            return ExitCode::FAILURE;
+        }
+    }
+    // The boundary check is last because it is the cheapest and the least
+    // likely to fail; a compile error should not be reported as a layering
+    // violation.
+    if let Err(failure) = check_framework_boundary() {
+        eprintln!("\n✗ framework boundary");
+        eprintln!("  {failure}");
+        return ExitCode::FAILURE;
+    }
+
+    println!("\n✓ {stage} gate green in {:.1}s", elapsed(started));
+    ExitCode::SUCCESS
+}
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "\
+cargo xtask <stage>
+
+  fast   fmt, clippy, and the test suites that run in seconds  (pre-commit)
+  full   fast, plus the terminal suites and every target       (before landing)
+  deep   full, plus the 1024-case repaint sweep                (forced)
+
+cargo xtask merge <branch>
+
+  Merges <branch> into master behind the deep gate: stages the merge without
+  committing, runs `deep` against the merged tree, and commits only if it is
+  green. A red gate aborts the merge and leaves master where it was.
+
+Each stage runs the one before it. See AGENTS.md for why each step is here."
+    );
+    ExitCode::FAILURE
+}
+
+/// Merge `branch` into `master` behind the deep gate.
+///
+/// The gate runs against the *merged* tree, not against the branch: two
+/// changes that are each green can still be broken together, and that is
+/// exactly what a merge produces. So the merge is staged with `--no-commit`,
+/// the gate runs, and the merge is committed or aborted on the result.
+///
+/// `--no-ff` because a fast-forward creates no merge commit, and git runs no
+/// merge hook for one — a fast-forward would be a merge that silently skipped
+/// its own gate. The explicit merge commit is also what makes the gate's
+/// verdict recoverable: one `git revert -m 1` undoes the whole branch.
+fn merge(branch: &str) -> ExitCode {
+    match current_branch() {
+        Ok(name) if name == "master" => {}
+        Ok(name) => {
+            eprintln!("on {name}, not master — `cargo xtask merge` merges into master");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    }
+    // Refused rather than stashed: uncommitted work belongs to whoever left it
+    // there, and a gate is not entitled to move it.
+    match git(&["status", "--porcelain"]) {
+        Ok(output) if !output.trim().is_empty() => {
+            eprintln!("master has uncommitted changes; commit or stash them first:");
+            eprintln!("{}", output.trim_end());
+            return ExitCode::FAILURE;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    println!("staging merge of {branch} into master");
+    if let Err(error) = git(&["merge", "--no-ff", "--no-commit", branch]) {
+        eprintln!("{error}");
+        // A conflicted merge leaves the tree mid-merge; undo it so the failure
+        // does not also cost the caller their working state.
+        let _ = git(&["merge", "--abort"]);
+        return ExitCode::FAILURE;
+    }
+
+    let started = Instant::now();
+    let steps = FAST.iter().chain(FULL).chain(DEEP);
+    for step in steps {
+        if let Err(failure) = run(step) {
+            eprintln!("\n✗ {} failed after {:.1}s", step.label, elapsed(started));
+            eprintln!("  {failure}");
+            eprintln!("  reproduce: {}", command_line(step));
+            eprintln!("  aborting the merge; master is unchanged");
+            let _ = git(&["merge", "--abort"]);
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(failure) = check_framework_boundary() {
+        eprintln!("\n✗ framework boundary\n  {failure}");
+        eprintln!("  aborting the merge; master is unchanged");
+        let _ = git(&["merge", "--abort"]);
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(error) = git(&["commit", "--no-edit"]) {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "\n✓ merged {branch} into master behind the deep gate ({:.1}s)",
+        elapsed(started)
+    );
+    ExitCode::SUCCESS
+}
+
+fn current_branch() -> Result<String, String> {
+    git(&["rev-parse", "--abbrev-ref", "HEAD"]).map(|name| name.trim().to_string())
+}
+
+fn git(args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(args)
+        .output()
+        .map_err(|error| format!("could not run git: {error}"))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    Err(format!(
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim_end()
+    ))
+}
+
+fn run(step: &Step) -> Result<(), String> {
+    println!("── {} ─────────────────────────────", step.label);
+    let mut command = Command::new(step.program);
+    command.args(step.args);
+    for (key, value) in step.env {
+        command.env(key, value);
+    }
+    // Inherited stdio: the point of a gate is the failure output, and
+    // capturing it only to print it again loses the colours and the ordering.
+    match command.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("exited with {status}")),
+        Err(error) => Err(format!("could not run {}: {error}", step.program)),
+    }
+}
+
+/// Pluto application types must not reach the `pluto-tui` framework.
+///
+/// AGENTS.md carries this as an `rg` invocation to run by hand. It is here
+/// because it catches application coupling that compiles and passes every
+/// rendering test, so nothing else in the gate will report it.
+fn check_framework_boundary() -> Result<(), String> {
+    const FORBIDDEN: [&str; 3] = ["Screen", "CommandRegistry", "cement_live_separator"];
+
+    let mut offenders = Vec::new();
+    for entry in walk("pluto-tui/src")? {
+        let contents = std::fs::read_to_string(&entry)
+            .map_err(|error| format!("reading {}: {error}", entry.display()))?;
+        for (number, line) in contents.lines().enumerate() {
+            if let Some(name) = FORBIDDEN.iter().find(|name| line.contains(**name)) {
+                offenders.push(format!("{}:{}: {name}", entry.display(), number + 1));
+            }
+        }
+    }
+    if offenders.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Pluto application types reached the framework:\n    {}\n  \
+         The framework may not know what a Screen is; move the coupling into pluto-cli.",
+        offenders.join("\n    ")
+    ))
+}
+
+fn walk(root: &str) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut files = Vec::new();
+    let mut pending = vec![std::path::PathBuf::from(root)];
+    while let Some(directory) = pending.pop() {
+        let entries = std::fs::read_dir(&directory)
+            .map_err(|error| format!("reading {}: {error}", directory.display()))?;
+        for entry in entries {
+            let path = entry.map_err(|error| error.to_string())?.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn command_line(step: &Step) -> String {
+    let prefix = step
+        .env
+        .iter()
+        .map(|(key, value)| format!("{key}={value} "))
+        .collect::<String>();
+    format!("{prefix}{} {}", step.program, step.args.join(" "))
+}
+
+fn elapsed(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64()
+}
+
+// deliberate fmt break

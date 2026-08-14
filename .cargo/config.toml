@@ -1,0 +1,6 @@
+[alias]
+# `cargo xtask <stage>` — the repo's gate, in one place.
+#
+# An alias cannot express the gate on its own: it expands to a single cargo
+# subcommand, so it can chain nothing. That is what `xtask` is for.
+xtask = "run --quiet --package xtask --"

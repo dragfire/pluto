@@ -1,0 +1,10 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# No dependencies on purpose. The gate must run when the workspace does not
+# compile, which is exactly when a task runner that needs building first is
+# least useful.
+[dependencies]
