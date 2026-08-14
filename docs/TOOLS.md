@@ -88,6 +88,71 @@ the protocol deliberately does not make the engine depend on one backend.
 Without `[tools.sandbox_runner]`, sandboxed bash calls fail closed and explain
 that no runner is configured.
 
+## `web_search`
+
+Searches an explicitly configured external provider and returns source URLs,
+titles, and snippets. It does not return a provider-generated answer; the
+model is responsible for synthesizing the result and should use the URLs when
+grounding claims.
+
+The tool is disabled unless the section exists and `enabled = true`:
+
+```toml
+[tools.web_search]
+enabled = true
+provider = "tavily"
+# Optional overrides:
+# fallback_providers = ["tavily", "brave", "duckduckgo"]
+# api_key_env = "TAVILY_API_KEY"
+# base_url = "https://api.tavily.com"
+# timeout_secs = 30
+# default_max_results = 5
+```
+
+Built-in providers are:
+
+- `tavily` — ranked web search; reads `TAVILY_API_KEY` by default, or the
+  configured `api_key_env`, then falls back to the `tavily` entry in
+  `~/.pluto/credentials.toml`.
+- `brave` — ranked web and news search; reads `BRAVE_SEARCH_API_KEY` by
+  default, or the configured `api_key_env`, then falls back to the `brave`
+  credentials entry.
+- `duckduckgo` — keyless Instant Answers. It returns abstracts, definitions,
+  and related topics rather than ordinary ranked web results, and therefore
+  does not support topic, time-range, or domain filters.
+
+For example, Brave can be selected with:
+
+```toml
+[tools.web_search]
+enabled = true
+provider = "brave"
+# api_key_env = "BRAVE_SEARCH_API_KEY"
+```
+
+DuckDuckGo requires no account or credential:
+
+```toml
+[tools.web_search]
+enabled = true
+provider = "duckduckgo"
+```
+
+Search queries are sent to the configured provider, so enabling this tool is
+an explicit external-data-sharing choice. Provider credentials are removed
+from `bash` tool environments.
+
+When `fallback_providers` is omitted, Pluto uses the built-in order
+`["tavily", "brave", "duckduckgo"]`, moves the selected `provider` to the
+front, and removes duplicates. Failover happens for rate limits, timeouts,
+transport failures, and server errors (HTTP 5xx). Set it to `[]` to disable
+fallback. Providers without a configured credential are skipped with a
+warning.
+
+Tool arguments are `query`, optional `max_results` (1–20), `topic`
+(`general`, `news`, or `finance`), `time_range`, `include_domains`, and
+`exclude_domains`. Results are bounded by the normal tool output limit.
+
 ### ACP permissions
 
 `pluto acp` maps each engine approval request to one ACP

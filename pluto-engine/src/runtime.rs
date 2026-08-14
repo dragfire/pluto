@@ -30,6 +30,8 @@ pub enum RuntimeError {
     Catalog(#[from] AgentCatalogError),
     #[error("unable to resolve agent: {0}")]
     Agent(#[from] AgentError),
+    #[error("unable to build tools: {0}")]
+    Tool(#[from] tools::ToolConfigError),
 }
 
 pub type Result<T> = std::result::Result<T, RuntimeError>;
@@ -134,6 +136,7 @@ pub struct HeadlessOptions {
     max_file_bytes: usize,
     approval: ApprovalPolicy,
     sandbox_runner: Option<ExternalRunnerConfig>,
+    web_search: Option<(crate::config::WebSearchConfig, Credentials)>,
 }
 
 impl HeadlessOptions {
@@ -160,6 +163,7 @@ impl HeadlessOptions {
             max_file_bytes: 1024 * 1024,
             approval: ApprovalPolicy::Ask,
             sandbox_runner: None,
+            web_search: None,
         }
     }
 
@@ -193,6 +197,16 @@ impl HeadlessOptions {
         self
     }
 
+    /// Enable the configured web-search tool for headless runs.
+    pub fn with_web_search(
+        mut self,
+        config: crate::config::WebSearchConfig,
+        credentials: Credentials,
+    ) -> Self {
+        self.web_search = Some((config, credentials));
+        self
+    }
+
     pub fn with_sandbox_runner(
         mut self,
         executable: impl Into<PathBuf>,
@@ -216,10 +230,30 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
             "openai-compatible",
         )),
     );
+    let web_search_envs = options
+        .web_search
+        .as_ref()
+        .filter(|(config, _)| config.enabled)
+        .map(|(config, _)| tools::web_search::credential_environments(config))
+        .unwrap_or_default();
+    let mut excluded_environment = vec![options.api_key_env.clone()];
+    for environment in web_search_envs {
+        if !excluded_environment.contains(&environment) {
+            excluded_environment.push(environment);
+        }
+    }
+    let tools = match options.web_search.as_ref() {
+        Some((config, credentials)) => tools::build_registry_with_web_search(
+            Some(config),
+            credentials,
+            reqwest::Client::new(),
+        )?,
+        None => tools::build_registry(),
+    };
     let mut policy = ExecutionPolicy::new(
         options.command_timeout,
         options.max_output_bytes,
-        vec![options.api_key_env],
+        excluded_environment,
     )
     .map_err(RuntimeError::Policy)?
     .with_max_file_bytes(options.max_file_bytes)
@@ -241,7 +275,7 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
     let runner = Arc::new(AgentRunner::new(
         options.history,
         providers,
-        tools::build_registry(),
+        tools,
         ExecutionContext::with_policy(options.workspace, policy),
         event_tx,
         input_tx,
@@ -283,10 +317,21 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
             .and_then(|model| model.max_context_size),
     );
 
+    let mut excluded_environment = providers::credential_environment(&config.providers, &models);
+    if !offline
+        && let Some(web_search) = &config.tools.web_search
+        && web_search.enabled
+    {
+        for environment in tools::web_search::credential_environments(web_search) {
+            if !excluded_environment.contains(&environment) {
+                excluded_environment.push(environment);
+            }
+        }
+    }
     let mut policy = ExecutionPolicy::new(
         Duration::from_secs(config.tools.command_timeout_secs),
         config.tools.max_output_bytes,
-        providers::credential_environment(&config.providers, &models),
+        excluded_environment,
     )
     .map_err(RuntimeError::Policy)?
     .with_max_file_bytes(config.tools.max_file_bytes)
@@ -310,11 +355,20 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     let resolver = spec_resolver(Arc::clone(&catalog), models.clone(), context_tokens);
     let (event_tx, event_rx) = mpsc::channel(1_024);
     let (input_tx, input_rx) = mpsc::channel(256);
+    let tools = tools::build_registry_with_web_search(
+        if offline {
+            None
+        } else {
+            config.tools.web_search.as_ref()
+        },
+        &credentials,
+        reqwest::Client::new(),
+    )?;
     let runner = Arc::new(
         AgentRunner::new(
             history,
             providers,
-            tools::build_registry(),
+            tools,
             ExecutionContext::with_policy(workspace, policy),
             event_tx,
             input_tx,

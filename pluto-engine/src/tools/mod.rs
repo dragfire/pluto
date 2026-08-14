@@ -3,6 +3,7 @@ pub mod context;
 pub mod diff;
 pub mod fs;
 pub mod search;
+pub mod web_search;
 
 use std::{fmt, sync::Arc};
 
@@ -14,6 +15,12 @@ use thiserror::Error;
 
 use crate::providers::ToolCall;
 use crate::registry::{Named, Registry};
+
+#[derive(Debug, Error)]
+pub enum ToolConfigError {
+    #[error("invalid web search configuration: {0}")]
+    WebSearch(#[from] web_search::WebSearchError),
+}
 
 pub use context::{ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
 
@@ -291,6 +298,33 @@ impl ToolRegistry {
 /// registration independent of configuration ensures built-in agent behavior
 /// cannot be weakened by a local config file.
 pub fn build_registry() -> ToolRegistry {
+    build_base_registry()
+}
+
+/// Build the tool registry with optional configured network-backed tools.
+///
+/// The plain [`build_registry`] path remains deterministic and offline for
+/// library callers and tests. Runtime construction opts into this path only
+/// when `[tools.web_search] enabled = true` is present.
+pub fn build_registry_with_web_search(
+    config: Option<&crate::config::WebSearchConfig>,
+    credentials: &crate::credentials::Credentials,
+    client: reqwest::Client,
+) -> std::result::Result<ToolRegistry, ToolConfigError> {
+    let mut reg = build_base_registry();
+    if let Some(config) = config
+        && let Some((backend, default_max_results)) =
+            web_search::configured_backend(config, credentials, client)?
+    {
+        reg.add(Arc::new(web_search::WebSearchTool::new(
+            backend,
+            default_max_results,
+        )?));
+    }
+    Ok(reg)
+}
+
+fn build_base_registry() -> ToolRegistry {
     let mut reg: ToolRegistry = Registry::new();
     let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(fs::ReadFileTool),
@@ -340,6 +374,155 @@ mod tests {
         names.sort_unstable();
 
         assert_eq!(names, vec!["list_directory", "read_file", "search_files"]);
+    }
+
+    #[test]
+    fn configured_web_search_is_opt_in_and_appears_in_filtered_schemas() {
+        let config = crate::config::WebSearchConfig {
+            enabled: true,
+            provider: "tavily".to_string(),
+            fallback_providers: Vec::new(),
+            api_key_env: Some("PLUTO_TEST_TAVILY_KEY".to_string()),
+            base_url: Some("https://example.test".to_string()),
+            timeout_secs: 30,
+            default_max_results: 5,
+        };
+        let mut credentials = crate::credentials::Credentials::default();
+        credentials.set("tavily", "test-key");
+        let registry =
+            build_registry_with_web_search(Some(&config), &credentials, reqwest::Client::new())
+                .unwrap();
+        let names: Vec<_> = registry
+            .schemas_matching(|name| name == "web_search")
+            .into_iter()
+            .map(|schema| schema["function"]["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, vec!["web_search"]);
+
+        let disabled = crate::config::WebSearchConfig {
+            enabled: false,
+            ..config
+        };
+        let registry =
+            build_registry_with_web_search(Some(&disabled), &credentials, reqwest::Client::new())
+                .unwrap();
+        assert!(
+            !registry
+                .schemas()
+                .iter()
+                .any(|schema| schema["function"]["name"] == "web_search")
+        );
+    }
+
+    #[test]
+    fn configured_web_search_rejects_unknown_provider() {
+        let config = crate::config::WebSearchConfig {
+            enabled: true,
+            provider: "unknown".to_string(),
+            fallback_providers: Vec::new(),
+            api_key_env: Some("PLUTO_TEST_TAVILY_KEY".to_string()),
+            base_url: Some("https://example.test".to_string()),
+            timeout_secs: 30,
+            default_max_results: 5,
+        };
+        let mut credentials = crate::credentials::Credentials::default();
+        credentials.set("unknown", "test-key");
+        let error =
+            build_registry_with_web_search(Some(&config), &credentials, reqwest::Client::new())
+                .err()
+                .unwrap();
+        assert!(error.to_string().contains("unknown"));
+    }
+
+    #[test]
+    fn configured_web_search_supports_keyless_duckduckgo() {
+        let config = crate::config::WebSearchConfig {
+            enabled: true,
+            provider: "duckduckgo".to_string(),
+            fallback_providers: Vec::new(),
+            api_key_env: None,
+            base_url: Some("https://example.test".to_string()),
+            timeout_secs: 30,
+            default_max_results: 5,
+        };
+        let registry = build_registry_with_web_search(
+            Some(&config),
+            &crate::credentials::Credentials::default(),
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        assert!(
+            registry
+                .schemas()
+                .iter()
+                .any(|schema| schema["function"]["name"] == "web_search")
+        );
+    }
+
+    #[test]
+    fn configured_web_search_skips_a_missing_primary_credential() {
+        let config = crate::config::WebSearchConfig {
+            enabled: true,
+            provider: "tavily".to_string(),
+            fallback_providers: vec!["duckduckgo".to_string()],
+            api_key_env: Some("PLUTO_TEST_MISSING_SEARCH_KEY".to_string()),
+            base_url: Some("https://example.test".to_string()),
+            timeout_secs: 30,
+            default_max_results: 5,
+        };
+
+        let registry = build_registry_with_web_search(
+            Some(&config),
+            &crate::credentials::Credentials::default(),
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        assert!(
+            registry
+                .schemas()
+                .iter()
+                .any(|schema| schema["function"]["name"] == "web_search")
+        );
+    }
+
+    #[test]
+    fn web_search_credential_environment_follows_provider_defaults() {
+        let brave = crate::config::WebSearchConfig {
+            enabled: true,
+            provider: "brave".to_string(),
+            fallback_providers: Vec::new(),
+            api_key_env: None,
+            base_url: None,
+            timeout_secs: 30,
+            default_max_results: 5,
+        };
+        assert_eq!(
+            web_search::credential_environment(&brave).as_deref(),
+            Some("BRAVE_SEARCH_API_KEY")
+        );
+
+        let duckduckgo = crate::config::WebSearchConfig {
+            provider: "duckduckgo".to_string(),
+            ..brave.clone()
+        };
+        assert_eq!(web_search::credential_environment(&duckduckgo), None);
+
+        let custom = crate::config::WebSearchConfig {
+            provider: "brave".to_string(),
+            api_key_env: Some("MY_BRAVE_KEY".to_string()),
+            fallback_providers: vec!["tavily".to_string()],
+            ..brave
+        };
+        assert_eq!(
+            web_search::credential_environment(&custom).as_deref(),
+            Some("MY_BRAVE_KEY")
+        );
+        assert_eq!(
+            web_search::credential_environments(&custom),
+            vec!["MY_BRAVE_KEY", "TAVILY_API_KEY"]
+        );
     }
 
     #[test]
