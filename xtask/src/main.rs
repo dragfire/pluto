@@ -72,8 +72,12 @@ const FULL: &[Step] = &[
     ),
 ];
 
-/// The sweeps that are too slow to run per change. Before merging anything
-/// touching layout, the driver, or scrollback planning.
+/// The sweeps that are too slow to run per change.
+///
+/// Run when a branch merges into `master` (see [`merge`]), which is the point
+/// where being wrong stops being cheap. The sweep itself runs at proptest's
+/// default case count in every `cargo test -p pluto-cli`, so this is an
+/// intensity escalation, not the only time it runs.
 const DEEP: &[Step] = &[Step {
     label: "repaint sweep (1024 cases)",
     program: "cargo",
@@ -89,6 +93,13 @@ fn main() -> ExitCode {
         "fast" => FAST.iter().collect(),
         "full" => FAST.iter().chain(FULL).collect(),
         "deep" => FAST.iter().chain(FULL).chain(DEEP).collect(),
+        "merge" => {
+            let Some(branch) = std::env::args().nth(2) else {
+                eprintln!("usage: cargo xtask merge <branch>");
+                return ExitCode::FAILURE;
+            };
+            return merge(&branch);
+        }
         "help" | "--help" | "-h" => return usage(),
         other => {
             eprintln!("unknown stage {other:?}");
@@ -125,11 +136,113 @@ cargo xtask <stage>
 
   fast   fmt, clippy, and the test suites that run in seconds  (pre-commit)
   full   fast, plus the terminal suites and every target       (before landing)
-  deep   full, plus the 1024-case repaint sweep                (layout changes)
+  deep   full, plus the 1024-case repaint sweep                (forced)
+
+cargo xtask merge <branch>
+
+  Merges <branch> into master behind the deep gate: stages the merge without
+  committing, runs `deep` against the merged tree, and commits only if it is
+  green. A red gate aborts the merge and leaves master where it was.
 
 Each stage runs the one before it. See AGENTS.md for why each step is here."
     );
     ExitCode::FAILURE
+}
+
+/// Merge `branch` into `master` behind the deep gate.
+///
+/// The gate runs against the *merged* tree, not against the branch: two
+/// changes that are each green can still be broken together, and that is
+/// exactly what a merge produces. So the merge is staged with `--no-commit`,
+/// the gate runs, and the merge is committed or aborted on the result.
+///
+/// `--no-ff` because a fast-forward creates no merge commit, and git runs no
+/// merge hook for one — a fast-forward would be a merge that silently skipped
+/// its own gate. The explicit merge commit is also what makes the gate's
+/// verdict recoverable: one `git revert -m 1` undoes the whole branch.
+fn merge(branch: &str) -> ExitCode {
+    match current_branch() {
+        Ok(name) if name == "master" => {}
+        Ok(name) => {
+            eprintln!("on {name}, not master — `cargo xtask merge` merges into master");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    }
+    // Refused rather than stashed: uncommitted work belongs to whoever left it
+    // there, and a gate is not entitled to move it.
+    match git(&["status", "--porcelain"]) {
+        Ok(output) if !output.trim().is_empty() => {
+            eprintln!("master has uncommitted changes; commit or stash them first:");
+            eprintln!("{}", output.trim_end());
+            return ExitCode::FAILURE;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    println!("staging merge of {branch} into master");
+    if let Err(error) = git(&["merge", "--no-ff", "--no-commit", branch]) {
+        eprintln!("{error}");
+        // A conflicted merge leaves the tree mid-merge; undo it so the failure
+        // does not also cost the caller their working state.
+        let _ = git(&["merge", "--abort"]);
+        return ExitCode::FAILURE;
+    }
+
+    let started = Instant::now();
+    let steps = FAST.iter().chain(FULL).chain(DEEP);
+    for step in steps {
+        if let Err(failure) = run(step) {
+            eprintln!("\n✗ {} failed after {:.1}s", step.label, elapsed(started));
+            eprintln!("  {failure}");
+            eprintln!("  reproduce: {}", command_line(step));
+            eprintln!("  aborting the merge; master is unchanged");
+            let _ = git(&["merge", "--abort"]);
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(failure) = check_framework_boundary() {
+        eprintln!("\n✗ framework boundary\n  {failure}");
+        eprintln!("  aborting the merge; master is unchanged");
+        let _ = git(&["merge", "--abort"]);
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(error) = git(&["commit", "--no-edit"]) {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "\n✓ merged {branch} into master behind the deep gate ({:.1}s)",
+        elapsed(started)
+    );
+    ExitCode::SUCCESS
+}
+
+fn current_branch() -> Result<String, String> {
+    git(&["rev-parse", "--abbrev-ref", "HEAD"]).map(|name| name.trim().to_string())
+}
+
+fn git(args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .args(args)
+        .output()
+        .map_err(|error| format!("could not run git: {error}"))?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    Err(format!(
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim_end()
+    ))
 }
 
 fn run(step: &Step) -> Result<(), String> {
