@@ -50,7 +50,7 @@ pub use runner::{AgentRunner, AgentSelection, SpecResolver};
 pub use spec::{Agent, AgentSpec, RESERVED_AGENTS, ToolFilter};
 
 pub use crate::context::{
-    BYTES_PER_TOKEN, DEFAULT_MAX_HISTORY_BYTES, MAX_DERIVED_HISTORY_BYTES, history_budget_bytes,
+    BYTES_PER_TOKEN, DEFAULT_MAX_HISTORY_BYTES, ResolvedHistoryBudget, history_budget_bytes,
     history_budget_tokens,
 };
 

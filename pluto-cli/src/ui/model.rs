@@ -3329,7 +3329,7 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 10);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 11);
         assert!(screen.palette_enter_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/provider ");
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 1);

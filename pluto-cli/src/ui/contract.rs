@@ -94,6 +94,7 @@ pub enum UiEffect {
     },
     /// Enable automatic host-tool approval for the rest of this run.
     SetAutoApprove(bool),
+    SetCompaction(pluto_engine::config::CompactionMode),
     /// `/clear`: the reducer has already dropped the visible transcript from
     /// the model, keeping only the durable session header (the session's id,
     /// model, and tip stay anchored). The executor re-renders the whole screen

@@ -416,10 +416,14 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
         AgentEvent::ModelSwitchAccepted {
             id,
             reasoning_effort,
-        } => model
-            .accept_model_switch(id, reasoning_effort)
-            .into_iter()
-            .collect(),
+            context_tokens,
+        } => {
+            model.set_context_limit(context_tokens);
+            model
+                .accept_model_switch(id, reasoning_effort)
+                .into_iter()
+                .collect()
+        }
         AgentEvent::ModelSwitchRejected { id, reason } => {
             model.reject_model_switch(&id, reason);
             Vec::new()
@@ -964,6 +968,7 @@ mod tests {
                     AgentEvent::ModelSwitchAccepted {
                         id: "dragfire/gpt-5.4".to_string(),
                         reasoning_effort: Some(ReasoningEffort::Xhigh),
+                        context_tokens: 1_048_576,
                     }
                 )))
                 .is_empty()
@@ -1173,6 +1178,7 @@ mod tests {
             AgentEvent::ModelSwitchAccepted {
                 id: "provider/stale".into(),
                 reasoning_effort: Some(ReasoningEffort::High),
+                context_tokens: 200_000,
             },
         )));
         state.reduce(UiEvent::App(PlutoEvent::Agent(
@@ -1205,6 +1211,7 @@ mod tests {
             AgentEvent::ModelSwitchAccepted {
                 id: "provider/accepted".to_string(),
                 reasoning_effort: None,
+                context_tokens: 200_000,
             },
         )));
 
@@ -1235,6 +1242,7 @@ mod tests {
             AgentEvent::ModelSwitchAccepted {
                 id: "provider/accepted".to_string(),
                 reasoning_effort: None,
+                context_tokens: 200_000,
             },
         )));
 

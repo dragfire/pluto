@@ -339,6 +339,7 @@ pub enum AgentEvent {
     ModelSwitchAccepted {
         id: String,
         reasoning_effort: Option<ReasoningEffort>,
+        context_tokens: u32,
     },
     /// The engine rejected a requested live model switch. The UI leaves its
     /// current model unchanged and surfaces the reason as a notice.

@@ -8,7 +8,7 @@ use pluto_engine::agent::{AgentEvent, AgentRunner};
 use pluto_engine::config::ModelDescriptor;
 use pluto_engine::history::{History, HistoryEntry, SessionSummary};
 
-use super::effects::{ExecuteContext, ExecutionOutcome};
+use super::effects::{EffectDeps, ExecutionOutcome, HostState};
 use super::renderer::ActiveRenderer;
 use super::session::RuntimeSession;
 use crate::config::CliConfig;
@@ -61,6 +61,10 @@ pub(super) struct RunAppArgs<'a> {
     pub(super) cli_state: crate::state::CliState,
     /// Workspace root, the key `CliState` records the last agent against.
     pub(super) workspace: std::path::PathBuf,
+    /// The background model-catalog refresh, when the cache was stale enough
+    /// at launch to start one. Handed over so the session owns it rather than
+    /// leaving it detached; `None` when no refresh was needed.
+    pub(super) catalog_refresh: Option<tokio::task::JoinHandle<()>>,
 }
 
 enum UiMessage {
@@ -101,8 +105,8 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         workspace,
         reasoning_effort,
         auto_approve,
+        catalog_refresh,
     } = args;
-    let mut cli_state = cli_state;
     let runner = Arc::clone(runtime_session.runner());
     let event_rx = runtime_session.take_event_rx()?;
     let input_rx = runtime_session.take_input_rx()?;
@@ -130,8 +134,6 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     if !resumed.is_empty() {
         state.restore_transcript(&resumed, super::bootstrap::RESUMED_BLOCKS_SHOWN);
     }
-    let mut active_theme = initial_selection;
-
     crossterm::terminal::enable_raw_mode()?;
     let (initial_width, initial_height) = crossterm::terminal::size().unwrap_or((80, 24));
     // Cursor position queries consume a terminal response. Perform this before
@@ -143,14 +145,21 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         height: initial_height,
     });
     let (width, height) = state.size();
-    let mut renderer = ActiveRenderer::new(
-        initial_theme,
-        width,
-        height,
-        Position::new(initial_cursor_col, initial_cursor_row),
-        cli_config.ui.resize_reflow_row_limit(),
+    let mut host = HostState::new(
+        ActiveRenderer::new(
+            initial_theme,
+            width,
+            height,
+            Position::new(initial_cursor_col, initial_cursor_row),
+            cli_config.ui.resize_reflow_row_limit(),
+        ),
+        initial_selection,
+        cli_state,
     );
-    if let Err(error) = renderer.render(&mut state, width, height, RenderIntent::Update) {
+    if let Err(error) = host
+        .renderer
+        .render(&mut state, width, height, RenderIntent::Update)
+    {
         let _ = crossterm::terminal::disable_raw_mode();
         return Err(error);
     }
@@ -158,7 +167,14 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     let mocked = mock_mode.is_some();
     let (ui_tx, mut ui_rx) = mpsc::channel::<UiMessage>(128);
     let (control_tx, control_rx) = mpsc::channel::<control::UiCommand>(16);
-    let effect_control_tx = control_tx.clone();
+    let deps = EffectDeps::new(
+        Arc::clone(&runner),
+        session_id,
+        catalog,
+        workspace,
+        control_tx.clone(),
+        runtime_session.task_registrar(),
+    );
     let cancel_signal = runtime_session.cancel_signal();
     let loop_task = spawn_agent_loop(
         mock_mode,
@@ -173,6 +189,9 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     runtime_session.own_task("event_bridge", bridge_task);
     let tick_task = spawn_tick_source(ui_tx.clone(), cancel_signal);
     runtime_session.own_task("tick_source", tick_task);
+    if let Some(refresh_task) = catalog_refresh {
+        runtime_session.own_task("catalog_refresh", refresh_task);
+    }
     drop(ui_tx);
 
     let result = async {
@@ -184,42 +203,23 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         let mut followup_recheck_at = None;
 
         loop {
-            let resize_deadline = renderer
+            let resize_deadline = host
+                .renderer
                 .resize_deadline()
                 .map(tokio::time::Instant::from_std);
             let was_busy = state.screen().is_busy();
             let (needs_draw, outcome, timer) = tokio::select! {
                 Some(Ok(event)) = terminal_events.next() => {
-                    let (needs_draw, outcome) = handle_terminal_event(
-                        event,
-                        &mut state,
-                        &runner,
-                        session_id,
-                        &mut renderer,
-                        &mut active_theme,
-                        &catalog,
-                        &mut cli_state,
-                        &workspace,
-                        &effect_control_tx,
-                    ).await?;
+                    let (needs_draw, outcome) =
+                        handle_terminal_event(event, &mut state, &deps, &mut host).await?;
                     (needs_draw, outcome, LoopTimer::None)
                 }
                 Some(message) = ui_rx.recv() => {
-                    let (needs_draw, outcome) = handle_ui_message(
-                        message,
-                        &mut state,
-                        &runner,
-                        session_id,
-                        &mut renderer,
-                        &mut active_theme,
-                        &catalog,
-                        &mut cli_state,
-                        &workspace,
-                        &effect_control_tx,
-                    ).await?;
+                    let (needs_draw, outcome) =
+                        handle_ui_message(message, &mut state, &deps, &mut host).await?;
                     (needs_draw, outcome, LoopTimer::None)
                 }
-                _ = resize_frames.tick(), if renderer.resize_pending() => {
+                _ = resize_frames.tick(), if host.renderer.resize_pending() => {
                     (false, ExecutionOutcome::Continue, LoopTimer::Preview)
                 }
                 _ = async {
@@ -246,26 +246,27 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
             }
 
             if was_busy && !state.screen().is_busy() {
-                renderer.on_stream_finished();
+                host.renderer.on_stream_finished();
             }
-            if needs_draw && renderer.resize_pending() {
-                renderer.mark_preview_dirty();
+            if needs_draw && host.renderer.resize_pending() {
+                host.renderer.mark_preview_dirty();
             }
 
             match timer {
-                LoopTimer::Preview if renderer.preview_due(std::time::Instant::now()) => {
+                LoopTimer::Preview if host.renderer.preview_due(std::time::Instant::now()) => {
                     let (width, height) = state.size();
-                    renderer.render(&mut state, width, height, RenderIntent::ResizePreview)?;
-                    renderer.mark_previewed();
+                    host.renderer
+                        .render(&mut state, width, height, RenderIntent::ResizePreview)?;
+                    host.renderer.mark_previewed();
                 }
-                LoopTimer::Reflow if renderer.reflow_due(std::time::Instant::now()) => {
+                LoopTimer::Reflow if host.renderer.reflow_due(std::time::Instant::now()) => {
                     let reported = crossterm::terminal::size().unwrap_or_else(|_| state.size());
                     if reported != state.size() {
                         let _ = state.reduce(UiEvent::Resize {
                             width: reported.0,
                             height: reported.1,
                         });
-                        renderer.observe_resize(
+                        host.renderer.observe_resize(
                             reported.0,
                             reported.1,
                             state.screen().is_busy(),
@@ -274,17 +275,18 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
                         continue;
                     }
                     if inline_content_width(reported.0).is_none() {
-                        renderer.postpone_reflow(std::time::Instant::now());
+                        host.renderer.postpone_reflow(std::time::Instant::now());
                         continue;
                     }
-                    renderer.render(
+                    host.renderer.render(
                         &mut state,
                         reported.0,
                         reported.1,
                         RenderIntent::ResizeReflow,
                     )?;
-                    renderer.mark_reflowed(Size::new(reported.0, reported.1));
-                    if renderer.take_followup_recheck() {
+                    host.renderer
+                        .mark_reflowed(Size::new(reported.0, reported.1));
+                    if host.renderer.take_followup_recheck() {
                         followup_recheck_at =
                             Some(tokio::time::Instant::now() + RESIZE_FOLLOWUP_DELAY);
                     }
@@ -292,12 +294,13 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
                 LoopTimer::FollowupRecheck => {
                     followup_recheck_at = None;
                     let reported = crossterm::terminal::size().unwrap_or_else(|_| state.size());
-                    if renderer.last_reflowed_size() != Some(Size::new(reported.0, reported.1)) {
+                    if host.renderer.last_reflowed_size() != Some(Size::new(reported.0, reported.1))
+                    {
                         let _ = state.reduce(UiEvent::Resize {
                             width: reported.0,
                             height: reported.1,
                         });
-                        renderer.observe_resize(
+                        host.renderer.observe_resize(
                             reported.0,
                             reported.1,
                             state.screen().is_busy(),
@@ -305,9 +308,10 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
                         );
                     }
                 }
-                LoopTimer::None if needs_draw && !renderer.resize_pending() => {
+                LoopTimer::None if needs_draw && !host.renderer.resize_pending() => {
                     let (width, height) = state.size();
-                    renderer.render(&mut state, width, height, RenderIntent::Update)?;
+                    host.renderer
+                        .render(&mut state, width, height, RenderIntent::Update)?;
                 }
                 LoopTimer::None | LoopTimer::Preview | LoopTimer::Reflow => {}
             }
@@ -357,7 +361,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     // the line-buffered stdout flushes it without an explicit flush.
     print!(
         "{}",
-        exit_epilogue(renderer.rows_below_cursor(), hint.as_deref())
+        exit_epilogue(host.renderer.rows_below_cursor(), hint.as_deref())
     );
     result?;
     raw_mode_result?;
@@ -505,41 +509,22 @@ fn spawn_tick_source(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_terminal_event(
     event: crossterm::event::Event,
     state: &mut UiState,
-    runner: &Arc<AgentRunner>,
-    session_id: &str,
-    renderer: &mut ActiveRenderer,
-    active_theme: &mut ThemeSelection,
-    catalog: &ThemeCatalog,
-    cli_state: &mut crate::state::CliState,
-    workspace: &std::path::Path,
-    control: &mpsc::Sender<control::UiCommand>,
+    deps: &EffectDeps,
+    host: &mut HostState,
 ) -> Result<(bool, ExecutionOutcome)> {
     match event {
         crossterm::event::Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press => {
             let effects = state.reduce(UiEvent::Key(translate_key(key)));
-            execute_effects(
-                effects,
-                PromptDispatch::SubmitToRunner,
-                state,
-                runner,
-                session_id,
-                renderer,
-                active_theme,
-                catalog,
-                cli_state,
-                workspace,
-                control,
-            )
-            .await
-            .map(|outcome| (true, outcome))
+            execute_effects(effects, PromptDispatch::SubmitToRunner, state, deps, host)
+                .await
+                .map(|outcome| (true, outcome))
         }
         crossterm::event::Event::Resize(width, height) => {
             let _ = state.reduce(UiEvent::Resize { width, height });
-            renderer.observe_resize(
+            host.renderer.observe_resize(
                 width,
                 height,
                 state.screen().is_busy(),
@@ -551,18 +536,11 @@ async fn handle_terminal_event(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_ui_message(
     message: UiMessage,
     state: &mut UiState,
-    runner: &Arc<AgentRunner>,
-    session_id: &str,
-    renderer: &mut ActiveRenderer,
-    active_theme: &mut ThemeSelection,
-    catalog: &ThemeCatalog,
-    cli_state: &mut crate::state::CliState,
-    workspace: &std::path::Path,
-    control: &mpsc::Sender<control::UiCommand>,
+    deps: &EffectDeps,
+    host: &mut HostState,
 ) -> Result<(bool, ExecutionOutcome)> {
     let (effects, dispatch, needs_draw) = match message {
         UiMessage::Agent(event) => (
@@ -589,50 +567,21 @@ async fn handle_ui_message(
         }
     };
 
-    execute_effects(
-        effects,
-        dispatch,
-        state,
-        runner,
-        session_id,
-        renderer,
-        active_theme,
-        catalog,
-        cli_state,
-        workspace,
-        control,
-    )
-    .await
-    .map(|outcome| (needs_draw, outcome))
+    execute_effects(effects, dispatch, state, deps, host)
+        .await
+        .map(|outcome| (needs_draw, outcome))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_effects(
     effects: Vec<UiEffect>,
     dispatch: PromptDispatch,
     state: &UiState,
-    runner: &Arc<AgentRunner>,
-    session_id: &str,
-    renderer: &mut ActiveRenderer,
-    active_theme: &mut ThemeSelection,
-    catalog: &ThemeCatalog,
-    cli_state: &mut crate::state::CliState,
-    workspace: &std::path::Path,
-    control: &mpsc::Sender<control::UiCommand>,
+    deps: &EffectDeps,
+    host: &mut HostState,
 ) -> Result<ExecutionOutcome> {
-    let mut context = ExecuteContext::new(
-        runner,
-        session_id,
-        renderer,
-        active_theme,
-        catalog,
-        cli_state,
-        workspace,
-        control.clone(),
-    );
     let mut outcome = ExecutionOutcome::Continue;
     for effect in effects {
-        if context.execute(effect, dispatch, state.screen()).await? == ExecutionOutcome::Quit {
+        if deps.execute(effect, host, dispatch, state.screen()).await? == ExecutionOutcome::Quit {
             outcome = ExecutionOutcome::Quit;
         }
     }

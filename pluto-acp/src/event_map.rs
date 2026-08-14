@@ -208,6 +208,7 @@ impl EventForwarder {
             AgentEvent::ModelSwitchAccepted {
                 id,
                 reasoning_effort,
+                ..
             } => {
                 self.send_notice(format!(
                     "Model switched to {id}{}",

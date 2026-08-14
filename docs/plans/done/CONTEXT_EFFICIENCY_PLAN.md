@@ -2,6 +2,10 @@
 
 ## Status
 
+Shipped, with its fixed 1 MiB derived-budget and budget-denominator decisions superseded by model-aware context planning. The status meter now reports the raw resolved model window; automatic compaction reserves output and request overhead, while `[context] compaction = "off"` sends complete durable history. Explicit agent `max_history_bytes` limits remain authoritative.
+
+## Status
+
 All three phases implemented, plus a fix for a trap the two of them created together, an offline
 replay harness, and a 12-run live A/B — neither of the last two in the plan.
 

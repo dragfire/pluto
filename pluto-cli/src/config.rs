@@ -160,6 +160,33 @@ impl ThemeConfig {
 }
 
 impl CliConfig {
+    pub fn persist_compaction(
+        path: &Path,
+        mode: pluto_engine::config::CompactionMode,
+    ) -> Result<()> {
+        let content = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file at {}", path.display()))?;
+        let mut doc: toml::Value = toml::from_str(&content)
+            .with_context(|| format!("Failed to parse config file at {}", path.display()))?;
+        let table = doc.as_table_mut().context("config root must be a table")?;
+        let context = table
+            .entry("context")
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+        let context = context
+            .as_table_mut()
+            .context("[context] must be a table")?;
+        let value = match mode {
+            pluto_engine::config::CompactionMode::Auto => "auto",
+            pluto_engine::config::CompactionMode::Off => "off",
+        };
+        context.insert("compaction".into(), toml::Value::String(value.into()));
+        fs::write(
+            path,
+            toml::to_string(&doc).context("Failed to serialize config")?,
+        )
+        .with_context(|| format!("Failed to write config file at {}", path.display()))
+    }
+
     pub fn load(path: &str) -> Result<Self> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file at {}", path))?;

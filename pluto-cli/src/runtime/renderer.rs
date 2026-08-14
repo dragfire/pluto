@@ -105,7 +105,6 @@ impl TranscriptReflowState {
 }
 
 impl ActiveRenderer {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         theme: Theme,
         width: u16,

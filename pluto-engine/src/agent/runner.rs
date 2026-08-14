@@ -18,8 +18,8 @@ use super::protocol::{
 };
 use super::spec::{Agent, ToolFilter};
 use super::{AgentError, Result};
-use crate::config::ReasoningEffort;
-use crate::context::ContextAssembler;
+use crate::config::{CompactionMode, ReasoningEffort};
+use crate::context::{ContextAssembler, ResolvedHistoryBudget, system_message};
 use crate::history::{History, InterruptionCause, Message, Role, ToolOutcome};
 use crate::providers::{
     LlmProviderRegistry, LlmRequestOptions, StopReason, StreamEvent, ToolCall, ToolCallId,
@@ -130,6 +130,7 @@ pub struct AgentRunner {
     /// every call, so the same drop reports itself again and again; only a
     /// growing count means more of the conversation just went away.
     trim_reported: AtomicUsize,
+    compaction_mode: RwLock<CompactionMode>,
 }
 
 impl AgentRunner {
@@ -155,6 +156,7 @@ impl AgentRunner {
             reasoning_effort: RwLock::new(None),
             session_grants: RwLock::new(HashSet::new()),
             trim_reported: AtomicUsize::new(0),
+            compaction_mode: RwLock::new(CompactionMode::Auto),
         }
     }
 
@@ -252,6 +254,20 @@ impl AgentRunner {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = effort;
     }
 
+    pub fn compaction_mode(&self) -> CompactionMode {
+        *self
+            .compaction_mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set_compaction_mode(&self, mode: CompactionMode) {
+        *self
+            .compaction_mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+    }
+
     /// Change host-approval resolution for subsequent tool calls. Existing
     /// calls keep the grant decision made when their LLM response arrived;
     /// changing the policy never rewrites an approval request already shown to
@@ -290,6 +306,7 @@ impl AgentRunner {
             Ok(()) => AgentEvent::ModelSwitchAccepted {
                 id: id.to_string(),
                 reasoning_effort,
+                context_tokens: self.spec().context_window_tokens().unwrap_or(0),
             },
             Err(error) => AgentEvent::ModelSwitchRejected {
                 id: id.to_string(),
@@ -1594,7 +1611,33 @@ impl AgentRunner {
                     })?;
                 let history = this.history_store.load_history(&session_id).await?;
                 let spec = this.spec();
-                let budget = spec.max_history_bytes();
+                let allowed_tools = spec.allowed_tools();
+                let schemas = this
+                    .tools
+                    .schemas_matching(|name| allowed_tools.is_allowed(name));
+                let resolved = spec.resolved_history_budget();
+                let budget = match resolved {
+                    ResolvedHistoryBudget::Explicit(bytes) => Some(bytes),
+                    ResolvedHistoryBudget::Automatic { context_tokens, max_output_tokens }
+                        if this.compaction_mode() == CompactionMode::Auto => {
+                            let system_bytes = system_message(
+                                spec.system_prompt(),
+                                &this.execution_context.workspace_root,
+                            ).len();
+                            let schema_bytes = serde_json::to_vec(&schemas).map_err(|error| {
+                                AgentError::Configuration(format!("unable to size tool schemas: {error}"))
+                            })?.len();
+                            Some(ResolvedHistoryBudget::automatic_bytes(
+                                context_tokens,
+                                max_output_tokens,
+                                system_bytes,
+                                schema_bytes,
+                            ).ok_or_else(|| AgentError::Configuration(format!(
+                                "model context window ({context_tokens} tokens) is too small after output and request overhead"
+                            )))?)
+                        }
+                    ResolvedHistoryBudget::Automatic { .. } => None,
+                };
                 let assembler = ContextAssembler {
                     system_prompt: spec.system_prompt(),
                     workspace_root: &this.execution_context.workspace_root,
@@ -1617,14 +1660,10 @@ impl AgentRunner {
                     // already read, because the evidence had been dropped out
                     // from under it and nothing said so.
                     this.event_tx
-                        .send(AgentEvent::Notice(prepared.notice(budget)))
+                        .send(AgentEvent::Notice(prepared.notice(budget.expect("trimmed context has a budget"))))
                         .await?;
                 }
                 let history = prepared.messages;
-                let allowed_tools = this.spec().allowed_tools();
-                let schemas = this
-                    .tools
-                    .schemas_matching(|name| allowed_tools.is_allowed(name));
                 let mut assistant_text = String::new();
                 let mut reasoning_text = String::new();
                 let mut calls = Vec::new();
@@ -1635,7 +1674,9 @@ impl AgentRunner {
                         input_tx.send(AgentInput::LlmCancelled).await?;
                         return Ok::<(), AgentError>(());
                     }
-                    stream = provider.stream(&history, &schemas, this.request_options()) => stream?,
+                    stream = provider.stream(&history, &schemas, this.request_options()) => {
+                        stream.map_err(|error| this.provider_error(error))?
+                    },
                 };
 
                 loop {
@@ -1704,7 +1745,7 @@ impl AgentRunner {
                                         Vec::new(),
                                     )
                                     .await?;
-                                    return Err(AgentError::from(error));
+                                    return Err(this.provider_error(error));
                                 }
                             };
                             match event {
@@ -1770,7 +1811,7 @@ impl AgentRunner {
                                         Vec::new(),
                                     )
                                     .await?;
-                                    return Err(AgentError::from(error));
+                                    return Err(this.provider_error(error));
                                 }
                             }
                         }
@@ -1786,6 +1827,16 @@ impl AgentRunner {
             }
             Ok(())
         })
+    }
+
+    fn provider_error(&self, error: crate::providers::ProviderError) -> AgentError {
+        if self.compaction_mode() == CompactionMode::Off {
+            AgentError::Failure(format!(
+                "{error}. Complete durable history was retained; use `/compact auto` if the request exceeds the model context window"
+            ))
+        } else {
+            AgentError::from(error)
+        }
     }
 
     /// Spawns a background task that executes a single tool call and reports

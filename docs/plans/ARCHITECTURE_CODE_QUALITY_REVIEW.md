@@ -10,6 +10,10 @@ implemented the shell/approval boundary described in the two security
 findings. Unresolved recommendations remain proposed; consult
 `docs/ARCHITECTURE.md` for current behavior.
 
+See also `EFFECT_INVERSE_PAIRING.md`, which covers a later pass over the same
+class of finding — argument threading, unbounded global state, and unowned
+background tasks — and records what was rejected as well as what was fixed.
+
 ## Executive assessment
 
 Pluto has a credible core architecture: `pluto-engine` owns provider, tool, persistence, and agent-loop mechanics; `pluto-cli` owns bootstrap, terminal orchestration, reducer/effects, and rendering. The pure FSM transition, registry-backed providers/tools, bounded filesystem operations, structured UI reducer, and extensive deterministic UI tests are strong foundations.

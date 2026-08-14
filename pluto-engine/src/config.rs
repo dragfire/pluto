@@ -71,6 +71,22 @@ pub struct EngineConfig {
     pub log_level: Option<String>,
     #[serde(default)]
     pub runtime: Option<OpenAiRuntimeConfig>,
+    #[serde(default)]
+    pub context: ContextConfig,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum CompactionMode {
+    #[default]
+    Auto,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, Eq, PartialEq)]
+pub struct ContextConfig {
+    #[serde(default)]
+    pub compaction: CompactionMode,
 }
 
 /// One selectable model: which endpoint serves it, and what to call it there.

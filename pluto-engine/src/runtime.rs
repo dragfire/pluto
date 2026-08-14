@@ -12,6 +12,8 @@ use crate::agent::{
     Agent, AgentCatalog, AgentCatalogError, AgentError, AgentEvent, AgentInput, AgentRunner,
     AgentSelection, AgentSpec, PromptTurnBudget, SpecResolver,
 };
+use crate::agent::{ResolvedHistoryBudget, ToolFilter};
+use crate::config::CompactionMode;
 use crate::config::{EngineConfig, ModelCapability, ModelDescriptor, ReasoningEffort};
 use crate::credentials::Credentials;
 use crate::history::History;
@@ -53,6 +55,7 @@ pub struct RuntimeOptions {
     /// Provider API keys from `~/.pluto/credentials.toml`. Supplied by the
     /// host for the same reason as `models`: the engine does not own paths.
     credentials: Credentials,
+    compaction_mode: CompactionMode,
 }
 
 impl RuntimeOptions {
@@ -74,6 +77,7 @@ impl RuntimeOptions {
             offline: false,
             models: BTreeMap::new(),
             credentials: Credentials::default(),
+            compaction_mode: CompactionMode::Auto,
         }
     }
 
@@ -101,6 +105,11 @@ impl RuntimeOptions {
         self
     }
 
+    pub fn with_compaction_mode(mut self, mode: CompactionMode) -> Self {
+        self.compaction_mode = mode;
+        self
+    }
+
     /// Builds runner wiring without live providers for deterministic fixture playback.
     pub fn without_providers(mut self) -> Self {
         self.offline = true;
@@ -116,6 +125,7 @@ pub struct RuntimeParts {
     pub context_tokens: u32,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub auto_approve: bool,
+    pub compaction_mode: CompactionMode,
 }
 
 /// Non-interactive runtime inputs that are not sourced from the model catalog.
@@ -228,14 +238,15 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
     if let Some(runner) = options.sandbox_runner {
         policy = policy.with_external_runner(runner);
     }
-    let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
+    let spec = AgentSpec {
         name: "build".to_string(),
         provider: options.provider_id,
         system_prompt: "You are an expert software engineer operating non-interactively. Complete the requested task in the workspace, verify your work, and use tools as needed.".to_string(),
         tools: crate::agent::ToolFilter::All,
         budget: options.budget,
         max_history_bytes: None,
-    });
+    };
+    let spec: Arc<dyn Agent> = Arc::new(sized_agent(spec, DEFAULT_CONTEXT_TOKENS, None));
     let (event_tx, event_rx) = mpsc::channel(1_024);
     let (input_tx, input_rx) = mpsc::channel(256);
     let runner = Arc::new(AgentRunner::new(
@@ -254,6 +265,7 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         context_tokens: DEFAULT_CONTEXT_TOKENS,
         reasoning_effort: None,
         auto_approve: options.approval == ApprovalPolicy::AutoApprove,
+        compaction_mode: CompactionMode::Auto,
     })
 }
 
@@ -269,6 +281,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         offline,
         models,
         credentials,
+        compaction_mode,
     } = options;
 
     let providers = if offline {
@@ -306,8 +319,16 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     let spec: Arc<dyn Agent> = Arc::new(sized_agent(
         catalog.resolve(&active_agent, &active_model)?,
         context_tokens,
+        models
+            .get(&active_model)
+            .and_then(|model| model.max_output_size),
     ));
-    let resolver = spec_resolver(Arc::clone(&catalog), models.clone(), context_tokens);
+    let resolver = spec_resolver(
+        Arc::clone(&catalog),
+        models.clone(),
+        context_limit,
+        context_tokens,
+    );
     let (event_tx, event_rx) = mpsc::channel(1_024);
     let (input_tx, input_rx) = mpsc::channel(256);
     let runner = Arc::new(
@@ -322,6 +343,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         )
         .with_spec_resolver(resolver),
     );
+    runner.set_compaction_mode(compaction_mode);
     let reasoning_effort = default_reasoning_effort(config, &models, &active_model);
     runner.set_reasoning_effort(reasoning_effort);
 
@@ -332,27 +354,80 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         context_tokens,
         reasoning_effort,
         auto_approve,
+        compaction_mode,
     })
 }
 
-fn sized_agent(mut spec: AgentSpec, context_tokens: u32) -> AgentSpec {
-    spec.max_history_bytes
-        .get_or_insert_with(|| crate::agent::history_budget_bytes(context_tokens));
-    spec
+struct RuntimeAgent {
+    spec: AgentSpec,
+    automatic: ResolvedHistoryBudget,
+    context_tokens: u32,
+}
+
+impl Agent for RuntimeAgent {
+    fn name(&self) -> &str {
+        self.spec.name()
+    }
+    fn provider_id(&self) -> &str {
+        self.spec.provider_id()
+    }
+    fn system_prompt(&self) -> &str {
+        self.spec.system_prompt()
+    }
+    fn allowed_tools(&self) -> ToolFilter {
+        self.spec.allowed_tools()
+    }
+    fn prompt_turn_budget(&self) -> PromptTurnBudget {
+        self.spec.prompt_turn_budget()
+    }
+    fn max_history_bytes(&self) -> usize {
+        self.spec.max_history_bytes()
+    }
+    fn resolved_history_budget(&self) -> ResolvedHistoryBudget {
+        match self.spec.resolved_history_budget() {
+            ResolvedHistoryBudget::Explicit(bytes) => ResolvedHistoryBudget::Explicit(bytes),
+            ResolvedHistoryBudget::Automatic { .. } => self.automatic,
+        }
+    }
+    fn context_window_tokens(&self) -> Option<u32> {
+        Some(self.context_tokens)
+    }
+}
+
+fn sized_agent(
+    spec: AgentSpec,
+    context_tokens: u32,
+    max_output_tokens: Option<u32>,
+) -> RuntimeAgent {
+    RuntimeAgent {
+        spec,
+        automatic: ResolvedHistoryBudget::Automatic {
+            context_tokens,
+            max_output_tokens,
+        },
+        context_tokens,
+    }
 }
 
 fn spec_resolver(
     catalog: Arc<AgentCatalog>,
     models: BTreeMap<String, ModelDescriptor>,
+    configured_tokens: Option<u32>,
     fallback_tokens: u32,
 ) -> SpecResolver {
     Arc::new(move |selection: &AgentSelection| {
         let spec = catalog.resolve(&selection.agent, &selection.model)?;
-        let window = models
-            .get(&selection.model)
-            .and_then(|model| model.max_context_size)
+        let window = configured_tokens
+            .or_else(|| {
+                models
+                    .get(&selection.model)
+                    .and_then(|model| model.max_context_size)
+            })
             .unwrap_or(fallback_tokens);
-        Ok(Arc::new(sized_agent(spec, window)))
+        let output = models
+            .get(&selection.model)
+            .and_then(|model| model.max_output_size);
+        Ok(Arc::new(sized_agent(spec, window, output)))
     })
 }
 

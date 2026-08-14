@@ -10,6 +10,7 @@ expression: "text.join(\"\\n\")"
   statusline  show or hide status-line segments
   yolo        auto-approve host tool execution
   activity    choose activity detail
+  compact     choose conversation compaction
   expand      expand tool output
   quit        exit pluto
   clear       clear the transcript

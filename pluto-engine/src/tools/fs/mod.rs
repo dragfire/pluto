@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -151,15 +151,68 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// The exclusion one in-place file mutation holds against another on the same
+/// path. Handed out by [`MutationLocks::acquire`] and locked by the caller.
 type MutationMutex = Arc<Mutex<()>>;
-static MUTATION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, MutationMutex>>> = OnceLock::new();
+
+/// Per-path mutual exclusion for in-place file mutation, so two concurrent
+/// `write_file`/`edit_file` calls cannot interleave a read-modify-write.
+///
+/// Process-wide, and deliberately so. A path is a process-wide resource: two
+/// sessions in one process (`pluto-acp` hosts several) may have overlapping
+/// workspaces, and two contexts that resolved to their own tables would hand
+/// out different mutexes for one file and serialize nothing. The table is not
+/// a contention point of its own — its guard is held only across a hash lookup,
+/// and what a caller holds for the length of its critical section is the
+/// per-path mutex, so unrelated paths never wait on each other.
+#[derive(Debug, Default)]
+struct MutationLocks {
+    locks: Mutex<HashMap<PathBuf, MutationMutex>>,
+}
+
+impl MutationLocks {
+    /// The lock guarding `path`, creating it if this is the first mutation of
+    /// that path currently in flight.
+    ///
+    /// The caller must hold the returned handle for the whole critical section,
+    /// not just long enough to lock it: an entry is retained precisely while
+    /// some caller holds a second reference to it, which is what the sweep
+    /// below reads to decide the entry is still needed.
+    fn acquire(&self, path: &Path) -> MutationMutex {
+        let mut locks = self.entries();
+        // Sweep before inserting. The map holds one reference; any live caller
+        // holds a second, so `> 1` keeps exactly the locks still in use. Both
+        // the counts and the map are read under this one guard, and a caller
+        // never drops its handle mid-section, so a lock cannot be swept out
+        // from under one. Without this the map only ever grew, retaining an
+        // entry for every path ever mutated for the life of the process.
+        // O(n) per acquisition, where n is bounded by the mutations in flight
+        // plus those since the last sweep — a handful.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Arc::clone(locks.entry(path.to_path_buf()).or_default())
+    }
+
+    /// How many paths currently hold a lock. Test observability for the
+    /// retention the sweep exists to bound.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries().len()
+    }
+
+    fn entries(&self) -> MutexGuard<'_, HashMap<PathBuf, MutationMutex>> {
+        self.locks.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!("mutation lock table was poisoned; continuing with its contents");
+            poisoned.into_inner()
+        })
+    }
+}
+
+static MUTATION_LOCKS: OnceLock<MutationLocks> = OnceLock::new();
 
 fn mutation_lock(path: &Path) -> MutationMutex {
-    let locks = MUTATION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut locks = locks
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks.entry(path.to_path_buf()).or_default().clone()
+    MUTATION_LOCKS
+        .get_or_init(MutationLocks::default)
+        .acquire(path)
 }
 
 #[cfg(test)]
@@ -194,6 +247,91 @@ pub(crate) mod tests {
             )
             .await
             .map(|output| output.content)?)
+    }
+
+    /// The leak the sweep exists to stop: as first written, every path ever
+    /// mutated retained an entry for the life of the process. An entry no
+    /// caller holds is swept, so mutating many paths in sequence costs one
+    /// entry, not one per path.
+    #[test]
+    fn a_released_mutation_lock_is_not_retained() {
+        let locks = MutationLocks::default();
+
+        for index in 0..64 {
+            let lock = locks.acquire(Path::new(&format!("/tmp/file-{index}")));
+            let _guard = lock.lock().unwrap();
+        }
+
+        assert_eq!(locks.len(), 1, "only the last acquisition should remain");
+    }
+
+    /// A lock still held is not swept out from under its holder by a concurrent
+    /// acquisition of another path, and one path resolves to one lock for as
+    /// long as it is held — which is what makes a second writer block on the
+    /// first.
+    #[test]
+    fn a_held_mutation_lock_survives_another_acquisition() {
+        let locks = MutationLocks::default();
+        let held = locks.acquire(Path::new("/tmp/held"));
+        let _guard = held.lock().unwrap();
+
+        let other = locks.acquire(Path::new("/tmp/other"));
+
+        assert_eq!(locks.len(), 2);
+        assert!(Arc::ptr_eq(&held, &locks.acquire(Path::new("/tmp/held"))));
+        assert!(!Arc::ptr_eq(&held, &other));
+    }
+
+    /// The property the per-path lock exists for, and the one thing the lock's
+    /// own unit tests cannot show: two concurrent `edit_file` calls on one path
+    /// must not lose an update.
+    ///
+    /// Each edit is a read-modify-write of the whole file. Unserialized, both
+    /// read the same original bytes and the second write clobbers the first, so
+    /// exactly one of the two replacements survives. Serialized, both land.
+    ///
+    /// Written against the tools rather than against `MutationLocks`, because
+    /// a table that handed out a distinct mutex per caller would still pass
+    /// every test that only inspects the table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_edits_to_one_path_do_not_lose_an_update() {
+        let (root, ctx) = context(4096, 4096);
+        let path = root.path().join("contended.txt");
+
+        // Repeated because the interleaving is not deterministic: one attempt
+        // that happened to serialize by luck would pass without the lock.
+        for attempt in 0..24 {
+            std::fs::write(&path, "AAA BBB").unwrap();
+            let target = path.to_string_lossy().to_string();
+
+            let first = execute(
+                &edit::EditFileTool,
+                serde_json::json!({
+                    "absolute_path": target,
+                    "old_text": "AAA",
+                    "new_text": "XXX",
+                }),
+                &ctx,
+            );
+            let second = execute(
+                &edit::EditFileTool,
+                serde_json::json!({
+                    "absolute_path": target,
+                    "old_text": "BBB",
+                    "new_text": "YYY",
+                }),
+                &ctx,
+            );
+            let (first, second) = tokio::join!(first, second);
+            first.unwrap_or_else(|error| panic!("attempt {attempt}: first edit: {error}"));
+            second.unwrap_or_else(|error| panic!("attempt {attempt}: second edit: {error}"));
+
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "XXX YYY",
+                "attempt {attempt}: one edit was lost to the other"
+            );
+        }
     }
 
     #[tokio::test]

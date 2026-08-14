@@ -8,7 +8,7 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use pluto_engine::agent::{AgentCatalog, AgentSource, history_budget_tokens};
+use pluto_engine::agent::{AgentCatalog, AgentSource};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::history::{History, SessionSelector};
 use pluto_engine::runtime::{self, RuntimeOptions};
@@ -105,7 +105,6 @@ pub async fn run() -> Result<()> {
     // how they would come to disagree about what a model supports.
     let model_cache = pluto_engine::models::load(models_path()?);
     let model_descriptors = config.model_descriptors_with(&model_cache);
-    spawn_catalog_refresh(&model_cache);
     let mut runtime_options = RuntimeOptions::new(
         Arc::clone(&db),
         workspace.clone(),
@@ -115,6 +114,7 @@ pub async fn run() -> Result<()> {
     )
     .with_context_limit(cli_config.ui.context_limit)
     .with_auto_approve(yolo_requested)
+    .with_compaction_mode(config.context.compaction)
     .with_models(model_descriptors.clone())
     .with_credentials(pluto_engine::credentials::load(credentials_path()?));
     if mock_mode.is_some() {
@@ -125,6 +125,9 @@ pub async fn run() -> Result<()> {
     let reasoning_effort = runtime_parts.reasoning_effort;
     let auto_approve = runtime_parts.auto_approve;
     let runtime_session = session::RuntimeSession::new(runtime_parts);
+    // After the session exists, so the refresh can race its cancel signal
+    // rather than making every quit wait out the shutdown bound.
+    let catalog_refresh = spawn_catalog_refresh(&model_cache, runtime_session.cancel_signal());
 
     // Resolved after the store is open, since both listing and "latest" need it.
     let (session_id, resumed) = match resume_arg(&args)? {
@@ -152,11 +155,7 @@ pub async fn run() -> Result<()> {
         catalog,
         mock_mode,
         resumed,
-        // The meter counts against the point where history starts being dropped,
-        // not the model's raw window. Against the window a runaway session read
-        // `24.2k/1M` — three percent full — while the engine was discarding most
-        // of every request.
-        context_limit: history_budget_tokens(context_limit),
+        context_limit,
         model: active_model,
         models: model_descriptors,
         agent: active_agent,
@@ -166,44 +165,66 @@ pub async fn run() -> Result<()> {
         workspace,
         reasoning_effort,
         auto_approve,
+        catalog_refresh,
     })
     .await
 }
 
 /// Refresh a stale model catalog in the background, for the *next* launch.
 ///
-/// Detached and best-effort. It deliberately does not swap the running
-/// session's catalog: the provider registry is built once from those
-/// descriptors, so offering newly-synced models mid-session would put entries
-/// in the picker that the registry cannot resolve and that every switch would
-/// reject. Writing the cache and letting the next launch pick it up is the
-/// version of this that cannot be wrong. `pluto models sync` remains the way
-/// to refresh on demand.
+/// Best-effort. It deliberately does not swap the running session's catalog:
+/// the provider registry is built once from those descriptors, so offering
+/// newly-synced models mid-session would put entries in the picker that the
+/// registry cannot resolve and that every switch would reject. Writing the
+/// cache and letting the next launch pick it up is the version of this that
+/// cannot be wrong. `pluto models sync` remains the way to refresh on demand.
 ///
 /// Startup never waits on it. Fetching the catalog synchronously at launch is
 /// exactly the three-second network dependency this change removed.
 ///
+/// The handle is returned rather than dropped so `run_app` can hand it to
+/// `RuntimeSession::own_task`. It used to be detached, which let a quit report
+/// a clean shutdown while this was still fetching and writing.
+///
+/// It races `cancel` for the same reason the message bridge and tick source do,
+/// and here the reason is user-visible: quit runs `shutdown` *before*
+/// `disable_raw_mode`, so a task that ignored the signal would hold the
+/// terminal in raw mode for the whole `SHUTDOWN_JOIN_TIMEOUT` and then be
+/// reported as an unclean abort on an ordinary quit. Dropping the fetch
+/// mid-flight costs nothing: the refresh is for the *next* launch, and
+/// `models::store` writes through a temporary and persists, so an abandoned
+/// refresh leaves the previous cache intact.
+///
 /// The config is re-read inside the task rather than borrowed: `EngineConfig`
 /// is not `Clone`, and one more file read is nothing beside the request that
 /// follows it.
-fn spawn_catalog_refresh(cache: &pluto_engine::models::ModelsFile) {
+fn spawn_catalog_refresh(
+    cache: &pluto_engine::models::ModelsFile,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
     if !cache.is_stale(crate::runtime::models::STALE_AFTER) {
-        return;
+        return None;
     }
-    tokio::spawn(async {
+    Some(tokio::spawn(async move {
         let Ok(path) = config_path() else {
             return;
         };
         let Ok(config) = EngineConfig::load(&path) else {
             return;
         };
-        if crate::runtime::models::refresh_if_stale(&config)
-            .await
-            .is_some()
-        {
-            tracing::info!("model catalog refreshed; the new models appear on next launch");
+        tokio::select! {
+            refreshed = crate::runtime::models::refresh_if_stale(&config) => {
+                if refreshed.is_some() {
+                    tracing::info!(
+                        "model catalog refreshed; the new models appear on next launch"
+                    );
+                }
+            }
+            _ = cancel.changed() => {
+                tracing::debug!("model catalog refresh abandoned at shutdown");
+            }
         }
-    });
+    }))
 }
 
 /// Load every agent this run can choose between, in precedence order.

@@ -76,17 +76,50 @@ pub struct RuntimeSession {
     input_rx: Option<mpsc::Receiver<AgentInput>>,
     cancel_tx: watch::Sender<bool>,
     tasks: Vec<(&'static str, JoinHandle<()>)>,
+    task_tx: TaskRegistrar,
+    task_rx: mpsc::UnboundedReceiver<(&'static str, JoinHandle<()>)>,
+}
+
+/// A handle for registering a task with the session from somewhere that cannot
+/// reach `&mut RuntimeSession` — effect execution, which runs inside the loop
+/// while the session sits outside it.
+///
+/// Unbounded because registering must never make an effect wait: the volume is
+/// one message per background operation a user starts, and the alternative to
+/// sending is going back to detaching the task.
+#[derive(Clone, Debug)]
+pub struct TaskRegistrar(mpsc::UnboundedSender<(&'static str, JoinHandle<()>)>);
+
+impl TaskRegistrar {
+    /// Hand a spawned task to the session. Dropped on the floor with a log if
+    /// the session is already gone, which means shutdown has passed the point
+    /// where it could join anything anyway.
+    pub fn register(&self, name: &'static str, handle: JoinHandle<()>) {
+        if self.0.send((name, handle)).is_err() {
+            tracing::debug!(task = name, "task registered after the session ended");
+        }
+    }
 }
 
 impl RuntimeSession {
     pub fn new(parts: RuntimeParts) -> Self {
+        let (task_tx, task_rx) = mpsc::unbounded_channel();
         Self {
             runner: parts.runner,
             event_rx: Some(parts.event_rx),
             input_rx: Some(parts.input_rx),
             cancel_tx: watch::Sender::new(false),
             tasks: Vec::new(),
+            task_tx: TaskRegistrar(task_tx),
+            task_rx,
         }
+    }
+
+    /// A registrar for tasks spawned outside `run_app`'s prologue. What it
+    /// sends is drained by [`Self::shutdown`], so a task handed over this way
+    /// is joined or aborted exactly like one passed to [`Self::own_task`].
+    pub fn task_registrar(&self) -> TaskRegistrar {
+        self.task_tx.clone()
     }
 
     pub fn runner(&self) -> &Arc<AgentRunner> {
@@ -156,11 +189,35 @@ impl RuntimeSession {
         // never subscribed still gets its tasks joined/aborted below.
         let _ = self.cancel_tx.send(true);
 
+        drain_registrations(&mut self.task_rx, &mut self.tasks);
+
         let mut report = ShutdownReport::default();
         for (name, handle) in self.tasks.drain(..) {
             report.tasks.push(join_or_abort(name, handle).await);
         }
         report
+    }
+}
+
+/// Close the registration channel, then move everything a [`TaskRegistrar`] has
+/// already delivered into the owned-task list.
+///
+/// Called by `shutdown` before it joins anything, so a background operation
+/// started on the loop's last iteration is still accounted for rather than
+/// left running past the process.
+///
+/// Closing *first* is what makes the drain complete rather than merely
+/// well-timed. A registration arriving after the drain but before the join loop
+/// finished would otherwise sit in the queue: never joined, never aborted,
+/// never logged — exactly the leak this type exists to close. After the close,
+/// `TaskRegistrar::register` fails its send and says so.
+fn drain_registrations(
+    rx: &mut mpsc::UnboundedReceiver<(&'static str, JoinHandle<()>)>,
+    tasks: &mut Vec<(&'static str, JoinHandle<()>)>,
+) {
+    rx.close();
+    while let Ok(registration) = rx.try_recv() {
+        tasks.push(registration);
     }
 }
 
@@ -207,6 +264,70 @@ async fn join_or_abort(name: &'static str, mut handle: JoinHandle<()>) -> TaskOu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A task registered from inside the loop is picked up by the drain and
+    /// therefore reaches the join/abort pass, rather than being detached and
+    /// left to outlive the process. `/provider add` spawns exactly such a
+    /// task, and it writes `~/.pluto/config.toml`.
+    #[tokio::test]
+    async fn a_registered_task_is_collected_before_shutdown_joins() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let registrar = TaskRegistrar(tx);
+        registrar.register("provider_setup", tokio::spawn(std::future::pending::<()>()));
+
+        let mut tasks = Vec::new();
+        drain_registrations(&mut rx, &mut tasks);
+
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].0, "provider_setup");
+        // It is a real, still-running task, so the pass has to escalate to an
+        // abort — which is the point: the report says so instead of the task
+        // vanishing with the process.
+        let (name, handle) = tasks.pop().unwrap();
+        assert_eq!(
+            join_or_abort(name, handle).await.path,
+            ShutdownPath::Aborted
+        );
+    }
+
+    /// Once the drain has run, a further registration is refused rather than
+    /// queued. A queued-but-unjoined handle is the leak this type exists to
+    /// close: the drain happens once, before the join loop, so anything landing
+    /// after it would never be joined, aborted, or reported.
+    #[tokio::test]
+    async fn registering_after_the_drain_is_refused_rather_than_queued() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let registrar = TaskRegistrar(tx);
+
+        let mut tasks = Vec::new();
+        drain_registrations(&mut rx, &mut tasks);
+        assert!(tasks.is_empty());
+
+        registrar.register("late", tokio::spawn(std::future::pending::<()>()));
+
+        // Refused at the send, so nothing is sitting in the queue for a second
+        // drain to have to find.
+        drain_registrations(&mut rx, &mut tasks);
+        assert!(
+            tasks.is_empty(),
+            "a post-drain registration must not be silently queued"
+        );
+    }
+
+    /// Registering against a session that has already gone is a logged no-op,
+    /// not a panic. A background operation can outlive the receiver, and an
+    /// effect has nowhere to propagate an error to.
+    #[test]
+    fn registering_after_the_session_ended_is_not_fatal() {
+        let (tx, rx) = mpsc::unbounded_channel::<(&'static str, JoinHandle<()>)>();
+        let registrar = TaskRegistrar(tx);
+        drop(rx);
+
+        registrar.register(
+            "late",
+            tokio::runtime::Runtime::new().unwrap().spawn(async {}),
+        );
+    }
 
     /// A task that returns as soon as it observes the cancel signal is
     /// reported `Joined`, not escalated to `Aborted` — the whole point of

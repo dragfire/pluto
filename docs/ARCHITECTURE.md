@@ -276,7 +276,7 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## History trimming and the read ledger
 
-`spawn_llm_task` (`agent/runner.rs`) calls `trim_history` against a byte budget (`Agent::max_history_bytes()`, defaulting to `DEFAULT_MAX_HISTORY_BYTES = 128 KiB`, or derived from a model's advertised context window via `history_budget_bytes`). Trimming elides old tool results to a stub or drops old messages outright. `ExecutionContext::forget_read` is called for every elided `read_file` result's path so the read ledger (`tools/context.rs`, `ReadLedger`) stops claiming "unchanged since you read it" for a file the model can no longer see in its context — otherwise the elision and the ledger's cache-of-record answer would deadlock the model out of ever re-reading the file. This has no security implication; it is a correctness mechanism for keeping tool-result caching honest under context pressure.
+`spawn_llm_task` (`agent/runner.rs`) resolves a provenance-aware history policy. An explicit agent `max_history_bytes` is always enforced. Automatic policy subtracts advertised maximum output, a clamped tokenizer safety margin, the system message, and enabled tool schemas from the model's raw context window, then converts the remainder with the conservative three-bytes-per-token estimate. `[context] compaction = "off"` bypasses only the automatic policy and sends complete durable history. Trimming elides old tool results to a stub or drops old messages outright. `ExecutionContext::forget_read` is called for every elided `read_file` result's path so the read ledger (`tools/context.rs`, `ReadLedger`) stops claiming "unchanged since you read it" for a file the model can no longer see in its context.
 
 ## Persistence
 

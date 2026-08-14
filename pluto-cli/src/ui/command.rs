@@ -29,6 +29,7 @@ pub const PROVIDER_ADD_COMMAND: &str = "pluto.provider.add";
 pub const STATUSLINE_COMMAND: &str = "pluto.ui.statusline";
 pub const YOLO_COMMAND: &str = "pluto.ui.yolo";
 pub const ACTIVITY_COMMAND: &str = "pluto.ui.activity";
+pub const COMPACT_COMMAND: &str = "pluto.context.compact";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PluginId(Arc<str>);
@@ -772,6 +773,15 @@ pub fn builtin_registry(
             ])?),
         )?)
         .command(command(
+            COMPACT_COMMAND,
+            ["compact"],
+            "choose conversation compaction",
+            ArgumentSchema::Enum(enum_values(&[
+                ("auto", "compact against the model-aware budget"),
+                ("off", "send complete durable history"),
+            ])?),
+        )?)
+        .command(command(
             EXPAND_COMMAND,
             ["expand"],
             "expand tool output",
@@ -1081,7 +1091,7 @@ mod tests {
     #[test]
     fn builtins_are_catalog_backed_and_deterministic() {
         let registry = test_registry();
-        assert_eq!(registry.commands().len(), 10);
+        assert_eq!(registry.commands().len(), 11);
         assert_eq!(registry.commands()[0].path().display(), "/theme");
         let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
         let ArgumentSchema::Enum(values) = theme.schema() else {
