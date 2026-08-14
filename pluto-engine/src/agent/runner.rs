@@ -100,7 +100,13 @@ struct Active {
 #[allow(dead_code)]
 pub struct AgentRunner {
     history_store: Arc<History>,
-    llm_providers: LlmProviderRegistry,
+    /// The providers this session can dial.
+    ///
+    /// Behind an `RwLock` for the same reason as `active`: a frontend that
+    /// configures a provider mid-session swaps this in through
+    /// [`AgentRunner::reload_providers`], so the first run of a fresh install
+    /// becomes usable without quitting and starting again.
+    llm_providers: RwLock<LlmProviderRegistry>,
     tools: ToolRegistry,
     execution_context: ExecutionContext,
     event_tx: mpsc::Sender<AgentEvent>,
@@ -116,7 +122,12 @@ pub struct AgentRunner {
     /// Re-resolves an `Arc<dyn Agent>` for a selection, enabling `set_model` and
     /// `set_agent`. `None` disables switching (unit tests; headless clients that
     /// never swap). See `AgentRunner::with_spec_resolver`.
-    resolver: Option<SpecResolver>,
+    ///
+    /// Swappable alongside `llm_providers`: a resolver closes over the model
+    /// catalog it was built from, so a reload that adds 345 models and leaves
+    /// the old resolver in place would register providers no selection could
+    /// resolve to.
+    resolver: RwLock<Option<SpecResolver>>,
     /// Per-request thinking level selected by the model picker. This is kept
     /// outside the model identity so a session-only effort change does not
     /// rebuild providers or alter persisted model selection.
@@ -146,13 +157,13 @@ impl AgentRunner {
         let selection = AgentSelection::new(spec.name(), spec.provider_id());
         Self {
             history_store,
-            llm_providers,
+            llm_providers: RwLock::new(llm_providers),
             tools,
             execution_context,
             event_tx,
             input_tx,
             active: RwLock::new(Active { selection, spec }),
-            resolver: None,
+            resolver: RwLock::new(None),
             reasoning_effort: RwLock::new(None),
             session_grants: RwLock::new(HashSet::new()),
             trim_reported: AtomicUsize::new(0),
@@ -167,8 +178,43 @@ impl AgentRunner {
     /// clients that never swap leave it unset, which makes `set_model` and
     /// `set_agent` fail with "switching disabled" rather than silently no-op.
     pub fn with_spec_resolver(mut self, resolver: SpecResolver) -> Self {
-        self.resolver = Some(resolver);
+        self.resolver = RwLock::new(Some(resolver));
         self
+    }
+
+    /// Replace the provider registry and the resolver that selects from it.
+    ///
+    /// The pair is replaced together and under one lock ordering, because a
+    /// resolver and the registry it resolves into are only meaningful as a
+    /// set: the resolver's catalog says which model ids exist, the registry
+    /// says which of them can be dialed, and a half-applied reload is a
+    /// session where `/model` offers entries that every switch rejects.
+    ///
+    /// The active spec is deliberately not re-resolved here. A reload happens
+    /// between turns (a prompt cannot be accepted without a provider), and the
+    /// frontend chooses the new model through the ordinary `set_model` path so
+    /// the choice is announced and persisted exactly as a manual switch is.
+    pub fn reload_providers(&self, providers: LlmProviderRegistry, resolver: SpecResolver) {
+        let mut registry_guard = self
+            .llm_providers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut resolver_guard = self
+            .resolver
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *registry_guard = providers;
+        *resolver_guard = Some(resolver);
+        tracing::info!("provider registry reloaded");
+    }
+
+    /// The registry, under a read lock. Cloned `Arc`s outlive the guard, so a
+    /// live request is never holding the lock while it streams.
+    fn provider_for(&self, id: &str) -> Option<Arc<dyn crate::providers::LlmProvider>> {
+        self.llm_providers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
     }
 
     /// Read the current agent spec. Cheap: clones the `Arc` under a read lock.
@@ -195,11 +241,16 @@ impl AgentRunner {
     /// the user asks, rather than at some later boundary where the error has no
     /// obvious cause.
     fn resolve(&self, selection: &AgentSelection) -> Result<Arc<dyn Agent>> {
-        let resolver = self.resolver.as_ref().ok_or(AgentError::Configuration(
-            "agent switching disabled".to_string(),
-        ))?;
+        let resolver = self
+            .resolver
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or(AgentError::Configuration(
+                "agent switching disabled".to_string(),
+            ))?;
         let spec = resolver(selection)?;
-        if self.llm_providers.get(spec.provider_id()).is_none() {
+        if self.provider_for(spec.provider_id()).is_none() {
             return Err(AgentError::Configuration(format!(
                 "unknown provider for model '{}': {}",
                 selection.model,
@@ -478,7 +529,7 @@ impl AgentRunner {
                 self.spec().max_history_bytes()
             )));
         }
-        if self.llm_providers.get(self.spec().provider_id()).is_none() {
+        if self.provider_for(self.spec().provider_id()).is_none() {
             return Err(AgentError::Configuration(format!(
                 "unknown provider: {}",
                 self.spec().provider_id()
@@ -1601,8 +1652,7 @@ impl AgentRunner {
         tokio::spawn(async move {
             let outcome = async {
                 let provider = this
-                    .llm_providers
-                    .get(this.spec().provider_id())
+                    .provider_for(this.spec().provider_id())
                     .ok_or_else(|| {
                         AgentError::Configuration(format!(
                             "unknown provider: {}",

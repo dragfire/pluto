@@ -8,15 +8,21 @@ use std::path::{Path, PathBuf};
 
 use crate::ui::model::ActivityDetail;
 
-/// The smallest useful configuration: the built-in agent has a model-shaped
-/// provider target, while no credential or endpoint is invented. This lets
-/// the UI start so the provider-add flow can configure the first real provider.
+/// The smallest useful configuration: an agent, and deliberately no provider.
+///
+/// `active_provider` is empty rather than a plausible-looking `"openrouter"`.
+/// The name of a provider that has no `[providers.*]` section is not a
+/// default, it is a dangling reference: it reached the provider registry as a
+/// real lookup and every first run opened with
+/// `invalid agent configuration: unknown provider: openrouter`. Empty is the
+/// honest encoding of "nothing chosen yet", which the onboarding path in
+/// `runtime::onboarding` detects and answers with the provider-add flow.
 const DEFAULT_CONFIG: &str = "\
-# Pluto configuration. Add a provider with /provider add.\n\
+# Pluto configuration. Add a provider with /provider.\n\
 \n\
 [agent]\n\
 active = \"build\"\n\
-active_provider = \"openrouter\"\n\
+active_provider = \"\"\n\
 \n\
 [providers]\n";
 
@@ -383,7 +389,10 @@ mod tests {
         let content = fs::read_to_string(&path).expect("read defaults");
         let engine = pluto_engine::config::EngineConfig::load(&path).expect("valid defaults");
 
-        assert_eq!(engine.active_model(), "openrouter");
+        // No provider is invented, so the defaults name no model and declare
+        // no endpoint: the first run is onboarding, not a broken session.
+        assert_eq!(engine.active_model(), "");
+        assert!(engine.providers.is_empty());
         assert!(content.contains("active = \"build\""));
         assert!(content.contains("[providers]"));
         assert!(!ensure_config_file(&path).expect("existing config is accepted"));

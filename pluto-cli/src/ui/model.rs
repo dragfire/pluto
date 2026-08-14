@@ -1003,7 +1003,46 @@ pub struct Screen {
     /// "one companion per tool" rule consistent across both entry points.
     expanded_items: HashSet<u64>,
     next_cement_id: u64,
+    /// Why this session cannot answer a prompt yet, if it cannot.
+    ///
+    /// Set at bootstrap from what the provider registry found, and cleared the
+    /// moment the missing half arrives — a provider through `/provider add`,
+    /// a model through `/model`.
+    prompt_block: Option<PromptBlock>,
 }
+
+/// What a session is missing before it can answer anything.
+///
+/// Two states rather than one flag because they have different remedies, and
+/// the message that names the wrong one is worse than no message: a user with
+/// a working provider and no selected model does not need to add a provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptBlock {
+    /// Nothing is registered: no provider, or none that could be built.
+    NoProvider,
+    /// Providers are registered and the active selection names none of them.
+    NoModel,
+}
+
+impl PromptBlock {
+    /// What the transcript says when a prompt is refused in this state.
+    pub(crate) fn refusal(self) -> &'static str {
+        match self {
+            Self::NoProvider => ONBOARDING_PROMPT_REFUSED,
+            Self::NoModel => MODEL_PROMPT_REFUSED,
+        }
+    }
+}
+
+/// Shown when a prompt is submitted while unconfigured. It says the message
+/// was not sent: the composer keeps the text, and a prompt that merely
+/// produced nothing reads as a dropped keystroke.
+pub(crate) const ONBOARDING_PROMPT_REFUSED: &str =
+    "Not sent — no model provider is configured yet. Run /provider add to set one up.";
+
+/// Shown when a prompt is submitted in that state.
+pub(crate) const MODEL_PROMPT_REFUSED: &str =
+    "Not sent — no model is selected. Run /model to pick one.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentSwitchIntent {
@@ -1069,7 +1108,75 @@ impl Screen {
             command_error: None,
             expanded_items: HashSet::new(),
             next_cement_id: 1,
+            prompt_block: None,
         }
+    }
+
+    /// Start the session in the unconfigured state: say so in the transcript,
+    /// and open the provider form so the first run's answer is one keystroke
+    /// away rather than a command the user has to know about.
+    ///
+    /// Called at bootstrap, after `start_session` — the notice is a session
+    /// update, which only cements below a session header.
+    pub fn begin_provider_onboarding(&mut self) {
+        self.prompt_block = Some(PromptBlock::NoProvider);
+        self.open_provider_setup();
+    }
+
+    /// Providers work but nothing is selected: refuse prompts and open the
+    /// model picker, which is the remedy in the same way the provider form is
+    /// the remedy for having no provider at all.
+    pub fn begin_model_selection(&mut self) {
+        self.prompt_block = Some(PromptBlock::NoModel);
+        self.open_model_picker();
+    }
+
+    /// Cement a bootstrap-time line under the session header. Public because
+    /// what the provider registry found is decided in `runtime/`, which owns
+    /// the config, and reported here, which owns the transcript.
+    pub fn note_session(&mut self, message: &str) {
+        self.cement_session_update(message.to_string());
+    }
+
+    /// A provider was configured mid-session and the registry now has
+    /// something in it: accept prompts again, and put the model picker in
+    /// front of the user.
+    ///
+    /// The picker rather than an automatic choice: `/provider add` writes
+    /// `model = ""` and no `default_model`, so a freshly synced provider has
+    /// hundreds of models and no selected one. Choosing through the picker
+    /// runs the ordinary `/model` path, which announces and persists the
+    /// selection exactly as a manual switch does.
+    pub fn finish_provider_onboarding(&mut self) {
+        // Straight from one block to the next: the provider is usable and
+        // nothing is selected yet, so the picker follows the form.
+        match self.model.is_empty() {
+            true => self.begin_model_selection(),
+            false => self.prompt_block = None,
+        }
+    }
+
+    /// Why a prompt cannot be answered yet, if it cannot.
+    pub(crate) fn prompt_block(&self) -> Option<PromptBlock> {
+        self.prompt_block
+    }
+
+    /// Answer a prompt that has nowhere to go. The composer keeps its text, so
+    /// repeated Enter is possible; the notice is not repeated, because saying
+    /// the same sentence three times is noise, not emphasis.
+    pub(crate) fn refuse_blocked_prompt(&mut self, block: PromptBlock) {
+        let refusal = block.refusal();
+        let already_said = self
+            .cemented
+            .last()
+            .is_some_and(|item| match &item.content {
+                LiveContent::SessionUpdate(message) => message == refusal,
+                _ => false,
+            });
+        if already_said {
+            return;
+        }
+        self.cement_session_update(refusal.to_string());
     }
 
     pub fn pending_approval(&self) -> Option<&str> {
@@ -2271,6 +2378,12 @@ impl Screen {
         let persist = intent.persist;
         self.pending_model_switch = None;
         self.set_model(id);
+        // A session held open for want of a selection is now complete. The
+        // engine accepted the switch, which means it resolved the model to a
+        // registered provider — the exact condition the block was waiting on.
+        if self.prompt_block == Some(PromptBlock::NoModel) {
+            self.prompt_block = None;
+        }
         self.cement_session_metadata_update(persist);
         self.set_reasoning_effort(reasoning_effort);
         persist.then_some(UiEffect::PersistPreferences)

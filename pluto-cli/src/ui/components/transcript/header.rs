@@ -15,6 +15,10 @@ pub(crate) fn render_session_header(
     width: u16,
     theme: &Theme,
 ) -> Vec<Row> {
+    // A blank value after the `model` label reads as a rendering fault. An
+    // unconfigured session has no model, and saying so is the first half of
+    // the onboarding notice cemented directly below this header.
+    let model = if model.is_empty() { "not set" } else { model };
     if width >= TWO_COLUMN_MIN_WIDTH {
         render_wide(session_id, model, tip, width, theme)
     } else {

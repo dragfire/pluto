@@ -1,0 +1,24 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+╭───────────┬──────────────────────────────────────────────────────────────────╮
+│ ◉  >_  ◉  │ model    not set                                                 │
+│   PLUTO   │ session  7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa                    │
+╰───────────┴──────────────────────────────────────────────────────────────────╯
+Tip: stable tip
+
+• No model selected — pick one below, or press Esc and run /model later.
+────────────────────────────────────────────────────────────────────────────────
+Select a model (type to search)
+Tab/Shift+Tab provider • ↑↓ navigate • Enter save • Esc cancel
+
+ All    test 
+› model                            test        
+
+Thinking  [ Off ] 
+────────────────────────────────────────────────────────────────────────────────
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ›                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build]  transcript  ctx 0/200k  in 0  out 0

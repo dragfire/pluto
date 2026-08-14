@@ -56,6 +56,12 @@ pub(super) struct RunAppArgs<'a> {
     pub(super) agents: Vec<AgentChoice>,
     /// Built-in providers the `/provider add` overlay can configure.
     pub(super) providers: Vec<ProviderOption>,
+    /// What this run has to talk to. Anything but `Ready` starts onboarding
+    /// instead of an agent loop whose first act is to fail validation.
+    pub(super) provider_state: super::onboarding::ProviderState,
+    /// Rebuilds the provider registry when `/provider add` configures one
+    /// mid-session, so the session becomes usable without a restart.
+    pub(super) reloader: super::reload::ProviderReloader,
     /// CLI-local machine state (MRU lists). Owned by the effect executor, not
     /// by `ui/`.
     pub(super) cli_state: crate::state::CliState,
@@ -101,6 +107,8 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         agent,
         agents,
         providers,
+        provider_state,
+        reloader,
         cli_state,
         workspace,
         reasoning_effort,
@@ -109,7 +117,6 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     } = args;
     let runner = Arc::clone(runtime_session.runner());
     let event_rx = runtime_session.take_event_rx()?;
-    let input_rx = runtime_session.take_input_rx()?;
 
     let mut state = UiState::new(Arc::new(
         builtin_registry(&catalog, &models, &agents).map_err(|error| anyhow::anyhow!(error))?,
@@ -123,6 +130,11 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     // Tool-call rows drop this prefix; every path in the session shares it.
     state.set_workspace_root(workspace.clone());
     state.set_agent(agent);
+    // Cloned rather than moved: rebuilding the command registry after a
+    // provider reload needs the same agent list `builtin_registry` was first
+    // built from, and re-deriving it from the catalog is how the two would
+    // come to disagree.
+    let agent_choices = agents.clone();
     state.set_agent_catalog(agents);
     state.set_provider_catalog(providers);
     state.set_model(model);
@@ -131,6 +143,17 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     state.set_auto_approve(auto_approve);
     state.set_context_limit(context_limit);
     state.start_session(session_id)?;
+    for notice in provider_state.notices() {
+        state.note_session(&notice);
+    }
+    // The notices above explain what happened; these stop a prompt being
+    // accepted and put the remedy on screen — the form when there is no
+    // provider, the picker when there is no model.
+    if provider_state.needs_model() {
+        state.begin_model_selection();
+    } else if !provider_state.is_ready() {
+        state.begin_provider_onboarding();
+    }
     if !resumed.is_empty() {
         state.restore_transcript(&resumed, super::bootstrap::RESUMED_BLOCKS_SHOWN);
     }
@@ -176,14 +199,25 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         runtime_session.task_registrar(),
     );
     let cancel_signal = runtime_session.cancel_signal();
-    let loop_task = spawn_agent_loop(
-        mock_mode,
-        Arc::clone(&runner),
+    // No agent loop while unconfigured. `run_loop` validates the agent's
+    // provider before receiving anything, so starting it here would emit
+    // `unknown provider` into a transcript whose next line already explains
+    // that no provider has been chosen yet. Nothing sends on the input channel
+    // either: the reducer refuses prompts in this state.
+    //
+    // The receiver is held rather than dropped: a provider configured through
+    // the form reloads the registry and starts the loop then, on the same
+    // channel the runner has been holding the sender for since it was built.
+    let mut deferred_input_rx = Some(runtime_session.take_input_rx()?);
+    ensure_agent_loop(AgentLoopStart {
+        state: &state,
+        runner: &runner,
+        session: &mut runtime_session,
+        deferred_input_rx: &mut deferred_input_rx,
+        control: &control_tx,
         session_id,
-        input_rx,
-        control_tx,
-    );
-    runtime_session.own_task("actor_loop", loop_task);
+        mock_mode: mock_mode.clone(),
+    });
     let bridge_task =
         spawn_message_bridge(event_rx, control_rx, ui_tx.clone(), cancel_signal.clone());
     runtime_session.own_task("event_bridge", bridge_task);
@@ -215,8 +249,49 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
                     (needs_draw, outcome, LoopTimer::None)
                 }
                 Some(message) = ui_rx.recv() => {
-                    let (needs_draw, outcome) =
+                    // Noted before the message is consumed: the reducer closes
+                    // the overlay and cements the summary, and the registry is
+                    // rebuilt immediately afterwards so the provider the user
+                    // just configured is usable in this session.
+                    let provider_added = matches!(
+                        &message,
+                        UiMessage::Command(control::UiCommand::ProviderSetupFinished(Ok(_)))
+                    );
+                    // The engine only accepts a switch it could resolve to a
+                    // registered provider, so this is the moment a session
+                    // held open for want of a selection becomes answerable.
+                    let model_selected = matches!(
+                        &message,
+                        UiMessage::Agent(AgentEvent::ModelSwitchAccepted { .. })
+                    );
+                    let (mut needs_draw, outcome) =
                         handle_ui_message(message, &mut state, &deps, &mut host).await?;
+                    if model_selected {
+                        ensure_agent_loop(AgentLoopStart {
+                            state: &state,
+                            runner: &runner,
+                            session: &mut runtime_session,
+                            deferred_input_rx: &mut deferred_input_rx,
+                            control: &control_tx,
+                            session_id,
+                            mock_mode: mock_mode.clone(),
+                        });
+                    }
+                    if provider_added {
+                        apply_provider_reload(ProviderReloadArgs {
+                            reloader: &reloader,
+                            runner: &runner,
+                            state: &mut state,
+                            theme_catalog: deps.theme_catalog(),
+                            agents: &agent_choices,
+                            session: &mut runtime_session,
+                            deferred_input_rx: &mut deferred_input_rx,
+                            control: &control_tx,
+                            session_id,
+                            mock_mode: mock_mode.clone(),
+                        }).await;
+                        needs_draw = true;
+                    }
                     (needs_draw, outcome, LoopTimer::None)
                 }
                 _ = resize_frames.tick(), if host.renderer.resize_pending() => {
@@ -423,6 +498,138 @@ fn program_name() -> String {
         .and_then(|path| std::path::Path::new(path).file_name())
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "pluto".to_string())
+}
+
+/// Everything `apply_provider_reload` touches. A struct because the operation
+/// spans the three layers a mid-session reload has to keep in step — the
+/// engine's registry, the UI's catalogs, and the actor loop — and a
+/// ten-argument function hides which of them a change forgot.
+struct ProviderReloadArgs<'a> {
+    reloader: &'a super::reload::ProviderReloader,
+    runner: &'a Arc<AgentRunner>,
+    state: &'a mut UiState,
+    theme_catalog: &'a ThemeCatalog,
+    agents: &'a [AgentChoice],
+    session: &'a mut RuntimeSession,
+    /// The actor loop's receiver while no loop is running. Taken exactly once,
+    /// when a reload finally makes a loop worth starting.
+    deferred_input_rx: &'a mut Option<mpsc::Receiver<pluto_engine::agent::AgentInput>>,
+    control: &'a mpsc::Sender<control::UiCommand>,
+    session_id: &'a str,
+    mock_mode: Option<mock::MockMode>,
+}
+
+/// Adopt a provider added mid-session: rebuild the registry, hand the new
+/// catalog to the pickers, and start the actor loop if it was never started.
+///
+/// Every failure here is reported into the transcript rather than returned:
+/// the session is running and usable-or-not, and unwinding `run_app` over a
+/// provider that could not be reloaded would take the terminal down over
+/// exactly the situation this whole path exists to keep survivable.
+async fn apply_provider_reload(args: ProviderReloadArgs<'_>) {
+    let ProviderReloadArgs {
+        reloader,
+        runner,
+        state,
+        theme_catalog,
+        agents,
+        session,
+        deferred_input_rx,
+        control,
+        session_id,
+        mock_mode,
+    } = args;
+
+    let outcome = match reloader.reload(runner).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            state.note_session(&format!("Could not load the new provider: {error:#}"));
+            return;
+        }
+    };
+    for failure in &outcome.failures {
+        state.note_session(&super::onboarding::describe_failure(failure));
+    }
+    if !outcome.has_providers {
+        // Reached by a provider with no catalog to sync — opencode and
+        // lmstudio today. The section is written and the credential stored,
+        // but nothing named a model, so there is still nothing to select.
+        state.note_session(
+            "No models yet for that provider — list them under [models.*] in \
+             ~/.pluto/config.toml, then restart pluto.",
+        );
+        return;
+    }
+
+    let models = super::onboarding::selectable(outcome.models, &outcome.failures);
+    let registry = match builtin_registry(theme_catalog, &models, agents) {
+        Ok(registry) => registry,
+        Err(error) => {
+            // The old registry stays in place: a session whose `/model` lists
+            // the previous catalog is worse than nothing only if the new
+            // catalog also works, and here it does not.
+            state.note_session(&format!("Could not rebuild the command list: {error}"));
+            return;
+        }
+    };
+    state.reload_providers(Arc::new(registry), &models);
+
+    // Not started unconditionally: a reload that produced a working registry
+    // still leaves nothing *selected*, and `reload_providers` has just opened
+    // the model picker for exactly that reason.
+    ensure_agent_loop(AgentLoopStart {
+        state,
+        runner,
+        session,
+        deferred_input_rx,
+        control,
+        session_id,
+        mock_mode,
+    });
+}
+
+/// What starting the actor loop needs.
+struct AgentLoopStart<'a> {
+    state: &'a UiState,
+    runner: &'a Arc<AgentRunner>,
+    session: &'a mut RuntimeSession,
+    deferred_input_rx: &'a mut Option<mpsc::Receiver<pluto_engine::agent::AgentInput>>,
+    control: &'a mpsc::Sender<control::UiCommand>,
+    session_id: &'a str,
+    mock_mode: Option<mock::MockMode>,
+}
+
+/// Start the actor loop the moment the session can actually answer a prompt,
+/// and not one step before.
+///
+/// One predicate for all three callers — startup, a provider reload, a model
+/// switch — because starting early is unrecoverable: `run_loop` validates the
+/// active provider before receiving anything, fails when nothing is selected,
+/// and consumes the input receiver on its way out, so no later attempt can
+/// replace it. That is precisely the bug this function exists to make
+/// unrepresentable: the reload path started a loop against a registry that had
+/// just been built and a model that had not yet been chosen, which reproduced
+/// `invalid agent configuration: unknown provider:` and left the session with
+/// no loop at all.
+///
+/// `Screen::prompt_block` is the predicate because it is already the one that
+/// decides whether a prompt may be *submitted*. "May submit" and "may run"
+/// must not be two different answers.
+fn ensure_agent_loop(start: AgentLoopStart<'_>) {
+    if start.state.screen().prompt_block().is_some() {
+        return;
+    }
+    let Some(input_rx) = start.deferred_input_rx.take() else {
+        return;
+    };
+    let loop_task = spawn_agent_loop(
+        start.mock_mode,
+        Arc::clone(start.runner),
+        start.session_id,
+        input_rx,
+        start.control.clone(),
+    );
+    start.session.own_task("actor_loop", loop_task);
 }
 
 fn spawn_agent_loop(

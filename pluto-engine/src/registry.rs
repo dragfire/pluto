@@ -30,6 +30,12 @@ impl<T: ?Sized> Registry<T> {
         self.map.get(key).cloned()
     }
 
+    /// Whether nothing is registered. Callers use this to distinguish "built
+    /// with some failures" from "built nothing at all".
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     pub fn items(&self) -> impl Iterator<Item = (&String, &Arc<T>)> {
         self.map.iter()
     }

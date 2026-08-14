@@ -1,0 +1,27 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "text.join(\"\\n\")"
+---
+╭───────────┬──────────────────────────────────────────────────────────────────╮
+│ ◉  >_  ◉  │ model    not set                                                 │
+│   PLUTO   │ session  7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa                    │
+╰───────────┴──────────────────────────────────────────────────────────────────╯
+Tip: stable tip
+
+• No usable model provider. Add one below, or press Esc and fix 
+~/.pluto/config.toml:
+
+• Unavailable: provider "acme" needs credential ACME_API_KEY
+
+• Unavailable: provider configuration for "local" is invalid: missing base_url
+────────────────────────────────────────────────────────────────────────────────
+Add a provider
+↑↓ choose • Enter continue • Esc cancel
+
+› openrouter — Hundreds of models behind one key
+  lmstudio — A local LM Studio server
+────────────────────────────────────────────────────────────────────────────────
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ›                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build]  transcript  ctx 0/200k  in 0  out 0

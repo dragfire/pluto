@@ -17,7 +17,7 @@ use crate::config::CompactionMode;
 use crate::config::{EngineConfig, ModelCapability, ModelDescriptor, ReasoningEffort};
 use crate::credentials::Credentials;
 use crate::history::History;
-use crate::providers::{self, ProviderError};
+use crate::providers::{self, ProviderError, ProviderFailure};
 use crate::tools::{self, ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
 
 const DEFAULT_CONTEXT_TOKENS: u32 = 200_000;
@@ -117,6 +117,53 @@ impl RuntimeOptions {
     }
 }
 
+/// How far a built runtime is from being able to answer a prompt.
+///
+/// One value rather than the pair of booleans this replaced: "nothing is
+/// registered" and "the active selection resolves" are not independent, and
+/// the pair could encode a state that cannot exist (no providers, yet an
+/// active one resolving). The host maps this onto what it shows; the engine
+/// only reports what it found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderReadiness {
+    /// The active selection resolves to a registered provider.
+    Ready,
+    /// Providers are registered and the active selection names none of them.
+    /// The state `/provider add` leaves behind: it writes the section and no
+    /// `default_model`, so the next launch has models and no chosen one.
+    /// Starting the actor loop here reproduces `unknown provider`, because
+    /// `run_loop` validates the active provider before receiving anything.
+    NoActiveModel,
+    /// Nothing is registered: nothing was declared, or nothing declared could
+    /// be built. `provider_failures` distinguishes those two.
+    NoProviders,
+}
+
+impl ProviderReadiness {
+    fn resolve(
+        offline: bool,
+        providers: &providers::LlmProviderRegistry,
+        active_provider: &str,
+    ) -> Self {
+        // `offline` is the mock driver: it replaces the actor loop and answers
+        // prompts without a registry, so an empty registry there means
+        // "mocked", not "unusable" — reporting it as unusable sent every mock
+        // session into the model picker.
+        if offline || providers.get(active_provider).is_some() {
+            return Self::Ready;
+        }
+        match providers.is_empty() {
+            true => Self::NoProviders,
+            false => Self::NoActiveModel,
+        }
+    }
+
+    /// Whether a prompt can be answered as configured.
+    pub fn is_ready(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
 /// Fully wired runtime parts. The host owns task spawning and shutdown policy.
 pub struct RuntimeParts {
     pub runner: Arc<AgentRunner>,
@@ -126,6 +173,12 @@ pub struct RuntimeParts {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub auto_approve: bool,
     pub compaction_mode: CompactionMode,
+    /// Providers the config declared that are not in the registry, and why.
+    /// Empty when everything declared was built — including when nothing was
+    /// declared at all, which is the first-run state and not a failure.
+    pub provider_failures: Vec<ProviderFailure>,
+    /// How far this runtime is from being able to answer a prompt.
+    pub readiness: ProviderReadiness,
 }
 
 /// Non-interactive runtime inputs that are not sourced from the model catalog.
@@ -266,6 +319,10 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         reasoning_effort: None,
         auto_approve: options.approval == ApprovalPolicy::AutoApprove,
         compaction_mode: CompactionMode::Auto,
+        // `build_headless` constructs its one provider directly rather than
+        // from `[providers.*]`, so there is nothing that could have failed.
+        provider_failures: Vec::new(),
+        readiness: ProviderReadiness::Ready,
     })
 }
 
@@ -284,11 +341,20 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         compaction_mode,
     } = options;
 
-    let providers = if offline {
-        providers::LlmProviderRegistry::new()
+    // A declared provider that cannot be built does not stop the runtime being
+    // constructed: the failures travel to the host on `RuntimeParts`, which is
+    // what lets the TUI start, say which provider is unusable, and offer the
+    // form that fixes it. Aborting here printed one line to a terminal that had
+    // not been set up yet.
+    let (providers, provider_failures) = if offline {
+        (providers::LlmProviderRegistry::new(), Vec::new())
     } else {
-        providers::build_registry(&config.providers, &models, &credentials).await?
+        let build = providers::build_registry(&config.providers, &models, &credentials).await;
+        (build.registry, build.failures)
     };
+    // `offline` is the mock driver, which answers prompts without a registry;
+    // reporting it as provider-less would send the mock UI into onboarding.
+
     let context_tokens = choose_context_tokens(
         context_limit,
         models
@@ -323,6 +389,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
             .get(&active_model)
             .and_then(|model| model.max_output_size),
     ));
+    let readiness = ProviderReadiness::resolve(offline, &providers, spec.provider_id());
     let resolver = spec_resolver(
         Arc::clone(&catalog),
         models.clone(),
@@ -355,6 +422,8 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
         reasoning_effort,
         auto_approve,
         compaction_mode,
+        provider_failures,
+        readiness,
     })
 }
 
@@ -406,6 +475,40 @@ fn sized_agent(
             max_output_tokens,
         },
         context_tokens,
+    }
+}
+
+/// A rebuilt provider registry and the resolver that selects from it.
+pub struct ProviderReload {
+    pub registry: providers::LlmProviderRegistry,
+    pub resolver: SpecResolver,
+    pub failures: Vec<ProviderFailure>,
+}
+
+/// Rebuild the provider half of the runtime from a re-read config.
+///
+/// The provider registry is otherwise built once at launch, which made a
+/// provider configured mid-session unusable until the process was restarted —
+/// on a fresh install, that meant the first thing a new user had to do was
+/// quit. This is the same construction `build` performs, exposed on its own so
+/// a host can hand the result to [`AgentRunner::reload_providers`] instead of
+/// rebuilding the runner, its channels, and the tasks reading them.
+///
+/// The resolver is rebuilt with it, not reused: it closes over the model
+/// catalog, and a reload exists precisely because that catalog changed.
+pub async fn reload_providers(
+    config: &EngineConfig,
+    catalog: Arc<AgentCatalog>,
+    models: BTreeMap<String, ModelDescriptor>,
+    credentials: &Credentials,
+    context_limit: Option<u32>,
+    context_tokens: u32,
+) -> ProviderReload {
+    let build = providers::build_registry(&config.providers, &models, credentials).await;
+    ProviderReload {
+        registry: build.registry,
+        resolver: spec_resolver(catalog, models, context_limit, context_tokens),
+        failures: build.failures,
     }
 }
 
@@ -483,7 +586,57 @@ fn default_reasoning_effort(
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_CONTEXT_TOKENS, choose_context_tokens};
+    use super::{DEFAULT_CONTEXT_TOKENS, ProviderReadiness, choose_context_tokens, providers};
+    use crate::registry::Registry;
+    use std::sync::Arc;
+
+    fn registry_with(name: &str) -> providers::LlmProviderRegistry {
+        let mut registry: providers::LlmProviderRegistry = Registry::new();
+        registry.register(
+            name,
+            Arc::new(providers::openai_compatible(
+                reqwest::Client::new(),
+                "http://localhost:1234/v1",
+                "model".to_string(),
+                "key".to_string(),
+                "test",
+            )),
+        );
+        registry
+    }
+
+    /// The three states are decided from the registry alone, and they are not
+    /// independent: "nothing registered" and "the active one resolves" cannot
+    /// both hold, which is why this is one value and not two booleans.
+    #[test]
+    fn readiness_distinguishes_no_providers_from_no_selection() {
+        assert_eq!(
+            ProviderReadiness::resolve(false, &Registry::new(), "openrouter"),
+            ProviderReadiness::NoProviders
+        );
+        assert_eq!(
+            ProviderReadiness::resolve(false, &registry_with("openrouter"), ""),
+            ProviderReadiness::NoActiveModel
+        );
+        assert_eq!(
+            ProviderReadiness::resolve(false, &registry_with("openrouter"), "openrouter"),
+            ProviderReadiness::Ready
+        );
+    }
+
+    /// The mock driver replaces the actor loop and answers prompts without a
+    /// registry, so an empty one is "mocked", not "unusable". Reporting it as
+    /// unusable sent every `--mock` session into the model picker instead of
+    /// its scripted session.
+    #[test]
+    fn an_offline_runtime_is_ready_with_an_empty_registry() {
+        assert_eq!(
+            ProviderReadiness::resolve(true, &Registry::new(), ""),
+            ProviderReadiness::Ready
+        );
+        assert!(ProviderReadiness::Ready.is_ready());
+        assert!(!ProviderReadiness::NoActiveModel.is_ready());
+    }
 
     #[test]
     fn an_explicit_context_limit_outranks_the_catalog() {

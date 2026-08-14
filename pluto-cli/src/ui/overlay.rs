@@ -111,18 +111,22 @@ impl OverlayState {
                     picker.search_push(character);
                     OverlayAction::Noop
                 }
-                // Alt+S *saves*; Enter does not. Choosing a model is an
-                // experiment far more often than it is a change of default,
+                // Alt+S *saves*; Enter usually does not. Choosing a model is
+                // an experiment far more often than it is a change of default,
                 // and the preference writer rewrites `config.toml` wholesale
                 // without preserving comments — so making the common key the
                 // persisting one meant trying three models cost the user the
                 // formatting of a file they hand-authored.
+                //
+                // The exception is a session that has no model at all, where
+                // Enter saves: there is no default to protect, and not saving
+                // reopens this picker on every launch forever.
                 Key::Alt('s') | Key::Alt('S') => picker
                     .selection(true)
                     .map(model_switch_action)
                     .unwrap_or(OverlayAction::Noop),
                 Key::Enter => picker
-                    .selection(false)
+                    .selection(picker.persists_on_enter())
                     .map(model_switch_action)
                     .unwrap_or(OverlayAction::Noop),
                 Key::Ctrl(_) | Key::ShiftUp | Key::ShiftDown | Key::Noop => OverlayAction::Noop,
@@ -251,6 +255,52 @@ mod tests {
             reasoning_key: None,
             ..Default::default()
         }
+    }
+
+    fn picker_over(current_model: &str) -> OverlayState {
+        let models = [descriptor("openrouter/model", "openrouter")]
+            .iter()
+            .map(crate::ui::model_picker::ModelChoice::from_descriptor)
+            .collect();
+        OverlayState::model_picker(ModelPickerState::new(models, current_model, None))
+    }
+
+    /// Enter must *consult* the picker's mode, not assume one.
+    ///
+    /// Asserted through `handle_key` rather than by calling
+    /// `selection(persists_on_enter())` directly: a test that passes the flag
+    /// in itself proves only that the flag round-trips, and still passes when
+    /// the key handler ignores it — which is exactly the defect that shipped
+    /// a first run whose model choice was never written to `config.toml`.
+    #[test]
+    fn enter_persists_the_first_model_and_not_a_later_switch() {
+        assert_eq!(
+            picker_over("").handle_key(Key::Enter),
+            OverlayAction::CloseAndEmit(UiEffect::RequestModelSwitch {
+                id: "openrouter/model".to_string(),
+                reasoning_effort: None,
+                persist: true,
+            }),
+            "with no model configured there is no default to protect, so Enter saves"
+        );
+        assert_eq!(
+            picker_over("openrouter/model").handle_key(Key::Enter),
+            OverlayAction::CloseAndEmit(UiEffect::RequestModelSwitch {
+                id: "openrouter/model".to_string(),
+                reasoning_effort: None,
+                persist: false,
+            }),
+            "with a model already set, Enter stays session-only"
+        );
+        // Alt+S saves either way.
+        assert_eq!(
+            picker_over("openrouter/model").handle_key(Key::Alt('s')),
+            OverlayAction::CloseAndEmit(UiEffect::RequestModelSwitch {
+                id: "openrouter/model".to_string(),
+                reasoning_effort: None,
+                persist: true,
+            })
+        );
     }
 
     #[test]

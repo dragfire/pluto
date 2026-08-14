@@ -11,7 +11,7 @@ use futures::Stream;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::{ModelDescriptor, OpenRouterConfig, ProvidersConfig, ReasoningEffort};
+use crate::config::{EndpointConfig, ModelDescriptor, ProvidersConfig, ReasoningEffort};
 use crate::credentials::Credentials;
 use crate::history::Message;
 use crate::registry::{Named, Registry};
@@ -285,28 +285,15 @@ impl ProviderKind {
         )
     }
 
-    /// Build the provider instance for this kind, given the endpoint override
-    /// and model a config entry (catalog or bare) supplied.
+    /// Build the provider instance for this kind from a bare
+    /// `[providers.<kind>]` section: its endpoint override, its model, and the
+    /// key it declared inline, if any.
     ///
-    /// The single factory both the catalog path and the bare-`[providers.x]`
-    /// path call: the two used to construct an `OpenAiCompatibleProvider`
+    /// The single factory both the catalog path and the bare-section path go
+    /// through: the two used to construct an `OpenAiCompatibleProvider`
     /// independently, with credential lookup and endpoint normalization
     /// duplicated between them, which is exactly the drift this type exists
     /// to close off.
-    pub(crate) fn build(
-        self,
-        client: &reqwest::Client,
-        base_url: Option<&str>,
-        model: String,
-        credentials: &Credentials,
-    ) -> Result<Arc<dyn LlmProvider>> {
-        self.build_with_key(client, base_url, model, None, credentials)
-    }
-
-    /// Build for a bare `[providers.x]` model — one with no catalog entry, and
-    /// therefore no known capabilities. It gets tools (an agent needs them)
-    /// and no reasoning parameter, which is the only choice that cannot be
-    /// rejected. `pluto models sync` is what upgrades it to something better.
     pub(crate) fn build_with_key(
         self,
         client: &reqwest::Client,
@@ -399,12 +386,11 @@ pub fn credential_environment(
         .filter(|kind| provider_kind_is_configured(config, models, *kind))
         .map(|kind| kind.credential_env().to_string())
         .collect::<Vec<_>>();
-    names.extend(
-        config
-            .additional
-            .iter()
-            .map(|(name, provider)| provider_key_env(name, provider)),
-    );
+    // Custom endpoints only. A retired section's variable is deliberately not
+    // hidden: this list exists so a tool cannot echo back a key *this process
+    // authenticates with*, and nothing dials a retired provider. Stated
+    // because the omission is otherwise indistinguishable from an oversight.
+    names.extend(custom_endpoints(config).map(|(name, provider)| provider_key_env(name, provider)));
     names
 }
 
@@ -475,19 +461,55 @@ pub fn openai_compatible_for_model(
 
 /// The `[providers.<kind>]` section matching a [`ProviderKind`], if the
 /// config has one — the source of a base URL override for the bare path.
-fn endpoint_config(config: &ProvidersConfig, kind: ProviderKind) -> Option<&OpenRouterConfig> {
-    match kind {
-        ProviderKind::Openrouter => config.openrouter.as_ref(),
-        ProviderKind::Opencode => config.opencode.as_ref(),
-        ProviderKind::Lmstudio => config.lmstudio.as_ref(),
+fn endpoint_config(config: &ProvidersConfig, kind: ProviderKind) -> Option<&EndpointConfig> {
+    config.get(kind.as_str())
+}
+
+/// What a provider name means, decided once.
+///
+/// Three consumers need this answer — the registry builder, the catalog
+/// registrar, and the credential-hiding list — and before this they each
+/// answered it themselves, two of them with a bare `== "google"`. The enum is
+/// matched exhaustively (no `_` arm), so retiring another provider is a
+/// compile error at every site that has an opinion about it, rather than a
+/// string comparison someone forgets to add in one of three places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointKind<'a> {
+    /// A closed built-in: base URL, credential variable and anonymous
+    /// fallback all come from the kind.
+    BuiltIn(ProviderKind),
+    /// A provider Pluto implemented once and does not any more. The section
+    /// still parses — people have them in configs written years ago — but it
+    /// is neither constructible nor a generic endpoint: dialing whatever a
+    /// stale `[providers.google]` contains is not what its author asked for.
+    Retired(&'a str),
+    /// Anything else: an OpenAI-compatible endpoint that carries its own base
+    /// URL and credential variable.
+    Custom(&'a str),
+}
+
+/// The single place a `[providers.<name>]` key becomes a typed thing.
+///
+/// The retired list lives here and nowhere else.
+fn classify_endpoint(name: &str) -> EndpointKind<'_> {
+    if let Ok(kind) = ProviderKind::try_from(name) {
+        return EndpointKind::BuiltIn(kind);
+    }
+    match name {
+        "google" => EndpointKind::Retired(name),
+        other => EndpointKind::Custom(other),
     }
 }
 
-fn provider_key(
-    name: &str,
-    config: &OpenRouterConfig,
-    credentials: &Credentials,
-) -> Result<String> {
+/// The declared sections that carry their own base URL and credential
+/// variable, rather than inheriting defaults from a [`ProviderKind`].
+fn custom_endpoints(config: &ProvidersConfig) -> impl Iterator<Item = (&str, &EndpointConfig)> {
+    config
+        .iter()
+        .filter(|(name, _)| matches!(classify_endpoint(name), EndpointKind::Custom(_)))
+}
+
+fn provider_key(name: &str, config: &EndpointConfig, credentials: &Credentials) -> Result<String> {
     if let Some(key) = &config.api_key {
         return Ok(key.clone());
     }
@@ -526,11 +548,60 @@ fn resolve_credential(
         })
 }
 
-fn provider_key_env(name: &str, config: &OpenRouterConfig) -> String {
+fn provider_key_env(name: &str, config: &EndpointConfig) -> String {
     config
         .api_key_env
         .clone()
         .unwrap_or_else(|| format!("{}_API_KEY", name.to_ascii_uppercase()))
+}
+
+/// One provider that was declared and is not in the registry, and why.
+///
+/// A failure is reported rather than returned because a config may declare
+/// several providers and they fail independently: one `[providers.x]` missing
+/// its `base_url` used to discard every working endpoint beside it and abort
+/// the process, which is a strictly worse answer than running on the providers
+/// that *are* usable and saying which one was left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderFailure {
+    /// The `[providers.*]` section or `[models.*]` id that could not be built.
+    pub name: String,
+    /// The reason, already rendered — it names the section and what is missing,
+    /// which is the whole remedy.
+    pub reason: String,
+}
+
+impl ProviderFailure {
+    fn new(name: impl Into<String>, error: &ProviderError) -> Self {
+        Self {
+            name: name.into(),
+            reason: error.to_string(),
+        }
+    }
+}
+
+/// Everything [`build_registry`] could construct, and everything it could not.
+///
+/// Deliberately not a `Result`: "some providers work and some do not" is the
+/// ordinary state of a config that has been edited over time, not an error.
+/// The caller decides what an empty registry means — for the TUI it means
+/// onboarding, for `pluto run` it means the run cannot proceed.
+pub struct RegistryBuild {
+    pub registry: LlmProviderRegistry,
+    pub failures: Vec<ProviderFailure>,
+}
+
+impl RegistryBuild {
+    /// Whether nothing at all can be talked to.
+    pub fn is_empty(&self) -> bool {
+        self.registry.is_empty()
+    }
+
+    /// The failure reasons, one per line, for a caller that has one message to
+    /// spend on them.
+    pub fn reasons(&self) -> impl Iterator<Item = &str> {
+        self.failures.iter().map(|failure| failure.reason.as_str())
+    }
 }
 
 fn register_additional_catalog(
@@ -539,26 +610,39 @@ fn register_additional_catalog(
     config: &ProvidersConfig,
     models: &BTreeMap<String, ModelDescriptor>,
     credentials: &Credentials,
-) -> Result<()> {
-    for (provider_name, provider_config) in &config.additional {
+    failures: &mut Vec<ProviderFailure>,
+) {
+    for (provider_name, provider_config) in custom_endpoints(config) {
         if provider_config.provider_type != "openai" {
-            return Err(ProviderError::Unsupported {
-                provider: provider_name.clone(),
-                message: format!(
-                    "type {:?}; only \"openai\" is implemented",
-                    provider_config.provider_type
-                ),
-            });
+            failures.push(ProviderFailure::new(
+                provider_name,
+                &ProviderError::Unsupported {
+                    provider: provider_name.to_string(),
+                    message: format!(
+                        "type {:?}; only \"openai\" is implemented",
+                        provider_config.provider_type
+                    ),
+                },
+            ));
+            continue;
         }
-        let key = provider_key(provider_name, provider_config, credentials)?;
-        let base_url =
-            provider_config
-                .base_url
-                .as_deref()
-                .ok_or_else(|| ProviderError::Configuration {
-                    provider: provider_name.clone(),
+        let key = match provider_key(provider_name, provider_config, credentials) {
+            Ok(key) => key,
+            Err(error) => {
+                failures.push(ProviderFailure::new(provider_name, &error));
+                continue;
+            }
+        };
+        let Some(base_url) = provider_config.base_url.as_deref() else {
+            failures.push(ProviderFailure::new(
+                provider_name,
+                &ProviderError::Configuration {
+                    provider: provider_name.to_string(),
                     message: "missing base_url".to_string(),
-                })?;
+                },
+            ));
+            continue;
+        };
         let entries = models
             .iter()
             .filter(|(_, entry)| entry.provider == *provider_name)
@@ -575,7 +659,7 @@ fn register_additional_catalog(
                 "openai-compatible",
                 &descriptor,
             );
-            registry.register(provider_name.clone(), Arc::new(provider));
+            registry.register(provider_name.to_string(), Arc::new(provider));
             continue;
         }
         for (id, descriptor) in entries {
@@ -589,7 +673,6 @@ fn register_additional_catalog(
             registry.register(id.clone(), Arc::new(provider));
         }
     }
-    Ok(())
 }
 
 /// Build one provider instance per catalog entry and register it under the
@@ -610,105 +693,133 @@ fn register_catalog(
     config: &ProvidersConfig,
     models: &BTreeMap<String, ModelDescriptor>,
     credentials: &Credentials,
-) -> Result<()> {
+    failures: &mut Vec<ProviderFailure>,
+) {
     for (id, entry) in models {
-        if entry.provider == "google" {
-            return Err(ProviderError::Unsupported {
-                provider: entry.provider.clone(),
-                message: format!(
-                    "model {id:?} names a provider that is not implemented; point it at a supported provider"
-                ),
-            });
-        }
-        if config.additional.contains_key(&entry.provider) {
-            continue;
-        }
-        let kind = ProviderKind::try_from(entry.provider.as_str()).map_err(|err| {
-            ProviderError::Unsupported {
-                provider: entry.provider.clone(),
-                message: format!("model {id:?} names {err}"),
+        let kind = match classify_endpoint(&entry.provider) {
+            EndpointKind::BuiltIn(kind) => kind,
+            // Reported with its own message rather than through the generic
+            // unknown-provider branch, whose list of valid names no longer
+            // mentions a retired provider and would therefore be misleading.
+            EndpointKind::Retired(provider) => {
+                failures.push(ProviderFailure::new(
+                    id,
+                    &ProviderError::Unsupported {
+                        provider: provider.to_string(),
+                        message: format!(
+                            "model {id:?} names a provider that is not implemented; point it at a supported provider"
+                        ),
+                    },
+                ));
+                continue;
             }
-        })?;
+            // A declared custom section owns its own name: it is registered by
+            // `register_additional_catalog`, which knows its base URL. One
+            // that is *not* declared has no endpoint to dial, and falls
+            // through to the unknown-provider report below.
+            EndpointKind::Custom(provider) if config.has_endpoint(provider) => continue,
+            EndpointKind::Custom(provider) => {
+                failures.push(ProviderFailure::new(
+                    id,
+                    &ProviderError::Unsupported {
+                        provider: provider.to_string(),
+                        message: format!(
+                            "model {id:?} names {}",
+                            UnknownProviderKind {
+                                found: provider.to_string()
+                            }
+                        ),
+                    },
+                ));
+                continue;
+            }
+        };
         let endpoint = endpoint_config(config, kind);
         let base_url = endpoint.and_then(|cfg| cfg.base_url.as_deref());
         let configured_key = endpoint.and_then(|cfg| cfg.api_key.as_deref());
-        let provider =
-            kind.build_for_model(client, base_url, configured_key, entry, credentials)?;
-        registry.register(id.clone(), provider);
+        match kind.build_for_model(client, base_url, configured_key, entry, credentials) {
+            Ok(provider) => registry.register(id.clone(), provider),
+            Err(error) => failures.push(ProviderFailure::new(id, &error)),
+        }
     }
-    Ok(())
 }
 
+/// Build every provider the config declares.
+///
+/// Infallible by construction: each declared endpoint and each catalog entry
+/// is built independently, and one that cannot be built is recorded in
+/// [`RegistryBuild::failures`] rather than discarding the ones that can. A
+/// caller that needs a provider checks [`RegistryBuild::is_empty`].
 pub async fn build_registry(
     config: &ProvidersConfig,
     models: &BTreeMap<String, ModelDescriptor>,
     credentials: &Credentials,
-) -> Result<LlmProviderRegistry> {
+) -> RegistryBuild {
     let mut registry: LlmProviderRegistry = Registry::new();
+    let mut failures = Vec::new();
     let client = reqwest::Client::new();
 
-    if let Some(oc_cfg) = &config.opencode {
-        let provider = ProviderKind::Opencode.build_with_key(
-            &client,
-            oc_cfg.base_url.as_deref(),
-            oc_cfg.model.clone(),
-            oc_cfg.api_key.as_deref(),
-            credentials,
-        );
-        if !oc_cfg.model.is_empty() {
-            registry.add(provider?);
+    for (name, endpoint) in config.iter() {
+        let kind = match classify_endpoint(name) {
+            EndpointKind::BuiltIn(kind) => kind,
+            // A warning, not a failure: an unreferenced retired section is
+            // dead configuration, and refusing to start over it breaks
+            // sessions that never asked for that provider. The case that *is*
+            // reported — a catalog entry naming it, i.e. someone actually
+            // trying to use it — is handled in `register_catalog`, at the
+            // point of use. Registering it instead is what made the first use
+            // panic.
+            EndpointKind::Retired(name) => {
+                tracing::warn!(
+                    provider = %name,
+                    "[providers.{name}] is configured but that provider is not implemented; \
+                     the section is ignored. Remove it from your config to silence this."
+                );
+                continue;
+            }
+            // Registered by `register_additional_catalog`, which knows to
+            // require its base URL.
+            EndpointKind::Custom(_) => continue,
+        };
+        // A section without a model is an endpoint override for the catalog,
+        // not a selectable provider of its own: there is nothing to ask for.
+        // Built before the emptiness check so a credential error still
+        // surfaces on a section that names a model.
+        if endpoint.model.is_empty() {
+            continue;
         }
-    }
-
-    if let Some(or_cfg) = &config.openrouter {
-        let provider = ProviderKind::Openrouter.build_with_key(
+        match kind.build_with_key(
             &client,
-            or_cfg.base_url.as_deref(),
-            or_cfg.model.clone(),
-            or_cfg.api_key.as_deref(),
+            endpoint.base_url.as_deref(),
+            endpoint.model.clone(),
+            endpoint.api_key.as_deref(),
             credentials,
-        );
-        if !or_cfg.model.is_empty() {
-            registry.add(provider?);
-        }
-    }
-
-    // `google` parses (`ProvidersConfig::google`) but there is no working
-    // `GoogleProvider` to construct, so the section is skipped rather than
-    // registered — registering it is what made the first use panic.
-    //
-    // A warning, not a `bail!`: an unreferenced `[providers.google]` section is
-    // dead configuration, and refusing to start over it breaks sessions that
-    // never asked for google. The case that *is* fatal — a catalog entry whose
-    // `provider = "google"`, i.e. someone actually trying to use it — is
-    // rejected in `register_catalog` above, at the point of use.
-    if config.google.is_some() {
-        tracing::warn!(
-            "[providers.google] is configured but the google provider is not implemented; \
-             the section is ignored. Remove it from your config to silence this."
-        );
-    }
-
-    if let Some(lm_cfg) = &config.lmstudio {
-        // `build` never fails for lmstudio: it has an anonymous fallback, so
-        // there is no credential error path to surface here.
-        let provider = ProviderKind::Lmstudio.build(
-            &client,
-            lm_cfg.base_url.as_deref(),
-            lm_cfg.model.clone(),
-            credentials,
-        )?;
-        if !lm_cfg.model.is_empty() {
-            registry.add(provider);
+        ) {
+            Ok(provider) => registry.add(provider),
+            Err(error) => failures.push(ProviderFailure::new(name, &error)),
         }
     }
 
     // Registered last so a catalog id always wins over a bare provider name
     // that happens to collide with it.
-    register_catalog(&mut registry, &client, config, models, credentials)?;
-    register_additional_catalog(&mut registry, &client, config, models, credentials)?;
+    register_catalog(
+        &mut registry,
+        &client,
+        config,
+        models,
+        credentials,
+        &mut failures,
+    );
+    register_additional_catalog(
+        &mut registry,
+        &client,
+        config,
+        models,
+        credentials,
+        &mut failures,
+    );
 
-    Ok(registry)
+    RegistryBuild { registry, failures }
 }
 
 #[cfg(test)]
@@ -804,7 +915,6 @@ mod credential_tests {
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
-    use crate::config::GoogleConfig;
 
     fn catalog(entries: &[(&str, &str, &str)]) -> BTreeMap<String, ModelDescriptor> {
         entries
@@ -832,37 +942,40 @@ mod catalog_tests {
     /// that its neighbours read.
     #[test]
     fn catalog_registers_one_instance_per_model_id() {
-        let config = ProvidersConfig {
-            lmstudio: Some(OpenRouterConfig {
+        let mut config = ProvidersConfig::default();
+        config.insert(
+            "lmstudio",
+            EndpointConfig {
                 model: "local-model".to_string(),
                 base_url: Some("http://localhost:1234/v1".to_string()),
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
+            },
+        );
         let models = catalog(&[
             ("local/small", "lmstudio", "qwen-small"),
             ("local/large", "lmstudio", "qwen-large"),
         ]);
 
         let mut registry: LlmProviderRegistry = Registry::new();
+        let mut failures = Vec::new();
         register_catalog(
             &mut registry,
             &reqwest::Client::new(),
             &config,
             &models,
             &Credentials::default(),
-        )
-        .unwrap();
+            &mut failures,
+        );
 
+        assert!(failures.is_empty(), "{failures:?}");
         assert!(registry.get("local/small").is_some());
         assert!(registry.get("local/large").is_some());
         assert_eq!(registry.values().count(), 2);
     }
 
-    /// An endpoint with no anonymous fallback fails at startup with the name of
-    /// the variable to set, rather than building a provider that 401s on the
-    /// first turn.
+    /// An endpoint with no anonymous fallback is reported with the name of the
+    /// variable to set, rather than building a provider that 401s on the first
+    /// turn — and rather than taking the rest of the registry down with it.
     #[test]
     fn a_catalog_entry_without_its_credential_names_the_variable() {
         // Only meaningful when the ambient environment has no key; a developer
@@ -875,38 +988,46 @@ mod catalog_tests {
             "opencode",
             "deepseek-v4-flash-free",
         )]);
-        let error = register_catalog(
+        let mut failures = Vec::new();
+        register_catalog(
             &mut Registry::new(),
             &reqwest::Client::new(),
             &ProvidersConfig::default(),
             &models,
             &Credentials::default(),
-        )
-        .unwrap_err()
-        .to_string();
+            &mut failures,
+        );
+        let reason = failures
+            .first()
+            .map(|failure| failure.reason.clone())
+            .unwrap_or_default();
         assert!(
-            error.contains(ProviderKind::Opencode.credential_env()),
-            "{error}"
+            reason.contains(ProviderKind::Opencode.credential_env()),
+            "{reason}"
         );
     }
 
-    /// A typo in `provider` names a real endpoint or fails loudly at startup —
-    /// it must not silently produce a registry the session cannot dial.
+    /// A typo in `provider` is reported against the entry that carries it, and
+    /// the entry is left out of the registry — it must not silently produce an
+    /// id the session cannot dial.
     #[test]
-    fn catalog_rejects_an_unknown_provider() {
+    fn catalog_reports_an_unknown_provider_against_its_entry() {
         let models = catalog(&[("some/model", "openai", "gpt-4")]);
         let mut registry: LlmProviderRegistry = Registry::new();
-        let error = register_catalog(
+        let mut failures = Vec::new();
+        register_catalog(
             &mut registry,
             &reqwest::Client::new(),
             &ProvidersConfig::default(),
             &models,
             &Credentials::default(),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("some/model"), "{error}");
-        assert!(error.contains("openrouter"), "{error}");
+            &mut failures,
+        );
+        assert!(registry.get("some/model").is_none());
+        let failure = failures.first().expect("the bad entry is reported");
+        assert_eq!(failure.name, "some/model");
+        assert!(failure.reason.contains("some/model"), "{failure:?}");
+        assert!(failure.reason.contains("openrouter"), "{failure:?}");
     }
 
     #[test]
@@ -922,6 +1043,36 @@ mod catalog_tests {
         assert_eq!(
             chat_completions_url("https://opencode.ai/zen/v1/chat/completions"),
             "https://opencode.ai/zen/v1/chat/completions"
+        );
+    }
+
+    /// One classification, three consumers. Before this, the registry
+    /// builder, the catalog registrar and the credential list each decided
+    /// what a name meant on their own, two of them with a bare `== "google"`.
+    #[test]
+    fn a_section_name_classifies_the_same_way_everywhere() {
+        for kind in PROVIDER_KINDS {
+            assert_eq!(
+                classify_endpoint(kind.as_str()),
+                EndpointKind::BuiltIn(kind)
+            );
+        }
+        assert_eq!(classify_endpoint("google"), EndpointKind::Retired("google"));
+        assert_eq!(
+            classify_endpoint("dragfire"),
+            EndpointKind::Custom("dragfire")
+        );
+
+        // A retired section is not a custom endpoint, so nothing tries to
+        // build it from whatever it still contains.
+        let mut config = ProvidersConfig::default();
+        config.insert("google", EndpointConfig::default());
+        config.insert("dragfire", EndpointConfig::default());
+        assert_eq!(
+            custom_endpoints(&config)
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            vec!["dragfire"]
         );
     }
 
@@ -961,40 +1112,46 @@ mod catalog_tests {
     /// catalog entry naming it, covered below.
     #[tokio::test]
     async fn a_stray_google_section_is_ignored_rather_than_registered_or_fatal() {
-        let config = ProvidersConfig {
-            google: Some(GoogleConfig {
+        let mut config = ProvidersConfig::default();
+        config.insert(
+            "google",
+            EndpointConfig {
                 model: "gemini-2.0-flash".to_string(),
-            }),
-            ..Default::default()
-        };
+                ..Default::default()
+            },
+        );
 
-        let registry = build_registry(&config, &BTreeMap::new(), &Credentials::default())
-            .await
-            .expect("a stray [providers.google] must not stop the registry building");
+        let build = build_registry(&config, &BTreeMap::new(), &Credentials::default()).await;
         assert!(
-            registry.get("google").is_none(),
+            build.failures.is_empty(),
+            "a stray [providers.google] is skipped, not reported: {:?}",
+            build.failures
+        );
+        assert!(
+            build.registry.get("google").is_none(),
             "google must not be registered; registering it is what panicked"
         );
     }
 
-    /// A catalog entry naming `provider = "google"` gets the same fail-fast
-    /// treatment as `[providers.google]`, rather than falling into the
-    /// generic "unknown provider" branch (whose message no longer mentions
-    /// google as a valid option, so that path would be actively misleading).
+    /// A catalog entry naming `provider = "google"` is reported with its own
+    /// message rather than falling into the generic "unknown provider" branch,
+    /// whose list no longer mentions google as a valid option and would
+    /// therefore be actively misleading.
     #[test]
-    fn a_catalog_entry_naming_google_is_rejected_with_a_clear_error() {
+    fn a_catalog_entry_naming_google_is_reported_with_a_clear_reason() {
         let models = catalog(&[("some/model", "google", "gemini-2.0-flash")]);
-        let error = register_catalog(
+        let mut failures = Vec::new();
+        register_catalog(
             &mut Registry::new(),
             &reqwest::Client::new(),
             &ProvidersConfig::default(),
             &models,
             &Credentials::default(),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("some/model"), "{error}");
-        assert!(error.contains("not implemented"), "{error}");
+            &mut failures,
+        );
+        let failure = failures.first().expect("the entry is reported");
+        assert!(failure.reason.contains("some/model"), "{failure:?}");
+        assert!(failure.reason.contains("not implemented"), "{failure:?}");
     }
 }
 
@@ -1117,22 +1274,24 @@ mod usable_registry_tests {
             .mount(&server)
             .await;
 
-        let config = ProvidersConfig {
-            lmstudio: Some(OpenRouterConfig {
+        let mut config = ProvidersConfig::default();
+        config.insert(
+            "lmstudio",
+            EndpointConfig {
                 model: "unused-here".to_string(),
                 base_url: Some(server.uri()),
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
+            },
+        );
         let client = reqwest::Client::new();
 
         // Bare path: exactly what `build_registry` does with `[providers.lmstudio]`.
         let bare = ProviderKind::Lmstudio
-            .build(
+            .build_with_key(
                 &client,
                 Some(server.uri().as_str()),
                 "shared-model".to_string(),
+                None,
                 &Credentials::default(),
             )
             .unwrap();
@@ -1156,8 +1315,8 @@ mod usable_registry_tests {
             &config,
             &models,
             &Credentials::default(),
-        )
-        .unwrap();
+            &mut Vec::new(),
+        );
         let catalog_provider = registry.get("catalog/entry").unwrap();
 
         let history = vec![Message {
@@ -1184,9 +1343,9 @@ mod usable_registry_tests {
     #[tokio::test]
     async fn additional_openai_provider_registers_catalog_models() {
         let mut config = ProvidersConfig::default();
-        config.additional.insert(
+        config.insert(
             "dragfire".to_string(),
-            OpenRouterConfig {
+            EndpointConfig {
                 base_url: Some("https://example.test/v1".to_string()),
                 api_key: Some("test-key".to_string()),
                 ..Default::default()
@@ -1204,16 +1363,16 @@ mod usable_registry_tests {
 
         let registry = build_registry(&config, &models, &Credentials::default())
             .await
-            .unwrap();
+            .registry;
         assert!(registry.get("dragfire/gpt-5.4").is_some());
     }
 
     #[tokio::test]
     async fn additional_openai_provider_registers_its_bare_model_by_configured_name() {
         let mut config = ProvidersConfig::default();
-        config.additional.insert(
+        config.insert(
             "dragfire".to_string(),
-            OpenRouterConfig {
+            EndpointConfig {
                 model: "gpt-5.4".to_string(),
                 base_url: Some("https://example.test/v1".to_string()),
                 api_key: Some("test-key".to_string()),
@@ -1223,17 +1382,76 @@ mod usable_registry_tests {
 
         let registry = build_registry(&config, &BTreeMap::new(), &Credentials::default())
             .await
-            .unwrap();
+            .registry;
         assert!(registry.get("dragfire").is_some());
         assert!(registry.get("openai-compatible").is_none());
+    }
+
+    /// Providers fail independently. A config accumulates sections over time
+    /// and one of them going bad — a `base_url` deleted, a key revoked — used
+    /// to discard every working provider beside it and abort the process
+    /// before the UI existed. The usable ones must survive, and the unusable
+    /// one must be named.
+    #[tokio::test]
+    async fn one_unusable_section_does_not_discard_the_usable_ones() {
+        let mut config = ProvidersConfig::default();
+        config.insert(
+            "working",
+            EndpointConfig {
+                model: "gpt-5.4".to_string(),
+                base_url: Some("https://example.test/v1".to_string()),
+                api_key: Some("test-key".to_string()),
+                ..Default::default()
+            },
+        );
+        config.insert(
+            "broken",
+            EndpointConfig {
+                model: "gpt-5.4".to_string(),
+                api_key: Some("test-key".to_string()),
+                // No base_url: nothing to dial.
+                ..Default::default()
+            },
+        );
+
+        let build = build_registry(&config, &BTreeMap::new(), &Credentials::default()).await;
+
+        assert!(build.registry.get("working").is_some());
+        assert!(build.registry.get("broken").is_none());
+        assert!(!build.is_empty());
+        let failure = build.failures.first().expect("the bad section is reported");
+        assert_eq!(failure.name, "broken");
+        assert!(failure.reason.contains("missing base_url"), "{failure:?}");
+        assert_eq!(build.failures.len(), 1, "{:?}", build.failures);
+    }
+
+    /// The other half of the same contract: when nothing at all could be
+    /// built, the caller can tell — that is what sends the TUI to onboarding
+    /// instead of to a session with no provider behind it.
+    #[tokio::test]
+    async fn a_registry_with_nothing_usable_reports_itself_empty() {
+        let mut config = ProvidersConfig::default();
+        config.insert(
+            "broken",
+            EndpointConfig {
+                model: "gpt-5.4".to_string(),
+                api_key: Some("test-key".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let build = build_registry(&config, &BTreeMap::new(), &Credentials::default()).await;
+
+        assert!(build.is_empty());
+        assert_eq!(build.reasons().count(), 1);
     }
 
     #[test]
     fn additional_provider_default_credential_is_hidden_from_tools() {
         let mut config = ProvidersConfig::default();
-        config.additional.insert(
+        config.insert(
             "dragfire".to_string(),
-            OpenRouterConfig {
+            EndpointConfig {
                 base_url: Some("https://example.test/v1".to_string()),
                 ..Default::default()
             },

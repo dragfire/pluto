@@ -1861,6 +1861,133 @@ mod tests {
         }
     }
 
+    /// Every state a session can open in when it cannot answer a prompt yet,
+    /// rendered whole.
+    ///
+    /// The notices come from `ProviderState::notices` rather than being
+    /// retyped here, so the snapshot pins the copy the product actually
+    /// composes; retyping it would pin this test's opinion of it and go on
+    /// passing after the real wording changed. Each state pairs a transcript
+    /// notice with an overlay, and the pairing is the contract: an explanation
+    /// with no remedy on screen is the failure this whole path replaced.
+    #[test]
+    fn golden_onboarding_states() {
+        fn failure(name: &str, reason: &str) -> pluto_engine::providers::ProviderFailure {
+            pluto_engine::providers::ProviderFailure {
+                name: name.to_string(),
+                reason: reason.to_string(),
+            }
+        }
+        fn seed(state: &crate::runtime::onboarding::ProviderState) -> Screen {
+            let mut screen = Screen::new();
+            screen.set_provider_catalog(vec![
+                ProviderOption::new(
+                    "openrouter",
+                    "Hundreds of models behind one key",
+                    true,
+                    false,
+                ),
+                ProviderOption::new("lmstudio", "A local LM Studio server", false, false),
+            ]);
+            screen.set_model_catalog(&std::collections::BTreeMap::from([(
+                "test/model".to_string(),
+                pluto_engine::config::ModelDescriptor {
+                    id: "test/model".to_string(),
+                    provider: "test".to_string(),
+                    wire_model: "model".to_string(),
+                    ..Default::default()
+                },
+            )]));
+            screen.start_session("7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa", "stable tip");
+            for notice in state.notices() {
+                screen.note_session(&notice);
+            }
+            screen
+        }
+
+        let states = [
+            (
+                "missing",
+                crate::runtime::onboarding::ProviderState::Missing,
+            ),
+            (
+                "unusable",
+                crate::runtime::onboarding::ProviderState::Unusable(vec![
+                    failure("acme", "provider \"acme\" needs credential ACME_API_KEY"),
+                    failure(
+                        "local",
+                        "provider configuration for \"local\" is invalid: missing base_url",
+                    ),
+                ]),
+            ),
+            (
+                "no-model",
+                crate::runtime::onboarding::ProviderState::NoModel {
+                    warnings: Vec::new(),
+                },
+            ),
+            (
+                "degraded",
+                crate::runtime::onboarding::ProviderState::Ready {
+                    warnings: vec![failure(
+                        "acme",
+                        "provider \"acme\" needs credential ACME_API_KEY",
+                    )],
+                },
+            ),
+        ];
+
+        for (name, state) in states {
+            for width in [40u16, 80u16] {
+                let mut screen = seed(&state);
+                // The overlay each state opens is part of what is asserted:
+                // the remedy has to be on screen beside the explanation.
+                if state.needs_model() {
+                    screen.begin_model_selection();
+                } else if !state.is_ready() {
+                    screen.begin_provider_onboarding();
+                }
+                let frame = layout(&screen, width, 40, &Theme::dark());
+                let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
+                insta::assert_snapshot!(format!("onboarding-{name}-{width}"), text.join("\n"));
+            }
+        }
+    }
+
+    /// A prompt typed while the session cannot answer it: the refusal names
+    /// the remedy for *this* block, and the composer keeps what was typed.
+    ///
+    /// Both blocks are rendered because the wrong sentence is worse than none
+    /// — a user with a working provider and no model must not be told to add
+    /// a provider.
+    #[test]
+    fn golden_onboarding_refusals() {
+        for (name, open) in [("no-provider", true), ("no-model", false)] {
+            let mut screen = Screen::new();
+            screen.set_provider_catalog(vec![ProviderOption::new(
+                "openrouter",
+                "Hundreds of models behind one key",
+                true,
+                false,
+            )]);
+            screen.start_session("7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa", "stable tip");
+            if open {
+                screen.begin_provider_onboarding();
+            } else {
+                screen.begin_model_selection();
+            }
+            // Escape dismisses the overlay; the block does not go with it.
+            screen.handle_overlay_key(Key::Esc);
+            screen.set_input("summarize this repo".to_string());
+            let block = screen.prompt_block().expect("the session is blocked");
+            screen.refuse_blocked_prompt(block);
+
+            let frame = layout(&screen, 80, 40, &Theme::dark());
+            let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
+            insta::assert_snapshot!(format!("onboarding-refused-{name}"), text.join("\n"));
+        }
+    }
+
     /// Pin that the selected palette row is actually reversed-video (the ANSI
     /// `\x1b[7m` attribute must be present, not just the `▸` marker).
     #[test]

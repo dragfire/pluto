@@ -411,7 +411,14 @@ fn list_command() -> Result<()> {
         println!("{}", describe(choice.name, &stored, &cache));
         any = true;
     }
-    for name in config.providers.additional_names() {
+    // Everything else the config declares, in name order. Listing the
+    // built-ins first keeps the familiar ones at the top; nothing declared is
+    // omitted, whether or not this binary has a built-in entry for it.
+    for name in config
+        .providers
+        .names()
+        .filter(|name| !BUILT_IN_PROVIDERS.iter().any(|choice| choice.name == *name))
+    {
         println!("{}", describe(name, &stored, &cache));
         any = true;
     }

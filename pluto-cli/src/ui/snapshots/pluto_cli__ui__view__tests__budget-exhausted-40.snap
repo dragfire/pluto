@@ -3,7 +3,7 @@ source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
 ◉ >_ ◉  PLUTO
-model    
+model    not set
 session  session-id
 ────────────────────────────────────────
 Tip: tip

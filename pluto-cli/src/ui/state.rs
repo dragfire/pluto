@@ -152,6 +152,40 @@ impl UiState {
         Ok(())
     }
 
+    /// Cement a bootstrap-time line under the session header — what the
+    /// provider registry found, and what it could not build.
+    pub fn note_session(&mut self, message: &str) {
+        self.model.note_session(message);
+    }
+
+    /// Start the session unconfigured: refuse prompts and open the provider
+    /// form. Bootstrap-time, and only after `start_session`.
+    pub fn begin_provider_onboarding(&mut self) {
+        self.model.begin_provider_onboarding();
+    }
+
+    /// Providers work but nothing is selected: refuse prompts and open the
+    /// model picker. Bootstrap-time, like `begin_provider_onboarding`.
+    pub fn begin_model_selection(&mut self) {
+        self.model.begin_model_selection();
+    }
+
+    /// Adopt a provider registry rebuilt mid-session.
+    ///
+    /// The command registry is replaced along with the model catalog because
+    /// `/model`'s completions are built from that catalog: keeping the old
+    /// registry would leave the picker offering the models of a session that
+    /// no longer exists, and every new model unreachable by name.
+    pub fn reload_providers(
+        &mut self,
+        registry: Arc<CommandRegistry>,
+        models: &BTreeMap<String, ModelDescriptor>,
+    ) {
+        self.registry = registry;
+        self.model.set_model_catalog(models);
+        self.model.finish_provider_onboarding();
+    }
+
     /// Seed a resumed session's transcript onto a fresh model. Like
     /// `apply_config`, a bootstrap-time write that happens before any reducer
     /// transition — not a reducer path, and never called once the loop runs.
@@ -603,6 +637,114 @@ mod tests {
         assert_eq!(effects, vec![UiEffect::SubmitPrompt("hello".to_string())]);
         assert_eq!(state.screen().input_chars(), ""); // submit clears the buffer
         assert!(state.screen().is_busy());
+    }
+
+    /// The first-run contract: a prompt typed before any provider exists is
+    /// refused in the UI, so nothing reaches the engine to come back as
+    /// `unknown provider`, and the text stays in the composer.
+    #[test]
+    fn onboarding_refuses_prompts_and_keeps_the_composer_text() {
+        let mut state = UiState::new(test_registry());
+        state.start_session("session").expect("bundled tips");
+        state.begin_provider_onboarding();
+        // The form is open; the user dismisses it and types anyway.
+        state.reduce(UiEvent::Key(Key::Esc));
+        assert!(state.screen().provider_setup().is_none());
+
+        state.screen_mut().set_input("hello");
+        assert_eq!(state.reduce(UiEvent::Key(Key::Enter)), Vec::new());
+        assert_eq!(state.screen().input_chars(), "hello");
+        assert!(!state.screen().is_busy());
+
+        let refusals = |state: &UiState| {
+            state
+                .screen()
+                .cemented
+                .iter()
+                .filter(|item| {
+                    matches!(&item.content, LiveContent::SessionUpdate(message)
+                        if message == crate::ui::model::ONBOARDING_PROMPT_REFUSED)
+                })
+                .count()
+        };
+        assert_eq!(refusals(&state), 1);
+        // Repeating the answer verbatim is noise, so a second Enter does not
+        // cement a second copy.
+        assert_eq!(state.reduce(UiEvent::Key(Key::Enter)), Vec::new());
+        assert_eq!(refusals(&state), 1);
+    }
+
+    /// Onboarding opens the form itself: the remedy is in front of the user
+    /// rather than behind a command they would have to know exists. The
+    /// explanation is a separate line, so the same form can follow either the
+    /// first-run welcome or a list of unusable providers.
+    #[test]
+    fn onboarding_announces_itself_and_opens_the_provider_form() {
+        let mut state = UiState::new(test_registry());
+        state.start_session("session").expect("bundled tips");
+        state.note_session("No model provider yet");
+        state.begin_provider_onboarding();
+
+        assert!(state.screen().provider_setup().is_some());
+        assert!(state.screen().cemented.iter().any(|item| {
+            matches!(&item.content, LiveContent::SessionUpdate(message)
+                if message == "No model provider yet")
+        }));
+    }
+
+    /// The predicate the actor loop is started from.
+    ///
+    /// A reload that produces a working registry does not make the session
+    /// answerable: nothing is selected yet, and `run_loop` validates the
+    /// active provider before receiving anything — it fails on an unset model
+    /// and consumes the input receiver on its way out, so a loop started here
+    /// cannot be replaced by a later one. That shipped once: adding the first
+    /// provider printed `invalid agent configuration: unknown provider:` and
+    /// left the session with no loop at all. The block must survive the
+    /// reload and lift only when a model is accepted.
+    #[test]
+    fn a_provider_reload_without_a_model_keeps_the_session_blocked() {
+        let mut state = UiState::new(test_registry());
+        state.start_session("session").expect("bundled tips");
+        state.begin_provider_onboarding();
+        assert_eq!(
+            state.screen().prompt_block(),
+            Some(crate::ui::model::PromptBlock::NoProvider)
+        );
+
+        let models = std::collections::BTreeMap::from([(
+            "provider/model".to_string(),
+            ModelDescriptor {
+                id: "provider/model".to_string(),
+                provider: "provider".to_string(),
+                wire_model: "model".to_string(),
+                ..Default::default()
+            },
+        )]);
+        state.reload_providers(test_registry(), &models);
+
+        assert_eq!(
+            state.screen().prompt_block(),
+            Some(crate::ui::model::PromptBlock::NoModel),
+            "a reload with nothing selected must not report the session ready"
+        );
+
+        state
+            .screen_mut()
+            .request_model_switch("provider/model".to_string(), None, false);
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ModelSwitchAccepted {
+                id: "provider/model".to_string(),
+                reasoning_effort: None,
+                context_tokens: 200_000,
+            },
+        )));
+
+        assert_eq!(
+            state.screen().prompt_block(),
+            None,
+            "an accepted switch resolved to a registered provider, so the session can answer"
+        );
     }
 
     #[test]
