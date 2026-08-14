@@ -1229,6 +1229,112 @@ mod run_loop_integration {
     }
 
     #[tokio::test]
+    async fn per_call_approval_keeps_sibling_decisions_and_arguments_isolated() {
+        let workspace = tempfile::tempdir().unwrap();
+        let allowed_marker = workspace.path().join("allowed.txt");
+        let denied_marker = workspace.path().join("denied.txt");
+        let provider = ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![
+                    ToolCall {
+                        id: "allow-call".into(),
+                        name: "bash".to_string(),
+                        args: r#"{"command":"printf allowed > allowed.txt"}"#.to_string(),
+                    },
+                    ToolCall {
+                        id: "deny-call".into(),
+                        name: "bash".to_string(),
+                        args: r#"{"command":"printf denied > denied.txt"}"#.to_string(),
+                    },
+                ]),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                    usage: None,
+                },
+            ],
+            text_turn("after mixed approval"),
+        ]);
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+            "scripted",
+            Arc::new(provider),
+            vec![Arc::new(pluto_engine::tools::bash::BashTool)],
+            ExecutionContext::with_test_policy(workspace.path().to_path_buf()),
+        )
+        .await;
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("mixed-approval", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("run both".to_string()))
+            .await
+            .unwrap();
+
+        let (request_id, calls) = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalRequested { request_id, calls } => {
+                        break (request_id, calls);
+                    }
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].args,
+            r#"{"command":"printf allowed > allowed.txt"}"#
+        );
+        assert_eq!(calls[1].args, r#"{"command":"printf denied > denied.txt"}"#);
+
+        input_tx
+            .send(AgentInput::ApprovalCallResolved {
+                request_id: request_id.clone().into(),
+                call_id: "allow-call".into(),
+                decision: ApprovalDecision::AllowOnce,
+            })
+            .await
+            .unwrap();
+        input_tx
+            .send(AgentInput::ApprovalCallResolved {
+                request_id: request_id.into(),
+                call_id: "deny-call".into(),
+                decision: ApprovalDecision::Deny,
+            })
+            .await
+            .unwrap();
+
+        let mut saw_allow = false;
+        let mut saw_deny = false;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !(saw_allow && saw_deny) {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ToolResult { id, status, .. } if id == "allow-call" => {
+                        assert_eq!(status, pluto_engine::agent::ToolStatus::Ok);
+                        saw_allow = true;
+                    }
+                    AgentEvent::ToolResult {
+                        id, status, output, ..
+                    } if id == "deny-call" => {
+                        assert_eq!(status, pluto_engine::agent::ToolStatus::Err);
+                        assert!(output.contains("user denied host execution"));
+                        saw_deny = true;
+                    }
+                    AgentEvent::Error(message) => panic!("mixed approval faulted: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(allowed_marker).unwrap(), "allowed");
+        assert!(!denied_marker.exists());
+        loop_handle.abort();
+    }
+
+    #[tokio::test]
     async fn configured_sandbox_runner_does_not_request_approval() {
         let workspace = tempfile::tempdir().unwrap();
         let policy = ExecutionPolicy::new(Duration::from_secs(2), 4_096, Vec::new())

@@ -657,6 +657,12 @@ pub fn agent_arg(args: &[String]) -> Result<Option<String>> {
     valued_arg(args, "--agent").map(|value| value.map(|(value, _)| value))
 }
 
+/// Parse `--model <id>` / `--model=<id>` for frontends that share the normal
+/// model-selection bootstrap without sharing a TUI parser.
+pub fn model_arg(args: &[String]) -> Result<Option<String>> {
+    valued_arg(args, "--model").map(|value| value.map(|(value, _)| value))
+}
+
 /// Parse `--agent-file <path>` / `--agent-file=<path>`: load one agent
 /// definition and start on it. The only source allowed to shadow a built-in.
 pub fn agent_file_arg(args: &[String]) -> Result<Option<PathBuf>> {

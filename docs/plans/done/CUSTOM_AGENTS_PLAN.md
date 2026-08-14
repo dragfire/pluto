@@ -16,7 +16,7 @@ corrected here rather than left standing:
 ## Context
 
 The vision for pluto is that users **build their own agents** and run them through any
-frontend — TUI, headless (`pluto run`), the planned ACP server, and the planned DAG
+frontend — TUI, headless (`pluto run`), the ACP server, and the planned DAG
 pipeline. Today that is blocked in three places:
 
 1. **No agent module.** `pluto-engine/src/agent.rs` is 2198 lines mixing the agent
@@ -25,7 +25,7 @@ pipeline. Today that is blocked in three places:
    definition is frontend-neutral and about to grow a catalog, a loader, and a file format;
    it needs its own home.
 2. **No way to define a custom agent outside `config.toml`.** `[[agents]]` forces a
-   multi-line system prompt into a TOML string. `docs/plans/ACP_FRONTEND_PLAN.md` already
+   multi-line system prompt into a TOML string. `docs/plans/done/ACP_FRONTEND_PLAN.md` already
    wants `--agent-file`, and nothing implements it.
 3. **Agent switching is a lie.** `Ctrl+T` calls `Screen::toggle_mode()`
    (`pluto-cli/src/ui/model.rs:1284`), which flips a `Mode{Plan,Build}` enum and cements
@@ -419,7 +419,7 @@ record while the statusline carries the live indicator.
 
 ## Phase 6 — Docs
 
-`docs/ARCHITECTURE.md` agent section; `docs/plans/ACP_FRONTEND_PLAN.md` cross-ref
+`docs/ARCHITECTURE.md` agent section; `docs/plans/done/ACP_FRONTEND_PLAN.md` cross-ref
 (`--agent-file` is now real, and its TOML-spec assumption is superseded by the `.md`
 format); new `docs/AGENTS_AUTHORING.md` for the file format; **correct the proptest claim in
 `AGENTS.md`**; move nothing to `docs/plans/done/` until Phase 5 lands.

@@ -88,6 +88,67 @@ the protocol deliberately does not make the engine depend on one backend.
 Without `[tools.sandbox_runner]`, sandboxed bash calls fail closed and explain
 that no runner is configured.
 
+### ACP permissions
+
+`pluto acp` maps each engine approval request to one ACP
+`session/request_permission` request. The request contains the exact tool-call
+id and parsed arguments retained by the engine. The client can select:
+
+- `allow_once` — authorize only that call;
+- `allow_session` — remember the tool/reason grant for this ACP session;
+- `deny` — return a tool error to the model while sibling calls continue.
+
+Permission responses are scoped to the originating session, request id, and
+call id. Unknown options, cancelled permission requests, and transport errors
+deny the call. ACP sessions do not inherit grants from other sessions or from
+the TUI.
+
+## ACP command
+
+Start the protocol server with:
+
+```bash
+pluto acp [--agent NAME] [--agent-file PATH] [--model ID] [--context-limit TOKENS] [--yolo] [--verbose]
+```
+
+The command reserves stdout for ACP JSON-RPC. Diagnostics go to the normal
+Pluto log and, with `--verbose`, stderr. `--agent-file` uses the same Markdown
+`+++` frontmatter format as the TUI; the declared frontmatter name is
+authoritative.
+
+### Zed setup
+
+[Zed supports custom external ACP agents](https://zed.dev/docs/ai/external-agents)
+through its `agent_servers` settings. Open `zed: open settings file` and add
+an absolute path to the installed Pluto binary:
+
+```json
+{
+  "agent_servers": {
+    "pluto": {
+      "type": "custom",
+      "command": "/absolute/path/to/pluto",
+      "args": ["acp"],
+      "env": {}
+    }
+  }
+}
+```
+
+For a checkout under development, use `"command": "cargo"` and
+`"args": ["run", "--quiet", "-p", "pluto-cli", "--", "acp"]` instead.
+Configure the provider and credentials in Pluto's `~/.pluto/config.toml`; Zed
+does not supply the model configuration. Pluto v1 accepts text prompts and file
+resource links, plus empty MCP/additional-directory lists. File links are read
+through Zed when its `fs.readTextFile` capability is available, with a
+workspace-local fallback. Leave Zed MCP forwarding disabled for this entry
+until Pluto advertises that capability.
+
+Smoke-test the connection by selecting `pluto` in Zed's agent panel, opening a
+project, and sending a short prompt. A tool requiring host access should show
+Zed's permission prompt. If the agent does not appear or a turn fails, run
+Zed's `dev: open acp logs` command and inspect the initialize/session frames.
+
 ## Runtime limits
 
 `ExecutionPolicy` controls command timeout, tool output size, excluded

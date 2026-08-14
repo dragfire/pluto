@@ -89,10 +89,7 @@ pub async fn run() -> Result<()> {
     // says, so the flag always starts on the file the user pointed at.
     let agent_file_name = agent_file
         .as_deref()
-        .and_then(|path| path.file_stem())
-        .and_then(|stem| stem.to_str())
-        .filter(|stem| catalog.get(stem).is_some())
-        .map(str::to_string);
+        .and_then(|path| explicit_agent_name(&catalog, path));
     let active_agent = initial_agent(
         &config,
         &catalog,
@@ -213,7 +210,10 @@ fn spawn_catalog_refresh(cache: &pluto_engine::models::ModelsFile) {
 ///
 /// `--agent-file` comes last because it is the only source permitted to shadow
 /// a built-in.
-fn load_agent_catalog(config: &EngineConfig, agent_file: Option<&Path>) -> Result<AgentCatalog> {
+pub(super) fn load_agent_catalog(
+    config: &EngineConfig,
+    agent_file: Option<&Path>,
+) -> Result<AgentCatalog> {
     let agents_dir = agents_dir().context("Failed to resolve ~/.pluto/agents")?;
     let mut builder = AgentCatalog::builder()
         .with_builtins()
@@ -227,6 +227,16 @@ fn load_agent_catalog(config: &EngineConfig, agent_file: Option<&Path>) -> Resul
             .with_context(|| format!("failed to load agent file {}", path.display()))?;
     }
     Ok(builder.build())
+}
+
+/// Return the definition loaded from an explicit file. The frontmatter name
+/// is authoritative; deriving it from the path would select the wrong agent
+/// when `/tmp/reviewer.md` declares `name = "code-review"`.
+pub(super) fn explicit_agent_name(catalog: &AgentCatalog, path: &Path) -> Option<String> {
+    catalog.entries().find_map(|definition| {
+        matches!(definition.source(), AgentSource::File(source) if source == path)
+            .then(|| definition.name().to_string())
+    })
 }
 
 /// Flatten the catalog into the display-only shape `ui/` consumes, so no engine
@@ -274,7 +284,7 @@ fn provider_choices(config: &EngineConfig) -> Vec<ProviderOption> {
 /// last agent, then `[agent] active`. The legacy `[ui] mode` is consulted only
 /// when `[agent] active` is still the default, so an install that sat on `plan`
 /// keeps starting there once without overriding a real choice.
-fn initial_agent(
+pub(super) fn initial_agent(
     config: &EngineConfig,
     catalog: &AgentCatalog,
     cli_config: &CliConfig,
@@ -346,7 +356,7 @@ async fn print_sessions(db: &History) -> Result<()> {
     Ok(())
 }
 
-fn load_cli_config(config_path: &Path) -> CliConfig {
+pub(super) fn load_cli_config(config_path: &Path) -> CliConfig {
     // `CliConfig::load` takes `&str`. A non-UTF-8 config path is unreadable by
     // that API, and this function's contract is already "fall back to defaults
     // and say why", so it degrades here on the same terms as a parse failure.
@@ -405,7 +415,7 @@ fn resolve_initial_theme(
 /// warning here would have nowhere to go, and a missing log directory means the
 /// whole session's diagnostics are silently lost — the one thing a user needs
 /// when they come back to report what went wrong.
-fn init_tracing(
+pub(super) fn init_tracing(
     logs_dir: impl AsRef<Path>,
     filter: &str,
     enable_console: bool,

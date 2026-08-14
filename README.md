@@ -17,3 +17,13 @@ cargo run -p pluto-cli -- --mock
 ```
 
 For a configured provider, run `cargo run -p pluto-cli`.
+
+To connect an ACP-compatible editor such as Zed, use:
+
+```bash
+cargo run -p pluto-cli -- acp
+```
+
+The ACP server keeps stdout protocol-only. Use `--agent`, `--agent-file`,
+`--model`, `--context-limit`, or `--yolo` to select the same engine
+configuration available to the interactive CLI.

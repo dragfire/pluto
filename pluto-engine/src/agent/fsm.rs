@@ -20,6 +20,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             AgentInput::CancelRequested
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
+            | AgentInput::ApprovalCallResolved { .. }
             | AgentInput::AgentSwitchRequested { .. }
             | AgentInput::Steer(_)
             | AgentInput::StreamingStarted
@@ -47,6 +48,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::CancelRequested
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
+            | AgentInput::ApprovalCallResolved { .. }
             | AgentInput::AgentSwitchRequested { .. }
             | AgentInput::Steer(_)
             | AgentInput::ToolCompleted { .. }
@@ -67,6 +69,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             // A resolution for a different request id is stale — the batch it
             // approved is gone — so it must not release this one.
             AgentInput::ApprovalResolved { .. }
+            | AgentInput::ApprovalCallResolved { .. }
             | AgentInput::Prompt(_)
             | AgentInput::ShutdownRequested
             | AgentInput::AgentSwitchRequested { .. }
@@ -105,6 +108,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             | AgentInput::Prompt(_)
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
+            | AgentInput::ApprovalCallResolved { .. }
             | AgentInput::AgentSwitchRequested { .. }
             | AgentInput::Steer(_)
             | AgentInput::StreamingStarted
@@ -120,6 +124,7 @@ pub fn transition(state: AgentState, input: &AgentInput) -> AgentState {
             AgentInput::CancelRequested
             | AgentInput::ShutdownRequested
             | AgentInput::ApprovalResolved { .. }
+            | AgentInput::ApprovalCallResolved { .. }
             | AgentInput::AgentSwitchRequested { .. }
             | AgentInput::Steer(_)
             | AgentInput::StreamingStarted

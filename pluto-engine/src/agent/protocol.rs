@@ -158,6 +158,18 @@ pub enum AgentInput {
         request_id: ToolCallId,
         decision: ApprovalDecision,
     },
+    /// One call inside a pending approval batch was resolved individually.
+    ///
+    /// ACP presents one permission prompt per tool call, so a batch can come
+    /// back with a mix of allow-once, allow-session, and deny decisions. The
+    /// engine waits until every call in the pending batch has a decision and
+    /// then dispatches each call with the grant the user chose for that exact
+    /// call and arguments.
+    ApprovalCallResolved {
+        request_id: ToolCallId,
+        call_id: ToolCallId,
+        decision: ApprovalDecision,
+    },
     /// The frontend asked to switch the active agent.
     ///
     /// State-neutral: `run_loop` intercepts it before the FSM runs, so it never

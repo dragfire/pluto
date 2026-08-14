@@ -53,7 +53,7 @@ impl std::fmt::Debug for SecretString {
 }
 
 /// `~/.pluto/credentials.toml`.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Credentials {
     /// Provider name -> API key.

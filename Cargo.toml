@@ -3,6 +3,7 @@ resolver = "3"
 members = [
 	"repomap",
 	"pluto-engine",
+	"pluto-acp",
 	"pluto-cli",
 	"pluto-tui"
 ]

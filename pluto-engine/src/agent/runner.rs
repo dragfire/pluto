@@ -405,6 +405,28 @@ impl AgentRunner {
         Ok(())
     }
 
+    /// Resolve one call inside a pending approval batch.
+    ///
+    /// Frontends that present one prompt per tool call (ACP) use this instead
+    /// of [`resolve_approval`], which applies a single decision to every call
+    /// that still needs one. The actor waits until every call in the batch has
+    /// a decision and then dispatches each call with its own grant.
+    pub async fn resolve_approval_call(
+        &self,
+        request_id: impl Into<ToolCallId>,
+        call_id: impl Into<ToolCallId>,
+        decision: ApprovalDecision,
+    ) -> Result<()> {
+        self.input_tx
+            .send(AgentInput::ApprovalCallResolved {
+                request_id: request_id.into(),
+                call_id: call_id.into(),
+                decision,
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn emit(&self, event: AgentEvent) -> Result<()> {
         tracing::debug!("emit: {:?}", event);
         self.event_tx.send(event).await?;
@@ -550,6 +572,10 @@ impl AgentRunner {
         };
         // Mirror of ExecutingTools.pending -> JoinHandles, for hard-abort.
         let mut tool_handles: HashMap<ToolCallId, AbortOnDropHandle<Result<()>>> = HashMap::new();
+        // Decisions collected for the currently pending approval batch. Keyed
+        // by tool-call id so ACP can resolve one prompt per call without
+        // letting a mixed allow/deny answer leak into sibling calls.
+        let mut approval_decisions: HashMap<ToolCallId, ApprovalDecision> = HashMap::new();
         // CancellationToken for the live LLM task, if any.
         let mut llm_cancel: Option<CancellationToken> = None;
         let mut llm_handle: Option<AbortOnDropHandle<Result<()>>> = None;
@@ -668,6 +694,7 @@ impl AgentRunner {
                     .await?;
                 }
                 state = AgentState::Idle;
+                approval_decisions.clear();
                 self.apply_pending_agent(&mut pending_agent).await?;
                 continue;
             };
@@ -800,6 +827,7 @@ impl AgentRunner {
                 .await?;
                 state = AgentState::Idle;
                 tracker = None;
+                approval_decisions.clear();
                 self.apply_pending_agent(&mut pending_agent).await?;
                 continue;
             }
@@ -892,11 +920,68 @@ impl AgentRunner {
                     .ok_or_else(|| {
                         AgentError::Failure("approval set lost its originating call".to_string())
                     })?;
+                approval_decisions.clear();
                 next = AgentState::AwaitingApproval {
                     request_id,
                     calls: calls.clone(),
                     approval_reasons: approval_reasons.clone(),
                 };
+            }
+
+            if let (
+                AgentState::AwaitingApproval {
+                    request_id: current_request_id,
+                    calls,
+                    approval_reasons,
+                },
+                AgentInput::ApprovalResolved {
+                    request_id: resolved_request_id,
+                    decision,
+                },
+            ) = (&state, &input)
+                && current_request_id == resolved_request_id
+            {
+                // Legacy batch resolution: the same decision applies to every
+                // call that still needed one.
+                approval_decisions.clear();
+                for call in calls {
+                    if matches!(
+                        approval_reasons.get(&call.id),
+                        Some(GrantResolution::NeedsAsk(_))
+                    ) {
+                        approval_decisions.insert(call.id.clone(), *decision);
+                    }
+                }
+            }
+
+            if let (
+                AgentState::AwaitingApproval {
+                    request_id: current_request_id,
+                    calls,
+                    approval_reasons,
+                },
+                AgentInput::ApprovalCallResolved {
+                    request_id: resolved_request_id,
+                    call_id,
+                    decision,
+                },
+            ) = (&state, &input)
+                && current_request_id == resolved_request_id
+                && matches!(
+                    approval_reasons.get(call_id),
+                    Some(GrantResolution::NeedsAsk(_))
+                )
+            {
+                approval_decisions.insert(call_id.clone(), *decision);
+                let all_decided = approval_reasons.iter().all(|(call_id, reason)| {
+                    !matches!(reason, GrantResolution::NeedsAsk(_))
+                        || approval_decisions.contains_key(call_id)
+                });
+                if all_decided {
+                    next = AgentState::ExecutingTools {
+                        pending: calls.iter().map(|call| call.id.clone()).collect(),
+                    };
+                }
             }
 
             // The dimension that ran out, plus the calls that must be closed as
@@ -979,6 +1064,7 @@ impl AgentRunner {
                         .await?;
                 }
                 state = AgentState::Idle;
+                approval_decisions.clear();
                 self.apply_pending_agent(&mut pending_agent).await?;
                 continue;
             }
@@ -1025,6 +1111,7 @@ impl AgentRunner {
                 | AgentInput::CancelRequested
                 | AgentInput::ShutdownRequested
                 | AgentInput::ApprovalResolved { .. }
+                | AgentInput::ApprovalCallResolved { .. }
                 | AgentInput::AgentSwitchRequested { .. }
                 | AgentInput::StreamingStarted
                 | AgentInput::ReasoningStarted => {}
@@ -1129,58 +1216,40 @@ impl AgentRunner {
                     AgentState::ExecutingTools { .. },
                     AgentInput::ApprovalResolved {
                         request_id: resolved_id,
-                        decision,
+                        decision: _,
                     },
                 ) if request_id == resolved_id => {
-                    if *decision == ApprovalDecision::AllowSession {
-                        let mut session_grants = self
-                            .session_grants
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        for call in calls {
-                            if let Some(GrantResolution::NeedsAsk(reason)) =
-                                approval_reasons.get(&call.id)
-                            {
-                                session_grants.insert((call.name.clone(), *reason));
-                            }
-                        }
-                    }
-                    self.emit(AgentEvent::ToolBatch {
-                        calls: calls
-                            .iter()
-                            .map(|call| ToolBatchCall {
-                                id: call.id.as_str().to_string(),
-                                name: call.name.clone(),
-                            })
-                            .collect(),
-                    })
+                    self.dispatch_tool_batch(
+                        session_id,
+                        calls,
+                        approval_reasons,
+                        &approval_decisions,
+                        &mut tracker,
+                        &mut tool_handles,
+                    )
                     .await?;
-                    if let Some(tracker) = tracker.as_mut() {
-                        tracker.record_dispatched_calls(calls.len());
-                    }
-                    for call in calls {
-                        let grant = match approval_reasons.get(&call.id) {
-                            Some(GrantResolution::AutoApproved(_)) => {
-                                crate::tools::ExecutionGrant::host_approved()
-                            }
-                            Some(GrantResolution::NeedsAsk(_)) => match decision {
-                                ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => {
-                                    crate::tools::ExecutionGrant::host_approved()
-                                }
-                                ApprovalDecision::Deny => {
-                                    crate::tools::ExecutionGrant::host_denied()
-                                }
-                            },
-                            None => crate::tools::ExecutionGrant::sandboxed(),
-                        };
-                        let handle = AbortOnDropHandle::new(self.spawn_tool_task(
-                            session_id,
-                            call.clone(),
-                            grant,
-                            self.input_tx(),
-                        ));
-                        tool_handles.insert(call.id.clone(), handle);
-                    }
+                }
+                (
+                    AgentState::AwaitingApproval {
+                        request_id,
+                        calls,
+                        approval_reasons,
+                    },
+                    AgentState::ExecutingTools { .. },
+                    AgentInput::ApprovalCallResolved {
+                        request_id: resolved_id,
+                        ..
+                    },
+                ) if request_id == resolved_id => {
+                    self.dispatch_tool_batch(
+                        session_id,
+                        calls,
+                        approval_reasons,
+                        &approval_decisions,
+                        &mut tracker,
+                        &mut tool_handles,
+                    )
+                    .await?;
                 }
                 (
                     _,
@@ -1252,6 +1321,7 @@ impl AgentRunner {
                     .await?;
                 }
                 tracker = None;
+                approval_decisions.clear();
                 self.apply_pending_agent(&mut pending_agent).await?;
             }
         }
@@ -1332,6 +1402,79 @@ impl AgentRunner {
             },
         };
         self.emit(event).await
+    }
+
+    /// Emit the batch roster and spawn one tool task per call with its own
+    /// resolved grant.
+    ///
+    /// Shared by batch-wide and per-call approval resolution. `decisions` must
+    /// contain an entry for every call whose `approval_reasons` entry is
+    /// `NeedsAsk`; the caller enforces that before synthesizing the
+    /// `ExecutingTools` transition.
+    async fn dispatch_tool_batch(
+        self: &Arc<Self>,
+        session_id: &str,
+        calls: &[ToolCall],
+        approval_reasons: &HashMap<ToolCallId, GrantResolution>,
+        decisions: &HashMap<ToolCallId, ApprovalDecision>,
+        tracker: &mut Option<PromptTurnBudgetTracker>,
+        tool_handles: &mut HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>,
+    ) -> Result<()> {
+        {
+            let mut session_grants = self
+                .session_grants
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for call in calls {
+                if let Some(GrantResolution::NeedsAsk(reason)) = approval_reasons.get(&call.id)
+                    && decisions.get(&call.id) == Some(&ApprovalDecision::AllowSession)
+                {
+                    session_grants.insert((call.name.clone(), *reason));
+                }
+            }
+        }
+
+        self.emit(AgentEvent::ToolBatch {
+            calls: calls
+                .iter()
+                .map(|call| ToolBatchCall {
+                    id: call.id.as_str().to_string(),
+                    name: call.name.clone(),
+                })
+                .collect(),
+        })
+        .await?;
+        tracing::debug!(
+            batch_size = calls.len(),
+            "dispatching tool batch concurrently"
+        );
+        if let Some(tracker) = tracker.as_mut() {
+            tracker.record_dispatched_calls(calls.len());
+        }
+        for call in calls {
+            let grant = match approval_reasons.get(&call.id) {
+                Some(GrantResolution::AutoApproved(_)) => {
+                    crate::tools::ExecutionGrant::host_approved()
+                }
+                Some(GrantResolution::NeedsAsk(_)) => match decisions.get(&call.id) {
+                    Some(ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession) => {
+                        crate::tools::ExecutionGrant::host_approved()
+                    }
+                    Some(ApprovalDecision::Deny) | None => {
+                        crate::tools::ExecutionGrant::host_denied()
+                    }
+                },
+                None => crate::tools::ExecutionGrant::sandboxed(),
+            };
+            let handle = AbortOnDropHandle::new(self.spawn_tool_task(
+                session_id,
+                call.clone(),
+                grant,
+                self.input_tx(),
+            ));
+            tool_handles.insert(call.id.clone(), handle);
+        }
+        Ok(())
     }
 
     /// The single exit for an exhausted budget, shared by every dimension.

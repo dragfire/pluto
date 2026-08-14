@@ -17,6 +17,8 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 │                            drives ui::UiState, forwards AgentEvent     │
 │  runtime/headless.rs    — non-interactive `pluto run`: same engine,    │
 │                            JSONL event sink instead of a terminal      │
+│  runtime/acp.rs         — `pluto acp` bootstrap: config, catalog,     │
+│                            history, and stdio ACP server               │
 │  runtime/effects.rs     — UiEffect handlers (runner calls, db, theme)  │
 │  runtime/renderer.rs    — frame -> terminal bytes                     │
 │                                                                         │
@@ -73,6 +75,15 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 above rather than inside it: it is the terminal framework, not a stage in the
 request path.
 
+`pluto-cli` also depends on `pluto-acp`; the ACP crate depends only on
+`pluto-engine` and the pinned `agent-client-protocol` SDK. It does not import
+the TUI or any terminal renderer:
+
+```text
+pluto-cli --acp subcommand --> pluto-acp --sessions/events--> pluto-engine
+       \-- default TUI ------> pluto-engine
+```
+
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ pluto-tui (library) — application-independent terminal framework       │
@@ -99,8 +110,10 @@ See `pluto-tui/ARCHITECTURE.md` for the framework's own pipeline: the
 cement/live split, the append-once scrollback watermark, the three repaint
 strategies, and the inline viewport geometry. This document does not restate it.
 
-Verified against: `pluto-cli/src/runtime/bootstrap.rs`, `session.rs`,
-`event_loop.rs`, `headless.rs`; `pluto-cli/src/ui/mod.rs`; `pluto-engine/src/agent/`;
+Verified against: `pluto-cli/src/runtime/bootstrap.rs`, `runtime/acp.rs`,
+`session.rs`, `event_loop.rs`, `headless.rs`; `pluto-cli/src/ui/mod.rs`;
+`pluto-acp/src/lib.rs`, `state.rs`, `session.rs`, `event_map.rs`;
+`pluto-engine/src/agent/`;
 `providers/mod.rs`; `tools/mod.rs`, `tools/context.rs`, `tools/bash.rs`;
 `runtime.rs`, `history.rs`; `config.rs`; `pluto-tui/src/lib.rs`;
 `pluto-tui/Cargo.toml` (optional `markdown` feature); `pluto-cli/Cargo.toml`
@@ -188,7 +201,7 @@ the durable history is provider-valid and no cancelled work remains alive.
 
 - `Idle` — no turn in progress.
 - `AwaitingLlm { phase }` — an LLM stream is in flight (`spawn_llm_task`); `phase` is a data field (`Connecting` / `Streaming` / `Reasoning`), not a separate state — this collapsed a former three-state `Thinking`/`Streaming`/`Reasoning` split because the transition arms were identical (see the doc comment above `AgentState` in `agent/protocol.rs`).
-- `AwaitingApproval { request_id, calls, host_calls }` — the exact tool-call batch is persisted while the TUI asks whether its host-bound calls may run once. A stale response with another request id is ignored.
+- `AwaitingApproval { request_id, calls, approval_reasons }` — the exact tool-call batch is persisted while a frontend asks whether its host-bound calls may run. A stale response with another request id is ignored. The TUI resolves the batch together; ACP resolves each retained call independently, so sibling calls can be allowed, denied, or remembered for the session without changing one another.
 - `ExecutingTools { pending }` — one or more tool calls running concurrently; `pending` is the set of call IDs not yet reported back.
 - `Faulted(String)` — recoverable failure (network error, unknown provider, a tool call outside the agent's `ToolFilter`). A `Prompt` while `Faulted` starts a fresh turn. Budget exhaustion is deliberately *not* here: an operation that used its allowance did not fail, so it persists its partial work and returns to `Idle` with an `AgentEvent::BudgetExhausted` instead (see `agent::budget`).
 
@@ -200,7 +213,7 @@ Pure transition logic lives in the standalone `transition(state, input) -> state
 
 When `LlmCompleted` carries a non-empty `calls` list, `run_loop` emits one `AgentEvent::ToolBatch` announcing the whole batch, then calls `self.spawn_tool_task(...)` **once per call** (`agent/runner.rs`, the `AwaitingLlm -> ExecutingTools` arm), each producing its own `tokio::task::JoinHandle` stored in a `HashMap<ToolCallId, JoinHandle>`. This is not `futures::join_all` — the old document's claim was wrong on the specific primitive. The practical difference matters: because each call is an independently-tracked task, `CancelRequested` can `.abort()` each handle individually (`run_loop`'s `ExecutingTools` cancel arm), rather than needing the whole joined future to resolve.
 
-Each `spawn_tool_task` emits `ToolStarted`, calls `ToolRegistry::execute_call` with an unforgeable-in-downstream-crates `ExecutionGrant`, persists the result as a `Role::Tool` message, emits `ToolResult`, and reports `ToolCompleted`/`ToolFailed` back on the input channel. Persistence precedes the result event so cancellation cannot misclassify a completed call. `run_loop` first applies the static `ToolFilter`, then asks each tool for its execution requirement. A batch containing host-bound calls is retained in `AwaitingApproval`; only a matching `ApprovalResolved` can construct the crate-private host grant and dispatch it.
+Each `spawn_tool_task` emits `ToolStarted`, calls `ToolRegistry::execute_call` with an unforgeable-in-downstream-crates `ExecutionGrant`, persists the result as a `Role::Tool` message, emits `ToolResult`, and reports `ToolCompleted`/`ToolFailed` back on the input channel. Persistence precedes the result event so cancellation cannot misclassify a completed call. `run_loop` first applies the static `ToolFilter`, then asks each tool for its execution requirement. A batch containing host-bound calls is retained in `AwaitingApproval`; the TUI can resolve it with `ApprovalResolved`, while ACP uses `ApprovalCallResolved` so each exact retained call gets its own grant.
 
 ## Security posture — read this before assuming isolation
 
@@ -209,7 +222,7 @@ There is no broad `SecurityManager`, permission-profile hierarchy, or workspace-
 1. **`ToolFilter`** (`agent/runner.rs`, `pub enum ToolFilter { All, Subset(Vec<String>), None }`) — a static, per-`AgentSpec` allowlist checked once, when the model's tool calls arrive. It answers "may this agent type call this tool at all," not "should this specific invocation be allowed to touch this path/run this command." Calls outside the filter fault the whole turn (`run_loop`'s `LlmCompleted` handling, which turns a disallowed call into `LlmFailed`).
 2. **`ExecutionContext` path confinement** (`tools/context.rs`) — real and enforced for every filesystem tool. `resolve_existing` and `resolve_write_target` both canonicalize the target (`std::fs::canonicalize`), reject paths containing `..` components before that, and then require the canonical result to `starts_with(&self.workspace_root)` (`ensure_in_workspace`). All four fs tools route through this: `read.rs:87`, `edit.rs:54`, `list.rs:74` call `resolve_existing`; `write.rs:69` calls `resolve_write_target`. This is genuine sandboxing for filesystem access — it is the one place the old document's confidence was earned.
 3. **External sandbox runner** (`tools/bash.rs`, `tools/context.rs`) — `bash` defaults to `execution = "sandboxed"` and sends a versioned JSON request to the configured `[tools.sandbox_runner]` executable. The runner is the isolation boundary and may wrap a container, VM, or platform-native sandbox. Pluto supplies no permissive fallback: a missing runner is an error.
-4. **One-call host approval** — `execution = "host"` enters `AwaitingApproval`. The TUI shows the exact arguments and accepts allow-once or deny. Denial becomes a tool error so the model can recover. Headless mode has no trusted human channel and always denies. Host execution still strips provider credentials and enforces timeout/output limits, but otherwise has the user's OS authority.
+4. **One-call host approval** — `execution = "host"` enters `AwaitingApproval`. The TUI shows the exact arguments and accepts allow-once or deny; ACP presents one exact-call permission request and also supports an explicitly session-scoped grant. Denial becomes a tool error so the model can recover, and sibling calls continue. Headless mode has no trusted human channel and always denies. Host execution still strips provider credentials and enforces timeout/output limits, but otherwise has the user's OS authority.
 
 Net posture: filesystem tools are confined to the workspace; ordinary shell calls cross an externally configured isolation boundary; host shell authority is possible only after an interactive, request-scoped approval. The external runner remains responsible for the strength of its own isolation and cleanup of descendants.
 
@@ -267,9 +280,37 @@ Verified against `pluto-cli/src/runtime/event_loop.rs`, `pluto-cli/src/runtime/e
 
 ## Persistence
 
-`pluto-engine/src/history.rs` is the public session boundary. The CLI chooses the history path and owns its lifetime, but it cannot name the backend, inspect raw agent state, or perform interruption finalization. `History::resume` resolves the requested session, reconciles stale active work, and returns its typed transcript as one operation. The private `store/` module contains the `sqlx`-backed SQLite implementation. Schema v4 stores `HistoryEntry::Message`, `ToolCancelled`, and `TurnInterrupted` with a typed `InterruptionCause`. Cancellation finalization is one transaction: it inserts results only for unresolved calls, appends one interruption, and writes `Idle`.
+`pluto-engine/src/history.rs` is the public session boundary. The CLI chooses the history path and owns its lifetime, but it cannot name the backend, inspect raw agent state, or perform interruption finalization. `History::resume` resolves the requested session, reconciles stale active work, and returns its typed transcript as one operation. The private `store/` module contains the `sqlx`-backed SQLite implementation. Schema v4 stores `HistoryEntry::Message`, `ToolCancelled`, and `TurnInterrupted` with a typed `InterruptionCause`. Cancellation finalization is one transaction: it inserts results only for unresolved calls, appends one interruption, and writes `Idle`. ACP uses the same operation for `session/load`: transcript updates are replayed, but no provider or tool work is restarted implicitly.
 
 `pluto-engine/src/runtime.rs` owns live runtime construction. The CLI supplies host-owned choices—workspace, history lifetime, active agent/model, optional context override, and approval mode—as `RuntimeOptions`. The engine constructs provider and tool registries, derives credential exclusions and execution policy, sizes the history budget, builds the switch resolver, and wires channels. `RuntimeParts` returns only the capabilities the host needs for process/task lifecycle. Headless construction follows the same boundary through `HeadlessOptions`; it does not assemble providers, tools, policies, or an `AgentRunner` in the CLI.
+
+## ACP frontend
+
+`pluto acp` serves ACP v1 JSON-RPC over stdin/stdout. `pluto-acp` keeps one
+`SessionRuntime` per ACP session, with an independent engine runner, event
+forwarder, approval requests, and shutdown join set. `session/prompt` is
+supervised outside the ACP dispatch loop so `session/cancel`, permission
+responses, and multiple sessions remain live while a provider turn runs.
+
+The event mapping is typed: text and reasoning become message chunks; tool
+batches and results become `tool_call`/`tool_call_update`; usage becomes
+`usage_update`; notices and budget warnings become visible Pluto message chunks;
+budget exhaustion becomes a bounded ACP stop reason; engine failures become
+JSON-RPC errors. Tool approval requests carry the exact retained call arguments
+and offer allow-once, allow-for-session, and deny. A malformed or unknown
+permission choice fails closed.
+
+The implementation advertises durable `session/load`, text prompt blocks, and
+file resource links, with no MCP or additional-directory support. Images,
+audio, embedded resources, MCP servers, and additional roots are rejected with
+`InvalidParams` rather than silently ignored. A file resource link is resolved
+against the canonical session `cwd`; when the client advertises
+`fs.readTextFile`, Pluto requests the content from the client first so unsaved
+editor buffers are visible, then falls back to the workspace file if that
+request fails. Other resource URI schemes are rejected. Pluto's built-in tools
+still operate directly within the canonical session `cwd`. ACP transcript
+resume is supported across processes; in-flight provider/tool work is
+reconciled as interrupted and never resumed implicitly.
 
 On boot, persisted `AwaitingLlm`, `AwaitingApproval`, or `ExecutingTools` state is stale because no task survives the old process. Startup reconciles it idempotently with `ProcessEnded` before transcript restoration, restores partial reasoning/content and cancelled tools, and starts the actor in editable `Idle`. It never implicitly restarts provider or tool work. Graceful shutdown uses the same reconciliation path.
 
