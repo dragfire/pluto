@@ -253,6 +253,13 @@ fn model_switch_closes_the_palette_without_a_blank_band() {
     // window there would have retimed the three other tests sharing it.
     let fixture = package.join("fixtures/model-switch.jsonl");
     let server = start_playback(workspace, binary, &fixture);
+    // The subject of this test is a *rejected* switch, and mock playback builds
+    // no provider registry, so the rejection reads "invalid agent configuration:
+    // unknown provider for model …". Declared, because the harness otherwise
+    // treats that phrase as Pluto having failed — which is the point of the
+    // check everywhere else.
+    server.permit_failure("invalid agent configuration");
+    server.permit_failure("unknown provider");
     let started = server.capture_until(Duration::from_secs(15), |capture| {
         capture.contains(TURN_ONE[2])
     });
