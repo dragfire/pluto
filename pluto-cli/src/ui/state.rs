@@ -736,6 +736,7 @@ mod tests {
             AgentEvent::ModelSwitchAccepted {
                 id: "provider/model".to_string(),
                 reasoning_effort: None,
+                context_tokens: 200_000,
             },
         )));
 

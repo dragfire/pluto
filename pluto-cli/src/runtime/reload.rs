@@ -193,6 +193,7 @@ mod tests {
                     .with_builtins()
                     .build(),
             ),
+            None,
             200_000,
             paths,
         );
@@ -236,6 +237,7 @@ mod tests {
                     .with_builtins()
                     .build(),
             ),
+            None,
             200_000,
             paths,
         );
