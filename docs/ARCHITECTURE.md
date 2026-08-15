@@ -119,8 +119,6 @@ Verified against: `pluto-cli/src/runtime/bootstrap.rs`, `runtime/acp.rs`,
 `pluto-tui/Cargo.toml` (optional `markdown` feature); `pluto-cli/Cargo.toml`
 (crossterm 0.29 via pluto-tui, no rustyline).
 
-A `repomap` crate exists at the workspace root (`repomap/src/lib.rs`, `RepoMap::scan_workspace()` / `assemble()`) but nothing in `pluto-engine` or `pluto-cli` calls it (`grep -rn repomap pluto-engine/src pluto-cli/src` finds no references). It is not part of the running system — dead code, not a wired-in component. The old document's claim that it feeds the system prompt was false.
-
 ## Agent definition and the catalog (verified: `pluto-engine/src/agent/catalog.rs`)
 
 `pluto-engine/src/agent/` separates what an agent *is* from how one *runs*.
