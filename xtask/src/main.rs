@@ -192,7 +192,7 @@ fn merge(branch: &str) -> ExitCode {
         eprintln!("{error}");
         // A conflicted merge leaves the tree mid-merge; undo it so the failure
         // does not also cost the caller their working state.
-        let _ = git(&["merge", "--abort"]);
+        abort_merge();
         return ExitCode::FAILURE;
     }
 
@@ -204,14 +204,14 @@ fn merge(branch: &str) -> ExitCode {
             eprintln!("  {failure}");
             eprintln!("  reproduce: {}", command_line(step));
             eprintln!("  aborting the merge; master is unchanged");
-            let _ = git(&["merge", "--abort"]);
+            abort_merge();
             return ExitCode::FAILURE;
         }
     }
     if let Err(failure) = check_framework_boundary() {
         eprintln!("\n✗ framework boundary\n  {failure}");
         eprintln!("  aborting the merge; master is unchanged");
-        let _ = git(&["merge", "--abort"]);
+        abort_merge();
         return ExitCode::FAILURE;
     }
 
@@ -228,6 +228,19 @@ fn merge(branch: &str) -> ExitCode {
 
 fn current_branch() -> Result<String, String> {
     git(&["rev-parse", "--abbrev-ref", "HEAD"]).map(|name| name.trim().to_string())
+}
+
+/// Undo a half-finished merge, reporting a failure to undo it.
+///
+/// The callers all print "master is unchanged" beside this. If the abort
+/// itself fails that sentence is false and the caller is left mid-merge, so
+/// the error has to reach them — `let _ =` here made the reassuring message
+/// unconditional.
+fn abort_merge() {
+    if let Err(error) = git(&["merge", "--abort"]) {
+        eprintln!("  could not abort the merge: {error}");
+        eprintln!("  the working tree is still mid-merge; run `git merge --abort`");
+    }
 }
 
 fn git(args: &[&str]) -> Result<String, String> {
