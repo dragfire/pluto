@@ -516,6 +516,62 @@ pub struct ToolsConfig {
     /// How host-execution requirements are resolved before the UI is asked.
     #[serde(default)]
     pub approval: ApprovalPolicy,
+    /// Optional, explicitly enabled external web-search integration.
+    #[serde(default)]
+    pub web_search: Option<WebSearchConfig>,
+}
+
+/// Configuration for the provider-neutral `web_search` tool.
+///
+/// The section is opt-in because every query is sent to an external service.
+/// `provider` names the adapter, while the tool's request and result contract
+/// stays independent of that provider's wire format.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WebSearchConfig {
+    /// External network access is disabled unless this is explicitly true.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Backend adapter to construct.
+    #[serde(default = "default_web_search_provider")]
+    pub provider: String,
+    /// Providers attempted after `provider` when a request fails transiently.
+    /// The primary provider is removed from this list when the chain is built.
+    #[serde(default = "default_web_search_fallback_providers")]
+    pub fallback_providers: Vec<String>,
+    /// Optional environment variable containing the provider credential.
+    /// Providers with a built-in default may omit this; keyless providers do
+    /// not need credentials at all.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Optional API root, without the provider-specific endpoint path. The
+    /// selected backend supplies its own default when this is omitted.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Maximum time spent on one provider request, including response body.
+    #[serde(default = "default_web_search_timeout")]
+    pub timeout_secs: u64,
+    /// Result count used when the model omits `max_results`.
+    #[serde(default = "default_web_search_max_results")]
+    pub default_max_results: usize,
+}
+
+fn default_web_search_provider() -> String {
+    "tavily".to_string()
+}
+
+fn default_web_search_fallback_providers() -> Vec<String> {
+    ["tavily", "brave", "duckduckgo"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+fn default_web_search_timeout() -> u64 {
+    30
+}
+
+fn default_web_search_max_results() -> usize {
+    5
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -548,6 +604,7 @@ impl Default for ToolsConfig {
             command_timeout_secs: default_tool_command_timeout(),
             sandbox_runner: None,
             approval: ApprovalPolicy::Ask,
+            web_search: None,
         }
     }
 }
@@ -1005,6 +1062,43 @@ mod tests {
         assert_eq!(config.tools.command_timeout_secs, 30);
         // Unset fields keep their default rather than zeroing.
         assert_eq!(config.tools.max_file_bytes, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn web_search_is_disabled_by_default_and_has_safe_tavily_defaults() {
+        let config: EngineConfig = toml::from_str(
+            r#"
+            [agent]
+            active_provider = "lmstudio"
+            [providers.lmstudio]
+            model = "local-model"
+            "#,
+        )
+        .unwrap();
+        assert!(config.tools.web_search.is_none());
+
+        let config: EngineConfig = toml::from_str(
+            r#"
+            [agent]
+            active_provider = "lmstudio"
+            [providers.lmstudio]
+            model = "local-model"
+            [tools.web_search]
+            enabled = true
+            "#,
+        )
+        .unwrap();
+        let search = config.tools.web_search.unwrap();
+        assert!(search.enabled);
+        assert_eq!(search.provider, "tavily");
+        assert_eq!(
+            search.fallback_providers,
+            vec!["tavily", "brave", "duckduckgo"]
+        );
+        assert_eq!(search.api_key_env, None);
+        assert_eq!(search.base_url, None);
+        assert_eq!(search.timeout_secs, 30);
+        assert_eq!(search.default_max_results, 5);
     }
 
     #[test]

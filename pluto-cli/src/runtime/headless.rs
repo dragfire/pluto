@@ -18,7 +18,7 @@ use pluto_engine::tools::{ApprovalPolicy, ApprovalReason};
 
 use super::session;
 use crate::config::ensure_config_file;
-use crate::paths::{config_path, migrate_workspace_config};
+use crate::paths::{config_path, credentials_path, migrate_workspace_config};
 
 /// v2 adds the `budget_exhausted` and `warning` kinds. v1 closed `kind` to a
 /// fixed enum, so those are not an additive change to it — a v1 consumer
@@ -224,6 +224,12 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         runtime.max_file_bytes,
     )
     .with_approval(approval);
+    if let Some(web_search) = &config.tools.web_search {
+        runtime_options = runtime_options.with_web_search(
+            web_search.clone(),
+            pluto_engine::credentials::load(credentials_path()?),
+        );
+    }
     if let Some(sandbox_runner) = &runtime.sandbox_runner {
         runtime_options = runtime_options.with_sandbox_runner(
             sandbox_runner.executable.clone(),

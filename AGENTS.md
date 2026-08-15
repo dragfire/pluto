@@ -75,6 +75,14 @@ For any new integration, tool, provider, or configurable subsystem:
 - Present options with honest trade-offs, not a single correct answer.
 - Use ASCII box diagrams inline. Never write diagrams to `.md` files unless asked.
 
+## Design Before Code
+- For a new integration, tool, provider, or configurable subsystem, identify the stable domain contract and the volatile implementation details before editing.
+- Keep vendor or protocol-specific wire types and behavior inside an adapter. Expose a small provider-neutral interface only where the boundary is real.
+- When configuration selects an implementation, use a typed registry or factory when there are multiple implementations or a genuine extension point. Do not add an abstraction merely because one implementation exists.
+- Configuration must not promise more than the implementation supports. Unknown selections return a typed error; they must not panic or silently fall back.
+- Before implementation, briefly state the boundary, variation point, and failure modes. After implementation, review for accidental coupling, unnecessary abstraction, secret exposure, and untested failure paths.
+- Use this review checklist: what can vary independently, which code knows the external protocol, what happens for an unknown selection, and what happens when credentials, transport, or parsing fails?
+
 ## Communication Style
 - Be direct and neutral. No flattery. No "Great question!".
 - Be concise. No preamble or padding.
