@@ -19,5 +19,12 @@ default-members = [
 	"pluto-tui"
 ]
 
+# Inherited by every member with `license.workspace = true` /
+# `rust-version.workspace = true`. `rust-version` is the floor edition 2024
+# already implies; stating it makes cargo enforce what the README promises.
+[workspace.package]
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
 [profile.release]
 debug = 1
