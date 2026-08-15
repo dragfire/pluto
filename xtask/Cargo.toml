@@ -2,6 +2,8 @@
 name = "xtask"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
+rust-version.workspace = true
 publish = false
 
 # No dependencies on purpose. The gate must run when the workspace does not

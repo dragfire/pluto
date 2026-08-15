@@ -10,6 +10,7 @@ use pluto_tui::render::{Attributes, Region, RenderLine};
 use pluto_tui::text::{split_at_width, styled, truncate_plain};
 use pluto_tui::theme::Theme;
 
+#[derive(Debug)]
 pub struct PaletteView;
 
 impl RegionView for PaletteView {
@@ -191,6 +192,7 @@ fn palette_row(
     }
 }
 
+#[derive(Debug)]
 pub struct PaletteBehavior;
 
 impl Behavior for PaletteBehavior {

@@ -40,6 +40,7 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug)]
 pub struct WriteFileTool;
 
 impl Named for WriteFileTool {

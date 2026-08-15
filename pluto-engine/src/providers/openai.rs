@@ -2,6 +2,7 @@ use async_trait::async_trait;
 
 use crate::{
     config::{ReasoningEffort, ReasoningStyle},
+    credentials::SecretString,
     history::{Message, Role},
     providers::{
         LlmProvider, LlmRequestOptions, ProviderError, Result, SseStreamParser, StopReason,
@@ -12,6 +13,7 @@ use crate::{
     registry::Named,
 };
 
+#[derive(Debug)]
 pub struct OpenAiCompatibleProvider {
     client: reqwest::Client,
     /// The chat-completions URL, not the API root. Constructors normalize a
@@ -20,7 +22,7 @@ pub struct OpenAiCompatibleProvider {
     /// name literally and posted to the API root.
     endpoint: String,
     model: String,
-    api_key: String,
+    api_key: SecretString,
     name: &'static str,
     reasoning_key: Option<String>,
     /// How this *model* wants its reasoning level expressed, or that it wants
@@ -36,7 +38,7 @@ impl OpenAiCompatibleProvider {
         client: reqwest::Client,
         endpoint: String,
         model: String,
-        api_key: String,
+        api_key: SecretString,
         name: &'static str,
     ) -> Self {
         Self {
@@ -78,6 +80,7 @@ impl Named for OpenAiCompatibleProvider {
     }
 }
 
+#[derive(Debug)]
 pub struct OpenAiParser {
     tc_assembler: ToolCallAssembler,
     last_usage: Option<TokenUsage>,
@@ -332,7 +335,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let response = self
             .client
             .post(&self.endpoint)
-            .bearer_auth(&self.api_key)
+            .bearer_auth(self.api_key.expose())
             .json(&payload)
             .send()
             .await

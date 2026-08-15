@@ -92,12 +92,12 @@ pub type SpecResolver = Arc<dyn Fn(&AgentSelection) -> Result<Arc<dyn Agent>> + 
 /// What the runner is currently running, held together under one lock so a
 /// reader can never observe an agent paired with the model it was not resolved
 /// against.
+#[derive(Debug)]
 struct Active {
     selection: AgentSelection,
     spec: Arc<dyn Agent>,
 }
 
-#[allow(dead_code)]
 pub struct AgentRunner {
     history_store: Arc<History>,
     /// The providers this session can dial.
@@ -142,6 +142,33 @@ pub struct AgentRunner {
     /// growing count means more of the conversation just went away.
     trim_reported: AtomicUsize,
     compaction_mode: RwLock<CompactionMode>,
+}
+
+/// Hand-written because `resolver` is a boxed closure, which has no `Debug`
+/// and cannot be given one, and because the two channel halves say nothing a
+/// reader can use. What is reported is the state a stuck session is diagnosed
+/// from: which agent and model are live, and how much of the budget is spent.
+impl std::fmt::Debug for AgentRunner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentRunner")
+            .field("tools", &self.tools)
+            .field("execution_context", &self.execution_context)
+            .field("active", &self.active)
+            .field(
+                "resolver",
+                &match self.resolver.read() {
+                    Ok(resolver) if resolver.is_some() => "present",
+                    Ok(_) => "unset",
+                    Err(_) => "poisoned",
+                },
+            )
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("session_grants", &self.session_grants)
+            .field("trim_reported", &self.trim_reported)
+            .field("compaction_mode", &self.compaction_mode)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AgentRunner {
@@ -387,7 +414,6 @@ impl AgentRunner {
     }
 
     /// Clones the drive-channel sender so a background task can report back.
-    #[allow(dead_code)]
     fn input_tx(&self) -> mpsc::Sender<AgentInput> {
         self.input_tx.clone()
     }

@@ -20,6 +20,7 @@ use crate::render::{
 /// `TerminalCommand::NewLine` between rows — never after the final row), while
 /// cursor/screen state goes through `Backend::command`. Tests bind it to
 /// `VirtualTerminal`; `CrosstermBackend` is the production shape.
+#[derive(Debug)]
 pub struct FrameDriver<B> {
     backend: B,
     emission: EmissionState,
@@ -347,7 +348,16 @@ impl<B: Backend> FrameDriver<B> {
         }
 
         if result.is_err() {
-            let _ = self.backend.command(TerminalCommand::ResetScrollRegion);
+            // Best-effort cleanup: `result` is the failure being returned, and
+            // a terminal that will not take a reset cannot be repaired here.
+            // Logged rather than dropped so a mangled scroll region after a
+            // render failure has a cause in the log instead of only a symptom.
+            if let Err(error) = self.backend.command(TerminalCommand::ResetScrollRegion) {
+                tracing::warn!(
+                    ?error,
+                    "could not reset the scroll region after a failed frame"
+                );
+            }
         }
         for command in [
             TerminalCommand::ShowCursor,

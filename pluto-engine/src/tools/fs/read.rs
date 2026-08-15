@@ -45,6 +45,7 @@ struct ReadFileArgs {
     force: bool,
 }
 
+#[derive(Debug)]
 pub struct ReadFileTool;
 
 impl Named for ReadFileTool {

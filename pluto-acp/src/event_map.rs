@@ -24,6 +24,7 @@ use crate::session::{SessionRuntime, TurnEnd};
 /// The live event forwarder owns no engine state beyond the session handle.
 /// Keeping message ids here gives streaming chunks stable ACP identity without
 /// making ACP identifiers part of the engine event contract.
+#[derive(Debug)]
 pub struct EventForwarder {
     session: Arc<SessionRuntime>,
     assistant_message_id: MessageId,

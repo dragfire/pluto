@@ -50,6 +50,13 @@ For any new integration, tool, provider, or configurable subsystem:
 
 ### Errors
 - `pluto-engine` is a library: define error enums with `thiserror`. `pluto-cli` is a binary: use `anyhow` with `.context()` / `.with_context()`.
+- One deliberate exception: `Tool::execute` returns `anyhow::Result`, so
+  `pluto-engine/src/tools/` uses `anyhow` throughout. A tool's failure becomes
+  a string for the model either way — `ToolError`'s `From<anyhow::Error>`
+  collapses it at the registry boundary — so a typed enum per tool would buy
+  nothing and cost every tool author a variant. This is the only place in the
+  engine where `anyhow` is correct; it is written down so the next reader can
+  tell it from drift.
 - Attach context at the boundary where you have the useful detail — the path, the id, the config key — not at the top of the stack where it is gone.
 - Never silently discard a `Result` with `let _ =`. Either handle it, propagate with `?`, or log it with a `tracing` call that says what was lost.
 - No `unwrap()` / `expect()` in production paths. Both are fine in tests, where a panic *is* the failure report.

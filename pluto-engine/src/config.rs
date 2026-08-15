@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::agent::{AgentSpec, PromptTurnBudget};
+use crate::credentials::SecretString;
 use crate::tools::ApprovalPolicy;
 use std::collections::BTreeMap;
 use std::fs;
@@ -470,8 +471,13 @@ pub struct EndpointConfig {
     pub base_url: Option<String>,
     #[serde(rename = "type", default = "default_provider_type")]
     pub provider_type: String,
+    /// An inline key, which `credentials.rs` exists to discourage but serde
+    /// still accepts. `SecretString` rather than `String` so this type can
+    /// keep its derived `Debug`: it is a public field on a public config type,
+    /// so the derive would otherwise print a live key into any `{:?}` that
+    /// reaches a log.
     #[serde(default)]
-    pub api_key: Option<String>,
+    pub api_key: Option<SecretString>,
     #[serde(default)]
     pub api_key_env: Option<String>,
 }
@@ -795,6 +801,28 @@ mod tests {
     use super::*;
     use crate::agent::DEFAULT_MAX_ACTIVE_SECS;
     use crate::providers;
+
+    /// `EndpointConfig` derives `Debug` and `api_key` is a `pub` field on a
+    /// public type in a library crate, so the derive prints whatever the field
+    /// holds. With a `String` there it printed the live key; `SecretString`
+    /// is what keeps the derive safe. Asserted through a parsed config rather
+    /// than a hand-built struct, because the inline `api_key` arrives by
+    /// deserialization and `#[serde(transparent)]` is the part that makes the
+    /// swap invisible to the file format.
+    #[test]
+    fn an_inline_api_key_stays_out_of_the_endpoint_config_debug() {
+        let config: EndpointConfig =
+            toml::from_str(r#"api_key = "sk-or-v1-secret""#).expect("endpoint config");
+
+        let rendered = format!("{config:?}");
+
+        assert!(!rendered.contains("sk-or-v1-secret"), "{rendered}");
+        assert_eq!(
+            config.api_key.as_ref().map(SecretString::expose),
+            Some("sk-or-v1-secret"),
+            "redaction must not cost the value itself"
+        );
+    }
 
     fn write_config(dir: &std::path::Path, body: &str) -> PathBuf {
         let path = dir.join("pluto.toml");

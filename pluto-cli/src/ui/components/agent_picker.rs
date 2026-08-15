@@ -2,6 +2,7 @@ use crate::ui::components::{RegionView, ViewContext};
 use pluto_tui::render::{Attributes, Region, RenderLine};
 use pluto_tui::text::{styled, truncate_plain};
 
+#[derive(Debug)]
 pub struct AgentPickerView;
 
 impl RegionView for AgentPickerView {

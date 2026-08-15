@@ -18,6 +18,7 @@ use self::render::render_running;
 /// Lays out the transcript: every rendered cemented item is a semantic block,
 /// separated from the next rendered block (or live content) by one cement-owned
 /// blank row.
+#[derive(Debug)]
 pub struct TranscriptView;
 
 impl RegionView<TranscriptHints> for TranscriptView {

@@ -28,12 +28,15 @@ pub enum TurnEnd {
     Fault(String),
 }
 
+#[derive(Debug)]
+
 struct ActiveTurn {
     result_tx: Option<oneshot::Sender<TurnEnd>>,
     cancel: CancellationToken,
     request_cancellation: RequestCancellation,
 }
 
+#[derive(Debug)]
 pub struct SessionRuntime {
     session_id: String,
     workspace: PathBuf,

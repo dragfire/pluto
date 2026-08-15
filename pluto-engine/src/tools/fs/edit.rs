@@ -15,6 +15,7 @@ use crate::tools::fs::{
 };
 use crate::tools::{ExecutionContext, Tool, ToolOutput};
 
+#[derive(Debug)]
 pub struct EditFileTool;
 
 impl Named for EditFileTool {

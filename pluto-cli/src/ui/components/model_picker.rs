@@ -4,6 +4,7 @@ use crate::ui::components::{RegionView, ViewContext};
 use pluto_tui::render::{Attributes, Region, RenderLine, Span};
 use pluto_tui::text::{styled, truncate_plain};
 
+#[derive(Debug)]
 pub struct ModelPickerView;
 
 impl RegionView for ModelPickerView {

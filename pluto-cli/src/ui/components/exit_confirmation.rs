@@ -4,6 +4,7 @@ use crate::ui::components::{RegionView, ViewContext};
 use pluto_tui::render::Region;
 use pluto_tui::text::{styled, wrap_styled};
 
+#[derive(Debug)]
 pub struct ExitConfirmationView;
 
 impl RegionView for ExitConfirmationView {

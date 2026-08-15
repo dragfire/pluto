@@ -68,6 +68,7 @@ pub async fn serve(options: AcpServeOptions) -> anyhow::Result<()> {
 ///
 /// Exposed so protocol tests can drive the same production handler stack over
 /// in-memory [`agent_client_protocol::Channel`]s.
+#[derive(Debug)]
 pub struct PlutoAcpAgent {
     options: AcpServeOptions,
 }

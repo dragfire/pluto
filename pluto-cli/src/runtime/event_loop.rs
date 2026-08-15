@@ -183,7 +183,12 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         .renderer
         .render(&mut state, width, height, RenderIntent::Update)
     {
-        let _ = crossterm::terminal::disable_raw_mode();
+        // Best-effort: `error` is what the caller needs, but a terminal left
+        // in raw mode outlives this process, so a failure to restore it is
+        // worth a line of its own rather than silence.
+        if let Err(restore) = crossterm::terminal::disable_raw_mode() {
+            tracing::warn!(%restore, "could not leave raw mode after a render failure");
+        }
         return Err(error);
     }
 
@@ -647,7 +652,9 @@ fn spawn_agent_loop(
             tokio::spawn(async move {
                 let result = runner_for_loop.run_loop(&session_id, input_rx).await;
                 if let Err(error) = result {
-                    let _ = runner.emit(AgentEvent::Error(error.to_string())).await;
+                    if let Err(send) = runner.emit(AgentEvent::Error(error.to_string())).await {
+                        tracing::warn!(%send, "could not surface an error to the transcript");
+                    }
                 }
             })
         }
@@ -757,9 +764,18 @@ async fn handle_ui_message(
         ),
         UiMessage::Command(control_command) => {
             let command = UiCommand::from(control_command);
+            // Exhaustive rather than a `_` arm: `PromptDispatch` exists so
+            // double-submission is a type error instead of a boolean
+            // discipline, and a catch-all defaulting it would hand a new
+            // variant `SubmitToRunner` silently — which for anything that
+            // carries a prompt is the double-submit this type prevents.
+            // Only `Prompt` reaches a submitting effect; for the rest the
+            // value is inert and any variant is equivalent.
             let dispatch = match &command {
                 UiCommand::Prompt { dispatch, .. } => *dispatch,
-                _ => PromptDispatch::SubmitToRunner,
+                UiCommand::Cancel | UiCommand::Quit | UiCommand::ProviderSetupFinished(_) => {
+                    PromptDispatch::SubmitToRunner
+                }
             };
             (
                 state.reduce(UiEvent::App(PlutoEvent::Command(command))),

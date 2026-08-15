@@ -10,6 +10,7 @@ use pluto_tui::text::{styled, wrap_styled};
 /// `[mode] layout  ctx used/limit  in N  out N  model <id>  approvals auto`,
 /// one ink per segment drawn from the theme palette. The approval segment only
 /// appears while automatic host approval is active.
+#[derive(Debug)]
 pub struct StatusView;
 
 impl RegionView for StatusView {
