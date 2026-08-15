@@ -15,7 +15,9 @@ use crate::agent::{
 use crate::agent::{ResolvedHistoryBudget, ToolFilter};
 use crate::config::CompactionMode;
 use crate::config::{EngineConfig, ModelCapability, ModelDescriptor, ReasoningEffort};
-use crate::credentials::Credentials;
+use std::fmt;
+
+use crate::credentials::{Credentials, SecretString};
 use crate::history::History;
 use crate::providers::{self, ProviderError, ProviderFailure};
 use crate::tools::{self, ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
@@ -167,6 +169,7 @@ impl ProviderReadiness {
 }
 
 /// Fully wired runtime parts. The host owns task spawning and shutdown policy.
+#[derive(Debug)]
 pub struct RuntimeParts {
     pub runner: Arc<AgentRunner>,
     pub event_rx: mpsc::Receiver<AgentEvent>,
@@ -191,7 +194,7 @@ pub struct HeadlessOptions {
     provider_id: String,
     model: String,
     base_url: String,
-    api_key: String,
+    api_key: SecretString,
     api_key_env: String,
     budget: PromptTurnBudget,
     command_timeout: Duration,
@@ -218,7 +221,7 @@ impl HeadlessOptions {
             provider_id: provider_id.into(),
             model: model.into(),
             base_url: base_url.into(),
-            api_key: api_key.into(),
+            api_key: SecretString::from(api_key),
             api_key_env: api_key_env.into(),
             budget: PromptTurnBudget::default(),
             command_timeout: Duration::from_secs(30),
@@ -481,6 +484,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     })
 }
 
+#[derive(Debug)]
 struct RuntimeAgent {
     spec: AgentSpec,
     automatic: ResolvedHistoryBudget,
@@ -537,6 +541,20 @@ pub struct ProviderReload {
     pub registry: providers::LlmProviderRegistry,
     pub resolver: SpecResolver,
     pub failures: Vec<ProviderFailure>,
+}
+
+/// Hand-written because [`SpecResolver`] is a boxed closure, which has no
+/// `Debug` and cannot be given one. The resolver is reported as present or
+/// absent, which is the part a reader of a debug line can act on.
+impl fmt::Debug for ProviderReload {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProviderReload")
+            .field("registry", &self.registry)
+            .field("resolver", &"<closure>")
+            .field("failures", &self.failures)
+            .finish()
+    }
 }
 
 /// Rebuild the provider half of the runtime from a re-read config.
@@ -641,6 +659,7 @@ fn default_reasoning_effort(
 #[cfg(test)]
 mod tests {
     use super::{DEFAULT_CONTEXT_TOKENS, ProviderReadiness, choose_context_tokens, providers};
+    use crate::credentials::SecretString;
     use crate::registry::Registry;
     use std::sync::Arc;
 
@@ -652,7 +671,7 @@ mod tests {
                 reqwest::Client::new(),
                 "http://localhost:1234/v1",
                 "model".to_string(),
-                "key".to_string(),
+                SecretString::from("key"),
                 "test",
             )),
         );

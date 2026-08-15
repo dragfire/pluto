@@ -60,7 +60,10 @@ pub enum ClearMode {
 /// pre-compiled with explicit dimensions, and the controller reads the real
 /// terminal size directly.
 pub trait Backend {
-    type Error;
+    /// `Debug` so a failure can be reported. Without it a backend error can
+    /// only be propagated or dropped, and the driver's best-effort cleanup
+    /// path has nothing to say when it drops one.
+    type Error: std::fmt::Debug;
 
     /// Perform a non-text cursor/screen operation.
     fn command(&mut self, command: TerminalCommand) -> Result<(), Self::Error>;
@@ -77,6 +80,7 @@ pub trait Backend {
 ///
 /// Constructed by the normal runtime path and also exercised by integration
 /// tests over an in-memory writer (`CrosstermBackend<Vec<u8>>`).
+#[derive(Debug)]
 pub struct CrosstermBackend<W: Write> {
     out: BufWriter<W>,
 }
@@ -344,7 +348,7 @@ pub mod test {
     use crate::render::{RenderLine, encode_line};
 
     /// Records the exact lines + display widths it received.
-    #[derive(Clone, Default)]
+    #[derive(Debug, Clone, Default)]
     pub struct TestBackend {
         pub lines: Vec<RenderLine>,
         pub commands: Vec<TerminalCommand>,

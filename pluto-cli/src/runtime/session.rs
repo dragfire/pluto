@@ -70,6 +70,7 @@ impl ShutdownReport {
 /// and never awaited it); shutdown was whatever happened when the process
 /// exited and dropped everything at once. `own_task` makes that ownership
 /// explicit, and `shutdown` gives it a defined, observable end.
+#[derive(Debug)]
 pub struct RuntimeSession {
     runner: Arc<AgentRunner>,
     event_rx: Option<mpsc::Receiver<AgentEvent>>,

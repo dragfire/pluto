@@ -7,6 +7,7 @@ use crate::ui::model::{ApprovalAction, ApprovalState};
 use pluto_tui::render::{Attributes, Region, RenderLine, Span};
 use pluto_tui::text::{styled, wrap_styled};
 
+#[derive(Debug)]
 pub struct ApprovalView;
 
 impl RegionView for ApprovalView {

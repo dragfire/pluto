@@ -1,8 +1,8 @@
 use async_trait::async_trait;
-use std::fmt;
 
 use super::{CachedModel, CredentialCheck, ModelSource, ModelSourceError};
 use crate::config::{ModelCapability, ReasoningEffort, ReasoningStyle};
+use crate::credentials::SecretString;
 use crate::providers::openai_types::{CatalogEntry, ModelCatalog};
 
 /// The parameter names OpenRouter uses in `supported_parameters`. Named here
@@ -14,22 +14,12 @@ const PARAM_REASONING_EFFORT: &str = "reasoning_effort";
 const PARAM_INCLUDE_REASONING: &str = "include_reasoning";
 
 /// Reads `GET {base_url}/models` from an OpenRouter-shaped endpoint.
+#[derive(Debug)]
 pub struct OpenRouterSource {
     client: reqwest::Client,
     provider: String,
     base_url: String,
-    api_key: Option<String>,
-}
-
-impl fmt::Debug for OpenRouterSource {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("OpenRouterSource")
-            .field("provider", &self.provider)
-            .field("base_url", &self.base_url)
-            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .finish()
-    }
+    api_key: Option<SecretString>,
 }
 
 impl OpenRouterSource {
@@ -37,7 +27,7 @@ impl OpenRouterSource {
         client: reqwest::Client,
         provider: impl Into<String>,
         base_url: impl Into<String>,
-        api_key: Option<String>,
+        api_key: Option<SecretString>,
     ) -> Self {
         Self {
             client,
@@ -73,7 +63,7 @@ impl ModelSource for OpenRouterSource {
         // front of the same shape usually does not. Send the credential when
         // there is one and let the endpoint ignore it.
         if let Some(key) = &self.api_key {
-            request = request.bearer_auth(key);
+            request = request.bearer_auth(key.expose());
         }
         let response = request
             .send()
@@ -115,7 +105,7 @@ impl ModelSource for OpenRouterSource {
         let response = self
             .client
             .get(self.key_url())
-            .bearer_auth(key)
+            .bearer_auth(key.expose())
             .send()
             .await
             .map_err(|source| ModelSourceError::Transport {
@@ -436,7 +426,7 @@ mod tests {
             reqwest::Client::new(),
             "opencode",
             "http://127.0.0.1:1/v1",
-            Some("a-key".to_string()),
+            Some(SecretString::from("a-key")),
         );
 
         assert_eq!(
@@ -467,7 +457,7 @@ mod tests {
                 reqwest::Client::new(),
                 "openrouter",
                 format!("{}/v1", server.uri()),
-                Some("a-key".to_string()),
+                Some(SecretString::from("a-key")),
             );
 
             assert_eq!(

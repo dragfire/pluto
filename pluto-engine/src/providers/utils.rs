@@ -65,7 +65,7 @@ const THINK_CLOSE: &str = "</think>";
 /// they could still turn out to be the front of a tag, and released as soon as
 /// the next delta settles the question. Nothing is dropped — every byte leaves
 /// as either text or reasoning, including a `<think>` that never closes.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct ThinkSplitter {
     inside: bool,
     /// Bytes seen but not yet classifiable: a partial tag, or what follows one
@@ -137,6 +137,7 @@ fn partial_tag_suffix(text: &str, tag: &str) -> usize {
         .unwrap_or(0)
 }
 
+#[derive(Debug)]
 pub struct ToolCallAssembler {
     calls: BTreeMap<u32, ToolCall>,
 }

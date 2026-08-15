@@ -11,6 +11,7 @@ use pluto_tui::render::{Region, Span};
 use pluto_tui::text::{styled, truncate_plain, wrap_text};
 use pluto_tui::theme::Theme;
 
+#[derive(Debug)]
 pub struct InputView;
 
 impl RegionView for InputView {
@@ -139,6 +140,7 @@ fn last_row_width(content: &[String]) -> usize {
         .map_or(0, |line| UnicodeWidthStr::width(line.as_str()))
 }
 
+#[derive(Debug)]
 pub struct InputBehavior;
 
 impl Behavior for InputBehavior {

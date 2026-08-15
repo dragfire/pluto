@@ -419,7 +419,9 @@ pub async fn playback_fixture(
     match load_fixture(&path) {
         Ok(fixture) => play_automated(runner, fixture, input_rx, control_tx).await,
         Err(error) => {
-            let _ = runner.emit(AgentEvent::Error(error.to_string())).await;
+            if let Err(send) = runner.emit(AgentEvent::Error(error.to_string())).await {
+                tracing::warn!(%send, "could not surface a mock error to the transcript");
+            }
             let _ = send_control(&control_tx, UiCommand::Quit).await;
         }
     }
@@ -438,15 +440,20 @@ pub async fn playback_all_fixtures(
             play_automated(runner, fixture, input_rx, control_tx).await
         }
         Ok(_) => {
-            let _ = runner
+            if let Err(send) = runner
                 .emit(AgentEvent::Error(
                     "no bundled mock fixtures to play".to_string(),
                 ))
-                .await;
+                .await
+            {
+                tracing::warn!(%send, "could not surface a mock error to the transcript");
+            }
             let _ = send_control(&control_tx, UiCommand::Quit).await;
         }
         Err(error) => {
-            let _ = runner.emit(AgentEvent::Error(error.to_string())).await;
+            if let Err(send) = runner.emit(AgentEvent::Error(error.to_string())).await {
+                tracing::warn!(%send, "could not surface a mock error to the transcript");
+            }
             let _ = send_control(&control_tx, UiCommand::Quit).await;
         }
     }
@@ -496,18 +503,23 @@ pub async fn fixture_engine(
     let fixture = match load_fixture(&path) {
         Ok(fixture) => fixture,
         Err(error) => {
-            let _ = runner.emit(AgentEvent::Error(error.to_string())).await;
+            if let Err(send) = runner.emit(AgentEvent::Error(error.to_string())).await {
+                tracing::warn!(%send, "could not surface a mock error to the transcript");
+            }
             let _ = send_control(&control_tx, UiCommand::Quit).await;
             return;
         }
     };
     let fixture_segments = segments(&fixture);
     if fixture_segments.is_empty() {
-        let _ = runner
+        if let Err(send) = runner
             .emit(AgentEvent::Error(
                 "mock fixture has no replayable events".to_string(),
             ))
-            .await;
+            .await
+        {
+            tracing::warn!(%send, "could not surface a mock error to the transcript");
+        }
         return;
     }
 

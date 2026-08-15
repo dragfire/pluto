@@ -5,6 +5,7 @@ pub trait Named {
     fn name(&self) -> &'static str;
 }
 
+#[derive(Debug)]
 pub struct Registry<T: ?Sized> {
     map: HashMap<String, Arc<T>>,
 }

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::{EndpointConfig, ModelDescriptor, ProvidersConfig, ReasoningEffort};
-use crate::credentials::Credentials;
+use crate::credentials::{Credentials, SecretString};
 use crate::history::Message;
 use crate::registry::{Named, Registry};
 use std::collections::BTreeMap;
@@ -157,7 +157,7 @@ pub trait SseStreamParser: Send + 'static {
 }
 
 #[async_trait]
-pub trait LlmProvider: Named + Send + Sync {
+pub trait LlmProvider: Named + Send + Sync + std::fmt::Debug {
     // Returns a token stream
     async fn stream(
         &self,
@@ -276,7 +276,7 @@ impl ProviderKind {
     /// one exists.
     ///
     /// See [`resolve_credential`] for the order and why it is that order.
-    fn resolve_key(self, credentials: &Credentials) -> Result<String> {
+    fn resolve_key(self, credentials: &Credentials) -> Result<SecretString> {
         resolve_credential(
             self.as_str(),
             self.credential_env(),
@@ -299,7 +299,7 @@ impl ProviderKind {
         client: &reqwest::Client,
         base_url: Option<&str>,
         model: String,
-        configured_key: Option<&str>,
+        configured_key: Option<&SecretString>,
         credentials: &Credentials,
     ) -> Result<Arc<dyn LlmProvider>> {
         let descriptor = ModelDescriptor {
@@ -313,12 +313,12 @@ impl ProviderKind {
         self,
         client: &reqwest::Client,
         base_url: Option<&str>,
-        configured_key: Option<&str>,
+        configured_key: Option<&SecretString>,
         descriptor: &ModelDescriptor,
         credentials: &Credentials,
     ) -> Result<Arc<dyn LlmProvider>> {
         let key = configured_key
-            .map(ToOwned::to_owned)
+            .cloned()
             .map(Ok)
             .unwrap_or_else(|| self.resolve_key(credentials))?;
         let base_url = base_url.unwrap_or_else(|| self.default_base_url());
@@ -421,7 +421,7 @@ pub fn openai_compatible(
     client: reqwest::Client,
     base_url: &str,
     model: String,
-    api_key: String,
+    api_key: SecretString,
     name: &'static str,
 ) -> openai::OpenAiCompatibleProvider {
     openai::OpenAiCompatibleProvider::new(
@@ -443,7 +443,7 @@ pub fn openai_compatible(
 pub fn openai_compatible_for_model(
     client: reqwest::Client,
     base_url: &str,
-    api_key: String,
+    api_key: SecretString,
     name: &'static str,
     descriptor: &ModelDescriptor,
 ) -> openai::OpenAiCompatibleProvider {
@@ -509,7 +509,11 @@ fn custom_endpoints(config: &ProvidersConfig) -> impl Iterator<Item = (&str, &En
         .filter(|(name, _)| matches!(classify_endpoint(name), EndpointKind::Custom(_)))
 }
 
-fn provider_key(name: &str, config: &EndpointConfig, credentials: &Credentials) -> Result<String> {
+fn provider_key(
+    name: &str,
+    config: &EndpointConfig,
+    credentials: &Credentials,
+) -> Result<SecretString> {
     if let Some(key) = &config.api_key {
         return Ok(key.clone());
     }
@@ -533,15 +537,15 @@ fn resolve_credential(
     env_name: &str,
     credentials: &Credentials,
     anonymous_fallback: Option<&str>,
-) -> Result<String> {
+) -> Result<SecretString> {
     if let Ok(key) = std::env::var(env_name) {
-        return Ok(key);
+        return Ok(SecretString::from(key));
     }
     if let Some(key) = credentials.get(provider) {
-        return Ok(key.to_string());
+        return Ok(SecretString::from(key));
     }
     anonymous_fallback
-        .map(ToOwned::to_owned)
+        .map(SecretString::from)
         .ok_or_else(|| ProviderError::Authentication {
             provider: provider.to_string(),
             credential: env_name.to_string(),
@@ -586,6 +590,7 @@ impl ProviderFailure {
 /// ordinary state of a config that has been edited over time, not an error.
 /// The caller decides what an empty registry means — for the TUI it means
 /// onboarding, for `pluto run` it means the run cannot proceed.
+#[derive(Debug)]
 pub struct RegistryBuild {
     pub registry: LlmProviderRegistry,
     pub failures: Vec<ProviderFailure>,
@@ -736,7 +741,7 @@ fn register_catalog(
         };
         let endpoint = endpoint_config(config, kind);
         let base_url = endpoint.and_then(|cfg| cfg.base_url.as_deref());
-        let configured_key = endpoint.and_then(|cfg| cfg.api_key.as_deref());
+        let configured_key = endpoint.and_then(|cfg| cfg.api_key.as_ref());
         match kind.build_for_model(client, base_url, configured_key, entry, credentials) {
             Ok(provider) => registry.register(id.clone(), provider),
             Err(error) => failures.push(ProviderFailure::new(id, &error)),
@@ -792,7 +797,7 @@ pub async fn build_registry(
             &client,
             endpoint.base_url.as_deref(),
             endpoint.model.clone(),
-            endpoint.api_key.as_deref(),
+            endpoint.api_key.as_ref(),
             credentials,
         ) {
             Ok(provider) => registry.add(provider),
@@ -856,7 +861,7 @@ mod credential_tests {
         );
 
         unsafe { std::env::remove_var(&name) };
-        assert_eq!(resolved.unwrap(), "from-env");
+        assert_eq!(resolved.unwrap().expose(), "from-env");
     }
 
     #[test]
@@ -868,7 +873,7 @@ mod credential_tests {
             None,
         );
 
-        assert_eq!(resolved.unwrap(), "from-file");
+        assert_eq!(resolved.unwrap().expose(), "from-file");
     }
 
     /// A stored key for a *different* provider must not satisfy this one.
@@ -896,7 +901,7 @@ mod credential_tests {
             Some("lm-studio"),
         );
 
-        assert_eq!(resolved.unwrap(), "lm-studio");
+        assert_eq!(resolved.unwrap().expose(), "lm-studio");
     }
 
     /// The error names the variable to export, which is the only actionable
@@ -1196,20 +1201,20 @@ mod usable_registry_tests {
                 client.clone(),
                 endpoint.clone(),
                 "local-model".to_string(),
-                "key".to_string(),
+                SecretString::from("key"),
                 "lmstudio",
             )),
             Arc::new(openai::OpenAiCompatibleProvider::new(
                 client.clone(),
                 endpoint.clone(),
                 "deepseek-v4-flash-free".to_string(),
-                "key".to_string(),
+                SecretString::from("key"),
                 "opencode",
             )),
             Arc::new(openrouter::new_openrouter(
                 client.clone(),
                 "some/model".to_string(),
-                "key".to_string(),
+                SecretString::from("key"),
                 Some(endpoint.clone()),
             )),
         ];
@@ -1347,7 +1352,7 @@ mod usable_registry_tests {
             "dragfire".to_string(),
             EndpointConfig {
                 base_url: Some("https://example.test/v1".to_string()),
-                api_key: Some("test-key".to_string()),
+                api_key: Some(SecretString::from("test-key")),
                 ..Default::default()
             },
         );
@@ -1375,7 +1380,7 @@ mod usable_registry_tests {
             EndpointConfig {
                 model: "gpt-5.4".to_string(),
                 base_url: Some("https://example.test/v1".to_string()),
-                api_key: Some("test-key".to_string()),
+                api_key: Some(SecretString::from("test-key")),
                 ..Default::default()
             },
         );
@@ -1400,7 +1405,7 @@ mod usable_registry_tests {
             EndpointConfig {
                 model: "gpt-5.4".to_string(),
                 base_url: Some("https://example.test/v1".to_string()),
-                api_key: Some("test-key".to_string()),
+                api_key: Some(SecretString::from("test-key")),
                 ..Default::default()
             },
         );
@@ -1408,7 +1413,7 @@ mod usable_registry_tests {
             "broken",
             EndpointConfig {
                 model: "gpt-5.4".to_string(),
-                api_key: Some("test-key".to_string()),
+                api_key: Some(SecretString::from("test-key")),
                 // No base_url: nothing to dial.
                 ..Default::default()
             },
@@ -1435,7 +1440,7 @@ mod usable_registry_tests {
             "broken",
             EndpointConfig {
                 model: "gpt-5.4".to_string(),
-                api_key: Some("test-key".to_string()),
+                api_key: Some(SecretString::from("test-key")),
                 ..Default::default()
             },
         );

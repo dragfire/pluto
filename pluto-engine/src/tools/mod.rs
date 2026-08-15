@@ -211,7 +211,7 @@ impl From<String> for ToolOutput {
 }
 
 #[async_trait]
-pub trait Tool: Named + Send + Sync {
+pub trait Tool: Named + Send + Sync + fmt::Debug {
     fn description(&self) -> &'static str;
     fn schema(&self) -> serde_json::Value;
     fn execution_requirement(

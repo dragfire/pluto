@@ -132,7 +132,7 @@ pub async fn add(setup: ProviderSetup) -> Result<SetupOutcome> {
         client,
         setup.name.clone(),
         setup.base_url.clone(),
-        setup.api_key.as_ref().map(|key| key.expose().to_string()),
+        setup.api_key.clone(),
     );
     let syncable = built_in(&setup.name).is_none_or(|choice| choice.syncable);
 

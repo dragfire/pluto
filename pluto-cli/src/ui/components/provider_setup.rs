@@ -5,6 +5,7 @@ use crate::ui::provider_setup::SetupStep;
 use pluto_tui::render::{Attributes, Region, RenderLine};
 use pluto_tui::text::{styled, truncate_plain};
 
+#[derive(Debug)]
 pub struct ProviderSetupView;
 
 impl RegionView for ProviderSetupView {

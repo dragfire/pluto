@@ -1,5 +1,6 @@
 use reqwest::Client;
 
+use crate::credentials::SecretString;
 use crate::providers::openai::OpenAiCompatibleProvider;
 use crate::providers::{ProviderKind, openai_compatible};
 
@@ -17,7 +18,7 @@ use crate::providers::{ProviderKind, openai_compatible};
 pub fn new_openrouter(
     client: Client,
     model: String,
-    api_key: String,
+    api_key: SecretString,
     base_url: Option<String>,
 ) -> OpenAiCompatibleProvider {
     let base_url =
@@ -39,7 +40,7 @@ mod tests {
             new_openrouter(
                 Client::new(),
                 "some/model".to_string(),
-                "key".to_string(),
+                SecretString::from("key"),
                 base.map(str::to_string),
             )
             .endpoint()

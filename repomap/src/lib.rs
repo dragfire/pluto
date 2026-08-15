@@ -56,6 +56,7 @@ pub trait AstParser {
     }
 }
 
+#[derive(Debug)]
 pub struct RustParser;
 
 impl AstParser for RustParser {
@@ -68,6 +69,7 @@ impl AstParser for RustParser {
     }
 }
 
+#[derive(Debug)]
 pub struct RepoMap {
     pub workspace_root: PathBuf,
 }

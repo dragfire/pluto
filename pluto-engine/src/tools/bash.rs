@@ -47,6 +47,7 @@ fn host_command(command: &str) -> tokio::process::Command {
     }
 }
 
+#[derive(Debug)]
 pub struct BashTool;
 
 impl Named for BashTool {

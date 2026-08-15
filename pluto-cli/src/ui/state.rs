@@ -28,6 +28,7 @@ use pluto_tui::theme::Theme;
 const EXIT_CONFIRMATION_WINDOW: Duration = Duration::from_millis(1_500);
 
 /// The owned UI state and reducer.
+#[derive(Debug)]
 pub struct UiState {
     registry: Arc<CommandRegistry>,
     // Encapsulated: rendering reads via `screen()`, tests via `screen_mut()`,

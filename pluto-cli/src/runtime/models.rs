@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use pluto_engine::config::{EngineConfig, ModelDescriptor};
+use pluto_engine::credentials::SecretString;
 use pluto_engine::models::{ModelSource, ModelsFile, OpenRouterSource, SyncSummary, apply_sync};
 
 use crate::config::ensure_config_file;
@@ -177,10 +178,11 @@ fn sources(config: &EngineConfig, requested: Option<&str>) -> Result<Vec<Box<dyn
                 .base_url
                 .clone()
                 .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string()),
-            openrouter
-                .api_key
-                .clone()
-                .or_else(|| std::env::var("OPENROUTER_API_KEY").ok()),
+            openrouter.api_key.clone().or_else(|| {
+                std::env::var("OPENROUTER_API_KEY")
+                    .ok()
+                    .map(SecretString::from)
+            }),
         )));
     }
 

@@ -42,6 +42,7 @@ struct ListDirectoryArgs {
     include_ignored: bool,
 }
 
+#[derive(Debug)]
 pub struct ListDirectoryTool;
 
 impl Named for ListDirectoryTool {

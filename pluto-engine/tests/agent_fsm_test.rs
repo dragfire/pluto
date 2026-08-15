@@ -43,6 +43,7 @@ fn model_request_budget(max_model_requests: usize) -> PromptTurnBudget {
 // ---------------------------------------------------------------------------
 
 /// A mock LLM provider that replays a scripted sequence of `StreamEvent`s.
+#[derive(Debug)]
 struct MockProvider {
     name: &'static str,
     events: Mutex<Vec<StreamEvent>>,
@@ -100,6 +101,7 @@ impl LlmProvider for MockProvider {
 // ---------------------------------------------------------------------------
 
 /// A mock tool with configurable success/failure and delay.
+#[derive(Debug)]
 struct MockTool {
     name: &'static str,
     result: Mutex<Option<Result<String>>>,
@@ -650,6 +652,7 @@ mod run_loop_integration {
     use pluto_engine::providers::LlmProviderRegistry;
     use pluto_engine::registry::Registry;
 
+    #[derive(Debug)]
     struct LoopingProvider {
         call_number: AtomicUsize,
     }
@@ -683,6 +686,7 @@ mod run_loop_integration {
         }
     }
 
+    #[derive(Debug)]
     struct DelayedTool {
         name: &'static str,
         delay: Duration,
@@ -2359,6 +2363,7 @@ tools = "maybe"
     /// several distinct prompt turns (e.g. "loop forever" then "answer once")
     /// through the same session, which `MockProvider` (single fixed script,
     /// consumed once) and `LoopingProvider` (same behavior forever) can't do.
+    #[derive(Debug)]
     struct ScriptedProvider {
         scripts: Mutex<std::collections::VecDeque<Vec<StreamEvent>>>,
         histories: Mutex<Vec<Vec<Message>>>,
@@ -2414,6 +2419,7 @@ tools = "maybe"
     /// after — so one long-lived `run_loop` actor can be driven through a
     /// fault and a subsequent, genuinely-answerable recovery prompt without
     /// restarting the actor or swapping providers mid-session.
+    #[derive(Debug)]
     struct FaultThenRecoverProvider {
         call_number: AtomicUsize,
         threshold: usize,

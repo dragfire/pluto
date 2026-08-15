@@ -101,7 +101,7 @@ impl<'de> Deserialize<'de> for ToolFilter {
 ///
 /// `AgentSpec` is the TOML-configurable adapter. Users who need custom
 /// logic (e.g. dynamic tool selection) can implement this trait directly.
-pub trait Agent: Send + Sync {
+pub trait Agent: Send + Sync + std::fmt::Debug {
     /// Unique name for this agent type (e.g. "build", "plan", "custom-reviewer").
     fn name(&self) -> &str;
 

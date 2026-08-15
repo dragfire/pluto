@@ -12,6 +12,7 @@ use pluto_engine::runtime::{self, RuntimeOptions};
 use crate::AcpServeOptions;
 use crate::session::SessionRuntime;
 
+#[derive(Debug)]
 pub struct AcpState {
     options: AcpServeOptions,
     sessions: tokio::sync::Mutex<HashMap<String, Arc<SessionRuntime>>>,

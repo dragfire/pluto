@@ -1,6 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use futures::StreamExt;
+use pluto_engine::credentials::SecretString;
 use pluto_engine::providers::{
     LlmProvider, LlmRequestOptions,
     openai::OpenAiCompatibleProvider,
@@ -46,7 +47,7 @@ async fn test_parallel_agents() {
         client,
         base_url,
         "dummy".to_string(),
-        "dummy".to_string(),
+        SecretString::from("dummy"),
         "test",
     ));
     let handles: Vec<_> = (0..50)

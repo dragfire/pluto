@@ -48,6 +48,7 @@ struct SearchFilesArgs {
     after: Option<String>,
 }
 
+#[derive(Debug)]
 pub struct SearchFilesTool;
 
 impl Named for SearchFilesTool {

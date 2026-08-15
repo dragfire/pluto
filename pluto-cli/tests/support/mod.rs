@@ -23,7 +23,7 @@ pub fn require_tmux(test_name: &str) -> bool {
     false
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct IsolatedHome {
     root: Arc<tempfile::TempDir>,
 }
@@ -199,6 +199,7 @@ max_context_size = 200000
     }
 }
 
+#[derive(Debug)]
 pub struct LaunchSpec<'a> {
     pub binary: &'a Path,
     pub args: Vec<String>,
@@ -229,6 +230,7 @@ const APPLICATION_FAILURE_MARKERS: [&str; 5] = [
     "internal error",
 ];
 
+#[derive(Debug)]
 pub struct TmuxSession {
     socket: String,
     _home: IsolatedHome,
