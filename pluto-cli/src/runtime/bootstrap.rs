@@ -1,5 +1,5 @@
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -10,7 +10,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use pluto_engine::agent::{AgentCatalog, AgentSource};
 use pluto_engine::config::EngineConfig;
-use pluto_engine::history::{History, SessionSelector};
+use pluto_engine::history::{History, SessionSelector, WorkspaceKey};
 use pluto_engine::runtime::{self, RuntimeOptions};
 
 use super::event_loop::{RunAppArgs, run_app};
@@ -151,17 +151,38 @@ pub async fn run() -> Result<()> {
     let catalog_refresh = spawn_catalog_refresh(&model_cache, runtime_session.cancel_signal());
 
     // Resolved after the store is open, since both listing and "latest" need it.
+    let workspace_key = WorkspaceKey::new(&workspace);
     let (session_id, resumed) = match resume_arg(&args)? {
         Some(target) => {
             let selector = match target {
-                ResumeTarget::Latest => SessionSelector::Latest,
+                ResumeTarget::Latest => SessionSelector::LatestIn(workspace_key.clone()),
                 ResumeTarget::Id(id) => SessionSelector::Id(id),
             };
             let resumed = db.resume(selector).await?;
+            // The process cwd stays authoritative — `bash`, the fs sandbox and
+            // the system prompt all already agree on it, and relocating the
+            // agent under a transcript the user is about to read would be a
+            // larger surprise than the mismatch itself. Say so instead.
+            if let Some(origin) = resumed
+                .workspace
+                .as_ref()
+                .filter(|it| **it != workspace_key)
+            {
+                eprintln!(
+                    "warning: session {} was recorded in {origin}\n         \
+                     resuming it here, in {workspace_key}; tools will act on this directory",
+                    resumed.id
+                );
+            }
             (resumed.id, resumed.entries)
         }
         None => (uuid::Uuid::new_v4().to_string(), Vec::new()),
     };
+    // Bound before the UI starts, so the binding is already in place when the
+    // first message lands. A session only *lists* once it has a message —
+    // otherwise every abandoned launch would become a resumable entry — so this
+    // is about ordering, not about making empty sessions visible.
+    db.register_session(&session_id, &workspace_key).await?;
     let catalog = ThemeCatalog::load(env::current_dir()?);
     let (initial_theme, initial_selection) =
         resolve_initial_theme(&args, &cli_config, &catalog, &config_path)?;
@@ -387,9 +408,13 @@ async fn print_sessions(db: &History) -> Result<()> {
         let opening = opening.trim();
         let preview: String = opening.chars().take(60).collect();
         println!(
-            "{}  {:>4} msgs  {}",
+            "{}  {:>4} msgs  {:<28}  {}",
             session.id,
             session.messages,
+            session
+                .workspace
+                .as_ref()
+                .map_or_else(|| "-".to_string(), |it| home_relative(it.as_path())),
             if opening.chars().count() > 60 {
                 format!("{preview}…")
             } else {
@@ -398,6 +423,19 @@ async fn print_sessions(db: &History) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// `~`-relative rendering for display only. Two checkouts of one project differ
+/// in the tail of the path, so shortening the head is what makes the column
+/// readable without losing what distinguishes the rows.
+fn home_relative(path: &Path) -> String {
+    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+        return path.display().to_string();
+    };
+    match path.strip_prefix(&home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
 }
 
 pub(super) fn load_cli_config(config_path: &Path) -> CliConfig {

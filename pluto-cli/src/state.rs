@@ -13,6 +13,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use pluto_engine::history::WorkspaceKey;
 
 /// How many entries an MRU list keeps. Enough to cover the handful of models or
 /// agents anyone alternates between, short enough that the list stays scannable
@@ -87,13 +88,13 @@ impl CliState {
 }
 
 /// Canonicalized so `.` and a symlinked path do not become two entries for one
-/// project. Falls back to the path as given when the workspace cannot be
-/// resolved — a best-effort key is better than dropping the record.
+/// project.
+///
+/// Delegates to the engine's [`WorkspaceKey`] so this file and the session store
+/// cannot drift into two different answers for "is this the same workspace?" —
+/// they keyed the same directory two ways before the type existed.
 fn workspace_key(workspace: &Path) -> String {
-    std::fs::canonicalize(workspace)
-        .unwrap_or_else(|_| workspace.to_path_buf())
-        .display()
-        .to_string()
+    WorkspaceKey::new(workspace).to_string()
 }
 
 fn touch(list: &mut Vec<String>, value: &str) {

@@ -12,7 +12,7 @@ use pluto_engine::agent::{
     AgentEvent, ApprovalDecision, BudgetUsage, PromptTurnBudget, ToolStatus,
 };
 use pluto_engine::config::{EngineConfig, OpenAiRuntimeConfig};
-use pluto_engine::history::History;
+use pluto_engine::history::{History, WorkspaceKey};
 use pluto_engine::runtime::HeadlessOptions;
 use pluto_engine::tools::{ApprovalPolicy, ApprovalReason};
 
@@ -203,6 +203,8 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
 
     let db_path = state_dir.join("pluto.db");
     let store = Arc::new(History::connect(&db_path).await?);
+    let history = Arc::clone(&store);
+    let workspace_key = WorkspaceKey::new(&workspace);
     let approval = if args.yolo {
         ApprovalPolicy::AutoApprove
     } else {
@@ -242,6 +244,9 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     let mut event_rx = runtime_session.take_event_rx()?;
     let input_rx = runtime_session.take_input_rx()?;
     let session_id = uuid::Uuid::new_v4().to_string();
+    history
+        .register_session(&session_id, &workspace_key)
+        .await?;
     let mut recorder = Recorder::create(&events_path, session_id.clone(), runtime)?;
     recorder.record(EventData::SessionStarted)?;
     recorder.record(EventData::UserPrompt {
