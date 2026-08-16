@@ -104,7 +104,7 @@ mod tests {
                 .iter()
                 .map(|line| line.plain_text())
                 .collect::<Vec<_>>(),
-            ["› middle", "", "› new界"]
+            ["❯ middle", "", "❯ new界"]
         );
         assert_eq!(lines[1].cement_id, Some(2));
         assert_eq!(emission.emitted_cement, 3);
@@ -249,7 +249,7 @@ mod tests {
             .rposition(|line| line.plain_text().starts_with("↑↓ move"))
             .unwrap();
         assert_eq!(zen.lines[footer + 1].region, Region::InputContent);
-        assert!(zen.lines[footer + 1].plain_text().starts_with('›'));
+        assert!(zen.lines[footer + 1].plain_text().starts_with('❯'));
 
         screen.set_input("");
         let zen_without_palette = layout(&screen, 80, 24, &Theme::dark());
@@ -606,7 +606,7 @@ mod tests {
     #[test]
     fn echo_chrome_varies_by_layout() {
         let theme = Theme::dark();
-        for (layout, expected) in [(UiLayout::Transcript, "› ping"), (UiLayout::Zen, "› ping")]
+        for (layout, expected) in [(UiLayout::Transcript, "❯ ping"), (UiLayout::Zen, "❯ ping")]
         {
             let rows = render_item(
                 &LiveContent::Echo("ping".to_string()),
@@ -637,7 +637,7 @@ mod tests {
         );
         assert!(rows.len() > 1, "prompt must wrap for this to mean anything");
         let text: Vec<String> = rows.iter().map(|row| row_text(row)).collect();
-        assert!(text[0].starts_with("› "), "{text:?}");
+        assert!(text[0].starts_with("❯ "), "{text:?}");
         for (at, line) in text.iter().enumerate().skip(1) {
             assert!(
                 line.starts_with("  ") && !line.starts_with("   "),
@@ -653,13 +653,38 @@ mod tests {
         // And the words survive the re-wrap intact.
         let joined: String = text
             .iter()
-            .map(|line| line.trim_start_matches(['›', ' ']))
+            .map(|line| line.trim_start_matches(['❯', ' ']))
             .collect::<Vec<_>>()
             .join(" ");
         assert_eq!(
             joined.split_whitespace().collect::<Vec<_>>(),
             prompt.split_whitespace().collect::<Vec<_>>()
         );
+    }
+
+    /// The prompt marker occupies exactly one column.
+    ///
+    /// The composer derives its caret column from the width of the row it just
+    /// wrapped, marker included, so a marker whose real width differs from what
+    /// `unicode-width` reports puts the caret in the wrong place — not merely
+    /// looking wrong, but landing edits in the wrong spot. U+276F is East Asian
+    /// *Ambiguous*, so this pins the side we build against.
+    #[test]
+    fn the_prompt_marker_is_one_column() {
+        assert_eq!(
+            pluto_tui::geometry::str_width(crate::ui::PROMPT_MARKER),
+            1,
+            "{:?} is not one column",
+            crate::ui::PROMPT_MARKER
+        );
+        // And the composer's caret agrees: `│ ` + `❯ ` is four columns before
+        // the first typed character.
+        let mut screen = Screen::new();
+        screen.input = "x".to_string();
+        let caret = layout(&screen, 40, 40, &Theme::dark())
+            .caret
+            .expect("a caret");
+        assert_eq!(caret.col, 5, "border + marker + one typed column");
     }
 
     /// The cemented prompt is inked with the prompt role, not the reply's.
@@ -680,7 +705,18 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(inks, vec![Some(theme.prompt)], "{:?}", rows[0]);
+        assert_eq!(
+            inks,
+            vec![Some(theme.prompt), Some(theme.prompt)],
+            "marker and text, both in the prompt ink: {:?}",
+            rows[0]
+        );
+        // The marker carries the weight; the words the person wrote do not.
+        let weights: Vec<bool> = rows[0]
+            .iter()
+            .map(|span| matches!(span, Span::Styled { style, .. } if style.attributes.bold))
+            .collect();
+        assert_eq!(weights, vec![true, false], "{:?}", rows[0]);
     }
 
     /// A prompt and a reply must not share an ink, or a wrapped prompt runs
@@ -1196,8 +1232,8 @@ mod tests {
         };
 
         // A 40-column box leaves 36 inner columns. An unbroken 60-character
-        // token cannot share a row with the `› ` marker, so the wrap is
-        // `› ` / 36 / 24 — and the caret follows that last 24, two columns in
+        // token cannot share a row with the `❯ ` marker, so the wrap is
+        // `❯ ` / 36 / 24 — and the caret follows that last 24, two columns in
         // from the border.
         let wrapped = caret_of(&"x".repeat(60), UiLayout::Transcript, 40);
         assert_eq!(
@@ -1215,7 +1251,7 @@ mod tests {
         let trailing = caret_of("alpha\n", UiLayout::Transcript, 40);
         assert_eq!(trailing.col, 2);
 
-        // The single-row case is unchanged: `│ › ` is four columns.
+        // The single-row case is unchanged: `│ ❯ ` is four columns.
         let short = caret_of("hi", UiLayout::Transcript, 40);
         assert_eq!(short.col, 4 + 2);
         assert_eq!(caret_of("", UiLayout::Transcript, 40).col, 4);
@@ -1867,7 +1903,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(text.contains("Press Ctrl+C again to exit"));
-            assert!(text.contains("› /theme"));
+            assert!(text.contains("❯ /theme"));
             assert!(text.contains("↑↓ move"));
         }
     }

@@ -10,6 +10,6 @@ Tip: stable tip
 
 • Not sent — no model is selected. Run /model to pick one.
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ › summarize this repo                                                        │
+│ ❯ summarize this repo                                                        │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 [build]  transcript  ctx 0/200k  in 0  out 0

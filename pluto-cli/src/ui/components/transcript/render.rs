@@ -626,7 +626,7 @@ pub(crate) fn render_item(
 /// Columns the echo marker and its hanging indent occupy.
 const ECHO_INDENT: u16 = 2;
 
-/// A cemented prompt: `› ` on the first row, every continuation row aligned
+/// A cemented prompt: `❯ ` on the first row, every continuation row aligned
 /// under it.
 ///
 /// The marker used to be part of the wrapped *text*, so it survived only on row
@@ -640,8 +640,17 @@ fn render_echo(text: &str, width: u16, theme: &Theme) -> Vec<Row> {
         .into_iter()
         .enumerate()
         .map(|(index, line)| {
-            let marker = if index == 0 { "› " } else { "  " };
-            vec![styled(&format!("{marker}{line}"), theme.prompt)]
+            if index == 0 {
+                // Weight on the mark alone, matching the composer: a bolded
+                // separator is invisible, but the two surfaces should not
+                // disagree about where the run ends.
+                vec![
+                    styled_bold(crate::ui::PROMPT_MARKER, theme.prompt),
+                    styled(&format!(" {line}"), theme.prompt),
+                ]
+            } else {
+                vec![styled(&format!("  {line}"), theme.prompt)]
+            }
         })
         .collect()
 }

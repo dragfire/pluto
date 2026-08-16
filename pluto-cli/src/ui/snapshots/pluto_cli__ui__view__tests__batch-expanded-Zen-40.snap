@@ -14,4 +14,4 @@ expression: "text.join(\"\\n\")"
   [workspace]
   members = []
 
-›
+❯

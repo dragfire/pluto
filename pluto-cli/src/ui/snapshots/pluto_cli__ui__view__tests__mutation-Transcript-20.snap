@@ -58,7 +58,7 @@ pluto-cli/src/ui —
   view.rs	41880
 
 ╭──────────────────╮
-│ ›                │
+│ ❯                │
 ╰──────────────────╯
 [build]  transcript 
  ctx 0/200k  in 0  

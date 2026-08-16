@@ -8,7 +8,7 @@ use crate::ui::components::{Behavior, RegionView, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model::{Screen, UiLayout};
 use pluto_tui::render::{Region, Span};
-use pluto_tui::text::{styled, truncate_plain, wrap_text};
+use pluto_tui::text::{styled, styled_bold, truncate_plain, wrap_text};
 use pluto_tui::theme::Theme;
 
 #[derive(Debug)]
@@ -37,7 +37,10 @@ impl RegionView for InputView {
 fn render_pending_steers(ctx: &mut ViewContext) {
     let pending = ctx.env.screen.pending_steers().cloned().collect::<Vec<_>>();
     for steer in &pending {
-        let wrapped = wrap_text(&format!("› {}", steer.text), ctx.width);
+        let wrapped = wrap_text(
+            &format!("{} {}", crate::ui::PROMPT_MARKER, steer.text),
+            ctx.width,
+        );
         let clipped = wrapped.len() > 3;
         for (index, row) in wrapped.into_iter().take(3).enumerate() {
             let row = if clipped && index == 2 {
@@ -47,7 +50,7 @@ fn render_pending_steers(ctx: &mut ViewContext) {
             };
             ctx.push(
                 Region::InputContent,
-                vec![styled(&row, ctx.theme.prompt)],
+                prompt_row(&row, index == 0, ctx.theme),
                 None,
             );
         }
@@ -91,23 +94,39 @@ fn render_pending_steers(ctx: &mut ViewContext) {
 ///
 /// The caret column is returned from here, and only from here, because the wrap
 /// is what decides it. A composer holding one short line puts the caret at
-/// `border + "› " + input`; one holding a wrapped or pasted multi-row prompt
-/// puts it after the *last* row, which has no `› ` of its own and bears no
+/// `border + "❯ " + input`; one holding a wrapped or pasted multi-row prompt
+/// puts it after the *last* row, which has no `❯ ` of its own and bears no
 /// relation to the total width of the input.
+/// One row of prompt text, with the marker carrying the weight.
+///
+/// Only the first row has a marker; the rest is what was typed. Splitting here
+/// rather than at each caller keeps the composer, a queued steer and the zen
+/// composer from disagreeing about which run is bold.
+fn prompt_row(line: &str, first: bool, theme: &Theme) -> Vec<Span> {
+    if first && let Some(rest) = line.strip_prefix(crate::ui::PROMPT_MARKER) {
+        return vec![
+            styled_bold(crate::ui::PROMPT_MARKER, theme.prompt),
+            styled(rest, theme.prompt),
+        ];
+    }
+    vec![styled(line, theme.prompt)]
+}
+
 fn render_input_box(
     input: &str,
     width: u16,
     theme: &Theme,
     layout: UiLayout,
 ) -> (Vec<Vec<Span>>, usize) {
-    let prompt = format!("› {input}");
+    let prompt = format!("{} {input}", crate::ui::PROMPT_MARKER);
     if !layout.shows_input_chrome() {
         let content = wrap_text(&prompt, width);
         let caret_column = last_row_width(&content);
         return (
             content
-                .into_iter()
-                .map(|line| vec![styled(&line, theme.prompt)])
+                .iter()
+                .enumerate()
+                .map(|(index, line)| prompt_row(line, index == 0, theme))
                 .collect(),
             caret_column,
         );
@@ -119,13 +138,12 @@ fn render_input_box(
     let caret_column = border_width + last_row_width(&content);
     let rule = "─".repeat(inner + 2);
     let mut lines = vec![vec![styled(&format!("╭{rule}╮"), theme.muted)]];
-    for line in content {
+    for (index, line) in content.iter().enumerate() {
         let pad = inner.saturating_sub(UnicodeWidthStr::width(line.as_str()));
-        lines.push(vec![
-            styled("│ ", theme.muted),
-            styled(&line, theme.prompt),
-            styled(&format!("{} │", " ".repeat(pad)), theme.muted),
-        ]);
+        let mut row = vec![styled("│ ", theme.muted)];
+        row.extend(prompt_row(line, index == 0, theme));
+        row.push(styled(&format!("{} │", " ".repeat(pad)), theme.muted));
+        lines.push(row);
     }
     lines.push(vec![styled(&format!("╰{rule}╯"), theme.muted)]);
     (lines, caret_column)
@@ -133,7 +151,7 @@ fn render_input_box(
 
 /// Display width of the last composer row — where the next character lands.
 ///
-/// `wrap_text` always yields at least one row (an empty input wraps to `› `),
+/// `wrap_text` always yields at least one row (an empty input wraps to `❯ `),
 /// so the zero here is defensive rather than reachable.
 fn last_row_width(content: &[String]) -> usize {
     content

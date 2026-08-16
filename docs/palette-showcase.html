@@ -319,7 +319,7 @@
       let grouped = false;
       for (const event of events) {
         if (event.kind === "prompt") {
-          output.push(line(span("› ", "prompt", "bold"), span(event.text, "prompt")), blank());
+          output.push(line(span("❯ ", "prompt", "bold"), span(event.text, "prompt")), blank());
         } else if (event.kind === "reasoning_chunk") {
           output.push(line(span("∴ ", "reasoning"), span(event.text, "reasoning")), blank());
         } else if (event.kind === "tool_batch") {

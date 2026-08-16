@@ -17,6 +17,6 @@ expression: "text.join(\"\\n\")"
   clear       clear the transcript
 ↑↓ move  →/Enter open  ← back  Tab complete  Esc close
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ › /                                                                          │
+│ ❯ /                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 [build]  transcript  ctx 0/200k  in 0  out 0

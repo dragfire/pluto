@@ -13,7 +13,7 @@ plan queued;
 applies when this 
 turn ends
 ╭──────────────────╮
-│ ›                │
+│ ❯                │
 ╰──────────────────╯
 [build →plan]  
 transcript  ctx 

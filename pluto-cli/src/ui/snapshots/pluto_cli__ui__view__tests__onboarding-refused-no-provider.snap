@@ -11,6 +11,6 @@ Tip: stable tip
 • Not sent — no model provider is configured yet. Run /provider add to set one 
 up.
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ › summarize this repo                                                        │
+│ ❯ summarize this repo                                                        │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 [build]  transcript  ctx 0/200k  in 0  out 0

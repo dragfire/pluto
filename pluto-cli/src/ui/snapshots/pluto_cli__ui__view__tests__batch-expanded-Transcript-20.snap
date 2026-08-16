@@ -18,7 +18,7 @@ src/state.rs
   members = []
 
 ╭──────────────────╮
-│ ›                │
+│ ❯                │
 ╰──────────────────╯
 [build]  transcript 
  ctx 0/200k  in 0  

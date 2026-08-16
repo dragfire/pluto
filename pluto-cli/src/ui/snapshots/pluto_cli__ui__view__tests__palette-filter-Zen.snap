@@ -5,4 +5,4 @@ expression: "text.join(\"\\n\")"
 ────────────────────────────────────────────────────────────────────────────────
 ▸ solarized-light  Solarized Light · light
 ↑↓ move  →/Enter open  ← back  Tab complete  Esc close
-› /theme solarized-l
+❯ /theme solarized-l

@@ -77,7 +77,7 @@ fn quit(session: &TmuxSession) {
 fn record_session(home: &IsolatedHome, workspace: &Path, prompt: &str) {
     let session = launch(home.clone(), workspace, &[]);
     // Never type before the composer is editable.
-    session.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    session.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
     session.send_text(prompt).unwrap();
     session.send_enter().unwrap();
     // The prompt is durable once it is on screen as a transcript block.
@@ -138,9 +138,9 @@ async fn resume_restores_the_session_from_this_checkout_not_the_newest_on_the_ma
 
     // The restored session must be idle and ready, not mid-turn: resuming
     // replays a transcript, it does not restart the work in it.
-    let pane = resumed.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    let pane = resumed.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
     assert!(
-        pane.contains("│ ›"),
+        pane.contains("│ ❯"),
         "the composer is not available after a resume:\n{pane}"
     );
     quit(&resumed);

@@ -2,7 +2,7 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
-› summarize
+❯ summarize
 
 bold and code table
 
@@ -13,7 +13,7 @@ bold and code table
   file2
 
 ╭──────────────────╮
-│ › 界cmd          │
+│ ❯ 界cmd          │
 ╰──────────────────╯
 [build]  transcript 
  ctx 0/200k  in 0  

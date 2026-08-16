@@ -8,4 +8,4 @@ expression: "text.join(\"\\n\")"
 │ ✓ Read s…/model.rs
 ╰─
 
-›
+❯

@@ -1,3 +1,15 @@
+/// The mark introducing the person's prompt: in the composer, in a queued
+/// steer, and on the cemented echo.
+///
+/// One constant rather than a literal at each site — the composer computes its
+/// caret column from this mark's width, so a site that disagreed about the
+/// glyph would put the caret in the wrong column rather than merely look odd.
+///
+/// U+276F is East Asian *Ambiguous*, so a terminal configured to render
+/// ambiguous width as 2 will disagree with `unicode-width`. That was already
+/// true of the U+203A it replaces; it is not a new exposure.
+pub(crate) const PROMPT_MARKER: &str = "\u{276F}";
+
 pub mod agent_picker;
 pub mod bench;
 pub mod command;
@@ -258,7 +270,7 @@ mod regression_seeds {
             "the transcript does not explain why the turn ended: {rendered:?}"
         );
         assert!(
-            rendered.contains("│ ›"),
+            rendered.contains("│ ❯"),
             "cancellation did not restore the composer: {rendered:?}"
         );
         assert!(!screen.is_busy());
@@ -361,7 +373,7 @@ mod regression_seeds {
             "the notice must say how to continue: {rendered:?}"
         );
         assert!(
-            rendered.contains("│ ›"),
+            rendered.contains("│ ❯"),
             "exhaustion did not restore the composer: {rendered:?}"
         );
         assert!(
@@ -667,7 +679,7 @@ mod regression_seeds {
             let input_rows: Vec<_> = visible
                 .iter()
                 .enumerate()
-                .filter(|(_, row)| row.contains("│ ›"))
+                .filter(|(_, row)| row.contains("│ ❯"))
                 .collect();
             assert_eq!(thinking_rows, 1, "duplicate thinking row: {visible:?}");
             assert_eq!(input_rows.len(), 1, "duplicate input box: {visible:?}");
@@ -797,7 +809,7 @@ mod regression_seeds {
         }
         let visible = driver.backend().visible_lines();
         assert_eq!(
-            visible.iter().filter(|line| line.contains("│ ›")).count(),
+            visible.iter().filter(|line| line.contains("│ ❯")).count(),
             1,
             "duplicate composer: {visible:?}"
         );
@@ -897,11 +909,11 @@ mod regression_seeds {
             blank_runs, 0,
             "blank rows leaked into scrollback: {scrollback:?}"
         );
-        let mut expected: std::collections::BTreeSet<String> = ["›uniquefirstprompt".to_string()]
+        let mut expected: std::collections::BTreeSet<String> = ["❯uniquefirstprompt".to_string()]
             .into_iter()
             .chain((0..24).map(|line| format!("uniqueansweroneline{line:02}")))
             .collect();
-        expected.insert("›uniquesecondprompt".to_string());
+        expected.insert("❯uniquesecondprompt".to_string());
         expected.extend((0..24).map(|line| format!("uniqueanswertwoline{line:02}")));
         let mut seen = std::collections::BTreeSet::new();
         for row in &scrollback {
@@ -932,8 +944,8 @@ mod regression_seeds {
             )
             .collect::<Vec<_>>();
         for (turn, prompt) in [
-            ("one", "›uniquefirstprompt"),
-            ("two", "›uniquesecondprompt"),
+            ("one", "❯uniquefirstprompt"),
+            ("two", "❯uniquesecondprompt"),
         ] {
             assert_eq!(
                 transcript.iter().filter(|row| **row == prompt).count(),
@@ -1371,7 +1383,7 @@ mod regression_seeds {
         // is available for the next prompt.
         assert!(!screen.is_busy());
         assert!(screen.running.is_empty());
-        assert!(lines.iter().any(|line| line.contains("›")));
+        assert!(lines.iter().any(|line| line.contains("❯")));
     }
 
     #[test]

@@ -6,6 +6,6 @@ expression: "text.join(\"\\n\")"
 ▸ expand  expand tool output
 ↑↓ move  →/Enter open  ← back  Tab complete  Esc close
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ › /expand                                                                    │
+│ ❯ /expand                                                                    │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 [build]  transcript  ctx 0/200k  in 0  out 0
