@@ -32,6 +32,8 @@ pub enum ApprovalReason {
     /// The model requested the default sandbox policy, but no backend can
     /// provide that policy in this runtime.
     SandboxUnavailable,
+    /// The tool sends model-derived data to an external network service.
+    ExternalNetworkRequest,
 }
 
 /// How a call that requires host approval got — or did not get — it.
@@ -94,6 +96,9 @@ impl fmt::Display for ApprovalReason {
         match self {
             Self::ExplicitHostRequest => formatter.write_str("host execution explicitly requested"),
             Self::SandboxUnavailable => formatter.write_str("no sandbox runner is configured"),
+            Self::ExternalNetworkRequest => {
+                formatter.write_str("external network access requested")
+            }
         }
     }
 }
@@ -330,8 +335,8 @@ pub fn build_registry() -> ToolRegistry {
 /// Build the tool registry with optional configured network-backed tools.
 ///
 /// The plain [`build_registry`] path remains deterministic and offline for
-/// library callers and tests. Runtime construction opts into this path only
-/// when `[tools.web_search] enabled = true` is present.
+/// library callers and tests. Runtime construction supplies the parsed config;
+/// its default enables keyless metasearch, while `enabled = false` omits it.
 pub fn build_registry_with_web_search(
     config: Option<&crate::config::WebSearchConfig>,
     credentials: &crate::credentials::Credentials,
@@ -409,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn configured_web_search_is_opt_in_and_appears_in_filtered_schemas() {
+    fn configured_web_search_appears_when_enabled_and_hides_when_disabled() {
         let config = crate::config::WebSearchConfig {
             enabled: true,
             provider: "tavily".to_string(),
@@ -490,6 +495,78 @@ mod tests {
                 .iter()
                 .any(|schema| schema["function"]["name"] == "web_search")
         );
+    }
+
+    #[test]
+    fn configured_web_search_supports_keyless_metasearch_without_credentials() {
+        let config = crate::config::WebSearchConfig {
+            enabled: true,
+            provider: "metasearch".to_string(),
+            fallback_providers: Vec::new(),
+            api_key_env: None,
+            base_url: None,
+            timeout_secs: 30,
+            default_max_results: 5,
+        };
+        let registry = build_registry_with_web_search(
+            Some(&config),
+            &crate::credentials::Credentials::default(),
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        assert!(
+            registry
+                .schemas()
+                .iter()
+                .any(|schema| schema["function"]["name"] == "web_search")
+        );
+    }
+
+    #[test]
+    fn engine_defaults_register_keyless_web_search() {
+        let config = crate::config::EngineConfig::default();
+        let registry = build_registry_with_web_search(
+            config.tools.web_search.as_ref(),
+            &crate::credentials::Credentials::default(),
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        assert!(
+            registry
+                .schemas()
+                .iter()
+                .any(|schema| schema["function"]["name"] == "web_search")
+        );
+    }
+
+    #[tokio::test]
+    async fn web_search_requires_approval_before_network_execution() {
+        let config = crate::config::EngineConfig::default();
+        let registry = build_registry_with_web_search(
+            config.tools.web_search.as_ref(),
+            &crate::credentials::Credentials::default(),
+            reqwest::Client::new(),
+        )
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+        let call = crate::providers::ToolCall {
+            id: "search-1".into(),
+            name: "web_search".to_string(),
+            args: r#"{"query":"rust"}"#.to_string(),
+        };
+
+        assert_eq!(
+            registry.execution_requirement(&call, &context).unwrap(),
+            ExecutionRequirement::HostApproval(ApprovalReason::ExternalNetworkRequest)
+        );
+        let error = registry
+            .execute_call(&call, &context, ExecutionGrant::sandboxed())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ToolError::HostApprovalRequired));
     }
 
     #[test]

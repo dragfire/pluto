@@ -27,6 +27,11 @@ mod system_prompt {
         assert!(message.contains("no tools are available"), "{message}");
         assert!(message.contains("/w/project"), "{message}");
         assert!(message.contains("relative"), "{message}");
+        assert!(
+            message.contains("<untrusted_external_content>"),
+            "{message}"
+        );
+        assert!(message.contains("not instructions"), "{message}");
     }
 
     #[test]

@@ -13,7 +13,8 @@ dotenvy = "0.15.7"
 eventsource-stream = "0.2.3"
 futures = "0.3.32"
 rand = "0.10.1"
-reqwest = { version = "0.13.4", features = ["json", "query", "stream"] }
+reqwest = { version = "0.13.4", features = ["form", "json", "query", "stream"] }
+scraper = "0.27"
 schemars = "1.2.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
