@@ -149,7 +149,9 @@ pub fn profile_production_resize_workload(
 
     for post_consolidation in [false, true] {
         if post_consolidation {
-            screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete);
+            screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete {
+                response: String::new(),
+            });
         }
         let started = Instant::now();
         let content_width =
@@ -230,7 +232,9 @@ pub fn profile_large_cement_append_workload(
         );
         for complete in [false, true] {
             if complete {
-                screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete);
+                screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete {
+                    response: String::new(),
+                });
             }
             let layout = view::normalize_with_registry(
                 &mut screen,
@@ -578,7 +582,9 @@ fn profile_compact_activity_workload_with_mode(
         });
         render(&mut screen, &mut previous, &mut metrics)?;
     }
-    screen.on_event(AgentEvent::PromptTurnComplete);
+    screen.on_event(AgentEvent::PromptTurnComplete {
+        response: String::new(),
+    });
     render(&mut screen, &mut previous, &mut metrics)?;
 
     let work = driver.backend_mut().take_work();

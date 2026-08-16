@@ -119,6 +119,9 @@ pub enum Workload {
     /// it. Same inline live-region shape as the other pickers, over the
     /// session list the runtime flattened for display.
     SessionPicker,
+    /// The completed built-in plan handoff modal, including selection movement
+    /// and Escape routing back to the editable composer.
+    PlanHandoff,
     Approval,
     /// A `list_directory` result: the summary-carrying path, where every frame
     /// scans the output for the `--- summary ---` separator to find where the
@@ -419,7 +422,9 @@ impl RenderCase {
                     screen.on_text_chunk(format!(
                         "Turn {turn} answer: the file defines the expected symbol.\n"
                     ));
-                    screen.on_event(AgentEvent::PromptTurnComplete);
+                    screen.on_event(AgentEvent::PromptTurnComplete {
+                        response: String::new(),
+                    });
                 }
             }
             Workload::ModelPicker => {
@@ -488,6 +493,12 @@ impl RenderCase {
                         .collect(),
                 );
                 screen.handle_overlay_key(crate::ui::contract::Key::Char('i'));
+            }
+            Workload::PlanHandoff => {
+                screen.agent = "plan".to_string();
+                screen.on_event(AgentEvent::PromptTurnComplete {
+                    response: "## Implementation Plan\n\n1. Update the runtime.\n".to_string(),
+                });
             }
             Workload::ProviderSetup => {
                 screen.set_provider_catalog(vec![
@@ -672,6 +683,28 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
             previous_overlay = next;
         }
     }
+    if case.workload == Workload::PlanHandoff {
+        let mut previous_overlay = frame.clone();
+        for key in [
+            crate::ui::contract::Key::Down,
+            crate::ui::contract::Key::Up,
+            crate::ui::contract::Key::Esc,
+        ] {
+            let _ = case.screen.handle_overlay_key(key);
+            let layout = view::layout_with_registry(
+                &case.screen,
+                content_width,
+                case.size.height,
+                compiler.theme(),
+                &case.registry,
+            );
+            let next = compiler.compile_layout(layout, case.size);
+            driver
+                .render(&next, &previous_overlay)
+                .expect("virtual plan handoff redraw");
+            previous_overlay = next;
+        }
+    }
     if case.workload == Workload::Approval {
         let mut previous_approval = frame.clone();
         for key in [
@@ -786,7 +819,9 @@ fn new_resize_cycle(mut case: RenderCase) -> usize {
     driver
         .render_reflow_with_emission(&settled, emission)
         .expect("virtual new settled reflow");
-    case.screen.on_event(AgentEvent::PromptTurnComplete);
+    case.screen.on_event(AgentEvent::PromptTurnComplete {
+        response: String::new(),
+    });
     let (consolidated, emission) =
         reflow_layout(&mut case.screen, &compiler, &case.registry, case.size);
     let consolidated = compiler.compile_layout(consolidated, case.size);
@@ -974,7 +1009,9 @@ fn new_tool_batch_cycle(mut case: RenderCase) -> usize {
         case.screen.on_event(batch_read_result(index));
         render(&mut case, &mut previous);
     }
-    case.screen.on_event(AgentEvent::PromptTurnComplete);
+    case.screen.on_event(AgentEvent::PromptTurnComplete {
+        response: String::new(),
+    });
     render(&mut case, &mut previous);
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
 }
@@ -998,7 +1035,9 @@ fn new_large_cement_append_cycle(mut case: RenderCase) -> usize {
     for turn in 0..4 {
         for complete in [false, true] {
             if complete {
-                case.screen.on_event(AgentEvent::PromptTurnComplete);
+                case.screen.on_event(AgentEvent::PromptTurnComplete {
+                    response: String::new(),
+                });
             }
             let layout = view::normalize_with_registry(
                 &mut case.screen,
@@ -1075,6 +1114,18 @@ mod tests {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::SessionPicker,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn plan_handoff_workload_exercises_modal_navigation_and_escape() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::PlanHandoff,
             UiLayout::Transcript,
             Size::new(120, 40),
             Arc::clone(&registry),

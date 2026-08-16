@@ -4387,6 +4387,7 @@ dependencies = [
  "sha2 0.10.9",
  "similar 3.1.2",
  "sqlx",
+ "strum",
  "tempfile",
  "thiserror",
  "tokio",

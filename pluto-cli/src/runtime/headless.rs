@@ -354,7 +354,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         stdout.flush()?;
                         return Ok(3);
                     }
-                    AgentEvent::PromptTurnComplete => {
+                    AgentEvent::PromptTurnComplete { response: _ } => {
                         recorder.record(EventData::Terminal { status: "completed" })?;
                         shutdown_actor(&runner, &mut loop_handle).await;
                         let mut stdout = std::io::stdout().lock();

@@ -15,6 +15,55 @@ pub use pluto_tui::contract::{Key, Reducer};
 use crate::ui::model::UiLayout;
 use crate::ui::session_picker::SessionChoice;
 
+/// The exact source slice of a finalized built-in plan response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanArtifact {
+    markdown: String,
+}
+
+impl PlanArtifact {
+    pub fn new(markdown: impl Into<String>) -> Option<Self> {
+        let markdown = markdown.into();
+        (!markdown.trim().is_empty()).then_some(Self { markdown })
+    }
+
+    pub fn markdown(&self) -> &str {
+        &self.markdown
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanHandoffChoice {
+    ImplementHere,
+    ImplementInNewSession,
+    ModifyPlan,
+}
+
+/// A typed request to rebuild the interactive runtime. Resume keeps its old
+/// durable history; Fresh deliberately carries only the new session's first
+/// prompt and agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionLaunch {
+    Resume {
+        session_id: String,
+    },
+    Fresh {
+        session_id: String,
+        agent: String,
+        initial_prompt: PlanArtifact,
+    },
+}
+
+impl SessionLaunch {
+    pub fn fresh(agent: impl Into<String>, initial_prompt: PlanArtifact) -> Self {
+        Self::Fresh {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            agent: agent.into(),
+            initial_prompt,
+        }
+    }
+}
+
 /// A UI-directed command from the bridge (the driver / mock engine).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiCommand {
@@ -118,6 +167,13 @@ pub enum UiEffect {
     ResumeSession {
         id: String,
     },
+    /// Complete a built-in plan handoff. The screen consumes the choice and
+    /// only the resulting switch or launch effect reaches the runtime.
+    PlanHandoff {
+        choice: PlanHandoffChoice,
+        artifact: PlanArtifact,
+    },
+    LaunchSession(SessionLaunch),
     PersistPreferences,
     /// Add a provider: check the credential, store it in `credentials.toml`,
     /// append a `[providers.*]` section, and sync the catalog.

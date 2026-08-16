@@ -197,7 +197,9 @@ mod tests {
         let mut screen = Screen::new();
         screen.start_session("session-id", "stable tip");
         screen.on_text_chunk("Hello! How can I assist you today?".to_string());
-        screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete);
+        screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete {
+            response: String::new(),
+        });
         screen.set_model("opencode/deepseek-v4-flash-free".to_string());
         screen.cement_session_metadata_update(false);
         let lines = layout(&screen, 80, 24, &Theme::dark())
@@ -2325,7 +2327,9 @@ mod tests {
                         status: ToolStatus::Ok,
                     });
                 }
-                screen.on_event(AgentEvent::PromptTurnComplete);
+                screen.on_event(AgentEvent::PromptTurnComplete {
+                    response: String::new(),
+                });
                 let frame = layout(&screen, width, 40, &Theme::dark());
                 assert!(frame.lines.iter().all(|line| line.display_width() <= width));
                 let text: Vec<String> = frame.lines.iter().map(|line| line.plain_text()).collect();

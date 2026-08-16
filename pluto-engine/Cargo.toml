@@ -17,6 +17,7 @@ reqwest = { version = "0.13.4", features = ["json", "query", "stream"] }
 schemars = "1.2.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
+strum = { version = "0.28.0", features = ["derive"] }
 sha2 = "0.10.9"
 sqlx = { version = "0.9.0", features = ["sqlite", "runtime-tokio"] }
 tempfile = "3.27.0"

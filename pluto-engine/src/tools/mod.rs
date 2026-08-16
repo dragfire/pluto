@@ -244,9 +244,15 @@ impl ToolRegistry {
 
     /// Return schemas for tools accepted by `allowed`.
     pub fn schemas_matching(&self, allowed: impl Fn(&str) -> bool) -> Vec<serde_json::Value> {
-        self.items()
+        let mut tools = self
+            .items()
             .filter(|(_, tool)| allowed(tool.name()))
-            .map(|(_, tool)| {
+            .map(|(_, tool)| tool.clone())
+            .collect::<Vec<_>>();
+        tools.sort_by(|left, right| left.name().cmp(right.name()));
+        tools
+            .into_iter()
+            .map(|tool| {
                 serde_json::json!({
                     "type": "function",
                     "function": {
@@ -257,6 +263,20 @@ impl ToolRegistry {
                 })
             })
             .collect()
+    }
+
+    /// Names exposed by the same registry filter used to build provider
+    /// schemas. Keeping this derived from the registry, rather than the
+    /// configured filter strings, prevents stale claims after a switch.
+    pub fn exposed_tool_names(&self, allowed: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut names = self
+            .items()
+            .filter(|(_, tool)| allowed(tool.name()))
+            .map(|(_, tool)| tool.name().to_string())
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// Executes a single tool call, returning the tool's output on success or
@@ -373,13 +393,19 @@ mod tests {
         let schemas = registry.schemas_matching(|name| {
             matches!(name, "read_file" | "list_directory" | "search_files")
         });
-        let mut names = schemas
+        let names = schemas
             .iter()
             .map(|schema| schema["function"]["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        names.sort_unstable();
 
         assert_eq!(names, vec!["list_directory", "read_file", "search_files"]);
+        assert_eq!(
+            registry.exposed_tool_names(|name| {
+                matches!(name, "read_file" | "list_directory" | "search_files")
+            }),
+            vec!["list_directory", "read_file", "search_files"]
+        );
+        assert!(registry.exposed_tool_names(|_| false).is_empty());
     }
 
     #[test]

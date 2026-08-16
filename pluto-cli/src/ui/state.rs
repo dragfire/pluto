@@ -493,7 +493,7 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
         | AgentEvent::StreamUsage { .. }
         | AgentEvent::BudgetExhausted { .. }
         | AgentEvent::BudgetWarning(_)
-        | AgentEvent::PromptTurnComplete
+        | AgentEvent::PromptTurnComplete { .. }
         | AgentEvent::PromptTurnCancelled
         | AgentEvent::SteerQueued { .. }
         | AgentEvent::SteerApplied { .. }
@@ -511,7 +511,7 @@ mod tests {
     use super::UiState;
     use crate::ui::command::test_registry;
     use crate::ui::contract::{
-        Key, PromptDispatch, Reducer, UiCommand, UiEffect, UiEvent, PlutoEvent,
+        Key, PromptDispatch, Reducer, SessionLaunch, UiCommand, UiEffect, UiEvent, PlutoEvent,
     };
     use crate::ui::model::{ApprovalAction, CementedItem, LiveContent, StatusLine};
     use crate::ui::view;
@@ -521,6 +521,20 @@ mod tests {
     use pluto_engine::config::{ModelCapability, ModelDescriptor, ReasoningEffort};
     use pluto_engine::tools::ApprovalReason;
     use pluto_tui::theme::Theme;
+
+    const FINAL_PLAN: &str =
+        "Notes first.\n\n## Implementation Plan\n\n1. **Edit** src/lib.rs.\n\n- Verify the change.";
+
+    fn state_with_completed_plan() -> UiState {
+        let mut state = UiState::new(test_registry());
+        state.set_agent("plan".to_string());
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::PromptTurnComplete {
+                response: FINAL_PLAN.to_string(),
+            },
+        )));
+        state
+    }
 
     #[test]
     fn approval_prompt_captures_keys_and_emits_a_scoped_decision() {
@@ -548,6 +562,133 @@ mod tests {
             }]
         );
         assert_eq!(state.screen().pending_approval(), None);
+    }
+
+    #[test]
+    fn implement_here_submits_only_after_the_switch_is_accepted() {
+        let mut state = state_with_completed_plan();
+        assert!(state.screen().plan_handoff().is_some());
+
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Char('1'))),
+            vec![UiEffect::RequestAgentSwitch {
+                name: "build".to_string(),
+                persist: false,
+            }]
+        );
+        assert!(state.screen().plan_handoff().is_none());
+
+        assert_eq!(
+            state.reduce(UiEvent::App(PlutoEvent::Agent(
+                AgentEvent::AgentSwitchAccepted {
+                    agent: "build".to_string(),
+                },
+            ))),
+            vec![UiEffect::SubmitPrompt(
+                "Implement the approved plan from the preceding plan response. Use the available build tools, make the changes, and carry the work through verification.".to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn rejected_plan_handoff_does_not_submit_or_change_the_agent() {
+        let mut state = state_with_completed_plan();
+        state.reduce(UiEvent::Key(Key::Char('1')));
+
+        assert!(
+            state
+                .reduce(UiEvent::App(PlutoEvent::Agent(
+                    AgentEvent::AgentSwitchRejected {
+                        agent: "build".to_string(),
+                        reason: "unknown agent".to_string(),
+                    },
+                )))
+                .is_empty()
+        );
+        assert_eq!(state.screen().agent, "plan");
+        assert!(state.screen().plan_handoff().is_none());
+    }
+
+    #[test]
+    fn new_session_handoff_returns_a_clean_typed_launch_request() {
+        let mut state = state_with_completed_plan();
+        state.reduce(UiEvent::Key(Key::Down));
+        let effects = state.reduce(UiEvent::Key(Key::Enter));
+
+        let [
+            UiEffect::LaunchSession(SessionLaunch::Fresh {
+                session_id,
+                agent,
+                initial_prompt,
+            }),
+        ] = effects.as_slice()
+        else {
+            panic!("expected a fresh-session launch request: {effects:?}");
+        };
+        assert!(!session_id.is_empty());
+        assert_eq!(agent, "build");
+        assert_eq!(
+            initial_prompt.markdown(),
+            "## Implementation Plan\n\n1. **Edit** src/lib.rs.\n\n- Verify the change."
+        );
+        assert_eq!(state.screen().agent, "plan");
+        assert!(state.screen().plan_handoff().is_none());
+    }
+
+    #[test]
+    fn modifying_a_plan_returns_to_the_empty_composer_without_provider_work() {
+        let mut state = state_with_completed_plan();
+        state.reduce(UiEvent::Key(Key::Char('3')));
+
+        assert!(state.screen().plan_handoff().is_none());
+        assert_eq!(state.screen().input_chars(), "");
+        assert!(state.screen().cemented.iter().any(|item| matches!(
+            &item.content,
+            LiveContent::Notice(message) if message == "What would you like to change in the plan?"
+        )));
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Char('r'))),
+            Vec::<UiEffect>::new()
+        );
+        assert_eq!(state.screen().input_chars(), "r");
+    }
+
+    #[test]
+    fn escape_dismisses_the_plan_handoff_and_leaves_it_editable() {
+        let mut state = state_with_completed_plan();
+        assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
+        assert!(state.screen().plan_handoff().is_none());
+        assert_eq!(state.screen().input_chars(), "");
+    }
+
+    #[test]
+    fn custom_agents_do_not_receive_plan_handoff_semantics() {
+        let mut state = UiState::new(test_registry());
+        state.set_agent("review".to_string());
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::PromptTurnComplete {
+                response: FINAL_PLAN.to_string(),
+            },
+        )));
+
+        assert!(state.screen().plan_handoff().is_none());
+    }
+
+    #[test]
+    fn unfinished_plan_response_stays_visible_and_does_not_open_handoff() {
+        let mut state = UiState::new(test_registry());
+        state.set_agent("plan".to_string());
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::PromptTurnComplete {
+                response: "## Summary\n\nThe plan is still being considered.".to_string(),
+            },
+        )));
+
+        assert!(state.screen().plan_handoff().is_none());
+        assert!(state.screen().cemented.iter().any(|item| matches!(
+            &item.content,
+            LiveContent::Notice(message) if message.contains("not finalized")
+        )));
     }
 
     #[test]

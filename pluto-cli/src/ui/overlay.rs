@@ -7,6 +7,7 @@
 use crate::ui::agent_picker::AgentPickerState;
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model_picker::ModelPickerState;
+use crate::ui::plan::PlanHandoffState;
 use crate::ui::provider_setup::{ProviderSetupState, SetupStep};
 use crate::ui::session_picker::SessionPickerState;
 
@@ -26,6 +27,7 @@ pub enum OverlayState {
     /// `/resume`. Lists past sessions, search-as-you-type, with Enter resuming
     /// the selection. See `ui::session_picker`.
     SessionPicker(SessionPickerState),
+    PlanHandoff(PlanHandoffState),
 }
 
 /// Lifecycle result produced by an overlay key handler.
@@ -54,38 +56,57 @@ impl OverlayState {
         Self::SessionPicker(picker)
     }
 
+    pub fn plan_handoff(state: PlanHandoffState) -> Self {
+        Self::PlanHandoff(state)
+    }
+
     pub fn model_picker_ref(&self) -> Option<&ModelPickerState> {
         match self {
             Self::ModelPicker(picker) => Some(picker),
-            Self::AgentPicker(_) | Self::ProviderSetup(_) | Self::SessionPicker(_) => None,
+            Self::AgentPicker(_)
+            | Self::ProviderSetup(_)
+            | Self::SessionPicker(_)
+            | Self::PlanHandoff(_) => None,
         }
     }
 
     pub fn agent_picker_ref(&self) -> Option<&AgentPickerState> {
         match self {
             Self::AgentPicker(picker) => Some(picker),
-            Self::ModelPicker(_) | Self::ProviderSetup(_) | Self::SessionPicker(_) => None,
+            Self::ModelPicker(_)
+            | Self::ProviderSetup(_)
+            | Self::SessionPicker(_)
+            | Self::PlanHandoff(_) => None,
         }
     }
 
     pub fn provider_setup_ref(&self) -> Option<&ProviderSetupState> {
         match self {
             Self::ProviderSetup(state) => Some(state),
-            Self::ModelPicker(_) | Self::AgentPicker(_) | Self::SessionPicker(_) => None,
+            Self::ModelPicker(_)
+            | Self::AgentPicker(_)
+            | Self::SessionPicker(_)
+            | Self::PlanHandoff(_) => None,
         }
     }
 
     pub fn provider_setup_mut(&mut self) -> Option<&mut ProviderSetupState> {
         match self {
             Self::ProviderSetup(state) => Some(state),
-            Self::ModelPicker(_) | Self::AgentPicker(_) | Self::SessionPicker(_) => None,
+            Self::ModelPicker(_)
+            | Self::AgentPicker(_)
+            | Self::SessionPicker(_)
+            | Self::PlanHandoff(_) => None,
         }
     }
 
     pub fn session_picker_ref(&self) -> Option<&SessionPickerState> {
         match self {
             Self::SessionPicker(picker) => Some(picker),
-            Self::ModelPicker(_) | Self::AgentPicker(_) | Self::ProviderSetup(_) => None,
+            Self::ModelPicker(_)
+            | Self::AgentPicker(_)
+            | Self::ProviderSetup(_)
+            | Self::PlanHandoff(_) => None,
         }
     }
 
@@ -279,7 +300,53 @@ impl OverlayState {
                 | Key::Alt(_)
                 | Key::Noop => OverlayAction::Noop,
             },
+            Self::PlanHandoff(plan) => match key {
+                Key::Esc => OverlayAction::Close,
+                Key::Up => {
+                    plan.move_selection(-1);
+                    OverlayAction::Noop
+                }
+                Key::Down => {
+                    plan.move_selection(1);
+                    OverlayAction::Noop
+                }
+                Key::Char(character @ '1'..='3') => {
+                    plan.select(character as usize - '1' as usize);
+                    plan_choice(plan.selected()).map_or(OverlayAction::Noop, |choice| {
+                        OverlayAction::CloseAndEmit(UiEffect::PlanHandoff {
+                            choice,
+                            artifact: plan.artifact().clone(),
+                        })
+                    })
+                }
+                Key::Enter => plan_choice(plan.selected()).map_or(OverlayAction::Noop, |choice| {
+                    OverlayAction::CloseAndEmit(UiEffect::PlanHandoff {
+                        choice,
+                        artifact: plan.artifact().clone(),
+                    })
+                }),
+                Key::Backspace
+                | Key::Tab
+                | Key::BackTab
+                | Key::Left
+                | Key::Right
+                | Key::ShiftUp
+                | Key::ShiftDown
+                | Key::Ctrl(_)
+                | Key::Alt(_)
+                | Key::Noop
+                | Key::Char(_) => OverlayAction::Noop,
+            },
         }
+    }
+}
+
+fn plan_choice(selected: usize) -> Option<crate::ui::contract::PlanHandoffChoice> {
+    match selected {
+        0 => Some(crate::ui::contract::PlanHandoffChoice::ImplementHere),
+        1 => Some(crate::ui::contract::PlanHandoffChoice::ImplementInNewSession),
+        2 => Some(crate::ui::contract::PlanHandoffChoice::ModifyPlan),
+        _ => None,
     }
 }
 

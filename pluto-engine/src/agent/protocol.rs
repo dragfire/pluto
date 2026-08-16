@@ -142,7 +142,8 @@ pub enum LlmPhase {
 ///
 /// `TextChunk`/`ReasoningChunk` are deliberately absent — they are `AgentEvent`s
 /// on the rendering channel, not control flow (D10).
-#[derive(Debug)]
+#[derive(Debug, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum AgentInput {
     // ── External (frontend → engine via AgentRunner::prompt() / AgentRunner::cancel()) ──
     /// A prompt from any source (CLI, CI, web, test). In `Idle` this begins a
@@ -195,6 +196,9 @@ pub enum AgentInput {
     /// saves accumulated text before sending this.
     LlmCompleted {
         calls: Vec<ToolCall>,
+        /// The exact terminal assistant content, preserved for consumers that
+        /// need to parse the completed response rather than rendered UI.
+        response: String,
         /// How the stream ended: `Some(reason)` from a `Done` event, `None`
         /// when the provider closed the stream without one — the connection
         /// just went away. The two cannot be collapsed: an empty model request that
@@ -270,7 +274,46 @@ pub struct ToolBatchCall {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// The capabilities a resolved agent actually exposes in one provider
+/// request. This is deliberately provider-neutral: the registry owns schema
+/// encoding, while the request context and durable transition history only
+/// need the stable names a person can reason about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCapabilitySnapshot {
+    pub agent: String,
+    pub tools: Vec<String>,
+}
+
+impl AgentCapabilitySnapshot {
+    pub fn new(agent: impl Into<String>, mut tools: Vec<String>) -> Self {
+        tools.sort();
+        tools.dedup();
+        Self {
+            agent: agent.into(),
+            tools,
+        }
+    }
+
+    pub fn tools(&self) -> &[String] {
+        &self.tools
+    }
+}
+
+/// A durable before/after record for an accepted agent change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTransition {
+    pub before: AgentCapabilitySnapshot,
+    pub after: AgentCapabilitySnapshot,
+}
+
+impl AgentTransition {
+    pub fn new(before: AgentCapabilitySnapshot, after: AgentCapabilitySnapshot) -> Self {
+        Self { before, after }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum AgentEvent {
     TextChunk(String),
     ReasoningChunk(String),
@@ -321,7 +364,9 @@ pub enum AgentEvent {
     /// A budget could not be enforced as configured. Nonterminal: the prompt turn
     /// is still running and the remaining budgets still apply.
     BudgetWarning(BudgetWarning),
-    PromptTurnComplete,
+    PromptTurnComplete {
+        response: String,
+    },
     PromptTurnCancelled,
     SteerQueued {
         id: SteerId,
