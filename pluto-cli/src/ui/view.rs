@@ -662,6 +662,56 @@ mod tests {
         );
     }
 
+    /// The cemented prompt is inked with the prompt role, not the reply's.
+    #[test]
+    fn a_cemented_prompt_uses_the_prompt_role() {
+        let theme = Theme::dark();
+        let rows = render_item(
+            &LiveContent::Echo("ping".to_string()),
+            40,
+            0,
+            &theme,
+            UiLayout::Transcript,
+        );
+        let inks: Vec<Option<crossterm::style::Color>> = rows[0]
+            .iter()
+            .map(|span| match span {
+                Span::Styled { style, .. } => style.foreground,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inks, vec![Some(theme.prompt)], "{:?}", rows[0]);
+    }
+
+    /// A prompt and a reply must not share an ink, or a wrapped prompt runs
+    /// into the answer beneath it.
+    ///
+    /// Also asserts `prompt` is distinct from `user`: they were briefly the
+    /// same value, and reusing `user` for the prompt would recolor the command
+    /// palette, every picker and the approval dialog, which all ink
+    /// person-controlled *options* with that role.
+    #[test]
+    fn the_prompt_role_is_distinct_from_the_roles_it_sits_between() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let catalog = pluto_tui::theme::ThemeCatalog::load(&root);
+        for slug in pluto_tui::theme::BUNDLED_THEME_SLUGS {
+            let loaded = catalog
+                .resolve(pluto_tui::theme::ThemeSelection::Bundled(
+                    (*slug).to_string(),
+                ))
+                .expect("bundled theme");
+            let theme = loaded.theme;
+            assert_ne!(theme.prompt, theme.assistant, "{slug}: prompt vs reply");
+            assert_ne!(
+                theme.prompt, theme.user,
+                "{slug}: prompt vs interactive text"
+            );
+        }
+    }
+
     #[test]
     fn zen_shows_only_a_live_completed_reasoning_headline() {
         let theme = Theme::dark();

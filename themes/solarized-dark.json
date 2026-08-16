@@ -1,1 +1,1 @@
-{"version":1,"name":"Solarized Dark","colors":{"user":"#EEE8D5","assistant":"#EEE8D5","reasoning":"#8D9FA1","tool_call":"#757ACE","tool_result":"#859900","error":"#EC433C","status":"#2AA198","muted":"#6F868E"}}
+{"version":1,"name":"Solarized Dark","colors":{"user":"#EEE8D5","prompt":"#C96724","assistant":"#EEE8D5","reasoning":"#8D9FA1","tool_call":"#757ACE","tool_result":"#859900","error":"#EC433C","status":"#2AA198","muted":"#6F868E"}}

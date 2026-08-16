@@ -641,7 +641,7 @@ fn render_echo(text: &str, width: u16, theme: &Theme) -> Vec<Row> {
         .enumerate()
         .map(|(index, line)| {
             let marker = if index == 0 { "› " } else { "  " };
-            vec![styled(&format!("{marker}{line}"), theme.user)]
+            vec![styled(&format!("{marker}{line}"), theme.prompt)]
         })
         .collect()
 }

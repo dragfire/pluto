@@ -55,6 +55,7 @@ SLUGS = [
 
 ROLES = [
     "user",
+    "prompt",
     "assistant",
     "reasoning",
     "tool_call",

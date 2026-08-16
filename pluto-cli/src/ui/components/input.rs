@@ -47,7 +47,7 @@ fn render_pending_steers(ctx: &mut ViewContext) {
             };
             ctx.push(
                 Region::InputContent,
-                vec![styled(&row, ctx.theme.user)],
+                vec![styled(&row, ctx.theme.prompt)],
                 None,
             );
         }
@@ -84,7 +84,8 @@ fn render_pending_steers(ctx: &mut ViewContext) {
 /// of them.
 ///
 /// The box is chrome and takes `theme.muted`; only what the user typed carries
-/// `theme.user`. Border and content are separate spans on the same row, which
+/// `theme.prompt` — the same ink it keeps once cemented, so the text does not
+/// change color at the moment it is submitted. Border and content are separate spans on the same row, which
 /// is what lets the two colors coexist without splitting the row into
 /// separately-positioned pieces.
 ///
@@ -106,7 +107,7 @@ fn render_input_box(
         return (
             content
                 .into_iter()
-                .map(|line| vec![styled(&line, theme.user)])
+                .map(|line| vec![styled(&line, theme.prompt)])
                 .collect(),
             caret_column,
         );
@@ -122,7 +123,7 @@ fn render_input_box(
         let pad = inner.saturating_sub(UnicodeWidthStr::width(line.as_str()));
         lines.push(vec![
             styled("│ ", theme.muted),
-            styled(&line, theme.user),
+            styled(&line, theme.prompt),
             styled(&format!("{} │", " ".repeat(pad)), theme.muted),
         ]);
     }

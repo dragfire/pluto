@@ -1,1 +1,1 @@
-{"version":1,"name":"Catppuccin Latte","colors":{"user":"#4C4F69","assistant":"#4C4F69","reasoning":"#5A5D6F","tool_call":"#8839EF","tool_result":"#268906","error":"#D20F39","status":"#00838B","muted":"#737587"}}
+{"version":1,"name":"Catppuccin Latte","colors":{"user":"#4C4F69","prompt":"#B16300","assistant":"#4C4F69","reasoning":"#5A5D6F","tool_call":"#8839EF","tool_result":"#268906","error":"#D20F39","status":"#00838B","muted":"#737587"}}

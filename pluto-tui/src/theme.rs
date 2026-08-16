@@ -43,7 +43,16 @@ fn parse_error(path: &Path, message: impl Into<String>) -> ThemeError {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
+    /// Interactive text the person controls: composer input, palette entries,
+    /// picker rows, the command an approval is asking about.
     pub user: Color,
+    /// The person's prompt, in the composer and once cemented.
+    ///
+    /// Separate from [`Theme::user`] because that role also inks lists of
+    /// options the person is only *choosing* from, and from
+    /// [`Theme::assistant`] because a wrapped prompt sits directly above the
+    /// reply with nothing else to separate them.
+    pub prompt: Color,
     pub assistant: Color,
     pub reasoning: Color,
     pub tool_call: Color,
@@ -83,6 +92,11 @@ struct ThemeFile {
 #[serde(deny_unknown_fields)]
 struct ThemeFileColors {
     user: String,
+    /// Optional: a palette written before this role existed still loads, and
+    /// falls back to `user`, which is the ink the prompt had then. A documented
+    /// default, not error handling — an unparsable value is still rejected.
+    #[serde(default)]
+    prompt: Option<String>,
     assistant: String,
     reasoning: String,
     tool_call: String,
@@ -153,6 +167,7 @@ impl Theme {
             // the reply: the `›` marker already says who is speaking, and a
             // second color spent on that is a color not available for meaning.
             user: rgb(0xDCD7BA),        // fuji white
+            prompt: rgb(0xFFA066),      // surimi orange
             assistant: rgb(0xDCD7BA),   // fuji white
             reasoning: rgb(0xA6936A),   // ronin yellow, dimmed
             tool_call: rgb(0x957FB8),   // spring violet
@@ -168,6 +183,7 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             user: rgb(0x545464),        // lotus ink
+            prompt: rgb(0xBA5D00),      // lotus orange, darkened to AA
             assistant: rgb(0x545464),   // lotus ink
             reasoning: rgb(0x6D5E47),   // lotus brown, darkened to AA
             tool_call: rgb(0x624C83),   // lotus violet
@@ -221,6 +237,10 @@ impl Theme {
             name: name.to_string(),
             theme: Theme {
                 user: parse_hex("user", &colors.user, path)?,
+                prompt: match &colors.prompt {
+                    Some(value) => parse_hex("prompt", value, path)?,
+                    None => parse_hex("user", &colors.user, path)?,
+                },
                 assistant: parse_hex("assistant", &colors.assistant, path)?,
                 reasoning: parse_hex("reasoning", &colors.reasoning, path)?,
                 tool_call: parse_hex("tool_call", &colors.tool_call, path)?,
@@ -357,6 +377,75 @@ mod tests {
         ))
     }
 
+    /// A palette written before the `prompt` role existed still loads, and the
+    /// prompt keeps the ink it had then. The role is optional precisely so a
+    /// `--theme-file` a person wrote against v1 does not start failing.
+    #[test]
+    fn a_palette_without_a_prompt_role_falls_back_to_user() {
+        let path = temp_theme_path("legacy-no-prompt");
+        fs::write(
+            &path,
+            r##"{
+                "version": 1,
+                "name": "Legacy",
+                "colors": {
+                    "user": "#010203",
+                    "assistant": "#111213",
+                    "reasoning": "#212223",
+                    "tool_call": "#313233",
+                    "tool_result": "#414243",
+                    "error": "#515253",
+                    "status": "#616263",
+                    "muted": "#717273"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let loaded = Theme::load_file(&path).unwrap();
+        assert_eq!(loaded.theme.prompt, loaded.theme.user);
+        assert_eq!(
+            loaded.theme.prompt,
+            Color::Rgb {
+                r: 0x01,
+                g: 0x02,
+                b: 0x03
+            }
+        );
+    }
+
+    /// An unparsable `prompt` is still rejected: optional means "may be
+    /// omitted", not "may be malformed".
+    #[test]
+    fn a_malformed_prompt_role_is_rejected() {
+        let path = temp_theme_path("bad-prompt");
+        fs::write(
+            &path,
+            r##"{
+                "version": 1,
+                "name": "Bad",
+                "colors": {
+                    "user": "#010203",
+                    "prompt": "orange",
+                    "assistant": "#111213",
+                    "reasoning": "#212223",
+                    "tool_call": "#313233",
+                    "tool_result": "#414243",
+                    "error": "#515253",
+                    "status": "#616263",
+                    "muted": "#717273"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let error = Theme::load_file(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("prompt must be a six-digit #RRGGBB color"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn loads_theme_studio_file() {
         let path = temp_theme_path("valid");
@@ -432,7 +521,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(value["version"], 1);
-            assert_eq!(value["colors"].as_object().unwrap().len(), 8);
+            assert_eq!(value["colors"].as_object().unwrap().len(), 9);
             assert!(catalog.contains(slug));
         }
     }
@@ -513,6 +602,7 @@ mod tests {
             };
             for (role, color) in [
                 ("user", theme.user),
+                ("prompt", theme.prompt),
                 ("assistant", theme.assistant),
                 ("reasoning", theme.reasoning),
                 ("tool_call", theme.tool_call),
