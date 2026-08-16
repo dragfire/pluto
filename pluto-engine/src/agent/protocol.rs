@@ -142,7 +142,8 @@ pub enum LlmPhase {
 ///
 /// `TextChunk`/`ReasoningChunk` are deliberately absent — they are `AgentEvent`s
 /// on the rendering channel, not control flow (D10).
-#[derive(Debug)]
+#[derive(Debug, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum AgentInput {
     // ── External (frontend → engine via AgentRunner::prompt() / AgentRunner::cancel()) ──
     /// A prompt from any source (CLI, CI, web, test). In `Idle` this begins a
@@ -311,7 +312,8 @@ impl AgentTransition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum AgentEvent {
     TextChunk(String),
     ReasoningChunk(String),

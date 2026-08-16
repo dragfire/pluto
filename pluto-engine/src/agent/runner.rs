@@ -562,10 +562,8 @@ impl AgentRunner {
     }
 
     pub async fn emit(&self, event: AgentEvent) -> Result<()> {
-        tracing::debug!(
-            event_kind = agent_event_kind(&event),
-            "emitting agent event"
-        );
+        let event_kind: &'static str = (&event).into();
+        tracing::debug!(event_kind, "emitting agent event");
         self.event_tx.send(event).await?;
         Ok(())
     }
@@ -797,8 +795,9 @@ impl AgentRunner {
                     let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
                     match (expired, preempts_budget(&input)) {
                         (true, false) => {
+                            let input_kind: &'static str = input.as_ref().into();
                             tracing::debug!(
-                                input_kind = input_kind(&input),
+                                input_kind,
                                 "dropping internal input that lost the active-time deadline"
                             );
                             None
@@ -2174,18 +2173,16 @@ fn drain_prompt_turn_inputs(
 ) {
     while let Ok(input) = input_rx.try_recv() {
         if preempts_budget(&input) {
+            let input_kind: &'static str = (&input).into();
             tracing::debug!(
-                input_kind = input_kind(&input),
+                input_kind,
                 reason,
                 "preserving control input across cleanup"
             );
             deferred.push_back(input);
         } else {
-            tracing::debug!(
-                input_kind = input_kind(&input),
-                reason,
-                "dropping input queued during cleanup"
-            );
+            let input_kind: &'static str = (&input).into();
+            tracing::debug!(input_kind, reason, "dropping input queued during cleanup");
         }
     }
 }
@@ -2261,59 +2258,31 @@ fn unresolved_calls(state: &AgentState) -> Vec<ToolCallId> {
     }
 }
 
-fn agent_event_kind(event: &AgentEvent) -> &'static str {
-    match event {
-        AgentEvent::TextChunk(_) => "text_chunk",
-        AgentEvent::ReasoningChunk(_) => "reasoning_chunk",
-        AgentEvent::ApprovalRequested { .. } => "approval_requested",
-        AgentEvent::ToolBatch { .. } => "tool_batch",
-        AgentEvent::ToolStarted { .. } => "tool_started",
-        AgentEvent::ToolResult { .. } => "tool_result",
-        AgentEvent::StreamUsage { .. } => "stream_usage",
-        AgentEvent::BudgetExhausted { .. } => "budget_exhausted",
-        AgentEvent::BudgetWarning(_) => "budget_warning",
-        AgentEvent::PromptTurnComplete { .. } => "prompt_turn_complete",
-        AgentEvent::PromptTurnCancelled => "prompt_turn_cancelled",
-        AgentEvent::SteerQueued { .. } => "steer_queued",
-        AgentEvent::SteerApplied { .. } => "steer_applied",
-        AgentEvent::SteerRejected { .. } => "steer_rejected",
-        AgentEvent::ModelSwitchAccepted { .. } => "model_switch_accepted",
-        AgentEvent::ModelSwitchRejected { .. } => "model_switch_rejected",
-        AgentEvent::AgentSwitchAccepted { .. } => "agent_switch_accepted",
-        AgentEvent::AgentSwitchQueued { .. } => "agent_switch_queued",
-        AgentEvent::AgentSwitchRejected { .. } => "agent_switch_rejected",
-        AgentEvent::Error(_) => "error",
-        AgentEvent::Notice(_) => "notice",
-    }
-}
-
-fn input_kind(input: &AgentInput) -> &'static str {
-    match input {
-        AgentInput::Prompt(_) => "prompt",
-        AgentInput::CancelRequested => "cancel_requested",
-        AgentInput::ShutdownRequested => "shutdown_requested",
-        AgentInput::ApprovalResolved { .. } => "approval_resolved",
-        AgentInput::ApprovalCallResolved { .. } => "approval_call_resolved",
-        AgentInput::AgentSwitchRequested { .. } => "agent_switch_requested",
-        AgentInput::Steer(_) => "steer",
-        AgentInput::StreamingStarted => "streaming_started",
-        AgentInput::ReasoningStarted => "reasoning_started",
-        AgentInput::LlmCompleted { .. } => "llm_completed",
-        AgentInput::LlmFailed(_) => "llm_failed",
-        AgentInput::LlmCancelled => "llm_cancelled",
-        AgentInput::ToolCompleted { .. } => "tool_completed",
-        AgentInput::ToolFailed { .. } => "tool_failed",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentInput, HashSet, VecDeque, drain_prompt_turn_inputs, preempts_budget, resolve_grant,
+        AgentEvent, AgentInput, HashSet, VecDeque, drain_prompt_turn_inputs, preempts_budget,
+        resolve_grant,
     };
     use crate::providers::ToolCallId;
     use crate::tools::{ApprovalPolicy, ApprovalReason, ExecutionPolicy, GrantResolution};
     use tokio::sync::mpsc;
+
+    #[test]
+    fn diagnostic_kinds_are_stable_snake_case_and_ignore_payloads() {
+        let event = AgentEvent::PromptTurnComplete {
+            response: "secret response".to_string(),
+        };
+        let input = AgentInput::AgentSwitchRequested {
+            agent: "secret agent".to_string(),
+        };
+
+        let event_kind: &'static str = (&event).into();
+        let input_kind: &'static str = (&input).into();
+
+        assert_eq!(event_kind, "prompt_turn_complete");
+        assert_eq!(input_kind, "agent_switch_requested");
+    }
 
     /// Ending a prompt turn invalidates its background traffic but says nothing
     /// about what the frontend asked for. A `ShutdownRequested` swallowed here
