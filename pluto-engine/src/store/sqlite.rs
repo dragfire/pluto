@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use sqlx::{
     SqlitePool,
+    migrate::Migrator,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
     types::Json,
 };
@@ -14,25 +15,14 @@ use crate::{
     },
 };
 
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
 #[derive(Debug)]
 pub(crate) struct SqliteStore {
     pool: SqlitePool,
 }
 
 impl SqliteStore {
-    /// Current schema version. Bump on any breaking change to persisted shapes.
-    /// v1: introduces `AgentState { Idle, AwaitingLlm, ExecutingTools, Faulted }`.
-    /// v2: persists assistant tool calls alongside messages.
-    /// v3: persists assistant reasoning, which a thinking-mode model requires
-    /// to be replayed with the turn it belongs to.
-    /// replacing the old `AwaitingUser`/`Finished` enum. Older rows cannot be
-    /// deserialized into the new enum, so the `agent_states` table is wiped
-    /// once on the first connect at v1.
-    /// v6: binds a session to the workspace it ran in. Pre-v6 rows have no
-    /// workspace and stay that way — the directory a past session used was
-    /// never recorded and cannot be inferred.
-    const SCHEMA_VERSION: i64 = 6;
-
     pub(crate) async fn connect(path: &str) -> Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(path)
@@ -51,202 +41,36 @@ impl SqliteStore {
             .execute(&pool)
             .await?;
 
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS schema_meta (
-                   key   TEXT PRIMARY KEY,
-                   value TEXT NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await?;
-
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   session_id TEXT NOT NULL,
-                   role TEXT NOT NULL,
-                   content TEXT NOT NULL,
-                   tool_call_id TEXT,
-                   tool_calls_json TEXT,
-                   reasoning TEXT,
-                   tool_status TEXT,
-                   entry_kind TEXT NOT NULL DEFAULT 'message',
-                   interruption_cause TEXT
-            )",
-        )
-        .execute(&pool)
-        .await?;
-
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS agent_states (
-                   session_id TEXT PRIMARY KEY,
-                   state_json TEXT NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await?;
-
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS sessions (
-                   session_id TEXT PRIMARY KEY,
-                   workspace  TEXT NOT NULL
-            )",
-        )
-        .execute(&pool)
-        .await?;
-
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id)")
-            .execute(&pool)
-            .await?;
-
-        Self::run_migrations(&pool).await?;
+        Self::reject_legacy_database(&pool).await?;
+        MIGRATOR.run(&pool).await?;
 
         Ok(Self { pool })
     }
 
-    /// Runs one-time, forward-only migrations gated by `schema_meta.version`.
-    /// Each migration step bumps the recorded version; idempotent on re-connect
-    /// because the recorded version short-circuits.
-    async fn run_migrations(pool: &SqlitePool) -> Result<()> {
-        let current: Option<String> =
-            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'version'")
-                .fetch_optional(pool)
-                .await?;
-        let current: i64 = current.and_then(|v| v.parse().ok()).unwrap_or(0);
-
-        if current < 1 {
-            // v1: drop legacy agent_states rows (AwaitingUser/Finished) that
-            // cannot deserialize into the new AgentState enum. Messages are
-            // preserved — only FSM state is reset to Idle on next read.
-            sqlx::query("DROP TABLE IF EXISTS agent_states")
-                .execute(pool)
-                .await?;
-            sqlx::query(
-                "CREATE TABLE IF NOT EXISTS agent_states (
-                       session_id TEXT PRIMARY KEY,
-                       state_json TEXT NOT NULL
-                )",
-            )
-            .execute(pool)
-            .await?;
-            sqlx::query(
-                "INSERT INTO schema_meta (key, value) VALUES ('version', '1')
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )
-            .execute(pool)
-            .await?;
-            tracing::info!(from = current, to = 1, "schema migration applied");
+    async fn reject_legacy_database(pool: &SqlitePool) -> Result<()> {
+        let sqlx_migrations_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sqlite_master
+                  WHERE type = 'table' AND name = '_sqlx_migrations'
+             )",
+        )
+        .fetch_one(pool)
+        .await?;
+        if sqlx_migrations_exists {
+            return Ok(());
         }
 
-        if current < 2 {
-            let has_column: bool =
-                sqlx::query_scalar("SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'tool_calls_json'")
-                    .fetch_one(pool)
-                    .await?;
-            if !has_column {
-                sqlx::query("ALTER TABLE messages ADD COLUMN tool_calls_json TEXT")
-                    .execute(pool)
-                    .await?;
-            }
-            sqlx::query(
-                "INSERT INTO schema_meta (key, value) VALUES ('version', '2')
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )
-            .execute(pool)
-            .await?;
-            tracing::info!(from = current.max(1), to = 2, "schema migration applied");
-        }
-
-        if current < 3 {
-            // v3: `reasoning`, carrying what a thinking-mode model must be sent
-            // back. Existing rows read as NULL, which is correct — a turn saved
-            // before this column existed genuinely has no reasoning to replay.
-            let has_column: bool = sqlx::query_scalar(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'reasoning'",
-            )
-            .fetch_one(pool)
-            .await?;
-            if !has_column {
-                sqlx::query("ALTER TABLE messages ADD COLUMN reasoning TEXT")
-                    .execute(pool)
-                    .await?;
-            }
-            sqlx::query(
-                "INSERT INTO schema_meta (key, value) VALUES ('version', '3')
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )
-            .execute(pool)
-            .await?;
-            tracing::info!(from = current.max(2), to = 3, "schema migration applied");
-        }
-
-        if current < 4 {
-            let has_kind: bool = sqlx::query_scalar(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'entry_kind'",
-            )
-            .fetch_one(pool)
-            .await?;
-            if !has_kind {
-                sqlx::query(
-                    "ALTER TABLE messages ADD COLUMN entry_kind TEXT NOT NULL DEFAULT 'message'",
-                )
-                .execute(pool)
-                .await?;
-            }
-            let has_cause: bool = sqlx::query_scalar(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'interruption_cause'",
-            )
-            .fetch_one(pool)
-            .await?;
-            if !has_cause {
-                sqlx::query("ALTER TABLE messages ADD COLUMN interruption_cause TEXT")
-                    .execute(pool)
-                    .await?;
-            }
-            sqlx::query(
-                "INSERT INTO schema_meta (key, value) VALUES ('version', ?)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )
-            .bind("4")
-            .execute(pool)
-            .await?;
-            tracing::info!(from = current.max(3), to = 4, "schema migration applied");
-        }
-
-        if current < 5 {
-            let has_status: bool = sqlx::query_scalar(
-                "SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'tool_status'",
-            )
-            .fetch_one(pool)
-            .await?;
-            if !has_status {
-                sqlx::query("ALTER TABLE messages ADD COLUMN tool_status TEXT")
-                    .execute(pool)
-                    .await?;
-            }
-            sqlx::query(
-                "INSERT INTO schema_meta (key, value) VALUES ('version', ?)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )
-            .bind("5")
-            .execute(pool)
-            .await?;
-            tracing::info!(from = current.max(4), to = 5, "schema migration applied");
-        }
-
-        if current < 6 {
-            // The `sessions` table itself is created unconditionally on connect,
-            // so this step only records that the version is now 6. There is
-            // nothing to backfill: pre-v6 rows never recorded a directory, and
-            // guessing one would attach a session to a workspace it never ran in.
-            sqlx::query(
-                "INSERT INTO schema_meta (key, value) VALUES ('version', ?)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            )
-            .bind(Self::SCHEMA_VERSION.to_string())
-            .execute(pool)
-            .await?;
-            tracing::info!(from = current.max(5), to = 6, "schema migration applied");
+        let legacy_table_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sqlite_master
+                  WHERE type = 'table'
+                    AND name IN ('schema_meta', 'messages', 'agent_states', 'sessions')
+             )",
+        )
+        .fetch_one(pool)
+        .await?;
+        if legacy_table_exists {
+            return Err(HistoryError::LegacySchema);
         }
 
         Ok(())
@@ -535,8 +359,9 @@ impl HistoryStore for SqliteStore {
         // which is the request that started it; ordering is by highest id, the
         // most recent activity.
         //
-        // LEFT JOIN, so a session whose workspace was never recorded — every
-        // row written before v6 — still lists, with `workspace` as NULL.
+        // The scalar lookup is deliberately nullable: callers may write a
+        // transcript before registering its workspace, so the session remains
+        // listable without inventing an origin.
         let rows: Vec<(String, i64, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT m.session_id,
                     COUNT(*),
@@ -567,7 +392,7 @@ impl HistoryStore for SqliteStore {
 mod tests {
     use super::SqliteStore;
     use crate::agent::AgentState;
-    use crate::store::HistoryStore;
+    use crate::store::{HistoryError, HistoryStore};
 
     #[tokio::test]
     async fn in_memory_store_keeps_schema_across_queries() {
@@ -581,81 +406,101 @@ mod tests {
         assert!(store.get_state("session").await.is_ok());
     }
 
-    /// Upgrading an existing database must not orphan what is already in it.
-    /// The v6 store is opened against a database rewound to look like v5 —
-    /// sessions table gone, version stamped back — which is what every user's
-    /// `~/.pluto/pluto.db` looks like on the first launch after this change.
     #[tokio::test]
-    async fn a_pre_v6_database_upgrades_and_keeps_its_sessions_listable() {
-        use crate::store::{Message, Role, WorkspaceKey};
-        use std::path::Path;
-
+    async fn fresh_database_records_the_sqlx_baseline() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pluto.db");
         let path = path.to_str().unwrap();
-
-        let store = SqliteStore::connect(path).await.unwrap();
-        store
-            .save_message(
-                "old",
-                Message {
-                    role: Role::User,
-                    content: "from before the upgrade".to_string(),
-                    tool_call_id: None,
-                    tool_calls: Vec::new(),
-                    reasoning: None,
-                    tool_status: None,
-                },
-            )
-            .await
-            .unwrap();
-        sqlx::query("DROP TABLE sessions")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE schema_meta SET value = '5' WHERE key = 'version'")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        drop(store);
-
         let store = SqliteStore::connect(path).await.unwrap();
 
-        let version: String =
-            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'version'")
-                .fetch_one(&store.pool)
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&store.pool)
                 .await
                 .unwrap();
-        assert_eq!(version, SqliteStore::SCHEMA_VERSION.to_string());
+        assert_eq!(versions, vec![1]);
 
-        let sessions = store.list_sessions().await.unwrap();
-        let old = sessions.iter().find(|it| it.id == "old").expect("listable");
-        assert_eq!(old.messages, 1);
-        assert_eq!(
-            old.workspace, None,
-            "a pre-v6 session has no workspace and must not be given one"
-        );
+        let messages_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(messages_table, 1);
 
-        // And the new table works on the upgraded database.
-        let workspace = WorkspaceKey::new(Path::new("/projects/pluto"));
-        store.register_session("new", &workspace).await.unwrap();
-        store
-            .save_message(
-                "new",
-                Message {
-                    role: Role::User,
-                    content: "after".to_string(),
-                    tool_call_id: None,
-                    tool_calls: Vec::new(),
-                    reasoning: None,
-                    tool_status: None,
-                },
-            )
+        drop(store);
+        let store = SqliteStore::connect(path).await.unwrap();
+        let applied_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(&store.pool)
             .await
             .unwrap();
-        let sessions = store.list_sessions().await.unwrap();
-        let new = sessions.iter().find(|it| it.id == "new").unwrap();
-        assert_eq!(new.workspace, Some(workspace));
+        assert_eq!(applied_count, 1);
+    }
+
+    #[tokio::test]
+    async fn pre_sqlx_database_is_rejected_without_being_modified() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pluto.db");
+        let path_string = path.to_str().unwrap().to_owned();
+        let options = SqliteConnectOptions::new()
+            .filename(&path_string)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE schema_meta (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE messages (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id TEXT NOT NULL,
+                 role TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 tool_call_id TEXT
+             )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO messages (session_id, role, content) VALUES ('s', 'user', 'old')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        drop(pool);
+
+        let error = SqliteStore::connect(&path_string).await.unwrap_err();
+        assert!(matches!(error, HistoryError::LegacySchema));
+
+        let options = SqliteConnectOptions::new().filename(&path_string);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let old_message_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let sqlx_table_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'table' AND name = '_sqlx_migrations'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(old_message_count, 1);
+        assert_eq!(sqlx_table_count, 0);
     }
 
     #[tokio::test]
@@ -845,37 +690,6 @@ mod tests {
             panic!("expected ordinary tool message");
         };
         assert_eq!(message.tool_status, Some(ToolOutcome::Err));
-    }
-
-    /// A store written before the `reasoning` column existed must open and read
-    /// back, with its old rows reporting no reasoning rather than failing.
-    #[tokio::test]
-    async fn a_pre_reasoning_store_migrates_and_reads_its_old_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.db").display().to_string();
-        {
-            let store = SqliteStore::connect(&path).await.unwrap();
-            sqlx::query("ALTER TABLE messages DROP COLUMN reasoning")
-                .execute(&store.pool)
-                .await
-                .unwrap();
-            sqlx::query("UPDATE schema_meta SET value = '2' WHERE key = 'version'")
-                .execute(&store.pool)
-                .await
-                .unwrap();
-            sqlx::query(
-                "INSERT INTO messages (role, session_id, content) VALUES ('user', 's', 'old')",
-            )
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        }
-
-        let store = SqliteStore::connect(&path).await.unwrap();
-        let loaded = store.load_history("s").await.unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].content, "old");
-        assert!(loaded[0].reasoning.is_none());
     }
 
     /// The two encodings must agree, which is what stops them drifting again.

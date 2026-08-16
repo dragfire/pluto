@@ -24,6 +24,10 @@ pub enum HistoryError {
     UnknownSession { session_id: String },
     #[error("database operation failed: {0}")]
     Database(#[source] sqlx::Error),
+    #[error(
+        "database uses Pluto's pre-SQLx schema; back it up and remove it before starting Pluto"
+    )]
+    LegacySchema,
     #[error("invalid tool-call history for session {session_id:?}: {source}")]
     InvalidMessage {
         session_id: String,
@@ -49,6 +53,12 @@ pub enum HistoryError {
 impl From<sqlx::Error> for HistoryError {
     fn from(error: sqlx::Error) -> Self {
         Self::Database(error)
+    }
+}
+
+impl From<sqlx::migrate::MigrateError> for HistoryError {
+    fn from(error: sqlx::migrate::MigrateError) -> Self {
+        Self::Database(sqlx::Error::from(error))
     }
 }
 

@@ -39,7 +39,7 @@ pub struct ResumedSession {
     pub entries: Vec<HistoryEntry>,
     /// Where the session originally ran, when that was recorded. Callers
     /// compare it against their own workspace to detect a cross-directory
-    /// resume; `None` means the session predates workspace binding, which is
+    /// resume; `None` means the session has no workspace binding, which is
     /// unknown rather than mismatched.
     pub workspace: Option<WorkspaceKey>,
 }
@@ -156,7 +156,7 @@ impl History {
 /// `list_sessions` already guarantees (most recently active first).
 ///
 /// Two passes, not one: a session recorded in this workspace always wins, and
-/// only when there is none does an unbound pre-v6 session become eligible.
+/// only when there is none does an unbound session become eligible.
 /// Merging the two into a single `filter` would let an old unbound session from
 /// an unrelated directory outrank a genuine match here purely by being newer —
 /// which is the behavior this whole change exists to remove.
@@ -175,7 +175,7 @@ fn latest_in<'a>(
                     tracing::info!(
                         session_id = %session.id,
                         workspace = %workspace,
-                        "no session recorded in this workspace; resuming one that predates workspace binding"
+                        "no session recorded in this workspace; resuming one without a workspace binding"
                     );
                 })
         })
@@ -336,10 +336,9 @@ mod tests {
         );
     }
 
-    /// A session written before v6 has no workspace. It must stay reachable, or
-    /// the upgrade silently orphans every session on the machine.
+    /// An unbound session must stay reachable until it is explicitly bound.
     #[tokio::test]
-    async fn latest_falls_back_to_a_session_that_predates_workspace_binding() {
+    async fn latest_falls_back_to_an_unbound_session() {
         let history = History::in_memory().await.unwrap();
         history
             .save_message(
