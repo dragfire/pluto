@@ -816,7 +816,13 @@ mod tests {
                 );
                 Ok(())
             });
-        let client = tokio::time::timeout(std::time::Duration::from_secs(5), client)
+        // A liveness bound, not a performance assertion: it exists to fail a
+        // hung approval round trip rather than hang the suite forever. Five
+        // seconds was not enough of a margin — this covers session creation, a
+        // prompt, the mock provider, the approval hop and a tool run, and it
+        // flaked once under `cargo test --workspace` while a compile was still
+        // saturating the machine. Generous enough that only a real hang trips it.
+        let client = tokio::time::timeout(std::time::Duration::from_secs(60), client)
             .await
             .expect("approval prompt timed out");
         assert!(client.is_ok(), "ACP approval prompt failed: {client:?}");
