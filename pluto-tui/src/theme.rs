@@ -601,6 +601,65 @@ mod tests {
         }
     }
 
+    /// Both studios list the role names in JS, separately from the palettes
+    /// they colour. A role can therefore ship with values but no control to
+    /// edit it, which is what happened to `prompt`: the palettes matched on
+    /// every role the doc already knew, so the colour comparison passed.
+    ///
+    /// Compare the *names* against a shipped asset, so the lists cannot drift
+    /// from the roles that actually exist without failing here too.
+    #[test]
+    fn studio_role_lists_cover_every_shipped_role() {
+        let root = repo_root();
+        let asset: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(root.join("themes").join("kanagawa-wave.json")).unwrap(),
+        )
+        .unwrap();
+        // `serde_json` sorts object keys, so this is the role *set*; the order
+        // the studios list them in is the generator's business, not ours.
+        let roles: Vec<String> = asset["colors"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+
+        let listed = |doc: &str, name: &str| -> Vec<String> {
+            let text = fs::read_to_string(root.join("docs").join(doc)).unwrap();
+            let marker = format!("const {name} = [");
+            let start = text
+                .find(&marker)
+                .unwrap_or_else(|| panic!("{doc} has no `{marker}`; the generator writes into it"))
+                + marker.len();
+            let body = &text[start..start + text[start..].find(']').unwrap()];
+            body.split(',')
+                .filter_map(|entry| {
+                    let entry = entry.trim().trim_matches('"');
+                    (!entry.is_empty()).then(|| entry.to_owned())
+                })
+                .collect()
+        };
+
+        for (doc, name) in [
+            ("pluto-theme-studio.html", "SEMANTIC_ROLES"),
+            ("pluto-statusline-studio.html", "SLOTS"),
+        ] {
+            let mut found = listed(doc, name);
+            found.sort();
+            assert_eq!(found, roles, "{doc} `{name}` is stale");
+        }
+
+        // The theme studio also needs an editable row per role, or a role is
+        // coloured by the palette but unreachable in the UI.
+        let studio = fs::read_to_string(root.join("docs").join("pluto-theme-studio.html")).unwrap();
+        for role in &roles {
+            assert!(
+                studio.contains(&format!("[\"{role}\", \"")),
+                "pluto-theme-studio.html COLOR_DEFS has no row for {role}"
+            );
+        }
+    }
+
     #[test]
     fn variant_classification_splits_the_catalog_with_margin() {
         let catalog = ThemeCatalog::load(repo_root());

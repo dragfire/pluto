@@ -859,13 +859,17 @@ fn activity_row_spans(
         styled_bold(&label.verb, theme.status),
     ];
     if !label.qualifier.is_empty() {
-        spans.push(styled(&label.qualifier, theme.status));
+        // Muted, like the count in a cemented group headline: a qualifier
+        // narrows the verb, it does not name what the call touched.
+        spans.push(styled(&label.qualifier, theme.muted));
     }
     if !label.target.is_empty() {
         if is_highlightable_shell(row) {
             spans.extend(highlighted_command(&label.target, theme));
         } else {
-            spans.push(styled(&label.target, theme.assistant));
+            // Bold, like a cemented headline's basename: the target is what the
+            // eye is looking for on either surface.
+            spans.push(styled_bold(&label.target, theme.assistant));
         }
     }
     spans
@@ -1305,10 +1309,10 @@ fn render_activity_failure(
         styled_bold(&label.verb, theme.status),
     ];
     if !label.qualifier.is_empty() {
-        headline.push(styled(&label.qualifier, theme.status));
+        headline.push(styled(&label.qualifier, theme.muted));
     }
     if !label.target.is_empty() {
-        headline.push(styled(&label.target, theme.assistant));
+        headline.push(styled_bold(&label.target, theme.assistant));
     }
     let mut rendered = vec![truncate_middle_spans(&headline, width as usize)];
     // An empty output would otherwise contribute a blank row to scrollback.
@@ -1852,7 +1856,7 @@ mod tests {
                 vec![
                     Some(expected),
                     Some(theme.status),
-                    Some(theme.status),
+                    Some(theme.muted),
                     Some(theme.assistant)
                 ],
                 "{status:?} row should be marker, verb, ` $ `, unhighlighted command"
@@ -1889,7 +1893,7 @@ mod tests {
                 vec![
                     Some(marker_ink),
                     Some(theme.status),
-                    Some(theme.status),
+                    Some(theme.muted),
                     Some(theme.assistant)
                 ],
                 "{status:?}: {:?}",
@@ -1897,19 +1901,14 @@ mod tests {
             );
             let text: String = rendered[0].iter().map(|span| span.text()).collect();
             assert!(text.ends_with("Read src/ui/model.rs"), "{text:?}");
-            // Weight marks the verb, and only the verb. The rail leaves its
-            // target unbolded where a cemented headline bolds the basename;
-            // that difference is deliberate and separate from the verb.
+            // Weight marks the verb and the target — what happened, and to
+            // what — exactly as a cemented headline does. The separator between
+            // them carries neither.
             let weights: Vec<bool> = rendered[0]
                 .iter()
                 .map(|span| matches!(span, Span::Styled { style, .. } if style.attributes.bold))
                 .collect();
-            assert_eq!(
-                weights,
-                vec![false, true, false, false],
-                "{:?}",
-                rendered[0]
-            );
+            assert_eq!(weights, vec![false, true, false, true], "{:?}", rendered[0]);
         }
     }
 
@@ -2205,68 +2204,82 @@ mod tests {
         }
     }
 
-    /// A rail row and the promoted block beneath it are built by different
-    /// functions but render as one group, so their verbs must share an ink and
-    /// a weight.
+    /// A rail row and a cemented headline name a call with the same inks and
+    /// the same weights.
     ///
-    /// Asserts they agree rather than naming a color in each: two constant
-    /// assertions is what let them drift apart.
+    /// They read as one group — a promoted block renders directly under the
+    /// receipt's rail rows — but three functions build them, so every part has
+    /// drifted at least once: the verb's ink, the verb's weight, the target's
+    /// weight, the separator's ink. Compare the surfaces to each other rather
+    /// than naming a constant in each, which is what let them diverge.
     #[test]
-    fn a_rail_verb_and_a_promoted_verb_share_one_ink() {
+    fn a_rail_row_and_a_cemented_headline_are_styled_alike() {
         let theme = Theme::dark();
-        let rail = {
-            let activity = ActivityState {
-                reasoning: ReasoningState::new(String::new()),
-                calls: vec![ActivityCall {
-                    id: "read".into(),
-                    name: "read_file".into(),
-                    args: serde_json::json!({"absolute_path": "/w/src/ui/model.rs"}).to_string(),
-                    output: String::new(),
-                    status: Some(ToolStatus::Ok),
-                    workspace_root: None,
-                }],
-                heading: None,
-            };
-            foregrounds(&render_activity_receipt(&activity, 120, &theme)[0])[1]
+        let read_activity = |path: &str| ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![ActivityCall {
+                id: "read".into(),
+                name: "read_file".into(),
+                args: serde_json::json!({ "absolute_path": path }).to_string(),
+                output: String::new(),
+                status: Some(ToolStatus::Ok),
+                workspace_root: None,
+            }],
+            heading: None,
         };
-        let promoted = foregrounds(&render_activity_receipt(&edit_activity(2), 120, &theme)[0])[1];
+        /// Ink and weight per span, which together are what "styled alike"
+        /// means — matching one while the other diverges is the bug.
+        fn style_of(row: &[Span]) -> Vec<(Option<Color>, bool)> {
+            row.iter()
+                .map(|span| match span {
+                    Span::Styled { style, .. } => (style.foreground, style.attributes.bold),
+                    _ => (None, false),
+                })
+                .collect()
+        }
+
+        let rail =
+            style_of(&render_activity_receipt(&read_activity("/w/src/model.rs"), 120, &theme)[0]);
+        let promoted = style_of(&render_activity_receipt(&edit_activity(2), 120, &theme)[0]);
         let cemented = {
-            let view = super::tool_view("read_file", r#"{"absolute_path":"/w/a.rs"}"#, "out");
-            foregrounds(&super::tool_headline_spans(
+            let view =
+                super::tool_view("read_file", r#"{"absolute_path":"/w/src/model.rs"}"#, "out");
+            style_of(&super::tool_headline_spans(
                 &view,
                 "read_file",
                 "✓",
                 theme.tool_result,
                 &theme,
-            ))[1]
+            ))
         };
-        assert_eq!(rail, promoted, "rail vs promoted verb ink");
-        assert_eq!(rail, cemented, "rail vs cemented verb ink");
 
-        // Weight travels with the ink: every surface renders the verb bold.
-        let verb_is_bold =
-            |row: &[Span]| matches!(&row[1], Span::Styled { style, .. } if style.attributes.bold);
-        let promoted_row = render_activity_receipt(&edit_activity(2), 120, &theme);
-        let rail_row = {
-            let activity = ActivityState {
-                reasoning: ReasoningState::new(String::new()),
-                calls: vec![ActivityCall {
-                    id: "read".into(),
-                    name: "read_file".into(),
-                    args: serde_json::json!({"absolute_path": "/w/a.rs"}).to_string(),
-                    output: String::new(),
-                    status: Some(ToolStatus::Ok),
-                    workspace_root: None,
-                }],
-                heading: None,
-            };
-            render_activity_receipt(&activity, 120, &theme)
-        };
-        assert!(verb_is_bold(&rail_row[0]), "rail verb: {:?}", rail_row[0]);
+        // The first four spans carry the same four concepts on every surface:
+        // marker, verb, the muted scaffolding before the target, and the lit
+        // target itself. Past that the shapes legitimately differ — a cemented
+        // headline splits a path into directory, basename and scope, and a
+        // mutation appends its line counts — so compare the shared prefix.
+        assert!(rail.len() >= 4, "rail row shape: {rail:?}");
+        assert!(cemented.len() >= 4, "cemented row shape: {cemented:?}");
+        assert!(promoted.len() >= 4, "promoted row shape: {promoted:?}");
+        for (at, part) in ["marker", "verb", "separator", "target"].iter().enumerate() {
+            assert_eq!(rail[at], cemented[at], "{part}: rail vs cemented");
+            assert_eq!(rail[at], promoted[at], "{part}: rail vs promoted");
+        }
+
+        // And the parts are actually distinguished, or the loop above would
+        // pass on a row rendered entirely in one ink.
+        let (verb_ink, verb_bold) = rail[1];
+        let (separator_ink, separator_bold) = rail[2];
+        let (target_ink, target_bold) = rail[3];
         assert!(
-            verb_is_bold(&promoted_row[0]),
-            "promoted verb: {:?}",
-            promoted_row[0]
+            verb_bold && target_bold,
+            "verb and target carry weight: {rail:?}"
+        );
+        assert!(!separator_bold, "the separator does not: {rail:?}");
+        assert_ne!(verb_ink, target_ink, "verb and target differ in ink");
+        assert_ne!(
+            separator_ink, target_ink,
+            "separator and target differ in ink"
         );
     }
 
