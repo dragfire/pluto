@@ -51,7 +51,7 @@ impl RegionView for ModelPickerView {
                 Span::styled(
                     label,
                     pluto_tui::render::Style {
-                        foreground: Some(ctx.theme.user),
+                        foreground: Some(ctx.theme.foreground),
                         attributes: Attributes {
                             reverse: true,
                             ..Default::default()
@@ -96,7 +96,7 @@ impl RegionView for ModelPickerView {
                         if selected {
                             ctx.theme.status
                         } else {
-                            ctx.theme.user
+                            ctx.theme.foreground
                         },
                     )],
                     cement_id: None,
@@ -140,7 +140,7 @@ impl RegionView for ModelPickerView {
                     },
                 )
             } else {
-                styled(&format!(" {label} "), ctx.theme.user)
+                styled(&format!(" {label} "), ctx.theme.foreground)
             });
         }
         ctx.push(Region::Palette, effort, None);

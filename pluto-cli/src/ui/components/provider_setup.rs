@@ -74,7 +74,7 @@ fn render_provider_list(ctx: &mut ViewContext) {
         } else if selected {
             ctx.theme.status
         } else {
-            ctx.theme.user
+            ctx.theme.foreground
         };
         ctx.push_line(RenderLine {
             region: Region::Palette,
@@ -123,7 +123,7 @@ fn render_key_entry(ctx: &mut ViewContext) {
         Region::Palette,
         vec![
             styled(prefix, ctx.theme.status),
-            styled(&mask, ctx.theme.user),
+            styled(&mask, ctx.theme.foreground),
             styled(cursor, ctx.theme.status),
         ],
         None,

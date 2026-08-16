@@ -355,17 +355,17 @@
 
     // ---- bundled themes (verbatim copies of themes/*.json, version 1) ----
     const BUNDLED = {
-      "catppuccin-latte": { name: "Catppuccin Latte", colors: { user:"#4C4F69", prompt:"#B16300", assistant:"#4C4F69", reasoning:"#5A5D6F", tool_call:"#8839EF", tool_result:"#268906", error:"#D20F39", status:"#00838B", muted:"#737587" } },
-      "catppuccin-mocha": { name: "Catppuccin Mocha", colors: { user:"#CDD6F4", prompt:"#FAB387", assistant:"#CDD6F4", reasoning:"#949BB4", tool_call:"#CBA6F7", tool_result:"#A6E3A1", error:"#F38BA8", status:"#94E2D5", muted:"#7C8197" } },
-      "gruvbox-dark":     { name: "Gruvbox Dark",     colors: { user:"#EBDBB2", prompt:"#FE8019", assistant:"#EBDBB2", reasoning:"#AC9C87", tool_call:"#D3869B", tool_result:"#B8BB26", error:"#FB4934", status:"#8EC07C", muted:"#928374" } },
-      "gruvbox-light":    { name: "Gruvbox Light",    colors: { user:"#3C3836", prompt:"#C95100", assistant:"#3C3836", reasoning:"#615750", tool_call:"#8F3F71", tool_result:"#79740E", error:"#9D0006", status:"#427B58", muted:"#7C6F64" } },
-      "kanagawa-lotus":   { name: "Kanagawa Lotus",   colors: { user:"#545464", prompt:"#BA5D00", assistant:"#545464", reasoning:"#6D5E47", tool_call:"#624C83", tool_result:"#617B40", error:"#C84053", status:"#486964", muted:"#78776E" } },
-      "kanagawa-wave":    { name: "Kanagawa Wave",    colors: { user:"#DCD7BA", prompt:"#FFA066", assistant:"#DCD7BA", reasoning:"#A6936A", tool_call:"#957FB8", tool_result:"#98BB6C", error:"#F53530", status:"#7FB4CA", muted:"#838279" } },
-      "solarized-dark":   { name: "Solarized Dark",   colors: { user:"#EEE8D5", prompt:"#C96724", assistant:"#EEE8D5", reasoning:"#8D9FA1", tool_call:"#757ACE", tool_result:"#859900", error:"#EC433C", status:"#2AA198", muted:"#6F868E" } },
-      "solarized-light":  { name: "Solarized Light",  colors: { user:"#657A82", prompt:"#A8410F", assistant:"#657A82", reasoning:"#4C6168", tool_call:"#6A6FC2", tool_result:"#6C7E00", error:"#DC322F", status:"#007D75", muted:"#69797B" } },
+      "catppuccin-latte": { name: "Catppuccin Latte", colors: { foreground:"#4C4F69", prompt:"#B16300", assistant:"#4C4F69", reasoning:"#5A5D6F", tool_call:"#8839EF", tool_result:"#268906", error:"#D20F39", status:"#00838B", muted:"#737587" } },
+      "catppuccin-mocha": { name: "Catppuccin Mocha", colors: { foreground:"#CDD6F4", prompt:"#FAB387", assistant:"#CDD6F4", reasoning:"#949BB4", tool_call:"#CBA6F7", tool_result:"#A6E3A1", error:"#F38BA8", status:"#94E2D5", muted:"#7C8197" } },
+      "gruvbox-dark":     { name: "Gruvbox Dark",     colors: { foreground:"#EBDBB2", prompt:"#FE8019", assistant:"#EBDBB2", reasoning:"#AC9C87", tool_call:"#D3869B", tool_result:"#B8BB26", error:"#FB4934", status:"#8EC07C", muted:"#928374" } },
+      "gruvbox-light":    { name: "Gruvbox Light",    colors: { foreground:"#3C3836", prompt:"#C95100", assistant:"#3C3836", reasoning:"#615750", tool_call:"#8F3F71", tool_result:"#79740E", error:"#9D0006", status:"#427B58", muted:"#7C6F64" } },
+      "kanagawa-lotus":   { name: "Kanagawa Lotus",   colors: { foreground:"#545464", prompt:"#BA5D00", assistant:"#545464", reasoning:"#6D5E47", tool_call:"#624C83", tool_result:"#617B40", error:"#C84053", status:"#486964", muted:"#78776E" } },
+      "kanagawa-wave":    { name: "Kanagawa Wave",    colors: { foreground:"#DCD7BA", prompt:"#FFA066", assistant:"#DCD7BA", reasoning:"#A6936A", tool_call:"#957FB8", tool_result:"#98BB6C", error:"#F53530", status:"#7FB4CA", muted:"#838279" } },
+      "solarized-dark":   { name: "Solarized Dark",   colors: { foreground:"#EEE8D5", prompt:"#C96724", assistant:"#EEE8D5", reasoning:"#8D9FA1", tool_call:"#757ACE", tool_result:"#859900", error:"#EC433C", status:"#2AA198", muted:"#6F868E" } },
+      "solarized-light":  { name: "Solarized Light",  colors: { foreground:"#657A82", prompt:"#A8410F", assistant:"#657A82", reasoning:"#4C6168", tool_call:"#6A6FC2", tool_result:"#6C7E00", error:"#DC322F", status:"#007D75", muted:"#69797B" } },
     };
 
-    const SLOTS = ["user", "assistant", "reasoning", "tool_call", "tool_result", "error", "status", "muted"];
+    const SLOTS = ["foreground", "prompt", "assistant", "reasoning", "tool_call", "tool_result", "error", "status", "muted"];
 
     // Tokens the format string understands. `current: false` = not in StatusView today.
     const TOKENS = [

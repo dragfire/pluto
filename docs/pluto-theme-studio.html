@@ -343,12 +343,13 @@
     "use strict";
 
     const STORAGE_KEY = "pluto-theme-studio-state-v1";
-    // The eight roles `ThemeFileColors` deserializes, in the order the shipped
+    // The nine roles `ThemeFileColors` deserializes, in the order the shipped
     // assets write them.
-    const SEMANTIC_ROLES = ["user", "assistant", "reasoning", "tool_call", "tool_result", "error", "status", "muted"];
+    const SEMANTIC_ROLES = ["foreground", "prompt", "assistant", "reasoning", "tool_call", "tool_result", "error", "status", "muted"];
     const COLOR_DEFS = [
       ["terminal", "Terminal background", false],
-      ["user", "User", true],
+      ["foreground", "Foreground", true],
+      ["prompt", "Prompt", true],
       ["assistant", "Assistant", true],
       ["reasoning", "Reasoning", true],
       ["tool_call", "Tool call", true],
@@ -358,14 +359,14 @@
       ["muted", "Muted", true]
     ];
     const PALETTE_JSON = String.raw`[
-      {"version":1,"name":"Kanagawa Wave","colors":{"user":"#DCD7BA","prompt":"#FFA066","assistant":"#DCD7BA","reasoning":"#A6936A","tool_call":"#957FB8","tool_result":"#98BB6C","error":"#F53530","status":"#7FB4CA","muted":"#838279"}},
-      {"version":1,"name":"Kanagawa Lotus","colors":{"user":"#545464","prompt":"#BA5D00","assistant":"#545464","reasoning":"#6D5E47","tool_call":"#624C83","tool_result":"#617B40","error":"#C84053","status":"#486964","muted":"#78776E"}},
-      {"version":1,"name":"Catppuccin Mocha","colors":{"user":"#CDD6F4","prompt":"#FAB387","assistant":"#CDD6F4","reasoning":"#949BB4","tool_call":"#CBA6F7","tool_result":"#A6E3A1","error":"#F38BA8","status":"#94E2D5","muted":"#7C8197"}},
-      {"version":1,"name":"Catppuccin Latte","colors":{"user":"#4C4F69","prompt":"#B16300","assistant":"#4C4F69","reasoning":"#5A5D6F","tool_call":"#8839EF","tool_result":"#268906","error":"#D20F39","status":"#00838B","muted":"#737587"}},
-      {"version":1,"name":"Gruvbox Dark","colors":{"user":"#EBDBB2","prompt":"#FE8019","assistant":"#EBDBB2","reasoning":"#AC9C87","tool_call":"#D3869B","tool_result":"#B8BB26","error":"#FB4934","status":"#8EC07C","muted":"#928374"}},
-      {"version":1,"name":"Gruvbox Light","colors":{"user":"#3C3836","prompt":"#C95100","assistant":"#3C3836","reasoning":"#615750","tool_call":"#8F3F71","tool_result":"#79740E","error":"#9D0006","status":"#427B58","muted":"#7C6F64"}},
-      {"version":1,"name":"Solarized Dark","colors":{"user":"#EEE8D5","prompt":"#C96724","assistant":"#EEE8D5","reasoning":"#8D9FA1","tool_call":"#757ACE","tool_result":"#859900","error":"#EC433C","status":"#2AA198","muted":"#6F868E"}},
-      {"version":1,"name":"Solarized Light","colors":{"user":"#657A82","prompt":"#A8410F","assistant":"#657A82","reasoning":"#4C6168","tool_call":"#6A6FC2","tool_result":"#6C7E00","error":"#DC322F","status":"#007D75","muted":"#69797B"}}
+      {"version":1,"name":"Kanagawa Wave","colors":{"foreground":"#DCD7BA","prompt":"#FFA066","assistant":"#DCD7BA","reasoning":"#A6936A","tool_call":"#957FB8","tool_result":"#98BB6C","error":"#F53530","status":"#7FB4CA","muted":"#838279"}},
+      {"version":1,"name":"Kanagawa Lotus","colors":{"foreground":"#545464","prompt":"#BA5D00","assistant":"#545464","reasoning":"#6D5E47","tool_call":"#624C83","tool_result":"#617B40","error":"#C84053","status":"#486964","muted":"#78776E"}},
+      {"version":1,"name":"Catppuccin Mocha","colors":{"foreground":"#CDD6F4","prompt":"#FAB387","assistant":"#CDD6F4","reasoning":"#949BB4","tool_call":"#CBA6F7","tool_result":"#A6E3A1","error":"#F38BA8","status":"#94E2D5","muted":"#7C8197"}},
+      {"version":1,"name":"Catppuccin Latte","colors":{"foreground":"#4C4F69","prompt":"#B16300","assistant":"#4C4F69","reasoning":"#5A5D6F","tool_call":"#8839EF","tool_result":"#268906","error":"#D20F39","status":"#00838B","muted":"#737587"}},
+      {"version":1,"name":"Gruvbox Dark","colors":{"foreground":"#EBDBB2","prompt":"#FE8019","assistant":"#EBDBB2","reasoning":"#AC9C87","tool_call":"#D3869B","tool_result":"#B8BB26","error":"#FB4934","status":"#8EC07C","muted":"#928374"}},
+      {"version":1,"name":"Gruvbox Light","colors":{"foreground":"#3C3836","prompt":"#C95100","assistant":"#3C3836","reasoning":"#615750","tool_call":"#8F3F71","tool_result":"#79740E","error":"#9D0006","status":"#427B58","muted":"#7C6F64"}},
+      {"version":1,"name":"Solarized Dark","colors":{"foreground":"#EEE8D5","prompt":"#C96724","assistant":"#EEE8D5","reasoning":"#8D9FA1","tool_call":"#757ACE","tool_result":"#859900","error":"#EC433C","status":"#2AA198","muted":"#6F868E"}},
+      {"version":1,"name":"Solarized Light","colors":{"foreground":"#657A82","prompt":"#A8410F","assistant":"#657A82","reasoning":"#4C6168","tool_call":"#6A6FC2","tool_result":"#6C7E00","error":"#DC322F","status":"#007D75","muted":"#69797B"}}
     ]`;
     const PALETTES = Object.fromEntries(JSON.parse(PALETTE_JSON).map(palette => [palette.name, palette]));
 
@@ -384,7 +385,7 @@
       "Solarized Light": "#FDF6E3"
     };
 
-    // Matches `Theme::is_light` in pluto-cli/src/theme.rs: the variant is read
+    // Matches `Theme::is_light` in pluto-tui/src/theme.rs: the variant is read
     // off the `user` ink, so a hand-built palette classifies the same way the
     // product will classify it.
     const LIGHT_LUMINANCE_MAX = .35;
@@ -446,7 +447,7 @@
     }
 
     function isLight(colors = state.colors) {
-      return luminance(colors.user) < LIGHT_LUMINANCE_MAX;
+      return luminance(colors.foreground) < LIGHT_LUMINANCE_MAX;
     }
 
     function escapeHtml(value) {
@@ -741,10 +742,10 @@
           // Reverse video swaps ink and ground for the whole row, which is why
           // the summary loses its `muted` ink when a row is selected.
           const full = `${nameSegment}${summary}`.slice(0, width);
-          return `<span class="palette-row" style="color:${state.colors.terminal};background:${state.colors.user}">${escapeHtml(full)}</span>`;
+          return `<span class="palette-row" style="color:${state.colors.terminal};background:${state.colors.foreground}">${escapeHtml(full)}</span>`;
         }
         const summaryRoom = Math.max(0, width - nameSegment.length);
-        return `<span class="palette-row">${span(nameSegment, "user")}${span(summary.slice(0, summaryRoom), "muted")}</span>`;
+        return `<span class="palette-row">${span(nameSegment, "foreground")}${span(summary.slice(0, summaryRoom), "muted")}</span>`;
       }).join("");
       return rows + paletteFooter(width);
     }
@@ -755,7 +756,7 @@
 
     function transcriptBlocks(width) {
       const blocks = [
-        wrappedBlock("Explain why the renderer duplicated scrollback.", "user", width, "› ", "  "),
+        wrappedBlock("Explain why the renderer duplicated scrollback.", "prompt", width, "› ", "  "),
         wrappedBlock("I need to compare cement watermarks against live redraw geometry.", "reasoning", width, "∴ ", "  "),
         wrappedBlock("The renderer was appending cemented rows during a full redraw. The fix tracks emitted rows and redraws in place when the geometry is stable.", "assistant", width),
         verbedTool(true, "Read", "pluto-cli/src/ui/", "view.rs") +
@@ -768,7 +769,7 @@
 
     function zenBlocks(width) {
       const blocks = [
-        wrappedBlock("Explain why the renderer duplicated scrollback.", "user", width, "› ", "  "),
+        wrappedBlock("Explain why the renderer duplicated scrollback.", "prompt", width, "› ", "  "),
         wrappedBlock("The renderer was appending cemented rows during a full redraw. The fix tracks emitted rows and redraws in place when the geometry is stable.", "assistant", width),
         verbedTool(true, "Read", "pluto-cli/src/ui/", "view.rs"),
         rawTool(false, "bash", "cargo clippy")
@@ -778,11 +779,11 @@
 
     function inputBox(mode, width) {
       const text = "explain the redraw invariant";
-      if (mode !== "transcript") return row(span(`› ${text}`, "user"));
+      if (mode !== "transcript") return row(span(`› ${text}`, "prompt"));
       const inner = Math.max(4, width - 2);
       const content = `› ${text}`.slice(0, Math.max(0, inner - 2)).padEnd(Math.max(0, inner - 2));
       return row(span(`╭${"─".repeat(inner)}╮`, "muted")) +
-        row(span("│ ", "muted"), span(content, "user"), span(" │", "muted")) +
+        row(span("│ ", "muted"), span(content, "prompt"), span(" │", "muted")) +
         row(span(`╰${"─".repeat(inner)}╯`, "muted"));
     }
 

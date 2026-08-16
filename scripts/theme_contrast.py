@@ -13,7 +13,7 @@ studio-match tests in `pluto-cli/src/theme.rs` — so a contrast regression fail
 
 Method
 ------
-1.  Classify each theme by the WCAG relative luminance of its `user` color:
+1.  Classify each theme by the WCAG relative luminance of its `foreground` color:
     `< 0.35` is a light theme (reference background `#FFFFFF`), otherwise dark
     (`#1A1A1A`). Same rule as `Theme::is_light` in `pluto-cli/src/theme.rs`.
 2.  For every role under 4.5:1, convert to OKLab and binary-search *lightness
@@ -23,7 +23,7 @@ Method
     themes (both pinned to the same 4.5:1 floor at similar hues). `muted` is the
     floor role and holds at 4.5:1; secondary roles within OKLab dE < 0.08 of
     the final `muted` are re-lifted in 0.25 contrast-ratio steps until separated.
-    Primary `user` and `assistant` ink is exempt so that this heuristic cannot
+    Primary `foreground` and `assistant` ink is exempt so that this heuristic cannot
     distort the theme's body text.
 """
 
@@ -54,7 +54,7 @@ SLUGS = [
 ]
 
 ROLES = [
-    "user",
+    "foreground",
     "prompt",
     "assistant",
     "reasoning",
@@ -76,7 +76,7 @@ MIN_SEPARATION = 0.08
 SEPARATION_STEP = 0.25
 # Primary body ink is already semantically distinct from secondary text. Do
 # not distort it merely to satisfy the muted-role separation heuristic.
-SEPARATION_EXEMPT_ROLES = {"user", "assistant"}
+SEPARATION_EXEMPT_ROLES = {"foreground", "assistant"}
 
 # ---------------------------------------------------------------- color math
 
@@ -192,7 +192,7 @@ def lift(color: str, background: str, target: float) -> str:
 
 
 def is_light(colors: dict[str, str]) -> bool:
-    return relative_luminance(parse_hex(colors["user"])) < LIGHT_LUMINANCE_MAX
+    return relative_luminance(parse_hex(colors["foreground"])) < LIGHT_LUMINANCE_MAX
 
 
 def correct(colors: dict[str, str]) -> dict[str, str]:

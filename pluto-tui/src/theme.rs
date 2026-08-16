@@ -43,9 +43,14 @@ fn parse_error(path: &Path, message: impl Into<String>) -> ThemeError {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
-    /// Interactive text the person controls: composer input, palette entries,
-    /// picker rows, the command an approval is asking about.
-    pub user: Color,
+    /// Primary text inside interactive surfaces: palette entries, picker rows
+    /// and tabs, the command an approval is asking about, a masked credential.
+    /// Paired with [`Theme::muted`], which carries the secondary text beside it.
+    ///
+    /// Named for what it inks, not for who caused it. It was `user` while it
+    /// also carried the person's prompt; the prompt has [`Theme::prompt`] now,
+    /// and what is left is a list of options someone is choosing *from*.
+    pub foreground: Color,
     /// The person's prompt, in the composer and once cemented.
     ///
     /// Separate from [`Theme::user`] because that role also inks lists of
@@ -91,7 +96,10 @@ struct ThemeFile {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ThemeFileColors {
-    user: String,
+    /// `user` is the name this role shipped under, kept as an alias so a
+    /// palette written against it still loads.
+    #[serde(alias = "user")]
+    foreground: String,
     /// Optional: a palette written before this role existed still loads, and
     /// falls back to `user`, which is the ink the prompt had then. A documented
     /// default, not error handling — an unparsable value is still rejected.
@@ -166,7 +174,7 @@ impl Theme {
             // The person's own words read as ordinary text, in the same ink as
             // the reply: the `›` marker already says who is speaking, and a
             // second color spent on that is a color not available for meaning.
-            user: rgb(0xDCD7BA),        // fuji white
+            foreground: rgb(0xDCD7BA),  // fuji white
             prompt: rgb(0xFFA066),      // surimi orange
             assistant: rgb(0xDCD7BA),   // fuji white
             reasoning: rgb(0xA6936A),   // ronin yellow, dimmed
@@ -182,7 +190,7 @@ impl Theme {
     /// [`Theme::dark`] for why the duplication is test-enforced.
     pub fn light() -> Self {
         Self {
-            user: rgb(0x545464),        // lotus ink
+            foreground: rgb(0x545464),  // lotus ink
             prompt: rgb(0xBA5D00),      // lotus orange, darkened to AA
             assistant: rgb(0x545464),   // lotus ink
             reasoning: rgb(0x6D5E47),   // lotus brown, darkened to AA
@@ -195,7 +203,7 @@ impl Theme {
     }
 
     /// Classify the palette as light or dark from the relative luminance of
-    /// `user`, the body-text ink.
+    /// `foreground`, the primary ink.
     ///
     /// Derived rather than declared in the JSON schema: it needs no asset
     /// change, cannot disagree with the colors it describes, and works for
@@ -203,7 +211,7 @@ impl Theme {
     /// bundled catalog separates with wide margin — the four light themes sit
     /// below 0.20 and all four dark ones above 0.67.
     pub fn is_light(&self) -> bool {
-        relative_luminance(self.user) < LIGHT_LUMINANCE_MAX
+        relative_luminance(self.foreground) < LIGHT_LUMINANCE_MAX
     }
 
     /// Load the stable Theme Studio interchange format. Preview-only colors and
@@ -236,10 +244,10 @@ impl Theme {
         Ok(LoadedTheme {
             name: name.to_string(),
             theme: Theme {
-                user: parse_hex("user", &colors.user, path)?,
+                foreground: parse_hex("foreground", &colors.foreground, path)?,
                 prompt: match &colors.prompt {
                     Some(value) => parse_hex("prompt", value, path)?,
-                    None => parse_hex("user", &colors.user, path)?,
+                    None => parse_hex("foreground", &colors.foreground, path)?,
                 },
                 assistant: parse_hex("assistant", &colors.assistant, path)?,
                 reasoning: parse_hex("reasoning", &colors.reasoning, path)?,
@@ -377,6 +385,56 @@ mod tests {
         ))
     }
 
+    /// The role shipped as `user`, so a palette written against that spelling
+    /// still loads. Renaming a role in the type must not invalidate files
+    /// people already have on disk.
+    #[test]
+    fn a_palette_using_the_old_user_key_still_loads() {
+        let path = temp_theme_path("legacy-user-key");
+        fs::write(
+            &path,
+            r##"{
+                "version": 1,
+                "name": "Legacy Key",
+                "colors": {
+                    "user": "#010203",
+                    "assistant": "#111213",
+                    "reasoning": "#212223",
+                    "tool_call": "#313233",
+                    "tool_result": "#414243",
+                    "error": "#515253",
+                    "status": "#616263",
+                    "muted": "#717273"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let loaded = Theme::load_file(&path).unwrap();
+        assert_eq!(
+            loaded.theme.foreground,
+            Color::Rgb {
+                r: 0x01,
+                g: 0x02,
+                b: 0x03
+            }
+        );
+        // And the two spellings agree.
+        let renamed = temp_theme_path("new-foreground-key");
+        fs::write(
+            &renamed,
+            fs::read_to_string(&path)
+                .unwrap()
+                .replace("\"user\"", "\"foreground\""),
+        )
+        .unwrap();
+        assert_eq!(
+            Theme::load_file(&renamed).unwrap().theme,
+            loaded.theme,
+            "`user` and `foreground` must load identically"
+        );
+    }
+
     /// A palette written before the `prompt` role existed still loads, and the
     /// prompt keeps the ink it had then. The role is optional precisely so a
     /// `--theme-file` a person wrote against v1 does not start failing.
@@ -403,7 +461,7 @@ mod tests {
         .unwrap();
 
         let loaded = Theme::load_file(&path).unwrap();
-        assert_eq!(loaded.theme.prompt, loaded.theme.user);
+        assert_eq!(loaded.theme.prompt, loaded.theme.foreground);
         assert_eq!(
             loaded.theme.prompt,
             Color::Rgb {
@@ -472,7 +530,7 @@ mod tests {
 
         assert_eq!(loaded.name, "Studio Theme");
         assert_eq!(
-            loaded.theme.user,
+            loaded.theme.foreground,
             Color::Rgb {
                 r: 0x01,
                 g: 0x02,
@@ -506,7 +564,7 @@ mod tests {
 
         let error = Theme::load_file(&path).unwrap_err().to_string();
 
-        assert!(error.contains("user must be a six-digit #RRGGBB color"));
+        assert!(error.contains("foreground must be a six-digit #RRGGBB color"));
         fs::remove_file(path).unwrap();
     }
 
@@ -564,7 +622,7 @@ mod tests {
         // No palette sits near the 0.35 threshold, so the rule is not a coin
         // flip for any bundled theme.
         for entry in catalog.entries() {
-            let luminance = super::relative_luminance(entry.theme().user);
+            let luminance = super::relative_luminance(entry.theme().foreground);
             let (low, high) = if entry.theme().is_light() {
                 (0.0, 0.25)
             } else {
@@ -601,7 +659,7 @@ mod tests {
                 }
             };
             for (role, color) in [
-                ("user", theme.user),
+                ("foreground", theme.foreground),
                 ("prompt", theme.prompt),
                 ("assistant", theme.assistant),
                 ("reasoning", theme.reasoning),

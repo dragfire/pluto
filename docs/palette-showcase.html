@@ -169,7 +169,8 @@
 
     const FIXED = {
       background: "#1F1F28",
-      user: "#DCD7BA",
+      foreground: "#DCD7BA",
+      prompt: "#FFA066",
       assistant: "#DCD7BA",
       reasoning: "#A6936A",
       tool_call: "#957FB8",
@@ -318,7 +319,7 @@
       let grouped = false;
       for (const event of events) {
         if (event.kind === "prompt") {
-          output.push(line(span("› ", "user", "bold"), span(event.text, "user")), blank());
+          output.push(line(span("› ", "prompt", "bold"), span(event.text, "prompt")), blank());
         } else if (event.kind === "reasoning_chunk") {
           output.push(line(span("∴ ", "reasoning"), span(event.text, "reasoning")), blank());
         } else if (event.kind === "tool_batch") {

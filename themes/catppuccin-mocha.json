@@ -1,1 +1,1 @@
-{"version":1,"name":"Catppuccin Mocha","colors":{"user":"#CDD6F4","prompt":"#FAB387","assistant":"#CDD6F4","reasoning":"#949BB4","tool_call":"#CBA6F7","tool_result":"#A6E3A1","error":"#F38BA8","status":"#94E2D5","muted":"#7C8197"}}
+{"version":1,"name":"Catppuccin Mocha","colors":{"foreground":"#CDD6F4","prompt":"#FAB387","assistant":"#CDD6F4","reasoning":"#949BB4","tool_call":"#CBA6F7","tool_result":"#A6E3A1","error":"#F38BA8","status":"#94E2D5","muted":"#7C8197"}}

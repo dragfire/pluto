@@ -706,7 +706,7 @@ mod tests {
             let theme = loaded.theme;
             assert_ne!(theme.prompt, theme.assistant, "{slug}: prompt vs reply");
             assert_ne!(
-                theme.prompt, theme.user,
+                theme.prompt, theme.foreground,
                 "{slug}: prompt vs interactive text"
             );
         }
