@@ -7,7 +7,11 @@
 //! overwrite. Those live here because the invariant is shared, not per-tool.
 
 mod edit;
+#[cfg(test)]
+mod edit_invariants;
 mod list;
+#[cfg(test)]
+mod model_invariants;
 mod read;
 mod write;
 
@@ -249,6 +253,21 @@ pub(crate) mod tests {
             .map(|output| output.content)?)
     }
 
+    /// Seed the read ledger the way a caller must before editing: `edit_file`
+    /// refuses a path this session has not read whole, so a test that sets up
+    /// content with `fs::write` has to hand the tool the same evidence a model
+    /// would have. Call it again after any out-of-band `fs::write`, which moves
+    /// the digest and makes the ledger entry stale on purpose.
+    pub(crate) async fn read_whole(ctx: &ExecutionContext, path: &Path) {
+        execute(
+            &ReadFileTool,
+            serde_json::json!({ "absolute_path": path, "force": true }),
+            ctx,
+        )
+        .await
+        .unwrap();
+    }
+
     /// The leak the sweep exists to stop: as first written, every path ever
     /// mutated retained an entry for the life of the process. An entry no
     /// caller holds is swept, so mutating many paths in sequence costs one
@@ -302,6 +321,10 @@ pub(crate) mod tests {
         // that happened to serialize by luck would pass without the lock.
         for attempt in 0..24 {
             std::fs::write(&path, "AAA BBB").unwrap();
+            // `edit_file` refuses a path this session has not read, and the
+            // direct write above moved the digest out from under the previous
+            // attempt's ledger entry.
+            read_whole(&ctx, &path).await;
             let target = path.to_string_lossy().to_string();
 
             let first = execute(

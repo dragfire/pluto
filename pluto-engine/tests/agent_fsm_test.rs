@@ -96,6 +96,48 @@ impl LlmProvider for MockProvider {
     }
 }
 
+/// A provider that scripts a distinct event sequence per request, so a test can
+/// drive a turn that makes more than one call — which is what it takes to reach
+/// context assembly a second time, and therefore to reach trimming.
+#[derive(Debug)]
+struct MultiTurnProvider {
+    name: &'static str,
+    turns: Mutex<std::collections::VecDeque<Vec<StreamEvent>>>,
+}
+
+impl MultiTurnProvider {
+    fn new(name: &'static str, turns: Vec<Vec<StreamEvent>>) -> Self {
+        Self {
+            name,
+            turns: Mutex::new(turns.into()),
+        }
+    }
+}
+
+impl Named for MultiTurnProvider {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+#[async_trait]
+impl LlmProvider for MultiTurnProvider {
+    async fn stream(
+        &self,
+        _history: &[Message],
+        _tools: &[serde_json::Value],
+        _options: LlmRequestOptions,
+    ) -> std::result::Result<TokenStream, ProviderError> {
+        let events = self.turns.lock().unwrap().pop_front().unwrap_or_default();
+        let s = stream! {
+            for event in events {
+                yield Ok(event);
+            }
+        };
+        Ok(Box::pin(s))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Mock Tool
 // ---------------------------------------------------------------------------
@@ -4196,5 +4238,129 @@ tools = "maybe"
             input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
             handle.await.unwrap().unwrap();
         }
+    }
+    /// A real history trim must revoke the evidence a mutation established.
+    ///
+    /// Driven through the runner's own trim handling, not a hand-placed
+    /// `forget_call`. An earlier version of this guard performed a real write
+    /// and then called `forget_call` itself, which proved the runner *records*
+    /// artifacts but never that anything invalidates them: deleting the trim
+    /// loop entirely left it green.
+    ///
+    /// Here the write result is large, the history budget is small, and the
+    /// second request's assembly elides that result. The runner turns the
+    /// elided call ids into `forget_call`, and the next edit must be refused.
+    #[tokio::test]
+    async fn a_real_history_trim_revokes_the_evidence_a_write_established() {
+        let workspace = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+        let target = context.workspace_root.join("subject.txt");
+        let ledger = context.read_ledger_handle();
+
+        // Large enough that its tool result cannot survive the budget below.
+        let bulk: String = (0..600)
+            .map(|i| format!("line {i} of the subject\n"))
+            .collect();
+
+        let provider = MultiTurnProvider::new(
+            "mock",
+            vec![
+                vec![
+                    StreamEvent::ToolCalls(vec![ToolCall {
+                        id: "write-1".into(),
+                        name: "write_file".to_string(),
+                        args: serde_json::json!({
+                            "absolute_path": target, "content": bulk, "mode": "create"
+                        })
+                        .to_string(),
+                    }]),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                        usage: None,
+                    },
+                ],
+                vec![
+                    StreamEvent::TextChunk("done".to_string()),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                        usage: None,
+                    },
+                ],
+            ],
+        );
+
+        let store = Arc::new(History::in_memory().await.unwrap());
+        let mut providers: LlmProviderRegistry = Registry::new();
+        providers.register("mock", Arc::new(provider));
+        let mut tool_reg: ToolRegistry = Registry::new();
+        tool_reg.add(Arc::new(pluto_engine::tools::fs::WriteFileTool));
+        tool_reg.add(Arc::new(pluto_engine::tools::fs::EditFileTool));
+        let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(256);
+        let (input_tx, input_rx) = mpsc::channel::<AgentInput>(256);
+        let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
+            name: "test".to_string(),
+            provider: "mock".to_string(),
+            system_prompt: "You are a test agent.".to_string(),
+            tools: ToolFilter::All,
+            budget: PromptTurnBudget::default(),
+            // The smallest budget that can assemble a request at all, which
+            // the bulky write result above cannot fit inside.
+            max_history_bytes: Some(4096),
+        });
+        let runner = Arc::new(AgentRunner::new(
+            store,
+            providers,
+            tool_reg,
+            context,
+            event_tx,
+            input_tx.clone(),
+            spec,
+        ));
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle = tokio::spawn(async move { loop_runner.run_loop("trim", input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("write it".to_string()))
+            .await
+            .unwrap();
+
+        // Wait for the turn to finish, which is after the second request has
+        // been assembled — the point at which trimming happens.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let AgentEvent::PromptTurnComplete = event_rx.recv().await.unwrap() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the turn never completed");
+
+        assert!(target.exists(), "the write must have happened");
+        assert!(
+            ledger.previous_read(&target).is_none(),
+            "a trim that elided the write result must have revoked its evidence"
+        );
+
+        let refused = pluto_engine::tools::fs::EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "absolute_path": target,
+                    "edits": [{ "old_text": "line 0 of the subject", "new_text": "LINE 0" }]
+                })
+                .to_string(),
+                runner.execution_context(),
+                pluto_engine::tools::ExecutionGrant::sandboxed(),
+            )
+            .await
+            .expect_err("evidence revoked by a trim must not still authorize an edit");
+        assert!(
+            refused
+                .to_string()
+                .contains("has not been read in this session"),
+            "{refused}"
+        );
+
+        loop_handle.abort();
     }
 }

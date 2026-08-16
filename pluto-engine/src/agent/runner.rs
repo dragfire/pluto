@@ -209,6 +209,13 @@ impl AgentRunner {
         self
     }
 
+    /// The context tools run in, for callers that need to observe or invalidate
+    /// what a completed call established — the history trim reaches the read
+    /// ledger through here.
+    pub fn execution_context(&self) -> &ExecutionContext {
+        &self.execution_context
+    }
+
     /// Replace the provider registry and the resolver that selects from it.
     ///
     /// The pair is replaced together and under one lock ordering, because a

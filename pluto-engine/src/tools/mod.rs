@@ -179,11 +179,17 @@ pub type Result<T> = std::result::Result<T, ToolError>;
 
 /// A re-fetchable artifact a tool's result reflects.
 ///
-/// Only `read_file` populates this today: the on-disk path a whole-file read
-/// returned. It exists so a later trim of the conversation can tell the
-/// session read ledger to forget the path *without re-parsing the call's JSON
-/// arguments* — the agent runtime has no business knowing what shape any
-/// tool's arguments take.
+/// Populated by every tool that establishes read-ledger evidence for a path:
+/// `read_file` for a whole-file read, and `write_file` and `edit_file` for the
+/// post-image each leaves behind. It exists so a later trim of the conversation
+/// can tell the session read ledger to forget the path *without re-parsing the
+/// call's JSON arguments* — the agent runtime has no business knowing what
+/// shape any tool's arguments take.
+///
+/// The two are a pair: a tool that touches the ledger without attaching this
+/// leaves evidence a trim can never revoke, so the freshness gate keeps
+/// vouching for bytes the model can no longer see. `edit_file` and
+/// `write_file` shipped exactly that way before they carried it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolResultMetadata {
     pub artifact_path: String,
