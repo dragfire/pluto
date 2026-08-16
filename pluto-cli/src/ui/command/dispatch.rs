@@ -6,7 +6,7 @@ use super::{
     ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, CLEAR_COMMAND, COMPACT_COMMAND, CommandId,
     CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem, EXPAND_COMMAND,
     LAYOUT_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument,
-    QUIT_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
+    QUIT_COMMAND, RESUME_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
 use crate::ui::contract::UiEffect;
 use crate::ui::model::{ActivityDetail, Screen, UiLayout};
@@ -98,6 +98,7 @@ enum BuiltInCommand {
     Model { persist: bool },
     Agent,
     ProviderAdd,
+    Resume,
     Clear,
     Yolo,
     Activity,
@@ -112,6 +113,7 @@ enum DispatchPlan {
     Model { id: String, persist: bool },
     Agent(String),
     ProviderAdd,
+    Resume,
     Clear,
     Yolo,
     Activity(ActivityDetail),
@@ -148,6 +150,7 @@ pub(crate) fn dispatch(
         MODEL_SAVE_COMMAND => BuiltInCommand::Model { persist: true },
         AGENT_SELECT_COMMAND => BuiltInCommand::Agent,
         PROVIDER_ADD_COMMAND => BuiltInCommand::ProviderAdd,
+        RESUME_COMMAND => BuiltInCommand::Resume,
         CLEAR_COMMAND => BuiltInCommand::Clear,
         YOLO_COMMAND => BuiltInCommand::Yolo,
         ACTIVITY_COMMAND => BuiltInCommand::Activity,
@@ -221,6 +224,14 @@ pub(crate) fn dispatch(
                 ));
             }
             DispatchPlan::ProviderAdd
+        }
+        BuiltInCommand::Resume => {
+            if !invocation.arguments().is_empty() {
+                return Err(DispatchError::InvalidInvocation(
+                    "resume accepts no arguments".into(),
+                ));
+            }
+            DispatchPlan::Resume
         }
         BuiltInCommand::Clear => {
             if !invocation.arguments().is_empty() {
@@ -315,6 +326,13 @@ pub(crate) fn dispatch(
             screen.open_provider_setup();
             Vec::new()
         }
+        DispatchPlan::Resume => {
+            // The picker opens once the runtime reports the stored sessions
+            // (an async read the reducer cannot perform), so the composer and
+            // palette are dismissed here and the overlay lands on the result.
+            screen.clear_input_and_dismiss();
+            vec![UiEffect::OpenResumePicker]
+        }
         DispatchPlan::Clear => {
             screen.clear_input_and_dismiss();
             // The reducer drops the transcript but keeps the session header;
@@ -358,8 +376,8 @@ mod tests {
     use crate::ui::command::{
         AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, CommandDescriptor, CommandId,
         CommandInvocation, CommandOrigin, CommandPath, CommandRegistryBuilder, MODEL_SAVE_COMMAND,
-        MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, PluginId, YOLO_COMMAND,
-        builtin_registry, test_registry,
+        MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, PluginId, RESUME_COMMAND,
+        YOLO_COMMAND, builtin_registry, test_registry,
     };
     use crate::ui::contract::UiEffect;
     use crate::ui::model::{CementedItem, LiveContent, Screen};
@@ -430,6 +448,46 @@ mod tests {
         assert!(effects.is_empty());
         assert!(screen.provider_setup().is_some());
         assert!(screen.input_chars().is_empty());
+    }
+
+    /// `/resume` opens the async session picker and consumes the composer.
+    /// The overlay itself arrives when the runtime reports the stored sessions;
+    /// the dispatch only has to ask, atomically, and clear the command line.
+    #[test]
+    fn dispatch_resume_emits_the_picker_effect_and_consumes_the_command() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.input = "/resume".to_string();
+
+        let effects = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(CommandId::new(RESUME_COMMAND).unwrap(), Vec::new()),
+        )
+        .expect("resume dispatch");
+
+        assert_eq!(effects, vec![UiEffect::OpenResumePicker]);
+        assert!(screen.input_chars().is_empty());
+    }
+
+    #[test]
+    fn dispatch_resume_rejects_arguments_atomically() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.input = "/resume extra".to_string();
+
+        assert!(matches!(
+            dispatch(
+                &registry,
+                &mut screen,
+                CommandInvocation::new(
+                    CommandId::new(RESUME_COMMAND).unwrap(),
+                    vec![ParsedArgument::Unsigned(1)],
+                ),
+            ),
+            Err(DispatchError::InvalidInvocation(_))
+        ));
+        assert_eq!(screen.input_chars(), "/resume extra");
     }
 
     #[test]

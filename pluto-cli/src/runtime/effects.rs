@@ -3,8 +3,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use pluto_engine::agent::AgentRunner;
+use pluto_engine::history::WorkspaceKey;
 use pluto_engine::tools::ApprovalPolicy;
 
+use super::home_relative;
 use super::renderer::ActiveRenderer;
 use super::session::TaskRegistrar;
 use crate::config::{CliConfig, StatusLinePreferences};
@@ -14,6 +16,7 @@ use crate::theme::ThemeSelection;
 use crate::ui::contract::{PromptDispatch, UiEffect};
 use crate::ui::model::Screen;
 use crate::ui::model::StatusLine;
+use crate::ui::session_picker::SessionChoice;
 use pluto_tui::theme::ThemeCatalog;
 
 /// The dependencies effect execution draws on that never change over a run.
@@ -168,6 +171,66 @@ impl EffectDeps {
                 host.renderer.request_transcript_clear();
                 ExecutionOutcome::Continue
             }
+            UiEffect::OpenResumePicker => {
+                // The session listing is an async store read the reducer cannot
+                // perform, so it is spawned and the rows are returned as a
+                // `UiCommand::ResumePicker` — the same handoff the provider
+                // flow uses, so effects keep taking `&Screen` while the model
+                // gains the list on the bridge's turn. Listing goes through the
+                // runner, not a store, so the executor's "talk to the engine
+                // only via the AgentRunner" rule holds.
+                let runner = Arc::clone(&self.runner);
+                let control = self.control.clone();
+                // The store is global to the machine, so the picker can list
+                // sessions from other checkouts. They stay listed — resuming
+                // across workspaces is allowed and reported, not blocked — but
+                // the comparison happens here, where the process workspace and
+                // the engine's `WorkspaceKey` are both in scope.
+                let here = WorkspaceKey::new(&self.workspace);
+                let task = tokio::spawn(async move {
+                    let sessions = match runner.list_sessions().await {
+                        // Most recent first (the engine already orders the
+                        // store), flattened to UI-facing rows at this boundary.
+                        Ok(sessions) => sessions
+                            .iter()
+                            .map(|summary| {
+                                let choice = SessionChoice::new(
+                                    summary.id.clone(),
+                                    summary.opening_prompt.clone(),
+                                    summary.messages,
+                                );
+                                match &summary.workspace {
+                                    Some(origin) if *origin != here => {
+                                        choice.from_elsewhere(home_relative(origin.as_path()))
+                                    }
+                                    // Recorded here, or recorded before sessions
+                                    // carried a workspace at all.
+                                    Some(_) | None => choice,
+                                }
+                            })
+                            .collect(),
+                        Err(error) => {
+                            // A failed listing is not fatal: the picker opens
+                            // empty, and the user can still Esc out. But it must
+                            // be a spoken warning, not a silent empty list.
+                            tracing::warn!(%error, "could not list sessions for /resume");
+                            Vec::new()
+                        }
+                    };
+                    if control
+                        .send(crate::control::UiCommand::ResumePicker(sessions))
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("session listing finished after the UI closed");
+                    }
+                });
+                // Registered so a quit during the listing is joined or aborted,
+                // never detached.
+                self.tasks.register("resume_picker", task);
+                ExecutionOutcome::Continue
+            }
+            UiEffect::ResumeSession { id } => ExecutionOutcome::ResumeSession(id),
             UiEffect::PersistPreferences => {
                 persist_ui_config(screen, &host.active_theme, &host.cli_state);
                 ExecutionOutcome::Continue
@@ -241,10 +304,13 @@ impl HostState {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum ExecutionOutcome {
     Continue,
     Quit,
+    /// The `/resume` picker chose a session; the whole interactive run should
+    /// re-initialize on it.
+    ResumeSession(String),
 }
 
 /// Write the current screen mode/layout and bundled theme back to the global

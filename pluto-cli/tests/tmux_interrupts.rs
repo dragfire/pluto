@@ -538,6 +538,103 @@ async fn cancelled_provider_turn_resumes_idle_with_history_and_accepts_a_new_pro
     exit_cleanly(&resumed);
 }
 
+/// `/resume` opens an overlay over the stored sessions and, on Enter,
+/// re-initializes the whole run on the chosen session — reaching the same
+/// restored-transcript state `--resume <id>` does, but from inside the TUI.
+///
+/// The interesting boundary here is the in-process re-initialization: the actor
+/// loop is wound down, a fresh run is bootstrapped on the resumed id, and the
+/// durable transcript comes back without re-dialing the provider — and the
+/// resumed session still accepts a *new* prompt that carries the restored
+/// context. That chain spans the overlay, the effect loop, the store, and a
+/// fresh run; each half has unit coverage, but the chain only provably holds
+/// together in a real terminal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_command_reinitializes_on_the_chosen_past_session() {
+    if !require_tmux("tmux /resume re-initialization") {
+        return;
+    }
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(text_reply_sse("the first answer"))
+        })
+        .mount(&mock_server)
+        .await;
+
+    let session = launch_openai(
+        IsolatedHome::openai(&format!("{}/v1", mock_server.uri())),
+        workspace(),
+        Vec::new(),
+    );
+    wait_for_initial_composer(&session);
+
+    // Record a completed session with one durable turn.
+    session.send_text("track the first question").unwrap();
+    session.send_enter().unwrap();
+    wait_for_request_count(&mock_server, 1, &session).await;
+    let settled = session.capture_until(TIMEOUT, turn_idle_with("the first answer"));
+    assert!(
+        turn_idle_with("the first answer")(&settled),
+        "first turn did not settle to idle:\n{settled}"
+    );
+
+    // `/resume` opens the overlay listing the session we just recorded, keyed
+    // by its opening prompt. The composer is still a visible live region, but
+    // the rows above it must be the picker's, not the prompt palette's.
+    session.send_text("/resume").unwrap();
+    session.send_enter().unwrap();
+    let picker = session.capture_until(TIMEOUT, |pane| pane.contains("Resume a past session"));
+    assert!(
+        picker.contains("Resume a past session"),
+        "resume overlay did not open:\n{picker}"
+    );
+    assert!(
+        picker.contains("track the first question"),
+        "the recorded session was not listed by its opening prompt:\n{picker}"
+    );
+
+    // Enter resumes the highlighted (current) row. The run is re-initialized
+    // on the same session: the durable transcript returns, the overlay is
+    // gone, and no provider request was replayed for it.
+    session.send_enter().unwrap();
+    let restored = session.capture_until(TIMEOUT, resumed_pane_is_ready);
+    assert!(
+        resumed_pane_is_ready(&restored),
+        "resumed run did not restore the transcript idly:\n{restored}"
+    );
+    assert_eq!(
+        mock_server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .len(),
+        1,
+        "resuming must not re-dial the provider for a restored turn"
+    );
+
+    // The resumed session is still live: a new prompt works and carries the
+    // restored durable history into the next request.
+    session.send_text("continue after resume").unwrap();
+    session.send_enter().unwrap();
+    wait_for_request_count(&mock_server, 2, &session).await;
+    let requests = mock_server.received_requests().await.unwrap();
+    let second_body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let second_body = second_body.to_string();
+    assert!(
+        second_body.contains("track the first question")
+            && second_body.contains("the first answer")
+            && second_body.contains("continue after resume"),
+        "resumed request omitted the restored durable context: {second_body}"
+    );
+
+    exit_cleanly(&session);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn escape_during_real_bash_kills_the_process_tree_and_restores_idle() {
     if !require_tmux("tmux Bash cancellation regression") {
@@ -1145,6 +1242,29 @@ fn cancelled_turn_is_idle(pane: &str) -> bool {
 
 fn cancelled_turn_is_marked_idle(pane: &str) -> bool {
     cancelled_turn_is_idle(pane) && pane.contains("Interrupted")
+}
+
+/// A completed turn that shows a given answer has settled to idle and the
+/// composer is back.
+fn turn_idle_with(answer: &str) -> impl Fn(&str) -> bool {
+    move |pane: &str| {
+        pane.contains(answer)
+            && pane.contains("│ ›")
+            && !pane.contains("Thinking")
+            && !pane.contains("Cancelling")
+    }
+}
+
+/// After `/resume` + Enter the run is re-initialized on the chosen session:
+/// the durable transcript is restored, the composer is back, and the overlay
+/// is gone.
+fn resumed_pane_is_ready(pane: &str) -> bool {
+    pane.contains("the first answer")
+        && pane.contains("track the first question")
+        && pane.contains("│ ›")
+        && !pane.contains("Resume a past session")
+        && !pane.contains("Thinking")
+        && !pane.contains("Cancelling")
 }
 
 fn exit_cleanly(session: &TmuxSession) {

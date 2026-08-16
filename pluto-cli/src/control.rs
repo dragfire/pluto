@@ -7,6 +7,7 @@
 
 use crate::ui::contract;
 use crate::ui::contract::PromptDispatch;
+use crate::ui::session_picker::SessionChoice;
 
 /// An intent a driver sends into the UI loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +29,9 @@ pub enum UiCommand {
     /// engine`s model-switch acknowledgement takes the same path, for the same
     /// reason. Neither variant carries the key.
     ProviderSetupFinished(Result<String, String>),
+    /// The `/resume` flow: the runner's history listing, flattened to
+    /// UI-facing session rows. See `contract::UiCommand::ResumePicker`.
+    ResumePicker(Vec<SessionChoice>),
 }
 
 impl From<UiCommand> for contract::UiCommand {
@@ -37,6 +41,7 @@ impl From<UiCommand> for contract::UiCommand {
             UiCommand::Cancel => Self::Cancel,
             UiCommand::Quit => Self::Quit,
             UiCommand::ProviderSetupFinished(outcome) => Self::ProviderSetupFinished(outcome),
+            UiCommand::ResumePicker(sessions) => Self::ResumePicker(sessions),
         }
     }
 }

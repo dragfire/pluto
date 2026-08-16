@@ -1,5 +1,5 @@
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -14,6 +14,7 @@ use pluto_engine::history::{History, SessionSelector, WorkspaceKey};
 use pluto_engine::runtime::{self, RuntimeOptions};
 
 use super::event_loop::{RunAppArgs, run_app};
+use super::home_relative;
 use super::session;
 use crate::config::{
     CliConfig, ResumeTarget, agent_arg, agent_file_arg, ensure_config_file, resume_arg,
@@ -105,113 +106,151 @@ pub async fn run() -> Result<()> {
     // how they would come to disagree about what a model supports.
     let model_cache = pluto_engine::models::load(models_path()?);
     let model_descriptors = config.model_descriptors_with(&model_cache);
-    let mut runtime_options = RuntimeOptions::new(
-        Arc::clone(&db),
-        workspace.clone(),
-        Arc::clone(&catalog),
-        active_agent.clone(),
-        active_model.clone(),
-    )
-    .with_context_limit(cli_config.ui.context_limit)
-    .with_auto_approve(yolo_requested)
-    .with_compaction_mode(config.context.compaction)
-    .with_models(model_descriptors.clone())
-    .with_credentials(pluto_engine::credentials::load(credentials_path()?));
-    if mock_mode.is_some() {
-        runtime_options = runtime_options.without_providers();
-    }
-    // Providers that cannot be built no longer fail this call: they arrive on
-    // `RuntimeParts` as failures, so a bad section degrades to a line in the
-    // transcript instead of an abort before the terminal is even set up.
-    let runtime_parts = runtime::build(&config, runtime_options).await?;
-    let provider_state = super::onboarding::ProviderState::classify(&config, &runtime_parts);
-    // The pickers select from what can be dialed, not from what the config
-    // mentions: an entry whose provider failed to build is a choice that
-    // every switch would reject.
-    let model_descriptors =
-        super::onboarding::selectable(model_descriptors, &runtime_parts.provider_failures);
-    let context_limit = runtime_parts.context_tokens;
-    // Built here, while `catalog` is still the agent catalog: the theme
-    // catalog shadows the name further down.
-    let reloader = super::reload::ProviderReloader::new(
-        Arc::clone(&catalog),
-        cli_config.ui.context_limit,
-        context_limit,
-        super::reload::ReloadPaths {
-            config: config_path.clone(),
-            models: models_path()?,
-            credentials: credentials_path()?,
-        },
-    );
-    let reasoning_effort = runtime_parts.reasoning_effort;
-    let auto_approve = runtime_parts.auto_approve;
-    let runtime_session = session::RuntimeSession::new(runtime_parts);
-    // After the session exists, so the refresh can race its cancel signal
-    // rather than making every quit wait out the shutdown bound.
-    let catalog_refresh = spawn_catalog_refresh(&model_cache, runtime_session.cancel_signal());
-
-    // Resolved after the store is open, since both listing and "latest" need it.
+    // Hoisted once: how this process was launched — mode, theme, provider
+    // picks, and the MRU they are built from — and reused verbatim across a
+    // `/resume` chain. The runtime parts below, whose channels a run consumes,
+    // are rebuilt per iteration, because a resumed session gets a fresh runner.
+    let theme_catalog = ThemeCatalog::load(env::current_dir()?);
+    // Hoisted for the same reason: the process working directory does not move
+    // between iterations, so every session in a `/resume` chain is scoped to,
+    // and bound to, the one workspace this process was launched in.
     let workspace_key = WorkspaceKey::new(&workspace);
-    let (session_id, resumed) = match resume_arg(&args)? {
-        Some(target) => {
-            let selector = match target {
-                ResumeTarget::Latest => SessionSelector::LatestIn(workspace_key.clone()),
-                ResumeTarget::Id(id) => SessionSelector::Id(id),
-            };
-            let resumed = db.resume(selector).await?;
-            // The process cwd stays authoritative — `bash`, the fs sandbox and
-            // the system prompt all already agree on it, and relocating the
-            // agent under a transcript the user is about to read would be a
-            // larger surprise than the mismatch itself. Say so instead.
-            if let Some(origin) = resumed
-                .workspace
-                .as_ref()
-                .filter(|it| **it != workspace_key)
-            {
-                eprintln!(
-                    "warning: session {} was recorded in {origin}\n         \
-                     resuming it here, in {workspace_key}; tools will act on this directory",
-                    resumed.id
-                );
-            }
-            (resumed.id, resumed.entries)
-        }
-        None => (uuid::Uuid::new_v4().to_string(), Vec::new()),
-    };
-    // Bound before the UI starts, so the binding is already in place when the
-    // first message lands. A session only *lists* once it has a message —
-    // otherwise every abandoned launch would become a resumable entry — so this
-    // is about ordering, not about making empty sessions visible.
-    db.register_session(&session_id, &workspace_key).await?;
-    let catalog = ThemeCatalog::load(env::current_dir()?);
     let (initial_theme, initial_selection) =
-        resolve_initial_theme(&args, &cli_config, &catalog, &config_path)?;
+        resolve_initial_theme(&args, &cli_config, &theme_catalog, &config_path)?;
+    let providers = provider_choices(&config);
 
-    run_app(RunAppArgs {
-        runtime_session,
-        session_id: &session_id,
-        db: &db,
-        cli_config: &cli_config,
-        initial_theme,
-        initial_selection,
-        catalog,
-        mock_mode,
-        resumed,
-        context_limit,
-        model: active_model,
-        models: model_descriptors,
-        agent: active_agent,
-        agents: agent_choices,
-        providers: provider_choices(&config),
-        provider_state,
-        reloader,
-        cli_state,
-        workspace,
-        reasoning_effort,
-        auto_approve,
-        catalog_refresh,
-    })
-    .await
+    // `None` is a plain exit; a `/resume` selection re-enters the loop on that
+    // session, resolving it through the same `db.resume` path `--resume <id>`
+    // takes at launch — which also reconciles an interrupted previous session.
+    let mut resume_pending = resume_arg(&args)?;
+    let mut first_iteration = true;
+    loop {
+        // Resolved after the store is open, since both listing and "latest"
+        // also need it.
+        let (session_id, resumed) = match resume_pending {
+            Some(target) => {
+                let selector = match target {
+                    ResumeTarget::Latest => SessionSelector::LatestIn(workspace_key.clone()),
+                    ResumeTarget::Id(id) => SessionSelector::Id(id),
+                };
+                let resumed = db.resume(selector).await?;
+                // The process working directory stays authoritative — `bash`,
+                // the fs sandbox and the system prompt already agree on it, and
+                // relocating the agent under a transcript the user is about to
+                // read would be a larger surprise than the mismatch. Say so.
+                if let Some(origin) = resumed
+                    .workspace
+                    .as_ref()
+                    .filter(|it| **it != workspace_key)
+                {
+                    tracing::warn!(
+                        session_id = %resumed.id,
+                        %origin,
+                        workspace = %workspace_key,
+                        "resuming a session recorded in another workspace"
+                    );
+                    // Only before the first run_app: from the second iteration
+                    // on, the alternate screen is in play and a raw write to
+                    // stderr would land on top of the rendered frame.
+                    if first_iteration {
+                        eprintln!(
+                            "warning: session {} was recorded in {origin}\n         \
+                             resuming it here, in {workspace_key}; tools will act on this directory",
+                            resumed.id
+                        );
+                    }
+                }
+                (resumed.id, resumed.entries)
+            }
+            None => (uuid::Uuid::new_v4().to_string(), Vec::new()),
+        };
+        // Bound before the UI starts, so the binding is in place when the first
+        // message lands. A session only *lists* once it has a message —
+        // otherwise every abandoned launch would become a resumable entry — so
+        // this is about ordering, not about listing empty sessions.
+        db.register_session(&session_id, &workspace_key).await?;
+
+        // Providers that cannot be built no longer fail this call: they arrive
+        // on `RuntimeParts` as failures, so a bad section degrades to a line in
+        // the transcript instead of an abort before the terminal is even set up.
+        let mut runtime_options = RuntimeOptions::new(
+            Arc::clone(&db),
+            workspace.clone(),
+            Arc::clone(&catalog),
+            active_agent.clone(),
+            active_model.clone(),
+        )
+        .with_context_limit(cli_config.ui.context_limit)
+        .with_auto_approve(yolo_requested)
+        .with_compaction_mode(config.context.compaction)
+        .with_models(model_descriptors.clone())
+        .with_credentials(pluto_engine::credentials::load(credentials_path()?));
+        if mock_mode.is_some() {
+            runtime_options = runtime_options.without_providers();
+        }
+        let runtime_parts = runtime::build(&config, runtime_options).await?;
+        let provider_state = super::onboarding::ProviderState::classify(&config, &runtime_parts);
+        // The pickers select from what can be dialed, not from what the config
+        // mentions: an entry whose provider failed to build is a choice that
+        // every switch would reject.
+        let models = super::onboarding::selectable(
+            model_descriptors.clone(),
+            &runtime_parts.provider_failures,
+        );
+        let context_limit = runtime_parts.context_tokens;
+        let reloader = super::reload::ProviderReloader::new(
+            Arc::clone(&catalog),
+            cli_config.ui.context_limit,
+            context_limit,
+            super::reload::ReloadPaths {
+                config: config_path.clone(),
+                models: models_path()?,
+                credentials: credentials_path()?,
+            },
+        );
+        let reasoning_effort = runtime_parts.reasoning_effort;
+        let auto_approve = runtime_parts.auto_approve;
+        let runtime_session = session::RuntimeSession::new(runtime_parts);
+        // The catalog refresh is for the *next* launch; one background fetch
+        // per process is enough, so only the first iteration spawns it.
+        let catalog_refresh = if first_iteration {
+            spawn_catalog_refresh(&model_cache, runtime_session.cancel_signal())
+        } else {
+            None
+        };
+        first_iteration = false;
+
+        let next = run_app(RunAppArgs {
+            runtime_session,
+            session_id: &session_id,
+            db: &db,
+            cli_config: &cli_config,
+            initial_theme: initial_theme.clone(),
+            initial_selection: initial_selection.clone(),
+            catalog: theme_catalog.clone(),
+            mock_mode: mock_mode.clone(),
+            resumed,
+            context_limit,
+            model: active_model.clone(),
+            models,
+            agent: active_agent.clone(),
+            agents: agent_choices.clone(),
+            providers: providers.clone(),
+            provider_state,
+            reloader,
+            cli_state: CliState::load(&state_path()?),
+            workspace: workspace.clone(),
+            reasoning_effort,
+            auto_approve,
+            catalog_refresh,
+        })
+        .await?;
+
+        match next {
+            Some(id) => resume_pending = Some(ResumeTarget::Id(id)),
+            None => return Ok(()),
+        }
+    }
 }
 
 /// Refresh a stale model catalog in the background, for the *next* launch.
@@ -423,19 +462,6 @@ async fn print_sessions(db: &History) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// `~`-relative rendering for display only. Two checkouts of one project differ
-/// in the tail of the path, so shortening the head is what makes the column
-/// readable without losing what distinguishes the rows.
-fn home_relative(path: &Path) -> String {
-    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
-        return path.display().to_string();
-    };
-    match path.strip_prefix(&home) {
-        Ok(rest) => format!("~/{}", rest.display()),
-        Err(_) => path.display().to_string(),
-    }
 }
 
 pub(super) fn load_cli_config(config_path: &Path) -> CliConfig {

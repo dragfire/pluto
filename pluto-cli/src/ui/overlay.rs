@@ -8,6 +8,7 @@ use crate::ui::agent_picker::AgentPickerState;
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model_picker::ModelPickerState;
 use crate::ui::provider_setup::{ProviderSetupState, SetupStep};
+use crate::ui::session_picker::SessionPickerState;
 
 /// The currently active overlay.
 ///
@@ -22,6 +23,9 @@ pub enum OverlayState {
     /// composer, because the composer's contents are cemented to the
     /// transcript and persisted to `pluto.db` — see `ui::provider_setup`.
     ProviderSetup(ProviderSetupState),
+    /// `/resume`. Lists past sessions, search-as-you-type, with Enter resuming
+    /// the selection. See `ui::session_picker`.
+    SessionPicker(SessionPickerState),
 }
 
 /// Lifecycle result produced by an overlay key handler.
@@ -46,31 +50,42 @@ impl OverlayState {
         Self::ProviderSetup(state)
     }
 
+    pub fn session_picker(picker: SessionPickerState) -> Self {
+        Self::SessionPicker(picker)
+    }
+
     pub fn model_picker_ref(&self) -> Option<&ModelPickerState> {
         match self {
             Self::ModelPicker(picker) => Some(picker),
-            Self::AgentPicker(_) | Self::ProviderSetup(_) => None,
+            Self::AgentPicker(_) | Self::ProviderSetup(_) | Self::SessionPicker(_) => None,
         }
     }
 
     pub fn agent_picker_ref(&self) -> Option<&AgentPickerState> {
         match self {
             Self::AgentPicker(picker) => Some(picker),
-            Self::ModelPicker(_) | Self::ProviderSetup(_) => None,
+            Self::ModelPicker(_) | Self::ProviderSetup(_) | Self::SessionPicker(_) => None,
         }
     }
 
     pub fn provider_setup_ref(&self) -> Option<&ProviderSetupState> {
         match self {
             Self::ProviderSetup(state) => Some(state),
-            Self::ModelPicker(_) | Self::AgentPicker(_) => None,
+            Self::ModelPicker(_) | Self::AgentPicker(_) | Self::SessionPicker(_) => None,
         }
     }
 
     pub fn provider_setup_mut(&mut self) -> Option<&mut ProviderSetupState> {
         match self {
             Self::ProviderSetup(state) => Some(state),
-            Self::ModelPicker(_) | Self::AgentPicker(_) => None,
+            Self::ModelPicker(_) | Self::AgentPicker(_) | Self::SessionPicker(_) => None,
+        }
+    }
+
+    pub fn session_picker_ref(&self) -> Option<&SessionPickerState> {
+        match self {
+            Self::SessionPicker(picker) => Some(picker),
+            Self::ModelPicker(_) | Self::AgentPicker(_) | Self::ProviderSetup(_) => None,
         }
     }
 
@@ -162,6 +177,45 @@ impl OverlayState {
                 // Agents have no provider tabs and no effort axis, so these
                 // keys have nothing to mean here. Enumerated rather than
                 // caught, so a new `Key` variant surfaces as a decision.
+                Key::Tab
+                | Key::BackTab
+                | Key::Left
+                | Key::Right
+                | Key::ShiftUp
+                | Key::ShiftDown
+                | Key::Ctrl(_)
+                | Key::Alt(_)
+                | Key::Noop => OverlayAction::Noop,
+            },
+            Self::SessionPicker(picker) => match key {
+                Key::Esc => OverlayAction::Close,
+                Key::Up => {
+                    picker.move_selection(-1);
+                    OverlayAction::Noop
+                }
+                Key::Down => {
+                    picker.move_selection(1);
+                    OverlayAction::Noop
+                }
+                Key::Backspace => {
+                    picker.search_pop();
+                    OverlayAction::Noop
+                }
+                Key::Char(character) => {
+                    picker.search_push(character);
+                    OverlayAction::Noop
+                }
+                // Resuming the currently-open session is allowed: it is a
+                // recollect, and refusing it makes every other row's contract
+                // harder to state ("all rows before this one are safe to
+                // enter"). An empty or fully filtered list selects nothing.
+                Key::Enter => picker
+                    .selection()
+                    .map(|id| OverlayAction::CloseAndEmit(UiEffect::ResumeSession { id }))
+                    .unwrap_or(OverlayAction::Noop),
+                // Enumerated rather than caught: the session list has no tabs
+                // and no effort axis, so these keys have nothing to mean here,
+                // and a new `Key` variant should surface as a decision.
                 Key::Tab
                 | Key::BackTab
                 | Key::Left
@@ -320,5 +374,70 @@ mod tests {
 
         let picker = overlay.model_picker_ref().expect("model picker");
         assert_eq!(picker.providers()[picker.provider_index()], "opencode");
+    }
+
+    #[test]
+    fn session_picker_enter_resumes_the_selection_and_esc_closes() {
+        let choices = vec![crate::ui::session_picker::SessionChoice::new(
+            "s-1",
+            "fix the build",
+            4,
+        )];
+        let mut overlay = OverlayState::session_picker(
+            crate::ui::session_picker::SessionPickerState::new(choices, None),
+        );
+
+        assert_eq!(
+            overlay.handle_key(Key::Enter),
+            OverlayAction::CloseAndEmit(UiEffect::ResumeSession {
+                id: "s-1".to_string()
+            })
+        );
+        let mut overlay =
+            OverlayState::session_picker(crate::ui::session_picker::SessionPickerState::new(
+                vec![crate::ui::session_picker::SessionChoice::new("s-1", "x", 1)],
+                None,
+            ));
+        assert_eq!(overlay.handle_key(Key::Esc), OverlayAction::Close);
+    }
+
+    /// Typing narrows the `/resume` list, so Enter resumes the filtered result
+    /// rather than the top of the unfiltered one.
+    #[test]
+    fn session_picker_types_to_filter_then_resumes() {
+        let choices = vec![
+            crate::ui::session_picker::SessionChoice::new("s-1", "fix the build", 5),
+            crate::ui::session_picker::SessionChoice::new("s-2", "git bisect", 9),
+        ];
+        let mut overlay = OverlayState::session_picker(
+            crate::ui::session_picker::SessionPickerState::new(choices, None),
+        );
+        for character in "bisect".chars() {
+            assert_eq!(
+                overlay.handle_key(Key::Char(character)),
+                OverlayAction::Noop
+            );
+        }
+        assert_eq!(
+            overlay.handle_key(Key::Enter),
+            OverlayAction::CloseAndEmit(UiEffect::ResumeSession {
+                id: "s-2".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn session_picker_enter_with_no_match_navigates_but_selects_nothing() {
+        let mut overlay =
+            OverlayState::session_picker(crate::ui::session_picker::SessionPickerState::new(
+                vec![crate::ui::session_picker::SessionChoice::new("s-1", "x", 1)],
+                None,
+            ));
+        // Move off the only row, then filter it away entirely.
+        assert_eq!(overlay.handle_key(Key::Down), OverlayAction::Noop);
+        for character in "zzz".chars() {
+            overlay.handle_key(Key::Char(character));
+        }
+        assert_eq!(overlay.handle_key(Key::Enter), OverlayAction::Noop);
     }
 }

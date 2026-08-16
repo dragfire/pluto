@@ -12,6 +12,22 @@ mod session;
 
 pub use bootstrap::run as run_tui;
 
+/// `~`-relative rendering of a workspace path, for display only.
+///
+/// Two checkouts of one project differ in the tail of the path, so shortening
+/// the head is what makes a session listing readable without losing what
+/// distinguishes its rows. Shared by `--sessions` and the `/resume` picker so
+/// one session cannot be labelled two ways depending on where it is shown.
+pub(super) fn home_relative(path: &std::path::Path) -> String {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return path.display().to_string();
+    };
+    match path.strip_prefix(&home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
 pub async fn run() -> i32 {
     let args = std::env::args().collect::<Vec<_>>();
     if args

@@ -22,6 +22,7 @@ use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model_picker::{ModelChoice, ModelPickerState};
 use crate::ui::overlay::{OverlayAction, OverlayState};
 use crate::ui::provider_setup::{ProviderOption, ProviderSetupState};
+use crate::ui::session_picker::{SessionChoice, SessionPickerState};
 
 mod agent;
 
@@ -972,6 +973,10 @@ pub struct Screen {
     /// It is display-only state; the engine owns the actual policy decision.
     pub(crate) auto_approve: bool,
     model_choices: Vec<ModelChoice>,
+    /// The durable session this runtime is bound to, anchored by the header.
+    /// Empty before `start_session`. Used to mark the current row in the
+    /// `/resume` picker and to omit the current session when listing resumes.
+    session_id: String,
     overlay: Option<OverlayState>,
     pending_model_switch: Option<ModelSwitchIntent>,
     pub layout: UiLayout,
@@ -1089,6 +1094,7 @@ impl Screen {
             reasoning_effort: None,
             auto_approve: false,
             model_choices: Vec::new(),
+            session_id: String::new(),
             overlay: None,
             pending_model_switch: None,
             layout: UiLayout::Transcript,
@@ -2238,6 +2244,27 @@ impl Screen {
         self.overlay.as_ref()?.agent_picker_ref()
     }
 
+    /// Open the `/resume` picker over the sessions the runtime reported.
+    ///
+    /// The list arrives from the effect executor (which reads the engine's
+    /// history store) as a `control::UiCommand`, mirroring the provider-setup
+    /// handoff; the model itself stays store-free. The current session is
+    /// marked, and it is legal to select it back, so the picker's contract is
+    /// the uniform "Enter resumes the highlighted row".
+    pub fn open_resume_picker(&mut self, sessions: Vec<SessionChoice>) {
+        self.palette = None;
+        self.input.clear();
+        self.command_error = None;
+        let current = (!self.session_id.is_empty()).then(|| self.session_id.clone());
+        self.overlay = Some(OverlayState::session_picker(SessionPickerState::new(
+            sessions, current,
+        )));
+    }
+
+    pub fn session_picker(&self) -> Option<&SessionPickerState> {
+        self.overlay.as_ref()?.session_picker_ref()
+    }
+
     /// Register a non-overlay agent switch, such as `/agent <name>` or
     /// Shift+Tab.
     pub(crate) fn request_agent_switch(&mut self, name: String, persist: bool) -> Option<UiEffect> {
@@ -2412,8 +2439,10 @@ impl Screen {
         {
             return;
         }
+        let session_id = session_id.into();
+        self.session_id = session_id.clone();
         self.cement(LiveContent::SessionHeader {
-            session_id: session_id.into(),
+            session_id,
             model: self.model.clone(),
             tip: tip.into(),
         });
@@ -3442,7 +3471,7 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 11);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 12);
         assert!(screen.palette_enter_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/provider ");
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 1);

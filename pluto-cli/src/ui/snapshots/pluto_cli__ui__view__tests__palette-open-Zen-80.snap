@@ -12,6 +12,7 @@ expression: "text.join(\"\\n\")"
   activity    choose activity detail
   compact     choose conversation compaction
   expand      expand tool output
+  resume      resume a past session
   quit        exit pluto
   clear       clear the transcript
 ↑↓ move  →/Enter open  ← back  Tab complete  Esc close

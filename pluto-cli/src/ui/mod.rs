@@ -10,6 +10,7 @@ pub mod model_picker;
 pub mod overlay;
 pub mod profile;
 pub mod provider_setup;
+pub mod session_picker;
 pub mod state;
 #[cfg(test)]
 pub mod test_utils;

@@ -115,6 +115,10 @@ pub enum Workload {
     /// it. Same inline live-region shape as `ModelPicker`, over the simpler
     /// agent state.
     AgentPicker,
+    /// The `/resume` overlay open over a transcript, with a filter typed into
+    /// it. Same inline live-region shape as the other pickers, over the
+    /// session list the runtime flattened for display.
+    SessionPicker,
     Approval,
     /// A `list_directory` result: the summary-carrying path, where every frame
     /// scans the output for the `--- summary ---` separator to find where the
@@ -458,6 +462,32 @@ impl RenderCase {
                 screen.set_agent_catalog(bench_agents());
                 screen.open_agent_picker();
                 screen.handle_overlay_key(crate::ui::contract::Key::Char('r'));
+            }
+            Workload::SessionPicker => {
+                // Like the other pickers, a realistic number of selectable
+                // rows plus a typed filter, so the workload measures the
+                // filtered-list redraw rather than the empty case.
+                screen.open_resume_picker(
+                    (0..48)
+                        .map(|index| {
+                            let choice = crate::ui::session_picker::SessionChoice::new(
+                                format!("s-{index:03}"),
+                                format!("fix the iterated build step {index}"),
+                                index,
+                            );
+                            // Every third row carries a workspace label, so the
+                            // measured rows are the mix production renders — a
+                            // uniformly unlabelled list would understate the
+                            // width each row has to truncate to.
+                            if index % 3 == 0 {
+                                choice.from_elsewhere("~/dev/worktrees/pluto-feat")
+                            } else {
+                                choice
+                            }
+                        })
+                        .collect(),
+                );
+                screen.handle_overlay_key(crate::ui::contract::Key::Char('i'));
             }
             Workload::ProviderSetup => {
                 screen.set_provider_catalog(vec![
@@ -1033,6 +1063,18 @@ mod tests {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::AgentPicker,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn session_picker_workload_exercises_inline_live_redraws() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::SessionPicker,
             UiLayout::Transcript,
             Size::new(120, 40),
             Arc::clone(&registry),

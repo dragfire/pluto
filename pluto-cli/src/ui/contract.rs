@@ -13,6 +13,7 @@ use pluto_engine::agent::AgentEvent;
 pub use pluto_tui::contract::{Key, Reducer};
 
 use crate::ui::model::UiLayout;
+use crate::ui::session_picker::SessionChoice;
 
 /// A UI-directed command from the bridge (the driver / mock engine).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,11 @@ pub enum UiCommand {
     Quit,
     /// See `control::UiCommand::ProviderSetupFinished`.
     ProviderSetupFinished(Result<String, String>),
+    /// The runtime reported the stored sessions that should populate the
+    /// `/resume` picker. Routed as a command rather than mutating the screen
+    /// from the effect executor, for the same reason `ProviderSetupFinished`
+    /// is: effects take `&Screen` and may not write to the model.
+    ResumePicker(Vec<SessionChoice>),
 }
 
 /// Whether the bridge already dispatched a `Prompt` to the agent runner and
@@ -101,6 +107,17 @@ pub enum UiEffect {
     /// from the cleared model through the purge path — the only mechanism that
     /// removes rows already written to terminal scrollback.
     ClearTranscript,
+    /// `/resume`: ask the runtime to read the stored sessions and report them
+    /// back as a `UiCommand::ResumePicker`, which then opens the picker. The
+    /// reducer cannot read the store itself, so opening is split into "ask"
+    /// and "populate" across the effect/manage-loop boundary.
+    OpenResumePicker,
+    /// The `/resume` picker chose a session. The executor requests the
+    /// application re-initialize on that session (the same path as
+    /// `--resume <id>`); the current session is wound down first.
+    ResumeSession {
+        id: String,
+    },
     PersistPreferences,
     /// Add a provider: check the credential, store it in `credentials.toml`,
     /// append a `[providers.*]` section, and sync the catalog.

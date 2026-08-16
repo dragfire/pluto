@@ -431,6 +431,12 @@ impl UiState {
                 }
                 Vec::new()
             }
+            UiCommand::ResumePicker(sessions) => {
+                // The list arrived asynchronously from the runtime; the screen
+                // opens the `/resume` overlay now that it has rows to show.
+                self.model.open_resume_picker(sessions);
+                Vec::new()
+            }
             UiCommand::Quit => vec![UiEffect::Quit],
         }
     }
@@ -566,6 +572,31 @@ mod tests {
             ApprovalReason::SandboxUnavailable
         );
         assert!(approval.calls()[0].args.contains("printf retained"));
+    }
+
+    /// The `/resume` list arrives as a bridge command, and the reducer must
+    /// open the picker from it — the model cannot read the store itself.
+    #[test]
+    fn resume_picker_command_opens_the_session_picker_overlay() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().start_session("current", "tip");
+
+        let sessions = vec![crate::ui::session_picker::SessionChoice::new(
+            "past",
+            "an older task",
+            3,
+        )];
+        let effects = state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::ResumePicker(
+            sessions,
+        ))));
+
+        assert!(effects.is_empty());
+        let picker = state
+            .screen()
+            .session_picker()
+            .expect("session picker open");
+        assert_eq!(picker.current_id(), Some("current"));
+        assert_eq!(picker.selection().as_deref(), Some("past"));
     }
 
     #[test]

@@ -90,7 +90,7 @@ enum LoopTimer {
     FollowupRecheck,
 }
 
-pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
+pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<String>> {
     let RunAppArgs {
         mut runtime_session,
         session_id,
@@ -233,6 +233,11 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     }
     drop(ui_tx);
 
+    // Set when a `/resume` selection winds this run down so `run_app` (and,
+    // through it, the bootstrap) restarts on the chosen session. Declared
+    // outside the loop body because the loop's last act reads it back.
+    let mut resume_next: Option<String> = None;
+
     let result = async {
         let mut resize_frames = tokio::time::interval_at(
             tokio::time::Instant::now() + RESIZE_PREVIEW_INTERVAL,
@@ -321,8 +326,16 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
                 else => break,
             };
 
-            if outcome == ExecutionOutcome::Quit {
-                break;
+            match &outcome {
+                ExecutionOutcome::Continue => {}
+                ExecutionOutcome::Quit => break,
+                // A resumed session needs the whole interactive run rebuilt
+                // on its id, so this loop no longer has anything to do
+                // except wind down and hand the id up to the bootstrap.
+                ExecutionOutcome::ResumeSession(id) => {
+                    resume_next = Some(id.clone());
+                    break;
+                }
             }
 
             if was_busy && !state.screen().is_busy() {
@@ -429,7 +442,21 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
         }
     }
 
+    // Raw mode is off here either way, so the bootstrap's next `run_app` (for
+    // a resume) starts from a clean terminal. Whether the frame is left behind
+    // in the scrollback depends on this being a real exit or a restart.
     let raw_mode_result = crossterm::terminal::disable_raw_mode();
+
+    if let Some(resume_id) = &resume_next {
+        // The user resumed a different session, so this run is being rebuilt
+        // on `resume_id`. There is no composer row to step past — the next
+        // iterate redraws the entire frame — and the parting hint would point
+        // back at the session we are leaving, so both are skipped.
+        result?;
+        raw_mode_result?;
+        return Ok(Some(resume_id.clone()));
+    }
+
     // Printed before the error is propagated: a run that ended badly is exactly
     // when getting back into the session matters most.
     let hint = resume_hint(
@@ -445,7 +472,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<()> {
     );
     result?;
     raw_mode_result?;
-    Ok(())
+    Ok(None)
 }
 
 /// What the process prints once the UI is down: enough newlines to step past
@@ -773,9 +800,10 @@ async fn handle_ui_message(
             // value is inert and any variant is equivalent.
             let dispatch = match &command {
                 UiCommand::Prompt { dispatch, .. } => *dispatch,
-                UiCommand::Cancel | UiCommand::Quit | UiCommand::ProviderSetupFinished(_) => {
-                    PromptDispatch::SubmitToRunner
-                }
+                UiCommand::Cancel
+                | UiCommand::Quit
+                | UiCommand::ProviderSetupFinished(_)
+                | UiCommand::ResumePicker(_) => PromptDispatch::SubmitToRunner,
             };
             (
                 state.reduce(UiEvent::App(PlutoEvent::Command(command))),

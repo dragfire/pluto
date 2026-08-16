@@ -8,6 +8,7 @@ use crate::ui::components::input::InputView;
 use crate::ui::components::model_picker::ModelPickerView;
 use crate::ui::components::palette::PaletteView;
 use crate::ui::components::provider_setup::ProviderSetupView;
+use crate::ui::components::session_picker::SessionPickerView;
 use crate::ui::components::status::StatusView;
 use crate::ui::components::transcript::TranscriptView;
 use crate::ui::components::{RegionView, ViewContext, ViewEnv};
@@ -73,6 +74,7 @@ fn layout_impl(
             OverlayState::ModelPicker(_) => ModelPickerView.render(&mut ctx),
             OverlayState::AgentPicker(_) => AgentPickerView.render(&mut ctx),
             OverlayState::ProviderSetup(_) => ProviderSetupView.render(&mut ctx),
+            OverlayState::SessionPicker(_) => SessionPickerView.render(&mut ctx),
         }
     } else {
         PaletteView.render(&mut ctx);

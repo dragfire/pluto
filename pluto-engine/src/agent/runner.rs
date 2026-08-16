@@ -543,6 +543,21 @@ impl AgentRunner {
             .map_err(AgentError::from)
     }
 
+    /// Stored sessions, most recently active first, for a frontend's resume
+    /// picker.
+    ///
+    /// The runner owns the history store, so this is the one boundary a
+    /// frontend can list sessions through — it keeps the effect executor (and
+    /// hence the UI) from naming a store directly, exactly as prompt
+    /// submission does. An empty result means there is nothing to resume,
+    /// which is a legitimate state: the UI shows the picker with no rows
+    /// rather than treating it as an error.
+    pub async fn list_sessions(
+        &self,
+    ) -> crate::history::Result<Vec<crate::history::SessionSummary>> {
+        self.history_store.list_sessions().await
+    }
+
     fn validate_configuration(&self) -> Result<()> {
         // No budget check here: every `PromptTurnBudget` limit is a `NonZero`,
         // so "this agent may not do anything" fails at deserialization rather

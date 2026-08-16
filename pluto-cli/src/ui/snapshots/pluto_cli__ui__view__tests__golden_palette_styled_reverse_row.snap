@@ -12,6 +12,7 @@ expression: "text.join(\"\\n\")"
 [38;2;220;215;186m  activity    [39m[38;2;131;130;121mchoose activity detail[39m
 [38;2;220;215;186m  compact     [39m[38;2;131;130;121mchoose conversation compaction[39m
 [38;2;220;215;186m  expand      [39m[38;2;131;130;121mexpand tool output[39m
+[38;2;220;215;186m  resume      [39m[38;2;131;130;121mresume a past session[39m
 [38;2;220;215;186m  quit        [39m[38;2;131;130;121mexit pluto[39m
 [38;2;220;215;186m  clear       [39m[38;2;131;130;121mclear the transcript[39m
 [38;2;131;130;121m↑↓ move  →/Enter open  ← back  Tab complete  Esc close[39m

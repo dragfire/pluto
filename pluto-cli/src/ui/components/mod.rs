@@ -20,6 +20,7 @@ pub mod input;
 pub mod model_picker;
 pub mod palette;
 pub mod provider_setup;
+pub mod session_picker;
 pub mod status;
 pub mod transcript;
 
