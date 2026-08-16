@@ -1289,7 +1289,7 @@ mod tests {
                 1,
                 LiveContent::ToolComplete {
                     name: "edit_file".to_string(),
-                    args: r#"{"absolute_path":"/w/src/main.rs","old_text":"gone"}"#.to_string(),
+                    args: r#"{"absolute_path":"/w/src/main.rs","edits":[{"old_text":"gone","new_text":"present"}]}"#.to_string(),
                     output,
                     status: ToolStatus::Ok,
                 },

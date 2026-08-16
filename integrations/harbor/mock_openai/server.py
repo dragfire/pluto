@@ -289,8 +289,8 @@ def response_chunks(turn: Turn) -> list[dict[str, Any]]:
                                 0,
                                 name="file",
                                 arguments=(
-                                    '{"absolute_path":"/app/result.txt","old_text":"mock-created\\n'
-                                    'append-me\\n","new_text":"mock-sidecar-ok\\n","expected_sha256":"'
+                                    '{"absolute_path":"/app/result.txt","edits":[{"old_text":"mock-created\\n'
+                                    'append-me\\n","new_text":"mock-sidecar-ok\\n"}],"expected_sha256":"'
                                 ),
                             )
                         ]

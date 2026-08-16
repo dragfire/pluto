@@ -1451,10 +1451,10 @@ mod tests {
         let view = tool_view(
             "edit_file",
             r#"{"absolute_path":"/w/a.rs"}"#,
-            "old_text was not found",
+            "edits[0]: old_text not found",
         );
         assert_eq!(view.headline, "edit_file(/w/a.rs)");
-        assert_eq!(body(&view, 40), vec!["  old_text was not found"]);
+        assert_eq!(body(&view, 40), vec!["  edits[0]: old_text not found"]);
         assert_eq!(view.budget(), MAX_TOOL_BODY_LINES);
     }
 

@@ -678,7 +678,8 @@ mod tests {
         execute(
             &EditFileTool,
             serde_json::json!({
-                "absolute_path": path, "old_text": "beta", "new_text": "BETA",
+                "absolute_path": path,
+                "edits": [{ "old_text": "beta", "new_text": "BETA" }],
                 "expected_sha256": digest
             }),
             &ctx,

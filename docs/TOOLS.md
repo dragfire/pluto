@@ -57,10 +57,16 @@ preserve existing permissions, and enforce `[runtime].max_file_bytes`.
 
 ## `edit_file`
 
-Atomically replaces exactly one occurrence of non-empty `old_text` with
-`new_text`. It accepts `absolute_path` and optional `expected_sha256`.
-Zero matches, multiple matches, identical old/new text, digest conflicts,
-non-UTF-8 input, special files, and oversized results fail without mutation.
+Atomically applies one or more disjoint replacements supplied through the
+required `edits` array. Each entry contains `old_text` and `new_text`; a single
+replacement uses a one-element array. Every non-empty `old_text` must occur
+exactly once in the original file, and all edits are resolved before any are
+applied. It also accepts `absolute_path` and optional `expected_sha256`.
+
+Zero or multiple matches, overlapping hunks, an empty edits array, identical
+old/new text, digest conflicts, non-UTF-8 input, special files, and oversized
+results fail without mutation. Per-edit validation failures are reported
+together so every invalid entry can be corrected in one retry.
 
 ## `bash`
 

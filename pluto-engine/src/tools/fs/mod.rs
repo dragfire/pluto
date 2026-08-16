@@ -308,8 +308,7 @@ pub(crate) mod tests {
                 &edit::EditFileTool,
                 serde_json::json!({
                     "absolute_path": target,
-                    "old_text": "AAA",
-                    "new_text": "XXX",
+                    "edits": [{ "old_text": "AAA", "new_text": "XXX" }],
                 }),
                 &ctx,
             );
@@ -317,8 +316,7 @@ pub(crate) mod tests {
                 &edit::EditFileTool,
                 serde_json::json!({
                     "absolute_path": target,
-                    "old_text": "BBB",
-                    "new_text": "YYY",
+                    "edits": [{ "old_text": "BBB", "new_text": "YYY" }],
                 }),
                 &ctx,
             );
@@ -357,7 +355,8 @@ pub(crate) mod tests {
         let edited = execute(
             &EditFileTool,
             serde_json::json!({
-                "absolute_path": path, "old_text": "beta", "new_text": "gamma"
+                "absolute_path": path,
+                "edits": [{ "old_text": "beta", "new_text": "gamma" }]
             }),
             &ctx,
         )
