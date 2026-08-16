@@ -32,5 +32,6 @@ regex = "1.13.1"
 ignore = "0.4.33"
 
 [dev-dependencies]
+proptest = "1"
 tempfile = "3.27.0"
 wiremock = "0.6.5"

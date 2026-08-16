@@ -9,11 +9,12 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::registry::Named;
+use crate::tools::context::ReadLedgerHandle;
 use crate::tools::fs::{
     atomic_persist, check_expected_digest, mutation_lock, mutation_report, revalidate_target,
-    validate_digest,
+    sha256_bytes, validate_digest,
 };
-use crate::tools::{ExecutionContext, Tool, ToolOutput};
+use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -74,12 +75,22 @@ impl Tool for WriteFileTool {
         let target = ctx.resolve_write_target(&args.absolute_path)?;
         let workspace = ctx.workspace_root.clone();
         let max_file_bytes = ctx.policy().max_file_bytes();
-        let output = tokio::task::spawn_blocking(move || {
-            write_file(target, workspace, args, max_file_bytes)
+        let ledger = ctx.read_ledger_handle();
+        let artifact_path = target.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            write_file(target, workspace, args, max_file_bytes, ledger)
         })
         .await
         .context("write_file worker failed")??;
-        Ok(output.into())
+        // Carries the artifact for the same reason `read_file` does: this call
+        // touched the read ledger, so a trim that elides it must be able to
+        // forget the entry.
+        Ok(ToolOutput {
+            content: report,
+            metadata: Some(ToolResultMetadata {
+                artifact_path: artifact_path.display().to_string(),
+            }),
+        })
     }
 }
 
@@ -88,6 +99,7 @@ fn write_file(
     workspace: PathBuf,
     args: WriteFileArgs,
     limit: usize,
+    ledger: ReadLedgerHandle,
 ) -> Result<String> {
     let lock = mutation_lock(&target);
     let _guard = lock
@@ -145,14 +157,27 @@ fn write_file(
         WriteMode::Create => "create",
         WriteMode::Append => "append",
     };
-    Ok(mutation_report(
+    let report = mutation_report(
         operation,
         &target,
         &workspace,
         &previous,
         &updated,
         serde_json::json!({ "affected_bytes": args.content.len() }),
-    ))
+    );
+    // Refreshed before the guard is dropped. Doing it after the worker returns
+    // leaves a window where the file holds the new bytes but the ledger still
+    // holds the old digest, and a concurrent `edit_file` reading in that gap is
+    // rejected as stale against a change this very call made.
+    //
+    // Hashed from `updated`, never `args.content`, which is only the tail of an
+    // append.
+    ledger.note_read(
+        &target,
+        sha256_bytes(updated.as_bytes()),
+        updated.lines().count(),
+    );
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -262,5 +287,45 @@ mod tests {
             .await
             .is_err()
         );
+    }
+    /// A write establishes the freshness `edit_file` requires — including an
+    /// append, whose post-image is the whole file and not the appended tail.
+    /// Recording `args.content`'s digest instead leaves the ledger describing
+    /// bytes that are only the end of the file, and the next edit is refused.
+    #[tokio::test]
+    async fn an_appended_file_can_be_edited_without_rereading() {
+        let (root, ctx) = context(4096, 4096);
+        let path = root.path().join("f.txt");
+        execute(
+            &WriteFileTool,
+            serde_json::json!({
+                "absolute_path": path, "content": "alpha\n", "mode": "create"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        execute(
+            &WriteFileTool,
+            serde_json::json!({
+                "absolute_path": path, "content": "beta\n", "mode": "append"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        execute(
+            &crate::tools::fs::EditFileTool,
+            serde_json::json!({
+                "absolute_path": path,
+                "edits": [{ "old_text": "beta", "new_text": "BETA" }]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("edit after append was refused: {error}"));
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\nBETA\n");
     }
 }
