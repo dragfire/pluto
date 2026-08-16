@@ -44,9 +44,57 @@ pub const MAX_TOOL_BODY_LINES: usize = 3;
 /// command is always one `ctrl+o` away and always visible while it runs.
 pub(crate) const MAX_TARGET_COLUMNS: u16 = 120;
 
-/// Tools whose result is the `mutation_report` JSON from `pluto-engine`'s fs
-/// tools. Anything else is treated as opaque output.
-const DIFF_TOOLS: [&str; 2] = ["write_file", "edit_file"];
+/// The tools this CLI knows how to describe, as one closed set.
+///
+/// The wire name is classified here exactly once and matched as an enum
+/// thereafter. It used to be compared as a string in nine places — two `const`
+/// arrays, two `match name` blocks, and `name == "bash"` at three call sites —
+/// which is nine chances to teach one of them about a tool and forget the rest.
+/// Adding a variant now fails to compile at every site that must handle it.
+///
+/// `EnumString` derives the parse from the variant names, so `ReadFile` is
+/// `read_file`: the wire spelling cannot drift from the variant it names.
+/// This is a *second* source of truth for the wire names, and deliberately so:
+/// the engine has no tool-name type to reuse — each tool returns its own
+/// `&'static str` from `Named::name()`, and the registry only lists them at
+/// runtime. What lives here is presentation vocabulary (which verb describes a
+/// call, which argument identifies it) that the engine has no business owning.
+///
+/// The one thing that must not drift is the set of names itself, and a rename
+/// in the engine would be silent — every read row would quietly degrade to
+/// `Used read_file_v2(...)`. `every_known_tool_exists_in_the_engine_registry`
+/// pins the two together instead.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr, strum::EnumIter,
+)]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum KnownTool {
+    ReadFile,
+    SearchFiles,
+    ListDirectory,
+    EditFile,
+    WriteFile,
+    Bash,
+}
+
+impl KnownTool {
+    /// Classify a wire name, or `None` for a tool this CLI has no vocabulary
+    /// for — an MCP tool, a provider builtin, anything added since.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        name.parse().ok()
+    }
+
+    /// Whether this tool's result is the `mutation_report` JSON from
+    /// `pluto-engine`'s fs tools. Anything else is treated as opaque output.
+    fn is_mutation(self) -> bool {
+        matches!(self, Self::WriteFile | Self::EditFile)
+    }
+
+    /// Whether this tool's result is a `Listing` payload.
+    fn is_listing(self) -> bool {
+        matches!(self, Self::ListDirectory | Self::SearchFiles)
+    }
+}
 
 /// Presentation class used by the compact activity rail.
 ///
@@ -76,39 +124,45 @@ pub(crate) enum CallClass {
 }
 
 /// Classify every tool before the rail decides whether it can fold it.
+///
+/// Matched exhaustively on [`KnownTool`], so a new variant is a compile error
+/// here rather than a silent fall into `Opaque`. Only a genuinely unknown tool
+/// reaches the catch-all.
 pub(crate) fn call_class(name: &str) -> CallClass {
-    match name {
-        "read_file" => CallClass::Explore {
+    let Some(tool) = KnownTool::parse(name) else {
+        return CallClass::Opaque {
+            present: "Using",
+            past: "Used",
+        };
+    };
+    match tool {
+        KnownTool::ReadFile => CallClass::Explore {
             present: "Reading",
             past: "Read",
             noun: "files",
         },
-        "search_files" => CallClass::Explore {
+        KnownTool::SearchFiles => CallClass::Explore {
             present: "Searching",
             past: "Searched",
             noun: "patterns",
         },
-        "list_directory" => CallClass::Explore {
+        KnownTool::ListDirectory => CallClass::Explore {
             present: "Listing",
             past: "Listed",
             noun: "directories",
         },
-        "edit_file" => CallClass::Mutate {
+        KnownTool::EditFile => CallClass::Mutate {
             present: "Editing",
             past: "Edited",
         },
-        "write_file" => CallClass::Mutate {
+        KnownTool::WriteFile => CallClass::Mutate {
             present: "Writing",
             past: "Wrote",
         },
-        "bash" => CallClass::Shell {
+        KnownTool::Bash => CallClass::Shell {
             present: "Running",
             past: "Ran",
             completed: "Bash",
-        },
-        _ => CallClass::Opaque {
-            present: "Using",
-            past: "Used",
         },
     }
 }
@@ -142,7 +196,7 @@ impl CallClass {
 /// columns every other tool aligns on, with the counts inked like the diff rows
 /// they count.
 pub(crate) fn is_mutation(name: &str) -> bool {
-    DIFF_TOOLS.contains(&name)
+    KnownTool::parse(name).is_some_and(KnownTool::is_mutation)
 }
 
 /// Calls to the same tool in one batch collapse into a group at this count.
@@ -281,10 +335,6 @@ impl MutationReport {
     }
 }
 
-/// Tools that return a listing-shaped JSON object: the rows themselves in an
-/// array, plus the counts describing what the walk covered.
-const LISTING_TOOLS: [&str; 2] = ["list_directory", "search_files"];
-
 /// The subset of a `list_directory` / `search_files` result this view needs.
 ///
 /// One struct for both because the two shapes differ only in what their row
@@ -337,7 +387,7 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 /// output is not one — a failed call returns its error string, and parsing is
 /// the discriminator, exactly as it is for [`mutation_report`].
 fn listing_result(name: &str, output: &str) -> Option<ListingResult> {
-    if !LISTING_TOOLS.contains(&name) {
+    if !KnownTool::parse(name).is_some_and(KnownTool::is_listing) {
         return None;
     }
     serde_json::from_str(output).ok()
@@ -963,7 +1013,7 @@ pub(crate) fn compact_call_target_with_output(name: &str, args: &str, output: &s
 /// The raw shell command a call was made with, before any summarizing.
 /// The expansion shows argv in full; only the rail elides it.
 pub(crate) fn shell_command(name: &str, args: &str) -> Option<String> {
-    if name != "bash" {
+    if KnownTool::parse(name) != Some(KnownTool::Bash) {
         return None;
     }
     #[derive(Deserialize)]
@@ -979,7 +1029,7 @@ pub(crate) fn shell_command(name: &str, args: &str) -> Option<String> {
 /// The compact rail's target. Shell commands are summarized, while ordinary
 /// targets keep the same parser as the full transcript.
 pub(crate) fn compact_call_target(name: &str, args: &str) -> CallTarget {
-    if name == "bash" {
+    if KnownTool::parse(name) == Some(KnownTool::Bash) {
         #[derive(Deserialize)]
         struct BashArgs {
             command: Option<String>,
@@ -1018,6 +1068,13 @@ pub(crate) struct CallTarget {
 }
 
 impl CallTarget {
+    /// Whether this call names nothing — a known tool whose identifying key was
+    /// absent from its arguments. Callers use it to drop the gap that would
+    /// otherwise separate a verb from a target that is not there.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.directory.is_empty() && self.name.is_empty() && self.scope.is_empty()
+    }
+
     /// The whole target as one string, for the places that render it in a
     /// single ink: `name(target)` labels and the live spinner rows.
     pub(crate) fn text(&self) -> String {
@@ -1157,52 +1214,101 @@ fn elide_front(text: &str, columns: u16) -> (String, bool) {
     (cut, true)
 }
 
+/// How one known tool names the thing it acts on.
+///
+/// Deliberately per-tool rather than one struct with serde aliases. The alias
+/// form treated `absolute_path`, `pattern` and `command` as interchangeable
+/// names for a single field, which is wrong twice over: `search_files` has its
+/// own `path` argument naming the directory to search *under* while its
+/// `pattern` is what identifies the call, so a shared `path` alias would have
+/// named the wrong one; and a key no tool declares silently produced "no
+/// target" rather than a miss anyone could see.
+struct Identity {
+    /// Argument keys that may hold the identifying value, in priority order.
+    keys: &'static [&'static str],
+    /// Whether the value is a filesystem path, and so splits at the last `/`.
+    /// A search pattern or a shell command may contain a slash without anything
+    /// before it being a directory.
+    is_path: bool,
+    /// What the call names when the key is absent, for the one tool whose
+    /// target is genuinely optional.
+    default: Option<&'static str>,
+}
+
+/// The identity of a tool this CLI knows, or `None` for an opaque one.
+fn call_identity(name: &str) -> Option<Identity> {
+    const PATH_KEYS: &[&str] = &["absolute_path", "path"];
+    let identity = match KnownTool::parse(name)? {
+        KnownTool::ReadFile | KnownTool::WriteFile | KnownTool::EditFile => Identity {
+            keys: PATH_KEYS,
+            is_path: true,
+            default: None,
+        },
+        // The one tool whose path is optional: omitting it means the workspace
+        // root, which is what `.` names.
+        KnownTool::ListDirectory => Identity {
+            keys: PATH_KEYS,
+            is_path: true,
+            default: Some("."),
+        },
+        KnownTool::SearchFiles => Identity {
+            keys: &["pattern"],
+            is_path: false,
+            default: None,
+        },
+        KnownTool::Bash => Identity {
+            keys: &["command"],
+            is_path: false,
+            default: None,
+        },
+    };
+    Some(identity)
+}
+
 /// The one field of `args` that identifies a call — the path it touches, the
 /// pattern it looks for, the command it runs. Shared by the individual call
 /// label and by a group's target list, so both name a call the same way.
+///
+/// A known tool whose identifying key is missing renders with *no* target: the
+/// verb alone. It used to fall back to the raw `args` payload, which put
+/// `{"path": "src/ui/view.rs"}` in a headline the moment a caller keyed the
+/// path differently — JSON in a transcript, and unbounded JSON at that. An
+/// opaque tool still shows its args, because for a tool with no known shape the
+/// arguments *are* the only description of the call.
 pub(crate) fn call_target(name: &str, args: &str) -> CallTarget {
-    #[derive(Deserialize)]
-    struct Identifying {
-        #[serde(alias = "pattern", alias = "command")]
-        absolute_path: Option<String>,
-        glob: Option<String>,
-    }
-    const STRUCTURED: [&str; 6] = [
-        "read_file",
-        "write_file",
-        "edit_file",
-        "search_files",
-        "list_directory",
-        "bash",
-    ];
-    // Tools whose identifying field is a filesystem path, and so the only ones
-    // whose target splits at the last `/`. A search pattern or a shell command
-    // may well contain a slash without anything before it being a directory.
-    const PATH_TOOLS: [&str; 4] = ["read_file", "write_file", "edit_file", "list_directory"];
-
     let whole = |text: &str| CallTarget {
         directory: String::new(),
         name: text.to_owned(),
         scope: String::new(),
     };
-    if !STRUCTURED.contains(&name) {
+    let Some(identity) = call_identity(name) else {
         return whole(args);
+    };
+    let empty = CallTarget {
+        directory: String::new(),
+        name: String::new(),
+        scope: String::new(),
+    };
+    // Args that are not JSON at all — an older transcript, a hand-built call —
+    // are already a bare value, so they are the target. Only a well-formed
+    // payload whose identifying key is missing renders as nothing: that is the
+    // case where showing the args would be showing JSON.
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args) else {
+        return whole(args);
+    };
+    if let Some(text) = parsed.as_str() {
+        return whole(text);
     }
-    // Unparsable args degrade to the raw payload rather than vanishing.
-    let Ok(parsed) = serde_json::from_str::<Identifying>(args) else {
-        return whole(args);
+    let value = identity
+        .keys
+        .iter()
+        .find_map(|key| parsed.get(key).and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .or_else(|| identity.default.map(str::to_owned));
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return empty;
     };
-    // `list_directory` is the one tool whose path is optional, and omitting it
-    // means the workspace root — which is what `.` names. Every other tool
-    // requires the field, so its absence there is malformed args, and the raw
-    // payload says more than a bare `.` would.
-    let Some(value) = parsed
-        .absolute_path
-        .or_else(|| (name == "list_directory").then(|| ".".to_owned()))
-    else {
-        return whole(args);
-    };
-    let (directory, value) = if PATH_TOOLS.contains(&name) {
+    let (directory, value) = if identity.is_path {
         split_path(value)
     } else {
         (String::new(), value)
@@ -1211,7 +1317,8 @@ pub(crate) fn call_target(name: &str, args: &str) -> CallTarget {
         directory,
         name: value,
         scope: parsed
-            .glob
+            .get("glob")
+            .and_then(serde_json::Value::as_str)
             .map_or_else(String::new, |glob| format!(" in {glob}")),
     }
 }
@@ -1249,7 +1356,7 @@ fn path_tail(path: String) -> String {
 }
 
 fn mutation_report(name: &str, output: &str) -> Option<MutationReport> {
-    if !DIFF_TOOLS.contains(&name) {
+    if !KnownTool::parse(name).is_some_and(KnownTool::is_mutation) {
         return None;
     }
     // A failed call returns its error string, not the report — parsing is the
@@ -1271,6 +1378,30 @@ mod tests {
     use super::*;
     use pluto_tui::render::Span;
     use pluto_tui::text::row_text;
+
+    /// [`KnownTool`] restates wire names the engine owns — it exposes no
+    /// tool-name type to reuse — so a rename there is silent here: rows degrade
+    /// to the opaque `Used name(args)` form, which still renders plausibly.
+    ///
+    /// `strum::EnumIter` keeps this covering new variants automatically.
+    #[test]
+    fn every_known_tool_exists_in_the_engine_registry() {
+        use strum::IntoEnumIterator;
+
+        let registry = pluto_engine::tools::build_registry();
+        let registered = registry.exposed_tool_names(|_| true);
+        for tool in KnownTool::iter() {
+            let name: &'static str = tool.into();
+            assert!(
+                registered.iter().any(|known| known == name),
+                "{tool:?} claims the wire name {name:?}, which the engine does not register: \
+                 {registered:?}"
+            );
+            // And the name round-trips back to the same variant, so the
+            // `serialize_all` spelling matches what `parse` accepts.
+            assert_eq!(KnownTool::parse(name), Some(tool));
+        }
+    }
 
     /// The body's rendered rows as plain text, gutter included.
     fn body(view: &ToolView, width: u16) -> Vec<String> {
@@ -1518,11 +1649,27 @@ mod tests {
             call_label("list_directory", r#"{"max_depth":2}"#),
             "list_directory(.)"
         );
-        // Unparsable fs args degrade to the raw payload rather than vanishing.
+        // Unparsable fs args are not JSON, so they are already a bare value and
+        // degrade to it rather than vanishing.
         assert_eq!(call_label("edit_file", "{partial"), "edit_file({partial)");
-        // A missing path is only a root for `list_directory`; elsewhere it is
-        // malformed, and the payload says more than a bare `.` would.
-        assert_eq!(call_label("read_file", "{}"), "read_file({})");
+        // A well-formed payload with no identifying key shows no target at all.
+        // Falling back to the payload here is what put a literal
+        // `{"path": "src/ui/view.rs"}` in a transcript headline the moment a
+        // caller keyed the path differently: valid JSON, so the parse
+        // succeeded, and the raw object went straight to the screen.
+        assert_eq!(call_label("read_file", "{}"), "read_file()");
+        assert_eq!(
+            call_label("read_file", r#"{"path":"src/ui/view.rs"}"#),
+            "read_file(src/ui/view.rs)",
+            "a path under a different key is still a path"
+        );
+        // `search_files` is why the keys are per-tool rather than shared serde
+        // aliases: its own `path` argument is the directory to search under,
+        // and the pattern is what identifies the call.
+        assert_eq!(
+            call_label("search_files", r#"{"pattern":"fn main","path":"src"}"#),
+            "search_files(fn main)"
+        );
     }
 
     /// The renderer inks a target's halves differently, so the split has to

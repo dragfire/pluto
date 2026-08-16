@@ -4348,6 +4348,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "strum",
  "syntect",
  "tempfile",
  "tokio",

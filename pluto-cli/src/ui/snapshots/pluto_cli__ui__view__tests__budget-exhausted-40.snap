@@ -10,7 +10,7 @@ Tip: tip
 
 › refactor the budget
 
-✓ Read  {"path":"runner.rs"}
+✓ Read  runner.rs
   fn run_loop() {}
 
 I started the rewrite and

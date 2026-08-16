@@ -619,6 +619,49 @@ mod tests {
         }
     }
 
+    /// Every row of a wrapped prompt is marked, not just the first.
+    ///
+    /// The marker used to live inside the wrapped text, so continuation rows
+    /// came out flush left in body ink — identical to the reply printed right
+    /// below them.
+    #[test]
+    fn a_wrapped_prompt_keeps_every_row_under_its_marker() {
+        let theme = Theme::dark();
+        let prompt = "pull the latest commits and review the two pending PRs for the renderer";
+        let rows = render_item(
+            &LiveContent::Echo(prompt.to_string()),
+            30,
+            0,
+            &theme,
+            UiLayout::Transcript,
+        );
+        assert!(rows.len() > 1, "prompt must wrap for this to mean anything");
+        let text: Vec<String> = rows.iter().map(|row| row_text(row)).collect();
+        assert!(text[0].starts_with("› "), "{text:?}");
+        for (at, line) in text.iter().enumerate().skip(1) {
+            assert!(
+                line.starts_with("  ") && !line.starts_with("   "),
+                "row {at} is not aligned under the marker: {text:?}"
+            );
+        }
+        // Wrapping still respects the frame once the indent is paid for.
+        assert!(
+            text.iter()
+                .all(|line| pluto_tui::geometry::str_width(line) <= 30),
+            "{text:?}"
+        );
+        // And the words survive the re-wrap intact.
+        let joined: String = text
+            .iter()
+            .map(|line| line.trim_start_matches(['›', ' ']))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            joined.split_whitespace().collect::<Vec<_>>(),
+            prompt.split_whitespace().collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn zen_shows_only_a_live_completed_reasoning_headline() {
         let theme = Theme::dark();
@@ -921,7 +964,7 @@ mod tests {
             inks(&rows[0]),
             vec![
                 ("✓ ".to_string(), Some(theme.tool_result), false),
-                ("Read  ".to_string(), Some(theme.tool_call), true),
+                ("Read  ".to_string(), Some(theme.status), true),
                 ("pluto-cli/src/ui/".to_string(), Some(theme.muted), false),
                 ("view.rs".to_string(), Some(theme.assistant), true),
             ]
@@ -943,7 +986,7 @@ mod tests {
             None,
         );
         assert_eq!(inks(&rows[0])[0].1, Some(theme.error));
-        assert_eq!(inks(&rows[0])[1].1, Some(theme.tool_call));
+        assert_eq!(inks(&rows[0])[1].1, Some(theme.status));
 
         // A search has no directory: the pattern is lit whole and only its
         // glob scope is muted.
@@ -958,7 +1001,7 @@ mod tests {
             inks(&rows[0]),
             vec![
                 ("✓ ".to_string(), Some(theme.tool_result), false),
-                ("Searched  ".to_string(), Some(theme.tool_call), true),
+                ("Searched  ".to_string(), Some(theme.status), true),
                 ("component".to_string(), Some(theme.assistant), true),
                 (" in **/*.rs".to_string(), Some(theme.muted), false),
             ]
@@ -1035,7 +1078,7 @@ mod tests {
         assert_eq!(row_text(&rows[0]), "✓ Bash  cargo test --workspace");
         let inked = inks(&rows[0]);
         assert!(
-            inked.contains(&("Bash  ".to_string(), Some(theme.tool_call), true)),
+            inked.contains(&("Bash  ".to_string(), Some(theme.status), true)),
             "{inked:?}"
         );
         assert!(
@@ -1068,7 +1111,7 @@ mod tests {
         assert_eq!(row_text(&rows[0]), "✓ Edited  src/main.rs +3 -1");
         let inked = inks(&rows[0]);
         assert!(
-            inked.contains(&("Edited  ".to_string(), Some(theme.tool_call), true)),
+            inked.contains(&("Edited  ".to_string(), Some(theme.status), true)),
             "{inked:?}"
         );
         assert!(
@@ -1204,10 +1247,18 @@ mod tests {
                     .collect(),
             });
             for (index, name) in names.iter().enumerate() {
+                // Each tool keyed the way it actually declares its arguments:
+                // `bash` takes a command, not a path. The shared serde aliases
+                // this used to rely on let one key stand in for all of them.
+                let args = if *name == "bash" {
+                    format!(r#"{{"command":"cat src/f{index}.rs"}}"#)
+                } else {
+                    format!(r#"{{"absolute_path":"src/f{index}.rs"}}"#)
+                };
                 screen.on_event(AgentEvent::ToolStarted {
                     id: format!("c{index}"),
                     name: (*name).to_string(),
-                    args: format!(r#"{{"absolute_path":"src/f{index}.rs"}}"#),
+                    args,
                 });
             }
             for (index, name) in names.iter().enumerate() {
@@ -1239,7 +1290,7 @@ mod tests {
                 "│   body",
                 "│ ✓ Listed  src/f1.rs",
                 "│   body",
-                "╰ ✓ Bash  src/f2.rs",
+                "╰ ✓ Bash  cat src/f2.rs",
                 "    body",
                 "",
             ]

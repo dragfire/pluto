@@ -1032,6 +1032,67 @@ mod tests {
         );
     }
 
+    /// Every `tool_started` in every fixture must carry arguments the real tool
+    /// would accept.
+    ///
+    /// Nothing else checks this: playback never runs a tool, so args are inert
+    /// strings handed straight to the renderer, and a fixture can disagree with
+    /// production indefinitely — including into an accepted golden.
+    ///
+    /// Validated against `Tool::schema()` itself, never a copy, so renaming an
+    /// argument fails here instead of quietly aging the corpus.
+    #[test]
+    fn fixture_tool_calls_match_the_real_tool_schemas() {
+        let registry = pluto_engine::tools::build_registry();
+        let schemas: std::collections::HashMap<String, serde_json::Value> = registry
+            .schemas()
+            .into_iter()
+            .filter_map(|schema| {
+                let function = schema.get("function")?;
+                let name = function.get("name")?.as_str()?.to_owned();
+                Some((name, function.get("parameters")?.clone()))
+            })
+            .collect();
+        assert!(
+            schemas.contains_key("read_file"),
+            "no tool schemas resolved: {:?}",
+            schemas.keys().collect::<Vec<_>>()
+        );
+
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(FIXTURES_DIR).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let fixture = load_fixture(&path).unwrap();
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            for line in &fixture {
+                let FixtureAction::ToolStarted { name, args, .. } = &line.action else {
+                    continue;
+                };
+                // A tool the engine does not define is an opaque call; the
+                // fixture is free to shape its args however it likes.
+                let Some(schema) = schemas.get(name.as_str()) else {
+                    continue;
+                };
+                let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args) else {
+                    // Bare non-JSON args are a legacy shape the renderer still
+                    // handles; they are not claiming to match a schema.
+                    continue;
+                };
+                let validator = jsonschema::validator_for(schema)
+                    .unwrap_or_else(|error| panic!("{name} has an invalid schema: {error}"));
+                assert!(
+                    validator.is_valid(&parsed),
+                    "{file}: {name} args {args} would be rejected by the real tool"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "no fixture tool calls were validated");
+    }
+
     /// `markdown-rendering.jsonl` is the only fixture that walks the heading
     /// ladder, and headings are the one block whose rank lives entirely in
     /// style and indent — nothing in the text says which level a row was. A
