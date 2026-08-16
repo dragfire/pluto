@@ -616,13 +616,13 @@ impl StatusLineConfig {
 /// Default context window (tokens) used when no configured limit is supplied.
 pub const DEFAULT_CONTEXT_LIMIT: u32 = 200_000;
 
-/// Body-line budgets for a `ToolComplete` item, and the truncation predicate
-/// derived from them. Longer bodies are truncated at render time (see
-/// `components::transcript::render_tool`); the full output is reachable via
-/// `/expand` / `ctrl+o`, which cements a new `ToolExpanded` item. Defined in
-/// `toolview`, which owns how a result is laid out, and re-exported here for
-/// the existing import sites.
-pub use crate::ui::toolview::{MAX_DIFF_BODY_LINES, MAX_TOOL_BODY_LINES};
+/// Body-line budget for an opaque `ToolComplete` item. Longer bodies are
+/// truncated at render time (see `components::transcript::render_tool`); the
+/// full output is reachable via `/expand` / `ctrl+o`, which cements a new
+/// `ToolExpanded` item. A mutation has no budget — its diff always renders
+/// whole. Defined in `toolview`, which owns how a result is laid out, and
+/// re-exported here for the existing import sites.
+pub use crate::ui::toolview::MAX_TOOL_BODY_LINES;
 
 /// Where a cemented block sits in its turn's rail — the `╭─ │ ╰` gutter that
 /// ties one `AgentEvent::ToolBatch` roster together.

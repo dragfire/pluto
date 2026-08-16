@@ -1017,10 +1017,10 @@ mod tests {
         assert_eq!(arg_col(&row_text(&search_rows[0])), 10);
     }
 
-    /// Bash uses the same verb styling as the built-in verbs while its command
-    /// remains the target worth reading.
+    /// Bash and a mutation use the same verb styling as the built-in verbs
+    /// while the command, or the file, remains the target worth reading.
     #[test]
-    fn bash_uses_verb_styling_and_a_mutation_does_not() {
+    fn bash_and_mutations_use_verb_styling() {
         let theme = Theme::dark();
 
         // Bash's command remains the target, but its label is capitalized and
@@ -1047,8 +1047,8 @@ mod tests {
             "{inked:?}"
         );
 
-        // A mutation is the one exemption: its headline carries the path and
-        // the diff stat as a unit, which columns would break apart.
+        // A mutation reads the same way, with its line counts inked like the
+        // diff rows they count.
         let report = serde_json::json!({
             "operation": "edit",
             "path": "src/main.rs",
@@ -1065,7 +1065,26 @@ mod tests {
             ToolStatus::Ok,
         );
         let rows = render_tool(&item, &report, 60, &theme, UiLayout::Transcript, None);
-        assert_eq!(row_text(&rows[0]), "✓ edit_file(src/main.rs) +3 -1");
+        assert_eq!(row_text(&rows[0]), "✓ Edited  src/main.rs +3 -1");
+        let inked = inks(&rows[0]);
+        assert!(
+            inked.contains(&("Edited  ".to_string(), Some(theme.tool_call), true)),
+            "{inked:?}"
+        );
+        assert!(
+            inked.contains(&("main.rs".to_string(), Some(theme.assistant), true)),
+            "{inked:?}"
+        );
+        // The counts carry the diff body's own inks, so green and red mean the
+        // same thing in the headline as they do in the rows below it.
+        assert!(
+            inked.contains(&(" +3".to_string(), Some(theme.tool_result), false)),
+            "{inked:?}"
+        );
+        assert!(
+            inked.contains(&(" -1".to_string(), Some(theme.error), false)),
+            "{inked:?}"
+        );
     }
 
     /// The caret follows the text on the composer's LAST row. Deriving it from
@@ -1263,12 +1282,12 @@ mod tests {
     }
 
     /// An `edit_file` result reaches the frame as a diff, not as the JSON
-    /// report the engine actually returned: a path-and-line-stat summary, one
-    /// colored row per diff line, and truncation at the *diff* budget rather
-    /// than the ordinary three-line one.
+    /// report the engine actually returned: a path-and-line-stat summary and
+    /// one colored row per diff line, however many there are. A mutation has no
+    /// body budget — the diff *is* the result — so it never collapses.
     #[test]
     fn file_mutations_render_as_a_colored_diff() {
-        use crate::ui::model::{MAX_DIFF_BODY_LINES, MAX_TOOL_BODY_LINES};
+        use crate::ui::model::MAX_TOOL_BODY_LINES;
         use pluto_tui::render::Span;
 
         let hunk = |lines: usize| {
@@ -1303,10 +1322,7 @@ mod tests {
         // (which carry the replacement text) never appear.
         let frame = layout(&screen_with(hunk(2)), 60, 40, &Theme::dark());
         let rows: Vec<String> = lines_in(&frame, Region::Cement);
-        assert!(
-            rows[0].contains("✓ edit_file(src/main.rs) +2 -1"),
-            "{rows:?}"
-        );
+        assert!(rows[0].contains("✓ Edited  src/main.rs +2 -1"), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("-gone")), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("+added1")), "{rows:?}");
         assert!(!rows.iter().any(|row| row.contains("sha256")), "{rows:?}");
@@ -1329,28 +1345,32 @@ mod tests {
         assert_eq!(colored("+added0"), theme.tool_result);
         assert_eq!(colored("@@ "), theme.tool_call);
 
-        // A diff longer than MAX_TOOL_BODY_LINES but within the diff budget is
-        // still shown whole; only past MAX_DIFF_BODY_LINES does it truncate.
+        // A diff past the opaque three-line budget is still shown whole — that
+        // budget governs tool *output*, not a mutation's diff.
         let mid = MAX_TOOL_BODY_LINES + 1;
-        assert!(mid + 2 <= MAX_DIFF_BODY_LINES, "budgets must leave a gap");
         let frame = layout(&screen_with(hunk(mid)), 60, 40, &Theme::dark());
         let rows = lines_in(&frame, Region::Cement);
         assert!(!rows.iter().any(|row| row.contains("ctrl+o")), "{rows:?}");
 
-        let long = MAX_DIFF_BODY_LINES + 3;
-        let frame = layout(&screen_with(hunk(long)), 60, 40, &Theme::dark());
+        // And so is a long one: no expand hint, no expand ordinal, and every
+        // insertion on screen. Not seeing the tail of an edit was the defect.
+        let long = 40;
+        let frame = layout(&screen_with(hunk(long)), 60, 60, &Theme::dark());
         let rows = lines_in(&frame, Region::Cement);
-        // A mutation keeps its raw `name(path) +a -r` headline; the expand
-        // ordinal sits at the right margin instead of inside it.
-        assert!(rows[0].starts_with("✓ edit_file"), "{rows:?}");
-        assert!(rows[0].ends_with(" 1"), "{rows:?}");
-        // long + 2 body lines (hunk header, deletion), MAX_DIFF_BODY_LINES shown.
-        let hidden = long + 2 - MAX_DIFF_BODY_LINES;
-        assert!(
-            rows.iter()
-                .any(|row| row.contains(&format!("… +{hidden} lines · ctrl+o to expand"))),
+        // A mutation keeps its raw `name(path) +a -r` headline, and with nothing
+        // held back there is no ordinal at the right margin.
+        assert_eq!(
+            rows[0].trim_end(),
+            format!("✓ Edited  src/main.rs +{long} -1"),
             "{rows:?}"
         );
+        assert!(!rows.iter().any(|row| row.contains("ctrl+o")), "{rows:?}");
+        for i in 0..long {
+            assert!(
+                rows.iter().any(|row| row.ends_with(&format!("+added{i}"))),
+                "insertion {i} missing: {rows:?}"
+            );
+        }
     }
 
     /// A canonical screen rendered across layouts/widths for golden tests: one

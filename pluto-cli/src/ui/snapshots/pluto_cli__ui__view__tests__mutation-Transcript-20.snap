@@ -2,9 +2,9 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
-✓ edit_file(pluto-cl
-i/src/ui/toolview.rs
-) +3 -2
+✓ Edited  pluto-cli/
+src/ui/toolview.rs 
++3 -2
       @@ -8,4 +8,5 
       @@
     8  fn 
@@ -37,10 +37,19 @@ i/src/ui/toolview.rs
       in 
       rows.iter() {
 
-✓ write_file(src/pal
-indrome.rs) +4
-  … +4 lines · 
-ctrl+o to expand
+✓ Wrote  
+src/palindrome.rs +4
+  1 +pub fn 
+    is_palindrome(s:
+     &str) -> bool {
+  2 +    let c: 
+    Vec<char> = 
+    s.chars().collec
+    t();
+  3 +    
+    c.iter().eq(c.it
+    er().rev())
+  4 +}
 
 ✓ Listed  
 pluto-cli/src/ui — 

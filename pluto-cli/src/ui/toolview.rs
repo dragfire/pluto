@@ -17,21 +17,12 @@ use std::path::Path;
 
 use pluto_tui::geometry::{char_width, str_width};
 use pluto_tui::markdown::Row;
+use pluto_tui::render::Span;
 use pluto_tui::text::{styled, wrap_text};
 use pluto_tui::theme::Theme;
 
 /// Body lines rendered for an ordinary tool result before truncation.
 pub const MAX_TOOL_BODY_LINES: usize = 3;
-
-/// Body lines rendered for a diff. Deliberately larger than
-/// [`MAX_TOOL_BODY_LINES`]: for a file mutation the diff *is* the result, and
-/// three lines of it is one hunk header plus two lines of context.
-pub const MAX_DIFF_BODY_LINES: usize = 16;
-
-/// Body lines rendered for a file *create*, whose diff is the whole new file
-/// rather than a record of a change. Zero: the headline's line count says what
-/// those rows would, and the content stays one `ctrl+o` away.
-pub const MAX_CREATE_BODY_LINES: usize = 0;
 
 /// Display columns a cemented call's target keeps before it is elided.
 ///
@@ -142,11 +133,14 @@ impl CallClass {
     }
 }
 
-/// Whether this tool's headline is a mutation report.
+/// Whether this tool's result is a mutation report — a file was changed, and
+/// the diff of that change *is* the result.
 ///
-/// Such a headline carries the path and the diff stat as one unit
-/// (`edit_file(src/main.rs) +3 -1`), so it is the one kind that must not be
-/// split into the verb/target columns the other tools align on.
+/// Callers use this to decide what gets *promoted* out of the activity rail
+/// into a block of its own. It no longer says anything about headline shape: a
+/// mutation renders as `Edited src/main.rs +3 -1`, in the same verb/target
+/// columns every other tool aligns on, with the counts inked like the diff rows
+/// they count.
 pub(crate) fn is_mutation(name: &str) -> bool {
     DIFF_TOOLS.contains(&name)
 }
@@ -201,16 +195,23 @@ pub(crate) fn is_groupable(name: &str) -> bool {
     group_verb(name).is_some()
 }
 
-/// How one completed call to `name` reads: `Read`, `Searched`, `Listed`, `Bash`.
+/// How one completed call to `name` reads: `Read`, `Searched`, `Listed`,
+/// `Bash`, `Edited`, `Wrote`.
 ///
-/// `bash` is styled as a verb even though it is not groupable: its command is
-/// still the target, but the capitalized label makes it read like its peers.
-/// Mutations and unknown tools remain raw `name(args)` headlines.
+/// Naming an action is a separate question from grouping, and this returns a
+/// verb for every tool the CLI has vocabulary for — `bash` and the two
+/// mutations included, none of which collapse into a group. Conflating the two
+/// left `edit_file(path)` as the one row that named a *tool* where its
+/// neighbours named what happened.
+///
+/// Only a tool with no vocabulary has no verb; those fall back to their own
+/// name.
 pub(crate) fn call_verb(name: &str) -> Option<&'static str> {
     match call_class(name) {
         CallClass::Explore { past, .. } => Some(past),
         CallClass::Shell { completed, .. } => Some(completed),
-        CallClass::Mutate { .. } | CallClass::Opaque { .. } => None,
+        CallClass::Mutate { past, .. } => Some(past),
+        CallClass::Opaque { .. } => None,
     }
 }
 
@@ -352,14 +353,6 @@ const MAX_GUTTER_COLUMNS: usize = 6;
 /// came for.
 const MIN_GUTTERED_TEXT_COLUMNS: u16 = 8;
 
-/// Columns of diff text a *second* gutter refuses to squeeze below.
-///
-/// Deliberately far above [`MIN_GUTTERED_TEXT_COLUMNS`]: the old-side number
-/// answers "where was this before", which is worth a column only while there is
-/// still room to read the code beside it. Below this the body degrades to one
-/// gutter rather than wrapping every line to make space for a second.
-const MIN_DUAL_TEXT_COLUMNS: u16 = 40;
-
 /// How a diff body numbers its rows, chosen per render from the width available
 /// and the numbers the diff actually holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -369,9 +362,6 @@ enum Gutter {
     /// One column: the old number on a deletion, the new one otherwise (see
     /// [`DiffRow::gutter`]).
     Single { columns: usize },
-    /// Both sides, old then new, each blank where the row does not exist on
-    /// that side of the edit.
-    Dual { old: usize, new: usize },
 }
 
 impl Gutter {
@@ -381,7 +371,6 @@ impl Gutter {
         match self {
             Gutter::None => 0,
             Gutter::Single { columns } => *columns as u16 + 1,
-            Gutter::Dual { old, new } => (old + new) as u16 + 2,
         }
     }
 
@@ -397,20 +386,15 @@ impl Gutter {
         match self {
             Gutter::None => String::new(),
             Gutter::Single { columns } => pad(row.and_then(DiffRow::gutter), *columns),
-            Gutter::Dual { old, new } => format!(
-                "{}{}",
-                pad(row.and_then(|row| row.old), *old),
-                pad(row.and_then(|row| row.new), *new)
-            ),
         }
     }
 }
 
 /// One row of a unified diff with the line numbers it occupies on each side.
 ///
-/// Both sides are kept even though a single gutter renders today: which number
-/// a row shows is a *rendering* decision (see [`DiffRow::gutter`]), and a
-/// two-gutter GitHub-style body must not force the walk to be redone.
+/// Both sides are kept because the gutter picks between them per row: a
+/// deletion shows where it *was*, everything else where it *is* (see
+/// [`DiffRow::gutter`]). Neither side alone can number the whole diff.
 struct DiffRow {
     /// Line number in the pre-edit file: `Some` for deletions and context,
     /// `None` for insertions, hunk headers, and rows no header accounted for.
@@ -456,18 +440,83 @@ impl Body {
     }
 }
 
+/// A mutation's line counts, kept as numbers rather than baked into the
+/// headline string.
+///
+/// The two halves mean exactly what the `+`/`-` rows below them mean, so they
+/// are colored the same way — which a `String` could not express. The text form
+/// survives in [`ToolView::headline`] for the callers that print a headline
+/// whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiffStat {
+    added: usize,
+    /// `None` for a create: it removed nothing, and a ` -0` that can never read
+    /// otherwise is a column spent saying so.
+    removed: Option<usize>,
+    /// Whether the engine cut the diff before the CLI ever saw it. Not
+    /// recoverable by expanding — the rows are gone from the result — so the
+    /// headline is the only place that can say so.
+    diff_truncated: bool,
+}
+
+impl DiffStat {
+    /// The stat as it renders beside a target: `+2` green, `-1` red, the
+    /// truncation note muted. Leads with the separating space so a caller can
+    /// append it unconditionally.
+    fn spans(&self, theme: &Theme) -> Vec<Span> {
+        let mut spans = vec![styled(&format!(" +{}", self.added), theme.tool_result)];
+        if let Some(removed) = self.removed {
+            spans.push(styled(&format!(" -{removed}"), theme.error));
+        }
+        if self.diff_truncated {
+            spans.push(styled(" (diff truncated)", theme.muted));
+        }
+        spans
+    }
+
+    /// The same stat as text, for the headline string.
+    fn text(&self) -> String {
+        let removed = match self.removed {
+            Some(removed) => format!(" -{removed}"),
+            None => String::new(),
+        };
+        let truncated = if self.diff_truncated {
+            " (diff truncated)"
+        } else {
+            ""
+        };
+        format!(" +{}{removed}{truncated}", self.added)
+    }
+}
+
 /// A tool result laid out for the transcript.
 pub(crate) struct ToolView {
     /// Summary text, without the status marker the caller prefixes.
     pub headline: String,
+    /// The path or pattern this call names, already split into directory,
+    /// basename and scope.
+    ///
+    /// Carried on the view rather than re-derived by the renderer from `args`,
+    /// because a mutation's target comes from its *report* — the
+    /// workspace-relative path the engine wrote — not from the absolute path in
+    /// its arguments.
+    target: CallTarget,
+    /// A mutation's line counts, or `None` for a tool that changed no file.
+    stat: Option<DiffStat>,
     /// What the result amounted to, lifted out of a structured summary:
     /// `3 entries`, `12 matches in 4 files`. Rendered beside the headline, in
     /// muted ink, by the callers that build a headline from a verb and target.
     pub detail: Option<String>,
     /// Body lines, before wrapping.
     body: Body,
-    /// How many body lines render before the expand hint.
-    budget: usize,
+    /// How many body lines render before the expand hint, or `None` for a body
+    /// that always renders whole.
+    ///
+    /// A mutation is `None`: the diff *is* the result, and a budget here meant a
+    /// `write_file` showed no diff at all and a routine edit showed half of one.
+    /// What a mutation body holds is already bounded upstream, by the engine's
+    /// `MAX_DIFF_LINES` — a model-context budget, not a display one.
+    budget: Option<usize>,
     /// Whether the cemented headline drops part of its target (see
     /// [`MAX_TARGET_COLUMNS`]). A second, independent reason this block shows
     /// less than it holds — a two-line `bash` result whose command was cut is
@@ -476,9 +525,28 @@ pub(crate) struct ToolView {
 }
 
 impl ToolView {
-    /// How many of this body's lines render before the expand hint.
-    pub fn budget(&self) -> usize {
-        self.budget
+    /// This call's target, elided to [`MAX_TARGET_COLUMNS`] as a cemented
+    /// headline renders it.
+    pub fn elided_target(&self) -> CallTarget {
+        self.target.elided()
+    }
+
+    /// The line-count spans that follow the target, empty for a call that
+    /// changed no file.
+    pub fn stat_spans(&self, theme: &Theme) -> Vec<Span> {
+        match &self.stat {
+            Some(stat) => stat.spans(theme),
+            None => Vec::new(),
+        }
+    }
+
+    /// How many of this body's lines render: the whole body, or as much of it
+    /// as the budget allows.
+    pub fn shown_lines(&self) -> usize {
+        match self.budget {
+            Some(budget) => budget.min(self.len()),
+            None => self.len(),
+        }
     }
 
     /// Body source lines, before wrapping.
@@ -489,13 +557,13 @@ impl ToolView {
     /// Whether this block shows less than it holds, by either route: a body
     /// over budget, or a headline whose target was elided.
     pub fn is_truncated(&self) -> bool {
-        self.len() > self.budget || self.target_elided
+        self.len() > self.shown_lines() || self.target_elided
     }
 
     /// Body lines the render budget hides. Zero when the body fits and only the
     /// headline was cut, which is why the expand hint has two wordings.
     pub fn hidden_lines(&self) -> usize {
-        self.len().saturating_sub(self.budget)
+        self.len().saturating_sub(self.shown_lines())
     }
 
     /// The headline with its detail appended, for the callers that render a
@@ -555,36 +623,15 @@ fn diff_body(rows: &[DiffRow], count: usize, width: u16, theme: &Theme) -> Vec<R
 
 /// How wide a diff can afford to number itself.
 ///
-/// Two gutters are the honest form — a context line's old and new numbers
-/// diverge after any imbalanced hunk, and only the pair says where it sits in
-/// both files — but they cost roughly ten columns. So the choice degrades:
-/// both sides while there is still room to read code, one side (which the sign
-/// disambiguates) when there is not, and none at all when even that would
-/// squeeze the text to a sliver.
-///
-/// A diff with numbers on only one side — a create, whose rows are all
-/// insertions — never takes the dual form: the empty column would be spent
-/// saying nothing.
+/// One gutter, or none. A second column carrying the old-side number was tried
+/// and removed: it cost roughly ten columns of code on every row to restate
+/// what the row's own `+`/`-` sign already says, and [`DiffRow::gutter`] picks
+/// the side that is not redundant. At a narrow width the number goes before the
+/// line it labels does.
 fn gutter_for(rows: &[DiffRow], width: u16) -> Gutter {
-    let widest = |side: fn(&DiffRow) -> Option<usize>| {
-        rows.iter()
-            .filter_map(side)
-            .map(|number| str_width(&number.to_string()) as usize)
-            .max()
-            .unwrap_or(0)
-            .min(MAX_GUTTER_COLUMNS)
-    };
-    let (old, new) = (widest(|row| row.old), widest(|row| row.new));
-    let dual = Gutter::Dual { old, new };
-    if old > 0 && new > 0 && width.saturating_sub(dual.columns()) >= MIN_DUAL_TEXT_COLUMNS {
-        return dual;
-    }
-    let single = Gutter::Single {
-        columns: gutter_columns(rows),
-    };
-    if gutter_columns(rows) > 0
-        && width.saturating_sub(single.columns()) >= MIN_GUTTERED_TEXT_COLUMNS
-    {
+    let columns = gutter_columns(rows);
+    let single = Gutter::Single { columns };
+    if columns > 0 && width.saturating_sub(single.columns()) >= MIN_GUTTERED_TEXT_COLUMNS {
         return single;
     }
     Gutter::None
@@ -689,29 +736,25 @@ fn hunk_start(token: &str) -> Option<usize> {
 pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
     match mutation_report(name, output) {
         Some(report) => {
-            let truncated = if report.diff_truncated {
-                " (diff truncated)"
-            } else {
-                ""
+            let stat = DiffStat {
+                added: report.lines_added,
+                removed: (!report.is_create()).then_some(report.lines_removed),
+                diff_truncated: report.diff_truncated,
             };
-            // A create removed nothing, and a ` -0` that can never read
-            // otherwise is a column spent saying so.
-            let removed = if report.is_create() {
-                String::new()
-            } else {
-                format!(" -{}", report.lines_removed)
-            };
+            // The report's path, not the absolute one in `args`: the engine
+            // writes it relative to the workspace, which is how the rail and
+            // every other row name a file.
+            let target = compact_call_target_with_output(name, args, output);
+            let verb = call_verb(name).unwrap_or(name);
             ToolView {
-                headline: format!(
-                    "{name}({}) +{}{removed}{truncated}",
-                    report.path, report.lines_added
-                ),
+                headline: format!("{verb} {}{}", report.path, stat.text()),
+                target,
+                stat: Some(stat),
                 detail: None,
                 body: Body::Diff(mutation_rows(&report)),
-                budget: mutation_budget(&report),
-                // A mutation headline is a unit the renderer prints whole (see
-                // `is_mutation`), and a path plus a line stat has a length the
-                // filesystem already bounds. Nothing to elide.
+                budget: None,
+                // A path plus a line stat has a length the filesystem already
+                // bounds. Nothing to elide.
                 target_elided: false,
             }
         }
@@ -724,27 +767,21 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
                 }
                 None => (output.lines().map(str::to_owned).collect(), None),
             };
+            let target = call_target(name, args);
             ToolView {
                 headline: call_label(name, args),
+                stat: None,
                 detail,
                 body: Body::Opaque(body),
-                budget: MAX_TOOL_BODY_LINES,
+                budget: Some(MAX_TOOL_BODY_LINES),
                 // `headline` itself stays whole: it is what the *expanded*
                 // block prints. The elision lives in the spans the cemented
-                // renderer builds from `call_target`, and this flag is what
+                // renderer builds from `elided_target`, and this flag is what
                 // tells that block it is holding something back.
-                target_elided: call_target(name, args).is_elided(),
+                target_elided: target.is_elided(),
+                target,
             }
         }
-    }
-}
-
-/// Body lines a mutation renders before the expand hint.
-fn mutation_budget(report: &MutationReport) -> usize {
-    if report.is_create() {
-        MAX_CREATE_BODY_LINES
-    } else {
-        MAX_DIFF_BODY_LINES
     }
 }
 
@@ -765,20 +802,6 @@ fn mutation_rows(report: &MutationReport) -> Vec<DiffRow> {
         .collect()
 }
 
-/// Body lines a mutation counts against its budget. Mirrors [`mutation_rows`]
-/// without building them, for the per-frame truncation check.
-fn mutation_body_lines(report: &MutationReport) -> usize {
-    if report.is_create() {
-        report
-            .diff
-            .lines()
-            .filter(|line| !is_hunk_header(line))
-            .count()
-    } else {
-        report.diff.lines().count()
-    }
-}
-
 fn is_hunk_header(line: &str) -> bool {
     line.starts_with('@')
 }
@@ -791,12 +814,15 @@ fn is_hunk_header(line: &str) -> bool {
 /// selection in `Screen`). `agrees_with_tool_view` pins it to `ToolView`.
 ///
 /// Every branch here mirrors one in [`tool_view`]: the same budget, over the
-/// same lines. A listing counts its rows rather than its serialized length, and
-/// a create counts against a zero budget, or the `/expand` ordinals would
-/// number tools the renderer did not truncate.
+/// same lines. A listing counts its rows rather than its serialized length, or
+/// the `/expand` ordinals would number tools the renderer did not truncate.
 pub(crate) fn is_truncated(name: &str, args: &str, output: &str) -> bool {
-    if let Some(report) = mutation_report(name, output) {
-        return mutation_body_lines(&report) > mutation_budget(&report);
+    // A mutation renders its diff whole (`ToolView::budget` is `None`), so it is
+    // never expandable: `/expand` would reprint the rows already on screen.
+    // Whatever the engine cut is gone from the result entirely and no expansion
+    // can recover it; the headline's ` (diff truncated)` is what says so.
+    if mutation_report(name, output).is_some() {
+        return false;
     }
     // The target is carried *inside* `args` — a JSON string value, or the raw
     // payload when there is nothing to parse — and JSON escaping only ever
@@ -1274,13 +1300,13 @@ mod tests {
     }
 
     #[test]
-    fn mutation_results_render_as_a_path_headline_over_diff_lines() {
+    fn mutation_results_render_as_a_verb_and_path_over_diff_lines() {
         let view = tool_view(
             "edit_file",
             "{}",
             &report("@@ -1,2 +1,3 @@\n a\n-b\n+B\n+c", false),
         );
-        assert_eq!(view.headline, "edit_file(src/main.rs) +2 -1");
+        assert_eq!(view.headline, "Edited src/main.rs +2 -1");
         assert_eq!(view.len(), 5);
         assert!(!view.is_truncated());
 
@@ -1455,7 +1481,7 @@ mod tests {
         );
         assert_eq!(view.headline, "edit_file(/w/a.rs)");
         assert_eq!(body(&view, 40), vec!["  edits[0]: old_text not found"]);
-        assert_eq!(view.budget(), MAX_TOOL_BODY_LINES);
+        assert_eq!(view.budget, Some(MAX_TOOL_BODY_LINES));
     }
 
     #[test]
@@ -1543,17 +1569,21 @@ mod tests {
         );
     }
 
-    /// A lone call and a collapsed group speak with one voice. Bash is styled
-    /// as a verb even though it cannot collapse into a group.
+    /// A lone call and a collapsed group speak with one voice. Bash and the two
+    /// mutations are styled as verbs even though neither collapses into a
+    /// group: naming an *action* is a separate question from grouping, and
+    /// conflating them left `edit_file(path)` as the one row that named a tool.
+    ///
+    /// Only a tool the CLI has no vocabulary for falls back to its own name.
     #[test]
-    fn completed_call_labels_include_bash() {
+    fn completed_call_labels_cover_every_tool_with_a_verb() {
         assert_eq!(call_verb("read_file"), Some("Read"));
         assert_eq!(call_verb("search_files"), Some("Searched"));
         assert_eq!(call_verb("list_directory"), Some("Listed"));
         assert_eq!(call_verb("bash"), Some("Bash"));
-        for name in ["write_file", "edit_file", "unknown_tool"] {
-            assert_eq!(call_verb(name), None, "{name}");
-        }
+        assert_eq!(call_verb("edit_file"), Some("Edited"));
+        assert_eq!(call_verb("write_file"), Some("Wrote"));
+        assert_eq!(call_verb("unknown_tool"), None);
     }
 
     #[test]
@@ -1682,9 +1712,7 @@ mod tests {
     /// `#n` expand ordinals would number tools the renderer did not truncate.
     #[test]
     fn agrees_with_tool_view() {
-        let long_diff: String = (0..MAX_DIFF_BODY_LINES + 1)
-            .map(|i| format!("+l{i}\n"))
-            .collect();
+        let long_diff: String = (0..17).map(|i| format!("+l{i}\n")).collect();
         let long_command = format!(r#"{{"command":"{}"}}"#, "e".repeat(200));
         let cases = [
             ("bash", "{}", "one\ntwo".to_string()),
@@ -1696,8 +1724,8 @@ mod tests {
             ("edit_file", "{}", report("@@ -1 +1 @@\n+x", false)),
             ("edit_file", "{}", report(long_diff.trim_end(), false)),
             ("edit_file", "{}", "not a report".to_string()),
-            // A create truncates at the first body line, so the cheap
-            // predicate has to know about the zero budget too.
+            // A mutation renders whole and is never expandable, however long
+            // its diff; the cheap predicate has to agree.
             ("write_file", "{}", created("@@ -1,0 +1,1 @@\n+only")),
             ("write_file", "{}", created("")),
             // A listing counts its rows, not the length of the object
@@ -1718,11 +1746,10 @@ mod tests {
         }
     }
 
-    /// A create's diff is the file, not a record of a change: the headline's
-    /// line count says everything those rows would, so none of them render and
-    /// the content stays one `ctrl+o` away.
+    /// A create renders its whole body: not seeing what was written was the
+    /// defect. It still drops the hunk headers, and still reports no removals.
     #[test]
-    fn a_create_shows_no_body_and_drops_the_empty_removal_count() {
+    fn a_create_shows_its_whole_body_and_drops_the_empty_removal_count() {
         let diff = (0..60)
             .map(|i| format!("+line{i}"))
             .collect::<Vec<_>>()
@@ -1734,18 +1761,17 @@ mod tests {
         );
         // No ` -0`: a create removed nothing, and a count that can never read
         // otherwise is a column spent saying so.
-        assert_eq!(view.headline, "write_file(src/palindrome.rs) +60");
-        assert_eq!(view.budget(), 0);
-        assert!(view.is_truncated());
-        // Nothing renders at the budget the transcript draws to.
+        assert_eq!(view.headline, "Wrote src/palindrome.rs +60");
+        assert_eq!(view.budget, None);
         assert!(
-            view.rows(view.budget(), 60, &Theme::dark()).is_empty(),
-            "a create must render no body rows"
+            !view.is_truncated(),
+            "a mutation renders whole and has nothing to expand"
         );
-        // The rows are still there for `/expand` — suppressed, not discarded.
-        // 60, not 61: the hunk header is dropped, so the count the expand hint
-        // shows agrees with the `+60` in the headline.
+        // 60, not 61: the hunk header is dropped, so the count agrees with the
+        // `+60` in the headline.
         assert_eq!(view.len(), 60);
+        // Every row renders at the count the transcript draws to.
+        assert_eq!(view.shown_lines(), 60);
         let expanded = body(&view, 60);
         assert_eq!(expanded.len(), 60);
         assert!(
@@ -1765,7 +1791,7 @@ mod tests {
     }
 
     /// An overwrite is a real diff against real previous content, so it keeps
-    /// the ordinary budget and its removal count.
+    /// its hunk header and its removal count.
     #[test]
     fn a_non_create_mutation_keeps_its_body() {
         let view = tool_view(
@@ -1773,8 +1799,8 @@ mod tests {
             "{}",
             &report("@@ -1,2 +1,2 @@\n-a\n+b", false),
         );
-        assert_eq!(view.headline, "write_file(src/main.rs) +2 -1");
-        assert_eq!(view.budget(), MAX_DIFF_BODY_LINES);
+        assert_eq!(view.headline, "Wrote src/main.rs +2 -1");
+        assert_eq!(view.budget, None);
         assert_eq!(body(&view, 60).len(), 3);
     }
 
@@ -1850,38 +1876,31 @@ mod tests {
         assert_eq!(body(&view, 40).len(), 1);
     }
 
-    /// The gutter is fixed for the whole diff, so a collapsed body and the
-    /// `/expand` form that replaces it start their text in the same column.
-    /// Sizing the gutter off only the *visible* rows would shift every line
-    /// sideways the moment the reader expanded it.
+    /// The gutter is sized over the whole diff, not over the rows a given
+    /// render happens to draw, so a partial render starts its text in the same
+    /// column as the full one. Sizing it off the visible rows would shift every
+    /// line sideways as soon as more of the body was drawn.
     #[test]
-    fn the_gutter_width_survives_expansion() {
-        // Numbers cross a digit boundary inside the hidden tail.
-        let rows: Vec<String> = (0..MAX_DIFF_BODY_LINES + 8)
-            .map(|i| format!("+row{i}"))
-            .collect();
+    fn the_gutter_width_is_fixed_for_the_whole_diff() {
+        // Numbers cross a digit boundary inside the tail.
+        let rows: Vec<String> = (0..24).map(|i| format!("+row{i}")).collect();
         let diff = format!("@@ -95,0 +95,{} @@\n{}", rows.len(), rows.join("\n"));
         let view = tool_view("edit_file", "{}", &report(&diff, false));
-        assert!(view.is_truncated());
 
         let theme = Theme::dark();
-        let collapsed = view.rows(view.budget(), 40, &theme);
+        let partial = view.rows(16, 40, &theme);
         let expanded = view.rows(view.len(), 40, &theme);
-        // Same source rows render identically whether or not the tail is shown.
-        assert_eq!(
-            collapsed.len(),
-            view.budget(),
-            "collapsed body must stop at the budget"
-        );
-        for (at, row) in collapsed.iter().enumerate() {
+        // Same source rows render identically whether or not the tail is drawn.
+        assert_eq!(partial.len(), 16, "partial render must stop where asked");
+        for (at, row) in partial.iter().enumerate() {
             assert_eq!(
                 row_text(row),
                 row_text(&expanded[at]),
-                "row {at} moved when the body expanded"
+                "row {at} moved when the rest of the body was drawn"
             );
         }
-        // The three-digit numbers in the hidden tail set the gutter width for
-        // the two-digit ones above them, so the text column never drifts.
+        // The three-digit numbers in the tail set the gutter width for the
+        // two-digit ones above them, so the text column never drifts.
         let gutters: Vec<u16> = expanded
             .iter()
             .map(|row| str_width(row[0].text()))
@@ -1897,47 +1916,64 @@ mod tests {
         );
     }
 
-    /// Given room, both sides show: a context line's old and new numbers
-    /// diverge after an imbalanced hunk, and only the pair says where the line
-    /// sits in each file. The sign still separates them, so the columns read as
-    /// before-and-after rather than as one number split in two.
+    /// One column, however wide the frame. A deletion is numbered where it
+    /// *was*, everything else where it *is*, and the row's own sign says which —
+    /// so a second column carrying the other side would restate the sign at a
+    /// cost of roughly ten columns on every row.
     #[test]
-    fn a_wide_diff_numbers_both_sides() {
+    fn a_wide_diff_still_numbers_one_side() {
         // Two deletions against one insertion, so the sides diverge below.
         let rendered = diff_body("@@ -10,4 +10,3 @@\n a\n-b\n-c\n+B\n d", 120);
         assert_eq!(
             rendered,
             vec![
-                "        @@ -10,4 +10,3 @@",
-                "  10 10  a",
-                "  11    -b",
-                "  12    -c",
-                "     11 +B",
-                "  13 12  d",
+                "     @@ -10,4 +10,3 @@",
+                "  10  a",
+                "  11 -b",
+                "  12 -c",
+                "  11 +B",
+                "  12  d",
             ]
         );
     }
 
-    /// The old-side number is worth a column only while there is still room to
-    /// read the code beside it, so the form degrades with the width rather than
-    /// wrapping every line to keep a second gutter.
+    /// The number is worth a column only while there is still room to read the
+    /// code beside it, so it drops out at a narrow width rather than wrapping
+    /// every line to keep it.
     #[test]
-    fn the_gutter_degrades_from_two_columns_to_one_to_none() {
+    fn the_gutter_degrades_to_none_when_the_text_would_be_a_sliver() {
         let rows = diff_rows("@@ -10,2 +10,2 @@\n a\n-b\n+B");
         let mode = |width: u16| gutter_for(&rows, width);
-        assert!(matches!(mode(120), Gutter::Dual { .. }), "{:?}", mode(120));
+        assert!(
+            matches!(mode(120), Gutter::Single { .. }),
+            "{:?}",
+            mode(120)
+        );
         assert!(matches!(mode(30), Gutter::Single { .. }), "{:?}", mode(30));
         assert_eq!(mode(6), Gutter::None);
 
-        // A create's rows are all insertions, so there is no old side to show:
-        // it stays single however wide the frame is, rather than spending a
-        // column on nothing.
-        let created = diff_rows("@@ -1,0 +1,2 @@\n+one\n+two");
+        // The boundary itself, both sides of it. Two-digit numbers make the
+        // gutter three columns wide, so `MIN_GUTTERED_TEXT_COLUMNS` of text
+        // needs exactly 11 — and 11 must keep the gutter, not drop it.
+        let columns = match mode(120) {
+            Gutter::Single { columns } => columns as u16,
+            other => panic!("expected a single gutter: {other:?}"),
+        };
+        let boundary = columns + 1 + MIN_GUTTERED_TEXT_COLUMNS;
         assert!(
-            matches!(gutter_for(&created, 200), Gutter::Single { .. }),
-            "{:?}",
-            gutter_for(&created, 200)
+            matches!(mode(boundary), Gutter::Single { .. }),
+            "the minimum text width must still be gutterable: {:?}",
+            mode(boundary)
         );
+        assert_eq!(
+            mode(boundary - 1),
+            Gutter::None,
+            "one column short of the minimum must drop the gutter"
+        );
+
+        // A diff with no usable hunk header has no numbers to show at all.
+        let unnumbered = diff_rows("+one\n+two");
+        assert_eq!(gutter_for(&unnumbered, 200), Gutter::None);
     }
 
     /// Wide characters occupy two columns each. A gutter measured in bytes
@@ -1974,8 +2010,8 @@ mod tests {
         })
         .to_string();
         let view = tool_view("write_file", "{}", &output);
-        assert_eq!(view.budget(), MAX_DIFF_BODY_LINES);
-        assert_eq!(view.headline, "write_file(src/main.rs) +2 -1");
+        assert_eq!(view.budget, None);
+        assert_eq!(view.headline, "Wrote src/main.rs +2 -1");
         assert!(!body(&view, 40).is_empty());
     }
 

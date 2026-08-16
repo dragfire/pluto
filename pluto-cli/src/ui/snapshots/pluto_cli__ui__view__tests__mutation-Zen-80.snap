@@ -2,10 +2,9 @@
 source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
-✓ edit_file(pluto-cli/src/ui/toolview.rs) +3 -2
+✓ Edited  pluto-cli/src/ui/toolview.rs +3 -2
 
-✓ write_file(src/palindrome.rs) +4                                             1
-  … +4 lines · ctrl+o to expand
+✓ Wrote  src/palindrome.rs +4
 
 ✓ Listed  pluto-cli/src/ui — 2 entries
 
