@@ -9,6 +9,7 @@ use crate::providers::ToolCallId;
 use crate::store::{HistoryStore as _, SqliteStore};
 use std::path::Path;
 
+pub use crate::agent::AgentTransition;
 pub use crate::store::{
     HistoryEntry, HistoryError, InterruptionCause, Message, Role, SessionSummary, ToolOutcome,
     WorkspaceKey,
@@ -79,6 +80,16 @@ impl History {
 
     pub(crate) async fn update_state(&self, session_id: &str, state: AgentState) -> Result<()> {
         self.store.update_state(session_id, state).await
+    }
+
+    pub(crate) async fn save_agent_transition(
+        &self,
+        session_id: &str,
+        transition: AgentTransition,
+    ) -> Result<()> {
+        self.store
+            .save_agent_transition(session_id, transition)
+            .await
     }
 
     pub(crate) async fn finalize_interruption(
@@ -193,6 +204,16 @@ impl crate::store::HistoryStore for History {
 
     async fn save_messages(&self, session_id: &str, messages: &[Message]) -> Result<()> {
         self.store.save_messages(session_id, messages).await
+    }
+
+    async fn save_agent_transition(
+        &self,
+        session_id: &str,
+        transition: AgentTransition,
+    ) -> Result<()> {
+        self.store
+            .save_agent_transition(session_id, transition)
+            .await
     }
 
     async fn get_state(&self, session_id: &str) -> Result<AgentState> {

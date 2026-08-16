@@ -18,7 +18,8 @@ use crate::theme::ThemeSelection;
 use crate::ui::agent_picker::AgentChoice;
 use crate::ui::command::builtin_registry;
 use crate::ui::contract::{
-    Key, PromptDispatch, Reducer, TICK_INTERVAL, UiCommand, UiEffect, UiEvent, PlutoEvent,
+    Key, PromptDispatch, Reducer, SessionLaunch, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
+    PlutoEvent,
 };
 use crate::ui::model::{ActivityDetail, UiLayout};
 use crate::ui::provider_setup::ProviderOption;
@@ -71,6 +72,8 @@ pub(super) struct RunAppArgs<'a> {
     /// at launch to start one. Handed over so the session owns it rather than
     /// leaving it detached; `None` when no refresh was needed.
     pub(super) catalog_refresh: Option<tokio::task::JoinHandle<()>>,
+    /// A fresh-session handoff's first user prompt. Resume never supplies one.
+    pub(super) initial_prompt: Option<crate::ui::contract::PlanArtifact>,
 }
 
 enum UiMessage {
@@ -90,7 +93,7 @@ enum LoopTimer {
     FollowupRecheck,
 }
 
-pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<String>> {
+pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch>> {
     let RunAppArgs {
         mut runtime_session,
         session_id,
@@ -114,6 +117,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<String>> {
         reasoning_effort,
         auto_approve,
         catalog_refresh,
+        initial_prompt,
     } = args;
     let runner = Arc::clone(runtime_session.runner());
     let event_rx = runtime_session.take_event_rx()?;
@@ -231,12 +235,27 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<String>> {
     if let Some(refresh_task) = catalog_refresh {
         runtime_session.own_task("catalog_refresh", refresh_task);
     }
+    if let Some(prompt) = initial_prompt {
+        let text = prompt.markdown().to_string();
+        let effects = state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::Prompt {
+            text,
+            dispatch: PromptDispatch::SubmitToRunner,
+        })));
+        execute_effects(
+            effects,
+            PromptDispatch::SubmitToRunner,
+            &state,
+            &deps,
+            &mut host,
+        )
+        .await?;
+    }
     drop(ui_tx);
 
     // Set when a `/resume` selection winds this run down so `run_app` (and,
     // through it, the bootstrap) restarts on the chosen session. Declared
     // outside the loop body because the loop's last act reads it back.
-    let mut resume_next: Option<String> = None;
+    let mut resume_next: Option<SessionLaunch> = None;
 
     let result = async {
         let mut resize_frames = tokio::time::interval_at(
@@ -332,8 +351,8 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<String>> {
                 // A resumed session needs the whole interactive run rebuilt
                 // on its id, so this loop no longer has anything to do
                 // except wind down and hand the id up to the bootstrap.
-                ExecutionOutcome::ResumeSession(id) => {
-                    resume_next = Some(id.clone());
+                ExecutionOutcome::LaunchSession(launch) => {
+                    resume_next = Some(launch.clone());
                     break;
                 }
             }
@@ -447,14 +466,14 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<String>> {
     // in the scrollback depends on this being a real exit or a restart.
     let raw_mode_result = crossterm::terminal::disable_raw_mode();
 
-    if let Some(resume_id) = &resume_next {
+    if resume_next.is_some() {
         // The user resumed a different session, so this run is being rebuilt
         // on `resume_id`. There is no composer row to step past — the next
         // iterate redraws the entire frame — and the parting hint would point
         // back at the session we are leaving, so both are skipped.
         result?;
         raw_mode_result?;
-        return Ok(Some(resume_id.clone()));
+        return Ok(resume_next);
     }
 
     // Printed before the error is propagated: a run that ended badly is exactly
@@ -830,10 +849,15 @@ async fn execute_effects(
     deps: &EffectDeps,
     host: &mut HostState,
 ) -> Result<ExecutionOutcome> {
-    let mut outcome = ExecutionOutcome::Continue;
+    let outcome = ExecutionOutcome::Continue;
     for effect in effects {
-        if deps.execute(effect, host, dispatch, state.screen()).await? == ExecutionOutcome::Quit {
-            outcome = ExecutionOutcome::Quit;
+        match deps.execute(effect, host, dispatch, state.screen()).await? {
+            ExecutionOutcome::Continue => {}
+            // Restart requests stop processing the current batch: a later
+            // effect belongs to the session being left and must not mutate it.
+            outcome @ (ExecutionOutcome::Quit | ExecutionOutcome::LaunchSession(_)) => {
+                return Ok(outcome);
+            }
         }
     }
     Ok(outcome)

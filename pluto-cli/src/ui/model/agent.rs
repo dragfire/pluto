@@ -10,6 +10,7 @@ use pluto_engine::agent::{
 };
 
 use crate::ui::components::transcript::is_promoted_call;
+use crate::ui::plan::extract_plan_artifact;
 use crate::ui::toolview::{GROUP_MIN, is_groupable};
 
 use super::{
@@ -154,7 +155,9 @@ impl Screen {
                 input_tokens,
                 output_tokens,
             } => self.on_usage(input_tokens, output_tokens),
-            AgentEvent::PromptTurnComplete => self.on_prompt_turn_complete(),
+            AgentEvent::PromptTurnComplete { response } => {
+                self.on_prompt_turn_complete_with_response(response)
+            }
             AgentEvent::PromptTurnCancelled => self.on_prompt_turn_cancelled(),
             AgentEvent::SteerQueued { .. } => {}
             AgentEvent::SteerApplied { id } => self.apply_steer(&id),
@@ -542,6 +545,19 @@ impl Screen {
         self.live = LiveContent::Empty;
         self.busy = BusyState::Idle;
         self.approval = None;
+    }
+
+    fn on_prompt_turn_complete_with_response(&mut self, response: String) {
+        self.on_prompt_turn_complete();
+        if self.agent != "plan" {
+            return;
+        }
+        match extract_plan_artifact(&response) {
+            Some(artifact) => self.open_plan_handoff(artifact),
+            None => self.cement(LiveContent::Notice(
+                "Plan response is not finalized. Ask the plan agent to finish with a non-empty `## Implementation Plan` section and nothing after it.".to_string(),
+            )),
+        }
     }
 
     pub fn on_prompt_turn_cancelled(&mut self) {

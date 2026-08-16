@@ -4,7 +4,8 @@
 
 #[cfg(test)]
 mod system_prompt {
-    use crate::context::system_message;
+    use crate::context::{ContextAssembler, system_message};
+    use crate::store::{Message, Role};
     use std::path::Path;
 
     /// The workspace root is the one fact the model cannot derive, and the
@@ -12,13 +13,71 @@ mod system_prompt {
     /// tool calls rejected, and recovered only by shelling out to `pwd`.
     #[test]
     fn the_system_message_states_the_workspace_root_and_that_paths_may_be_relative() {
-        let message = system_message("You are an expert.", Path::new("/w/project"));
+        let message = system_message(
+            "You are an expert.",
+            Path::new("/w/project"),
+            &crate::agent::AgentCapabilitySnapshot::new(
+                "build",
+                vec!["read_file".into(), "write_file".into()],
+            ),
+        );
         assert!(message.starts_with("You are an expert."), "{message}");
         assert!(message.contains("complete and authoritative"), "{message}");
         assert!(message.contains("earlier message's claims"), "{message}");
         assert!(message.contains("no tools are available"), "{message}");
         assert!(message.contains("/w/project"), "{message}");
         assert!(message.contains("relative"), "{message}");
+    }
+
+    #[test]
+    fn capability_names_are_sorted_and_the_no_tools_case_is_explicit() {
+        let sorted = system_message(
+            "agent prompt",
+            Path::new("/workspace"),
+            &crate::agent::AgentCapabilitySnapshot::new(
+                "build",
+                vec!["write_file".into(), "read_file".into(), "read_file".into()],
+            ),
+        );
+        assert!(sorted.contains("Active agent: build"));
+        assert!(sorted.contains("Tools available in this request: read_file, write_file"));
+
+        let none = system_message(
+            "agent prompt",
+            Path::new("/workspace"),
+            &crate::agent::AgentCapabilitySnapshot::new("plan", Vec::new()),
+        );
+        assert!(none.contains("Tools available in this request: (none)"));
+    }
+
+    #[test]
+    fn current_capability_authority_is_the_first_message_before_chronological_history() {
+        let prepared = ContextAssembler {
+            system_prompt: "current build prompt",
+            workspace_root: Path::new("/workspace"),
+            capabilities: &crate::agent::AgentCapabilitySnapshot::new(
+                "build",
+                vec!["write_file".into()],
+            ),
+            budget: None,
+        }
+        .assemble(vec![Message {
+            role: Role::System,
+            content: "Earlier plan claim: no write_file".into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning: None,
+            tool_status: None,
+        }]);
+
+        assert_eq!(prepared.messages[0].role, Role::System);
+        assert!(prepared.messages[0]
+            .content
+            .contains("current request's agent identity and capability definitions are complete and authoritative"));
+        assert_eq!(
+            prepared.messages[1].content,
+            "Earlier plan claim: no write_file"
+        );
     }
 }
 

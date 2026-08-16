@@ -172,6 +172,30 @@ pub struct ReadRecord {
 /// accumulate across calls.
 type ReadLedger = Arc<Mutex<HashMap<PathBuf, ReadRecord>>>;
 
+/// The read ledger detached from its [`ExecutionContext`], so a blocking file
+/// worker can consult and update it inside the mutation lock it already holds.
+/// See [`ExecutionContext::read_ledger_handle`] for why that placement matters.
+#[derive(Debug, Clone)]
+pub struct ReadLedgerHandle(ReadLedger);
+
+impl ReadLedgerHandle {
+    fn ledger(&self) -> MutexGuard<'_, HashMap<PathBuf, ReadRecord>> {
+        self.0.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!("read ledger lock was poisoned; continuing with its contents");
+            poisoned.into_inner()
+        })
+    }
+
+    pub fn previous_read(&self, path: &Path) -> Option<ReadRecord> {
+        self.ledger().get(path).cloned()
+    }
+
+    pub fn note_read(&self, path: &Path, digest: String, lines: usize) {
+        self.ledger()
+            .insert(path.to_path_buf(), ReadRecord { digest, lines });
+    }
+}
+
 /// Tool-call ids whose result carries a re-fetchable artifact, keyed by the
 /// id the provider assigned the call that produced it.
 ///
@@ -246,6 +270,17 @@ impl ExecutionContext {
                 tracing::debug!(%raw_path, %error, "not forgetting an unresolvable read");
             }
         }
+    }
+
+    /// A handle to the read ledger that can cross into a blocking worker.
+    ///
+    /// `edit_file` both *checks* freshness and *refreshes* it after writing, and
+    /// both have to happen while it holds the path's mutation lock. Reading the
+    /// ledger on the async side instead leaves a window: two concurrent edits to
+    /// one file each capture the pre-edit digest, and whichever serializes
+    /// second is judged stale against a change its own sibling just made.
+    pub fn read_ledger_handle(&self) -> ReadLedgerHandle {
+        ReadLedgerHandle(Arc::clone(&self.read_ledger))
     }
 
     /// The ledger is a cache, so a panic in another thread must not take reads

@@ -252,7 +252,7 @@ impl AgentSpec {
         Self {
             name: "plan".to_string(),
             provider: String::new(),
-            system_prompt: "You are a software architecture planner. Analyze the request and produce a concrete implementation plan without modifying the workspace.".to_string(),
+            system_prompt: "You are a software architecture planner. Analyze the request and produce a concrete implementation plan without modifying the workspace. Your final response must end with an H2 section exactly titled `## Implementation Plan`. Put the complete, decision-ready plan in that section, and include nothing after it. Do not use that handoff format for intermediate responses; finalize the plan only when it is complete.".to_string(),
             tools: ToolFilter::Subset(vec![
                 "read_file".to_string(),
                 "list_directory".to_string(),

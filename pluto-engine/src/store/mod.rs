@@ -5,7 +5,7 @@ pub(crate) use sqlite::SqliteStore;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-use crate::agent::{AgentState, BudgetKind};
+use crate::agent::{AgentState, AgentTransition, BudgetKind};
 use crate::providers::ToolCall;
 use crate::providers::ToolCallId;
 
@@ -36,6 +36,8 @@ pub enum HistoryError {
     },
     #[error("invalid history entry for session {session_id:?}: {detail}")]
     InvalidEntry { session_id: String, detail: String },
+    #[error("invalid agent transition for session {session_id:?}: {detail}")]
+    InvalidTransition { session_id: String, detail: String },
     #[error("invalid agent state for session {session_id:?}: {source}")]
     InvalidState {
         session_id: String,
@@ -166,6 +168,9 @@ pub enum HistoryEntry {
     TurnInterrupted {
         cause: InterruptionCause,
     },
+    AgentTransition {
+        transition: AgentTransition,
+    },
 }
 
 impl HistoryEntry {
@@ -193,8 +198,33 @@ impl HistoryEntry {
                 reasoning: None,
                 tool_status: None,
             },
+            Self::AgentTransition { transition } => Message {
+                role: Role::System,
+                content: transition_annotation(&transition),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            },
         }
     }
+}
+
+fn transition_annotation(transition: &AgentTransition) -> String {
+    fn tools(snapshot: &crate::agent::AgentCapabilitySnapshot) -> String {
+        if snapshot.tools.is_empty() {
+            "(none)".to_string()
+        } else {
+            snapshot.tools.join(", ")
+        }
+    }
+    format!(
+        "The active agent changed from '{}' (tools: {}) to '{}' (tools: {}). This transition is system context, not user-authored transcript content.",
+        transition.before.agent,
+        tools(&transition.before),
+        transition.after.agent,
+        tools(&transition.after),
+    )
 }
 
 /// The directory a session ran in, canonicalized so one project cannot become
@@ -280,6 +310,11 @@ pub(crate) trait HistoryStore: Send + Sync {
     }
     async fn save_message(&self, session_id: &str, msg: Message) -> Result<()>;
     async fn save_messages(&self, session_id: &str, messages: &[Message]) -> Result<()>;
+    async fn save_agent_transition(
+        &self,
+        session_id: &str,
+        transition: AgentTransition,
+    ) -> Result<()>;
     async fn get_state(&self, session_id: &str) -> Result<AgentState>;
     async fn update_state(&self, session_id: &str, state: AgentState) -> Result<()>;
 

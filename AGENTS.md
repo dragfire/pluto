@@ -122,6 +122,14 @@ Applies everywhere, not only to the proptest sweep below.
   observable across a process, a restart, or real key routing, a unit test
   asserting the predicate is documentation, not a guard — write both and say
   which is which.
+- Draw at least one mutation from the code, not from the list of bugs you
+  already know about. Passing the rule above proves only that a test catches
+  the defects you thought to reintroduce, and that list comes from the same
+  assumptions that wrote the test — so it is blind in exactly the places the
+  test is. Read the loop bounds, the comparison operators, and the slice
+  indices, and mutate those instead. A non-exhaustive scan survived four
+  rounds of "verify it can fail" this way, because every mutation tried was a
+  defect already understood.
 
 ## Test gate (pluto-cli and pluto-tui UI)
 - UI unit tests + goldens are under `pluto-cli/src/ui/`; framework and markdown

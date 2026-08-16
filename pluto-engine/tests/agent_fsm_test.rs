@@ -96,6 +96,48 @@ impl LlmProvider for MockProvider {
     }
 }
 
+/// A provider that scripts a distinct event sequence per request, so a test can
+/// drive a turn that makes more than one call — which is what it takes to reach
+/// context assembly a second time, and therefore to reach trimming.
+#[derive(Debug)]
+struct MultiTurnProvider {
+    name: &'static str,
+    turns: Mutex<std::collections::VecDeque<Vec<StreamEvent>>>,
+}
+
+impl MultiTurnProvider {
+    fn new(name: &'static str, turns: Vec<Vec<StreamEvent>>) -> Self {
+        Self {
+            name,
+            turns: Mutex::new(turns.into()),
+        }
+    }
+}
+
+impl Named for MultiTurnProvider {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+#[async_trait]
+impl LlmProvider for MultiTurnProvider {
+    async fn stream(
+        &self,
+        _history: &[Message],
+        _tools: &[serde_json::Value],
+        _options: LlmRequestOptions,
+    ) -> std::result::Result<TokenStream, ProviderError> {
+        let events = self.turns.lock().unwrap().pop_front().unwrap_or_default();
+        let s = stream! {
+            for event in events {
+                yield Ok(event);
+            }
+        };
+        Ok(Box::pin(s))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Mock Tool
 // ---------------------------------------------------------------------------
@@ -240,6 +282,7 @@ mod transition_idle {
                 calls: vec![],
                 stop_reason: Some(pluto_engine::providers::StopReason::EndTurn),
                 produced_text: false,
+                response: String::new(),
             },
             AgentInput::LlmFailed("err".into()),
             AgentInput::LlmCancelled,
@@ -310,6 +353,7 @@ mod transition_awaiting_llm {
                 calls: vec![],
                 stop_reason: Some(pluto_engine::providers::StopReason::EndTurn),
                 produced_text: false,
+                response: String::new(),
             },
         );
         assert_eq!(next, AgentState::Idle);
@@ -329,6 +373,7 @@ mod transition_awaiting_llm {
                 calls,
                 stop_reason: Some(pluto_engine::providers::StopReason::ToolCalls),
                 produced_text: true,
+                response: String::new(),
             },
         );
         let expected_pending = HashSet::from([ToolCallId::from("a")]);
@@ -568,6 +613,7 @@ mod transition_executing_tools {
                 calls: vec![],
                 stop_reason: Some(pluto_engine::providers::StopReason::EndTurn),
                 produced_text: false,
+                response: String::new(),
             },
             AgentInput::LlmFailed("err".into()),
             AgentInput::LlmCancelled,
@@ -620,6 +666,7 @@ mod transition_faulted {
                 calls: vec![],
                 stop_reason: Some(pluto_engine::providers::StopReason::EndTurn),
                 produced_text: false,
+                response: String::new(),
             },
             AgentInput::LlmFailed("late".into()),
             AgentInput::LlmCancelled,
@@ -1158,7 +1205,7 @@ mod run_loop_integration {
                         assert_eq!(status, pluto_engine::agent::ToolStatus::Ok);
                     }
                     AgentEvent::Error(message) => panic!("unexpected error: {message}"),
-                    AgentEvent::PromptTurnComplete => break,
+                    AgentEvent::PromptTurnComplete { .. } => break,
                     _ => {}
                 }
             }
@@ -1181,7 +1228,7 @@ mod run_loop_integration {
                     AgentEvent::ToolResult { id, status, .. } if id == "auto-second" => {
                         assert_eq!(status, pluto_engine::agent::ToolStatus::Ok);
                     }
-                    AgentEvent::PromptTurnComplete => break,
+                    AgentEvent::PromptTurnComplete { .. } => break,
                     _ => {}
                 }
             }
@@ -1564,7 +1611,7 @@ tools = "maybe"
             tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
         {
             events.push(event.clone());
-            if matches!(event, AgentEvent::PromptTurnComplete) {
+            if matches!(event, AgentEvent::PromptTurnComplete { .. }) {
                 break;
             }
         }
@@ -1573,7 +1620,7 @@ tools = "maybe"
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, AgentEvent::PromptTurnComplete))
+                .any(|e| matches!(e, AgentEvent::PromptTurnComplete { .. }))
         );
         assert_eq!(runner.state(&session_id).await.unwrap(), AgentState::Idle);
         let history = runner.history(&session_id).await.unwrap();
@@ -1620,7 +1667,9 @@ tools = "maybe"
             events.push(event.clone());
             if matches!(
                 event,
-                AgentEvent::PromptTurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+                AgentEvent::PromptTurnComplete { .. }
+                    | AgentEvent::Notice(_)
+                    | AgentEvent::Error(_)
             ) {
                 break;
             }
@@ -1647,7 +1696,7 @@ tools = "maybe"
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::PromptTurnComplete)),
+                .any(|event| matches!(event, AgentEvent::PromptTurnComplete { .. })),
             "an empty turn must not complete as if it answered"
         );
         assert!(
@@ -1693,7 +1742,9 @@ tools = "maybe"
             events.push(event.clone());
             if matches!(
                 event,
-                AgentEvent::PromptTurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+                AgentEvent::PromptTurnComplete { .. }
+                    | AgentEvent::Notice(_)
+                    | AgentEvent::Error(_)
             ) {
                 break;
             }
@@ -1714,7 +1765,7 @@ tools = "maybe"
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::PromptTurnComplete))
+                .any(|event| matches!(event, AgentEvent::PromptTurnComplete { .. }))
         );
         assert!(
             !events
@@ -1762,7 +1813,9 @@ tools = "maybe"
             events.push(event.clone());
             if matches!(
                 event,
-                AgentEvent::PromptTurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+                AgentEvent::PromptTurnComplete { .. }
+                    | AgentEvent::Notice(_)
+                    | AgentEvent::Error(_)
             ) {
                 break;
             }
@@ -1771,7 +1824,7 @@ tools = "maybe"
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::PromptTurnComplete))
+                .any(|event| matches!(event, AgentEvent::PromptTurnComplete { .. }))
         );
         assert!(
             !events
@@ -1822,7 +1875,9 @@ tools = "maybe"
             events.push(event.clone());
             if matches!(
                 event,
-                AgentEvent::PromptTurnComplete | AgentEvent::Notice(_) | AgentEvent::Error(_)
+                AgentEvent::PromptTurnComplete { .. }
+                    | AgentEvent::Notice(_)
+                    | AgentEvent::Error(_)
             ) {
                 break;
             }
@@ -1899,7 +1954,7 @@ tools = "maybe"
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::PromptTurnComplete)),
+                .any(|event| matches!(event, AgentEvent::PromptTurnComplete { .. })),
             "an empty turn must not complete as if it answered: {events:?}"
         );
         assert!(
@@ -1989,7 +2044,7 @@ tools = "maybe"
         assert!(
             !events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::PromptTurnComplete))
+                .any(|event| matches!(event, AgentEvent::PromptTurnComplete { .. }))
         );
         assert_eq!(
             runner.state("test-tools-then-truncated").await.unwrap(),
@@ -2029,7 +2084,7 @@ tools = "maybe"
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, AgentEvent::PromptTurnComplete)),
+                .any(|event| matches!(event, AgentEvent::PromptTurnComplete { .. })),
             "events: {events:?}"
         );
         assert!(notices(&events).is_empty(), "events: {events:?}");
@@ -2618,7 +2673,7 @@ tools = "maybe"
                 loop {
                     match event_rx.recv().await.unwrap() {
                         AgentEvent::Error(message) => panic!("unexpected fault: {message}"),
-                        AgentEvent::PromptTurnComplete => break,
+                        AgentEvent::PromptTurnComplete { .. } => break,
                         _ => {}
                     }
                 }
@@ -2712,7 +2767,7 @@ tools = "maybe"
                         panic!("the follow-up prompt inherited a spent budget")
                     }
                     AgentEvent::Error(message) => panic!("failed on continuation: {message}"),
-                    AgentEvent::PromptTurnComplete => break,
+                    AgentEvent::PromptTurnComplete { .. } => break,
                     _ => {}
                 }
             }
@@ -2851,7 +2906,7 @@ tools = "maybe"
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 let event = event_rx.recv().await.unwrap();
-                let complete = matches!(event, AgentEvent::PromptTurnComplete);
+                let complete = matches!(event, AgentEvent::PromptTurnComplete { .. });
                 events.push(event);
                 if complete {
                     break;
@@ -2933,7 +2988,7 @@ tools = "maybe"
             loop {
                 match event_rx.recv().await.unwrap() {
                     AgentEvent::SteerApplied { id } => applied.push(id.as_str().to_string()),
-                    AgentEvent::PromptTurnComplete => break,
+                    AgentEvent::PromptTurnComplete { .. } => break,
                     AgentEvent::Error(message) => panic!("unexpected error: {message}"),
                     _ => {}
                 }
@@ -3425,6 +3480,34 @@ tools = "maybe"
             assert_eq!(runner.selection().model, "mock");
         }
 
+        #[tokio::test]
+        async fn selecting_the_active_agent_is_accepted_without_a_duplicate_transition() {
+            let provider = MockProvider::new("mock", vec![]);
+            let (runner, input_tx, input_rx, mut event_rx) =
+                build_mock_runner(provider, vec![]).await;
+            let runner = Arc::new(
+                Arc::try_unwrap(runner)
+                    .unwrap_or_else(|_| panic!("sole owner"))
+                    .with_spec_resolver(resolver()),
+            );
+            let loop_runner = Arc::clone(&runner);
+            let handle =
+                tokio::spawn(async move { loop_runner.run_loop("same-agent", input_rx).await });
+
+            runner.request_agent_switch("test").await.unwrap();
+            let accepted = wait_for(&mut event_rx, |event| {
+                matches!(event, AgentEvent::AgentSwitchAccepted { agent } if agent == "test")
+            })
+            .await;
+            assert!(
+                matches!(accepted, AgentEvent::AgentSwitchAccepted { agent } if agent == "test")
+            );
+            assert!(runner.history("same-agent").await.unwrap().is_empty());
+
+            input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
+            handle.await.unwrap().unwrap();
+        }
+
         /// A switch changes the request authority, but durable history still
         /// contains answers produced by the previous agent. The current
         /// system framing must tell the model which identity and schemas win;
@@ -3485,7 +3568,7 @@ tools = "maybe"
                 .await
                 .unwrap();
             wait_for(&mut event_rx, |event| {
-                matches!(event, AgentEvent::PromptTurnComplete)
+                matches!(event, AgentEvent::PromptTurnComplete { .. })
             })
             .await;
 
@@ -3500,7 +3583,7 @@ tools = "maybe"
                 .await
                 .unwrap();
             wait_for(&mut event_rx, |event| {
-                matches!(event, AgentEvent::PromptTurnComplete)
+                matches!(event, AgentEvent::PromptTurnComplete { .. })
             })
             .await;
 
@@ -3532,6 +3615,26 @@ tools = "maybe"
             };
             assert_eq!(names(&tool_sets[0]), ["read_file"]);
             assert_eq!(names(&tool_sets[1]), ["edit_file", "read_file"]);
+
+            let durable = runner.history("capability-switch").await.unwrap();
+            let transition_index = durable
+                .iter()
+                .position(|message| {
+                    message.role == Role::System
+                        && message.content.contains("from 'reader'")
+                        && message.content.contains("to 'build'")
+                })
+                .expect("accepted switch is durable system history");
+            let old_answer_index = durable
+                .iter()
+                .position(|message| message.content.contains("I cannot modify files"))
+                .expect("old agent response remains in history");
+            let follow_up_index = durable
+                .iter()
+                .rposition(|message| message.role == Role::User)
+                .expect("follow-up prompt remains in history");
+            assert!(old_answer_index < transition_index);
+            assert!(transition_index < follow_up_index);
 
             input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
             handle.await.unwrap().unwrap();
@@ -3926,7 +4029,7 @@ tools = "maybe"
             let completed = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     match event_rx.recv().await.unwrap() {
-                        AgentEvent::PromptTurnComplete => break,
+                        AgentEvent::PromptTurnComplete { .. } => break,
                         AgentEvent::BudgetExhausted { kind, usage, .. } => panic!(
                             "approval latency was charged to the budget: {kind:?}, {usage:?}"
                         ),
@@ -4177,7 +4280,7 @@ tools = "maybe"
                         }
                         // Nonterminal: the prompt turn runs to a normal
                         // completion despite the unenforceable cap.
-                        AgentEvent::PromptTurnComplete => break,
+                        AgentEvent::PromptTurnComplete { .. } => break,
                         AgentEvent::BudgetExhausted { kind, .. } => {
                             panic!(
                                 "an unenforceable token cap must not stop the prompt turn: {kind:?}"
@@ -4196,5 +4299,129 @@ tools = "maybe"
             input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
             handle.await.unwrap().unwrap();
         }
+    }
+    /// A real history trim must revoke the evidence a mutation established.
+    ///
+    /// Driven through the runner's own trim handling, not a hand-placed
+    /// `forget_call`. An earlier version of this guard performed a real write
+    /// and then called `forget_call` itself, which proved the runner *records*
+    /// artifacts but never that anything invalidates them: deleting the trim
+    /// loop entirely left it green.
+    ///
+    /// Here the write result is large, the history budget is small, and the
+    /// second request's assembly elides that result. The runner turns the
+    /// elided call ids into `forget_call`, and the next edit must be refused.
+    #[tokio::test]
+    async fn a_real_history_trim_revokes_the_evidence_a_write_established() {
+        let workspace = tempfile::tempdir().unwrap();
+        let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+        let target = context.workspace_root.join("subject.txt");
+        let ledger = context.read_ledger_handle();
+
+        // Large enough that its tool result cannot survive the budget below.
+        let bulk: String = (0..600)
+            .map(|i| format!("line {i} of the subject\n"))
+            .collect();
+
+        let provider = MultiTurnProvider::new(
+            "mock",
+            vec![
+                vec![
+                    StreamEvent::ToolCalls(vec![ToolCall {
+                        id: "write-1".into(),
+                        name: "write_file".to_string(),
+                        args: serde_json::json!({
+                            "absolute_path": target, "content": bulk, "mode": "create"
+                        })
+                        .to_string(),
+                    }]),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                        usage: None,
+                    },
+                ],
+                vec![
+                    StreamEvent::TextChunk("done".to_string()),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                        usage: None,
+                    },
+                ],
+            ],
+        );
+
+        let store = Arc::new(History::in_memory().await.unwrap());
+        let mut providers: LlmProviderRegistry = Registry::new();
+        providers.register("mock", Arc::new(provider));
+        let mut tool_reg: ToolRegistry = Registry::new();
+        tool_reg.add(Arc::new(pluto_engine::tools::fs::WriteFileTool));
+        tool_reg.add(Arc::new(pluto_engine::tools::fs::EditFileTool));
+        let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(256);
+        let (input_tx, input_rx) = mpsc::channel::<AgentInput>(256);
+        let spec: Arc<dyn Agent> = Arc::new(AgentSpec {
+            name: "test".to_string(),
+            provider: "mock".to_string(),
+            system_prompt: "You are a test agent.".to_string(),
+            tools: ToolFilter::All,
+            budget: PromptTurnBudget::default(),
+            // The smallest budget that can assemble a request at all, which
+            // the bulky write result above cannot fit inside.
+            max_history_bytes: Some(4096),
+        });
+        let runner = Arc::new(AgentRunner::new(
+            store,
+            providers,
+            tool_reg,
+            context,
+            event_tx,
+            input_tx.clone(),
+            spec,
+        ));
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle = tokio::spawn(async move { loop_runner.run_loop("trim", input_rx).await });
+
+        input_tx
+            .send(AgentInput::Prompt("write it".to_string()))
+            .await
+            .unwrap();
+
+        // Wait for the turn to finish, which is after the second request has
+        // been assembled — the point at which trimming happens.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let AgentEvent::PromptTurnComplete { .. } = event_rx.recv().await.unwrap() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the turn never completed");
+
+        assert!(target.exists(), "the write must have happened");
+        assert!(
+            ledger.previous_read(&target).is_none(),
+            "a trim that elided the write result must have revoked its evidence"
+        );
+
+        let refused = pluto_engine::tools::fs::EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "absolute_path": target,
+                    "edits": [{ "old_text": "line 0 of the subject", "new_text": "LINE 0" }]
+                })
+                .to_string(),
+                runner.execution_context(),
+                pluto_engine::tools::ExecutionGrant::sandboxed(),
+            )
+            .await
+            .expect_err("evidence revoked by a trim must not still authorize an edit");
+        assert!(
+            refused
+                .to_string()
+                .contains("has not been read in this session"),
+            "{refused}"
+        );
+
+        loop_handle.abort();
     }
 }

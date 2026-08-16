@@ -12,9 +12,9 @@ use tokio_util::task::AbortOnDropHandle;
 use super::budget::{BudgetKind, PromptTurnBudgetTracker};
 use super::fsm::transition;
 use super::protocol::{
-    AgentEvent, AgentInput, AgentState, ApprovalCall, ApprovalDecision, LlmPhase,
-    MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerRejection, SteerRequest, ToolBatchCall,
-    ToolStatus,
+    AgentCapabilitySnapshot, AgentEvent, AgentInput, AgentState, AgentTransition, ApprovalCall,
+    ApprovalDecision, LlmPhase, MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerRejection,
+    SteerRequest, ToolBatchCall, ToolStatus,
 };
 use super::spec::{Agent, ToolFilter};
 use super::{AgentError, Result};
@@ -209,6 +209,13 @@ impl AgentRunner {
         self
     }
 
+    /// The context tools run in, for callers that need to observe or invalidate
+    /// what a completed call established — the history trim reaches the read
+    /// ledger through here.
+    pub fn execution_context(&self) -> &ExecutionContext {
+        &self.execution_context
+    }
+
     /// Replace the provider registry and the resolver that selects from it.
     ///
     /// The pair is replaced together and under one lock ordering, because a
@@ -300,6 +307,46 @@ impl AgentRunner {
             "switched active selection"
         );
         *self.active.write().expect("agent spec lock poisoned") = Active { selection, spec };
+        Ok(())
+    }
+
+    fn capability_snapshot(&self, spec: &dyn Agent) -> AgentCapabilitySnapshot {
+        AgentCapabilitySnapshot::new(
+            spec.name(),
+            self.tools
+                .exposed_tool_names(|name| spec.allowed_tools().is_allowed(name)),
+        )
+    }
+
+    /// Persist the transition before publishing the new active behavior. A
+    /// failed write therefore leaves both runtime state and durable history on
+    /// the old agent.
+    async fn apply_agent_for_session(
+        &self,
+        session_id: &str,
+        selection: AgentSelection,
+    ) -> Result<()> {
+        let target = self.resolve(&selection)?;
+        let before = {
+            let active = self
+                .active
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.capability_snapshot(active.spec.as_ref())
+        };
+        let after = self.capability_snapshot(target.as_ref());
+        if before.agent != after.agent {
+            self.history_store
+                .save_agent_transition(session_id, AgentTransition::new(before, after))
+                .await?;
+        }
+        *self
+            .active
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Active {
+            selection,
+            spec: target,
+        };
         Ok(())
     }
 
@@ -522,7 +569,8 @@ impl AgentRunner {
     }
 
     pub async fn emit(&self, event: AgentEvent) -> Result<()> {
-        tracing::debug!("emit: {:?}", event);
+        let event_kind: &'static str = (&event).into();
+        tracing::debug!(event_kind, "emitting agent event");
         self.event_tx.send(event).await?;
         Ok(())
     }
@@ -754,8 +802,9 @@ impl AgentRunner {
                     let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
                     match (expired, preempts_budget(&input)) {
                         (true, false) => {
+                            let input_kind: &'static str = input.as_ref().into();
                             tracing::debug!(
-                                ?input,
+                                input_kind,
                                 "dropping internal input that lost the active-time deadline"
                             );
                             None
@@ -804,7 +853,8 @@ impl AgentRunner {
                 }
                 state = AgentState::Idle;
                 approval_decisions.clear();
-                self.apply_pending_agent(&mut pending_agent).await?;
+                self.apply_pending_agent(session_id, &mut pending_agent)
+                    .await?;
                 continue;
             };
             let previous = state.clone();
@@ -827,7 +877,7 @@ impl AgentRunner {
                         .await?;
                     }
                     Ok(_) if matches!(state, AgentState::Idle | AgentState::Faulted(_)) => {
-                        self.apply(target).await?;
+                        self.apply_agent_for_session(session_id, target).await?;
                         self.emit(AgentEvent::AgentSwitchAccepted { agent }).await?;
                     }
                     Ok(_) => {
@@ -937,7 +987,8 @@ impl AgentRunner {
                 state = AgentState::Idle;
                 tracker = None;
                 approval_decisions.clear();
-                self.apply_pending_agent(&mut pending_agent).await?;
+                self.apply_pending_agent(session_id, &mut pending_agent)
+                    .await?;
                 continue;
             }
 
@@ -1174,7 +1225,8 @@ impl AgentRunner {
                 }
                 state = AgentState::Idle;
                 approval_decisions.clear();
-                self.apply_pending_agent(&mut pending_agent).await?;
+                self.apply_pending_agent(session_id, &mut pending_agent)
+                    .await?;
                 continue;
             }
 
@@ -1367,6 +1419,7 @@ impl AgentRunner {
                         calls,
                         stop_reason,
                         produced_text,
+                        response,
                         // Already folded into the tracker above; this arm only
                         // decides how a reply-less turn is announced.
                         usage: _,
@@ -1379,7 +1432,10 @@ impl AgentRunner {
                         // closed on reasoning alone still leaves the user
                         // without a reply, and cemented tool rails above a
                         // silent end read as a turn that is still thinking.
-                        self.emit(AgentEvent::PromptTurnComplete).await?;
+                        self.emit(AgentEvent::PromptTurnComplete {
+                            response: response.clone(),
+                        })
+                        .await?;
                     } else {
                         match stop_reason {
                             // The provider closed the stream without a `Done`
@@ -1431,7 +1487,8 @@ impl AgentRunner {
                 }
                 tracker = None;
                 approval_decisions.clear();
-                self.apply_pending_agent(&mut pending_agent).await?;
+                self.apply_pending_agent(session_id, &mut pending_agent)
+                    .await?;
             }
         }
 
@@ -1498,12 +1555,16 @@ impl AgentRunner {
     /// Re-resolved rather than replayed from the resolve done at queue time:
     /// the model may have been switched in between, and a stale spec would run
     /// the new agent against the old model's provider and history budget.
-    async fn apply_pending_agent(&self, pending: &mut Option<String>) -> Result<()> {
+    async fn apply_pending_agent(
+        &self,
+        session_id: &str,
+        pending: &mut Option<String>,
+    ) -> Result<()> {
         let Some(agent) = pending.take() else {
             return Ok(());
         };
         let target = AgentSelection::new(agent.clone(), self.selection().model);
-        let event = match self.apply(target).await {
+        let event = match self.apply_agent_for_session(session_id, target).await {
             Ok(()) => AgentEvent::AgentSwitchAccepted { agent },
             Err(error) => AgentEvent::AgentSwitchRejected {
                 agent,
@@ -1706,6 +1767,7 @@ impl AgentRunner {
                 let schemas = this
                     .tools
                     .schemas_matching(|name| allowed_tools.is_allowed(name));
+                let capabilities = this.capability_snapshot(spec.as_ref());
                 let resolved = spec.resolved_history_budget();
                 let budget = match resolved {
                     ResolvedHistoryBudget::Explicit(bytes) => Some(bytes),
@@ -1714,6 +1776,7 @@ impl AgentRunner {
                             let system_bytes = system_message(
                                 spec.system_prompt(),
                                 &this.execution_context.workspace_root,
+                                &capabilities,
                             ).len();
                             let schema_bytes = serde_json::to_vec(&schemas).map_err(|error| {
                                 AgentError::Configuration(format!("unable to size tool schemas: {error}"))
@@ -1732,6 +1795,7 @@ impl AgentRunner {
                 let assembler = ContextAssembler {
                     system_prompt: spec.system_prompt(),
                     workspace_root: &this.execution_context.workspace_root,
+                    capabilities: &capabilities,
                     budget,
                 };
                 let prepared = assembler.assemble(history);
@@ -1801,6 +1865,7 @@ impl AgentRunner {
                                 // Computed before the move: `assistant_text`
                                 // is consumed by the save below.
                                 let produced_text = !assistant_text.is_empty();
+                                let response = assistant_text.clone();
                                 save_assistant_turn(
                                     this.history_store.as_ref(),
                                     &session_id,
@@ -1811,6 +1876,7 @@ impl AgentRunner {
                                 .await?;
                                 input_tx.send(AgentInput::LlmCompleted {
                                     calls,
+                                    response,
                                     // The stream closed without ever saying
                                     // why (no `Done` event).
                                     stop_reason: None,
@@ -1876,6 +1942,7 @@ impl AgentRunner {
                                         return Err(error);
                                     }
                                     let produced_text = !assistant_text.is_empty();
+                                    let response = assistant_text.clone();
                                     save_assistant_turn(
                                         this.history_store.as_ref(),
                                         &session_id,
@@ -1886,6 +1953,7 @@ impl AgentRunner {
                                     .await?;
                                     input_tx.send(AgentInput::LlmCompleted {
                                         calls,
+                                        response,
                                         stop_reason: Some(stop_reason),
                                         produced_text,
                                         usage,
@@ -2112,10 +2180,16 @@ fn drain_prompt_turn_inputs(
 ) {
     while let Ok(input) = input_rx.try_recv() {
         if preempts_budget(&input) {
-            tracing::debug!(?input, reason, "preserving control input across cleanup");
+            let input_kind: &'static str = (&input).into();
+            tracing::debug!(
+                input_kind,
+                reason,
+                "preserving control input across cleanup"
+            );
             deferred.push_back(input);
         } else {
-            tracing::debug!(?input, reason, "dropping input queued during cleanup");
+            let input_kind: &'static str = (&input).into();
+            tracing::debug!(input_kind, reason, "dropping input queued during cleanup");
         }
     }
 }
@@ -2194,11 +2268,28 @@ fn unresolved_calls(state: &AgentState) -> Vec<ToolCallId> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentInput, HashSet, VecDeque, drain_prompt_turn_inputs, preempts_budget, resolve_grant,
+        AgentEvent, AgentInput, HashSet, VecDeque, drain_prompt_turn_inputs, preempts_budget,
+        resolve_grant,
     };
     use crate::providers::ToolCallId;
     use crate::tools::{ApprovalPolicy, ApprovalReason, ExecutionPolicy, GrantResolution};
     use tokio::sync::mpsc;
+
+    #[test]
+    fn diagnostic_kinds_are_stable_snake_case_and_ignore_payloads() {
+        let event = AgentEvent::PromptTurnComplete {
+            response: "secret response".to_string(),
+        };
+        let input = AgentInput::AgentSwitchRequested {
+            agent: "secret agent".to_string(),
+        };
+
+        let event_kind: &'static str = (&event).into();
+        let input_kind: &'static str = (&input).into();
+
+        assert_eq!(event_kind, "prompt_turn_complete");
+        assert_eq!(input_kind, "agent_switch_requested");
+    }
 
     /// Ending a prompt turn invalidates its background traffic but says nothing
     /// about what the frontend asked for. A `ShutdownRequested` swallowed here

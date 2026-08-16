@@ -68,6 +68,29 @@ old/new text, digest conflicts, non-UTF-8 input, special files, and oversized
 results fail without mutation. Per-edit validation failures are reported
 together so every invalid entry can be corrected in one retry.
 
+Anchors are only matched against a file this session can vouch for. A path that
+has not been read whole, or that has changed since it was read, is refused
+before any hunk is resolved — an anchor is a claim about bytes on disk, and
+neither case supports the claim. A `read_file`, a `write_file`, or a preceding
+`edit_file` all satisfy it, as does passing an `expected_sha256` that matches,
+which is the route for a caller working from ranged reads. The check and the
+post-write refresh both happen under the path's mutation lock, so concurrent
+edits to one file are judged against each other rather than against a digest a
+sibling has already superseded.
+
+Line endings are canonicalized toward the file: on a consistently-CRLF file an
+LF-anchored hunk still matches, and the file stays CRLF. Mixed files are matched
+literally, since there is no convention to preserve.
+
+A hunk that fails to match is classified rather than merely reported missing:
+if `new_text` is already present exactly once the hunk is named as already
+applied, and if `old_text` matches uniquely once whitespace is normalized the
+error gives the line range and echoes what the file actually reads. Only when
+neither holds does it fall back to a plain not-found — which says the anchor is
+simply wrong, without hedging about the file having moved, because the
+freshness gate has already proven it has not. Prefer the smallest unique
+`old_text`; large multi-line anchors are the usual cause of a drift miss.
+
 ## `bash`
 
 Runs a command through the configured external sandbox runner by default.

@@ -179,11 +179,17 @@ pub type Result<T> = std::result::Result<T, ToolError>;
 
 /// A re-fetchable artifact a tool's result reflects.
 ///
-/// Only `read_file` populates this today: the on-disk path a whole-file read
-/// returned. It exists so a later trim of the conversation can tell the
-/// session read ledger to forget the path *without re-parsing the call's JSON
-/// arguments* — the agent runtime has no business knowing what shape any
-/// tool's arguments take.
+/// Populated by every tool that establishes read-ledger evidence for a path:
+/// `read_file` for a whole-file read, and `write_file` and `edit_file` for the
+/// post-image each leaves behind. It exists so a later trim of the conversation
+/// can tell the session read ledger to forget the path *without re-parsing the
+/// call's JSON arguments* — the agent runtime has no business knowing what
+/// shape any tool's arguments take.
+///
+/// The two are a pair: a tool that touches the ledger without attaching this
+/// leaves evidence a trim can never revoke, so the freshness gate keeps
+/// vouching for bytes the model can no longer see. `edit_file` and
+/// `write_file` shipped exactly that way before they carried it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolResultMetadata {
     pub artifact_path: String,
@@ -238,9 +244,15 @@ impl ToolRegistry {
 
     /// Return schemas for tools accepted by `allowed`.
     pub fn schemas_matching(&self, allowed: impl Fn(&str) -> bool) -> Vec<serde_json::Value> {
-        self.items()
+        let mut tools = self
+            .items()
             .filter(|(_, tool)| allowed(tool.name()))
-            .map(|(_, tool)| {
+            .map(|(_, tool)| tool.clone())
+            .collect::<Vec<_>>();
+        tools.sort_by(|left, right| left.name().cmp(right.name()));
+        tools
+            .into_iter()
+            .map(|tool| {
                 serde_json::json!({
                     "type": "function",
                     "function": {
@@ -251,6 +263,20 @@ impl ToolRegistry {
                 })
             })
             .collect()
+    }
+
+    /// Names exposed by the same registry filter used to build provider
+    /// schemas. Keeping this derived from the registry, rather than the
+    /// configured filter strings, prevents stale claims after a switch.
+    pub fn exposed_tool_names(&self, allowed: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut names = self
+            .items()
+            .filter(|(_, tool)| allowed(tool.name()))
+            .map(|(_, tool)| tool.name().to_string())
+            .collect::<Vec<_>>();
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// Executes a single tool call, returning the tool's output on success or
@@ -367,13 +393,19 @@ mod tests {
         let schemas = registry.schemas_matching(|name| {
             matches!(name, "read_file" | "list_directory" | "search_files")
         });
-        let mut names = schemas
+        let names = schemas
             .iter()
             .map(|schema| schema["function"]["name"].as_str().unwrap())
             .collect::<Vec<_>>();
-        names.sort_unstable();
 
         assert_eq!(names, vec!["list_directory", "read_file", "search_files"]);
+        assert_eq!(
+            registry.exposed_tool_names(|name| {
+                matches!(name, "read_file" | "list_directory" | "search_files")
+            }),
+            vec!["list_directory", "read_file", "search_files"]
+        );
+        assert!(registry.exposed_tool_names(|_| false).is_empty());
     }
 
     #[test]
