@@ -855,6 +855,7 @@ mod tests {
             id: id.to_string(),
             messages,
             opening_prompt: "hello".to_string(),
+            workspace: None,
         }
     }
 

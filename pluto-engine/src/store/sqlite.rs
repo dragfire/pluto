@@ -10,7 +10,7 @@ use crate::{
     providers::ToolCallId,
     store::{
         HistoryEntry, HistoryError, HistoryStore, InterruptionCause, Message, Result, Role,
-        SessionSummary, ToolOutcome,
+        SessionSummary, ToolOutcome, WorkspaceKey,
     },
 };
 
@@ -28,7 +28,10 @@ impl SqliteStore {
     /// replacing the old `AwaitingUser`/`Finished` enum. Older rows cannot be
     /// deserialized into the new enum, so the `agent_states` table is wiped
     /// once on the first connect at v1.
-    const SCHEMA_VERSION: i64 = 5;
+    /// v6: binds a session to the workspace it ran in. Pre-v6 rows have no
+    /// workspace and stay that way — the directory a past session used was
+    /// never recorded and cannot be inferred.
+    const SCHEMA_VERSION: i64 = 6;
 
     pub(crate) async fn connect(path: &str) -> Result<Self> {
         let options = SqliteConnectOptions::new()
@@ -78,6 +81,15 @@ impl SqliteStore {
             "CREATE TABLE IF NOT EXISTS agent_states (
                    session_id TEXT PRIMARY KEY,
                    state_json TEXT NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS sessions (
+                   session_id TEXT PRIMARY KEY,
+                   workspace  TEXT NOT NULL
             )",
         )
         .execute(&pool)
@@ -216,10 +228,25 @@ impl SqliteStore {
                 "INSERT INTO schema_meta (key, value) VALUES ('version', ?)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             )
-            .bind(Self::SCHEMA_VERSION.to_string())
+            .bind("5")
             .execute(pool)
             .await?;
             tracing::info!(from = current.max(4), to = 5, "schema migration applied");
+        }
+
+        if current < 6 {
+            // The `sessions` table itself is created unconditionally on connect,
+            // so this step only records that the version is now 6. There is
+            // nothing to backfill: pre-v6 rows never recorded a directory, and
+            // guessing one would attach a session to a workspace it never ran in.
+            sqlx::query(
+                "INSERT INTO schema_meta (key, value) VALUES ('version', ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(Self::SCHEMA_VERSION.to_string())
+            .execute(pool)
+            .await?;
+            tracing::info!(from = current.max(5), to = 6, "schema migration applied");
         }
 
         Ok(())
@@ -491,16 +518,32 @@ impl HistoryStore for SqliteStore {
         Ok(cancelled)
     }
 
+    async fn register_session(&self, session_id: &str, workspace: &WorkspaceKey) -> Result<()> {
+        // `DO NOTHING`, not `DO UPDATE`: the binding records where the session
+        // was born. Resuming it from another directory must be reportable as a
+        // mismatch, which it cannot be once the row has been overwritten.
+        sqlx::query("INSERT INTO sessions (session_id, workspace) VALUES (?, ?) ON CONFLICT(session_id) DO NOTHING")
+            .bind(session_id)
+            .bind(workspace.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         // The opening prompt comes from the session's lowest-id user message,
         // which is the request that started it; ordering is by highest id, the
         // most recent activity.
-        let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+        //
+        // LEFT JOIN, so a session whose workspace was never recorded — every
+        // row written before v6 — still lists, with `workspace` as NULL.
+        let rows: Vec<(String, i64, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT m.session_id,
                     COUNT(*),
                     (SELECT content FROM messages
                       WHERE session_id = m.session_id AND role = 'user'
-                      ORDER BY id LIMIT 1)
+                      ORDER BY id LIMIT 1),
+                    (SELECT workspace FROM sessions WHERE session_id = m.session_id)
                FROM messages m
               GROUP BY m.session_id
               ORDER BY MAX(m.id) DESC",
@@ -510,10 +553,11 @@ impl HistoryStore for SqliteStore {
 
         Ok(rows
             .into_iter()
-            .map(|(id, messages, opening_prompt)| SessionSummary {
+            .map(|(id, messages, opening_prompt, workspace)| SessionSummary {
                 id,
                 messages: messages.max(0) as usize,
                 opening_prompt: opening_prompt.unwrap_or_default(),
+                workspace: workspace.map(WorkspaceKey::from),
             })
             .collect())
     }
@@ -535,6 +579,83 @@ mod tests {
             .await
             .unwrap();
         assert!(store.get_state("session").await.is_ok());
+    }
+
+    /// Upgrading an existing database must not orphan what is already in it.
+    /// The v6 store is opened against a database rewound to look like v5 —
+    /// sessions table gone, version stamped back — which is what every user's
+    /// `~/.pluto/pluto.db` looks like on the first launch after this change.
+    #[tokio::test]
+    async fn a_pre_v6_database_upgrades_and_keeps_its_sessions_listable() {
+        use crate::store::{Message, Role, WorkspaceKey};
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pluto.db");
+        let path = path.to_str().unwrap();
+
+        let store = SqliteStore::connect(path).await.unwrap();
+        store
+            .save_message(
+                "old",
+                Message {
+                    role: Role::User,
+                    content: "from before the upgrade".to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE sessions")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE schema_meta SET value = '5' WHERE key = 'version'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        drop(store);
+
+        let store = SqliteStore::connect(path).await.unwrap();
+
+        let version: String =
+            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'version'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(version, SqliteStore::SCHEMA_VERSION.to_string());
+
+        let sessions = store.list_sessions().await.unwrap();
+        let old = sessions.iter().find(|it| it.id == "old").expect("listable");
+        assert_eq!(old.messages, 1);
+        assert_eq!(
+            old.workspace, None,
+            "a pre-v6 session has no workspace and must not be given one"
+        );
+
+        // And the new table works on the upgraded database.
+        let workspace = WorkspaceKey::new(Path::new("/projects/pluto"));
+        store.register_session("new", &workspace).await.unwrap();
+        store
+            .save_message(
+                "new",
+                Message {
+                    role: Role::User,
+                    content: "after".to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .unwrap();
+        let sessions = store.list_sessions().await.unwrap();
+        let new = sessions.iter().find(|it| it.id == "new").unwrap();
+        assert_eq!(new.workspace, Some(workspace));
     }
 
     #[tokio::test]

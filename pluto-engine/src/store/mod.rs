@@ -2,7 +2,7 @@ mod sqlite;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 pub(crate) use sqlite::SqliteStore;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::agent::{AgentState, BudgetKind};
@@ -187,6 +187,63 @@ impl HistoryEntry {
     }
 }
 
+/// The directory a session ran in, canonicalized so one project cannot become
+/// two keys via `.`, a relative path, or a symlink.
+///
+/// A newtype rather than a bare `PathBuf` because equality here is a *policy*,
+/// not a path comparison: two spellings of one directory must match, and a git
+/// worktree must deliberately *not* match its main checkout — a worktree is a
+/// different working set, and collapsing the two is precisely the confusion
+/// this type exists to prevent. Nothing here consults git.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkspaceKey(String);
+
+impl WorkspaceKey {
+    /// Canonicalizes `path`, falling back to the path as given when it cannot
+    /// be resolved. A best-effort key still groups a session with the directory
+    /// the user named; dropping the record instead would lose it entirely.
+    pub fn new(path: &Path) -> Self {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|error| {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "workspace path could not be canonicalized; keying it as written"
+            );
+            path.to_path_buf()
+        });
+        Self(resolved.display().to_string())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn as_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+impl From<&Path> for WorkspaceKey {
+    fn from(path: &Path) -> Self {
+        Self::new(path)
+    }
+}
+
+/// Rebuilds a key from storage. Stored rows were canonicalized when written;
+/// re-canonicalizing on read would silently rewrite the key of a session whose
+/// directory has since been deleted or moved.
+impl From<String> for WorkspaceKey {
+    fn from(stored: String) -> Self {
+        Self(stored)
+    }
+}
+
+impl std::fmt::Display for WorkspaceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Enough of a stored session to identify it without loading its messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
@@ -194,6 +251,10 @@ pub struct SessionSummary {
     pub messages: usize,
     /// The session's opening request, which is what a person recognises it by.
     pub opening_prompt: String,
+    /// Where the session ran, or `None` for a row written before sessions were
+    /// bound to a workspace. Absent is not "nowhere": an unknown workspace must
+    /// stay listable and resumable, never filtered out as a mismatch.
+    pub workspace: Option<WorkspaceKey>,
 }
 
 #[async_trait]
@@ -221,6 +282,13 @@ pub(crate) trait HistoryStore: Send + Sync {
         unresolved: &[ToolCallId],
         cause: InterruptionCause,
     ) -> Result<Vec<ToolCallId>>;
+
+    /// Binds `session_id` to the workspace it runs in.
+    ///
+    /// Idempotent, and deliberately first-write-wins: a session's workspace is
+    /// the directory it was born in. Resuming it elsewhere must surface as a
+    /// mismatch, not quietly rewrite where it came from.
+    async fn register_session(&self, session_id: &str, workspace: &WorkspaceKey) -> Result<()>;
 
     /// Stored sessions, most recently active first.
     ///

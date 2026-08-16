@@ -6,7 +6,7 @@ use agent_client_protocol::schema::v1::ClientCapabilities;
 use agent_client_protocol::{ConnectionTo, Error as AcpError};
 use futures::future::join_all;
 use tokio_util::sync::CancellationToken;
-use pluto_engine::history::{HistoryEntry, SessionSelector};
+use pluto_engine::history::{HistoryEntry, SessionSelector, WorkspaceKey};
 use pluto_engine::runtime::{self, RuntimeOptions};
 
 use crate::AcpServeOptions;
@@ -45,6 +45,15 @@ impl AcpState {
         connection: ConnectionTo<agent_client_protocol::Client>,
     ) -> Result<Arc<SessionRuntime>, AcpError> {
         self.ensure_open()?;
+        // ACP takes the workspace from the client's request rather than the
+        // process cwd, so the binding is recorded from `cwd` here for the same
+        // reason it is recorded from `current_dir` in the TUI: a session must
+        // carry the directory it ran in.
+        self.options
+            .history
+            .register_session(&session_id, &WorkspaceKey::new(&cwd))
+            .await
+            .map_err(internal_error)?;
         let client_can_read_files = self.client_can_read_files().await;
         let parts = self.build_runtime(cwd.clone()).await?;
         let session = SessionRuntime::start(
