@@ -32,6 +32,11 @@ concrete failure scenarios. Do not modify the workspace.
 Markdown rather than a TOML string because a system prompt is prose: it wants
 paragraphs, lists, and a diff-readable history.
 
+Pluto appends runtime framing to that body on every provider request: the
+authoritative current tool set, workspace path rules, and tool-call concurrency
+behavior. This framing is not stored in session history, so a live agent switch
+replaces it on the next request without adding synthetic conversation messages.
+
 ### Keys
 
 | Key | Default | Notes |

@@ -456,14 +456,20 @@ pub(crate) fn pinned_prompts(history: &[Message], start: usize) -> Vec<Message> 
     }
 }
 
-/// The agent's system prompt plus the two things it cannot discover on its own:
-/// where the workspace is, and that its calls run concurrently.
+/// The agent's system prompt plus runtime facts it cannot discover reliably on
+/// its own: its current capabilities, where the workspace is, and that its
+/// calls run concurrently.
 ///
 /// Without the workspace root a model guesses — commonly `/home/user/...`, the
 /// most frequent working directory in training data — and burns several turns
 /// on rejected paths before shelling out to `pwd`. Tool paths may be relative,
 /// so saying so up front is cheaper than every tool call learning it the hard
 /// way.
+///
+/// Capability claims from an earlier agent remain in durable history after a
+/// live switch. The current request's tool definitions are the authority; if
+/// the system message does not say that, a model can repeat the previous
+/// agent's claim that it cannot edit even while edit tools are present.
 ///
 /// The batching sentence is the same kind of fact. Every call of a turn is
 /// dispatched concurrently, but nothing in the protocol tells the model that,
@@ -472,6 +478,10 @@ pub(crate) fn pinned_prompts(history: &[Message], start: usize) -> Vec<Message> 
 pub(crate) fn system_message(system_prompt: &str, workspace_root: &Path) -> String {
     format!(
         "{system_prompt}\n\n\
+         Only tools defined in this current request are available. This tool \
+         set is complete and authoritative; ignore any earlier message's \
+         claims about tool availability. If no tools are defined, no tools are \
+         available.\n\
          Workspace root: {}\n\
          All tool paths are resolved against this root. Prefer paths relative \
          to it; absolute paths must lie inside it, and anything outside is \

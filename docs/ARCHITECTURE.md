@@ -153,7 +153,9 @@ its own limits.
 immediately (`AgentSwitchAccepted`); otherwise it is held in a `run_loop`-local
 `Option` and applied at the next `Idle` (`AgentSwitchQueued`, then
 `AgentSwitchAccepted`). Deferring keeps one turn under one system prompt and one
-tool allowlist. The queue is a loop local rather than persisted state, because a
+tool allowlist. Each provider request declares its attached tool definitions
+authoritative over capability claims retained from an earlier agent in durable
+history. The queue is a loop local rather than persisted state, because a
 turn-scoped intent stored in `agent_states` would come back to life after an
 unrelated restart.
 

@@ -14,6 +14,9 @@ mod system_prompt {
     fn the_system_message_states_the_workspace_root_and_that_paths_may_be_relative() {
         let message = system_message("You are an expert.", Path::new("/w/project"));
         assert!(message.starts_with("You are an expert."), "{message}");
+        assert!(message.contains("complete and authoritative"), "{message}");
+        assert!(message.contains("earlier message's claims"), "{message}");
+        assert!(message.contains("no tools are available"), "{message}");
         assert!(message.contains("/w/project"), "{message}");
         assert!(message.contains("relative"), "{message}");
     }

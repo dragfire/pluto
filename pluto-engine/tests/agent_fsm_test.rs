@@ -2367,6 +2367,7 @@ tools = "maybe"
     struct ScriptedProvider {
         scripts: Mutex<std::collections::VecDeque<Vec<StreamEvent>>>,
         histories: Mutex<Vec<Vec<Message>>>,
+        tool_sets: Mutex<Vec<Vec<serde_json::Value>>>,
     }
 
     impl ScriptedProvider {
@@ -2374,11 +2375,16 @@ tools = "maybe"
             Self {
                 scripts: Mutex::new(scripts.into_iter().collect()),
                 histories: Mutex::new(Vec::new()),
+                tool_sets: Mutex::new(Vec::new()),
             }
         }
 
         fn histories(&self) -> Vec<Vec<Message>> {
             self.histories.lock().unwrap().clone()
+        }
+
+        fn tool_sets(&self) -> Vec<Vec<serde_json::Value>> {
+            self.tool_sets.lock().unwrap().clone()
         }
     }
 
@@ -2393,13 +2399,14 @@ tools = "maybe"
         async fn stream(
             &self,
             history: &[Message],
-            _tools: &[serde_json::Value],
+            tools: &[serde_json::Value],
             _options: LlmRequestOptions,
         ) -> std::result::Result<TokenStream, ProviderError> {
             // Once the script is exhausted, keep answering with a plain
             // end-turn so a test that over-sends prompts fails loudly on an
             // assertion instead of hanging forever waiting on a dead stream.
             self.histories.lock().unwrap().push(history.to_vec());
+            self.tool_sets.lock().unwrap().push(tools.to_vec());
             let events = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| {
                 vec![StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::EndTurn,
@@ -3387,6 +3394,7 @@ tools = "maybe"
             Arc::new(|selection: &pluto_engine::agent::AgentSelection| {
                 match selection.agent.as_str() {
                     "test" => Ok(spec("test", "mock", 80, ToolFilter::All)),
+                    "build" => Ok(spec("build", "mock", 80, ToolFilter::All)),
                     "reader" => Ok(spec(
                         "reader",
                         "mock",
@@ -3415,6 +3423,118 @@ tools = "maybe"
             // The model half is untouched by an agent switch — that is what
             // makes the two independent axes.
             assert_eq!(runner.selection().model, "mock");
+        }
+
+        /// A switch changes the request authority, but durable history still
+        /// contains answers produced by the previous agent. The current
+        /// system framing must tell the model which identity and schemas win;
+        /// otherwise it can repeat a read-only agent's stale capability claim
+        /// even though the build schemas are present.
+        #[tokio::test]
+        async fn the_request_after_a_switch_overrides_stale_capability_claims() {
+            let provider = Arc::new(ScriptedProvider::new(vec![
+                vec![
+                    StreamEvent::TextChunk(
+                        "I cannot modify files; I only have read_file.".to_string(),
+                    ),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                        usage: None,
+                    },
+                ],
+                vec![
+                    StreamEvent::TextChunk("Proceeding with the implementation.".to_string()),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                        usage: None,
+                    },
+                ],
+            ]));
+            let tools: Vec<Arc<dyn Tool>> = vec![
+                Arc::new(DelayedTool {
+                    name: "read_file",
+                    delay: Duration::ZERO,
+                }),
+                Arc::new(DelayedTool {
+                    name: "edit_file",
+                    delay: Duration::ZERO,
+                }),
+            ];
+            let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_context(
+                "mock",
+                provider.clone(),
+                tools,
+                ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            )
+            .await;
+            let runner = Arc::new(
+                Arc::try_unwrap(runner)
+                    .unwrap_or_else(|_| panic!("sole owner"))
+                    .with_spec_resolver(resolver()),
+            );
+            runner.set_agent("reader").await.unwrap();
+
+            let loop_runner = Arc::clone(&runner);
+            let handle =
+                tokio::spawn(
+                    async move { loop_runner.run_loop("capability-switch", input_rx).await },
+                );
+
+            input_tx
+                .send(AgentInput::Prompt("Can you implement this?".to_string()))
+                .await
+                .unwrap();
+            wait_for(&mut event_rx, |event| {
+                matches!(event, AgentEvent::PromptTurnComplete)
+            })
+            .await;
+
+            runner.request_agent_switch("build").await.unwrap();
+            wait_for(&mut event_rx, |event| {
+                matches!(event, AgentEvent::AgentSwitchAccepted { agent } if agent == "build")
+            })
+            .await;
+
+            input_tx
+                .send(AgentInput::Prompt("Implement the plan.".to_string()))
+                .await
+                .unwrap();
+            wait_for(&mut event_rx, |event| {
+                matches!(event, AgentEvent::PromptTurnComplete)
+            })
+            .await;
+
+            let histories = provider.histories();
+            assert_eq!(histories.len(), 2);
+            let switched_history = &histories[1];
+            assert!(switched_history.iter().any(|message| {
+                message.role == Role::Assistant && message.content.contains("I cannot modify files")
+            }));
+            let system = &switched_history[0];
+            assert_eq!(system.role, Role::System);
+            assert!(
+                system.content.contains("complete and authoritative"),
+                "{system:?}"
+            );
+            assert!(
+                system.content.contains("earlier message's claims"),
+                "{system:?}"
+            );
+
+            let tool_sets = provider.tool_sets();
+            let names = |tools: &[serde_json::Value]| {
+                let mut names = tools
+                    .iter()
+                    .map(|schema| schema["function"]["name"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>();
+                names.sort_unstable();
+                names
+            };
+            assert_eq!(names(&tool_sets[0]), ["read_file"]);
+            assert_eq!(names(&tool_sets[1]), ["edit_file", "read_file"]);
+
+            input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
+            handle.await.unwrap().unwrap();
         }
 
         #[tokio::test]
