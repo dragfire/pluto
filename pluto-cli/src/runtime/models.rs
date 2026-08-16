@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use pluto_engine::config::{EngineConfig, ModelDescriptor};
 use pluto_engine::credentials::SecretString;
-use pluto_engine::models::{ModelSource, ModelsFile, OpenRouterSource, SyncSummary, apply_sync};
+use pluto_engine::models::{ModelSource, ModelsFile, SyncSummary, apply_sync, source_for};
 
 use crate::config::ensure_config_file;
 use crate::paths::{config_path, models_path};
@@ -156,7 +156,7 @@ fn load_config() -> Result<EngineConfig> {
     EngineConfig::load(&path).with_context(|| format!("loading {}", path.display()))
 }
 
-/// Every provider this config can sync from.
+/// Every configured provider with a supported remote catalog.
 ///
 /// Only endpoints the config actually declares: the cache is keyed by provider
 /// and a model is only selectable once its endpoint exists, so syncing one the
@@ -165,25 +165,32 @@ fn sources(config: &EngineConfig, requested: Option<&str>) -> Result<Vec<Box<dyn
     let client = reqwest::Client::new();
     let mut sources: Vec<Box<dyn ModelSource>> = Vec::new();
 
-    // OpenRouter is the only shape implemented. `ModelSource` is the seam a
-    // second provider slots into; nothing above this function knows which
-    // provider it is talking to.
-    if requested.is_none_or(|name| name == "openrouter")
-        && let Some(openrouter) = config.providers.get("openrouter")
-    {
-        sources.push(Box::new(OpenRouterSource::new(
-            client,
-            "openrouter",
-            openrouter
-                .base_url
-                .clone()
-                .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string()),
-            openrouter.api_key.clone().or_else(|| {
-                std::env::var("OPENROUTER_API_KEY")
-                    .ok()
-                    .map(SecretString::from)
-            }),
-        )));
+    // OpenRouter and OpenCode expose model catalogs. LM Studio remains
+    // hand-configured because its local model list does not carry the
+    // capability metadata an agent needs.
+    for (name, endpoint) in config.providers.iter() {
+        if requested.is_some_and(|requested| requested != name)
+            || (requested.is_none() && !matches!(name, "openrouter" | "opencode"))
+        {
+            continue;
+        }
+        let base_url = endpoint.base_url.clone().or_else(|| match name {
+            "openrouter" => Some("https://openrouter.ai/api/v1".to_string()),
+            "opencode" => Some("https://opencode.ai/zen/v1".to_string()),
+            _ => None,
+        });
+        let Some(base_url) = base_url else {
+            continue;
+        };
+        let api_key = endpoint.api_key.clone().or_else(|| {
+            let environment = match name {
+                "openrouter" => Some("OPENROUTER_API_KEY"),
+                "opencode" => Some("OPENCODE_API_KEY"),
+                _ => endpoint.api_key_env.as_deref(),
+            }?;
+            std::env::var(environment).ok().map(SecretString::from)
+        });
+        sources.push(source_for(client.clone(), name, base_url, api_key));
     }
 
     if let Some(name) = requested

@@ -602,9 +602,9 @@ async fn apply_provider_reload(args: ProviderReloadArgs<'_>) {
         state.note_session(&super::onboarding::describe_failure(failure));
     }
     if !outcome.has_providers {
-        // Reached by a provider with no catalog to sync — opencode and
-        // lmstudio today. The section is written and the credential stored,
-        // but nothing named a model, so there is still nothing to select.
+        // Reached by a provider with no catalog to sync — lmstudio today. The
+        // section is written, but nothing named a model, so there is still
+        // nothing to select.
         state.note_session(
             "No models yet for that provider — list them under [models.*] in \
              ~/.pluto/config.toml, then restart pluto.",

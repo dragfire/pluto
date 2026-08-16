@@ -25,8 +25,10 @@ max_context_size = 123456
 ```
 
 Three providers are built in and know their own base URL and credential
-variable: `openrouter` (needs a key, and is the only one that can sync a model
-catalog), `opencode` (needs a key), and `lmstudio` (a local server, no key).
+variable: `openrouter` and `opencode` (both need a key and sync their model
+catalogs), and `lmstudio` (a local server, no key). LM Studio models still
+belong under `[models.*]` because its local catalog does not provide the
+capability metadata Pluto needs for agent models.
 Any other name is a custom endpoint and must carry its own `base_url`, plus
 `api_key_env` naming the variable holding its key.
 
