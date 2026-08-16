@@ -10,7 +10,7 @@ use pluto_cli::ui::bench::{
 use pluto_cli::ui::model::UiLayout;
 use pluto_tui::geometry::Size;
 
-const CASES: [(Workload, &str); 21] = [
+const CASES: [(Workload, &str); 22] = [
     (Workload::Keystroke, "keystroke"),
     (Workload::ExitConfirmation, "exit-confirmation"),
     (Workload::StreamingMarkdown, "markdown"),
@@ -29,6 +29,7 @@ const CASES: [(Workload, &str); 21] = [
     (Workload::ModelPicker, "model-picker"),
     (Workload::ProviderSetup, "provider-setup"),
     (Workload::AgentPicker, "agent-picker"),
+    (Workload::PlanHandoff, "plan-handoff"),
     (Workload::Approval, "approval"),
     (Workload::LongCommand, "long-command"),
     (Workload::WrappedComposer, "wrapped-composer"),

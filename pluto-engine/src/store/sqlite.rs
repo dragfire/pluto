@@ -6,7 +6,7 @@ use sqlx::{
 };
 
 use crate::{
-    agent::{AgentState, BudgetKind},
+    agent::{AgentCapabilitySnapshot, AgentState, AgentTransition, BudgetKind},
     providers::ToolCallId,
     store::{
         HistoryEntry, HistoryError, HistoryStore, InterruptionCause, Message, Result, Role,
@@ -17,6 +17,78 @@ use crate::{
 #[derive(Debug)]
 pub(crate) struct SqliteStore {
     pool: SqlitePool,
+}
+
+/// Private on-disk representation. The store owns this wire shape so the
+/// provider-neutral history contract is not coupled to SQLite column names or
+/// future serde changes in the domain types.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct AgentTransitionDto {
+    before: AgentCapabilitySnapshotDto,
+    after: AgentCapabilitySnapshotDto,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+struct AgentCapabilitySnapshotDto {
+    agent: String,
+    tools: Vec<String>,
+}
+
+impl From<&AgentTransition> for AgentTransitionDto {
+    fn from(transition: &AgentTransition) -> Self {
+        Self {
+            before: AgentCapabilitySnapshotDto::from(&transition.before),
+            after: AgentCapabilitySnapshotDto::from(&transition.after),
+        }
+    }
+}
+
+impl From<&AgentCapabilitySnapshot> for AgentCapabilitySnapshotDto {
+    fn from(snapshot: &AgentCapabilitySnapshot) -> Self {
+        Self {
+            agent: snapshot.agent.clone(),
+            tools: snapshot.tools.clone(),
+        }
+    }
+}
+
+impl AgentTransitionDto {
+    fn into_domain(self, session_id: &str) -> Result<AgentTransition> {
+        fn snapshot(
+            snapshot: AgentCapabilitySnapshotDto,
+            session_id: &str,
+            side: &str,
+        ) -> Result<AgentCapabilitySnapshot> {
+            if snapshot.agent.trim().is_empty() {
+                return Err(HistoryError::InvalidTransition {
+                    session_id: session_id.to_string(),
+                    detail: format!("{side} snapshot has an empty agent name"),
+                });
+            }
+            if snapshot
+                .tools
+                .windows(2)
+                .any(|window| window[0] >= window[1])
+            {
+                return Err(HistoryError::InvalidTransition {
+                    session_id: session_id.to_string(),
+                    detail: format!("{side} snapshot tools are not sorted and unique"),
+                });
+            }
+            if snapshot.tools.iter().any(|tool| tool.trim().is_empty()) {
+                return Err(HistoryError::InvalidTransition {
+                    session_id: session_id.to_string(),
+                    detail: format!("{side} snapshot contains an empty tool name"),
+                });
+            }
+            Ok(AgentCapabilitySnapshot::new(snapshot.agent, snapshot.tools))
+        }
+
+        Ok(AgentTransition::new(
+            snapshot(self.before, session_id, "before")?,
+            snapshot(self.after, session_id, "after")?,
+        ))
+    }
 }
 
 impl SqliteStore {
@@ -31,7 +103,8 @@ impl SqliteStore {
     /// v6: binds a session to the workspace it ran in. Pre-v6 rows have no
     /// workspace and stay that way — the directory a past session used was
     /// never recorded and cannot be inferred.
-    const SCHEMA_VERSION: i64 = 6;
+    /// v7: persists accepted agent transitions as typed history entries.
+    const SCHEMA_VERSION: i64 = 7;
 
     pub(crate) async fn connect(path: &str) -> Result<Self> {
         let options = SqliteConnectOptions::new()
@@ -71,7 +144,8 @@ impl SqliteStore {
                    reasoning TEXT,
                    tool_status TEXT,
                    entry_kind TEXT NOT NULL DEFAULT 'message',
-                   interruption_cause TEXT
+                   interruption_cause TEXT,
+                   agent_transition_json TEXT
             )",
         )
         .execute(&pool)
@@ -243,10 +317,31 @@ impl SqliteStore {
                 "INSERT INTO schema_meta (key, value) VALUES ('version', ?)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             )
-            .bind(Self::SCHEMA_VERSION.to_string())
+            .bind("6")
             .execute(pool)
             .await?;
             tracing::info!(from = current.max(5), to = 6, "schema migration applied");
+        }
+
+        if current < 7 {
+            let has_transition: bool = sqlx::query_scalar(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'agent_transition_json'",
+            )
+            .fetch_one(pool)
+            .await?;
+            if !has_transition {
+                sqlx::query("ALTER TABLE messages ADD COLUMN agent_transition_json TEXT")
+                    .execute(pool)
+                    .await?;
+            }
+            sqlx::query(
+                "INSERT INTO schema_meta (key, value) VALUES ('version', ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(Self::SCHEMA_VERSION.to_string())
+            .execute(pool)
+            .await?;
+            tracing::info!(from = current.max(6), to = 7, "schema migration applied");
         }
 
         Ok(())
@@ -256,9 +351,19 @@ impl SqliteStore {
 #[async_trait]
 impl HistoryStore for SqliteStore {
     async fn load_entries(&self, session_id: &str) -> Result<Vec<HistoryEntry>> {
-        let rows: Vec<(Role, String, Option<String>, Option<String>, Option<String>, Option<String>, String, Option<String>)> =
+        let rows: Vec<(
+            Role,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+        )> =
             sqlx::query_as(
-                "SELECT role, content, tool_call_id, tool_calls_json, reasoning, tool_status, entry_kind, interruption_cause
+                "SELECT role, content, tool_call_id, tool_calls_json, reasoning, tool_status, entry_kind, interruption_cause, agent_transition_json
              FROM messages WHERE session_id = ? ORDER BY id",
             )
             .bind(session_id)
@@ -276,6 +381,7 @@ impl HistoryStore for SqliteStore {
                     tool_status,
                     entry_kind,
                     interruption_cause,
+                    agent_transition_json,
                 )| {
                     let cause = || match interruption_cause.as_deref() {
                         Some("user_cancellation") => Ok(InterruptionCause::UserCancellation),
@@ -306,6 +412,24 @@ impl HistoryStore for SqliteStore {
                             tool_call_id: ToolCallId::new(id),
                             cause: cause()?,
                         });
+                    }
+                    if entry_kind == "agent_transition" {
+                        let json = agent_transition_json.ok_or_else(|| {
+                            HistoryError::InvalidTransition {
+                                session_id: session_id.to_string(),
+                                detail: "transition entry has no JSON payload".to_string(),
+                            }
+                        })?;
+                        let dto: AgentTransitionDto =
+                            serde_json::from_str(&json).map_err(|source| {
+                                HistoryError::InvalidTransition {
+                                    session_id: session_id.to_string(),
+                                    detail: source.to_string(),
+                                }
+                            })?;
+                        return dto
+                            .into_domain(session_id)
+                            .map(|transition| HistoryEntry::AgentTransition { transition });
                     }
                     if entry_kind != "message" {
                         return Err(HistoryError::InvalidEntry {
@@ -411,6 +535,30 @@ impl HistoryStore for SqliteStore {
             .await?;
         }
         transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn save_agent_transition(
+        &self,
+        session_id: &str,
+        transition: AgentTransition,
+    ) -> Result<()> {
+        let json =
+            serde_json::to_string(&AgentTransitionDto::from(&transition)).map_err(|source| {
+                HistoryError::Serialization {
+                    kind: "agent transition",
+                    source,
+                }
+            })?;
+        sqlx::query(
+            "INSERT INTO messages
+             (session_id, role, content, entry_kind, agent_transition_json)
+             VALUES (?, 'system', '', 'agent_transition', ?)",
+        )
+        .bind(session_id)
+        .bind(json)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -582,9 +730,9 @@ mod tests {
     }
 
     /// Upgrading an existing database must not orphan what is already in it.
-    /// The v6 store is opened against a database rewound to look like v5 —
-    /// sessions table gone, version stamped back — which is what every user's
-    /// `~/.pluto/pluto.db` looks like on the first launch after this change.
+    /// The store is opened against a database rewound to look like v5 —
+    /// sessions and the v7 transition column are absent — which is what a
+    /// user's old database looks like on the first launch after this change.
     #[tokio::test]
     async fn a_pre_v6_database_upgrades_and_keeps_its_sessions_listable() {
         use crate::store::{Message, Role, WorkspaceKey};
@@ -613,6 +761,10 @@ mod tests {
             .execute(&store.pool)
             .await
             .unwrap();
+        sqlx::query("ALTER TABLE messages DROP COLUMN agent_transition_json")
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("UPDATE schema_meta SET value = '5' WHERE key = 'version'")
             .execute(&store.pool)
             .await
@@ -627,6 +779,13 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(version, SqliteStore::SCHEMA_VERSION.to_string());
+        let has_transition: bool = sqlx::query_scalar(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('messages') WHERE name = 'agent_transition_json'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(has_transition);
 
         let sessions = store.list_sessions().await.unwrap();
         let old = sessions.iter().find(|it| it.id == "old").expect("listable");
@@ -656,6 +815,50 @@ mod tests {
         let sessions = store.list_sessions().await.unwrap();
         let new = sessions.iter().find(|it| it.id == "new").unwrap();
         assert_eq!(new.workspace, Some(workspace));
+    }
+
+    #[tokio::test]
+    async fn a_v6_database_adds_transition_storage_without_rewriting_history() {
+        use crate::store::{Message, Role};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v6.db").display().to_string();
+        {
+            let store = SqliteStore::connect(&path).await.unwrap();
+            store
+                .save_message(
+                    "session",
+                    Message {
+                        role: Role::User,
+                        content: "preserve this".to_string(),
+                        tool_call_id: None,
+                        tool_calls: Vec::new(),
+                        reasoning: None,
+                        tool_status: None,
+                    },
+                )
+                .await
+                .unwrap();
+            sqlx::query("ALTER TABLE messages DROP COLUMN agent_transition_json")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE schema_meta SET value = '6' WHERE key = 'version'")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+
+        let store = SqliteStore::connect(&path).await.unwrap();
+        let version: String =
+            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'version'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(version, "7");
+        let entries = store.load_entries("session").await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].clone().into_message().content, "preserve this");
     }
 
     #[tokio::test]
@@ -818,6 +1021,109 @@ mod tests {
         // a thinking model is sent it back or refuses the next request.
         assert_eq!(loaded[1].reasoning.as_deref(), Some("weighing it"));
         assert!(loaded[0].reasoning.is_none());
+    }
+
+    #[tokio::test]
+    async fn agent_transitions_round_trip_as_system_history_without_user_content() {
+        use crate::agent::{AgentCapabilitySnapshot, AgentTransition};
+        use crate::store::{HistoryEntry, Message, Role};
+
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let transition = AgentTransition::new(
+            AgentCapabilitySnapshot::new(
+                "plan",
+                vec!["write_file".to_string(), "read_file".to_string()],
+            ),
+            AgentCapabilitySnapshot::new("build", vec!["write_file".to_string()]),
+        );
+        store
+            .save_message(
+                "session",
+                Message {
+                    role: Role::User,
+                    content: "the original request".to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .save_agent_transition("session", transition.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.load_entries("session").await.unwrap(),
+            vec![
+                HistoryEntry::Message(Message {
+                    role: Role::User,
+                    content: "the original request".to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: None,
+                }),
+                HistoryEntry::AgentTransition { transition },
+            ]
+        );
+        let history = store.load_history("session").await.unwrap();
+        assert_eq!(history[1].role, Role::System);
+        assert!(
+            history[1]
+                .content
+                .contains("not user-authored transcript content")
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_agent_transition_is_rejected_without_poisoning_other_sessions() {
+        use crate::agent::{AgentCapabilitySnapshot, AgentTransition};
+        use crate::store::{HistoryError, Message, Role};
+
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        store
+            .save_agent_transition(
+                "bad",
+                AgentTransition::new(
+                    AgentCapabilitySnapshot::new("plan", vec!["read_file".to_string()]),
+                    AgentCapabilitySnapshot::new("build", vec!["write_file".to_string()]),
+                ),
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE messages SET agent_transition_json = ? WHERE session_id = ? AND entry_kind = 'agent_transition'",
+        )
+        .bind(r#"{"before":{"agent":"plan","tools":["write_file","read_file"]},"after":{"agent":"build","tools":[]}}"#)
+        .bind("bad")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let error = store.load_entries("bad").await.unwrap_err();
+        assert!(matches!(error, HistoryError::InvalidTransition { .. }));
+
+        store
+            .save_message(
+                "good",
+                Message {
+                    role: Role::User,
+                    content: "still usable".to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load_history("good").await.unwrap()[0].content,
+            "still usable"
+        );
     }
 
     #[tokio::test]

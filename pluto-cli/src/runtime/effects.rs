@@ -13,6 +13,7 @@ use crate::config::{CliConfig, StatusLinePreferences};
 use crate::paths::{config_path, state_path};
 use crate::state::CliState;
 use crate::theme::ThemeSelection;
+use crate::ui::contract::SessionLaunch;
 use crate::ui::contract::{PromptDispatch, UiEffect};
 use crate::ui::model::Screen;
 use crate::ui::model::StatusLine;
@@ -230,7 +231,14 @@ impl EffectDeps {
                 self.tasks.register("resume_picker", task);
                 ExecutionOutcome::Continue
             }
-            UiEffect::ResumeSession { id } => ExecutionOutcome::ResumeSession(id),
+            UiEffect::ResumeSession { id } => {
+                ExecutionOutcome::LaunchSession(SessionLaunch::Resume { session_id: id })
+            }
+            UiEffect::PlanHandoff { .. } => {
+                tracing::warn!("plan handoff effect reached runtime without reducer resolution");
+                ExecutionOutcome::Continue
+            }
+            UiEffect::LaunchSession(launch) => ExecutionOutcome::LaunchSession(launch),
             UiEffect::PersistPreferences => {
                 persist_ui_config(screen, &host.active_theme, &host.cli_state);
                 ExecutionOutcome::Continue
@@ -308,9 +316,8 @@ impl HostState {
 pub(super) enum ExecutionOutcome {
     Continue,
     Quit,
-    /// The `/resume` picker chose a session; the whole interactive run should
-    /// re-initialize on it.
-    ResumeSession(String),
+    /// The interactive run should be rebuilt from this typed launch payload.
+    LaunchSession(SessionLaunch),
 }
 
 /// Write the current screen mode/layout and bundled theme back to the global

@@ -173,7 +173,7 @@ impl EventForwarder {
                 self.reset_turn_ids();
                 Ok(())
             }
-            AgentEvent::PromptTurnComplete => {
+            AgentEvent::PromptTurnComplete { response: _ } => {
                 self.session
                     .complete_turn(TurnEnd::Stop(
                         agent_client_protocol::schema::v1::StopReason::EndTurn,
@@ -309,6 +309,21 @@ pub(crate) fn history_entry_updates(entry: HistoryEntry) -> Vec<SessionUpdate> {
                 cause.annotation()
             ))]
         }
+        HistoryEntry::AgentTransition { transition } => vec![history_text_chunk(format!(
+            "[pluto] Agent changed from {} (tools: {}) to {} (tools: {})",
+            transition.before.agent,
+            display_tools(&transition.before.tools),
+            transition.after.agent,
+            display_tools(&transition.after.tools),
+        ))],
+    }
+}
+
+fn display_tools(tools: &[String]) -> String {
+    if tools.is_empty() {
+        "(none)".to_string()
+    } else {
+        tools.join(", ")
     }
 }
 

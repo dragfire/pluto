@@ -7,6 +7,7 @@
 
 use std::{collections::HashMap, path::Path};
 
+use crate::agent::AgentCapabilitySnapshot;
 use crate::history::{Message, Role};
 
 /// Loads, trims, and frames a session history into a provider-ready prompt.
@@ -14,6 +15,7 @@ use crate::history::{Message, Role};
 pub(crate) struct ContextAssembler<'a> {
     pub(crate) system_prompt: &'a str,
     pub(crate) workspace_root: &'a Path,
+    pub(crate) capabilities: &'a AgentCapabilitySnapshot,
     pub(crate) budget: Option<usize>,
 }
 
@@ -63,7 +65,7 @@ impl ContextAssembler<'_> {
             0,
             Message {
                 role: Role::System,
-                content: system_message(self.system_prompt, self.workspace_root),
+                content: system_message(self.system_prompt, self.workspace_root, self.capabilities),
                 tool_call_id: None,
                 tool_calls: Vec::new(),
                 reasoning: None,
@@ -475,13 +477,24 @@ pub(crate) fn pinned_prompts(history: &[Message], start: usize) -> Vec<Message> 
 /// dispatched concurrently, but nothing in the protocol tells the model that,
 /// and a model that does not know it explores one directory per turn. Smaller
 /// models in particular almost never emit parallel calls unprompted.
-pub(crate) fn system_message(system_prompt: &str, workspace_root: &Path) -> String {
+pub(crate) fn system_message(
+    system_prompt: &str,
+    workspace_root: &Path,
+    capabilities: &AgentCapabilitySnapshot,
+) -> String {
+    let tools = if capabilities.tools.is_empty() {
+        "(none)".to_string()
+    } else {
+        capabilities.tools.join(", ")
+    };
     format!(
         "{system_prompt}\n\n\
-         Only tools defined in this current request are available. This tool \
-         set is complete and authoritative; ignore any earlier message's \
-         claims about tool availability. If no tools are defined, no tools are \
-         available.\n\
+         Active agent: {}\n\
+         Tools available in this request: {tools}\n\
+         The current request's agent identity and capability definitions are \
+         complete and authoritative; they supersede any earlier message's \
+         claims about the active agent or available tools. If no tools are \
+         defined, no tools are available.\n\
          Workspace root: {}\n\
          All tool paths are resolved against this root. Prefer paths relative \
          to it; absolute paths must lie inside it, and anything outside is \
@@ -489,6 +502,7 @@ pub(crate) fn system_message(system_prompt: &str, workspace_root: &Path) -> Stri
          Tool calls in one response run concurrently. When several calls do not \
          depend on each other's results, issue them together in a single \
          response rather than one per turn.",
+        capabilities.agent,
         workspace_root.display()
     )
 }

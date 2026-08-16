@@ -18,9 +18,10 @@ use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
 use pluto_engine::history::{HistoryEntry, Message as StoredMessage, Role, ToolOutcome};
 
 use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
-use crate::ui::contract::{Key, UiEffect};
+use crate::ui::contract::{Key, PlanHandoffChoice, SessionLaunch, UiEffect};
 use crate::ui::model_picker::{ModelChoice, ModelPickerState};
 use crate::ui::overlay::{OverlayAction, OverlayState};
+use crate::ui::plan::PlanHandoffState;
 use crate::ui::provider_setup::{ProviderOption, ProviderSetupState};
 use crate::ui::session_picker::{SessionChoice, SessionPickerState};
 
@@ -964,6 +965,8 @@ pub struct Screen {
     agent_choices: Vec<AgentChoice>,
     provider_choices: Vec<ProviderOption>,
     pending_agent_switch: Option<AgentSwitchIntent>,
+    queued_agent_persist: Option<bool>,
+    pending_plan_handoff: Option<crate::ui::contract::PlanArtifact>,
     /// The active model id (e.g. `opencode/deepseek-v4-flash-free`), surfaced in
     /// the status line and written back as `default_model` on switch. Empty when
     /// none is set (unit-test screens). Purely display/session state.
@@ -1049,6 +1052,8 @@ pub(crate) const ONBOARDING_PROMPT_REFUSED: &str =
 pub(crate) const MODEL_PROMPT_REFUSED: &str =
     "Not sent — no model is selected. Run /model to pick one.";
 
+pub(crate) const IMPLEMENTATION_HANDOFF_INSTRUCTION: &str = "Implement the approved plan from the preceding plan response. Use the available build tools, make the changes, and carry the work through verification.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentSwitchIntent {
     pub(crate) name: String,
@@ -1090,6 +1095,8 @@ impl Screen {
             agent_choices: Vec::new(),
             provider_choices: Vec::new(),
             pending_agent_switch: None,
+            queued_agent_persist: None,
+            pending_plan_handoff: None,
             model: String::new(),
             reasoning_effort: None,
             auto_approve: false,
@@ -1374,6 +1381,12 @@ impl Screen {
                     }));
                     continue;
                 }
+                HistoryEntry::AgentTransition { transition } => {
+                    blocks.push(LiveContent::Notice(Self::format_agent_transition(
+                        transition,
+                    )));
+                    continue;
+                }
             };
             for call in &message.tool_calls {
                 dispatched.insert(call.id.as_str(), (&call.name, &call.args));
@@ -1521,12 +1534,35 @@ impl Screen {
                         }
                     }));
                 }
+                HistoryEntry::AgentTransition { transition } => {
+                    flush(&mut activity, &mut blocks);
+                    blocks.push(LiveContent::Notice(Self::format_agent_transition(
+                        transition,
+                    )));
+                }
             }
         }
         flush(&mut activity, &mut blocks);
         for content in blocks.into_iter().rev().take(limit).rev() {
             self.cement(content);
         }
+    }
+
+    fn format_agent_transition(transition: &pluto_engine::agent::AgentTransition) -> String {
+        fn tools(tools: &[String]) -> String {
+            if tools.is_empty() {
+                "(none)".to_string()
+            } else {
+                tools.join(", ")
+            }
+        }
+        format!(
+            "Agent changed from {} (tools: {}) to {} (tools: {})",
+            transition.before.agent,
+            tools(&transition.before.tools),
+            transition.after.agent,
+            tools(&transition.after.tools),
+        )
     }
 
     #[cfg(test)]
@@ -2265,6 +2301,23 @@ impl Screen {
         self.overlay.as_ref()?.session_picker_ref()
     }
 
+    pub fn plan_handoff(&self) -> Option<&PlanHandoffState> {
+        match self.overlay.as_ref()? {
+            OverlayState::PlanHandoff(plan) => Some(plan),
+            OverlayState::ModelPicker(_)
+            | OverlayState::AgentPicker(_)
+            | OverlayState::ProviderSetup(_)
+            | OverlayState::SessionPicker(_) => None,
+        }
+    }
+
+    pub(crate) fn open_plan_handoff(&mut self, artifact: crate::ui::contract::PlanArtifact) {
+        self.palette = None;
+        self.input.clear();
+        self.command_error = None;
+        self.overlay = Some(OverlayState::plan_handoff(PlanHandoffState::new(artifact)));
+    }
+
     /// Register a non-overlay agent switch, such as `/agent <name>` or
     /// Shift+Tab.
     pub(crate) fn request_agent_switch(&mut self, name: String, persist: bool) -> Option<UiEffect> {
@@ -2277,16 +2330,24 @@ impl Screen {
         // `pending_agent_switch` has been cleared by the queue notice. So the
         // acceptance is honoured either way, and `persist` defaults to true for
         // the queued case — the user asked for it, the delay was ours.
-        let persist = self
-            .pending_agent_switch
-            .take()
-            .is_none_or(|intent| intent.persist);
+        let persist = self.pending_agent_switch.take().map_or_else(
+            || self.queued_agent_persist.take().unwrap_or(true),
+            |intent| intent.persist,
+        );
         self.queued_agent = None;
-        if self.agent == name {
+        let unchanged = self.agent == name;
+        if !unchanged {
+            self.agent = name;
+            self.cement_session_update(format!("Agent changed to {}", self.agent));
+        }
+        if self.pending_plan_handoff.take().is_some() {
+            return Some(UiEffect::SubmitPrompt(
+                IMPLEMENTATION_HANDOFF_INSTRUCTION.to_string(),
+            ));
+        }
+        if unchanged {
             return None;
         }
-        self.agent = name;
-        self.cement_session_update(format!("Agent changed to {}", self.agent));
         persist.then_some(UiEffect::PersistPreferences)
     }
 
@@ -2296,7 +2357,11 @@ impl Screen {
     /// holding it would block the user from queueing a different agent before
     /// the turn ends.
     pub(crate) fn queue_agent_switch(&mut self, name: String) {
-        self.pending_agent_switch = None;
+        self.queued_agent_persist = Some(
+            self.pending_agent_switch
+                .take()
+                .is_none_or(|intent| intent.persist),
+        );
         self.cement_session_update(format!(
             "Agent switch to {name} queued; applies when this turn ends"
         ));
@@ -2305,6 +2370,8 @@ impl Screen {
 
     pub(crate) fn reject_agent_switch(&mut self, name: &str, reason: String) {
         self.pending_agent_switch = None;
+        self.queued_agent_persist = None;
+        self.pending_plan_handoff = None;
         self.queued_agent = None;
         self.cement_session_update(format!("Agent switch to {name} rejected: {reason}"));
     }
@@ -2330,12 +2397,35 @@ impl Screen {
                 self.overlay = None;
                 Vec::new()
             }
-            OverlayAction::Emit(effect) => {
-                self.prepare_overlay_effect(effect).into_iter().collect()
-            }
+            OverlayAction::Emit(effect) => self.handle_overlay_effect(effect).into_iter().collect(),
             OverlayAction::CloseAndEmit(effect) => {
                 self.overlay = None;
-                self.prepare_overlay_effect(effect).into_iter().collect()
+                self.handle_overlay_effect(effect).into_iter().collect()
+            }
+        }
+    }
+
+    fn handle_overlay_effect(&mut self, effect: UiEffect) -> Option<UiEffect> {
+        let UiEffect::PlanHandoff { choice, artifact } = effect else {
+            return self.prepare_overlay_effect(effect);
+        };
+        match choice {
+            PlanHandoffChoice::ImplementHere => {
+                self.pending_plan_handoff = Some(artifact);
+                self.prepare_overlay_effect(UiEffect::RequestAgentSwitch {
+                    name: "build".to_string(),
+                    persist: false,
+                })
+            }
+            PlanHandoffChoice::ImplementInNewSession => Some(UiEffect::LaunchSession(
+                SessionLaunch::fresh("build", artifact),
+            )),
+            PlanHandoffChoice::ModifyPlan => {
+                self.input.clear();
+                self.cement(LiveContent::Notice(
+                    "What would you like to change in the plan?".to_string(),
+                ));
+                None
             }
         }
     }
@@ -3984,7 +4074,9 @@ mod tests {
 
         resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
         resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
-        screen.on_event(AgentEvent::PromptTurnComplete);
+        screen.on_event(AgentEvent::PromptTurnComplete {
+            response: String::new(),
+        });
 
         assert!(!screen.has_held_results());
         // The roster never closed, so the held results cement individually —

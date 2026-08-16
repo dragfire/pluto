@@ -29,6 +29,7 @@ use crate::state::CliState;
 use crate::theme::{ThemeSelection, selection_from_config, theme_file_arg};
 use crate::ui;
 use crate::ui::agent_picker::AgentChoice;
+use crate::ui::contract::SessionLaunch;
 use crate::ui::provider_setup::ProviderOption;
 use pluto_tui::theme::{Theme, ThemeCatalog};
 
@@ -91,7 +92,7 @@ pub async fn run() -> Result<()> {
     let agent_file_name = agent_file
         .as_deref()
         .and_then(|path| explicit_agent_name(&catalog, path));
-    let active_agent = initial_agent(
+    let mut active_agent = initial_agent(
         &config,
         &catalog,
         &cli_config,
@@ -123,46 +124,65 @@ pub async fn run() -> Result<()> {
     // session, resolving it through the same `db.resume` path `--resume <id>`
     // takes at launch — which also reconciles an interrupted previous session.
     let mut resume_pending = resume_arg(&args)?;
+    let mut fresh_pending: Option<SessionLaunch> = None;
     let mut first_iteration = true;
     loop {
         // Resolved after the store is open, since both listing and "latest"
         // also need it.
-        let (session_id, resumed) = match resume_pending {
-            Some(target) => {
-                let selector = match target {
-                    ResumeTarget::Latest => SessionSelector::LatestIn(workspace_key.clone()),
-                    ResumeTarget::Id(id) => SessionSelector::Id(id),
-                };
-                let resumed = db.resume(selector).await?;
-                // The process working directory stays authoritative — `bash`,
-                // the fs sandbox and the system prompt already agree on it, and
-                // relocating the agent under a transcript the user is about to
-                // read would be a larger surprise than the mismatch. Say so.
-                if let Some(origin) = resumed
-                    .workspace
-                    .as_ref()
-                    .filter(|it| **it != workspace_key)
-                {
-                    tracing::warn!(
-                        session_id = %resumed.id,
-                        %origin,
-                        workspace = %workspace_key,
-                        "resuming a session recorded in another workspace"
-                    );
-                    // Only before the first run_app: from the second iteration
-                    // on, the alternate screen is in play and a raw write to
-                    // stderr would land on top of the rendered frame.
-                    if first_iteration {
-                        eprintln!(
-                            "warning: session {} was recorded in {origin}\n         \
-                             resuming it here, in {workspace_key}; tools will act on this directory",
-                            resumed.id
+        let (session_id, resumed, iteration_agent, initial_prompt) = if let Some(
+            SessionLaunch::Fresh {
+                session_id,
+                agent,
+                initial_prompt,
+            },
+        ) = fresh_pending.take()
+        {
+            active_agent = agent;
+            (
+                session_id,
+                Vec::new(),
+                active_agent.clone(),
+                Some(initial_prompt),
+            )
+        } else {
+            let (session_id, resumed) = match resume_pending {
+                Some(target) => {
+                    let selector = match target {
+                        ResumeTarget::Latest => SessionSelector::LatestIn(workspace_key.clone()),
+                        ResumeTarget::Id(id) => SessionSelector::Id(id),
+                    };
+                    let resumed = db.resume(selector).await?;
+                    // The process working directory stays authoritative — `bash`,
+                    // the fs sandbox and the system prompt already agree on it, and
+                    // relocating the agent under a transcript the user is about to
+                    // read would be a larger surprise than the mismatch. Say so.
+                    if let Some(origin) = resumed
+                        .workspace
+                        .as_ref()
+                        .filter(|it| **it != workspace_key)
+                    {
+                        tracing::warn!(
+                            session_id = %resumed.id,
+                            %origin,
+                            workspace = %workspace_key,
+                            "resuming a session recorded in another workspace"
                         );
+                        // Only before the first run_app: from the second iteration
+                        // on, the alternate screen is in play and a raw write to
+                        // stderr would land on top of the rendered frame.
+                        if first_iteration {
+                            eprintln!(
+                                "warning: session {} was recorded in {origin}\n         \
+                             resuming it here, in {workspace_key}; tools will act on this directory",
+                                resumed.id
+                            );
+                        }
                     }
+                    (resumed.id, resumed.entries)
                 }
-                (resumed.id, resumed.entries)
-            }
-            None => (uuid::Uuid::new_v4().to_string(), Vec::new()),
+                None => (uuid::Uuid::new_v4().to_string(), Vec::new()),
+            };
+            (session_id, resumed, active_agent.clone(), None)
         };
         // Bound before the UI starts, so the binding is in place when the first
         // message lands. A session only *lists* once it has a message —
@@ -173,11 +193,12 @@ pub async fn run() -> Result<()> {
         // Providers that cannot be built no longer fail this call: they arrive
         // on `RuntimeParts` as failures, so a bad section degrades to a line in
         // the transcript instead of an abort before the terminal is even set up.
+        let run_agent = iteration_agent.clone();
         let mut runtime_options = RuntimeOptions::new(
             Arc::clone(&db),
             workspace.clone(),
             Arc::clone(&catalog),
-            active_agent.clone(),
+            iteration_agent,
             active_model.clone(),
         )
         .with_context_limit(cli_config.ui.context_limit)
@@ -233,7 +254,7 @@ pub async fn run() -> Result<()> {
             context_limit,
             model: active_model.clone(),
             models,
-            agent: active_agent.clone(),
+            agent: run_agent,
             agents: agent_choices.clone(),
             providers: providers.clone(),
             provider_state,
@@ -243,11 +264,19 @@ pub async fn run() -> Result<()> {
             reasoning_effort,
             auto_approve,
             catalog_refresh,
+            initial_prompt,
         })
         .await?;
 
         match next {
-            Some(id) => resume_pending = Some(ResumeTarget::Id(id)),
+            Some(SessionLaunch::Resume { session_id }) => {
+                resume_pending = Some(ResumeTarget::Id(session_id));
+                fresh_pending = None;
+            }
+            Some(launch @ SessionLaunch::Fresh { .. }) => {
+                fresh_pending = Some(launch);
+                resume_pending = None;
+            }
             None => return Ok(()),
         }
     }

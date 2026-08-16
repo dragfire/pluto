@@ -8,6 +8,7 @@ mod header_tips;
 pub mod model;
 pub mod model_picker;
 pub mod overlay;
+pub mod plan;
 pub mod profile;
 pub mod provider_setup;
 pub mod session_picker;
@@ -753,7 +754,9 @@ mod regression_seeds {
             .unwrap();
 
         screen.on_text_chunk("unique final answer".into());
-        screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete);
+        screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete {
+            response: String::new(),
+        });
         let mut live = view::normalize_live_with_registry(
             &mut screen,
             compiler.theme(),
@@ -855,7 +858,9 @@ mod regression_seeds {
                 .collect(),
         );
         previous = render(&mut screen, &previous);
-        screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete);
+        screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete {
+            response: String::new(),
+        });
         previous = render(&mut screen, &previous);
 
         // Turn 2: another tall cemented turn forces further evictions, so any
@@ -868,7 +873,9 @@ mod regression_seeds {
                 .collect(),
         );
         previous = render(&mut screen, &previous);
-        screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete);
+        screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete {
+            response: String::new(),
+        });
         let _ = render(&mut screen, &previous);
 
         let scrollback = driver
@@ -984,7 +991,9 @@ mod regression_seeds {
             previous = render(&mut screen, &mut driver, &previous);
             after_frame(index, &driver);
         }
-        screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete);
+        screen.on_event(pluto_engine::agent::AgentEvent::PromptTurnComplete {
+            response: String::new(),
+        });
         let _ = render(&mut screen, &mut driver, &previous);
         driver
     }
@@ -1572,7 +1581,9 @@ mod regression_seeds {
             output: "permission denied".into(),
             status: ToolStatus::Err,
         });
-        screen.on_event(AgentEvent::PromptTurnComplete);
+        screen.on_event(AgentEvent::PromptTurnComplete {
+            response: String::new(),
+        });
 
         let lines = compact_frame_lines(&screen, 120);
         assert!(

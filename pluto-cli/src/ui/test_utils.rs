@@ -218,7 +218,9 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
             fixture.end_turn();
         }
         Step::PromptTurnComplete => {
-            screen.on_event(AgentEvent::PromptTurnComplete);
+            screen.on_event(AgentEvent::PromptTurnComplete {
+                response: String::new(),
+            });
             fixture.end_turn();
         }
         Step::Usage(input_tokens, output_tokens) => screen.on_event(AgentEvent::StreamUsage {

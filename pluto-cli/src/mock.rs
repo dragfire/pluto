@@ -201,7 +201,9 @@ impl FixtureAction {
                 input_tokens: *input_tokens,
                 output_tokens: *output_tokens,
             }),
-            Self::PromptTurnComplete => Some(AgentEvent::PromptTurnComplete),
+            Self::PromptTurnComplete => Some(AgentEvent::PromptTurnComplete {
+                response: String::new(),
+            }),
             Self::Error { message } => Some(AgentEvent::Error(message.clone())),
             Self::Prompt { .. } | Self::Cancel | Self::Quit => None,
         }
@@ -600,7 +602,9 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
                 input_tokens: 12,
                 output_tokens: 18,
             },
-            AgentEvent::PromptTurnComplete,
+            AgentEvent::PromptTurnComplete {
+                response: String::new(),
+            },
         ],
         MockScript::ReasoningThenReply => vec![
             AgentEvent::ReasoningChunk("I will inspect the request first. ".to_string()),
@@ -612,7 +616,9 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
                 input_tokens: 20,
                 output_tokens: 14,
             },
-            AgentEvent::PromptTurnComplete,
+            AgentEvent::PromptTurnComplete {
+                response: String::new(),
+            },
         ],
         MockScript::ToolCall => vec![
             AgentEvent::TextChunk("I will check the directory.".to_string()),
@@ -632,7 +638,9 @@ fn events_for(script: MockScript) -> Vec<AgentEvent> {
                 input_tokens: 16,
                 output_tokens: 12,
             },
-            AgentEvent::PromptTurnComplete,
+            AgentEvent::PromptTurnComplete {
+                response: String::new(),
+            },
         ],
         MockScript::ToolCallThenNoReply => vec![
             AgentEvent::ToolStarted {
@@ -729,7 +737,7 @@ pub async fn mock_engine(runner: Arc<AgentRunner>, mut input_rx: mpsc::Receiver<
                 if matches!(event, AgentEvent::Error(_) | AgentEvent::Notice(_)) {
                     terminal_failure = true;
                 }
-                if matches!(event, AgentEvent::PromptTurnComplete) && !pending.is_empty() {
+                if matches!(event, AgentEvent::PromptTurnComplete { .. }) && !pending.is_empty() {
                     continue;
                 }
                 if runner.emit(event).await.is_err() {
@@ -836,7 +844,7 @@ mod tests {
                 matches!(
                     events.last(),
                     Some(
-                        AgentEvent::PromptTurnComplete
+                        AgentEvent::PromptTurnComplete { .. }
                             | AgentEvent::Notice(_)
                             | AgentEvent::Error(_)
                     )
