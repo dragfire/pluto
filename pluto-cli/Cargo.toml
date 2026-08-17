@@ -10,6 +10,13 @@ default-run = "pluto"
 name = "pluto"
 path = "src/main.rs"
 
+# Development tooling, not part of the product: a local OpenAI-compatible
+# server that replays recorded turns so Pluto can be exercised without paying
+# a provider. Built only when named explicitly.
+[[bin]]
+name = "mock-llm"
+path = "src/bin/mock_llm.rs"
+
 [dependencies]
 anyhow = "1.0.102"
 dotenvy = "0.15.7"

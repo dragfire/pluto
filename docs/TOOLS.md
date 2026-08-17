@@ -299,3 +299,37 @@ args = ["--profile", "coding-agent"]
 [runtime]
 max_file_bytes = 16777216
 ```
+
+## Testing without a provider
+
+`mock-llm` is a local OpenAI-compatible server that replays recorded turns, so
+Pluto can be driven end to end without spending anything on a provider.
+
+```bash
+cargo run -p pluto-cli --bin mock-llm            # replays ~/.pluto/pluto.db
+cargo run -p pluto-cli --bin mock-llm -- --list  # show what it would replay
+```
+
+Then point a provider at it:
+
+```toml
+[providers.mock]
+base_url = "http://127.0.0.1:8080/v1"
+model = "mock/replay"
+```
+
+It is a real HTTP server rather than an in-process fake on purpose: requests go
+through the same client, SSE parser, and tool-call assembler production uses,
+which is where the interesting failures are. `pluto --mock` replaces the driver
+instead and exercises none of that.
+
+Responses come from real recorded sessions, so the tool calls and argument
+shapes are ones a model actually produced. Turn selection is stateless — an
+OpenAI request carries the whole conversation, so the number of assistant
+messages in it is the index of the reply being requested.
+
+Recorded `bash` commands are rewritten to a harmless `echo` unless `--untamed`
+is passed: replaying a session should not re-run its side effects against the
+current tree. The call still happens, so the approval prompt and the sandbox are
+still exercised. `--fixture <path>` reads turns from a JSON array instead of the
+database, which is how the tests drive it deterministically.

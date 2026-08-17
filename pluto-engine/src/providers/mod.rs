@@ -1,3 +1,9 @@
+/// Re-exported because it appears in [`SseStreamParser::parse_event`]'s
+/// signature. Without it no other crate can call or implement that trait
+/// without independently depending on the same version of the crate, which is
+/// a version conflict waiting to happen.
+pub use eventsource_stream;
+
 pub mod openai;
 pub mod openai_types;
 pub mod openrouter;
