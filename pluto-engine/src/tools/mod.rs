@@ -2,6 +2,7 @@ pub mod bash;
 pub mod context;
 pub mod diff;
 pub mod fs;
+pub mod grants;
 pub mod search;
 pub mod web_search;
 
@@ -23,6 +24,7 @@ pub enum ToolConfigError {
 }
 
 pub use context::{ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
+pub use grants::{GrantKey, GrantScope, PermissionRule};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
