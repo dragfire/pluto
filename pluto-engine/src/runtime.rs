@@ -202,6 +202,7 @@ pub struct HeadlessOptions {
     max_file_bytes: usize,
     approval: ApprovalPolicy,
     sandbox_runner: Option<ExternalRunnerConfig>,
+    sandbox_mode: crate::config::SandboxMode,
     web_search: Option<(crate::config::WebSearchConfig, Credentials)>,
 }
 
@@ -229,6 +230,7 @@ impl HeadlessOptions {
             max_file_bytes: 1024 * 1024,
             approval: ApprovalPolicy::Ask,
             sandbox_runner: None,
+            sandbox_mode: crate::config::SandboxMode::Auto,
             web_search: None,
         }
     }
@@ -270,6 +272,12 @@ impl HeadlessOptions {
         credentials: Credentials,
     ) -> Self {
         self.web_search = Some((config, credentials));
+        self
+    }
+
+    /// Disable confinement entirely, restoring pre-sandbox behavior.
+    pub fn without_sandbox(mut self) -> Self {
+        self.sandbox_mode = crate::config::SandboxMode::Off;
         self
     }
 
@@ -325,9 +333,14 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
     .with_max_file_bytes(options.max_file_bytes)
     .map_err(RuntimeError::Policy)?
     .with_approval(options.approval);
-    if let Some(runner) = options.sandbox_runner {
-        policy = policy.with_external_runner(runner);
-    }
+    // Detection rather than a bare `if let`: a configured runner still wins,
+    // but with none the platform sandbox is probed and used, so headless runs
+    // get the same confinement interactive ones do.
+    policy = policy.with_sandbox(tools::sandbox::detect(
+        options.sandbox_mode,
+        options.sandbox_runner,
+        &options.workspace,
+    ));
     let spec = AgentSpec {
         name: "build".to_string(),
         provider: options.provider_id,
@@ -423,12 +436,18 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
     } else {
         config.tools.approval
     });
-    if let Some(runner) = &config.tools.sandbox_runner {
-        policy = policy.with_external_runner(
-            ExternalRunnerConfig::new(&runner.executable, runner.args.clone())
-                .map_err(RuntimeError::Policy)?,
-        );
-    }
+    let configured_runner = config
+        .tools
+        .sandbox_runner
+        .as_ref()
+        .map(|runner| ExternalRunnerConfig::new(&runner.executable, runner.args.clone()))
+        .transpose()
+        .map_err(RuntimeError::Policy)?;
+    policy = policy.with_sandbox(tools::sandbox::detect(
+        config.tools.sandbox,
+        configured_runner,
+        &workspace,
+    ));
     let auto_approve = policy.approval() == ApprovalPolicy::AutoApprove;
     let spec: Arc<dyn Agent> = Arc::new(sized_agent(
         catalog.resolve(&active_agent, &active_model)?,

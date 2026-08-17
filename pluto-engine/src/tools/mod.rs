@@ -24,8 +24,9 @@ pub enum ToolConfigError {
     WebSearch(#[from] web_search::WebSearchError),
 }
 
-pub use context::{ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
+pub use context::{ApprovalPolicy, ExecutionContext, ExecutionPolicy};
 pub use grants::{GrantKey, GrantScope, PermissionRule};
+pub use sandbox::{ExternalRunnerConfig, SandboxBackend};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

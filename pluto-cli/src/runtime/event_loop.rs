@@ -152,11 +152,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     }
     if let Some(notice) = sandbox_notice(
         auto_approve,
-        runner
-            .execution_context()
-            .policy()
-            .external_runner()
-            .is_some(),
+        runner.execution_context().policy().sandbox().is_available(),
     ) {
         state.note_session(notice);
     }

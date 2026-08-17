@@ -46,6 +46,10 @@ struct RunArgs {
     max_output_bytes: Option<usize>,
     max_file_bytes: Option<usize>,
     yolo: bool,
+    /// Run commands unconfined, restoring pre-sandbox behavior. A sandboxed
+    /// call then requires host approval, which headless has no channel for and
+    /// therefore denies.
+    no_sandbox: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +63,7 @@ struct ResolvedRuntime {
     max_output_bytes: usize,
     max_file_bytes: usize,
     sandbox_runner: Option<pluto_engine::config::SandboxRunnerConfig>,
+    no_sandbox: bool,
 }
 
 #[derive(Serialize)]
@@ -181,8 +186,10 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     let args = parse_args(raw_args)?;
     let config = load_optional_config()?;
     let sandbox_runner = config.tools.sandbox_runner.clone();
+    let no_sandbox = args.no_sandbox;
     let mut runtime = resolve_runtime(&args, config.runtime)?;
     runtime.sandbox_runner = sandbox_runner;
+    runtime.no_sandbox = no_sandbox;
     let prompt_file = required_path(args.prompt_file, "--prompt-file")?;
     let workspace = required_path(args.workspace, "--workspace")?;
     let state_dir = required_path(args.state_dir, "--state-dir")?;
@@ -231,6 +238,9 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
             web_search.clone(),
             pluto_engine::credentials::load(credentials_path()?),
         );
+    }
+    if runtime.no_sandbox {
+        runtime_options = runtime_options.without_sandbox();
     }
     if let Some(sandbox_runner) = &runtime.sandbox_runner {
         runtime_options = runtime_options.with_sandbox_runner(
@@ -427,6 +437,13 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
             index += 1;
             continue;
         }
+        // Valueless, like `--yolo`: handled before the value lookup below so it
+        // cannot swallow the next flag.
+        if flag == "--no-sandbox" {
+            parsed.no_sandbox = true;
+            index += 1;
+            continue;
+        }
         let value = args
             .get(index + 1)
             .with_context(|| format!("missing value for {flag}"))?;
@@ -494,6 +511,9 @@ fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Resul
         max_output_bytes: args.max_output_bytes.unwrap_or(config.max_output_bytes),
         max_file_bytes: args.max_file_bytes.unwrap_or(config.max_file_bytes),
         sandbox_runner: None,
+        // Both are overwritten by `run_inner` from config and flags; the
+        // resolver only handles [runtime].
+        no_sandbox: false,
     };
     if resolved.model.is_empty() {
         bail!("model is required via --model or [runtime].model");
@@ -652,6 +672,7 @@ mod tests {
                 max_output_bytes: 1_024,
                 max_file_bytes: 1_024,
                 sandbox_runner: None,
+                no_sandbox: false,
             },
         )
         .expect("create recorder");
@@ -671,6 +692,27 @@ mod tests {
                 panic!("emitted record violates the published v2 schema: {error}\n{line}");
             }
         }
+    }
+
+    /// Valueless flags must not swallow the flag after them. `--yolo` had this
+    /// test; `--no-sandbox` is parsed the same way and needs the same guard,
+    /// because getting it wrong silently drops whatever follows.
+    #[test]
+    fn parse_args_accepts_no_sandbox_without_consuming_the_next_flag() {
+        let args = vec![
+            "--no-sandbox".to_string(),
+            "--model".to_string(),
+            "test-model".to_string(),
+        ];
+        let parsed = parse_args(&args).unwrap();
+        assert!(parsed.no_sandbox);
+        assert_eq!(parsed.model.as_deref(), Some("test-model"));
+    }
+
+    #[test]
+    fn parse_args_leaves_the_sandbox_on_by_default() {
+        let parsed = parse_args(&["--model".to_string(), "m".to_string()]).unwrap();
+        assert!(!parsed.no_sandbox, "confinement must be the default");
     }
 
     #[test]
@@ -848,6 +890,13 @@ mod tests {
         unsafe { std::env::remove_var(secret_name) };
     }
 
+    /// Headless has no trusted approval channel, so a call that needs host
+    /// approval is denied and the reason recorded.
+    ///
+    /// `--no-sandbox` states the premise instead of relying on the machine
+    /// having no sandbox. The test previously depended on that being true, and
+    /// broke the moment a platform backend was built in — it was asserting
+    /// "this laptop cannot confine commands", which was never the contract.
     #[tokio::test]
     async fn headless_denies_missing_sandbox_and_records_the_reason() {
         let server = MockServer::start().await;
@@ -908,6 +957,7 @@ data: [DONE]
             format!("{}/v1/chat/completions", server.uri()),
             "--api-key-env".to_string(),
             secret_name.to_string(),
+            "--no-sandbox".to_string(),
         ];
 
         assert_eq!(run_inner(&args).await.unwrap(), 0);

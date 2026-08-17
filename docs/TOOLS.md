@@ -99,12 +99,30 @@ until the user allows that exact tool-call batch once or denies it. There is no
 automatic sandbox-to-host fallback. Headless mode has no trusted approval
 channel and therefore denies every host request.
 
-**`[tools.sandbox_runner]` is unset by default, and Pluto ships no runner.** In
-that configuration nothing is sandboxed: `execution = "sandboxed"` asks the user
-to approve the command and then runs it on the host with their full privileges,
-exactly as `host` does — the two differ only in the reason shown on the prompt.
-Treat "sandboxed" as a routing preference, not a containment claim, until a
-runner is configured.
+Pluto confines sandboxed calls itself where it can. With no
+`[tools.sandbox_runner]` configured it probes a platform sandbox at startup —
+`sandbox-exec` on macOS, `bwrap` on Linux — by running a no-op through it, and
+uses it when that succeeds. A configured runner always wins; `sandbox = "off"`
+disables confinement entirely.
+
+The built-in policy is **filesystem confinement, not a jail**. Writes are
+limited to the workspace, `/tmp`, and package-manager caches; reads of
+credential paths (`~/.pluto`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`,
+`~/.docker`, `~/.kube`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`,
+`~/.git-credentials`, `~/.cargo/credentials*`) are denied even where the
+containing directory is writable. **Network is allowed**, so dependency fetches
+work and a command can still reach the internet with anything it can read.
+
+When no backend is available — an unsupported platform, a failed probe, or
+`sandbox = "off"` — `execution = "sandboxed"` asks the user to approve the
+command and then runs it on the host with their full privileges, exactly as
+`host` does. The two differ only in the reason shown on the prompt.
+
+```toml
+[tools]
+# "auto" (default) confines when it can; "off" restores ask-then-host.
+sandbox = "auto"
+```
 
 The runner is an argv-configured executable, not a shell template. Pluto starts
 it in the workspace, removes configured provider credentials from its process
@@ -121,11 +139,16 @@ runner remains responsible for terminating descendants inside its boundary. A
 runner may wrap Docker, Podman, a VM, or a platform-native sandbox;
 the protocol deliberately does not make the engine depend on one backend.
 
-Without `[tools.sandbox_runner]`, a sandboxed call fails closed only in the
-sense that it will not run *unapproved*: the engine refuses it without a host
-grant, and headless mode — which has no approval channel — therefore rejects it
-outright. Interactively the user is prompted, and approving runs the command on
-the host. "Fails closed" describes the unapproved path, not the common one.
+With no backend at all — no configured runner, no usable platform sandbox, or
+`sandbox = "off"` — a sandboxed call fails closed only in the sense that it will
+not run *unapproved*: the engine refuses it without a host grant, and headless
+mode has no approval channel and so rejects it outright (`--no-sandbox` forces
+this path). Interactively the user is prompted, and approving runs the command
+on the host. "Fails closed" describes the unapproved path, not the common one.
+
+A sandbox denial reaches the model as an ordinary tool failure carrying the
+operating system's message, which is what lets it retry with
+`execution = "host"` and have the user decide.
 
 ## `web_search`
 

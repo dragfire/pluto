@@ -119,6 +119,152 @@ impl SandboxBackend {
     }
 }
 
+/// Choose the backend for this machine.
+///
+/// `configured` wins outright: someone who wrote a container runner meant it,
+/// and silently preferring a built-in would ignore a deliberate choice.
+///
+/// Otherwise a platform backend is selected only if it can be *proved* to work,
+/// by running a trivial command through it. A presence check on the executable
+/// is not enough — a profile that fails to compile, a kernel without Landlock,
+/// or a `bwrap` that cannot create namespaces all leave the binary sitting
+/// there looking usable. Probing turns those into a startup decision, so the
+/// failure surfaces as "you will be asked to approve commands" rather than as
+/// every `bash` call breaking mid-session.
+///
+/// Failing to detect degrades to [`SandboxBackend::Unavailable`], which asks
+/// the user for host approval — the pre-sandbox behavior. It never degrades to
+/// running unconfined without asking.
+pub fn detect(
+    mode: crate::config::SandboxMode,
+    configured: Option<ExternalRunnerConfig>,
+    workspace: &Path,
+) -> SandboxBackend {
+    // Off wins over a configured runner too. The two together are
+    // contradictory, and "off means off" is the reading a user can predict
+    // without knowing which setting is more specific.
+    if mode == crate::config::SandboxMode::Off {
+        tracing::info!("sandboxing is disabled by configuration; bash will ask for approval");
+        return SandboxBackend::Unavailable;
+    }
+    if let Some(runner) = configured {
+        tracing::debug!(
+            executable = %runner.executable().display(),
+            "using the configured external sandbox runner"
+        );
+        return SandboxBackend::External(runner);
+    }
+
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let pluto_home = home.join(".pluto");
+
+    #[cfg(target_os = "macos")]
+    {
+        let candidate = SandboxBackend::Seatbelt;
+        match probe(&candidate, workspace, &home, &pluto_home) {
+            Ok(()) => {
+                tracing::info!("sandboxing bash through macOS seatbelt");
+                return candidate;
+            }
+            Err(error) => tracing::warn!(
+                %error,
+                "macOS seatbelt is unusable; bash will ask for host approval instead"
+            ),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(executable) = which("bwrap") {
+            let candidate = SandboxBackend::Bubblewrap { executable };
+            match probe(&candidate, workspace, &home, &pluto_home) {
+                Ok(()) => {
+                    tracing::info!("sandboxing bash through bubblewrap");
+                    return candidate;
+                }
+                Err(error) => tracing::warn!(
+                    %error,
+                    "bubblewrap is unusable; bash will ask for host approval instead"
+                ),
+            }
+        } else {
+            tracing::debug!("bwrap is not on PATH; bash will ask for host approval");
+        }
+    }
+
+    // Silence unused-variable warnings on platforms with no backend.
+    let _ = (workspace, &pluto_home);
+    SandboxBackend::Unavailable
+}
+
+/// Find an executable on `PATH`.
+#[cfg(target_os = "linux")]
+fn which(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|directory| directory.join(name))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+/// Run `true` through a candidate backend to prove it works.
+///
+/// Synchronous and blocking, because this runs once during startup before the
+/// actor loop exists, and a sandbox that cannot start a no-op is not one worth
+/// waiting on asynchronously.
+fn probe(
+    backend: &SandboxBackend,
+    workspace: &Path,
+    home: &Path,
+    pluto_home: &Path,
+) -> anyhow::Result<()> {
+    use std::process::Command;
+
+    let mut command = match backend {
+        SandboxBackend::Seatbelt => {
+            let mut command = Command::new(SEATBELT_EXECUTABLE);
+            command
+                .arg("-p")
+                .arg(seatbelt_profile(workspace, home, pluto_home))
+                .args(["/bin/sh", "-c", "exit 0"]);
+            command
+        }
+        SandboxBackend::Bubblewrap { executable } => {
+            let mut command = Command::new(executable);
+            command
+                .args(bubblewrap_args(workspace, home, pluto_home))
+                .args(["--", "/bin/sh", "-c", "exit 0"]);
+            command
+        }
+        // Neither is probed: an external runner is the user's declared choice
+        // and may legitimately be slow to start, and `Unavailable` is the
+        // outcome a failed probe produces rather than something to test.
+        SandboxBackend::External(_) | SandboxBackend::Unavailable => return Ok(()),
+    };
+
+    let status = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|error| anyhow::anyhow!("could not start the sandbox: {error}"))?;
+
+    anyhow::ensure!(
+        status.status.success(),
+        "sandbox probe failed: {}",
+        String::from_utf8_lossy(&status.stderr).trim()
+    );
+    Ok(())
+}
+
+/// Where macOS keeps the Seatbelt wrapper.
+///
+/// Absolute rather than resolved on `PATH`: this is a security boundary, and a
+/// `sandbox-exec` earlier in a user's `PATH` would be an easy way to remove one.
+pub(crate) const SEATBELT_EXECUTABLE: &str = "/usr/bin/sandbox-exec";
+
 /// Resolve symlinks before a path becomes a policy rule.
 ///
 /// Seatbelt matches on the *resolved* path, so `/var/folders/x` never matches
@@ -467,6 +613,49 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(workspace.join("probe.txt").exists());
+    }
+
+    /// `Off` overrides a configured runner too.
+    ///
+    /// The two settings together are contradictory, and "off means off" is the
+    /// reading a user can predict without knowing which setting is treated as
+    /// more specific. Asserted because the opposite precedence is just as
+    /// defensible and would be a silent surprise.
+    #[test]
+    fn off_disables_confinement_even_with_a_runner_configured() {
+        let workspace = tempfile::tempdir().unwrap();
+        let runner = ExternalRunnerConfig::new("/bin/true", Vec::new()).unwrap();
+
+        assert_eq!(
+            detect(
+                crate::config::SandboxMode::Off,
+                Some(runner.clone()),
+                workspace.path()
+            ),
+            SandboxBackend::Unavailable
+        );
+        assert_eq!(
+            detect(
+                crate::config::SandboxMode::Auto,
+                Some(runner.clone()),
+                workspace.path()
+            ),
+            SandboxBackend::External(runner),
+            "auto must still honour an explicit runner"
+        );
+    }
+
+    /// On a machine with a working platform sandbox, `Auto` and no configured
+    /// runner must actually select it — otherwise the feature is inert and
+    /// every other test here describes a policy nothing uses.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn auto_selects_seatbelt_on_macos_when_nothing_is_configured() {
+        let workspace = tempfile::tempdir().unwrap();
+        assert_eq!(
+            detect(crate::config::SandboxMode::Auto, None, workspace.path()),
+            SandboxBackend::Seatbelt
+        );
     }
 
     #[test]
