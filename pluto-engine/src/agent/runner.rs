@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::discriminant;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 
 use futures::StreamExt;
 use tokio::sync::mpsc;
@@ -26,7 +27,8 @@ use crate::providers::{
 };
 use crate::store::HistoryStore as _;
 use crate::tools::{
-    ApprovalPolicy, ExecutionContext, ExecutionPolicy, GrantResolution, ToolRegistry,
+    ApprovalPolicy, ExecutionContext, ExecutionPolicy, GrantKey, GrantResolution, GrantScope,
+    PermissionRule, ToolRegistry,
 };
 
 /// Smallest history budget an agent may declare.
@@ -44,15 +46,28 @@ use crate::tools::{
 /// and `MAX_DERIVED_HISTORY_BYTES` already caps the budgets this crate derives.
 const MIN_HISTORY_BYTES: usize = 4 * 1024;
 
+/// Decide whether a call that needs host approval already has it.
+///
+/// `rules` are consulted, never mutated: a rule that has outlived its scope is
+/// skipped here rather than being removed, so resolution stays a pure function
+/// of (policy, rules, call) and can be tested without a clock the caller
+/// controls indirectly.
 fn resolve_grant(
     policy: &ExecutionPolicy,
-    session_grants: &HashSet<(String, crate::tools::ApprovalReason)>,
+    rules: &[PermissionRule],
+    now: SystemTime,
     tool_name: &str,
     reason: crate::tools::ApprovalReason,
+    key: &GrantKey,
 ) -> GrantResolution {
-    if policy.approval() == ApprovalPolicy::AutoApprove
-        || session_grants.contains(&(tool_name.to_string(), reason))
-    {
+    if policy.approval() == ApprovalPolicy::AutoApprove {
+        return GrantResolution::AutoApproved(reason);
+    }
+    let covered = rules
+        .iter()
+        .filter(|rule| !rule.is_expired(now))
+        .any(|rule| rule.matches(tool_name, reason, key));
+    if covered {
         GrantResolution::AutoApproved(reason)
     } else {
         GrantResolution::NeedsAsk(reason)
@@ -132,10 +147,13 @@ pub struct AgentRunner {
     /// outside the model identity so a session-only effort change does not
     /// rebuild providers or alter persisted model selection.
     reasoning_effort: RwLock<Option<ReasoningEffort>>,
-    /// Host-execution grants live for this runner only. The tool name and
-    /// reason are both part of the key so a grant for a missing sandbox cannot
-    /// silently authorize a later explicit host request.
-    session_grants: RwLock<HashSet<(String, crate::tools::ApprovalReason)>>,
+    /// Host-execution grants that live for this runner only.
+    ///
+    /// A `Vec` rather than a set because matching is not equality: a rule
+    /// covers a *family* of calls (an argv prefix), so every rule has to be
+    /// offered the call. The list is one entry per approval the user gave, so
+    /// it stays small enough that a linear scan per call is the right shape.
+    session_grants: RwLock<Vec<PermissionRule>>,
     /// Messages the last trim dropped, so the user is told once per boundary
     /// move rather than once per turn. History is re-trimmed from scratch on
     /// every call, so the same drop reports itself again and again; only a
@@ -192,7 +210,7 @@ impl AgentRunner {
             active: RwLock::new(Active { selection, spec }),
             resolver: RwLock::new(None),
             reasoning_effort: RwLock::new(None),
-            session_grants: RwLock::new(HashSet::new()),
+            session_grants: RwLock::new(Vec::new()),
             trim_reported: AtomicUsize::new(0),
             compaction_mode: RwLock::new(CompactionMode::Auto),
         }
@@ -1037,19 +1055,25 @@ impl AgentRunner {
                     .session_grants
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // One clock reading for the whole batch, so two calls in one
+                // response cannot land on opposite sides of a rule's expiry.
+                let now = SystemTime::now();
                 let requirements = calls.iter().try_for_each(|call| {
                     if let Some(reason) = self
                         .tools
                         .execution_requirement(call, &self.execution_context)?
                         .approval_reason()
                     {
+                        let key = self.tools.grant_key(call);
                         approval_reasons.insert(
                             call.id.clone(),
                             resolve_grant(
                                 self.execution_context.policy(),
                                 &session_grants,
+                                now,
                                 &call.name,
                                 reason,
+                                &key,
                             ),
                         );
                     }
@@ -1599,7 +1623,23 @@ impl AgentRunner {
                 if let Some(GrantResolution::NeedsAsk(reason)) = approval_reasons.get(&call.id)
                     && decisions.get(&call.id) == Some(&ApprovalDecision::AllowSession)
                 {
-                    session_grants.insert((call.name.clone(), *reason));
+                    match PermissionRule::from_call(
+                        call.name.clone(),
+                        *reason,
+                        self.tools.grant_key(call),
+                        GrantScope::Session,
+                    ) {
+                        Some(rule) => session_grants.push(rule),
+                        // The call runs — the user approved it — but nothing
+                        // is recorded, so the next one asks again. That is the
+                        // point: a call this tool cannot describe has no
+                        // family that can be safely approved along with it.
+                        None => tracing::info!(
+                            tool = %call.name,
+                            "approved for the session, but the call cannot be described \
+                             reusably; later calls will ask again"
+                        ),
+                    }
                 }
             }
         }
@@ -2268,11 +2308,15 @@ fn unresolved_calls(state: &AgentState) -> Vec<ToolCallId> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentEvent, AgentInput, HashSet, VecDeque, drain_prompt_turn_inputs, preempts_budget,
+        AgentEvent, AgentInput, SystemTime, VecDeque, drain_prompt_turn_inputs, preempts_budget,
         resolve_grant,
     };
     use crate::providers::ToolCallId;
-    use crate::tools::{ApprovalPolicy, ApprovalReason, ExecutionPolicy, GrantResolution};
+    use crate::tools::{
+        ApprovalPolicy, ApprovalReason, ExecutionPolicy, GrantKey, GrantResolution, GrantScope,
+        PermissionRule,
+    };
+    use std::time::Duration;
     use tokio::sync::mpsc;
 
     #[test]
@@ -2353,13 +2397,29 @@ mod tests {
         assert!(!preempts_budget(&AgentInput::Prompt("later".to_string())));
     }
 
+    fn session_rule(reason: ApprovalReason, command: &str) -> PermissionRule {
+        PermissionRule::from_call(
+            "bash",
+            reason,
+            GrantKey::for_shell_command(command),
+            GrantScope::Session,
+        )
+        .expect("a plain command is describable")
+    }
+
     #[test]
     fn ask_without_a_session_grant_requires_approval() {
         let policy = ExecutionPolicy::default();
-        let grants = HashSet::new();
 
         assert_eq!(
-            resolve_grant(&policy, &grants, "bash", ApprovalReason::SandboxUnavailable,),
+            resolve_grant(
+                &policy,
+                &[],
+                SystemTime::now(),
+                "bash",
+                ApprovalReason::SandboxUnavailable,
+                &GrantKey::for_shell_command("cargo test"),
+            ),
             GrantResolution::NeedsAsk(ApprovalReason::SandboxUnavailable)
         );
     }
@@ -2367,26 +2427,37 @@ mod tests {
     #[test]
     fn auto_approve_resolves_without_a_session_grant() {
         let policy = ExecutionPolicy::default().with_approval(ApprovalPolicy::AutoApprove);
-        let grants = HashSet::new();
 
         assert_eq!(
             resolve_grant(
                 &policy,
-                &grants,
+                &[],
+                SystemTime::now(),
                 "bash",
                 ApprovalReason::ExplicitHostRequest,
+                &GrantKey::for_shell_command("cargo test"),
             ),
             GrantResolution::AutoApproved(ApprovalReason::ExplicitHostRequest)
         );
     }
 
     #[test]
-    fn a_session_grant_matches_the_tool_and_reason() {
+    fn a_session_grant_matches_the_tool_reason_and_command() {
         let policy = ExecutionPolicy::default();
-        let grants = HashSet::from([("bash".to_string(), ApprovalReason::SandboxUnavailable)]);
+        let rules = [session_rule(
+            ApprovalReason::SandboxUnavailable,
+            "cargo test",
+        )];
 
         assert_eq!(
-            resolve_grant(&policy, &grants, "bash", ApprovalReason::SandboxUnavailable,),
+            resolve_grant(
+                &policy,
+                &rules,
+                SystemTime::now(),
+                "bash",
+                ApprovalReason::SandboxUnavailable,
+                &GrantKey::for_shell_command("cargo test --lib"),
+            ),
             GrantResolution::AutoApproved(ApprovalReason::SandboxUnavailable)
         );
     }
@@ -2394,16 +2465,111 @@ mod tests {
     #[test]
     fn a_session_grant_does_not_cross_approval_reasons() {
         let policy = ExecutionPolicy::default();
-        let grants = HashSet::from([("bash".to_string(), ApprovalReason::SandboxUnavailable)]);
+        let rules = [session_rule(
+            ApprovalReason::SandboxUnavailable,
+            "cargo test",
+        )];
 
         assert_eq!(
             resolve_grant(
                 &policy,
-                &grants,
+                &rules,
+                SystemTime::now(),
                 "bash",
                 ApprovalReason::ExplicitHostRequest,
+                &GrantKey::for_shell_command("cargo test"),
             ),
             GrantResolution::NeedsAsk(ApprovalReason::ExplicitHostRequest)
+        );
+    }
+
+    /// The defect this rewrite exists to fix: approving one `bash` call used to
+    /// authorize every later `bash` call, whatever it ran.
+    #[test]
+    fn a_session_grant_does_not_cover_an_unrelated_command() {
+        let policy = ExecutionPolicy::default();
+        let rules = [session_rule(
+            ApprovalReason::SandboxUnavailable,
+            "cargo test",
+        )];
+        let resolve = |command: &str| {
+            resolve_grant(
+                &policy,
+                &rules,
+                SystemTime::now(),
+                "bash",
+                ApprovalReason::SandboxUnavailable,
+                &GrantKey::for_shell_command(command),
+            )
+        };
+
+        assert_eq!(
+            resolve("rm -rf /"),
+            GrantResolution::NeedsAsk(ApprovalReason::SandboxUnavailable)
+        );
+        // Chained, so the grant's prefix is intact and the payload is not.
+        assert_eq!(
+            resolve("cargo test && rm -rf /"),
+            GrantResolution::NeedsAsk(ApprovalReason::SandboxUnavailable)
+        );
+    }
+
+    #[test]
+    fn an_expired_rule_does_not_resolve() {
+        let policy = ExecutionPolicy::default();
+        let now = SystemTime::now();
+        let rules = [PermissionRule::from_call(
+            "bash",
+            ApprovalReason::SandboxUnavailable,
+            GrantKey::for_shell_command("cargo test"),
+            GrantScope::Workspace {
+                expires_at: now - Duration::from_secs(1),
+            },
+        )
+        .expect("a plain command is describable")];
+
+        assert_eq!(
+            resolve_grant(
+                &policy,
+                &rules,
+                now,
+                "bash",
+                ApprovalReason::SandboxUnavailable,
+                &GrantKey::for_shell_command("cargo test"),
+            ),
+            GrantResolution::NeedsAsk(ApprovalReason::SandboxUnavailable)
+        );
+    }
+
+    /// An expired rule must not shadow a live one that also covers the call.
+    #[test]
+    fn a_live_rule_resolves_alongside_an_expired_one() {
+        let policy = ExecutionPolicy::default();
+        let now = SystemTime::now();
+        let expired = PermissionRule::from_call(
+            "bash",
+            ApprovalReason::SandboxUnavailable,
+            GrantKey::for_shell_command("cargo test"),
+            GrantScope::Workspace {
+                expires_at: now - Duration::from_secs(1),
+            },
+        )
+        .expect("a plain command is describable");
+        let rules = [
+            expired,
+            session_rule(ApprovalReason::SandboxUnavailable, "cargo test"),
+        ];
+
+        assert_eq!(
+            resolve_grant(
+                &policy,
+                &rules,
+                now,
+                "bash",
+                ApprovalReason::SandboxUnavailable,
+                &GrantKey::for_shell_command("cargo test"),
+            ),
+            GrantResolution::AutoApproved(ApprovalReason::SandboxUnavailable)
         );
     }
 }

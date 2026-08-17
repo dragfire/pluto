@@ -2536,15 +2536,24 @@ tools = "maybe"
         ]
     }
 
-    #[tokio::test]
-    async fn allowing_for_session_suppresses_the_next_call_to_the_same_tool() {
+    /// Two bash calls in sequence, approving the first for the session, with
+    /// the second command chosen by the caller.
+    ///
+    /// Returns whether the second call prompted again, plus its tool status.
+    /// Driving the real loop rather than `resolve_grant` is the point: the
+    /// unit tests prove the rule matches, this proves the runner records the
+    /// rule from the call it approved and consults it on the next turn.
+    async fn second_call_after_allow_session(
+        first_command: &str,
+        second_command: &str,
+    ) -> (bool, Option<pluto_engine::agent::ToolStatus>) {
         let workspace = tempfile::tempdir().unwrap();
         let provider = ScriptedProvider::new(vec![
             vec![
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "session-first".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"printf first"}"#.to_string(),
+                    args: format!(r#"{{"command":"{first_command}"}}"#),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2555,7 +2564,7 @@ tools = "maybe"
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: "session-second".into(),
                     name: "bash".to_string(),
-                    args: r#"{"command":"printf second"}"#.to_string(),
+                    args: format!(r#"{{"command":"{second_command}"}}"#),
                 }]),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::ToolCalls,
@@ -2600,14 +2609,12 @@ tools = "maybe"
             .await
             .unwrap();
 
-        let second_result_ok = tokio::time::timeout(Duration::from_secs(1), async {
+        let outcome = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 match event_rx.recv().await.unwrap() {
-                    AgentEvent::ApprovalRequested { .. } => {
-                        panic!("the session grant must suppress the second prompt")
-                    }
+                    AgentEvent::ApprovalRequested { .. } => break (true, None),
                     AgentEvent::ToolResult { id, status, .. } if id == "session-second" => {
-                        break status == pluto_engine::agent::ToolStatus::Ok;
+                        break (false, Some(status));
                     }
                     AgentEvent::Error(message) => panic!("unexpected error: {message}"),
                     _ => {}
@@ -2616,8 +2623,65 @@ tools = "maybe"
         })
         .await
         .unwrap();
-        assert!(second_result_ok);
         loop_handle.abort();
+        outcome
+    }
+
+    #[tokio::test]
+    async fn allowing_for_session_suppresses_a_repeat_of_the_same_command() {
+        let (prompted_again, status) =
+            second_call_after_allow_session("printf first", "printf first").await;
+
+        assert!(
+            !prompted_again,
+            "the session grant must cover the command it was granted for"
+        );
+        assert_eq!(status, Some(pluto_engine::agent::ToolStatus::Ok));
+    }
+
+    /// The grant is for a command, not for the `bash` tool. Before rule-based
+    /// grants, approving `printf first` for the session silently authorized
+    /// every later `bash` call in the run, whatever it ran.
+    #[tokio::test]
+    async fn a_session_grant_does_not_cover_a_different_command() {
+        let (prompted_again, _) =
+            second_call_after_allow_session("printf first", "printf second").await;
+
+        assert!(
+            prompted_again,
+            "a command the user never approved must still ask"
+        );
+    }
+
+    /// The rule must be built from the call that was actually approved.
+    ///
+    /// The other tests in this group all approve `printf first`, so a runner
+    /// that recorded some *fixed* key would pass every one of them. Here the
+    /// approved command is different, and the second call only escapes a
+    /// prompt if the rule carries this call's own argv.
+    #[tokio::test]
+    async fn the_recorded_rule_comes_from_the_call_that_was_approved() {
+        let (prompted_again, status) =
+            second_call_after_allow_session("printf alpha", "printf alpha beta").await;
+
+        assert!(
+            !prompted_again,
+            "the rule must be keyed on the approved call, not on a fixed key"
+        );
+        assert_eq!(status, Some(pluto_engine::agent::ToolStatus::Ok));
+    }
+
+    /// A chained command keeps the approved prefix and carries a payload the
+    /// user never saw. It must not inherit the prefix's grant.
+    #[tokio::test]
+    async fn a_session_grant_does_not_cover_a_command_chained_onto_it() {
+        let (prompted_again, _) =
+            second_call_after_allow_session("printf first", "printf first && printf extra").await;
+
+        assert!(
+            prompted_again,
+            "a chained command must not inherit the approved prefix's grant"
+        );
     }
 
     /// The budget is per-prompt-turn, not session-lifetime: several sequential
