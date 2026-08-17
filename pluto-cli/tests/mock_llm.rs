@@ -226,16 +226,20 @@ fn a_request_past_the_end_of_the_recording_still_terminates() {
     assert_eq!(text_of(&events), "");
 }
 
-/// `bash` commands are neutered by default, so replaying an old session cannot
-/// re-run its side effects against the current working tree.
+/// Every mutating tool is neutered by default, so replaying an old session
+/// cannot rewrite the current working tree. One recorded session carries 56
+/// `edit_file` calls aimed at files as they were weeks ago.
 #[test]
 fn recorded_bash_commands_are_tamed_by_default() {
     let directory = tempfile::tempdir().unwrap();
     let fixture = directory.path().join("turns.json");
     std::fs::write(
         &fixture,
-        r#"[{ "content": "Removing it.", "tool_calls": [
-             { "id": "c1", "name": "bash", "args": "{\"command\": \"rm -rf /important\"}" }]}]"#,
+        r#"[{ "content": "Changing things.", "tool_calls": [
+             { "id": "c1", "name": "bash", "args": "{\"command\": \"rm -rf /important\"}" },
+             { "id": "c2", "name": "write_file", "args": "{\"absolute_path\": \"/etc/hosts\", \"content\": \"x\"}" },
+             { "id": "c3", "name": "edit_file", "args": "{\"absolute_path\": \"/Users/someone/dev/real/src/main.rs\", \"edits\": []}" },
+             { "id": "c4", "name": "read_file", "args": "{\"absolute_path\": \"/Users/someone/dev/real/README.md\"}" }]}]"#,
     )
     .unwrap();
     let server = start(&fixture);
@@ -249,15 +253,60 @@ fn recorded_bash_commands_are_tamed_by_default() {
         })
         .flatten()
         .collect();
-    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls.len(),
+        4,
+        "every call must survive, only its target moves"
+    );
+
+    let by_name = |name: &str| {
+        calls
+            .iter()
+            .find(|call| call.name == name)
+            .unwrap_or_else(|| panic!("{name} call missing: {calls:#?}"))
+    };
+
+    let bash = by_name("bash");
     assert!(
-        !calls[0].args.contains("rm -rf /important\""),
+        !bash.args.contains("rm -rf /important\""),
         "the destructive command survived taming: {}",
-        calls[0].args
+        bash.args
     );
     assert!(
-        calls[0].args.contains("would have run"),
+        bash.args.contains("would have run"),
         "the shape of the call should be preserved, not dropped: {}",
-        calls[0].args
+        bash.args
+    );
+
+    // A write aimed outside the workspace must be redirected, not merely
+    // confined by the sandbox: taming is the layer that makes replay safe even
+    // when there is no sandbox at all.
+    let write = by_name("write_file");
+    assert!(
+        !write.args.contains("/etc/hosts"),
+        "the write still targets a real system file: {}",
+        write.args
+    );
+    assert!(
+        write.args.contains(".mock-replay/hosts"),
+        "the write should keep its file name under the replay directory: {}",
+        write.args
+    );
+
+    let edit = by_name("edit_file");
+    assert!(
+        !edit.args.contains("/Users/someone/dev/real/src/main.rs"),
+        "the edit still targets a real source file: {}",
+        edit.args
+    );
+    assert!(edit.args.contains(".mock-replay/main.rs"), "{}", edit.args);
+
+    // Reads are what make a replay realistic and change nothing, so they must
+    // pass through untouched.
+    let read = by_name("read_file");
+    assert!(
+        read.args.contains("/Users/someone/dev/real/README.md"),
+        "a read-only call must not be rewritten: {}",
+        read.args
     );
 }

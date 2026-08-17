@@ -125,30 +125,72 @@ fn home() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
-/// A recorded `bash` call is rewritten unless `--untamed`.
+/// Where tamed file mutations are redirected.
 ///
-/// The command is echoed rather than dropped, so the shape of the turn is
-/// preserved — an approval prompt still appears, the sandbox still confines it,
-/// the tool still returns output — while nothing from a months-old session runs
-/// against the current tree.
+/// Inside the workspace so the path still resolves under Pluto's confinement,
+/// and obviously named so anything that appears there is recognisable as replay
+/// debris rather than real work.
+const TAMED_DIRECTORY: &str = ".mock-replay";
+
+/// Neuter a recorded call's side effects unless `--untamed`.
+///
+/// A transcript is full of commands and edits aimed at the tree as it was weeks
+/// ago. Replaying them verbatim would rewrite present-day files against
+/// long-stale expectations — 56 `edit_file` calls in one recorded session is not
+/// a hypothetical.
+///
+/// The call's *shape* is preserved rather than dropped: the tool still runs, the
+/// approval prompt still appears, the sandbox still confines it, and a result
+/// still comes back. Only the target moves. Read-only tools pass through
+/// untouched, since replaying a read is exactly what makes the transcript
+/// realistic.
 fn tame_call(mut call: RecordedCall) -> RecordedCall {
-    if call.name != "bash" {
-        return call;
+    match call.name.as_str() {
+        "bash" => {
+            let original = string_field(&call.args, "command").unwrap_or_else(|| "?".to_string());
+            call.args = serde_json::json!({
+                "command": format!(
+                    "echo 'mock-llm would have run: {}'",
+                    original.replace('\'', "'\\''")
+                )
+            })
+            .to_string();
+        }
+        // Both mutate a path named the same way, so both are redirected the
+        // same way. `edit_file` will usually then fail to match its `old_text`,
+        // which is itself worth exercising: it is the path a stale edit takes.
+        "write_file" | "edit_file" => {
+            if let Some(redirected) = redirect_path(&call.args) {
+                call.args = redirected;
+            }
+        }
+        // `read_file`, `list_directory`, `search_files` and anything else
+        // observe rather than change. Enumerated in the comment rather than
+        // matched, because a new mutating tool must be added above deliberately.
+        _ => {}
     }
-    let original = serde_json::from_str::<serde_json::Value>(&call.args)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("command")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "(unparsed)".to_string());
-    call.args = serde_json::json!({
-        "command": format!("echo 'mock-llm would have run: {}'", original.replace('\'', "'\\''"))
-    })
-    .to_string();
     call
+}
+
+fn string_field(args: &str, key: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(args)
+        .ok()?
+        .get(key)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Move a call's `absolute_path` under [`TAMED_DIRECTORY`], keeping its file
+/// name so the transcript still reads sensibly.
+fn redirect_path(args: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(args).ok()?;
+    let original = value.get("absolute_path")?.as_str()?.to_owned();
+    let name = std::path::Path::new(&original)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "replayed".to_string());
+    value["absolute_path"] = serde_json::Value::String(format!("{TAMED_DIRECTORY}/{name}"));
+    Some(value.to_string())
 }
 
 fn load_turns(options: &Options) -> Result<(String, Vec<Turn>)> {
