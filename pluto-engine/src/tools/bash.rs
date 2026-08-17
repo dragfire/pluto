@@ -13,16 +13,30 @@ use crate::tools::{
 
 #[derive(Deserialize, JsonSchema)]
 struct BashArgs {
+    /// The shell command line to run.
     command: String,
+    /// Where the command runs. Defaults to `sandboxed`.
     #[serde(default)]
     execution: BashExecution,
 }
 
+// NOTE: `///` on this type and its variants is not a code comment — `schemars`
+// copies it into the schema's `description`, so it is prompt text the model
+// reads. Keep implementation notes on `//` lines like this one; without the
+// variant docs the enum shipped as two bare strings whose only meaning was
+// their names, and "sandboxed" reads as a guarantee it does not provide.
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum BashExecution {
+    /// Prefer this. Runs in the external sandbox runner when the user has
+    /// configured one. When they have not — the default — Pluto asks the user
+    /// to approve running the command directly on their machine, and it then
+    /// runs with their full privileges. Not a safety guarantee.
     #[default]
     Sandboxed,
+    /// Explicitly requests the host, bypassing any sandbox. Always pauses for
+    /// the user to approve this exact call. Use only when the operation cannot
+    /// work under a sandbox, and expect to be refused.
     Host,
 }
 
@@ -59,13 +73,29 @@ impl Named for BashTool {
 
 #[async_trait]
 impl Tool for BashTool {
+    /// Deliberately does not promise a sandbox.
+    ///
+    /// This string is `&'static` and the same in every configuration, but
+    /// whether a sandbox exists is decided at runtime by `[tools.sandbox_runner]`,
+    /// which is unset by default. The previous wording opened "Executes a
+    /// command in the configured external sandbox runner by default", which is
+    /// false on every default install — and a model that believes it is
+    /// sandboxed is less careful with a command that is about to run with the
+    /// user's full privileges.
+    ///
+    /// So it states the conditional honestly and tells the model which side to
+    /// assume when it cannot tell. If the description is ever made
+    /// configuration-aware, this can become specific again.
     fn description(&self) -> &'static str {
-        "Executes a command in the configured external sandbox runner by default. Set \
-         `execution` to `host` only when the sandbox cannot perform the operation; Pluto \
-         will pause and ask the user to approve that exact call. Host execution has the \
-         user's OS privileges and is never inferred as a fallback. A configured set of \
-         environment variables is stripped, execution is time-bounded, and output is \
-         bounded with its head and tail preserved."
+        "Runs a shell command. With `execution: \"sandboxed\"` (the default) the command \
+         runs in the external sandbox runner if the user has configured one; if they have \
+         not — which is the default — Pluto instead asks the user to approve running it \
+         directly on their machine. With `execution: \"host\"` Pluto always asks the user \
+         to approve that exact call. Assume a command may run unsandboxed with the user's \
+         full OS privileges unless you know a runner is configured, and do not treat \
+         `sandboxed` as a safety guarantee. Host execution is never inferred as a \
+         fallback. A configured set of environment variables is stripped, execution is \
+         time-bounded, and output is bounded with its head and tail preserved."
     }
 
     fn schema(&self) -> serde_json::Value {
@@ -352,6 +382,79 @@ mod tests {
     use crate::tools::ExecutionPolicy;
     use std::time::Duration;
 
+    /// What the model is told must be true in the *default* configuration.
+    ///
+    /// `description` is `&'static` and cannot consult `[tools.sandbox_runner]`,
+    /// which is unset by default — so any unconditional claim of a sandbox is
+    /// false for most installs. It read "Executes a command in the configured
+    /// external sandbox runner by default" for exactly that reason, and a model
+    /// that believes it is sandboxed takes less care with a command about to
+    /// run with the user's full privileges.
+    #[test]
+    fn the_bash_description_does_not_promise_a_sandbox_it_may_not_have() {
+        let description = BashTool.description();
+
+        assert!(
+            description.contains("if the user has configured one"),
+            "the sandbox claim must be conditional: {description}"
+        );
+        assert!(
+            description.contains("may run unsandboxed"),
+            "the model must be told which side to assume: {description}"
+        );
+        assert!(
+            !description.contains("in the configured external sandbox runner by default"),
+            "the unconditional claim came back: {description}"
+        );
+    }
+
+    /// Schema descriptions are prompt text, not documentation.
+    ///
+    /// The two `execution` values shipped as bare strings, leaving the model to
+    /// infer their meaning from the words alone — and "sandboxed" reads as a
+    /// guarantee. This also guards the trap that produced it: a `///` on the
+    /// enum is copied into the schema, so an implementation note written that
+    /// way becomes something the model reads.
+    #[test]
+    fn every_execution_mode_explains_itself_in_the_schema() {
+        let schema = BashTool.schema();
+        let modes = &schema["$defs"]["BashExecution"]["oneOf"];
+
+        for index in 0..2 {
+            let mode = &modes[index];
+            let name = mode["const"].as_str().expect("a named mode");
+            let description = mode["description"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name} ships with no description"));
+            assert!(
+                description.len() > 40,
+                "{name}'s description is too thin to be useful: {description}"
+            );
+        }
+
+        assert!(
+            modes
+                .as_array()
+                .expect("modes are a list")
+                .iter()
+                .any(|mode| mode["const"] == "sandboxed"
+                    && mode["description"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Not a safety guarantee"))),
+            "the default mode must not read as a guarantee: {schema:#}"
+        );
+
+        // The enum's own description is prompt text too, so a note meant for
+        // code readers must not have been written as `///`.
+        let enum_description = schema["$defs"]["BashExecution"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !enum_description.contains("schemars"),
+            "an implementation note leaked into the model's prompt: {enum_description}"
+        );
+    }
+
     #[test]
     fn the_grant_key_comes_from_the_command_and_ignores_the_execution_mode() {
         let sandboxed = BashTool.grant_key(r#"{"command":"cargo test"}"#);
@@ -487,7 +590,15 @@ mod tests {
     #[test]
     fn description_explains_sandbox_default_and_host_approval() {
         let description = BashTool.description();
-        assert!(description.contains("external sandbox runner"));
+        // Deliberately no `contains("external sandbox runner")` here. That
+        // assertion used to be this test's first line, and it passed against
+        // the old wording — "Executes a command in the configured external
+        // sandbox runner by default" — which was false on every install
+        // without `[tools.sandbox_runner]`. A substring is present in a true
+        // sentence and a false one alike, so it pinned vocabulary rather than
+        // meaning. Whether the sandbox claim is honest is checked by
+        // `the_bash_description_does_not_promise_a_sandbox_it_may_not_have`,
+        // which asserts the conditional survives.
         assert!(description.contains("approve that exact call"));
         assert!(description.contains("never inferred as a fallback"));
     }

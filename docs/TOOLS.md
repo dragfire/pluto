@@ -99,6 +99,13 @@ until the user allows that exact tool-call batch once or denies it. There is no
 automatic sandbox-to-host fallback. Headless mode has no trusted approval
 channel and therefore denies every host request.
 
+**`[tools.sandbox_runner]` is unset by default, and Pluto ships no runner.** In
+that configuration nothing is sandboxed: `execution = "sandboxed"` asks the user
+to approve the command and then runs it on the host with their full privileges,
+exactly as `host` does — the two differ only in the reason shown on the prompt.
+Treat "sandboxed" as a routing preference, not a containment claim, until a
+runner is configured.
+
 The runner is an argv-configured executable, not a shell template. Pluto starts
 it in the workspace, removes configured provider credentials from its process
 environment, and writes one JSON object to stdin:
@@ -114,8 +121,11 @@ runner remains responsible for terminating descendants inside its boundary. A
 runner may wrap Docker, Podman, a VM, or a platform-native sandbox;
 the protocol deliberately does not make the engine depend on one backend.
 
-Without `[tools.sandbox_runner]`, sandboxed bash calls fail closed and explain
-that no runner is configured.
+Without `[tools.sandbox_runner]`, a sandboxed call fails closed only in the
+sense that it will not run *unapproved*: the engine refuses it without a host
+grant, and headless mode — which has no approval channel — therefore rejects it
+outright. Interactively the user is prompted, and approving runs the command on
+the host. "Fails closed" describes the unapproved path, not the common one.
 
 ## `web_search`
 

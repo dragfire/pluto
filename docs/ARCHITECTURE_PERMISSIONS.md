@@ -65,6 +65,30 @@ The permission architecture was born out of a critical security flaw in the init
 
 Because Pluto is a local coding assistant, strictly containerizing the execution (e.g., in Docker) would sever the agent's access to the user's local compilers, SDKs, and Git state. The industry standard solution for local agents is not a stronger sandbox, but **Honesty and Explicit User Confirmation**.
 
+> **Correction.** The argument above is sound about *containers* and then
+> generalizes to all sandboxing, which does not follow. Process-level sandboxes
+> — `sandbox-exec`/Seatbelt on macOS, Landlock/seccomp/bubblewrap on Linux —
+> confine a process without replacing its environment, so the local toolchain,
+> SDKs, and git state stay exactly where they are. They were never considered
+> here, and the leap from "Docker is too heavy" to "therefore prompts" skipped
+> the option in between.
+>
+> This matters because the conclusion shipped: `[tools.sandbox_runner]` is unset
+> by default and Pluto ships no runner, so `execution = "sandboxed"` is host
+> execution behind a prompt. `excluded_environment` strips credential variables
+> from the child, but nothing stops an approved command reading
+> `~/.pluto/credentials.toml` off disk — a gap a filesystem policy closes and a
+> confirmation dialog does not, because the person approving `cargo test` is not
+> thinking about their API keys.
+>
+> A measured `sandbox-exec` profile confining writes to the workspace, denying
+> network, and denying the credential paths runs `cargo check` unchanged. Its
+> real limit is that dependency *fetches* cannot work under a network denial, so
+> one profile cannot serve every command — which is why agents that do sandbox
+> ship tiers (read-only / workspace-write / full access) rather than one mode.
+> None of that is built. It is recorded here so the next reader knows the
+> option was evaluated rather than dismissed.
+
 ---
 
 ## 2. The Architectural Evolution
