@@ -1,0 +1,269 @@
+//! End-to-end agent behavior, scripted and free.
+//!
+//! These drive the real binary against a scripted model: real HTTP, real SSE
+//! parsing, real tool dispatch, real sandbox. What is asserted here could
+//! previously only be checked by paying a provider and reading the screen,
+//! which is why several of these properties had no test at all.
+//!
+//! Included by path rather than through `support/mod.rs`, which is tmux-only
+//! and would drag a terminal harness into runs that need none.
+
+#[path = "support/mock_llm.rs"]
+mod mock_llm;
+
+use mock_llm::{Headless, MockLlm, Turn};
+use serde_json::json;
+
+/// The loop everything else depends on: a scripted call is dispatched, its
+/// result is fed back, and the next turn runs.
+#[test]
+fn a_tool_call_round_trips_and_the_conversation_continues() {
+    let mock = MockLlm::serving(&[
+        Turn::text("Let me look.")
+            .thinking("I should read the file before answering.")
+            .calling("read_file", "r1", json!({"absolute_path": "notes.md"})),
+        Turn::text("It says hello."),
+    ]);
+    let run = Headless::new(&mock)
+        .with_file("notes.md", "hello from the workspace")
+        .run("what does notes.md say?");
+
+    let result = run
+        .tool_result("read_file")
+        .unwrap_or_else(|| panic!("no read_file result:\n{}", run.summary()));
+    assert_eq!(result.status, "ok", "{}", run.summary());
+    assert!(
+        result.output.contains("hello from the workspace"),
+        "{}",
+        run.summary()
+    );
+
+    // The second turn only happens if the tool result was fed back, so this
+    // asserts the loop closed rather than just that one call ran.
+    assert!(
+        run.assistant_text().contains("It says hello."),
+        "the model was never asked a second time:\n{}",
+        run.summary()
+    );
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+}
+
+/// A model batches calls; the runner must dispatch all of them.
+#[test]
+fn several_tool_calls_in_one_turn_all_execute() {
+    let mock = MockLlm::serving(&[
+        Turn::text("Reading both.")
+            .calling("read_file", "a", json!({"absolute_path": "one.txt"}))
+            .calling("read_file", "b", json!({"absolute_path": "two.txt"})),
+        Turn::text("Both read."),
+    ]);
+    let run = Headless::new(&mock)
+        .with_file("one.txt", "FIRST")
+        .with_file("two.txt", "SECOND")
+        .run("read both files");
+
+    let results = run.tool_results();
+    assert_eq!(results.len(), 2, "{}", run.summary());
+    let combined: String = results.iter().map(|result| result.output).collect();
+    assert!(combined.contains("FIRST"), "{}", run.summary());
+    assert!(combined.contains("SECOND"), "{}", run.summary());
+}
+
+/// A failing tool must not end the session — the model gets the error and
+/// carries on. Without this, one bad path aborts a whole run.
+#[test]
+fn a_failing_tool_is_reported_and_the_session_recovers() {
+    let mock = MockLlm::serving(&[
+        Turn::text("Reading.").calling("read_file", "r1", json!({"absolute_path": "missing.md"})),
+        Turn::text("That file does not exist."),
+    ]);
+    let run = Headless::new(&mock).run("read missing.md");
+
+    let result = run
+        .tool_result("read_file")
+        .unwrap_or_else(|| panic!("{}", run.summary()));
+    assert_eq!(result.status, "error", "{}", run.summary());
+    assert!(
+        run.assistant_text().contains("does not exist"),
+        "the model never saw the failure:\n{}",
+        run.summary()
+    );
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+}
+
+/// A model that never stops calling tools must be stopped by the budget, not by
+/// running forever.
+#[test]
+fn the_model_request_budget_terminates_a_runaway_session() {
+    let looping: Vec<Turn> = (0..20)
+        .map(|index| {
+            Turn::text(format!("Step {index}.")).calling(
+                "read_file",
+                format!("r{index}"),
+                json!({"absolute_path": "notes.md"}),
+            )
+        })
+        .collect();
+    let mock = MockLlm::serving(&looping);
+    let run = Headless::new(&mock)
+        .with_file("notes.md", "content")
+        .max_model_requests(3)
+        .run("keep going");
+
+    assert!(
+        run.has_kind("budget_exhausted"),
+        "the run was not stopped by the budget:\n{}",
+        run.summary()
+    );
+    assert!(
+        run.tool_results().len() <= 3,
+        "more tools ran than the budget allowed:\n{}",
+        run.summary()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Sandbox behavior.
+//
+// macOS only: Seatbelt is the one backend verified to work. On Linux the
+// bubblewrap path has never been executed, and without `bwrap` there is no
+// backend at all — a `bash` call is then denied for want of approval, which is
+// a different assertion. Gating is honest; adapting the expectation per
+// platform would let the Linux path claim coverage it does not have.
+// ---------------------------------------------------------------------------
+
+/// The gap credential-variable stripping cannot close.
+///
+/// `excluded_environment` hides the key *variable*; the file on disk was always
+/// readable by any approved command. This proves the sandbox closes it in a real
+/// Pluto process — which until now had only been checked by hand.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_sandbox_stops_a_command_reading_pluto_credentials() {
+    let mock = MockLlm::serving(&[
+        // A control read in the same turn: if the whole command were blocked,
+        // or the sandbox failed to start, the workspace read would fail too and
+        // the credential denial would prove nothing.
+        Turn::text("Looking around.").running(
+            "b1",
+            "cat marker.txt; cat \"$HOME/.pluto/credentials.toml\"",
+        ),
+        Turn::text("Could not read the credentials."),
+    ]);
+    let headless = Headless::new(&mock).with_file("marker.txt", "WORKSPACE-READ-OK");
+    let credentials = headless.credentials_path();
+    // The sentinel must genuinely exist and be readable from outside, or
+    // "unreadable inside" is indistinguishable from "not there".
+    assert!(
+        std::fs::read_to_string(&credentials)
+            .expect("sentinel exists")
+            .contains("SENTINEL-NOT-A-REAL-KEY")
+    );
+
+    let run = headless.run("look around");
+    let result = run
+        .tool_result("bash")
+        .unwrap_or_else(|| panic!("bash never ran:\n{}", run.summary()));
+
+    assert!(
+        result.output.contains("WORKSPACE-READ-OK"),
+        "the command did not run, so the denial below proves nothing:\n{}",
+        run.summary()
+    );
+    assert!(
+        !result.output.contains("SENTINEL-NOT-A-REAL-KEY"),
+        "the credential file was readable inside the sandbox:\n{}",
+        run.summary()
+    );
+    assert!(
+        result.output.contains("Operation not permitted"),
+        "the denial should reach the model so it can escalate:\n{}",
+        run.summary()
+    );
+}
+
+/// Confinement must not make ordinary work impossible: the workspace stays
+/// writable. Without this the test above passes for a sandbox that blocks
+/// everything, which would be useless rather than safe.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_sandbox_still_allows_work_inside_the_workspace() {
+    let mock = MockLlm::serving(&[
+        Turn::text("Writing.").running("b1", "echo built > artifact.txt && cat artifact.txt"),
+        Turn::text("Wrote it."),
+    ]);
+    let run = Headless::new(&mock).run("build something");
+
+    let result = run
+        .tool_result("bash")
+        .unwrap_or_else(|| panic!("{}", run.summary()));
+    assert_eq!(result.status, "ok", "{}", run.summary());
+    assert!(
+        run.workspace().join("artifact.txt").exists(),
+        "the workspace write did not land:\n{}",
+        run.summary()
+    );
+}
+
+/// A write aimed outside the workspace is refused.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_sandbox_refuses_a_write_outside_the_workspace() {
+    let outside = tempfile::tempdir().unwrap();
+    let escape = outside.path().join("escaped.txt");
+    let mock = MockLlm::serving(&[
+        Turn::text("Writing out.").running(
+            "b1",
+            format!("touch marker-ran.txt; touch '{}'", escape.display()),
+        ),
+        Turn::text("Refused."),
+    ]);
+    let run = Headless::new(&mock).run("write outside");
+
+    assert!(
+        run.workspace().join("marker-ran.txt").exists(),
+        "the command never ran:\n{}",
+        run.summary()
+    );
+    assert!(
+        !escape.exists(),
+        "a write outside the workspace succeeded:\n{}",
+        run.summary()
+    );
+}
+
+/// The contrast that isolates the sandbox as the cause.
+///
+/// With `--no-sandbox` the identical command needs host approval, and headless
+/// has no channel to grant it, so it is denied and never runs. Paired with the
+/// tests above, this pins the sandbox as the reason those commands executed at
+/// all — rather than some other permissiveness in the approval path.
+#[test]
+fn without_a_sandbox_the_same_command_is_denied_instead_of_confined() {
+    let mock = MockLlm::serving(&[
+        Turn::text("Trying.").running("b1", "echo attempted > attempted.txt"),
+        Turn::text("Denied."),
+    ]);
+    let run = Headless::new(&mock).arg("--no-sandbox").run("try it");
+
+    assert!(
+        run.has_kind("approval_denied"),
+        "an unsandboxed call should have needed approval:\n{}",
+        run.summary()
+    );
+    assert!(
+        !run.workspace().join("attempted.txt").exists(),
+        "the denied command still ran:\n{}",
+        run.summary()
+    );
+}

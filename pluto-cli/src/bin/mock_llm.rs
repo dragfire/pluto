@@ -71,7 +71,7 @@ fn usage() -> ! {
     eprintln!(
         "mock-llm — replay recorded Pluto turns as an OpenAI-compatible stream\n\n\
          Options:\n\
-         \x20 --port <n>        listen port (default 8080)\n\
+         \x20 --port <n>        listen port (default 8080; 0 lets the OS choose)\n\
          \x20 --db <path>       history database (default ~/.pluto/pluto.db)\n\
          \x20 --session <id>    session to replay (default: the one with the most tool calls)\n\
          \x20 --fixture <path>  read turns from a JSON array instead of the database\n\
@@ -313,9 +313,16 @@ fn main() -> Result<()> {
 
     let listener = TcpListener::bind(("127.0.0.1", options.port))
         .with_context(|| format!("binding 127.0.0.1:{}", options.port))?;
+    // Machine-readable, on stdout, before anything else: `--port 0` lets the OS
+    // pick, and a caller cannot know the port any other way. Choosing a free
+    // port in the *caller* and passing it in is a race — the port can be taken
+    // between the probe and the bind, after which requests reach a stranger.
+    let port = listener.local_addr()?.port();
+    println!("listening 127.0.0.1:{port}");
+    std::io::Write::flush(&mut std::io::stdout())?;
     eprintln!(
         "mock-llm listening on http://127.0.0.1:{}/v1 — replaying {} turns from {session}{}",
-        options.port,
+        port,
         turns.len(),
         if options.tame {
             " (bash tamed)"

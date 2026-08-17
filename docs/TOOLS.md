@@ -328,6 +328,13 @@ shapes are ones a model actually produced. Turn selection is stateless — an
 OpenAI request carries the whole conversation, so the number of assistant
 messages in it is the index of the reply being requested.
 
+For writing tests rather than exploring, `pluto-cli/tests/support/mock_llm.rs`
+wraps this into a harness: script turns with `Turn::text(..).running(..)`, run
+real Pluto with `Headless::new(&mock).run("prompt")`, and assert on the recorded
+events. Each run is hermetic — its own workspace, state directory, and `HOME` —
+so nothing depends on the developer's configuration. See the "Cost-free
+end-to-end gate" section of `AGENTS.md`.
+
 Recorded `bash` commands are rewritten to a harmless `echo` unless `--untamed`
 is passed: replaying a session should not re-run its side effects against the
 current tree. The call still happens, so the approval prompt and the sandbox are

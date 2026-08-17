@@ -10,7 +10,7 @@
 //! yesterday.
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::process::{Child, Command};
 
 use pluto_engine::providers::eventsource_stream::Event as SseEvent;
@@ -34,15 +34,6 @@ const FIXTURE: &str = r#"[
   }
 ]"#;
 
-/// An unused port, released immediately before the server claims it.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind an ephemeral port")
-        .local_addr()
-        .expect("local address")
-        .port()
-}
-
 struct Server {
     child: Child,
     port: u16,
@@ -56,27 +47,32 @@ impl Drop for Server {
 }
 
 fn start(fixture: &std::path::Path) -> Server {
-    let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_mock-llm"))
-        .args(["--port", &port.to_string(), "--fixture"])
+    // `--port 0` and read back the port the OS assigned. Choosing one here and
+    // passing it in races with every other process on the machine.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mock-llm"))
+        .args(["--port", "0", "--fixture"])
         .arg(fixture)
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn mock-llm");
 
-    // Ownership is taken *before* the wait loop so `Drop` reaps the child on
-    // every path, including the panic below. Polling rather than sleeping a
-    // fixed interval: the binary loads and parses its fixture first, and a
-    // fixed wait is either flaky or needlessly slow.
-    let server = Server { child, port };
-    for _ in 0..100 {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return server;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(40));
-    }
-    panic!("mock-llm never started listening on {port}");
+    // The announcement is written after `bind`, so reading it is the readiness
+    // wait — no polling, and no fixed sleep to be flaky or slow.
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut announcement = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut announcement)
+        .expect("read port announcement");
+    let port = announcement
+        .trim()
+        .strip_prefix("listening 127.0.0.1:")
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or_else(|| {
+            let _ = child.kill();
+            panic!("mock-llm did not announce a port; said {announcement:?}")
+        });
+    Server { child, port }
 }
 
 /// Ask for the reply that follows `assistant_turns` assistant messages.
