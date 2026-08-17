@@ -785,6 +785,22 @@ mod tests {
                         request.tool_call.fields.raw_input,
                         Some(serde_json::json!({"command": "printf acp-tool"}))
                     );
+                    // The title is the only place an ACP client learns *why*
+                    // approval is needed, and it carries the same wording the
+                    // TUI shows. Asserted against the engine's `Display` rather
+                    // than a literal, so the two surfaces cannot drift into
+                    // describing the same decision differently.
+                    assert_eq!(
+                        request.tool_call.fields.title.as_deref(),
+                        Some(
+                            format!(
+                                "bash ({})",
+                                pluto_engine::tools::ApprovalReason::SandboxUnavailable
+                            )
+                            .as_str()
+                        ),
+                        "the ACP title must name the tool and why it needs approval"
+                    );
                     responder.respond(RequestPermissionResponse::new(
                         RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
                             "allow_once",

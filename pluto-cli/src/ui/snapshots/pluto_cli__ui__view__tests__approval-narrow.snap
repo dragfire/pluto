@@ -1,0 +1,21 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "rendered(&screen, 39, 40)"
+---
+───────────────────────────────────────
+
+▸ Run this command?
+
+$ cargo test --workspace 
+--all-features -- --nocapture 
+--test-threads 1
+bash: runs directly on your machine
+
+▸ 1. Approve once
+  2. Approve for this session
+  3. Approve for this project (8h)
+  4. Reject
+  5. Reject with feedback
+
+↑/↓ select · 1/2/3/4/5 choose · ↵ conf…
+───────────────────────────────────────

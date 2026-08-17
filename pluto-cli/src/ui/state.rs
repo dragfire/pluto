@@ -702,6 +702,15 @@ mod tests {
         )));
     }
 
+    /// The name claims the prompt *explains*, so the body has to read the
+    /// prompt.
+    ///
+    /// It previously asserted only that the `ApprovalReason` round-tripped onto
+    /// the reducer, which is true of any wording at all — including the
+    /// "no sandbox runner is configured" line that said nothing about the
+    /// command and appeared identically on every prompt in the default setup.
+    /// A test named for a rendered explanation must fail when the explanation
+    /// is useless, and this one could not.
     #[test]
     fn approval_prompt_explains_when_the_sandbox_backend_is_missing() {
         let mut state = UiState::new(test_registry());
@@ -724,6 +733,29 @@ mod tests {
             ApprovalReason::SandboxUnavailable
         );
         assert!(approval.calls()[0].args.contains("printf retained"));
+
+        let rendered =
+            crate::ui::view::layout(state.screen(), 80, 24, &pluto_tui::theme::Theme::dark())
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+        assert!(
+            rendered.contains("printf retained"),
+            "the prompt must show the command being decided on: {rendered}"
+        );
+        assert!(
+            rendered.contains("runs directly on your machine"),
+            "the prompt must say what approving does: {rendered}"
+        );
+        // The old wording named a configuration key instead of a consequence.
+        // Pinned by absence so it cannot drift back in unnoticed.
+        assert!(
+            !rendered.contains("configured"),
+            "the prompt explains a consequence, not a configuration fact: {rendered}"
+        );
     }
 
     /// The `/resume` list arrives as a bridge command, and the reducer must

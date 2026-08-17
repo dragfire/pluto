@@ -225,6 +225,63 @@ mod regression_seeds {
     use pluto_tui::term::{TermOp, VirtualTerminal};
     use pluto_tui::theme::Theme;
 
+    /// Found by rendering the approval prompt at widths no test had used: the
+    /// heading, the action rows, and the hint line were all pushed unbounded,
+    /// while the command and reason lines beside them were wrapped.
+    ///
+    /// The hint line is 41 columns at five actions, so **every pane narrower
+    /// than 42** wrote the terminal's final column — the wrap-pending state a
+    /// later resize turns into volatile rows reflowed into native scrollback,
+    /// which is the failure `7c2249e` and `51b87bf` were about. The repaint
+    /// sweep asserts this property, but its step strategy never opens an
+    /// approval, so the palette was outside everything that checked it.
+    ///
+    /// Guards the widths, not the strings: the action labels will change again.
+    #[test]
+    fn the_approval_palette_fits_every_narrow_pane() {
+        use unicode_width::UnicodeWidthStr;
+        use pluto_tui::geometry::inline_content_width;
+
+        let call = |id: &str| pluto_engine::agent::ApprovalCall {
+            id: id.to_string(),
+            name: "bash".to_string(),
+            args: r#"{"command":"cargo test --workspace","cwd":"/tmp/a/very/long/path"}"#
+                .to_string(),
+            reason: pluto_engine::tools::ApprovalReason::ExplicitHostRequest,
+        };
+
+        // Both batch shapes: the heading is the one row whose width depends on
+        // the call count, and the plural "Run these commands?" is two columns
+        // wider than the singular. A seed built from one call renders only the
+        // shorter of the two and lets an unbounded heading through.
+        for calls in [vec![call("c1")], vec![call("c1"), call("c2")]] {
+            let mut screen = Screen::new();
+            screen.on_event(AgentEvent::ApprovalRequested {
+                request_id: "seed-narrow".to_string(),
+                calls,
+            });
+
+            // Every selection, because the marker moves between rows of
+            // different lengths and only the selected row carries it.
+            for _ in 0..crate::ui::model::ApprovalAction::COUNT {
+                for terminal_width in 20u16..=80 {
+                    let content_width =
+                        inline_content_width(terminal_width).expect("at least 20 wide");
+                    let frame = view::layout(&screen, content_width, 24, &Theme::dark());
+                    for line in &frame.lines {
+                        let text = line.plain_text();
+                        assert!(
+                            UnicodeWidthStr::width(text.as_str()) < terminal_width as usize,
+                            "terminal width {terminal_width}: {text:?} \
+                             reached the wrap-pending column"
+                        );
+                    }
+                }
+                screen.move_approval(1);
+            }
+        }
+    }
+
     /// Found through the approval golden when `AllowWorkspace` was added: the
     /// action rows were rendered from the enum, but the hint line beneath them
     /// spelled the selectable digits out as a literal `1/2/3/4`. Five rows were
