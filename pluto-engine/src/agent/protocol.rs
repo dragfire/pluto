@@ -251,10 +251,31 @@ pub enum ToolStatus {
     Cancelled,
 }
 
+/// How long an [`ApprovalDecision::AllowWorkspace`] grant lasts.
+///
+/// Eight hours: long enough to cover a working day without re-approving the
+/// same build command, short enough that a grant cannot quietly become
+/// permanent. Fixed rather than configurable — a configurable TTL's most-used
+/// value would be "never expire", which is the state this scope exists to
+/// avoid, and `/permissions` already covers ending a grant early.
+pub const WORKSPACE_GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(8 * 60 * 60);
+
+/// What the host answered when asked to approve a call.
+///
+/// The three allowing variants differ only in how long the answer lasts, and
+/// the lifetimes are deliberately not a single "remember this" flag: a user
+/// silencing prompts for the next ten minutes and a user writing a grant that
+/// survives a reboot are making different decisions, and collapsing them would
+/// let the cheaper-feeling one carry the heavier consequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
+    /// This call only.
     AllowOnce,
+    /// Matching calls until this process exits. Never persisted.
     AllowSession,
+    /// Matching calls in this workspace, until [`WORKSPACE_GRANT_TTL`] elapses,
+    /// across restarts.
+    AllowWorkspace,
     Deny,
 }
 

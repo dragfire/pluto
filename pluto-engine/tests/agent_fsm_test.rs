@@ -797,6 +797,21 @@ mod run_loop_integration {
         mpsc::Receiver<AgentEvent>,
     ) {
         let store = Arc::new(History::in_memory().await.unwrap());
+        build_runner_with_store(provider_id, provider, tools, context, store).await
+    }
+
+    async fn build_runner_with_store(
+        provider_id: &'static str,
+        provider: Arc<dyn LlmProvider>,
+        tools: Vec<Arc<dyn Tool>>,
+        context: ExecutionContext,
+        store: Arc<History>,
+    ) -> (
+        Arc<AgentRunner>,
+        mpsc::Sender<AgentInput>,
+        mpsc::Receiver<AgentInput>,
+        mpsc::Receiver<AgentEvent>,
+    ) {
         let mut providers: LlmProviderRegistry = Registry::new();
         providers.register(provider_id, provider);
         let mut tool_reg: ToolRegistry = Registry::new();
@@ -2669,6 +2684,184 @@ tools = "maybe"
             "the rule must be keyed on the approved call, not on a fixed key"
         );
         assert_eq!(status, Some(pluto_engine::agent::ToolStatus::Ok));
+    }
+
+    /// One bash call, approved with `decision`, against a caller-supplied
+    /// store and workspace. Returns after the call's result lands.
+    async fn approve_one_call(
+        store: Arc<History>,
+        workspace: &std::path::Path,
+        session_id: &'static str,
+        command: &str,
+        decision: ApprovalDecision,
+    ) {
+        let provider = ScriptedProvider::new(vec![vec![
+            StreamEvent::ToolCalls(vec![ToolCall {
+                id: "only".into(),
+                name: "bash".to_string(),
+                args: format!(r#"{{"command":"{command}"}}"#),
+            }]),
+            StreamEvent::Done {
+                stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                usage: None,
+            },
+        ]]);
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_store(
+            "scripted",
+            Arc::new(provider),
+            vec![Arc::new(pluto_engine::tools::bash::BashTool)],
+            ExecutionContext::with_policy(workspace.to_path_buf(), ExecutionPolicy::default()),
+            store,
+        )
+        .await;
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop(session_id, input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("run it".to_string()))
+            .await
+            .unwrap();
+
+        let request_id = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalRequested { request_id, .. } => break request_id,
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        input_tx
+            .send(AgentInput::ApprovalResolved {
+                request_id: request_id.into(),
+                decision,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let AgentEvent::ToolResult { id, .. } = event_rx.recv().await.unwrap()
+                    && id == "only"
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        loop_handle.abort();
+    }
+
+    /// A workspace grant is honored by a *different runner* built later over
+    /// the same database — the first one is gone before the second reads it.
+    ///
+    /// This is the engine's half of the restart claim: it proves the grant is
+    /// durable and that `run_loop` loads it before accepting a prompt. It is
+    /// not the whole claim, which needs a second Pluto process and belongs
+    /// with the frontend that owns startup.
+    #[tokio::test]
+    async fn a_workspace_grant_is_honored_by_a_later_runner_over_the_same_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pluto.db");
+
+        let first = Arc::new(History::connect(&path).await.unwrap());
+        approve_one_call(
+            first,
+            workspace.path(),
+            "grant-writer",
+            "printf durable",
+            ApprovalDecision::AllowWorkspace,
+        )
+        .await;
+
+        // A second History over the same file: nothing from the first runner
+        // is in memory any more.
+        let second = Arc::new(History::connect(&path).await.unwrap());
+        let provider = ScriptedProvider::new(vec![vec![
+            StreamEvent::ToolCalls(vec![ToolCall {
+                id: "after-restart".into(),
+                name: "bash".to_string(),
+                args: r#"{"command":"printf durable"}"#.to_string(),
+            }]),
+            StreamEvent::Done {
+                stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                usage: None,
+            },
+        ]]);
+        let (runner, input_tx, input_rx, mut event_rx) = build_runner_with_store(
+            "scripted",
+            Arc::new(provider),
+            vec![Arc::new(pluto_engine::tools::bash::BashTool)],
+            ExecutionContext::with_policy(
+                workspace.path().to_path_buf(),
+                ExecutionPolicy::default(),
+            ),
+            second,
+        )
+        .await;
+        let loop_runner = Arc::clone(&runner);
+        let loop_handle =
+            tokio::spawn(async move { loop_runner.run_loop("after-restart", input_rx).await });
+        input_tx
+            .send(AgentInput::Prompt("run it again".to_string()))
+            .await
+            .unwrap();
+
+        let prompted_again = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match event_rx.recv().await.unwrap() {
+                    AgentEvent::ApprovalRequested { .. } => break true,
+                    AgentEvent::ToolResult { id, .. } if id == "after-restart" => break false,
+                    AgentEvent::Error(message) => panic!("unexpected error: {message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        loop_handle.abort();
+
+        assert!(
+            !prompted_again,
+            "a workspace grant must outlive the runner that recorded it"
+        );
+    }
+
+    /// The session scope is the one users already reach for, and it must not
+    /// have quietly gained a longer life.
+    #[tokio::test]
+    async fn a_session_grant_does_not_outlive_its_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pluto.db");
+
+        let first = Arc::new(History::connect(&path).await.unwrap());
+        approve_one_call(
+            first,
+            workspace.path(),
+            "session-writer",
+            "printf ephemeral",
+            ApprovalDecision::AllowSession,
+        )
+        .await;
+
+        let second = History::connect(&path).await.unwrap();
+        let stored = second
+            .load_grants(
+                &pluto_engine::history::WorkspaceKey::new(workspace.path()),
+                std::time::SystemTime::now(),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            stored.is_empty(),
+            "a session grant must never reach storage: {stored:?}"
+        );
     }
 
     /// A chained command keeps the approved prefix and carries a payload the

@@ -15,7 +15,7 @@ use super::fsm::transition;
 use super::protocol::{
     AgentCapabilitySnapshot, AgentEvent, AgentInput, AgentState, AgentTransition, ApprovalCall,
     ApprovalDecision, LlmPhase, MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerRejection,
-    SteerRequest, ToolBatchCall, ToolStatus,
+    SteerRequest, ToolBatchCall, ToolStatus, WORKSPACE_GRANT_TTL,
 };
 use super::spec::{Agent, ToolFilter};
 use super::{AgentError, Result};
@@ -25,7 +25,7 @@ use crate::history::{History, InterruptionCause, Message, Role, ToolOutcome};
 use crate::providers::{
     LlmProviderRegistry, LlmRequestOptions, StopReason, StreamEvent, ToolCall, ToolCallId,
 };
-use crate::store::HistoryStore as _;
+use crate::store::{HistoryStore as _, WorkspaceKey};
 use crate::tools::{
     ApprovalPolicy, ExecutionContext, ExecutionPolicy, GrantKey, GrantResolution, GrantScope,
     PermissionRule, ToolRegistry,
@@ -154,6 +154,17 @@ pub struct AgentRunner {
     /// offered the call. The list is one entry per approval the user gave, so
     /// it stays small enough that a linear scan per call is the right shape.
     session_grants: RwLock<Vec<PermissionRule>>,
+    /// Persisted grants for this workspace, mirrored in memory.
+    ///
+    /// Read from the store once at `run_loop` entry and updated on write, so
+    /// resolving a call never waits on the database. The mirror can only go
+    /// stale against another process editing the same workspace's grants,
+    /// which costs at most one extra prompt — resolution failing closed is
+    /// what makes a cache safe here at all.
+    workspace_grants: RwLock<Vec<PermissionRule>>,
+    /// Where this runner's grants are scoped, derived once from the execution
+    /// context so the store key and the confinement root cannot drift apart.
+    workspace: WorkspaceKey,
     /// Messages the last trim dropped, so the user is told once per boundary
     /// move rather than once per turn. History is re-trimmed from scratch on
     /// every call, so the same drop reports itself again and again; only a
@@ -200,6 +211,7 @@ impl AgentRunner {
         spec: Arc<dyn Agent>,
     ) -> Self {
         let selection = AgentSelection::new(spec.name(), spec.provider_id());
+        let workspace = WorkspaceKey::new(&execution_context.workspace_root);
         Self {
             history_store,
             llm_providers: RwLock::new(llm_providers),
@@ -211,6 +223,8 @@ impl AgentRunner {
             resolver: RwLock::new(None),
             reasoning_effort: RwLock::new(None),
             session_grants: RwLock::new(Vec::new()),
+            workspace_grants: RwLock::new(Vec::new()),
+            workspace,
             trim_reported: AtomicUsize::new(0),
             compaction_mode: RwLock::new(CompactionMode::Auto),
         }
@@ -232,6 +246,79 @@ impl AgentRunner {
     /// ledger through here.
     pub fn execution_context(&self) -> &ExecutionContext {
         &self.execution_context
+    }
+
+    /// The workspace this runner's persisted grants belong to.
+    pub fn workspace(&self) -> &WorkspaceKey {
+        &self.workspace
+    }
+
+    /// Every rule that could authorize a call right now, both scopes together.
+    ///
+    /// Copied out rather than held under the locks, because resolution runs
+    /// per call inside a loop that also touches the store; holding two read
+    /// guards across it would put the approval path in the way of every write.
+    fn live_rules(&self) -> Vec<PermissionRule> {
+        let session = self
+            .session_grants
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let workspace = self
+            .workspace_grants
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        session.iter().chain(workspace.iter()).cloned().collect()
+    }
+
+    /// Load this workspace's persisted grants into the in-memory mirror.
+    ///
+    /// A failure here is logged, not fatal: grants are an optimization over
+    /// asking, so a session that cannot read them prompts more than it should
+    /// rather than refusing to start. Silence would be worse than either —
+    /// the user would see re-prompts with nothing to explain them.
+    async fn load_workspace_grants(&self) {
+        match self
+            .history_store
+            .load_grants(&self.workspace, SystemTime::now())
+            .await
+        {
+            Ok(stored) => {
+                let rules: Vec<_> = stored.into_iter().map(|grant| grant.rule).collect();
+                tracing::debug!(
+                    count = rules.len(),
+                    workspace = %self.workspace,
+                    "loaded persisted permission grants"
+                );
+                *self
+                    .workspace_grants
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = rules;
+            }
+            Err(error) => tracing::warn!(
+                %error,
+                workspace = %self.workspace,
+                "could not load persisted permission grants; this session will ask again"
+            ),
+        }
+    }
+
+    /// Persist a workspace grant and mirror it, or explain why it did not stick.
+    ///
+    /// The mirror is only updated after the write succeeds, so a session can
+    /// never act on a grant the user believes is saved but is not.
+    async fn record_workspace_grant(&self, rule: PermissionRule) {
+        match self.history_store.save_grant(&self.workspace, &rule).await {
+            Ok(_) => self
+                .workspace_grants
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(rule),
+            Err(error) => tracing::warn!(
+                %error,
+                workspace = %self.workspace,
+                "could not persist a workspace grant; it will not survive this session"
+            ),
+        }
     }
 
     /// Replace the provider registry and the resolver that selects from it.
@@ -721,6 +808,9 @@ impl AgentRunner {
             self.spec().name()
         );
         self.validate_configuration()?;
+        // Before the first prompt can be accepted, so a call in the opening
+        // turn is measured against grants the user already gave.
+        self.load_workspace_grants().await;
 
         // `None` between prompt turns. Constructed when a prompt is accepted and
         // dropped at every terminal boundary, which is what makes the budget
@@ -1051,10 +1141,11 @@ impl AgentRunner {
 
             let mut approval_reasons = HashMap::new();
             if let AgentInput::LlmCompleted { calls, .. } = &input {
-                let session_grants = self
-                    .session_grants
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Session and workspace rules are one list at resolution time:
+                // they differ in how long they live, not in what they cover,
+                // and matching them separately would be two chances to forget
+                // one.
+                let rules = self.live_rules();
                 // One clock reading for the whole batch, so two calls in one
                 // response cannot land on opposite sides of a rule's expiry.
                 let now = SystemTime::now();
@@ -1069,7 +1160,7 @@ impl AgentRunner {
                             call.id.clone(),
                             resolve_grant(
                                 self.execution_context.policy(),
-                                &session_grants,
+                                &rules,
                                 now,
                                 &call.name,
                                 reason,
@@ -1614,33 +1705,43 @@ impl AgentRunner {
         tracker: &mut Option<PromptTurnBudgetTracker>,
         tool_handles: &mut HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>,
     ) -> Result<()> {
-        {
-            let mut session_grants = self
-                .session_grants
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for call in calls {
-                if let Some(GrantResolution::NeedsAsk(reason)) = approval_reasons.get(&call.id)
-                    && decisions.get(&call.id) == Some(&ApprovalDecision::AllowSession)
-                {
-                    match PermissionRule::from_call(
-                        call.name.clone(),
-                        *reason,
-                        self.tools.grant_key(call),
-                        GrantScope::Session,
-                    ) {
-                        Some(rule) => session_grants.push(rule),
-                        // The call runs — the user approved it — but nothing
-                        // is recorded, so the next one asks again. That is the
-                        // point: a call this tool cannot describe has no
-                        // family that can be safely approved along with it.
-                        None => tracing::info!(
-                            tool = %call.name,
-                            "approved for the session, but the call cannot be described \
-                             reusably; later calls will ask again"
-                        ),
-                    }
-                }
+        for call in calls {
+            let Some(GrantResolution::NeedsAsk(reason)) = approval_reasons.get(&call.id) else {
+                continue;
+            };
+            let scope = match decisions.get(&call.id) {
+                Some(ApprovalDecision::AllowSession) => GrantScope::Session,
+                Some(ApprovalDecision::AllowWorkspace) => GrantScope::Workspace {
+                    expires_at: SystemTime::now() + WORKSPACE_GRANT_TTL,
+                },
+                Some(ApprovalDecision::AllowOnce | ApprovalDecision::Deny) | None => continue,
+            };
+
+            // The call still runs — the user approved it — but nothing is
+            // recorded, so the next one asks again. That is the point: a call
+            // the tool cannot describe has no family that can safely be
+            // approved along with it.
+            let Some(rule) = PermissionRule::from_call(
+                call.name.clone(),
+                *reason,
+                self.tools.grant_key(call),
+                scope,
+            ) else {
+                tracing::info!(
+                    tool = %call.name,
+                    "approved beyond this call, but the call cannot be described reusably; \
+                     later calls will ask again"
+                );
+                continue;
+            };
+
+            match scope {
+                GrantScope::Session => self
+                    .session_grants
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(rule),
+                GrantScope::Workspace { .. } => self.record_workspace_grant(rule).await,
             }
         }
 
@@ -1667,9 +1768,13 @@ impl AgentRunner {
                     crate::tools::ExecutionGrant::host_approved()
                 }
                 Some(GrantResolution::NeedsAsk(_)) => match decisions.get(&call.id) {
-                    Some(ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession) => {
-                        crate::tools::ExecutionGrant::host_approved()
-                    }
+                    // Every allowing decision runs this call; they differ only
+                    // in what was recorded above, not in what happens now.
+                    Some(
+                        ApprovalDecision::AllowOnce
+                        | ApprovalDecision::AllowSession
+                        | ApprovalDecision::AllowWorkspace,
+                    ) => crate::tools::ExecutionGrant::host_approved(),
                     Some(ApprovalDecision::Deny) | None => {
                         crate::tools::ExecutionGrant::host_denied()
                     }
