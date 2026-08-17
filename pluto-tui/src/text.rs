@@ -42,12 +42,39 @@ pub fn styled_bold(text: &str, color: Color) -> Span {
 /// The helper keeps every byte of its input — the space it breaks on stays on
 /// the row above — so the inks can be re-applied by byte offset afterwards.
 pub fn wrap_styled(spans: &[Span], width: u16) -> Vec<Vec<Span>> {
-    let plain: String = spans.iter().map(Span::text).collect();
     let mut rows = Vec::new();
+    let mut source_line = Vec::new();
+    for span in spans {
+        let text = span.text();
+        let mut start = 0;
+        for (index, character) in text.char_indices() {
+            if character == '\n' {
+                if start < index {
+                    source_line.push(span_slice(span, start, index));
+                }
+                append_wrapped_line(&source_line, width, &mut rows);
+                source_line.clear();
+                start = index + character.len_utf8();
+            }
+        }
+        if start < text.len() {
+            source_line.push(span_slice(span, start, text.len()));
+        }
+    }
+    append_wrapped_line(&source_line, width, &mut rows);
+    rows
+}
+
+/// Wrap one source line while preserving its original span boundaries.
+/// Newlines are split before this function is called because a `RenderLine`
+/// is one physical terminal row; leaving them inside a span would make the
+/// terminal advance without the frame geometry accounting for the extra row.
+fn append_wrapped_line(source: &[Span], width: u16, rows: &mut Vec<Vec<Span>>) {
+    let plain: String = source.iter().map(Span::text).collect();
     let mut start = 0usize;
     for line in wrap_text_long_tokens(&plain, width) {
         let end = start + line.len();
-        let mut row = spans_in_range(spans, start, end);
+        let mut row = spans_in_range(source, start, end);
         // A blank wrapped line still owns a row; an empty span list would make
         // it vanish and shift everything below it up one.
         if row.is_empty() {
@@ -56,7 +83,6 @@ pub fn wrap_styled(spans: &[Span], width: u16) -> Vec<Vec<Span>> {
         rows.push(row);
         start = end;
     }
-    rows
 }
 
 /// Reapply the original span styles to one byte range of the flattened text.
@@ -493,7 +519,9 @@ pub fn row_text(row: &[Span]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{span_width, styled, truncate_middle, truncate_middle_spans};
+    use super::{
+        row_text, span_width, styled, truncate_middle, truncate_middle_spans, wrap_styled,
+    };
     use crate::render::Span;
     use crossterm::style::Color;
     use unicode_width::UnicodeWidthStr;
@@ -560,5 +588,27 @@ mod tests {
             assert!(UnicodeWidthStr::width(truncated.as_str()) <= 5);
             assert!(truncated.contains('…'));
         }
+    }
+
+    #[test]
+    fn styled_wrapping_emits_one_row_for_each_source_line() {
+        let rows = wrap_styled(
+            &[
+                styled("prefix ", Color::Blue),
+                styled("first\nsecond\n", Color::Yellow),
+                styled("third", Color::Green),
+            ],
+            40,
+        );
+
+        assert_eq!(
+            rows.iter().map(|row| row_text(row)).collect::<Vec<_>>(),
+            vec!["prefix first", "second", "third"]
+        );
+        assert!(
+            rows.iter()
+                .all(|row| !row.iter().any(|span| span.text().contains('\n'))),
+            "a rendered row must not contain a terminal newline: {rows:?}"
+        );
     }
 }
