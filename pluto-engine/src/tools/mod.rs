@@ -3,6 +3,7 @@ pub mod context;
 pub mod diff;
 pub mod fs;
 pub mod grants;
+pub mod sandbox;
 pub mod search;
 pub mod web_search;
 
