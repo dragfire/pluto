@@ -291,6 +291,14 @@ impl SessionRuntime {
                     "Allow for this session",
                     PermissionOptionKind::AllowAlways,
                 ),
+                // Both durable options map to ACP's `AllowAlways` kind, which
+                // is the closest the protocol has; the ids are what actually
+                // distinguish the two lifetimes on the way back.
+                PermissionOption::new(
+                    "allow_workspace",
+                    "Allow for this project (8h)",
+                    PermissionOptionKind::AllowAlways,
+                ),
                 PermissionOption::new("deny", "Deny", PermissionOptionKind::RejectOnce),
             ],
         );
@@ -425,6 +433,7 @@ fn permission_decision(outcome: RequestPermissionOutcome) -> ApprovalDecision {
             match option_id.to_string().as_str() {
                 "allow_once" => ApprovalDecision::AllowOnce,
                 "allow_session" => ApprovalDecision::AllowSession,
+                "allow_workspace" => ApprovalDecision::AllowWorkspace,
                 "deny" => ApprovalDecision::Deny,
                 unknown => {
                     tracing::warn!(

@@ -766,7 +766,17 @@ mod tests {
             .on_receive_request(
                 async |request: RequestPermissionRequest, responder, _connection| {
                     assert_eq!(request.tool_call.tool_call_id.to_string(), "call-1");
-                    assert_eq!(request.options.len(), 3);
+                    // The ids, not just the count: they are what the decision
+                    // is decoded from on the way back, so a rename here is a
+                    // client silently falling through to Deny.
+                    assert_eq!(
+                        request
+                            .options
+                            .iter()
+                            .map(|option| option.option_id.to_string())
+                            .collect::<Vec<_>>(),
+                        vec!["allow_once", "allow_session", "allow_workspace", "deny"]
+                    );
                     assert!(matches!(
                         request.options[0].kind,
                         PermissionOptionKind::AllowOnce

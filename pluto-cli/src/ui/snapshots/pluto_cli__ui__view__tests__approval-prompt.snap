@@ -12,8 +12,9 @@ bash: host execution explicitly requested
 
 ▸ 1. Approve once
   2. Approve for this session
-  3. Reject
-  4. Reject with feedback
+  3. Approve for this project (8h)
+  4. Reject
+  5. Reject with feedback
 
-↑/↓ select · 1/2/3/4 choose · ↵ confirm
+↑/↓ select · 1/2/3/4/5 choose · ↵ confirm
 ────────────────────────────────────────────────────────────────────────────────

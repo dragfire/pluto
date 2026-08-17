@@ -70,15 +70,7 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext) {
     }
 
     ctx.push_plain(Region::Palette, "", None);
-    for (index, action) in [
-        ApprovalAction::AllowOnce,
-        ApprovalAction::AllowSession,
-        ApprovalAction::Reject,
-        ApprovalAction::RejectWithFeedback,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (index, action) in ApprovalAction::ALL.into_iter().enumerate() {
         let selected = index == approval.selected();
         let marker = if selected { "▸" } else { " " };
         let row = format!("{marker} {}. {}", index + 1, action.label());
@@ -105,9 +97,16 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext) {
     }
 
     ctx.push_plain(Region::Palette, "", None);
+    // Built from the action list rather than written out, so the digits the
+    // hint offers cannot come to disagree with the rows above it. It said
+    // "1/2/3/4" while five rows were on screen the moment a variant was added.
+    let digits = (1..=ApprovalAction::COUNT)
+        .map(|number| number.to_string())
+        .collect::<Vec<_>>()
+        .join("/");
     ctx.push_plain(
         Region::Palette,
-        "↑/↓ select · 1/2/3/4 choose · ↵ confirm",
+        format!("↑/↓ select · {digits} choose · ↵ confirm"),
         None,
     );
     ctx.push_line(rule(width, ctx.theme.status));

@@ -224,6 +224,58 @@ mod regression_seeds {
     use pluto_tui::term::{TermOp, VirtualTerminal};
     use pluto_tui::theme::Theme;
 
+    /// Found through the approval golden when `AllowWorkspace` was added: the
+    /// action rows were rendered from the enum, but the hint line beneath them
+    /// spelled the selectable digits out as a literal `1/2/3/4`. Five rows were
+    /// on screen and the hint still offered four, and nothing failed to
+    /// compile.
+    ///
+    /// Guards the agreement, not the string: the digits must cover exactly the
+    /// rows on offer, whatever that count becomes next.
+    #[test]
+    fn the_approval_hint_offers_a_digit_for_every_action_row() {
+        use crate::ui::model::ApprovalAction;
+
+        let mut screen = Screen::new();
+        screen.on_event(AgentEvent::ApprovalRequested {
+            request_id: "seed".to_string(),
+            calls: vec![pluto_engine::agent::ApprovalCall {
+                id: "call-1".to_string(),
+                name: "bash".to_string(),
+                args: r#"{"command":"ls"}"#.to_string(),
+                reason: pluto_engine::tools::ApprovalReason::ExplicitHostRequest,
+            }],
+        });
+
+        let frame = view::layout(&screen, 80, 24, &Theme::dark());
+        let rows = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>();
+        let hint = rows
+            .iter()
+            .find(|line| line.contains("choose"))
+            .expect("the approval prompt shows a hint line");
+
+        for number in 1..=ApprovalAction::COUNT {
+            assert!(
+                hint.contains(&number.to_string()),
+                "hint {hint:?} offers no digit for action row {number}"
+            );
+        }
+        assert!(
+            !hint.contains(&(ApprovalAction::COUNT + 1).to_string()),
+            "hint {hint:?} offers a digit past the last action row"
+        );
+        for action in ApprovalAction::ALL {
+            assert!(
+                rows.iter().any(|line| line.contains(action.label())),
+                "no row rendered for {action:?}"
+            );
+        }
+    }
+
     /// Manual repro: Escape used to replace a partial response with the
     /// cancelling spinner, then normal completion removed the spinner without
     /// leaving any evidence that the turn was interrupted.

@@ -773,6 +773,82 @@ mod tests {
         assert_eq!(state.screen().pending_approval(), None);
     }
 
+    /// Driven through the real key handler rather than by calling
+    /// `confirm_approval` with the action supplied: the question is whether
+    /// arrowing to the third row and pressing Enter emits the *durable*
+    /// decision, and a test that handed the action over would answer a
+    /// different question.
+    #[test]
+    fn approval_navigation_emits_a_workspace_grant_decision() {
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ApprovalRequested {
+                request_id: "approval-workspace".to_string(),
+                calls: vec![ApprovalCall {
+                    id: "call-workspace".to_string(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"printf durable"}"#.to_string(),
+                    reason: ApprovalReason::ExplicitHostRequest,
+                }],
+            },
+        )));
+
+        state.reduce(UiEvent::Key(Key::Down));
+        state.reduce(UiEvent::Key(Key::Down));
+        assert_eq!(
+            state
+                .screen()
+                .approval()
+                .map(|approval| approval.selected_action()),
+            Some(ApprovalAction::AllowWorkspace)
+        );
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::ResolveApproval {
+                request_id: "approval-workspace".to_string(),
+                decision: ApprovalDecision::AllowWorkspace,
+            }]
+        );
+        assert_eq!(state.screen().pending_approval(), None);
+    }
+
+    /// The durable option must not have displaced Reject: the two rows that
+    /// were at indices 2 and 3 both moved, and a stale index would turn a
+    /// rejection into an approval.
+    #[test]
+    fn the_new_action_did_not_shift_reject_onto_an_approving_decision() {
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ApprovalRequested {
+                request_id: "approval-reject".to_string(),
+                calls: vec![ApprovalCall {
+                    id: "call-reject".to_string(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"printf nope"}"#.to_string(),
+                    reason: ApprovalReason::ExplicitHostRequest,
+                }],
+            },
+        )));
+
+        for _ in 0..3 {
+            state.reduce(UiEvent::Key(Key::Down));
+        }
+        assert_eq!(
+            state
+                .screen()
+                .approval()
+                .map(|approval| approval.selected_action()),
+            Some(ApprovalAction::Reject)
+        );
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::ResolveApproval {
+                request_id: "approval-reject".to_string(),
+                decision: ApprovalDecision::Deny,
+            }]
+        );
+    }
+
     #[test]
     fn reject_with_feedback_uses_deny_and_restores_the_composer() {
         let mut state = UiState::new(test_registry());

@@ -783,19 +783,34 @@ pub struct PaletteState {
 pub enum ApprovalAction {
     AllowOnce,
     AllowSession,
+    AllowWorkspace,
     Reject,
     RejectWithFeedback,
 }
 
 impl ApprovalAction {
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 5;
+
+    /// Every action, in the order they are offered.
+    ///
+    /// The renderer iterates this rather than listing the variants again:
+    /// a second spelling of the order is a second place to forget a variant,
+    /// and one that would show a shorter menu without failing to compile.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::AllowOnce,
+        Self::AllowSession,
+        Self::AllowWorkspace,
+        Self::Reject,
+        Self::RejectWithFeedback,
+    ];
 
     pub fn from_index(index: usize) -> Option<Self> {
         match index {
             0 => Some(Self::AllowOnce),
             1 => Some(Self::AllowSession),
-            2 => Some(Self::Reject),
-            3 => Some(Self::RejectWithFeedback),
+            2 => Some(Self::AllowWorkspace),
+            3 => Some(Self::Reject),
+            4 => Some(Self::RejectWithFeedback),
             _ => None,
         }
     }
@@ -804,15 +819,20 @@ impl ApprovalAction {
         match self {
             Self::AllowOnce => 0,
             Self::AllowSession => 1,
-            Self::Reject => 2,
-            Self::RejectWithFeedback => 3,
+            Self::AllowWorkspace => 2,
+            Self::Reject => 3,
+            Self::RejectWithFeedback => 4,
         }
     }
 
+    /// Ordered least-durable first, so the cheapest answer is the one under
+    /// the cursor when the list opens and the durable one takes a deliberate
+    /// keystroke to reach.
     pub const fn label(self) -> &'static str {
         match self {
             Self::AllowOnce => "Approve once",
             Self::AllowSession => "Approve for this session",
+            Self::AllowWorkspace => "Approve for this project (8h)",
             Self::Reject => "Reject",
             Self::RejectWithFeedback => "Reject with feedback",
         }
@@ -1234,10 +1254,13 @@ impl Screen {
                 ApprovalDecision::Deny
             }
             ApprovalAction::AllowSession => ApprovalDecision::AllowSession,
+            ApprovalAction::AllowWorkspace => ApprovalDecision::AllowWorkspace,
         };
         if matches!(
             action,
-            ApprovalAction::AllowOnce | ApprovalAction::AllowSession
+            ApprovalAction::AllowOnce
+                | ApprovalAction::AllowSession
+                | ApprovalAction::AllowWorkspace
         ) {
             self.live = LiveContent::Empty;
         }
