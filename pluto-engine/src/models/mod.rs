@@ -13,18 +13,20 @@
 //! be pinned.
 
 mod cache;
+mod opencode;
 mod openrouter;
 
 pub use cache::{CachedModel, ModelsFile, load, store};
+pub use opencode::OpenCodeSource;
 pub use openrouter::OpenRouterSource;
 
 use async_trait::async_trait;
 
 /// A provider that can enumerate the models it serves.
 ///
-/// One implementation today. The trait exists because the second provider is
-/// the point of the exercise: everything above it — merge, cache, CLI, picker
-/// — is written against this and not against OpenRouter.
+/// Each adapter owns one provider's wire format. Everything above it — merge,
+/// cache, CLI, picker — is written against this contract and never against a
+/// vendor response type.
 #[async_trait]
 pub trait ModelSource: Send + Sync {
     /// Key this source's models are cached under, and the `[providers.*]`
@@ -44,6 +46,25 @@ pub trait ModelSource: Send + Sync {
     /// to remove.
     async fn verify_credential(&self) -> Result<CredentialCheck, ModelSourceError> {
         Ok(CredentialCheck::Unsupported)
+    }
+}
+
+/// Build the catalog adapter for one configured provider.
+///
+/// Provider selection is classified here once. The callers only depend on the
+/// provider-neutral [`ModelSource`] contract; OpenCode's missing tool metadata
+/// and OpenRouter's richer catalog shape stay private to their adapters.
+pub fn source_for(
+    client: reqwest::Client,
+    provider: impl Into<String>,
+    base_url: impl Into<String>,
+    api_key: Option<crate::credentials::SecretString>,
+) -> Box<dyn ModelSource> {
+    let provider = provider.into();
+    let base_url = base_url.into();
+    match provider.as_str() {
+        "opencode" => Box::new(OpenCodeSource::new(client, provider, base_url, api_key)),
+        _ => Box::new(OpenRouterSource::new(client, provider, base_url, api_key)),
     }
 }
 

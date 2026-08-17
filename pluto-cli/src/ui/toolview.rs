@@ -901,7 +901,11 @@ pub(crate) fn call_label(name: &str, args: &str) -> String {
 /// This is presentation-only. The original argument payload is still stored
 /// on the activity call and is what the expanded view renders.
 pub(crate) fn shell_summary(command: &str) -> String {
-    let mut command = command.trim_start();
+    // The compact rail is a single physical row. Preserve the command's
+    // meaning in its expanded payload, but flatten source newlines before the
+    // presentation-only summary reaches row truncation.
+    let flattened = command.replace(['\n', '\r'], " ");
+    let mut command = flattened.trim_start();
     while let Some(rest) = command.strip_prefix("cd ") {
         let Some(separator) = find_unquoted(rest, "&&") else {
             break;
@@ -1771,6 +1775,17 @@ mod tests {
     fn shell_summaries_drop_worktree_preambles_pipelines_and_long_quotes() {
         let command = r#"cd /one && cd '/two' && git commit -m "fix(ui): render a uniformly consistent activity rail" | grep result | head -20"#;
         assert_eq!(shell_summary(command), "git commit -m …");
+    }
+
+    #[test]
+    fn shell_summaries_flatten_multiline_commands_for_the_activity_rail() {
+        let command = "for url in \\\n+  \"https://example.test/one\"; do curl \"$url\"; done";
+        let summary = shell_summary(command);
+        assert!(
+            !summary.contains(['\n', '\r']),
+            "summary has a newline: {summary:?}"
+        );
+        assert!(summary.contains("for url in"));
     }
 
     #[test]

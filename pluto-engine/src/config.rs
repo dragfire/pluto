@@ -522,16 +522,18 @@ pub struct ToolsConfig {
     /// How host-execution requirements are resolved before the UI is asked.
     #[serde(default)]
     pub approval: ApprovalPolicy,
-    /// Optional, explicitly enabled external web-search integration.
-    #[serde(default)]
+    /// External web-search integration, enabled by default. Set `enabled =
+    /// false` to keep external search off.
+    #[serde(default = "default_web_search_config")]
     pub web_search: Option<WebSearchConfig>,
 }
 
 /// Configuration for the provider-neutral `web_search` tool.
 ///
-/// The section is opt-in because every query is sent to an external service.
-/// `provider` names the adapter, while the tool's request and result contract
-/// stays independent of that provider's wire format.
+/// The default enables keyless metasearch because every query is sent to an
+/// external service; set `enabled = false` to opt out. `provider` names the
+/// adapter, while the tool's request and result contract stays independent of
+/// that provider's wire format.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WebSearchConfig {
     /// External network access is disabled unless this is explicitly true.
@@ -549,8 +551,8 @@ pub struct WebSearchConfig {
     /// not need credentials at all.
     #[serde(default)]
     pub api_key_env: Option<String>,
-    /// Optional API root, without the provider-specific endpoint path. The
-    /// selected backend supplies its own default when this is omitted.
+    /// Optional provider base URL. The selected backend supplies its own
+    /// default endpoint when this is omitted.
     #[serde(default)]
     pub base_url: Option<String>,
     /// Maximum time spent on one provider request, including response body.
@@ -562,11 +564,23 @@ pub struct WebSearchConfig {
 }
 
 fn default_web_search_provider() -> String {
-    "tavily".to_string()
+    "metasearch".to_string()
+}
+
+fn default_web_search_config() -> Option<WebSearchConfig> {
+    Some(WebSearchConfig {
+        enabled: true,
+        provider: default_web_search_provider(),
+        fallback_providers: default_web_search_fallback_providers(),
+        api_key_env: None,
+        base_url: None,
+        timeout_secs: default_web_search_timeout(),
+        default_max_results: default_web_search_max_results(),
+    })
 }
 
 fn default_web_search_fallback_providers() -> Vec<String> {
-    ["tavily", "brave", "duckduckgo"]
+    ["tavily", "brave"]
         .into_iter()
         .map(str::to_string)
         .collect()
@@ -610,7 +624,7 @@ impl Default for ToolsConfig {
             command_timeout_secs: default_tool_command_timeout(),
             sandbox_runner: None,
             approval: ApprovalPolicy::Ask,
-            web_search: None,
+            web_search: default_web_search_config(),
         }
     }
 }
@@ -1093,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn web_search_is_disabled_by_default_and_has_safe_tavily_defaults() {
+    fn web_search_defaults_to_enabled_keyless_metasearch() {
         let config: EngineConfig = toml::from_str(
             r#"
             [agent]
@@ -1103,7 +1117,14 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert!(config.tools.web_search.is_none());
+        let search = config.tools.web_search.expect("web search default");
+        assert!(search.enabled);
+        assert_eq!(search.provider, "metasearch");
+        assert_eq!(search.fallback_providers, vec!["tavily", "brave"]);
+        assert_eq!(search.api_key_env, None);
+        assert_eq!(search.base_url, None);
+        assert_eq!(search.timeout_secs, 30);
+        assert_eq!(search.default_max_results, 5);
 
         let config: EngineConfig = toml::from_str(
             r#"
@@ -1118,11 +1139,8 @@ mod tests {
         .unwrap();
         let search = config.tools.web_search.unwrap();
         assert!(search.enabled);
-        assert_eq!(search.provider, "tavily");
-        assert_eq!(
-            search.fallback_providers,
-            vec!["tavily", "brave", "duckduckgo"]
-        );
+        assert_eq!(search.provider, "metasearch");
+        assert_eq!(search.fallback_providers, vec!["tavily", "brave"]);
         assert_eq!(search.api_key_env, None);
         assert_eq!(search.base_url, None);
         assert_eq!(search.timeout_secs, 30);

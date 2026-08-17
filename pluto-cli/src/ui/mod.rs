@@ -227,7 +227,8 @@ mod regression_seeds {
     use crate::ui::model::Screen;
     use crate::ui::test_utils::norm;
     use crate::ui::view;
-    use pluto_engine::agent::{AgentEvent, ToolStatus};
+    use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
+    use pluto_engine::tools::ApprovalReason;
     use pluto_tui::backend::CrosstermBackend;
     use pluto_tui::driver::FrameDriver;
     use pluto_tui::frame::FrameCompiler;
@@ -322,6 +323,112 @@ mod regression_seeds {
                 .map(|line| line.plain_text())
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// A long approval palette can exceed the terminal height. Its command is
+    /// multiline, so every source newline must become a logical row; otherwise
+    /// the terminal advances farther than the frame believes and the collapse
+    /// leaves stale rows that look like earlier activity rails.
+    #[test]
+    fn multiline_approval_collapse_does_not_duplicate_growing_activity_rail() {
+        let size = Size::new(100, 24);
+        let compiler = FrameCompiler::new(Theme::dark());
+        let mut screen = Screen::new();
+        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+
+        let long_command = r#"for url in \
+  "https://raw.githubusercontent.com/anomalyco/opencode/main/packages/opencode/src/permission/index.ts" \
+  "https://raw.githubusercontent.com/anomalyco/opencode/main/packages/opencode/src/session/storage.ts" \
+  "https://raw.githubusercontent.com/anomalyco/opencode/main/packages/opencode/src/session/message.ts" \
+  "https://raw.githubusercontent.com/anomalyco/opencode/main/packages/opencode/src/tool/bash.ts" \
+  "https://raw.githubusercontent.com/anomalyco/opencode/main/packages/opencode/src/project/state.ts" \
+  ; do echo "=== $url ==="; curl -fsSL --max-time 20 "$url" 2>&1 | head -80; echo; done"#;
+        screen.on_event(AgentEvent::ApprovalRequested {
+            request_id: "approval".into(),
+            calls: vec![ApprovalCall {
+                id: "approval-call".into(),
+                name: "bash".into(),
+                args: serde_json::json!({"command": long_command}).to_string(),
+                reason: ApprovalReason::ExplicitHostRequest,
+            }],
+        });
+
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let mut previous = RenderFrame::default();
+        fn render_next(
+            screen: &mut Screen,
+            compiler: &FrameCompiler,
+            driver: &mut FrameDriver<VirtualTerminal>,
+            previous: &mut RenderFrame,
+            size: Size,
+        ) {
+            let content_width =
+                inline_content_width(size.width).expect("fixture has content width");
+            let frame = compiler.compile_layout(
+                view::normalize(screen, compiler.theme(), content_width, size.height),
+                size,
+            );
+            driver.render(&frame, previous).unwrap();
+            *previous = frame;
+        }
+
+        render_next(&mut screen, &compiler, &mut driver, &mut previous, size);
+        assert!(
+            previous
+                .lines
+                .iter()
+                .filter(|line| line.region != pluto_tui::render::Region::Cement)
+                .count()
+                > size.height as usize,
+            "fixture must exercise a clipped approval frame: {:?}",
+            previous.lines
+        );
+        assert!(screen.select_approval(crate::ui::model::ApprovalAction::AllowSession.index()));
+        assert!(screen.confirm_approval().is_some());
+        render_next(&mut screen, &compiler, &mut driver, &mut previous, size);
+
+        screen.on_event(AgentEvent::ToolBatch {
+            calls: (0..3)
+                .map(|index| ToolBatchCall {
+                    id: format!("call-{index}"),
+                    name: "bash".into(),
+                })
+                .collect(),
+        });
+        for index in 0..3 {
+            screen.on_event(AgentEvent::ToolStarted {
+                id: format!("call-{index}"),
+                name: "bash".into(),
+                args: serde_json::json!({
+                    "command": format!("{long_command} # call {index}")
+                })
+                .to_string(),
+            });
+            render_next(&mut screen, &compiler, &mut driver, &mut previous, size);
+
+            let visible = driver.backend().visible_lines();
+            let expected = if index == 0 {
+                "╭─ Working… · 1 tool"
+            } else {
+                match index {
+                    1 => "╭─ Working… · 2 tools",
+                    2 => "╭─ Working… · 3 tools",
+                    _ => unreachable!(),
+                }
+            };
+            assert_eq!(
+                visible
+                    .iter()
+                    .filter(|row| row.starts_with("╭─ Working… ·"))
+                    .count(),
+                1,
+                "activity headings accumulated after call {index}: {visible:?}"
+            );
+            assert!(
+                visible.iter().any(|row| row.starts_with(expected)),
+                "current activity heading is missing after call {index}: {visible:?}"
+            );
+        }
     }
 
     /// Budget exhaustion is terminal but not a failure. The seed guards the

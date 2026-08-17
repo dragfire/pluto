@@ -6,12 +6,13 @@
 //! across the two surfaces is how they would come to disagree about where the
 //! key goes.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::credentials::{self, Credentials, SecretString};
-use pluto_engine::models::{CredentialCheck, ModelSource, OpenRouterSource, apply_sync};
+use pluto_engine::models::{CredentialCheck, ModelSource, apply_sync, source_for};
 
 use crate::config::{
     ensure_config_file,
@@ -33,8 +34,8 @@ pub struct ProviderChoice {
     /// Whether this endpoint authenticates. A local server does not, and
     /// asking for a key it will ignore is a confusing first question.
     pub needs_key: bool,
-    /// Whether a catalog can be synced from it. Only OpenRouter today; the
-    /// others are configured but their models still come from `[models.*]`.
+    /// Whether a catalog can be synced from it. LM Studio remains manually
+    /// configured because its local catalog does not carry agent capabilities.
     pub syncable: bool,
 }
 
@@ -51,7 +52,7 @@ pub const BUILT_IN_PROVIDERS: [ProviderChoice; 3] = [
         description: "OpenCode Zen",
         base_url: "https://opencode.ai/zen/v1",
         needs_key: true,
-        syncable: false,
+        syncable: true,
     },
     ProviderChoice {
         name: "lmstudio",
@@ -109,12 +110,37 @@ pub struct SetupOutcome {
     pub synced_models: Option<usize>,
 }
 
+/// The three machine-owned files provider setup updates.
+///
+/// Kept as an injected value so the complete setup transaction can be tested
+/// without changing the process-global `HOME` seen by neighbouring tests.
+#[derive(Debug, Clone)]
+struct ProviderPaths {
+    config: PathBuf,
+    credentials: PathBuf,
+    models: PathBuf,
+}
+
+impl ProviderPaths {
+    fn from_environment() -> Result<Self> {
+        Ok(Self {
+            config: config_path()?,
+            credentials: credentials_path()?,
+            models: models_path()?,
+        })
+    }
+}
+
 /// Add a provider: check the key, store it, write the section, sync a catalog.
 ///
 /// Ordered so provider credentials and endpoint data are not written until the
 /// credential has been checked. The harmless default config skeleton may be
 /// created first so a clean install can start and reach this flow.
 pub async fn add(setup: ProviderSetup) -> Result<SetupOutcome> {
+    add_at(setup, ProviderPaths::from_environment()?).await
+}
+
+async fn add_at(setup: ProviderSetup, paths: ProviderPaths) -> Result<SetupOutcome> {
     validate_name(&setup.name)?;
     if built_in(&setup.name).is_none() && setup.api_key_env.is_none() {
         bail!("a custom provider needs the name of the environment variable holding its key");
@@ -123,13 +149,11 @@ pub async fn add(setup: ProviderSetup) -> Result<SetupOutcome> {
     // would refuse at the end anyway, but by then the credential has been
     // overwritten and the user has waited on a request whose answer could not
     // have changed the outcome.
-    let config_path = config_path()?;
-    ensure_config_file(&config_path)?;
-    ensure_not_configured(&setup.name)?;
+    ensure_config_file(&paths.config)?;
+    ensure_not_configured(&setup.name, &paths.config)?;
 
-    let client = reqwest::Client::new();
-    let source = OpenRouterSource::new(
-        client,
+    let source = source_for(
+        reqwest::Client::new(),
         setup.name.clone(),
         setup.base_url.clone(),
         setup.api_key.clone(),
@@ -146,19 +170,27 @@ pub async fn add(setup: ProviderSetup) -> Result<SetupOutcome> {
             setup.name
         );
     }
+    // For sources without a separate credential endpoint, the catalog request
+    // is the credential check. Fetch before touching either durable provider
+    // file so an OpenCode 401 cannot leave a credential and endpoint that the
+    // next launch will try to use.
+    let fetched_models = if syncable {
+        Some(fetch_new_provider(&*source).await?)
+    } else {
+        None
+    };
 
     // The key first: a config section naming a provider whose credential was
     // never stored is the more confusing of the two halves to be left with.
     if let Some(key) = &setup.api_key {
-        let path = credentials_path()?;
-        let mut credentials = credentials::load(&path);
+        let mut credentials = credentials::load(&paths.credentials);
         credentials.set(&setup.name, key.expose());
-        credentials::store(&path, &credentials)
+        credentials::store(&paths.credentials, &credentials)
             .with_context(|| format!("storing the {} credential", setup.name))?;
     }
 
     append(
-        config_path,
+        &paths.config,
         &ProviderSection {
             name: setup.name.clone(),
             base_url: Some(setup.base_url.clone()),
@@ -166,8 +198,8 @@ pub async fn add(setup: ProviderSetup) -> Result<SetupOutcome> {
         },
     )?;
 
-    let synced_models = if syncable {
-        Some(sync_new_provider(&source).await?)
+    let synced_models = if let Some(fetched) = fetched_models {
+        Some(store_new_provider(&*source, &paths.models, fetched)?)
     } else {
         None
     };
@@ -184,9 +216,8 @@ pub async fn add(setup: ProviderSetup) -> Result<SetupOutcome> {
 /// A missing or unparseable config is not "already configured" — `append`
 /// creates one, and a config too broken to parse is a different error the
 /// user will meet at launch with a better message than this one could give.
-fn ensure_not_configured(name: &str) -> Result<()> {
-    let path = config_path()?;
-    let Ok(config) = EngineConfig::load(&path) else {
+fn ensure_not_configured(name: &str, path: &std::path::Path) -> Result<()> {
+    let Ok(config) = EngineConfig::load(path) else {
         return Ok(());
     };
     if config.providers.has_endpoint(name) {
@@ -198,10 +229,10 @@ fn ensure_not_configured(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Fetch and merge the new provider's catalog into `models.toml`.
-async fn sync_new_provider(source: &OpenRouterSource) -> Result<usize> {
-    let path = models_path()?;
-    let mut cache = pluto_engine::models::load(&path);
+/// Fetch the new provider's catalog before setup writes any provider state.
+async fn fetch_new_provider(
+    source: &dyn ModelSource,
+) -> Result<Vec<(String, pluto_engine::models::CachedModel)>> {
     let fetched = tokio::time::timeout(SETUP_TIMEOUT, source.fetch())
         .await
         .map_err(|_| {
@@ -211,8 +242,18 @@ async fn sync_new_provider(source: &OpenRouterSource) -> Result<usize> {
             )
         })?
         .with_context(|| format!("syncing the {} catalog", source.provider()))?;
+    Ok(fetched)
+}
+
+/// Merge a previously fetched catalog into `models.toml`.
+fn store_new_provider(
+    source: &dyn ModelSource,
+    path: &std::path::Path,
+    fetched: Vec<(String, pluto_engine::models::CachedModel)>,
+) -> Result<usize> {
+    let mut cache = pluto_engine::models::load(path);
     let summary = apply_sync(&mut cache, source.provider(), fetched);
-    pluto_engine::models::store(&path, &cache)
+    pluto_engine::models::store(path, &cache)
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(summary.total())
 }
@@ -266,7 +307,8 @@ async fn add_command(args: &[String]) -> Result<()> {
     // secret and then telling them it was never wanted is a bad trade for one
     // duplicated cheap check.
     validate_name(name)?;
-    ensure_not_configured(name)?;
+    let config_path = config_path()?;
+    ensure_not_configured(name, &config_path)?;
 
     // Read from the terminal rather than from a flag or an argument: a key on
     // the command line lands in the shell history file, which is the same
@@ -455,6 +497,9 @@ pub const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pluto_engine::models::{CachedModel, ModelsFile};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn built_in_providers_are_addressable_by_name() {
@@ -463,10 +508,110 @@ mod tests {
             Some(true)
         );
         assert_eq!(
+            built_in("opencode").map(|choice| choice.syncable),
+            Some(true)
+        );
+        assert_eq!(
             built_in("lmstudio").map(|choice| choice.needs_key),
             Some(false)
         );
         assert!(built_in("nope").is_none());
+    }
+
+    /// Adding a second provider must cross the same durable boundary as the
+    /// first: a success result is only useful if config, credentials and the
+    /// provider's model catalog all survive a reload. This drives `add_at`
+    /// rather than calling the individual writers, so it would fail against
+    /// the old `opencode.syncable = false` defect.
+    #[tokio::test]
+    async fn adding_opencode_persists_config_credentials_and_models() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let paths = ProviderPaths {
+            config: home.path().join("config.toml"),
+            credentials: home.path().join("credentials.toml"),
+            models: home.path().join("models.toml"),
+        };
+        let mut existing = ModelsFile::default();
+        apply_sync(
+            &mut existing,
+            "openrouter",
+            vec![("existing/model".into(), CachedModel::default())],
+        );
+        pluto_engine::models::store(&paths.models, &existing).expect("seed cache");
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": "list",
+                "data": [{
+                    "id": "deepseek-v4-flash-free",
+                    "object": "model",
+                    "owned_by": "opencode"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let outcome = add_at(
+            ProviderSetup {
+                name: "opencode".into(),
+                base_url: format!("{}/v1", server.uri()),
+                api_key: Some(SecretString::from("opencode-test-key")),
+                api_key_env: None,
+            },
+            paths.clone(),
+        )
+        .await
+        .expect("provider setup");
+
+        assert_eq!(outcome.synced_models, Some(1));
+        let config = EngineConfig::load(&paths.config).expect("config reload");
+        assert!(config.providers.has_endpoint("opencode"));
+        assert_eq!(
+            credentials::load(&paths.credentials).get("opencode"),
+            Some("opencode-test-key")
+        );
+        let cache = pluto_engine::models::load(&paths.models);
+        assert!(cache.providers.contains_key("openrouter"));
+        assert!(cache.providers["opencode"].contains_key("deepseek-v4-flash-free"));
+    }
+
+    #[tokio::test]
+    async fn an_opencode_catalog_failure_does_not_store_provider_state() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let paths = ProviderPaths {
+            config: home.path().join("config.toml"),
+            credentials: home.path().join("credentials.toml"),
+            models: home.path().join("models.toml"),
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let result = add_at(
+            ProviderSetup {
+                name: "opencode".into(),
+                base_url: format!("{}/v1", server.uri()),
+                api_key: Some(SecretString::from("bad-key")),
+                api_key_env: None,
+            },
+            paths.clone(),
+        )
+        .await;
+
+        assert!(result.is_err());
+        let config = EngineConfig::load(&paths.config).expect("default config reload");
+        assert!(!config.providers.has_endpoint("opencode"));
+        assert_eq!(credentials::load(&paths.credentials).get("opencode"), None);
+        assert!(
+            !pluto_engine::models::load(&paths.models)
+                .providers
+                .contains_key("opencode")
+        );
     }
 
     /// A local server authenticates with anything, so asking for a key it

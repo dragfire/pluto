@@ -24,7 +24,7 @@ const DEFAULT_CONFIG: &str = "\
 active = \"build\"\n\
 active_provider = \"\"\n\
 \n\
-[providers]\n";
+[providers]\n\n[tools.web_search]\nenabled = true\n";
 
 /// Ensure the shared engine/CLI configuration exists.
 ///
@@ -393,8 +393,16 @@ mod tests {
         // no endpoint: the first run is onboarding, not a broken session.
         assert_eq!(engine.active_model(), "");
         assert!(engine.providers.is_empty());
+        assert!(
+            engine
+                .tools
+                .web_search
+                .as_ref()
+                .is_some_and(|search| search.enabled)
+        );
         assert!(content.contains("active = \"build\""));
         assert!(content.contains("[providers]"));
+        assert!(content.contains("[tools.web_search]\nenabled = true"));
         assert!(!ensure_config_file(&path).expect("existing config is accepted"));
         assert_eq!(fs::read_to_string(&path).expect("read unchanged"), content);
     }
