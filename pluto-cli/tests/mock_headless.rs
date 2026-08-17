@@ -267,3 +267,62 @@ fn without_a_sandbox_the_same_command_is_denied_instead_of_confined() {
         run.summary()
     );
 }
+
+// ---------------------------------------------------------------------------
+// The committed recording.
+// ---------------------------------------------------------------------------
+
+/// `tests/fixtures/recorded_session.json` is a curated, sanitized slice of a
+/// real 155-turn session — one turn per distinct call shape, covering all six
+/// tools, with machine paths and prose stripped.
+///
+/// The database it came from is deliberately *not* committed: it is a megabyte
+/// of binary carrying half a megabyte of verbatim file contents read off a
+/// developer's machine, in a repository heading for public release. This
+/// fixture keeps the shape and drops the content.
+///
+/// Exercised so it cannot rot into an unparseable artifact nobody notices.
+#[test]
+fn the_recorded_session_fixture_still_drives_a_real_run() {
+    let mock = MockLlm::replaying("recorded_session.json");
+    let run = Headless::new(&mock)
+        .max_model_requests(4)
+        .run("explore this project");
+
+    assert!(
+        !run.tool_results().is_empty(),
+        "the recording dispatched no tools at all:\n{}",
+        run.summary()
+    );
+    assert!(
+        run.has_kind("session_started") && run.terminal_status().is_some(),
+        "the run did not complete:\n{}",
+        run.summary()
+    );
+}
+
+/// The fixture must stay free of anything personal. Checked here rather than
+/// only at generation time, because the next person to regenerate it will not
+/// remember the rule.
+#[test]
+fn the_recorded_session_fixture_carries_nothing_personal() {
+    let fixture = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/recorded_session.json"),
+    )
+    .expect("fixture is readable");
+
+    for forbidden in [
+        "/Users/", "/home/", "sk-", "ghp_", "AKIA", "api_key", "Bearer ",
+    ] {
+        assert!(
+            !fixture.contains(forbidden),
+            "{forbidden:?} leaked into the committed fixture"
+        );
+    }
+    let turns: serde_json::Value = serde_json::from_str(&fixture).expect("valid JSON");
+    assert!(
+        turns.as_array().is_some_and(|turns| !turns.is_empty()),
+        "the fixture must contain turns"
+    );
+}

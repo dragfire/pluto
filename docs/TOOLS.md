@@ -328,6 +328,33 @@ shapes are ones a model actually produced. Turn selection is stateless — an
 OpenAI request carries the whole conversation, so the number of assistant
 messages in it is the index of the reply being requested.
 
+### Regenerating a replay database
+
+A recorded session lives in `~/.pluto/pluto.db` and is **never committed** — it
+carries verbatim file contents and absolute home paths, and `.gitignore` refuses
+`*.db` for that reason. To replay an older session from a pre-SQLx backup, copy
+its rows into a database the current engine has migrated, rather than editing the
+migration ledger:
+
+```bash
+# 1. Let the engine create and migrate an empty database.
+mock-llm --db ~/.pluto/mock-replay.db --list      # exits: nothing to replay yet
+
+# 2. Copy one session's rows across. The legacy `messages` columns match v1.
+sqlite3 ~/.pluto/mock-replay.db "
+  ATTACH DATABASE '/path/to/old.db' AS legacy;
+  INSERT INTO messages SELECT * FROM legacy.messages WHERE session_id = '<id>';
+  INSERT OR IGNORE INTO sessions SELECT * FROM legacy.sessions WHERE session_id = '<id>';
+  DETACH DATABASE legacy;"
+
+mock-llm --db ~/.pluto/mock-replay.db --list
+```
+
+`pluto-cli/tests/fixtures/recorded_session.json` is a curated, sanitized slice of
+one such session — one turn per distinct call shape, covering every tool, with
+machine paths and long prose stripped. That is what belongs in the repository;
+the database is not.
+
 For writing tests rather than exploring, `pluto-cli/tests/support/mock_llm.rs`
 wraps this into a harness: script turns with `Turn::text(..).running(..)`, run
 real Pluto with `Headless::new(&mock).run("prompt")`, and assert on the recorded

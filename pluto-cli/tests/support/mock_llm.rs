@@ -110,14 +110,30 @@ impl MockLlm {
         )
         .expect("write fixture");
 
-        // `--port 0`: the server binds an OS-assigned port and reports it on
-        // stdout. Picking a free port here and passing it in was a race — under
-        // parallel test load the port could be claimed between the check and
-        // the child's bind, after which requests reached a stranger and failed
-        // as a transport error.
+        Self::spawn_owning(
+            &fixture,
+            &["--port", "0", "--untamed", "--fixture"],
+            directory,
+        )
+    }
+
+    fn spawn(fixture: &std::path::Path, args: &[&str]) -> Self {
+        Self::spawn_owning(fixture, args, tempfile::tempdir().expect("tempdir"))
+    }
+
+    /// `--port 0`: the server binds an OS-assigned port and reports it on
+    /// stdout. Picking a free port here and passing it in was a race — under
+    /// parallel test load the port could be claimed between the check and the
+    /// child's bind, after which requests reached a stranger and failed as a
+    /// transport error.
+    fn spawn_owning(
+        fixture: &std::path::Path,
+        args: &[&str],
+        directory: tempfile::TempDir,
+    ) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_mock-llm"))
-            .args(["--port", "0", "--untamed", "--fixture"])
-            .arg(&fixture)
+            .args(args)
+            .arg(fixture)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -144,6 +160,19 @@ impl MockLlm {
             port,
             _directory: directory,
         }
+    }
+
+    /// Serve a committed fixture, e.g. `tests/fixtures/recorded_session.json`.
+    ///
+    /// Tamed, unlike [`MockLlm::serving`]: a recorded fixture carries commands
+    /// and edits from a real session, and a test must not re-run them against
+    /// whatever tree it happens to be pointed at.
+    pub fn replaying(fixture: &str) -> Self {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(fixture);
+        assert!(path.exists(), "missing fixture {}", path.display());
+        Self::spawn(&path, &["--port", "0", "--fixture"])
     }
 
     /// The `--base-url` headless Pluto should dial.
