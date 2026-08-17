@@ -7,6 +7,7 @@ use crate::ui::components::exit_confirmation::ExitConfirmationView;
 use crate::ui::components::input::InputView;
 use crate::ui::components::model_picker::ModelPickerView;
 use crate::ui::components::palette::PaletteView;
+use crate::ui::components::permissions_picker::PermissionsPickerView;
 use crate::ui::components::plan_handoff::PlanHandoffView;
 use crate::ui::components::provider_setup::ProviderSetupView;
 use crate::ui::components::session_picker::SessionPickerView;
@@ -76,6 +77,7 @@ fn layout_impl(
             OverlayState::AgentPicker(_) => AgentPickerView.render(&mut ctx),
             OverlayState::ProviderSetup(_) => ProviderSetupView.render(&mut ctx),
             OverlayState::SessionPicker(_) => SessionPickerView.render(&mut ctx),
+            OverlayState::PermissionsPicker(_) => PermissionsPickerView.render(&mut ctx),
             OverlayState::PlanHandoff(_) => PlanHandoffView.render(&mut ctx),
         }
     } else {

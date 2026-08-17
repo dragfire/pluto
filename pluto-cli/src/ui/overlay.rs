@@ -7,6 +7,7 @@
 use crate::ui::agent_picker::AgentPickerState;
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::model_picker::ModelPickerState;
+use crate::ui::permissions_picker::PermissionsPickerState;
 use crate::ui::plan::PlanHandoffState;
 use crate::ui::provider_setup::{ProviderSetupState, SetupStep};
 use crate::ui::session_picker::SessionPickerState;
@@ -27,6 +28,9 @@ pub enum OverlayState {
     /// `/resume`. Lists past sessions, search-as-you-type, with Enter resuming
     /// the selection. See `ui::session_picker`.
     SessionPicker(SessionPickerState),
+    /// `/permissions`. Lists this workspace's persisted grants, with Enter
+    /// revoking the selection. See `ui::permissions_picker`.
+    PermissionsPicker(PermissionsPickerState),
     PlanHandoff(PlanHandoffState),
 }
 
@@ -56,6 +60,10 @@ impl OverlayState {
         Self::SessionPicker(picker)
     }
 
+    pub fn permissions_picker(picker: PermissionsPickerState) -> Self {
+        Self::PermissionsPicker(picker)
+    }
+
     pub fn plan_handoff(state: PlanHandoffState) -> Self {
         Self::PlanHandoff(state)
     }
@@ -66,6 +74,7 @@ impl OverlayState {
             Self::AgentPicker(_)
             | Self::ProviderSetup(_)
             | Self::SessionPicker(_)
+            | Self::PermissionsPicker(_)
             | Self::PlanHandoff(_) => None,
         }
     }
@@ -76,6 +85,7 @@ impl OverlayState {
             Self::ModelPicker(_)
             | Self::ProviderSetup(_)
             | Self::SessionPicker(_)
+            | Self::PermissionsPicker(_)
             | Self::PlanHandoff(_) => None,
         }
     }
@@ -86,6 +96,7 @@ impl OverlayState {
             Self::ModelPicker(_)
             | Self::AgentPicker(_)
             | Self::SessionPicker(_)
+            | Self::PermissionsPicker(_)
             | Self::PlanHandoff(_) => None,
         }
     }
@@ -96,6 +107,7 @@ impl OverlayState {
             Self::ModelPicker(_)
             | Self::AgentPicker(_)
             | Self::SessionPicker(_)
+            | Self::PermissionsPicker(_)
             | Self::PlanHandoff(_) => None,
         }
     }
@@ -106,6 +118,29 @@ impl OverlayState {
             Self::ModelPicker(_)
             | Self::AgentPicker(_)
             | Self::ProviderSetup(_)
+            | Self::PermissionsPicker(_)
+            | Self::PlanHandoff(_) => None,
+        }
+    }
+
+    pub fn permissions_picker_ref(&self) -> Option<&PermissionsPickerState> {
+        match self {
+            Self::PermissionsPicker(picker) => Some(picker),
+            Self::ModelPicker(_)
+            | Self::AgentPicker(_)
+            | Self::ProviderSetup(_)
+            | Self::SessionPicker(_)
+            | Self::PlanHandoff(_) => None,
+        }
+    }
+
+    pub fn permissions_picker_mut(&mut self) -> Option<&mut PermissionsPickerState> {
+        match self {
+            Self::PermissionsPicker(picker) => Some(picker),
+            Self::ModelPicker(_)
+            | Self::AgentPicker(_)
+            | Self::ProviderSetup(_)
+            | Self::SessionPicker(_)
             | Self::PlanHandoff(_) => None,
         }
     }
@@ -237,6 +272,50 @@ impl OverlayState {
                 // Enumerated rather than caught: the session list has no tabs
                 // and no effort axis, so these keys have nothing to mean here,
                 // and a new `Key` variant should surface as a decision.
+                Key::Tab
+                | Key::BackTab
+                | Key::Left
+                | Key::Right
+                | Key::ShiftUp
+                | Key::ShiftDown
+                | Key::Ctrl(_)
+                | Key::Alt(_)
+                | Key::Noop => OverlayAction::Noop,
+            },
+            Self::PermissionsPicker(picker) => match key {
+                Key::Esc => OverlayAction::Close,
+                Key::Up => {
+                    picker.move_selection(-1);
+                    OverlayAction::Noop
+                }
+                Key::Down => {
+                    picker.move_selection(1);
+                    OverlayAction::Noop
+                }
+                Key::Backspace => {
+                    picker.search_pop();
+                    OverlayAction::Noop
+                }
+                Key::Char(character) => {
+                    picker.search_push(character);
+                    OverlayAction::Noop
+                }
+                // Enter revokes rather than selects, and the overlay stays
+                // open: revoking is usually done in a batch, and reopening the
+                // list after each one would make the common case the tedious
+                // one. The row disappears when the store confirms, so a failed
+                // revocation cannot look like a successful one.
+                //
+                // Enter carries this because search owns every printable
+                // character; a `d`-to-delete binding would be swallowed by the
+                // filter. The hint line says "revoke" for the same reason.
+                Key::Enter => picker
+                    .selection()
+                    .map(|id| OverlayAction::Emit(UiEffect::RevokeGrant { id }))
+                    .unwrap_or(OverlayAction::Noop),
+                // Enumerated rather than caught, so a new `Key` variant
+                // surfaces as a decision rather than silently becoming a
+                // revocation.
                 Key::Tab
                 | Key::BackTab
                 | Key::Left
@@ -490,6 +569,76 @@ mod tests {
             OverlayAction::CloseAndEmit(UiEffect::ResumeSession {
                 id: "s-2".to_string()
             })
+        );
+    }
+
+    fn permissions_overlay() -> OverlayState {
+        use crate::ui::permissions_picker::{GrantChoice, PermissionsPickerState};
+        OverlayState::permissions_picker(PermissionsPickerState::new(vec![
+            GrantChoice::new("7", "bash", "cargo test", true, "no sandbox", "7h 58m"),
+            GrantChoice::new("9", "bash", "npm run build", true, "no sandbox", "2h 10m"),
+        ]))
+    }
+
+    /// Enter revokes and the overlay stays open — `Emit`, not `CloseAndEmit`.
+    /// Revoking is usually a batch, and reopening the list after each one would
+    /// make the common case the tedious one.
+    #[test]
+    fn permissions_enter_revokes_the_selection_without_closing() {
+        let mut overlay = permissions_overlay();
+        assert_eq!(
+            overlay.handle_key(Key::Enter),
+            OverlayAction::Emit(UiEffect::RevokeGrant {
+                id: "7".to_string()
+            })
+        );
+
+        assert_eq!(overlay.handle_key(Key::Down), OverlayAction::Noop);
+        assert_eq!(
+            overlay.handle_key(Key::Enter),
+            OverlayAction::Emit(UiEffect::RevokeGrant {
+                id: "9".to_string()
+            })
+        );
+    }
+
+    /// Typing filters, so Enter revokes the row the user can see rather than
+    /// the top of the unfiltered list. Driven through `handle_key` because the
+    /// question is what the key handler does with the filter, not whether the
+    /// picker can filter.
+    #[test]
+    fn permissions_types_to_filter_then_revokes_the_visible_row() {
+        let mut overlay = permissions_overlay();
+        for character in "npm".chars() {
+            assert_eq!(
+                overlay.handle_key(Key::Char(character)),
+                OverlayAction::Noop
+            );
+        }
+        assert_eq!(
+            overlay.handle_key(Key::Enter),
+            OverlayAction::Emit(UiEffect::RevokeGrant {
+                id: "9".to_string()
+            })
+        );
+    }
+
+    /// A filter that matches nothing must revoke nothing, rather than falling
+    /// back to a row the user cannot see.
+    #[test]
+    fn permissions_enter_with_no_match_revokes_nothing() {
+        let mut overlay = permissions_overlay();
+        for character in "zzz".chars() {
+            overlay.handle_key(Key::Char(character));
+        }
+        assert_eq!(overlay.handle_key(Key::Enter), OverlayAction::Noop);
+    }
+
+    #[test]
+    fn permissions_esc_closes_without_revoking() {
+        assert_eq!(
+            permissions_overlay().handle_key(Key::Esc),
+            OverlayAction::Close
         );
     }
 

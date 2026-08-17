@@ -1,0 +1,14 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: render(&empty)
+---
+────────────────────────────────────────────────────────────────────────────────
+Approvals saved for this project (type to search)
+↑↓ navigate • Enter revoke • Esc close
+
+  no saved approvals for this project
+────────────────────────────────────────────────────────────────────────────────
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ›                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build]  transcript  ctx 0/200k  in 0  out 0

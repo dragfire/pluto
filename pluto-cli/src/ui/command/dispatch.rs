@@ -5,8 +5,9 @@ use std::fmt;
 use super::{
     ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, CLEAR_COMMAND, COMPACT_COMMAND, CommandId,
     CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem, EXPAND_COMMAND,
-    LAYOUT_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument,
-    QUIT_COMMAND, RESUME_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
+    LAYOUT_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND,
+    PROVIDER_ADD_COMMAND, ParsedArgument, QUIT_COMMAND, RESUME_COMMAND, THEME_SELECT_COMMAND,
+    YOLO_COMMAND,
 };
 use crate::ui::contract::UiEffect;
 use crate::ui::model::{ActivityDetail, Screen, UiLayout};
@@ -99,6 +100,7 @@ enum BuiltInCommand {
     Agent,
     ProviderAdd,
     Resume,
+    Permissions,
     Clear,
     Yolo,
     Activity,
@@ -114,6 +116,7 @@ enum DispatchPlan {
     Agent(String),
     ProviderAdd,
     Resume,
+    Permissions,
     Clear,
     Yolo,
     Activity(ActivityDetail),
@@ -151,6 +154,7 @@ pub(crate) fn dispatch(
         AGENT_SELECT_COMMAND => BuiltInCommand::Agent,
         PROVIDER_ADD_COMMAND => BuiltInCommand::ProviderAdd,
         RESUME_COMMAND => BuiltInCommand::Resume,
+        PERMISSIONS_COMMAND => BuiltInCommand::Permissions,
         CLEAR_COMMAND => BuiltInCommand::Clear,
         YOLO_COMMAND => BuiltInCommand::Yolo,
         ACTIVITY_COMMAND => BuiltInCommand::Activity,
@@ -232,6 +236,14 @@ pub(crate) fn dispatch(
                 ));
             }
             DispatchPlan::Resume
+        }
+        BuiltInCommand::Permissions => {
+            if !invocation.arguments().is_empty() {
+                return Err(DispatchError::InvalidInvocation(
+                    "permissions accepts no arguments".into(),
+                ));
+            }
+            DispatchPlan::Permissions
         }
         BuiltInCommand::Clear => {
             if !invocation.arguments().is_empty() {
@@ -332,6 +344,12 @@ pub(crate) fn dispatch(
             // palette are dismissed here and the overlay lands on the result.
             screen.clear_input_and_dismiss();
             vec![UiEffect::OpenResumePicker]
+        }
+        DispatchPlan::Permissions => {
+            // Same split as `/resume`: the grant list is an async store read,
+            // so the overlay opens on the runtime's answer.
+            screen.clear_input_and_dismiss();
+            vec![UiEffect::OpenPermissionsPicker]
         }
         DispatchPlan::Clear => {
             screen.clear_input_and_dismiss();

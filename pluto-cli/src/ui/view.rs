@@ -2002,6 +2002,50 @@ mod tests {
         insta::assert_snapshot!(text.join("\n"));
     }
 
+    /// The `/permissions` overlay, including the two states that are easy to
+    /// get wrong: the prefix marker that says a grant covers more than it
+    /// shows, and an empty list that has to distinguish "nothing saved" from
+    /// "nothing matched your search".
+    #[test]
+    fn golden_permissions_lists_grants_and_distinguishes_the_two_empties() {
+        use crate::ui::permissions_picker::GrantChoice;
+
+        let render = |screen: &Screen| {
+            layout(screen, 80, 40, &Theme::dark())
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut screen = Screen::new();
+        screen.open_permissions_picker(vec![
+            GrantChoice::new("7", "bash", "cargo test", true, "no sandbox", "7h 58m"),
+            GrantChoice::new(
+                "9",
+                "bash",
+                "cargo test && ./deploy.sh",
+                false,
+                "host requested",
+                "12m",
+            ),
+        ]);
+        insta::assert_snapshot!("permissions-list", render(&screen));
+
+        let mut filtered = screen.clone();
+        // Reached through the overlay's own key handling, so the golden shows
+        // what a real search produces rather than a hand-built state.
+        for character in "zzz".chars() {
+            filtered.handle_overlay_key(crate::ui::contract::Key::Char(character));
+        }
+        insta::assert_snapshot!("permissions-no-match", render(&filtered));
+
+        let mut empty = Screen::new();
+        empty.open_permissions_picker(Vec::new());
+        insta::assert_snapshot!("permissions-empty", render(&empty));
+    }
+
     #[test]
     fn golden_approval_hides_composer_and_renders_selection() {
         let mut screen = Screen::new();

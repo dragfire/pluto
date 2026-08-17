@@ -312,6 +312,25 @@ impl std::fmt::Display for GrantId {
     }
 }
 
+/// Rebuilds an id a frontend rendered and handed back.
+///
+/// Fallible on purpose: a frontend carries the id as opaque text, and text
+/// that is not an id must be a typed error rather than a silent 0 — which is
+/// a row number no `AUTOINCREMENT` table ever issues, so it would delete
+/// nothing and report success.
+impl std::str::FromStr for GrantId {
+    type Err = HistoryError;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        value
+            .parse()
+            .map(Self)
+            .map_err(|_| HistoryError::InvalidGrant {
+                detail: format!("{value:?} is not a grant id"),
+            })
+    }
+}
+
 /// A persisted [`PermissionRule`] and the identity needed to revoke it.
 ///
 /// The id lives here rather than on the rule so the domain type stays free of

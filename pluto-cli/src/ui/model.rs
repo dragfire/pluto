@@ -21,6 +21,7 @@ use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, PlanHandoffChoice, SessionLaunch, UiEffect};
 use crate::ui::model_picker::{ModelChoice, ModelPickerState};
 use crate::ui::overlay::{OverlayAction, OverlayState};
+use crate::ui::permissions_picker::{GrantChoice, PermissionsPickerState};
 use crate::ui::plan::PlanHandoffState;
 use crate::ui::provider_setup::{ProviderOption, ProviderSetupState};
 use crate::ui::session_picker::{SessionChoice, SessionPickerState};
@@ -2324,13 +2325,50 @@ impl Screen {
         self.overlay.as_ref()?.session_picker_ref()
     }
 
+    /// Open `/permissions` over this workspace's persisted grants.
+    ///
+    /// Populated by the runtime for the same reason the resume picker is: the
+    /// model stays store-free, so the store read happens at the effect
+    /// boundary and arrives back as already-rendered rows.
+    pub fn open_permissions_picker(&mut self, grants: Vec<GrantChoice>) {
+        self.palette = None;
+        self.input.clear();
+        self.command_error = None;
+        self.overlay = Some(OverlayState::permissions_picker(
+            PermissionsPickerState::new(grants),
+        ));
+    }
+
+    pub fn permissions_picker(&self) -> Option<&PermissionsPickerState> {
+        self.overlay.as_ref()?.permissions_picker_ref()
+    }
+
+    /// Drop a revoked grant's row once the store has confirmed the deletion.
+    ///
+    /// Closes the overlay when the last grant goes, so an empty list does not
+    /// sit there implying there is still something to revoke.
+    pub fn on_grant_revoked(&mut self, id: &str) {
+        let Some(picker) = self
+            .overlay
+            .as_mut()
+            .and_then(OverlayState::permissions_picker_mut)
+        else {
+            return;
+        };
+        picker.remove(id);
+        if picker.is_empty() {
+            self.overlay = None;
+        }
+    }
+
     pub fn plan_handoff(&self) -> Option<&PlanHandoffState> {
         match self.overlay.as_ref()? {
             OverlayState::PlanHandoff(plan) => Some(plan),
             OverlayState::ModelPicker(_)
             | OverlayState::AgentPicker(_)
             | OverlayState::ProviderSetup(_)
-            | OverlayState::SessionPicker(_) => None,
+            | OverlayState::SessionPicker(_)
+            | OverlayState::PermissionsPicker(_) => None,
         }
     }
 
@@ -3584,7 +3622,7 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 12);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 13);
         assert!(screen.palette_enter_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/provider ");
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 1);

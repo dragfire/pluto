@@ -437,6 +437,17 @@ impl UiState {
                 self.model.open_resume_picker(sessions);
                 Vec::new()
             }
+            UiCommand::PermissionsPicker(grants) => {
+                self.model.open_permissions_picker(grants);
+                Vec::new()
+            }
+            UiCommand::GrantRevoked(id) => {
+                // Only now does the row go. Dropping it optimistically on the
+                // keystroke would show a grant as revoked that the store still
+                // holds, and the next session would honor it.
+                self.model.on_grant_revoked(&id);
+                Vec::new()
+            }
             UiCommand::Quit => vec![UiEffect::Quit],
         }
     }
@@ -847,6 +858,80 @@ mod tests {
                 decision: ApprovalDecision::Deny,
             }]
         );
+    }
+
+    /// The full `/permissions` round trip through the reducer: the runtime's
+    /// listing opens the overlay, Enter emits a revocation, the row survives
+    /// until the store confirms, and only then does it go.
+    ///
+    /// The middle assertion is the point. Dropping the row on the keystroke
+    /// would show a grant as revoked while the store still held it, and the
+    /// next session would honor a permission the user believes they withdrew.
+    #[test]
+    fn a_grant_row_survives_until_the_store_confirms_the_revocation() {
+        use crate::ui::permissions_picker::GrantChoice;
+
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::App(PlutoEvent::Command(
+            UiCommand::PermissionsPicker(vec![
+                GrantChoice::new("7", "bash", "cargo test", true, "no sandbox", "7h 58m"),
+                GrantChoice::new("9", "bash", "npm run build", true, "no sandbox", "2h 10m"),
+            ]),
+        )));
+        assert_eq!(
+            state
+                .screen()
+                .permissions_picker()
+                .map(|picker| picker.grants().len()),
+            Some(2)
+        );
+
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::RevokeGrant {
+                id: "7".to_string()
+            }]
+        );
+        assert_eq!(
+            state
+                .screen()
+                .permissions_picker()
+                .map(|picker| picker.grants().len()),
+            Some(2),
+            "the row must not disappear before the store confirms"
+        );
+
+        state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::GrantRevoked(
+            "7".to_string(),
+        ))));
+        let picker = state.screen().permissions_picker().expect("still open");
+        assert_eq!(picker.grants().len(), 1);
+        assert_eq!(picker.grants()[0].id, "9");
+    }
+
+    /// Revoking the last grant closes the overlay, rather than leaving an
+    /// empty list implying there is still something to revoke.
+    #[test]
+    fn revoking_the_last_grant_closes_the_permissions_overlay() {
+        use crate::ui::permissions_picker::GrantChoice;
+
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::App(PlutoEvent::Command(
+            UiCommand::PermissionsPicker(vec![GrantChoice::new(
+                "7",
+                "bash",
+                "cargo test",
+                true,
+                "no sandbox",
+                "7h 58m",
+            )]),
+        )));
+        state.reduce(UiEvent::Key(Key::Enter));
+        state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::GrantRevoked(
+            "7".to_string(),
+        ))));
+
+        assert!(state.screen().permissions_picker().is_none());
     }
 
     #[test]

@@ -711,6 +711,29 @@ impl AgentRunner {
         self.history_store.list_sessions().await
     }
 
+    /// This workspace's live persisted grants, for `/permissions`.
+    ///
+    /// Reads the store rather than the in-memory mirror, so the list a user is
+    /// about to revoke from reflects what is actually saved — including grants
+    /// another process added since this session started.
+    pub async fn list_grants(&self) -> crate::history::Result<Vec<crate::history::StoredGrant>> {
+        self.history_store
+            .load_grants(&self.workspace, SystemTime::now())
+            .await
+    }
+
+    /// Revoke one persisted grant and drop it from the in-memory mirror.
+    ///
+    /// The mirror is only updated after the delete succeeds, so a revocation
+    /// the store refused cannot leave the session behaving as though it
+    /// worked. Re-reading is how the mirror is rebuilt: filtering it locally
+    /// would need the rule the id refers to, which the caller does not have.
+    pub async fn revoke_grant(&self, id: crate::history::GrantId) -> crate::history::Result<()> {
+        self.history_store.revoke_grant(id).await?;
+        self.load_workspace_grants().await;
+        Ok(())
+    }
+
     fn validate_configuration(&self) -> Result<()> {
         // No budget check here: every `PromptTurnBudget` limit is a `NonZero`,
         // so "this agent may not do anything" fails at deserialization rather

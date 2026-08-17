@@ -8,6 +8,7 @@ mod header_tips;
 pub mod model;
 pub mod model_picker;
 pub mod overlay;
+pub mod permissions_picker;
 pub mod plan;
 pub mod profile;
 pub mod provider_setup;
