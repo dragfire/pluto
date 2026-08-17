@@ -7,12 +7,14 @@
 use crate::agent::AgentState;
 use crate::providers::ToolCallId;
 use crate::store::{HistoryStore as _, SqliteStore};
+use crate::tools::PermissionRule;
 use std::path::Path;
+use std::time::SystemTime;
 
 pub use crate::agent::AgentTransition;
 pub use crate::store::{
-    HistoryEntry, HistoryError, InterruptionCause, Message, Role, SessionSummary, ToolOutcome,
-    WorkspaceKey,
+    GrantId, HistoryEntry, HistoryError, InterruptionCause, Message, Role, SessionSummary,
+    StoredGrant, ToolOutcome, WorkspaceKey,
 };
 
 pub type Result<T> = std::result::Result<T, HistoryError>;
@@ -117,6 +119,29 @@ impl History {
     /// Lists stored sessions from most to least recently active.
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         self.store.list_sessions().await
+    }
+
+    /// Persists a host-approval grant scoped to `workspace`.
+    pub async fn save_grant(
+        &self,
+        workspace: &WorkspaceKey,
+        rule: &PermissionRule,
+    ) -> Result<GrantId> {
+        self.store.save_grant(workspace, rule).await
+    }
+
+    /// Grants for `workspace` still live at `now`, pruning the rest.
+    pub async fn load_grants(
+        &self,
+        workspace: &WorkspaceKey,
+        now: SystemTime,
+    ) -> Result<Vec<StoredGrant>> {
+        self.store.load_grants(workspace, now).await
+    }
+
+    /// Removes one grant. Revoking an id that is already gone is not an error.
+    pub async fn revoke_grant(&self, id: GrantId) -> Result<()> {
+        self.store.revoke_grant(id).await
     }
 
     /// Resolves, reconciles, and loads one session as a single engine operation.
@@ -241,6 +266,22 @@ impl crate::store::HistoryStore for History {
 
     async fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         self.store.list_sessions().await
+    }
+
+    async fn save_grant(&self, workspace: &WorkspaceKey, rule: &PermissionRule) -> Result<GrantId> {
+        self.store.save_grant(workspace, rule).await
+    }
+
+    async fn load_grants(
+        &self,
+        workspace: &WorkspaceKey,
+        now: SystemTime,
+    ) -> Result<Vec<StoredGrant>> {
+        self.store.load_grants(workspace, now).await
+    }
+
+    async fn revoke_grant(&self, id: GrantId) -> Result<()> {
+        self.store.revoke_grant(id).await
     }
 }
 

@@ -3,11 +3,13 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 pub(crate) use sqlite::SqliteStore;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use thiserror::Error;
 
 use crate::agent::{AgentState, AgentTransition, BudgetKind};
 use crate::providers::ToolCall;
 use crate::providers::ToolCallId;
+use crate::tools::PermissionRule;
 
 /// Failures returned by the history-store boundary.
 ///
@@ -44,6 +46,8 @@ pub enum HistoryError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("invalid permission grant: {detail}")]
+    InvalidGrant { detail: String },
     #[error("unable to serialize {kind}: {source}")]
     Serialization {
         kind: &'static str,
@@ -284,6 +288,41 @@ impl std::fmt::Display for WorkspaceKey {
     }
 }
 
+/// A stored grant's row identity.
+///
+/// A newtype so a revocation cannot be handed a list index, which is what the
+/// caller displaying `/permissions` naturally has and what would silently
+/// revoke the wrong grant after a list changed underneath it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GrantId(i64);
+
+impl GrantId {
+    pub(crate) fn new(id: i64) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for GrantId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+/// A persisted [`PermissionRule`] and the identity needed to revoke it.
+///
+/// The id lives here rather than on the rule so the domain type stays free of
+/// storage identity: a session rule has no row and must not carry a field that
+/// only means something for a persisted one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredGrant {
+    pub id: GrantId,
+    pub rule: PermissionRule,
+}
+
 /// Enough of a stored session to identify it without loading its messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
@@ -341,4 +380,29 @@ pub(crate) trait HistoryStore: Send + Sync {
     /// table, so ordering needs no timestamp column and cannot disagree with
     /// insertion order.
     async fn list_sessions(&self) -> Result<Vec<SessionSummary>>;
+
+    /// Persist a host-approval grant for `workspace`.
+    ///
+    /// Rejects a rule whose scope is not [`GrantScope::Workspace`]: a session
+    /// grant has no expiry, and writing one here would create the
+    /// never-expiring row this schema deliberately cannot represent.
+    async fn save_grant(&self, workspace: &WorkspaceKey, rule: &PermissionRule) -> Result<GrantId>;
+
+    /// Grants for `workspace` that are still live at `now`.
+    ///
+    /// Deletes the expired rows it passes over: they are the only reader, so
+    /// pruning here is what keeps a long-lived project's table from growing
+    /// without bound.
+    ///
+    /// A row that will not decode is logged and skipped, never fatal. One
+    /// unusable grant must not cost the user the working grants beside it.
+    async fn load_grants(
+        &self,
+        workspace: &WorkspaceKey,
+        now: SystemTime,
+    ) -> Result<Vec<StoredGrant>>;
+
+    /// Remove one grant. Revoking an id that is already gone is not an error —
+    /// the caller's intent is satisfied either way.
+    async fn revoke_grant(&self, id: GrantId) -> Result<()>;
 }

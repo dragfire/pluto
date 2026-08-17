@@ -6,13 +6,16 @@ use sqlx::{
     types::Json,
 };
 
+use std::time::{Duration, SystemTime};
+
 use crate::{
     agent::{AgentCapabilitySnapshot, AgentState, AgentTransition, BudgetKind},
     providers::ToolCallId,
     store::{
-        HistoryEntry, HistoryError, HistoryStore, InterruptionCause, Message, Result, Role,
-        SessionSummary, ToolOutcome, WorkspaceKey,
+        GrantId, HistoryEntry, HistoryError, HistoryStore, InterruptionCause, Message, Result,
+        Role, SessionSummary, StoredGrant, ToolOutcome, WorkspaceKey,
     },
+    tools::{ApprovalReason, GrantKey, GrantScope, PermissionRule},
 };
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
@@ -511,13 +514,539 @@ impl HistoryStore for SqliteStore {
             })
             .collect())
     }
+
+    async fn save_grant(&self, workspace: &WorkspaceKey, rule: &PermissionRule) -> Result<GrantId> {
+        let GrantScope::Workspace { expires_at } = rule.scope() else {
+            return Err(HistoryError::InvalidGrant {
+                detail: "a session grant has no expiry and cannot be persisted".to_string(),
+            });
+        };
+        let (key_kind, key_json) = GrantKeyDto::encode(rule.key())?;
+
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO permission_grants
+                 (workspace, tool, reason, key_kind, key_json, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             RETURNING id",
+        )
+        .bind(workspace.as_str())
+        .bind(rule.tool())
+        .bind(ApprovalReasonDto::encode(rule.reason()))
+        .bind(key_kind)
+        .bind(key_json)
+        .bind(unix_seconds(expires_at))
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(GrantId::new(id))
+    }
+
+    async fn load_grants(
+        &self,
+        workspace: &WorkspaceKey,
+        now: SystemTime,
+    ) -> Result<Vec<StoredGrant>> {
+        let now_seconds = unix_seconds(now);
+
+        // Prune first, so the read below cannot return a row this call is
+        // about to delete and the two can never disagree about what is live.
+        sqlx::query("DELETE FROM permission_grants WHERE workspace = ? AND expires_at <= ?")
+            .bind(workspace.as_str())
+            .bind(now_seconds)
+            .execute(&self.pool)
+            .await?;
+
+        let rows: Vec<(i64, String, String, String, String, i64)> = sqlx::query_as(
+            "SELECT id, tool, reason, key_kind, key_json, expires_at
+               FROM permission_grants
+              WHERE workspace = ?
+              ORDER BY id",
+        )
+        .bind(workspace.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut grants = Vec::with_capacity(rows.len());
+        for (id, tool, reason, key_kind, key_json, expires_at) in rows {
+            // A row that will not decode is skipped, not fatal: it is one
+            // grant the user has to give again, and failing the load instead
+            // would cost them every working grant beside it. Warn rather than
+            // discard silently — the row is still there on the next load.
+            let decoded = ApprovalReasonDto::decode(&reason).and_then(|reason| {
+                let key = GrantKeyDto::decode(&key_kind, &key_json)?;
+                PermissionRule::from_call(
+                    tool.clone(),
+                    reason,
+                    key,
+                    GrantScope::Workspace {
+                        expires_at: from_unix_seconds(expires_at),
+                    },
+                )
+                .ok_or_else(|| HistoryError::InvalidGrant {
+                    detail: "stored grant describes no reusable call".to_string(),
+                })
+            });
+
+            match decoded {
+                Ok(rule) => grants.push(StoredGrant {
+                    id: GrantId::new(id),
+                    rule,
+                }),
+                Err(error) => tracing::warn!(
+                    grant_id = id,
+                    %tool,
+                    %error,
+                    "skipping an undecodable permission grant"
+                ),
+            }
+        }
+        Ok(grants)
+    }
+
+    async fn revoke_grant(&self, id: GrantId) -> Result<()> {
+        sqlx::query("DELETE FROM permission_grants WHERE id = ?")
+            .bind(id.get())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Seconds since the epoch, saturating rather than failing.
+///
+/// Sub-second precision is dropped, which moves an expiry up to a second
+/// *earlier* — toward asking the user again, never toward a grant outliving
+/// what was granted. That direction is why truncation is acceptable here.
+///
+/// A pre-epoch instant is not representable and is already expired by any
+/// reading, so clamping to 0 lands it on the same side.
+fn unix_seconds(time: SystemTime) -> i64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn from_unix_seconds(seconds: i64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds.max(0) as u64)
+}
+
+/// On-disk spelling of [`ApprovalReason`].
+///
+/// Written out rather than derived through serde so the column's vocabulary is
+/// a decision in this file. The reason is half of a grant's identity, and a
+/// rename upstream that silently stopped matching stored rows would turn every
+/// existing grant into a prompt with no error anywhere.
+struct ApprovalReasonDto;
+
+impl ApprovalReasonDto {
+    const EXPLICIT_HOST_REQUEST: &'static str = "explicit_host_request";
+    const SANDBOX_UNAVAILABLE: &'static str = "sandbox_unavailable";
+
+    fn encode(reason: ApprovalReason) -> &'static str {
+        match reason {
+            ApprovalReason::ExplicitHostRequest => Self::EXPLICIT_HOST_REQUEST,
+            ApprovalReason::SandboxUnavailable => Self::SANDBOX_UNAVAILABLE,
+        }
+    }
+
+    fn decode(stored: &str) -> Result<ApprovalReason> {
+        match stored {
+            Self::EXPLICIT_HOST_REQUEST => Ok(ApprovalReason::ExplicitHostRequest),
+            Self::SANDBOX_UNAVAILABLE => Ok(ApprovalReason::SandboxUnavailable),
+            other => Err(HistoryError::InvalidGrant {
+                detail: format!("unknown approval reason {other:?}"),
+            }),
+        }
+    }
+}
+
+/// On-disk spelling of [`GrantKey`].
+///
+/// The kind is a column of its own rather than something inferred from the
+/// payload. An argv prefix is compared positionally and an exact command only
+/// by equality, so a decoder that guessed at the shape would be one ambiguity
+/// away from prefix-comparing a command that must never be prefix-compared.
+struct GrantKeyDto;
+
+impl GrantKeyDto {
+    const ARGV: &'static str = "argv";
+    const EXACT: &'static str = "exact";
+
+    fn encode(key: &GrantKey) -> Result<(&'static str, String)> {
+        fn to_json<T: serde::Serialize>(value: &T) -> Result<String> {
+            serde_json::to_string(value).map_err(|source| HistoryError::Serialization {
+                kind: "grant key",
+                source,
+            })
+        }
+        match key {
+            GrantKey::Argv(argv) => Ok((Self::ARGV, to_json(argv)?)),
+            GrantKey::Exact(command) => Ok((Self::EXACT, to_json(command)?)),
+            // Unreachable through `PermissionRule`, which refuses to be built
+            // from an opaque key. Refused here too rather than assumed: this
+            // is the boundary that would otherwise write a row matching
+            // nothing, indistinguishable in `/permissions` from one that works.
+            GrantKey::Opaque => Err(HistoryError::InvalidGrant {
+                detail: "an opaque grant key describes no reusable call".to_string(),
+            }),
+        }
+    }
+
+    fn decode(kind: &str, json: &str) -> Result<GrantKey> {
+        let invalid = |source: serde_json::Error| HistoryError::InvalidGrant {
+            detail: format!("grant key payload did not parse: {source}"),
+        };
+        match kind {
+            Self::ARGV => serde_json::from_str(json)
+                .map(GrantKey::Argv)
+                .map_err(invalid),
+            Self::EXACT => serde_json::from_str(json)
+                .map(GrantKey::Exact)
+                .map_err(invalid),
+            other => Err(HistoryError::InvalidGrant {
+                detail: format!("unknown grant key kind {other:?}"),
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SqliteStore;
+    use super::{ApprovalReasonDto, GrantKeyDto, SqliteStore};
     use crate::agent::AgentState;
-    use crate::store::{HistoryError, HistoryStore};
+    use crate::store::{HistoryError, HistoryStore, WorkspaceKey};
+    use crate::tools::{ApprovalReason, GrantKey, GrantScope, PermissionRule};
+    use std::time::{Duration, SystemTime};
+
+    fn workspace_rule(command: &str, expires_in: Duration, now: SystemTime) -> PermissionRule {
+        PermissionRule::from_call(
+            "bash",
+            ApprovalReason::SandboxUnavailable,
+            GrantKey::for_shell_command(command),
+            GrantScope::Workspace {
+                expires_at: now + expires_in,
+            },
+        )
+        .expect("a plain command is describable")
+    }
+
+    #[tokio::test]
+    async fn a_saved_grant_reloads_with_its_key_reason_and_expiry_intact() {
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let workspace = WorkspaceKey::from("/tmp/project".to_string());
+        let now = SystemTime::now();
+        let rule = workspace_rule("cargo test", Duration::from_secs(3600), now);
+
+        let id = store.save_grant(&workspace, &rule).await.unwrap();
+        let loaded = store.load_grants(&workspace, now).await.unwrap();
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, id);
+        assert_eq!(loaded[0].rule.tool(), rule.tool());
+        assert_eq!(loaded[0].rule.reason(), rule.reason());
+        assert_eq!(loaded[0].rule.key(), rule.key());
+
+        // Storage is second-granular, so the reloaded expiry may sit up to a
+        // second earlier than the one saved. Earlier is the safe direction —
+        // it asks the user again — so the assertion is one-sided.
+        let (
+            GrantScope::Workspace { expires_at: saved },
+            GrantScope::Workspace { expires_at: got },
+        ) = (rule.scope(), loaded[0].rule.scope())
+        else {
+            panic!("a persisted grant is workspace-scoped");
+        };
+        assert!(
+            got <= saved,
+            "a reloaded grant must not outlive the saved one"
+        );
+        assert!(saved.duration_since(got).unwrap() < Duration::from_secs(1));
+    }
+
+    /// The exact kind must survive the round trip. A decoder that inferred the
+    /// kind from the payload could bring an exact command back as an argv and
+    /// start prefix-comparing a command that must never be prefix-compared.
+    #[tokio::test]
+    async fn an_exact_key_does_not_come_back_as_an_argv() {
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let workspace = WorkspaceKey::from("/tmp/project".to_string());
+        let now = SystemTime::now();
+        let rule = workspace_rule("cargo test && ./deploy.sh", Duration::from_secs(3600), now);
+        assert!(matches!(rule.key(), GrantKey::Exact(_)));
+
+        store.save_grant(&workspace, &rule).await.unwrap();
+        let loaded = store.load_grants(&workspace, now).await.unwrap();
+
+        assert_eq!(loaded[0].rule.key(), rule.key());
+        assert!(matches!(loaded[0].rule.key(), GrantKey::Exact(_)));
+    }
+
+    #[tokio::test]
+    async fn grants_do_not_leak_between_workspaces() {
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let mine = WorkspaceKey::from("/tmp/mine".to_string());
+        let theirs = WorkspaceKey::from("/tmp/theirs".to_string());
+        let now = SystemTime::now();
+
+        store
+            .save_grant(
+                &mine,
+                &workspace_rule("cargo test", Duration::from_secs(60), now),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(store.load_grants(&mine, now).await.unwrap().len(), 1);
+        assert!(store.load_grants(&theirs, now).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_expired_grant_is_neither_returned_nor_left_behind() {
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let workspace = WorkspaceKey::from("/tmp/project".to_string());
+        let now = SystemTime::now();
+        let later = now + Duration::from_secs(120);
+
+        store
+            .save_grant(
+                &workspace,
+                &workspace_rule("cargo test", Duration::from_secs(60), now),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            store
+                .load_grants(&workspace, later)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Pruned, not merely filtered: a load at a time the row was still live
+        // must not resurrect it.
+        assert!(store.load_grants(&workspace, now).await.unwrap().is_empty());
+    }
+
+    /// The store and `PermissionRule::is_expired` must agree at the instant a
+    /// grant expires, or a row one calls dead is still handed to the other as
+    /// live. Both treat the expiry instant itself as past.
+    #[tokio::test]
+    async fn a_grant_is_dead_at_its_expiry_instant_not_after_it() {
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let workspace = WorkspaceKey::from("/tmp/project".to_string());
+        let now = SystemTime::now();
+        let rule = workspace_rule("cargo test", Duration::ZERO, now);
+        assert!(rule.is_expired(now), "the domain type calls this expired");
+
+        store.save_grant(&workspace, &rule).await.unwrap();
+
+        assert!(
+            store.load_grants(&workspace, now).await.unwrap().is_empty(),
+            "the store must call it expired too"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revoked_grant_is_gone_and_revoking_twice_is_not_an_error() {
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let workspace = WorkspaceKey::from("/tmp/project".to_string());
+        let now = SystemTime::now();
+        let id = store
+            .save_grant(
+                &workspace,
+                &workspace_rule("cargo test", Duration::from_secs(60), now),
+            )
+            .await
+            .unwrap();
+
+        store.revoke_grant(id).await.unwrap();
+        assert!(store.load_grants(&workspace, now).await.unwrap().is_empty());
+        store
+            .revoke_grant(id)
+            .await
+            .expect("revoking twice is a no-op");
+    }
+
+    /// A session grant has no expiry, and this schema has no column that can
+    /// hold one. Persisting it would invent an end date nobody chose.
+    #[tokio::test]
+    async fn a_session_grant_cannot_be_persisted() {
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let workspace = WorkspaceKey::from("/tmp/project".to_string());
+        let rule = PermissionRule::from_call(
+            "bash",
+            ApprovalReason::SandboxUnavailable,
+            GrantKey::for_shell_command("cargo test"),
+            GrantScope::Session,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            store.save_grant(&workspace, &rule).await,
+            Err(HistoryError::InvalidGrant { .. })
+        ));
+    }
+
+    /// One unusable row must not cost the user the working grants beside it.
+    #[tokio::test]
+    async fn an_undecodable_row_is_skipped_and_its_neighbours_survive() {
+        let store = SqliteStore::connect(":memory:").await.unwrap();
+        let workspace = WorkspaceKey::from("/tmp/project".to_string());
+        let now = SystemTime::now();
+        let expires_at = super::unix_seconds(now + Duration::from_secs(600));
+
+        for (kind, json) in [
+            ("argv", r#"["cargo","test"]"#),
+            ("no_such_kind", r#"["cargo","build"]"#),
+            ("argv", "{not json"),
+            ("argv", r#"["cargo","check"]"#),
+        ] {
+            sqlx::query(
+                "INSERT INTO permission_grants
+                     (workspace, tool, reason, key_kind, key_json, expires_at)
+                 VALUES (?, 'bash', 'sandbox_unavailable', ?, ?, ?)",
+            )
+            .bind(workspace.as_str())
+            .bind(kind)
+            .bind(json)
+            .bind(expires_at)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+
+        let loaded = store.load_grants(&workspace, now).await.unwrap();
+        assert_eq!(loaded.len(), 2, "the two decodable rows must survive");
+        assert_eq!(
+            loaded[0].rule.key(),
+            &GrantKey::Argv(vec!["cargo".to_string(), "test".to_string()])
+        );
+        assert_eq!(
+            loaded[1].rule.key(),
+            &GrantKey::Argv(vec!["cargo".to_string(), "check".to_string()])
+        );
+    }
+
+    /// A grant outlives the connection that wrote it.
+    ///
+    /// File-backed and reopened, so the assertion is about bytes on disk
+    /// rather than a live pool. This is not the whole restart claim — that
+    /// needs a second Pluto process, and lives with the frontend that owns
+    /// startup — but it is the part this layer is responsible for.
+    #[tokio::test]
+    async fn a_grant_survives_reopening_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pluto.db");
+        let path = path.to_str().unwrap();
+        let workspace = WorkspaceKey::from("/tmp/project".to_string());
+        let now = SystemTime::now();
+
+        let store = SqliteStore::connect(path).await.unwrap();
+        store
+            .save_grant(
+                &workspace,
+                &workspace_rule("cargo test", Duration::from_secs(3600), now),
+            )
+            .await
+            .unwrap();
+        drop(store);
+
+        let reopened = SqliteStore::connect(path).await.unwrap();
+        let loaded = reopened.load_grants(&workspace, now).await.unwrap();
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].rule.key(),
+            &GrantKey::Argv(vec!["cargo".to_string(), "test".to_string()])
+        );
+    }
+
+    /// A database written before this table existed gains it on the next open,
+    /// and keeps everything it already held.
+    #[tokio::test]
+    async fn a_pre_grants_database_upgrades_without_losing_its_transcript() {
+        use crate::store::{Message, Role};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pluto.db");
+        let path = path.to_str().unwrap();
+        let workspace = WorkspaceKey::from("/tmp/project".to_string());
+        let now = SystemTime::now();
+
+        // Stand up the v1 schema exactly as the first migration leaves it,
+        // then write a transcript into it.
+        let store = SqliteStore::connect(path).await.unwrap();
+        sqlx::query("DROP TABLE permission_grants")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 2")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store
+            .save_message(
+                "old-session",
+                Message {
+                    role: Role::User,
+                    content: "written before grants existed".to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                    tool_status: None,
+                },
+            )
+            .await
+            .unwrap();
+        drop(store);
+
+        let upgraded = SqliteStore::connect(path).await.unwrap();
+
+        let history = upgraded.load_history("old-session").await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, "written before grants existed");
+
+        // The session that predates grants simply has none, and can gain one.
+        assert!(
+            upgraded
+                .load_grants(&workspace, now)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        upgraded
+            .save_grant(
+                &workspace,
+                &workspace_rule("cargo test", Duration::from_secs(60), now),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            upgraded.load_grants(&workspace, now).await.unwrap().len(),
+            1
+        );
+    }
+
+    /// The stored vocabulary is a decision in this file, not a serde default.
+    /// A rename upstream that silently stopped matching stored rows would turn
+    /// every existing grant back into a prompt with no error anywhere.
+    #[test]
+    fn the_stored_reason_vocabulary_is_stable() {
+        assert_eq!(
+            ApprovalReasonDto::encode(ApprovalReason::SandboxUnavailable),
+            "sandbox_unavailable"
+        );
+        assert_eq!(
+            ApprovalReasonDto::encode(ApprovalReason::ExplicitHostRequest),
+            "explicit_host_request"
+        );
+        assert!(ApprovalReasonDto::decode("no_such_reason").is_err());
+    }
+
+    #[test]
+    fn an_opaque_key_is_refused_at_the_storage_boundary() {
+        assert!(GrantKeyDto::encode(&GrantKey::Opaque).is_err());
+    }
 
     #[tokio::test]
     async fn in_memory_store_keeps_schema_across_queries() {
@@ -543,7 +1072,7 @@ mod tests {
                 .fetch_all(&store.pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec![1]);
+        assert_eq!(versions, vec![1, 2]);
 
         let messages_table: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
@@ -559,7 +1088,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(applied_count, 1);
+        assert_eq!(applied_count, 2);
     }
 
     #[tokio::test]
