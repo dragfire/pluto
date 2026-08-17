@@ -150,6 +150,25 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     for notice in provider_state.notices() {
         state.note_session(&notice);
     }
+    // Said once, here, rather than on every approval prompt.
+    //
+    // The absence of a runner is a property of the configuration, not of the
+    // command being approved: it is identical for every call in the session,
+    // so repeating it per prompt is noise that trains the reader to skip the
+    // line where a real warning would appear. `auto_approve` sessions are
+    // excluded because they are never prompted, so there is nothing to explain.
+    if !auto_approve
+        && runner
+            .execution_context()
+            .policy()
+            .external_runner()
+            .is_none()
+    {
+        state.note_session(
+            "No sandbox runner is configured, so bash commands run directly on this machine. \
+             Each one will ask for approval.",
+        );
+    }
     // The notices above explain what happened; these stop a prompt being
     // accepted and put the remedy on screen — the form when there is no
     // provider, the picker when there is no model.

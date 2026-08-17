@@ -91,11 +91,25 @@ impl<'de> Deserialize<'de> for GrantResolution {
     }
 }
 
+/// What the reason means *for this call*, which is the only thing worth saying
+/// next to a command the user is deciding about.
+///
+/// Both strings named a configuration fact before: "no sandbox runner is
+/// configured" is identical on every prompt in the default setup, so it carried
+/// no per-call information and sat exactly where a warning goes. The remedy for
+/// that fact is a startup notice, not a line on every approval.
+///
+/// The two stay deliberately unalike in tone. `SandboxUnavailable` is the
+/// routine case and reads flatly; `ExplicitHostRequest` is the model asking to
+/// leave the sandbox, which is rarer and worth sounding different — levelling
+/// their wording would hide the one that matters inside the one that does not.
 impl fmt::Display for ApprovalReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ExplicitHostRequest => formatter.write_str("host execution explicitly requested"),
-            Self::SandboxUnavailable => formatter.write_str("no sandbox runner is configured"),
+            Self::ExplicitHostRequest => {
+                formatter.write_str("the model asked to bypass the sandbox")
+            }
+            Self::SandboxUnavailable => formatter.write_str("runs directly on your machine"),
         }
     }
 }

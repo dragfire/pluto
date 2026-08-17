@@ -20,7 +20,7 @@ use crate::ui::model::StatusLine;
 use crate::ui::permissions_picker::GrantChoice;
 use crate::ui::session_picker::SessionChoice;
 use std::time::SystemTime;
-use pluto_engine::tools::{GrantKey, GrantScope};
+use pluto_engine::tools::{ApprovalReason, GrantKey, GrantScope};
 use pluto_tui::theme::ThemeCatalog;
 
 /// The dependencies effect execution draws on that never change over a run.
@@ -469,12 +469,23 @@ fn grant_choice(stored: &pluto_engine::history::StoredGrant) -> GrantChoice {
         // A session rule has no row, so this cannot come from the store.
         GrantScope::Session => "this session".to_string(),
     };
+    // Only the reason that changes what the row means gets a label. Nearly
+    // every grant exists because no sandbox runner is configured, so printing
+    // that on each row would repeat one constant string down the list and
+    // crowd out the expiry — while burying the rows where the model asked to
+    // leave the sandbox, which are the ones worth spotting.
+    let reason = match stored.rule.reason() {
+        ApprovalReason::ExplicitHostRequest => {
+            Some(ApprovalReason::ExplicitHostRequest.to_string())
+        }
+        ApprovalReason::SandboxUnavailable => None,
+    };
     GrantChoice::new(
         stored.id.to_string(),
         stored.rule.tool(),
         covers,
         prefix,
-        stored.rule.reason().to_string(),
+        reason,
         expires_in,
     )
 }

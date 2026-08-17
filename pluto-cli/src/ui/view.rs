@@ -2021,13 +2021,24 @@ mod tests {
 
         let mut screen = Screen::new();
         screen.open_permissions_picker(vec![
-            GrantChoice::new("7", "bash", "cargo test", true, "no sandbox", "7h 58m"),
+            GrantChoice::new(
+                "7",
+                "bash",
+                "cargo test",
+                true,
+                // The real vocabulary, not a stand-in: the golden is the one
+                // place the whole row is read as a user would read it, so a
+                // reworded reason should show up here rather than leaving the
+                // snapshot quietly describing text nobody ships.
+                None,
+                "7h 58m",
+            ),
             GrantChoice::new(
                 "9",
                 "bash",
                 "cargo test && ./deploy.sh",
                 false,
-                "host requested",
+                Some(ApprovalReason::ExplicitHostRequest.to_string()),
                 "12m",
             ),
         ]);

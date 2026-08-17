@@ -6,8 +6,8 @@ expression: render(&screen)
 Approvals saved for this project (type to search)
 ↑↓ navigate • Enter revoke • Esc close
 
-› bash cargo test … · no sandbox · expires in 7h 58m
-  bash cargo test && ./deploy.sh · host requested · expires in 12m
+› bash cargo test … · expires in 7h 58m
+  bash cargo test && ./deploy.sh · the model asked to bypass the sandbox · expi…
 ────────────────────────────────────────────────────────────────────────────────
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ›                                                                            │

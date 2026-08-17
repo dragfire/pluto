@@ -56,10 +56,16 @@ impl RegionView for PermissionsPickerView {
                 let grant = &picker.grants()[index];
                 let selected = picker.is_selected_grant(index);
                 let marker = if selected { "›" } else { " " };
+                // The reason is a segment only when there is one worth reading,
+                // so the routine rows stay short enough for the expiry to
+                // survive truncation at narrow widths.
+                let reason = match &grant.reason {
+                    Some(reason) => format!("{reason} · "),
+                    None => String::new(),
+                };
                 let row = format!(
-                    "{marker} {} · {} · expires in {}",
+                    "{marker} {} · {reason}expires in {}",
                     grant.summary(),
-                    grant.reason,
                     grant.expires_in
                 );
                 ctx.push_line(RenderLine {

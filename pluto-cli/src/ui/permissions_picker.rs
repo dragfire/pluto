@@ -28,8 +28,16 @@ pub struct GrantChoice {
     /// Whether `covers` is a prefix (and so covers more than it shows) or an
     /// exact command. The user cannot judge the blast radius without this.
     pub prefix: bool,
-    /// Why approval was needed, in words the approval prompt already used.
-    pub reason: String,
+    /// Why approval was needed — but only when that changes what the row
+    /// means. `None` is the routine case.
+    ///
+    /// Most grants exist because no sandbox runner is configured, so spelling
+    /// that out on every row would repeat one constant string down the whole
+    /// list, crowd out the expiry, and bury the rows that are genuinely
+    /// different. The typed reason lives in the engine; deciding which of them
+    /// is worth a label is the display boundary's job, so this arrives already
+    /// resolved.
+    pub reason: Option<String>,
     /// How much longer the grant lives, as display text.
     pub expires_in: String,
 }
@@ -40,7 +48,7 @@ impl GrantChoice {
         tool: impl Into<String>,
         covers: impl Into<String>,
         prefix: bool,
-        reason: impl Into<String>,
+        reason: Option<String>,
         expires_in: impl Into<String>,
     ) -> Self {
         Self {
@@ -48,7 +56,7 @@ impl GrantChoice {
             tool: tool.into(),
             covers: covers.into(),
             prefix,
-            reason: reason.into(),
+            reason,
             expires_in: expires_in.into(),
         }
     }
@@ -189,14 +197,14 @@ mod tests {
 
     fn grants() -> Vec<GrantChoice> {
         vec![
-            GrantChoice::new("1", "bash", "cargo test", true, "no sandbox", "7h 58m"),
-            GrantChoice::new("2", "bash", "npm run build", true, "no sandbox", "3h 01m"),
+            GrantChoice::new("1", "bash", "cargo test", true, None, "7h 58m"),
+            GrantChoice::new("2", "bash", "npm run build", true, None, "3h 01m"),
             GrantChoice::new(
                 "3",
                 "bash",
                 "cargo test && ./deploy.sh",
                 false,
-                "host requested",
+                Some("the model asked to bypass the sandbox".to_string()),
                 "12m",
             ),
         ]

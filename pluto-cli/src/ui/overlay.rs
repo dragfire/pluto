@@ -575,8 +575,8 @@ mod tests {
     fn permissions_overlay() -> OverlayState {
         use crate::ui::permissions_picker::{GrantChoice, PermissionsPickerState};
         OverlayState::permissions_picker(PermissionsPickerState::new(vec![
-            GrantChoice::new("7", "bash", "cargo test", true, "no sandbox", "7h 58m"),
-            GrantChoice::new("9", "bash", "npm run build", true, "no sandbox", "2h 10m"),
+            GrantChoice::new("7", "bash", "cargo test", true, None, "7h 58m"),
+            GrantChoice::new("9", "bash", "npm run build", true, None, "2h 10m"),
         ]))
     }
 

@@ -874,8 +874,8 @@ mod tests {
         let mut state = UiState::new(test_registry());
         state.reduce(UiEvent::App(PlutoEvent::Command(
             UiCommand::PermissionsPicker(vec![
-                GrantChoice::new("7", "bash", "cargo test", true, "no sandbox", "7h 58m"),
-                GrantChoice::new("9", "bash", "npm run build", true, "no sandbox", "2h 10m"),
+                GrantChoice::new("7", "bash", "cargo test", true, None, "7h 58m"),
+                GrantChoice::new("9", "bash", "npm run build", true, None, "2h 10m"),
             ]),
         )));
         assert_eq!(
@@ -922,7 +922,7 @@ mod tests {
                 "bash",
                 "cargo test",
                 true,
-                "no sandbox",
+                None,
                 "7h 58m",
             )]),
         )));
