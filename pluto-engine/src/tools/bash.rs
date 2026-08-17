@@ -7,7 +7,8 @@ use tokio::io::AsyncWriteExt;
 
 use crate::registry::Named;
 use crate::tools::{
-    ApprovalReason, ExecutionContext, ExecutionGrant, ExecutionRequirement, Tool, ToolOutput,
+    ApprovalReason, ExecutionContext, ExecutionGrant, ExecutionRequirement, GrantKey, Tool,
+    ToolOutput,
 };
 
 #[derive(Deserialize, JsonSchema)]
@@ -89,6 +90,25 @@ impl Tool for BashTool {
                 ExecutionRequirement::HostApproval(ApprovalReason::ExplicitHostRequest)
             }
         })
+    }
+
+    /// Keyed on the command only. `execution` is deliberately absent: it is
+    /// what produces the [`ApprovalReason`], and the reason is already part of
+    /// rule identity, so folding it in here would be a second, weaker copy of
+    /// the same check.
+    ///
+    /// Arguments that do not parse are `Opaque`, not an error — this is
+    /// consulted after the requirement resolved, so a parse failure here means
+    /// the call is about to fail anyway, and an unusable grant key is the
+    /// correct thing to hand back in the meantime.
+    fn grant_key(&self, raw_args: &str) -> GrantKey {
+        match serde_json::from_str::<BashArgs>(raw_args) {
+            Ok(args) => GrantKey::for_shell_command(&args.command),
+            Err(error) => {
+                tracing::debug!(%error, "bash arguments did not parse; call is not grantable");
+                GrantKey::Opaque
+            }
+        }
     }
 
     async fn execute(
@@ -331,6 +351,34 @@ mod tests {
     use super::*;
     use crate::tools::ExecutionPolicy;
     use std::time::Duration;
+
+    #[test]
+    fn the_grant_key_comes_from_the_command_and_ignores_the_execution_mode() {
+        let sandboxed = BashTool.grant_key(r#"{"command":"cargo test"}"#);
+        let host = BashTool.grant_key(r#"{"command":"cargo test","execution":"host"}"#);
+
+        assert_eq!(
+            sandboxed,
+            GrantKey::Argv(vec!["cargo".to_string(), "test".to_string()])
+        );
+        // The mode must not change the key: it selects the ApprovalReason, and
+        // the reason is compared separately. Two copies of one check drift.
+        assert_eq!(sandboxed, host);
+    }
+
+    #[test]
+    fn a_command_a_shell_could_re_target_is_not_prefix_matchable() {
+        assert_eq!(
+            BashTool.grant_key(r#"{"command":"cargo test && rm -rf /"}"#),
+            GrantKey::Exact("cargo test && rm -rf /".to_string())
+        );
+    }
+
+    #[test]
+    fn unparseable_arguments_yield_no_reusable_key() {
+        assert_eq!(BashTool.grant_key("not json"), GrantKey::Opaque);
+        assert_eq!(BashTool.grant_key(r#"{"no_command":1}"#), GrantKey::Opaque);
+    }
 
     #[test]
     fn bounded_collector_keeps_head_and_tail_when_over_limit() {
