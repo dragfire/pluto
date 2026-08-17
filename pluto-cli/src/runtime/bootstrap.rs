@@ -528,6 +528,9 @@ fn resolve_initial_theme(
     let selection = selection_from_config(&config.theme, config_path);
     match catalog.resolve(selection.clone()) {
         Ok(loaded) => Ok((loaded.theme, selection)),
+        Err(error) if matches!(&selection, ThemeSelection::Bundled(slug) if slug != "dark" && slug != "kanagawa-wave") => {
+            Err(error).context("configured theme name is unavailable")
+        }
         Err(error) => {
             tracing::warn!(
                 %error,
@@ -584,7 +587,10 @@ pub(super) fn init_tracing(
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentCatalog, CliConfig, CliState, EngineConfig, Path, initial_agent};
+    use super::{
+        AgentCatalog, CliConfig, CliState, EngineConfig, Path, Theme, ThemeCatalog, ThemeSelection,
+        initial_agent, resolve_initial_theme,
+    };
 
     fn engine_config(active: &str) -> EngineConfig {
         let toml = format!(
@@ -671,6 +677,37 @@ mod tests {
         )
         .expect_err("unknown agent");
         assert!(error.to_string().contains("ghost"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_theme_is_rejected_at_startup_rather_than_silently_falling_back() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crate manifest dir always has a workspace parent");
+        let catalog = ThemeCatalog::load(root);
+        let mut config = CliConfig::default();
+        config.theme.name = Some("does-not-exist".into());
+
+        let error = resolve_initial_theme(&[], &config, &catalog, &root.join("pluto.toml"))
+            .expect_err("unknown theme");
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.to_string().contains("unknown bundled theme"))
+        );
+    }
+
+    #[test]
+    fn the_default_theme_uses_the_hard_coded_startup_fallback_without_bundled_assets() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let catalog = ThemeCatalog::load(root.path());
+        let config = CliConfig::default();
+
+        let (theme, selection) =
+            resolve_initial_theme(&[], &config, &catalog, &root.path().join("pluto.toml"))
+                .expect("default fallback");
+        assert_eq!(theme, Theme::dark());
+        assert_eq!(selection, ThemeSelection::Bundled("kanagawa-wave".into()));
     }
 
     /// The one-time `[ui] mode` migration: an install that sat on the cosmetic

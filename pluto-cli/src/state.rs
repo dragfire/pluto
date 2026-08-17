@@ -40,7 +40,7 @@ impl CliState {
     /// Neither a missing file nor a corrupt one is an error. This is preference
     /// data: refusing to start the TUI over it would trade a cosmetic loss for
     /// a total one. A parse failure is warned about rather than swallowed, so
-    /// the loss is still on the record (`Theme::by_name` is the reference).
+    /// the loss is still on the record (the theme resolver is the reference).
     pub fn load(path: &Path) -> Self {
         let contents = match std::fs::read_to_string(path) {
             Ok(contents) => contents,

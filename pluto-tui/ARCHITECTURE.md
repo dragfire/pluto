@@ -433,9 +433,11 @@ breaks in identical places regardless of how many colors it carries.
 internal paragraph spacing that streamed text depends on.
 
 **`theme.rs`** — `Theme` is eight semantic colors (32 bytes of `Copy` fields).
-`ThemeCatalog` loads bundled and user palettes; `Theme::by_name` falls back with
-a `tracing::warn!` rather than silently, which is the reference example for the
-fallback rule in `AGENTS.md`.
+`ThemeCatalog` loads bundled and user palettes and returns a typed error for an
+unknown bundled slug. CLI configuration and startup recovery policy belong to
+`pluto-cli`; this crate owns the rendering palette and its file format. The CLI
+may use the hard-coded dark palette only as an explicit startup fallback when
+bundled assets are unavailable.
 
 **`markdown.rs`** — `render(markdown, width, theme) -> Vec<Row>` where
 `Row = Vec<Span>`, walking a `pulldown-cmark` pull parser with `syntect` for

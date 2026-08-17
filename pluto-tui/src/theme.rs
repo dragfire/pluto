@@ -149,20 +149,6 @@ const fn rgb(hex: u32) -> Color {
 }
 
 impl Theme {
-    /// Resolve a theme by name. `by_name` is the only place that parses theme
-    /// names; unknown names fall back to dark and the fallback is logged, not
-    /// silent.
-    pub fn by_name(name: &str) -> Theme {
-        match name {
-            "dark" | "kanagawa-wave" => Theme::dark(),
-            "light" | "kanagawa-lotus" => Theme::light(),
-            other => {
-                tracing::warn!(name = other, "unknown theme name, falling back to dark");
-                Theme::dark()
-            }
-        }
-    }
-
     /// Kanagawa wave (default dark theme).
     ///
     /// Must stay byte-equal to `themes/kanagawa-wave.json` — this is the
@@ -366,7 +352,7 @@ fn parse_hex(role: &str, value: &str, path: &Path) -> Result<Color, ThemeError> 
 
 #[cfg(test)]
 mod tests {
-    use super::{BUNDLED_THEME_SLUGS, Theme, ThemeCatalog, ThemeSelection};
+    use super::{BUNDLED_THEME_SLUGS, Theme, ThemeCatalog, ThemeError, ThemeSelection};
     use crossterm::style::Color;
     use std::fs;
 
@@ -599,6 +585,15 @@ mod tests {
                 .unwrap();
             assert_eq!(loaded.theme, fallback, "{slug} drifted from its asset");
         }
+    }
+
+    #[test]
+    fn an_unknown_bundled_slug_is_rejected() {
+        let catalog = ThemeCatalog::load(repo_root());
+        let error = catalog
+            .resolve(ThemeSelection::Bundled("does-not-exist".into()))
+            .unwrap_err();
+        assert!(matches!(error, ThemeError::UnknownSlug(slug) if slug == "does-not-exist"));
     }
 
     /// Both studios list the role names in JS, separately from the palettes

@@ -2,7 +2,7 @@
 
 ## Status
 
-Shipped, with its fixed 1 MiB derived-budget and budget-denominator decisions superseded by model-aware context planning. The status meter now reports the raw resolved model window; automatic compaction reserves output and request overhead, while `[context] compaction = "off"` sends complete durable history. Explicit agent `max_history_bytes` limits remain authoritative.
+Shipped, with its fixed 1 MiB derived-budget and budget-denominator decisions superseded by model-aware context planning. The status meter now reports the raw resolved model window; automatic compaction reserves output and request overhead, while `[context] compaction = "off"` sends complete durable history. Explicit agent `max_history_bytes` limits remain authoritative. The one-off offline replay harness and anonymized corpus were later retired; property and stateful tests remain the active regression coverage.
 
 ## Status
 
@@ -134,8 +134,8 @@ Files: `pluto-engine/src/tools/fs/read.rs` (description only).
 ### Done
 
 - The gates below, on every commit.
-- Offline replay against an anonymised corpus of the same sessions
-  (`src/agent_replay.rs`, `tests/corpus/`). At a 256 KB budget: messages lost 19,988 -> 1,045 (95%
+- Historical offline replay against an anonymised corpus of the same sessions. At a 256 KB budget:
+  messages lost 19,988 -> 1,045 (95%
   fewer), reasoning traces carried into requests 5,950 -> 12,345, and 38% of whole-file reads
   identified as unchanged repeats worth 1.9 MB. Request *size* barely moves (3-6%, negative at large
   budgets) because both algorithms trim to the same budget — elision changes what the bytes are, not

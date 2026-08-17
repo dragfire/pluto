@@ -300,7 +300,7 @@ only; document that on `request_agent_switch`.
 | `pluto-cli/src/ui/model/agent.rs:132` | exhaustive today — add 3 arms (`{}`; `UiState` owns them, same shape as `ModelSwitch*`) |
 | `pluto-cli/src/runtime/headless.rs:330` | exhaustive today — add 3 arms (`{}`) |
 | `pluto-cli/src/ui/state.rs:346` `reduce_agent` | **has an `event =>` catch-all — replace it** with explicit arms, then add the 3 new. Without this the queued-swap notice silently never reaches the screen |
-| `agent/replay.rs` | check for an exhaustive match during the phase |
+| context policy tests | keep the history-budget assertions under `context.rs` |
 
 ---
 
@@ -322,7 +322,7 @@ pub struct CliState {
 }
 impl CliState {
     /// Missing or malformed state falls back to default with a `tracing::warn!`
-    /// (`Theme::by_name` is the reference) — corrupt preferences must not stop
+    /// (the theme resolver is the reference) — corrupt preferences must not stop
     /// the TUI from starting.
     pub fn load(path: &Path) -> Self;
     pub fn store(&self, path: &Path) -> Result<()>;
