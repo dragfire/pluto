@@ -90,23 +90,6 @@ pub(crate) enum DispatchError {
     InvalidInvocation(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BuiltInCommand {
-    Layout,
-    Theme,
-    Expand,
-    Quit,
-    Model { persist: bool },
-    Agent,
-    ProviderAdd,
-    Resume,
-    Permissions,
-    Clear,
-    Yolo,
-    Activity,
-    Compact,
-}
-
 enum DispatchPlan {
     Layout(UiLayout),
     Theme(String),
@@ -131,6 +114,30 @@ impl fmt::Display for DispatchError {
 
 impl std::error::Error for DispatchError {}
 
+/// The single enum argument a command was registered to take.
+///
+/// `parse` already rejected a wrong argument count against the schema, so
+/// reaching the error here means the registry and this dispatcher disagree
+/// about the command's shape — hence a message naming the command rather than
+/// the user's input.
+fn one_value<'a>(
+    invocation: &'a CommandInvocation,
+    mismatch: &str,
+) -> Result<&'a str, DispatchError> {
+    let [ParsedArgument::Enum(value)] = invocation.arguments() else {
+        return Err(DispatchError::InvalidInvocation(mismatch.into()));
+    };
+    Ok(value)
+}
+
+fn no_arguments(invocation: &CommandInvocation, mismatch: &str) -> Result<(), DispatchError> {
+    if invocation.arguments().is_empty() {
+        Ok(())
+    } else {
+        Err(DispatchError::InvalidInvocation(mismatch.into()))
+    }
+}
+
 pub(crate) fn dispatch(
     registry: &CommandRegistry,
     screen: &mut Screen,
@@ -144,44 +151,21 @@ pub(crate) fn dispatch(
             descriptor.origin().clone(),
         ));
     }
-    let kind = match invocation.command().as_str() {
-        LAYOUT_COMMAND => BuiltInCommand::Layout,
-        THEME_SELECT_COMMAND => BuiltInCommand::Theme,
-        EXPAND_COMMAND => BuiltInCommand::Expand,
-        QUIT_COMMAND => BuiltInCommand::Quit,
-        MODEL_SELECT_COMMAND => BuiltInCommand::Model { persist: false },
-        MODEL_SAVE_COMMAND => BuiltInCommand::Model { persist: true },
-        AGENT_SELECT_COMMAND => BuiltInCommand::Agent,
-        PROVIDER_ADD_COMMAND => BuiltInCommand::ProviderAdd,
-        RESUME_COMMAND => BuiltInCommand::Resume,
-        PERMISSIONS_COMMAND => BuiltInCommand::Permissions,
-        CLEAR_COMMAND => BuiltInCommand::Clear,
-        YOLO_COMMAND => BuiltInCommand::Yolo,
-        ACTIVITY_COMMAND => BuiltInCommand::Activity,
-        COMPACT_COMMAND => BuiltInCommand::Compact,
-        _ => return Err(DispatchError::UnknownCommand(invocation.command().clone())),
-    };
-    let plan = match kind {
-        BuiltInCommand::Layout => {
-            let [ParsedArgument::Enum(value)] = invocation.arguments() else {
-                return Err(DispatchError::InvalidInvocation(
-                    "layout requires one value".into(),
-                ));
-            };
+    // Classified once. This used to route `&str` into a `BuiltInCommand` whose
+    // thirteen variants mirrored `DispatchPlan`'s name for name and order,
+    // carrying nothing the string did not, purely to reach the arm below.
+    let plan = match invocation.command().as_str() {
+        LAYOUT_COMMAND => {
+            let value = one_value(&invocation, "layout requires one value")?;
             let Some(layout) = UiLayout::from_label(value) else {
                 return Err(DispatchError::InvalidInvocation(value.to_string()));
             };
             DispatchPlan::Layout(layout)
         }
-        BuiltInCommand::Theme => {
-            let [ParsedArgument::Enum(value)] = invocation.arguments() else {
-                return Err(DispatchError::InvalidInvocation(
-                    "theme requires one value".into(),
-                ));
-            };
-            DispatchPlan::Theme(value.to_string())
+        THEME_SELECT_COMMAND => {
+            DispatchPlan::Theme(one_value(&invocation, "theme requires one value")?.to_string())
         }
-        BuiltInCommand::Expand => match invocation.arguments() {
+        EXPAND_COMMAND => match invocation.arguments() {
             [] => DispatchPlan::Expand(None),
             [ParsedArgument::Unsigned(value)] => {
                 DispatchPlan::Expand(Some(usize::try_from(*value).map_err(|_| {
@@ -194,96 +178,55 @@ pub(crate) fn dispatch(
                 ));
             }
         },
-        BuiltInCommand::Quit => {
-            if !invocation.arguments().is_empty() {
-                return Err(DispatchError::InvalidInvocation(
-                    "quit accepts no arguments".into(),
-                ));
-            }
+        QUIT_COMMAND => {
+            no_arguments(&invocation, "quit accepts no arguments")?;
             DispatchPlan::Quit
         }
-        BuiltInCommand::Model { persist } => {
-            let [ParsedArgument::Enum(id)] = invocation.arguments() else {
-                return Err(DispatchError::InvalidInvocation(
-                    "model requires one value".into(),
-                ));
-            };
-            DispatchPlan::Model {
-                id: id.to_string(),
-                persist,
-            }
+        id @ (MODEL_SELECT_COMMAND | MODEL_SAVE_COMMAND) => DispatchPlan::Model {
+            id: one_value(&invocation, "model requires one value")?.to_string(),
+            // `/model save` is a second registered path rather than a flag, so
+            // persistence is settled by which one was invoked.
+            persist: id == MODEL_SAVE_COMMAND,
+        },
+        AGENT_SELECT_COMMAND => {
+            DispatchPlan::Agent(one_value(&invocation, "agent requires one value")?.to_string())
         }
-        BuiltInCommand::Agent => {
-            let [ParsedArgument::Enum(name)] = invocation.arguments() else {
-                return Err(DispatchError::InvalidInvocation(
-                    "agent requires one value".into(),
-                ));
-            };
-            DispatchPlan::Agent(name.to_string())
-        }
-        BuiltInCommand::ProviderAdd => {
-            if !invocation.arguments().is_empty() {
-                return Err(DispatchError::InvalidInvocation(
-                    "provider add accepts no arguments".into(),
-                ));
-            }
+        PROVIDER_ADD_COMMAND => {
+            no_arguments(&invocation, "provider add accepts no arguments")?;
             DispatchPlan::ProviderAdd
         }
-        BuiltInCommand::Resume => {
-            if !invocation.arguments().is_empty() {
-                return Err(DispatchError::InvalidInvocation(
-                    "resume accepts no arguments".into(),
-                ));
-            }
+        RESUME_COMMAND => {
+            no_arguments(&invocation, "resume accepts no arguments")?;
             DispatchPlan::Resume
         }
-        BuiltInCommand::Permissions => {
-            if !invocation.arguments().is_empty() {
-                return Err(DispatchError::InvalidInvocation(
-                    "permissions accepts no arguments".into(),
-                ));
-            }
+        PERMISSIONS_COMMAND => {
+            no_arguments(&invocation, "permissions accepts no arguments")?;
             DispatchPlan::Permissions
         }
-        BuiltInCommand::Clear => {
-            if !invocation.arguments().is_empty() {
-                return Err(DispatchError::InvalidInvocation(
-                    "clear accepts no arguments".into(),
-                ));
-            }
+        CLEAR_COMMAND => {
+            no_arguments(&invocation, "clear accepts no arguments")?;
             DispatchPlan::Clear
         }
-        BuiltInCommand::Yolo => {
-            if !invocation.arguments().is_empty() {
-                return Err(DispatchError::InvalidInvocation(
-                    "yolo accepts no arguments".into(),
-                ));
-            }
+        YOLO_COMMAND => {
+            no_arguments(&invocation, "yolo accepts no arguments")?;
             DispatchPlan::Yolo
         }
-        BuiltInCommand::Activity => {
-            let [ParsedArgument::Enum(value)] = invocation.arguments() else {
-                return Err(DispatchError::InvalidInvocation(
-                    "activity requires one value".into(),
-                ));
-            };
+        ACTIVITY_COMMAND => {
+            let value = one_value(&invocation, "activity requires one value")?;
             let Some(detail) = ActivityDetail::from_label(value) else {
                 return Err(DispatchError::InvalidInvocation(value.to_string()));
             };
             DispatchPlan::Activity(detail)
         }
-        BuiltInCommand::Compact => {
-            let [ParsedArgument::Enum(value)] = invocation.arguments() else {
-                return Err(DispatchError::InvalidInvocation(
-                    "compact requires auto or off".into(),
-                ));
-            };
-            DispatchPlan::Compact(match value.as_ref() {
+        COMPACT_COMMAND => {
+            let value = one_value(&invocation, "compact requires auto or off")?;
+            DispatchPlan::Compact(match value {
                 "auto" => CompactionMode::Auto,
                 "off" => CompactionMode::Off,
                 _ => return Err(DispatchError::InvalidInvocation(value.to_string())),
             })
         }
+        _ => return Err(DispatchError::UnknownCommand(invocation.command().clone())),
     };
 
     let effects = match plan {
