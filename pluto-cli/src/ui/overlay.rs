@@ -43,6 +43,52 @@ pub enum OverlayAction {
     CloseAndEmit(UiEffect),
 }
 
+/// Generate the per-variant downcast accessors.
+///
+/// These were written out by hand, and because a `_` arm is banned each one
+/// enumerated all five sibling variants in a negative arm returning `None`.
+/// That cost nine boilerplate edits per new overlay and grew with the square of
+/// the variant count, while catching nothing: for a downcast, a new variant
+/// returning `None` is unconditionally correct, so the exhaustive arm can never
+/// surface a decision the author needed to make.
+///
+/// The `_` arm below is therefore confined to exactly the place it is safe —
+/// generated downcasts. The matches that *do* encode decisions,
+/// `OverlayState::handle_key` and the render dispatch in `view::layout`, stay
+/// hand-written and exhaustive, so adding a variant still fails to compile
+/// until its keys and its view are chosen.
+macro_rules! overlay_accessors {
+    ($( $variant:ident => $state:ty { $ref_name:ident $(, mut $mut_name:ident)? } ),+ $(,)?) => {
+        impl OverlayState {
+            $(
+                pub fn $ref_name(&self) -> Option<&$state> {
+                    match self {
+                        Self::$variant(inner) => Some(inner),
+                        _ => None,
+                    }
+                }
+                $(
+                    pub fn $mut_name(&mut self) -> Option<&mut $state> {
+                        match self {
+                            Self::$variant(inner) => Some(inner),
+                            _ => None,
+                        }
+                    }
+                )?
+            )+
+        }
+    };
+}
+
+overlay_accessors! {
+    ModelPicker       => ModelPickerState       { model_picker_ref },
+    AgentPicker       => AgentPickerState       { agent_picker_ref },
+    ProviderSetup     => ProviderSetupState     { provider_setup_ref, mut provider_setup_mut },
+    SessionPicker     => SessionPickerState     { session_picker_ref },
+    PermissionsPicker => PermissionsPickerState { permissions_picker_ref, mut permissions_picker_mut },
+    PlanHandoff       => PlanHandoffState       { plan_handoff_ref },
+}
+
 impl OverlayState {
     pub fn model_picker(picker: ModelPickerState) -> Self {
         Self::ModelPicker(picker)
@@ -66,83 +112,6 @@ impl OverlayState {
 
     pub fn plan_handoff(state: PlanHandoffState) -> Self {
         Self::PlanHandoff(state)
-    }
-
-    pub fn model_picker_ref(&self) -> Option<&ModelPickerState> {
-        match self {
-            Self::ModelPicker(picker) => Some(picker),
-            Self::AgentPicker(_)
-            | Self::ProviderSetup(_)
-            | Self::SessionPicker(_)
-            | Self::PermissionsPicker(_)
-            | Self::PlanHandoff(_) => None,
-        }
-    }
-
-    pub fn agent_picker_ref(&self) -> Option<&AgentPickerState> {
-        match self {
-            Self::AgentPicker(picker) => Some(picker),
-            Self::ModelPicker(_)
-            | Self::ProviderSetup(_)
-            | Self::SessionPicker(_)
-            | Self::PermissionsPicker(_)
-            | Self::PlanHandoff(_) => None,
-        }
-    }
-
-    pub fn provider_setup_ref(&self) -> Option<&ProviderSetupState> {
-        match self {
-            Self::ProviderSetup(state) => Some(state),
-            Self::ModelPicker(_)
-            | Self::AgentPicker(_)
-            | Self::SessionPicker(_)
-            | Self::PermissionsPicker(_)
-            | Self::PlanHandoff(_) => None,
-        }
-    }
-
-    pub fn provider_setup_mut(&mut self) -> Option<&mut ProviderSetupState> {
-        match self {
-            Self::ProviderSetup(state) => Some(state),
-            Self::ModelPicker(_)
-            | Self::AgentPicker(_)
-            | Self::SessionPicker(_)
-            | Self::PermissionsPicker(_)
-            | Self::PlanHandoff(_) => None,
-        }
-    }
-
-    pub fn session_picker_ref(&self) -> Option<&SessionPickerState> {
-        match self {
-            Self::SessionPicker(picker) => Some(picker),
-            Self::ModelPicker(_)
-            | Self::AgentPicker(_)
-            | Self::ProviderSetup(_)
-            | Self::PermissionsPicker(_)
-            | Self::PlanHandoff(_) => None,
-        }
-    }
-
-    pub fn permissions_picker_ref(&self) -> Option<&PermissionsPickerState> {
-        match self {
-            Self::PermissionsPicker(picker) => Some(picker),
-            Self::ModelPicker(_)
-            | Self::AgentPicker(_)
-            | Self::ProviderSetup(_)
-            | Self::SessionPicker(_)
-            | Self::PlanHandoff(_) => None,
-        }
-    }
-
-    pub fn permissions_picker_mut(&mut self) -> Option<&mut PermissionsPickerState> {
-        match self {
-            Self::PermissionsPicker(picker) => Some(picker),
-            Self::ModelPicker(_)
-            | Self::AgentPicker(_)
-            | Self::ProviderSetup(_)
-            | Self::SessionPicker(_)
-            | Self::PlanHandoff(_) => None,
-        }
     }
 
     /// Handle a key without knowing anything about the surrounding screen.

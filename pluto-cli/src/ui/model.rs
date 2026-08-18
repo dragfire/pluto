@@ -2370,14 +2370,7 @@ impl Screen {
     }
 
     pub fn plan_handoff(&self) -> Option<&PlanHandoffState> {
-        match self.modals.overlay()? {
-            OverlayState::PlanHandoff(plan) => Some(plan),
-            OverlayState::ModelPicker(_)
-            | OverlayState::AgentPicker(_)
-            | OverlayState::ProviderSetup(_)
-            | OverlayState::SessionPicker(_)
-            | OverlayState::PermissionsPicker(_) => None,
-        }
+        self.modals.overlay()?.plan_handoff_ref()
     }
 
     pub(crate) fn open_plan_handoff(&mut self, artifact: crate::ui::contract::PlanArtifact) {
