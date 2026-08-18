@@ -4,6 +4,8 @@
 //! `AgentDefinition`: `ui/` renders and reduces, and giving it a catalog type
 //! would put engine loading concerns behind every golden test.
 
+use crate::ui::filter_list::{FilterList, FilterRow};
+
 /// One selectable agent, flattened for display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentChoice {
@@ -29,10 +31,6 @@ impl AgentChoice {
     }
 }
 
-/// How many rows the picker shows before scrolling. Matches the model picker so
-/// the two overlays occupy the same amount of the live region.
-const PAGE: usize = 8;
-
 /// Search-and-select over the agent catalog.
 ///
 /// Simpler than `ModelPickerState` on purpose: agents have no provider tabs and
@@ -40,10 +38,17 @@ const PAGE: usize = 8;
 /// here rather than doing something invented to fill them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPickerState {
-    agents: Vec<AgentChoice>,
-    selected: usize,
-    scroll: usize,
-    search: String,
+    list: FilterList<AgentChoice>,
+}
+
+impl FilterRow for AgentChoice {
+    fn matches(&self, query: &str) -> bool {
+        self.name.to_ascii_lowercase().contains(query)
+            || self
+                .description
+                .as_deref()
+                .is_some_and(|text| text.to_ascii_lowercase().contains(query))
+    }
 }
 
 impl AgentPickerState {
@@ -53,104 +58,56 @@ impl AgentPickerState {
             .position(|agent| agent.name == current)
             .unwrap_or(0);
         Self {
-            agents,
-            selected,
-            // Open with the active agent on screen even when it sits below the
-            // first page; opening a picker that does not show the current
-            // selection reads as having lost it.
-            scroll: selected.saturating_sub(PAGE - 1),
-            search: String::new(),
+            list: FilterList::new(agents, selected),
         }
     }
 
     pub fn agents(&self) -> &[AgentChoice] {
-        &self.agents
+        self.list.items()
     }
 
     pub fn search(&self) -> &str {
-        &self.search
+        self.list.search()
     }
 
     pub fn selected_agent(&self) -> Option<&AgentChoice> {
-        self.filtered_indices()
-            .get(self.selected)
-            .and_then(|index| self.agents.get(*index))
+        self.list.selected_item()
     }
 
     pub fn is_selected_agent(&self, index: usize) -> bool {
-        self.filtered_indices().get(self.selected) == Some(&index)
+        self.list.is_selected(index)
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
-        let query = self.search.to_ascii_lowercase();
-        self.agents
-            .iter()
-            .enumerate()
-            .filter(|(_, agent)| {
-                query.is_empty()
-                    || agent.name.to_ascii_lowercase().contains(&query)
-                    || agent
-                        .description
-                        .as_deref()
-                        .is_some_and(|text| text.to_ascii_lowercase().contains(&query))
-            })
-            .map(|(index, _)| index)
-            .collect()
+        self.list.filtered_indices()
     }
 
     pub fn visible_indices(&self, limit: usize) -> (Vec<usize>, usize) {
-        let filtered = self.filtered_indices();
-        let start = self.scroll.min(filtered.len());
-        let end = (start + limit).min(filtered.len());
-        (
-            filtered[start..end].to_vec(),
-            filtered.len().saturating_sub(end),
-        )
+        self.list.visible_indices(limit)
     }
 
     pub fn search_push(&mut self, character: char) {
-        if !character.is_control() {
-            self.search.push(character);
-            self.reset_selection();
-        }
+        self.list.search_push(character);
     }
 
     pub fn search_pop(&mut self) {
-        self.search.pop();
-        self.reset_selection();
+        self.list.search_pop();
     }
 
     pub fn move_selection(&mut self, delta: isize) {
-        let count = self.filtered_indices().len();
-        if count == 0 {
-            return;
-        }
-        self.selected = if delta.is_negative() {
-            self.selected.saturating_sub(delta.unsigned_abs())
-        } else {
-            (self.selected + delta as usize).min(count - 1)
-        };
-        self.scroll = self.scroll.min(self.selected);
-        if self.selected >= self.scroll + PAGE {
-            self.scroll = self.selected - (PAGE - 1);
-        }
+        self.list.move_selection(delta);
     }
 
     /// The name to switch to, or `None` when the filter matched nothing.
     pub fn selection(&self) -> Option<String> {
         self.selected_agent().map(|agent| agent.name.clone())
     }
-
-    fn reset_selection(&mut self) {
-        let count = self.filtered_indices().len();
-        self.selected = self.selected.min(count.saturating_sub(1));
-        self.scroll = self.selected.saturating_sub(PAGE - 1);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::filter_list::PAGE;
 
     fn choices() -> Vec<AgentChoice> {
         vec![

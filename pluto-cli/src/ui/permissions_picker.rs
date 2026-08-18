@@ -11,6 +11,8 @@
 //! prompting every time.
 
 /// One live grant, flattened for display.
+use crate::ui::filter_list::{FilterList, FilterRow};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantChoice {
     /// The store's row id, rendered opaque and passed back untouched.
@@ -72,101 +74,64 @@ impl GrantChoice {
     }
 }
 
-/// Matches the other pickers so the overlay occupies the same amount of the
-/// live region as its siblings.
-const PAGE: usize = 8;
-
 /// Search-and-revoke over this workspace's persisted grants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionsPickerState {
-    grants: Vec<GrantChoice>,
-    selected: usize,
-    scroll: usize,
-    search: String,
+    list: FilterList<GrantChoice>,
+}
+
+impl FilterRow for GrantChoice {
+    fn matches(&self, query: &str) -> bool {
+        self.tool.to_ascii_lowercase().contains(query)
+            || self.covers.to_ascii_lowercase().contains(query)
+    }
 }
 
 impl PermissionsPickerState {
     pub fn new(grants: Vec<GrantChoice>) -> Self {
         Self {
-            grants,
-            selected: 0,
-            scroll: 0,
-            search: String::new(),
+            list: FilterList::new(grants, 0),
         }
     }
 
     pub fn grants(&self) -> &[GrantChoice] {
-        &self.grants
+        self.list.items()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.grants.is_empty()
+        self.list.is_empty()
     }
 
     pub fn search(&self) -> &str {
-        &self.search
+        self.list.search()
     }
 
     pub fn selected_grant(&self) -> Option<&GrantChoice> {
-        self.filtered_indices()
-            .get(self.selected)
-            .and_then(|index| self.grants.get(*index))
+        self.list.selected_item()
     }
 
     pub fn is_selected_grant(&self, index: usize) -> bool {
-        self.filtered_indices().get(self.selected) == Some(&index)
+        self.list.is_selected(index)
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
-        let query = self.search.to_ascii_lowercase();
-        self.grants
-            .iter()
-            .enumerate()
-            .filter(|(_, grant)| {
-                query.is_empty()
-                    || grant.tool.to_ascii_lowercase().contains(&query)
-                    || grant.covers.to_ascii_lowercase().contains(&query)
-            })
-            .map(|(index, _)| index)
-            .collect()
+        self.list.filtered_indices()
     }
 
     pub fn visible_indices(&self, limit: usize) -> (Vec<usize>, usize) {
-        let filtered = self.filtered_indices();
-        let start = self.scroll.min(filtered.len());
-        let end = (start + limit).min(filtered.len());
-        (
-            filtered[start..end].to_vec(),
-            filtered.len().saturating_sub(end),
-        )
+        self.list.visible_indices(limit)
     }
 
     pub fn search_push(&mut self, character: char) {
-        if !character.is_control() {
-            self.search.push(character);
-            self.reset_selection();
-        }
+        self.list.search_push(character);
     }
 
     pub fn search_pop(&mut self) {
-        self.search.pop();
-        self.reset_selection();
+        self.list.search_pop();
     }
 
     pub fn move_selection(&mut self, delta: isize) {
-        let count = self.filtered_indices().len();
-        if count == 0 {
-            return;
-        }
-        self.selected = if delta.is_negative() {
-            self.selected.saturating_sub(delta.unsigned_abs())
-        } else {
-            (self.selected + delta as usize).min(count - 1)
-        };
-        self.scroll = self.scroll.min(self.selected);
-        if self.selected >= self.scroll + PAGE {
-            self.scroll = self.selected - (PAGE - 1);
-        }
+        self.list.move_selection(delta);
     }
 
     /// The grant id to revoke, or `None` when the filter matched nothing.
@@ -174,20 +139,9 @@ impl PermissionsPickerState {
         self.selected_grant().map(|grant| grant.id.clone())
     }
 
-    /// Drop a revoked grant from the list without reloading.
-    ///
-    /// Removes by id rather than by the selected position: the selection can
-    /// have moved between the keystroke and the store's answer, and revoking
-    /// row three must not delete whatever row three has since become.
+    /// Drop a revoked row once the store confirms it.
     pub fn remove(&mut self, id: &str) {
-        self.grants.retain(|grant| grant.id != id);
-        self.reset_selection();
-    }
-
-    fn reset_selection(&mut self) {
-        let count = self.filtered_indices().len();
-        self.selected = self.selected.min(count.saturating_sub(1));
-        self.scroll = self.selected.saturating_sub(PAGE - 1);
+        self.list.remove(|grant| grant.id == id);
     }
 }
 

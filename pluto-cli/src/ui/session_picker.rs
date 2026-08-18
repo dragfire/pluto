@@ -5,6 +5,8 @@
 //! a `SessionChoice` at the runtime boundary (in the effect executor), exactly
 //! as `AgentChoice` is flattened from the engine catalog elsewhere.
 
+use crate::ui::filter_list::{FilterList, FilterRow};
+
 /// One resumable past session, flattened for display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionChoice {
@@ -45,11 +47,6 @@ impl SessionChoice {
     }
 }
 
-/// How many rows the picker shows before scrolling. Matches the agent and
-/// model pickers so the resume overlay occupies the same amount of the live
-/// region as its siblings.
-const PAGE: usize = 8;
-
 /// Search-and-select over past sessions.
 ///
 /// Shaped like `AgentPickerState` — the same search-as-you-type and
@@ -59,39 +56,43 @@ const PAGE: usize = 8;
 /// user can tell a recollect from a restart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPickerState {
-    sessions: Vec<SessionChoice>,
-    /// The session this runtime is currently bound to, marked in the list and
-    /// reselected on open.
+    list: FilterList<SessionChoice>,
+    /// The session this runtime is already bound to, marked in the list. Picker
+    /// state rather than row state: the same row is "current" only relative to
+    /// the running session.
     current_id: Option<String>,
-    selected: usize,
-    scroll: usize,
-    search: String,
+}
+
+impl FilterRow for SessionChoice {
+    fn matches(&self, query: &str) -> bool {
+        self.id.to_ascii_lowercase().contains(query)
+            || self.opening_prompt.to_ascii_lowercase().contains(query)
+            // Searchable because the workspace is shown: with several checkouts
+            // of one project in the list, narrowing to one of them is the reason
+            // a person reads the column at all.
+            || self
+                .elsewhere
+                .as_ref()
+                .is_some_and(|workspace| workspace.to_ascii_lowercase().contains(query))
+    }
 }
 
 impl SessionPickerState {
     pub fn new(sessions: Vec<SessionChoice>, current_id: Option<String>) -> Self {
-        let (selected, scroll) = current_id
+        let selected = current_id
             .as_ref()
-            .and_then(|current| {
-                sessions
-                    .iter()
-                    .position(|session| session.id == *current)
-                    .map(|selected| (selected, selected.saturating_sub(PAGE - 1)))
-            })
-            // Nothing matches the current id — a list whose answered session
-            // is not reported as one of them, or an empty list.
-            .unwrap_or((0, 0));
+            .and_then(|current| sessions.iter().position(|session| session.id == *current))
+            // Nothing matches the current id — a list whose answered session is
+            // not reported as one of them, or an empty list.
+            .unwrap_or(0);
         Self {
-            sessions,
+            list: FilterList::new(sessions, selected),
             current_id,
-            selected,
-            scroll,
-            search: String::new(),
         }
     }
 
     pub fn sessions(&self) -> &[SessionChoice] {
-        &self.sessions
+        self.list.items()
     }
 
     pub fn current_id(&self) -> Option<&str> {
@@ -99,87 +100,40 @@ impl SessionPickerState {
     }
 
     pub fn search(&self) -> &str {
-        &self.search
+        self.list.search()
     }
 
     pub fn selected_session(&self) -> Option<&SessionChoice> {
-        self.filtered_indices()
-            .get(self.selected)
-            .and_then(|index| self.sessions.get(*index))
+        self.list.selected_item()
     }
 
     pub fn is_selected_session(&self, index: usize) -> bool {
-        self.filtered_indices().get(self.selected) == Some(&index)
+        self.list.is_selected(index)
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
-        let query = self.search.to_ascii_lowercase();
-        self.sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, session)| {
-                query.is_empty()
-                    || session.id.to_ascii_lowercase().contains(&query)
-                    || session.opening_prompt.to_ascii_lowercase().contains(&query)
-                    // Searchable because the workspace is shown: with several
-                    // checkouts of one project in the list, narrowing to one of
-                    // them is the reason a person reads the column at all.
-                    || session
-                        .elsewhere
-                        .as_ref()
-                        .is_some_and(|workspace| workspace.to_ascii_lowercase().contains(&query))
-            })
-            .map(|(index, _)| index)
-            .collect()
+        self.list.filtered_indices()
     }
 
     pub fn visible_indices(&self, limit: usize) -> (Vec<usize>, usize) {
-        let filtered = self.filtered_indices();
-        let start = self.scroll.min(filtered.len());
-        let end = (start + limit).min(filtered.len());
-        (
-            filtered[start..end].to_vec(),
-            filtered.len().saturating_sub(end),
-        )
+        self.list.visible_indices(limit)
     }
 
     pub fn search_push(&mut self, character: char) {
-        if !character.is_control() {
-            self.search.push(character);
-            self.reset_selection();
-        }
+        self.list.search_push(character);
     }
 
     pub fn search_pop(&mut self) {
-        self.search.pop();
-        self.reset_selection();
+        self.list.search_pop();
     }
 
     pub fn move_selection(&mut self, delta: isize) {
-        let count = self.filtered_indices().len();
-        if count == 0 {
-            return;
-        }
-        self.selected = if delta.is_negative() {
-            self.selected.saturating_sub(delta.unsigned_abs())
-        } else {
-            (self.selected + delta as usize).min(count - 1)
-        };
-        self.scroll = self.scroll.min(self.selected);
-        if self.selected >= self.scroll + PAGE {
-            self.scroll = self.selected - (PAGE - 1);
-        }
+        self.list.move_selection(delta);
     }
 
     /// The id to resume, or `None` when the filter matched nothing.
     pub fn selection(&self) -> Option<String> {
         self.selected_session().map(|session| session.id.clone())
-    }
-
-    fn reset_selection(&mut self) {
-        let count = self.filtered_indices().len();
-        self.selected = self.selected.min(count.saturating_sub(1));
-        self.scroll = self.selected.saturating_sub(PAGE - 1);
     }
 }
 
