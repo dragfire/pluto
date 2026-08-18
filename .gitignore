@@ -6,3 +6,12 @@
 
 # Agent worktrees created by Claude Code; never part of the tree.
 .claude/worktrees/
+
+# Session databases are never committed. A Pluto history holds verbatim file
+# contents read off the developer's machine plus absolute home paths, it is
+# opaque to review, and git keeps it forever. Replay fixtures under
+# pluto-cli/tests/fixtures/ are the reviewable, sanitized alternative — see
+# docs/TOOLS.md, "Testing without a provider".
+*.db
+*.db-wal
+*.db-shm

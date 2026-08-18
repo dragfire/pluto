@@ -2,6 +2,8 @@ pub mod bash;
 pub mod context;
 pub mod diff;
 pub mod fs;
+pub mod grants;
+pub mod sandbox;
 pub mod search;
 pub mod web_search;
 
@@ -22,7 +24,9 @@ pub enum ToolConfigError {
     WebSearch(#[from] web_search::WebSearchError),
 }
 
-pub use context::{ApprovalPolicy, ExecutionContext, ExecutionPolicy, ExternalRunnerConfig};
+pub use context::{ApprovalPolicy, ExecutionContext, ExecutionPolicy};
+pub use grants::{GrantKey, GrantScope, PermissionRule};
+pub use sandbox::{ExternalRunnerConfig, SandboxBackend};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,13 +95,27 @@ impl<'de> Deserialize<'de> for GrantResolution {
     }
 }
 
+/// What the reason means *for this call*, which is the only thing worth saying
+/// next to a command the user is deciding about.
+///
+/// Both strings named a configuration fact before: "no sandbox runner is
+/// configured" is identical on every prompt in the default setup, so it carried
+/// no per-call information and sat exactly where a warning goes. The remedy for
+/// that fact is a startup notice, not a line on every approval.
+///
+/// The two stay deliberately unalike in tone. `SandboxUnavailable` is the
+/// routine case and reads flatly; `ExplicitHostRequest` is the model asking to
+/// leave the sandbox, which is rarer and worth sounding different — levelling
+/// their wording would hide the one that matters inside the one that does not.
 impl fmt::Display for ApprovalReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ExplicitHostRequest => formatter.write_str("host execution explicitly requested"),
-            Self::SandboxUnavailable => formatter.write_str("no sandbox runner is configured"),
+            Self::ExplicitHostRequest => {
+                formatter.write_str("the model asked to bypass the sandbox")
+            }
+            Self::SandboxUnavailable => formatter.write_str("runs directly on your machine"),
             Self::ExternalNetworkRequest => {
-                formatter.write_str("external network access requested")
+                formatter.write_str("sends your query to an outside service")
             }
         }
     }
@@ -232,6 +250,19 @@ pub trait Tool: Named + Send + Sync + fmt::Debug {
     ) -> Result<ExecutionRequirement> {
         Ok(ExecutionRequirement::Sandboxed)
     }
+    /// How a host approval of this call may be reused for later calls.
+    ///
+    /// Only meaningful for a tool whose [`Tool::execution_requirement`] can
+    /// return [`ExecutionRequirement::HostApproval`]; nothing asks an
+    /// auto-sandboxed tool for a key.
+    ///
+    /// The tool answers rather than the runner because the argument schema is
+    /// the tool's own. A runner that matched on tool names would need a new arm
+    /// per approval-requiring tool, and the arm nobody remembered to add would
+    /// fail *open* — the default here fails closed instead.
+    fn grant_key(&self, _raw_args: &str) -> GrantKey {
+        GrantKey::Opaque
+    }
     async fn execute(
         &self,
         raw_args: &str,
@@ -321,6 +352,20 @@ impl ToolRegistry {
             None => Err(ToolError::UnknownTool(call.name.clone())),
         }
     }
+
+    /// The grant key for `call`, or [`GrantKey::Opaque`] for a tool this
+    /// registry does not hold.
+    ///
+    /// An unknown tool is `Opaque` rather than an error because this is only
+    /// ever consulted for a call whose requirement already resolved, and a key
+    /// that matches nothing is the same answer an error would have to be
+    /// turned into here.
+    pub fn grant_key(&self, call: &ToolCall) -> GrantKey {
+        match self.get(&call.name) {
+            Some(tool) => tool.grant_key(&call.args),
+            None => GrantKey::Opaque,
+        }
+    }
 }
 
 /// Build the complete registry of tools compiled into Pluto.
@@ -390,6 +435,89 @@ mod tests {
         // The tool the removed `list_dir` was replaced by is spelled in full;
         // the old name stays unknown rather than quietly aliasing to it.
         assert!(!names.iter().any(|name| name == "list_dir"));
+    }
+
+    /// Every tool that can demand host approval must describe its calls, or a
+    /// grant for it can never be reused and the approval prompt becomes noise
+    /// no "approve for this session" can quiet. `bash` is the only such tool
+    /// today; this fails when the next one arrives without a key.
+    #[test]
+    fn every_approval_requiring_tool_produces_a_grant_key() {
+        let registry = build_registry();
+        let workspace = tempfile::tempdir().unwrap();
+        let ctx = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
+
+        for (_, tool) in registry.items() {
+            let probe = match tool.name() {
+                "bash" => r#"{"command":"cargo test"}"#,
+                _ => continue,
+            };
+            assert!(
+                tool.execution_requirement(probe, &ctx)
+                    .unwrap()
+                    .approval_reason()
+                    .is_some(),
+                "{} was expected to require approval for {probe}",
+                tool.name()
+            );
+            assert_ne!(
+                tool.grant_key(probe),
+                GrantKey::Opaque,
+                "{} requires approval but cannot describe the call",
+                tool.name()
+            );
+        }
+    }
+
+    /// The trait default is deliberately unusable, so a tool author who adds
+    /// host approval and forgets the key gets repeated prompts rather than a
+    /// grant that silently covers more than they intended.
+    #[test]
+    fn a_tool_that_does_not_opt_in_has_an_unusable_key() {
+        let registry = build_registry();
+        let call = ToolCall {
+            id: "1".into(),
+            name: "read_file".to_string(),
+            args: r#"{"path":"a.txt"}"#.to_string(),
+        };
+        assert_eq!(registry.grant_key(&call), GrantKey::Opaque);
+    }
+
+    /// Drives the registry rather than the tool, so the lookup actually hands
+    /// the call's own arguments to the tool that answers. Asserting only the
+    /// `Opaque` cases above passes even when the registry forwards nothing.
+    #[test]
+    fn the_registry_keys_a_call_from_that_call_s_arguments() {
+        let registry = build_registry();
+        let call = |command: &str| ToolCall {
+            id: "1".into(),
+            name: "bash".to_string(),
+            args: format!(r#"{{"command":"{command}"}}"#),
+        };
+
+        assert_eq!(
+            registry.grant_key(&call("cargo test")),
+            GrantKey::Argv(vec!["cargo".to_string(), "test".to_string()])
+        );
+        assert_eq!(
+            registry.grant_key(&call("npm run build")),
+            GrantKey::Argv(vec![
+                "npm".to_string(),
+                "run".to_string(),
+                "build".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn an_unknown_tool_has_an_unusable_key() {
+        let registry = build_registry();
+        let call = ToolCall {
+            id: "1".into(),
+            name: "no_such_tool".to_string(),
+            args: "{}".to_string(),
+        };
+        assert_eq!(registry.grant_key(&call), GrantKey::Opaque);
     }
 
     #[test]

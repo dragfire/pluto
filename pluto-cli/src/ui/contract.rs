@@ -13,6 +13,7 @@ use pluto_engine::agent::AgentEvent;
 pub use pluto_tui::contract::{Key, Reducer};
 
 use crate::ui::model::UiLayout;
+use crate::ui::permissions_picker::GrantChoice;
 use crate::ui::session_picker::SessionChoice;
 
 /// The exact source slice of a finalized built-in plan response.
@@ -84,6 +85,13 @@ pub enum UiCommand {
     /// from the effect executor, for the same reason `ProviderSetupFinished`
     /// is: effects take `&Screen` and may not write to the model.
     ResumePicker(Vec<SessionChoice>),
+    /// The runtime reported this workspace's persisted grants, to populate the
+    /// `/permissions` picker. Same handoff as `ResumePicker`.
+    PermissionsPicker(Vec<GrantChoice>),
+    /// A grant was revoked in the store; the overlay may now drop its row.
+    /// Carries the id rather than "the selected row" so a selection that moved
+    /// while the delete was in flight cannot remove the wrong one.
+    GrantRevoked(String),
 }
 
 /// Whether the bridge already dispatched a `Prompt` to the agent runner and
@@ -165,6 +173,17 @@ pub enum UiEffect {
     /// application re-initialize on that session (the same path as
     /// `--resume <id>`); the current session is wound down first.
     ResumeSession {
+        id: String,
+    },
+    /// `/permissions` asked for this workspace's persisted grants. Answered
+    /// with a `UiCommand::PermissionsPicker`, split across the effect boundary
+    /// for the same reason `OpenResumePicker` is: the reducer cannot read the
+    /// store.
+    OpenPermissionsPicker,
+    /// Revoke one persisted grant. The overlay stays open and drops the row
+    /// only once the store confirms, so a failed revocation cannot be mistaken
+    /// for a successful one.
+    RevokeGrant {
         id: String,
     },
     /// Complete a built-in plan handoff. The screen consumes the choice and

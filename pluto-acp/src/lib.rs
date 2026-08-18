@@ -766,7 +766,17 @@ mod tests {
             .on_receive_request(
                 async |request: RequestPermissionRequest, responder, _connection| {
                     assert_eq!(request.tool_call.tool_call_id.to_string(), "call-1");
-                    assert_eq!(request.options.len(), 3);
+                    // The ids, not just the count: they are what the decision
+                    // is decoded from on the way back, so a rename here is a
+                    // client silently falling through to Deny.
+                    assert_eq!(
+                        request
+                            .options
+                            .iter()
+                            .map(|option| option.option_id.to_string())
+                            .collect::<Vec<_>>(),
+                        vec!["allow_once", "allow_session", "allow_workspace", "deny"]
+                    );
                     assert!(matches!(
                         request.options[0].kind,
                         PermissionOptionKind::AllowOnce
@@ -774,6 +784,22 @@ mod tests {
                     assert_eq!(
                         request.tool_call.fields.raw_input,
                         Some(serde_json::json!({"command": "printf acp-tool"}))
+                    );
+                    // The title is the only place an ACP client learns *why*
+                    // approval is needed, and it carries the same wording the
+                    // TUI shows. Asserted against the engine's `Display` rather
+                    // than a literal, so the two surfaces cannot drift into
+                    // describing the same decision differently.
+                    assert_eq!(
+                        request.tool_call.fields.title.as_deref(),
+                        Some(
+                            format!(
+                                "bash ({})",
+                                pluto_engine::tools::ApprovalReason::SandboxUnavailable
+                            )
+                            .as_str()
+                        ),
+                        "the ACP title must name the tool and why it needs approval"
                     );
                     responder.respond(RequestPermissionResponse::new(
                         RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(

@@ -99,6 +99,31 @@ until the user allows that exact tool-call batch once or denies it. There is no
 automatic sandbox-to-host fallback. Headless mode has no trusted approval
 channel and therefore denies every host request.
 
+Pluto confines sandboxed calls itself where it can. With no
+`[tools.sandbox_runner]` configured it probes a platform sandbox at startup —
+`sandbox-exec` on macOS, `bwrap` on Linux — by running a no-op through it, and
+uses it when that succeeds. A configured runner always wins; `sandbox = "off"`
+disables confinement entirely.
+
+The built-in policy is **filesystem confinement, not a jail**. Writes are
+limited to the workspace, `/tmp`, and package-manager caches; reads of
+credential paths (`~/.pluto`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`,
+`~/.docker`, `~/.kube`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`,
+`~/.git-credentials`, `~/.cargo/credentials*`) are denied even where the
+containing directory is writable. **Network is allowed**, so dependency fetches
+work and a command can still reach the internet with anything it can read.
+
+When no backend is available — an unsupported platform, a failed probe, or
+`sandbox = "off"` — `execution = "sandboxed"` asks the user to approve the
+command and then runs it on the host with their full privileges, exactly as
+`host` does. The two differ only in the reason shown on the prompt.
+
+```toml
+[tools]
+# "auto" (default) confines when it can; "off" restores ask-then-host.
+sandbox = "auto"
+```
+
 The runner is an argv-configured executable, not a shell template. Pluto starts
 it in the workspace, removes configured provider credentials from its process
 environment, and writes one JSON object to stdin:
@@ -114,8 +139,16 @@ runner remains responsible for terminating descendants inside its boundary. A
 runner may wrap Docker, Podman, a VM, or a platform-native sandbox;
 the protocol deliberately does not make the engine depend on one backend.
 
-Without `[tools.sandbox_runner]`, sandboxed bash calls fail closed and explain
-that no runner is configured.
+With no backend at all — no configured runner, no usable platform sandbox, or
+`sandbox = "off"` — a sandboxed call fails closed only in the sense that it will
+not run *unapproved*: the engine refuses it without a host grant, and headless
+mode has no approval channel and so rejects it outright (`--no-sandbox` forces
+this path). Interactively the user is prompted, and approving runs the command
+on the host. "Fails closed" describes the unapproved path, not the common one.
+
+A sandbox denial reaches the model as an ordinary tool failure carrying the
+operating system's message, which is what lets it retry with
+`execution = "host"` and have the user decide.
 
 ## `web_search`
 
@@ -287,3 +320,71 @@ args = ["--profile", "coding-agent"]
 [runtime]
 max_file_bytes = 16777216
 ```
+
+## Testing without a provider
+
+`mock-llm` is a local OpenAI-compatible server that replays recorded turns, so
+Pluto can be driven end to end without spending anything on a provider.
+
+```bash
+cargo run -p pluto-cli --bin mock-llm            # replays ~/.pluto/pluto.db
+cargo run -p pluto-cli --bin mock-llm -- --list  # show what it would replay
+```
+
+Then point a provider at it:
+
+```toml
+[providers.mock]
+base_url = "http://127.0.0.1:8080/v1"
+model = "mock/replay"
+```
+
+It is a real HTTP server rather than an in-process fake on purpose: requests go
+through the same client, SSE parser, and tool-call assembler production uses,
+which is where the interesting failures are. `pluto --mock` replaces the driver
+instead and exercises none of that.
+
+Responses come from real recorded sessions, so the tool calls and argument
+shapes are ones a model actually produced. Turn selection is stateless — an
+OpenAI request carries the whole conversation, so the number of assistant
+messages in it is the index of the reply being requested.
+
+### Regenerating a replay database
+
+A recorded session lives in `~/.pluto/pluto.db` and is **never committed** — it
+carries verbatim file contents and absolute home paths, and `.gitignore` refuses
+`*.db` for that reason. To replay an older session from a pre-SQLx backup, copy
+its rows into a database the current engine has migrated, rather than editing the
+migration ledger:
+
+```bash
+# 1. Let the engine create and migrate an empty database.
+mock-llm --db ~/.pluto/mock-replay.db --list      # exits: nothing to replay yet
+
+# 2. Copy one session's rows across. The legacy `messages` columns match v1.
+sqlite3 ~/.pluto/mock-replay.db "
+  ATTACH DATABASE '/path/to/old.db' AS legacy;
+  INSERT INTO messages SELECT * FROM legacy.messages WHERE session_id = '<id>';
+  INSERT OR IGNORE INTO sessions SELECT * FROM legacy.sessions WHERE session_id = '<id>';
+  DETACH DATABASE legacy;"
+
+mock-llm --db ~/.pluto/mock-replay.db --list
+```
+
+`pluto-cli/tests/fixtures/recorded_session.json` is a curated, sanitized slice of
+one such session — one turn per distinct call shape, covering every tool, with
+machine paths and long prose stripped. That is what belongs in the repository;
+the database is not.
+
+For writing tests rather than exploring, `pluto-cli/tests/support/mock_llm.rs`
+wraps this into a harness: script turns with `Turn::text(..).running(..)`, run
+real Pluto with `Headless::new(&mock).run("prompt")`, and assert on the recorded
+events. Each run is hermetic — its own workspace, state directory, and `HOME` —
+so nothing depends on the developer's configuration. See the "Cost-free
+end-to-end gate" section of `AGENTS.md`.
+
+Recorded `bash` commands are rewritten to a harmless `echo` unless `--untamed`
+is passed: replaying a session should not re-run its side effects against the
+current tree. The call still happens, so the approval prompt and the sandbox are
+still exercised. `--fixture <path>` reads turns from a JSON array instead of the
+database, which is how the tests drive it deterministically.

@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::ui::components::{RegionView, ViewContext};
 use crate::ui::model::{ApprovalAction, ApprovalState};
 use pluto_tui::render::{Attributes, Region, RenderLine, Span};
-use pluto_tui::text::{styled, wrap_styled};
+use pluto_tui::text::{styled, truncate_plain, wrap_styled};
 
 #[derive(Debug)]
 pub struct ApprovalView;
@@ -32,9 +32,16 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext) {
     } else {
         "Run these commands?"
     };
+    // Truncated like every other row here. An unbounded heading reached the
+    // terminal's final column on a narrow pane, which puts xterm-compatible
+    // terminals into wrap-pending state — the state a later resize turns into
+    // volatile rows reflowed down into native scrollback.
     ctx.push(
         Region::Palette,
-        vec![styled(&format!("▸ {heading}"), ctx.theme.tool_call)],
+        vec![styled(
+            &truncate_plain(&format!("▸ {heading}"), width as usize),
+            ctx.theme.tool_call,
+        )],
         None,
     );
     ctx.push_plain(Region::Palette, "", None);
@@ -70,18 +77,13 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext) {
     }
 
     ctx.push_plain(Region::Palette, "", None);
-    for (index, action) in [
-        ApprovalAction::AllowOnce,
-        ApprovalAction::AllowSession,
-        ApprovalAction::Reject,
-        ApprovalAction::RejectWithFeedback,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (index, action) in ApprovalAction::ALL.into_iter().enumerate() {
         let selected = index == approval.selected();
         let marker = if selected { "▸" } else { " " };
-        let row = format!("{marker} {}. {}", index + 1, action.label());
+        let row = truncate_plain(
+            &format!("{marker} {}. {}", index + 1, action.label()),
+            width as usize,
+        );
         ctx.push_line(RenderLine {
             region: Region::Palette,
             spans: vec![styled(
@@ -105,9 +107,21 @@ fn render_approval(approval: &ApprovalState, ctx: &mut ViewContext) {
     }
 
     ctx.push_plain(Region::Palette, "", None);
+    // Built from the action list rather than written out, so the digits the
+    // hint offers cannot come to disagree with the rows above it. It said
+    // "1/2/3/4" while five rows were on screen the moment a variant was added.
+    let digits = (1..=ApprovalAction::COUNT)
+        .map(|number| number.to_string())
+        .collect::<Vec<_>>()
+        .join("/");
     ctx.push_plain(
         Region::Palette,
-        "↑/↓ select · 1/2/3/4 choose · ↵ confirm",
+        // 41 columns at five actions, so every pane under 42 wide overflowed
+        // before this was bounded.
+        truncate_plain(
+            &format!("↑/↓ select · {digits} choose · ↵ confirm"),
+            width as usize,
+        ),
         None,
     );
     ctx.push_line(rule(width, ctx.theme.status));
@@ -171,5 +185,54 @@ mod tests {
         let details = command_details("bash", "cargo test");
         assert_eq!(details.command, "cargo test");
         assert_eq!(details.cwd, None);
+    }
+
+    /// Three keys are accepted, and only `cwd` was covered. A provider that
+    /// spells it either of the other two ways would have silently stopped
+    /// showing the directory a command is about to run in.
+    #[test]
+    fn command_details_accepts_every_working_directory_spelling() {
+        for key in ["cwd", "working_directory", "directory"] {
+            let args = format!(r#"{{"command":"ls","{key}":"/tmp/work"}}"#);
+            assert_eq!(
+                command_details("bash", &args).cwd.as_deref(),
+                Some("/tmp/work"),
+                "{key} was not recognised as a working directory"
+            );
+        }
+    }
+
+    /// The tool name is the last resort, not the first.
+    ///
+    /// JSON without a `command` key shows the raw payload: the user is being
+    /// asked to approve *something*, and what actually arrived is more use to
+    /// them than the word "bash". The name is substituted only when there is
+    /// nothing at all to show, so the prompt never renders a bare `$ ` and asks
+    /// for approval of a blank line.
+    #[test]
+    fn the_tool_name_stands_in_only_when_there_is_nothing_to_show() {
+        assert_eq!(
+            command_details("bash", r#"{"cwd":"/tmp"}"#).command,
+            r#"{"cwd":"/tmp"}"#,
+            "a payload with no command must still be shown, not replaced"
+        );
+        assert_eq!(command_details("bash", r#"{"command":""}"#).command, "bash");
+        assert_eq!(command_details("bash", "").command, "bash");
+    }
+
+    /// A non-string command is not a command. Left as the raw payload so the
+    /// user sees what actually arrived instead of a plausible-looking lie.
+    #[test]
+    fn command_details_does_not_invent_a_command_from_a_non_string() {
+        let details = command_details("bash", r#"{"command":["ls","-la"]}"#);
+        assert_eq!(details.command, r#"{"command":["ls","-la"]}"#);
+    }
+
+    #[test]
+    fn command_details_ignores_a_non_string_working_directory() {
+        assert_eq!(
+            command_details("bash", r#"{"command":"ls","cwd":7}"#).cwd,
+            None
+        );
     }
 }

@@ -4,27 +4,90 @@
 
 The architecture below is partly aspirational. The implemented permission
 boundary is the engine's `ExecutionRequirement` → `ExecutionGrant` flow:
-`ExecutionPolicy` defaults to `ask`, `[tools].approval = "auto_approve"` (or
-the explicit `--yolo` flag or interactive `/yolo` command) resolves host
-requirements automatically, and
-`AllowSession` stores a per-run `(tool, ApprovalReason)` grant in
-`AgentRunner`. The interactive UI shows an `approvals auto` status segment
-while automatic approval is active. Interactive `/yolo` toggles that policy
-for the current run and records an `Automatic approvals enabled/disabled`
-session update for each transition. The session grant is intentionally not
-persistent across restarts.
+`ExecutionPolicy` defaults to `ask`, and `[tools].approval = "auto_approve"`
+(or the explicit `--yolo` flag or interactive `/yolo` command) resolves host
+requirements automatically. The interactive UI shows an `approvals auto` status
+segment while automatic approval is active, and `/yolo` records an
+`Automatic approvals enabled/disabled` session update for each transition.
+
+### Rule-based grants (implemented)
+
+Approving a call for longer than one call records a `PermissionRule`
+(`pluto-engine/src/tools/grants.rs`) rather than a tool name. A rule is
+`(tool, ApprovalReason, GrantKey)`, and all three are compared:
+
+- `ApprovalReason` is part of the identity because `SandboxUnavailable` and
+  `ExplicitHostRequest` are different privilege levels. Approving a command
+  because no sandbox was available never authorizes the model deliberately
+  asking to skip the sandbox for that same command.
+- `GrantKey` comes from the tool, via `Tool::grant_key`, never from the runner
+  parsing arguments. `GrantKey::Argv` is compared by prefix and is only ever
+  built from a command containing no shell metacharacter; anything a shell
+  could re-target becomes `GrantKey::Exact`, compared by equality with no code
+  path that reads it as a token list. The trait default is `GrantKey::Opaque`,
+  which matches nothing, so a tool that gains host approval and forgets to opt
+  in degrades to per-call approval.
+
+Two durable scopes exist, and they are separate decisions in the approval
+prompt rather than one "remember this" flag:
+
+| Decision | Lifetime | Storage |
+|---|---|---|
+| `AllowOnce` | this call | none |
+| `AllowSession` | this process | in-memory on `AgentRunner` |
+| `AllowWorkspace` | `WORKSPACE_GRANT_TTL` (8h), this workspace | `permission_grants` table |
+
+Workspace grants are keyed on `WorkspaceKey`, never global, and `expires_at` is
+`NOT NULL` — a nullable column would make "until revoked" the easy default.
+`/permissions` lists a workspace's live grants and revokes by row id. Expired
+rows are pruned on load.
+
+The TTL is fixed rather than configurable: a configurable TTL's most-used value
+would be "never expire", which is the state the scope exists to avoid.
+
+### Still aspirational
 
 The capability profiles, tool overrides, workspace trust database, config
-hashing, TTL grants, shell-less argv matching, and `SecurityManager` described
-in sections 2 Phase 2 onward and 3 are not implemented. Their examples are
-design sketches for a future permission system, not available configuration
-or APIs. The current engine does not load repository-level `pluto.toml`
-permission settings.
+hashing, direct shell-less execution of matched argv, and `SecurityManager`
+described in sections 2 Phase 2 onward and 3 are not implemented. Their
+examples are design sketches, not available configuration or APIs — in
+particular, `safe_argv_patterns` is not read from any config file, and grants
+today are always user-approved rather than pre-declared. The current engine
+does not load repository-level `pluto.toml` permission settings.
+
+Note that matched argv is *not* executed directly through
+`Command::new(&argv[0])` as section 3 sketches: a grant only decides whether to
+prompt, and the approved call then runs by its ordinary path. Tokenization here
+gates reuse of an approval, and is not a claim about how the command executes.
 
 ## 1. The Origin Problem: The Bash Sandbox Illusion
 The permission architecture was born out of a critical security flaw in the initial `bash` tool implementation. The tool attempted to sandbox execution using a string blacklist (e.g., blocking `rm -rf /` and `sudo`), which was trivially bypassed by LLMs wrapping commands in `python -c` or downloading remote scripts. 
 
 Because Pluto is a local coding assistant, strictly containerizing the execution (e.g., in Docker) would sever the agent's access to the user's local compilers, SDKs, and Git state. The industry standard solution for local agents is not a stronger sandbox, but **Honesty and Explicit User Confirmation**.
+
+> **Correction.** The argument above is sound about *containers* and then
+> generalizes to all sandboxing, which does not follow. Process-level sandboxes
+> — `sandbox-exec`/Seatbelt on macOS, Landlock/seccomp/bubblewrap on Linux —
+> confine a process without replacing its environment, so the local toolchain,
+> SDKs, and git state stay exactly where they are. They were never considered
+> here, and the leap from "Docker is too heavy" to "therefore prompts" skipped
+> the option in between.
+>
+> This matters because the conclusion shipped: `[tools.sandbox_runner]` is unset
+> by default and Pluto ships no runner, so `execution = "sandboxed"` is host
+> execution behind a prompt. `excluded_environment` strips credential variables
+> from the child, but nothing stops an approved command reading
+> `~/.pluto/credentials.toml` off disk — a gap a filesystem policy closes and a
+> confirmation dialog does not, because the person approving `cargo test` is not
+> thinking about their API keys.
+>
+> A measured `sandbox-exec` profile confining writes to the workspace, denying
+> network, and denying the credential paths runs `cargo check` unchanged. Its
+> real limit is that dependency *fetches* cannot work under a network denial, so
+> one profile cannot serve every command — which is why agents that do sandbox
+> ship tiers (read-only / workspace-write / full access) rather than one mode.
+> None of that is built. It is recorded here so the next reader knows the
+> option was evaluated rather than dismissed.
 
 ---
 

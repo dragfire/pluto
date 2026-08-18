@@ -437,6 +437,17 @@ impl UiState {
                 self.model.open_resume_picker(sessions);
                 Vec::new()
             }
+            UiCommand::PermissionsPicker(grants) => {
+                self.model.open_permissions_picker(grants);
+                Vec::new()
+            }
+            UiCommand::GrantRevoked(id) => {
+                // Only now does the row go. Dropping it optimistically on the
+                // keystroke would show a grant as revoked that the store still
+                // holds, and the next session would honor it.
+                self.model.on_grant_revoked(&id);
+                Vec::new()
+            }
             UiCommand::Quit => vec![UiEffect::Quit],
         }
     }
@@ -691,6 +702,15 @@ mod tests {
         )));
     }
 
+    /// The name claims the prompt *explains*, so the body has to read the
+    /// prompt.
+    ///
+    /// It previously asserted only that the `ApprovalReason` round-tripped onto
+    /// the reducer, which is true of any wording at all — including the
+    /// "no sandbox runner is configured" line that said nothing about the
+    /// command and appeared identically on every prompt in the default setup.
+    /// A test named for a rendered explanation must fail when the explanation
+    /// is useless, and this one could not.
     #[test]
     fn approval_prompt_explains_when_the_sandbox_backend_is_missing() {
         let mut state = UiState::new(test_registry());
@@ -713,6 +733,29 @@ mod tests {
             ApprovalReason::SandboxUnavailable
         );
         assert!(approval.calls()[0].args.contains("printf retained"));
+
+        let rendered =
+            crate::ui::view::layout(state.screen(), 80, 24, &pluto_tui::theme::Theme::dark())
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+                .join("\n");
+
+        assert!(
+            rendered.contains("printf retained"),
+            "the prompt must show the command being decided on: {rendered}"
+        );
+        assert!(
+            rendered.contains("runs directly on your machine"),
+            "the prompt must say what approving does: {rendered}"
+        );
+        // The old wording named a configuration key instead of a consequence.
+        // Pinned by absence so it cannot drift back in unnoticed.
+        assert!(
+            !rendered.contains("configured"),
+            "the prompt explains a consequence, not a configuration fact: {rendered}"
+        );
     }
 
     /// The `/resume` list arrives as a bridge command, and the reducer must
@@ -771,6 +814,156 @@ mod tests {
             }]
         );
         assert_eq!(state.screen().pending_approval(), None);
+    }
+
+    /// Driven through the real key handler rather than by calling
+    /// `confirm_approval` with the action supplied: the question is whether
+    /// arrowing to the third row and pressing Enter emits the *durable*
+    /// decision, and a test that handed the action over would answer a
+    /// different question.
+    #[test]
+    fn approval_navigation_emits_a_workspace_grant_decision() {
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ApprovalRequested {
+                request_id: "approval-workspace".to_string(),
+                calls: vec![ApprovalCall {
+                    id: "call-workspace".to_string(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"printf durable"}"#.to_string(),
+                    reason: ApprovalReason::ExplicitHostRequest,
+                }],
+            },
+        )));
+
+        state.reduce(UiEvent::Key(Key::Down));
+        state.reduce(UiEvent::Key(Key::Down));
+        assert_eq!(
+            state
+                .screen()
+                .approval()
+                .map(|approval| approval.selected_action()),
+            Some(ApprovalAction::AllowWorkspace)
+        );
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::ResolveApproval {
+                request_id: "approval-workspace".to_string(),
+                decision: ApprovalDecision::AllowWorkspace,
+            }]
+        );
+        assert_eq!(state.screen().pending_approval(), None);
+    }
+
+    /// The durable option must not have displaced Reject: the two rows that
+    /// were at indices 2 and 3 both moved, and a stale index would turn a
+    /// rejection into an approval.
+    #[test]
+    fn the_new_action_did_not_shift_reject_onto_an_approving_decision() {
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ApprovalRequested {
+                request_id: "approval-reject".to_string(),
+                calls: vec![ApprovalCall {
+                    id: "call-reject".to_string(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"printf nope"}"#.to_string(),
+                    reason: ApprovalReason::ExplicitHostRequest,
+                }],
+            },
+        )));
+
+        for _ in 0..3 {
+            state.reduce(UiEvent::Key(Key::Down));
+        }
+        assert_eq!(
+            state
+                .screen()
+                .approval()
+                .map(|approval| approval.selected_action()),
+            Some(ApprovalAction::Reject)
+        );
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::ResolveApproval {
+                request_id: "approval-reject".to_string(),
+                decision: ApprovalDecision::Deny,
+            }]
+        );
+    }
+
+    /// The full `/permissions` round trip through the reducer: the runtime's
+    /// listing opens the overlay, Enter emits a revocation, the row survives
+    /// until the store confirms, and only then does it go.
+    ///
+    /// The middle assertion is the point. Dropping the row on the keystroke
+    /// would show a grant as revoked while the store still held it, and the
+    /// next session would honor a permission the user believes they withdrew.
+    #[test]
+    fn a_grant_row_survives_until_the_store_confirms_the_revocation() {
+        use crate::ui::permissions_picker::GrantChoice;
+
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::App(PlutoEvent::Command(
+            UiCommand::PermissionsPicker(vec![
+                GrantChoice::new("7", "bash", "cargo test", true, None, "7h 58m"),
+                GrantChoice::new("9", "bash", "npm run build", true, None, "2h 10m"),
+            ]),
+        )));
+        assert_eq!(
+            state
+                .screen()
+                .permissions_picker()
+                .map(|picker| picker.grants().len()),
+            Some(2)
+        );
+
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::RevokeGrant {
+                id: "7".to_string()
+            }]
+        );
+        assert_eq!(
+            state
+                .screen()
+                .permissions_picker()
+                .map(|picker| picker.grants().len()),
+            Some(2),
+            "the row must not disappear before the store confirms"
+        );
+
+        state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::GrantRevoked(
+            "7".to_string(),
+        ))));
+        let picker = state.screen().permissions_picker().expect("still open");
+        assert_eq!(picker.grants().len(), 1);
+        assert_eq!(picker.grants()[0].id, "9");
+    }
+
+    /// Revoking the last grant closes the overlay, rather than leaving an
+    /// empty list implying there is still something to revoke.
+    #[test]
+    fn revoking_the_last_grant_closes_the_permissions_overlay() {
+        use crate::ui::permissions_picker::GrantChoice;
+
+        let mut state = UiState::new(test_registry());
+        state.reduce(UiEvent::App(PlutoEvent::Command(
+            UiCommand::PermissionsPicker(vec![GrantChoice::new(
+                "7",
+                "bash",
+                "cargo test",
+                true,
+                None,
+                "7h 58m",
+            )]),
+        )));
+        state.reduce(UiEvent::Key(Key::Enter));
+        state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::GrantRevoked(
+            "7".to_string(),
+        ))));
+
+        assert!(state.screen().permissions_picker().is_none());
     }
 
     #[test]

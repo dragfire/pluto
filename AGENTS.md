@@ -172,6 +172,39 @@ Applies everywhere, not only to the proptest sweep below.
   test in `ui::regression_seeds` documenting it, not just a fixed snapshot. The
   seed records *what* is guarded; the sweep is *how* it was found. Keep both.
 
+## Cost-free end-to-end gate (mock model)
+
+- The harness is `pluto-cli/tests/support/mock_llm.rs`; scenarios live in
+  `pluto-cli/tests/mock_headless.rs`. Run with:
+  `cargo test -p pluto-cli --test mock_headless`
+- It scripts the *model* and keeps everything else production: real HTTP, real
+  SSE parsing, real tool-call assembly, real agent loop, real tool registry,
+  real sandbox. `crate::mock` replaces the driver instead and proves none of
+  that, so the two are not substitutes.
+- Prefer this over paying a provider for any behavior that is observable in the
+  headless event log: tool dispatch, batched calls, tool failure and recovery,
+  budget termination, approval denial, sandbox confinement. A property that can
+  be asserted here should not be left to manual checking.
+- Runs must stay hermetic. Every run gets its own workspace, state directory,
+  **and `HOME`** — headless Pluto reads `$HOME/.pluto/config.toml`, and a test
+  that inherits the developer's config passes or fails on what they did
+  yesterday. `headless_denies_missing_sandbox_and_records_the_reason` was
+  written that way and broke the day a sandbox backend was added.
+- Never choose a port in the test and pass it to a spawned server. `--port 0`
+  and read the announced port back: picking one first races with every other
+  process, and under parallel load the probe connects to a squatter while the
+  real request fails as a transport error. That flake cost a debugging cycle
+  here; do not reintroduce it.
+- A sandbox assertion needs a *control* in the same run. "The credential read
+  failed" is satisfied by a command that never executed, by a profile that would
+  not compile, and by a file that was not there. Assert alongside it that a
+  workspace read succeeded and that the sentinel value is absent — and keep the
+  sentinel a real file, readable from outside the sandbox.
+- Platform-gate what is verified rather than adapting the expectation. The
+  Seatbelt tests are `#[cfg(target_os = "macos")]` because bubblewrap has never
+  been executed; a per-platform expectation would let the Linux path claim
+  coverage it does not have.
+
 ## Real-terminal integration gate
 - Real terminal tests live in `pluto-cli/tests/tmux_interrupts.rs` and
   `pluto-cli/tests/tmux_resize_reflow.rs`; reusable process and terminal setup

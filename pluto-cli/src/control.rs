@@ -7,6 +7,7 @@
 
 use crate::ui::contract;
 use crate::ui::contract::PromptDispatch;
+use crate::ui::permissions_picker::GrantChoice;
 use crate::ui::session_picker::SessionChoice;
 
 /// An intent a driver sends into the UI loop.
@@ -32,6 +33,11 @@ pub enum UiCommand {
     /// The `/resume` flow: the runner's history listing, flattened to
     /// UI-facing session rows. See `contract::UiCommand::ResumePicker`.
     ResumePicker(Vec<SessionChoice>),
+    /// The `/permissions` flow: this workspace's persisted grants, flattened to
+    /// UI-facing rows. See `contract::UiCommand::PermissionsPicker`.
+    PermissionsPicker(Vec<GrantChoice>),
+    /// One grant was revoked in the store. See `contract::UiCommand::GrantRevoked`.
+    GrantRevoked(String),
 }
 
 impl From<UiCommand> for contract::UiCommand {
@@ -42,6 +48,8 @@ impl From<UiCommand> for contract::UiCommand {
             UiCommand::Quit => Self::Quit,
             UiCommand::ProviderSetupFinished(outcome) => Self::ProviderSetupFinished(outcome),
             UiCommand::ResumePicker(sessions) => Self::ResumePicker(sessions),
+            UiCommand::PermissionsPicker(grants) => Self::PermissionsPicker(grants),
+            UiCommand::GrantRevoked(id) => Self::GrantRevoked(id),
         }
     }
 }

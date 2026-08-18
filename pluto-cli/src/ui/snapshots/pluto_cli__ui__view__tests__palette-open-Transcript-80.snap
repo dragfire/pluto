@@ -3,18 +3,19 @@ source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
 ────────────────────────────────────────────────────────────────────────────────
-▸ provider    manage providers
-  theme       choose a theme
-  agent       choose an agent
-  layout      choose a layout
-  statusline  show or hide status-line segments
-  yolo        auto-approve host tool execution
-  activity    choose activity detail
-  compact     choose conversation compaction
-  expand      expand tool output
-  resume      resume a past session
-  quit        exit pluto
-  clear       clear the transcript
+▸ provider     manage providers
+  theme        choose a theme
+  agent        choose an agent
+  layout       choose a layout
+  statusline   show or hide status-line segments
+  yolo         auto-approve host tool execution
+  activity     choose activity detail
+  compact      choose conversation compaction
+  expand       expand tool output
+  resume       resume a past session
+  permissions  review and revoke saved approvals
+  quit         exit pluto
+  clear        clear the transcript
 ↑↓ move  →/Enter open  ← back  Tab complete  Esc close
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯ /                                                                          │

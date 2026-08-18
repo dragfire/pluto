@@ -1,0 +1,141 @@
+[
+  {
+    "content": "I'll explore the workspace to understand the project structure before making changes.\n\n",
+    "reasoning": "Let me explore the workspace to understand the project structure.",
+    "tool_calls": [
+      {
+        "id": "call_9561479d41e84b569a9de0a6",
+        "name": "list_directory",
+        "args": "{\"absolute_path\":\".\"}"
+      }
+    ]
+  },
+  {
+    "content": "",
+    "reasoning": "This is a Rust TUI project (pluto). Let me check the AGENTS.md and README for context, and explore the tui structure.",
+    "tool_calls": [
+      {
+        "id": "call_a9687d0cba174a768e8643fd",
+        "name": "read_file",
+        "args": "{\"absolute_path\":\"AGENTS.md\"}"
+      },
+      {
+        "id": "call_f174c515b6dd4ae9b707f2d0",
+        "name": "read_file",
+        "args": "{\"absolute_path\":\"README.md\"}"
+      }
+    ]
+  },
+  {
+    "content": "Let me explore the TUI structure, focusing on command handling and session management.\n\n",
+    "reasoning": "Let me explore the pluto-cli TUI structure, particularly the command handling and slash commands.",
+    "tool_calls": [
+      {
+        "id": "call_095a9c9d6ac54059bc3f100c",
+        "name": "list_directory",
+        "args": "{\"absolute_path\":\"pluto-cli/src\",\"max_depth\":3}"
+      },
+      {
+        "id": "call_f4f9943fe734496591c584ba",
+        "name": "search_files",
+        "args": "{\"pattern\":\"CommandRegistry|/agent|/model|/theme\",\"path\":\"pluto-cli\",\"files_only\":true}"
+      }
+    ]
+  },
+  {
+    "content": "",
+    "reasoning": "Let me look at the command handling, the dispatch, and how slash commands are registered. Let me read the command.rs and dispatch.rs.",
+    "tool_calls": [
+      {
+        "id": "call_64e60a5626224afb9418865d",
+        "name": "read_file",
+        "args": "{\"absolute_path\":\"pluto-cli/src/ui/command.rs\"}"
+      }
+    ]
+  },
+  {
+    "content": "",
+    "reasoning": "This is a very large codebase. Let me understand the session handling and how sessions are stored. Let me look at the session storage in pluto-engine, and the palette component which is the closest to what I need (a filterable, navigable...",
+    "tool_calls": [
+      {
+        "id": "call_aa22209d88414377927219c9",
+        "name": "read_file",
+        "args": "{\"absolute_path\":\"pluto-cli/src/ui/components/palette.rs\"}"
+      },
+      {
+        "id": "call_7ddb4223db934a329f028aba",
+        "name": "search_files",
+        "args": "{\"pattern\":\"resume|past session|SessionSummary|list_sessions|session_history\",\"path\":\"pluto-engine\",\"case_insensitive\":true,\"files_only\":true}"
+      }
+    ]
+  },
+  {
+    "content": "",
+    "reasoning": "Now I need to understand how effects are executed in the runtime. Let me look at the runtime/event_loop.rs to understand how UiEffects are handled, and how the driver/session starts. Also how the Screen is populated with provider setup d...",
+    "tool_calls": [
+      {
+        "id": "call_1b53d663026149d9b98cbc2f",
+        "name": "search_files",
+        "args": "{\"path\":\"pluto-cli/src/runtime\",\"pattern\":\"UiEffect::\",\"files_only\":true}"
+      }
+    ]
+  },
+  {
+    "content": "Now I'll start implementing. First, the engine addition \u2014 expose session listing through the runner (which owns the history store, keeping the store behind the engine boundary).\n\n",
+    "reasoning": "The runner methods return `Result<...>` which is `crate::agent::Result` (anyhow alias). `state`/`history` map the store error via AgentError. For `list_sessions`, I'll return `crate::history::Result<Vec<SessionSummary>>` directly. Actual...",
+    "tool_calls": [
+      {
+        "id": "call_76e5ea248bd54d388873b6b5",
+        "name": "edit_file",
+        "args": "{\"absolute_path\":\"pluto-engine/src/agent/runner.rs\",\"old_text\":\"/// Returns the persisted conversation history for diagnostics and export.\\n    pub async fn history(&self, session_id: &str) -> Result<Vec<Message>> {\\n        self.history_store\\n            .load_history(session_id)\\n            .await\\n            .map_err(AgentError::from)\\n    }\",\"new_text\":\"/// Returns the persisted conversation history for diagnostics and export.\\n    pub async fn history(&self, session_id: &str) -> Result<Vec<Message>> {\\n        self.history_store\\n            .load_history(session_id)\\n            .await\\n            .map_err(AgentError::from)\\n    }\\n\\n    /// Stored sessions, most recently active first, for a frontend's resume\\n    /// picker.\\n    ///\\n    /// The runner owns the history store, so this is the one boundary a\\n    /// frontend can list sessions through \u2014 it keeps the effect executor (and\\n    /// hence the UI) from naming a store directly, exactly as prompt\\n    /// submission does. A `None`/empty result means there is nothing to\\n    /// resume, which is a legitimate state: the UI shows the picker with no\\n    /// rows rather than treating it as an error.\\n    pub async fn list_sessions(\\n        &self,\\n    ) -> crate::history::Result<Vec<crate::history::SessionSummary>> {\\n        self.history_store.list_sessions().await\\n    }\"}"
+      }
+    ]
+  },
+  {
+    "content": "Now the session picker state, mirroring the existing agent picker.\n\n",
+    "reasoning": "Now create the session picker state. Let me create `pluto-cli/src/ui/session_picker.rs`.\n\nThe SessionPickerState mirrors AgentPickerState: list of SessionChoice, selected, scroll, search. It filters by opening_prompt and id. It marks cur...",
+    "tool_calls": [
+      {
+        "id": "call_bd6e29b9571b4b23b1ba8469",
+        "name": "write_file",
+        "args": "{\"absolute_path\":\"pluto-cli/src/ui/session_picker.rs\",\"content\":\"//! Session selection state for the `/resume` overlay.\\n//!\\n//! Deliberately a UI-local type pair rather than a re-export of the engine's\\n//! `SessionSummary`: `ui/` renders and reduces, and the engine summary becomes\\n//! a `SessionChoice` at the runtime boundary (in the effect executor), exactly\\n//! as `AgentChoice` is flattened from the engine catalog elsewhere.\\n\\n/// One resumable past session, flattened for display.\\n#[derive(Debug, Clone, PartialEq, Eq)]\\npub struct SessionChoice {\\n    pub id: String,\\n    /// The session's opening request \u2014 what a person recognises the session by.\\n    pub opening_prompt: String,\\n    /// How many messages the session recorded, shown so an empty session reads\\n    /// as one row among many rather than a plausible-looking prompt.\\n    pub messages: usize,\\n}\\n\\nimpl SessionChoice {\\n    #[allow(clippy::new_without_default)]\\n    pub fn new(id: impl Into<String>, opening_prompt: impl Into<String>, messages: usize) -> Self {\\n        Self {\\n            id: id.into(),\\n            opening_prompt: opening_prompt.into(),\\n            messages,\\n        }\\n    }\\n}\\n\\n/// How many rows the picker shows before scrolling. Matches the agent and\\n/// model pickers so the resume overlay occupies the same amount of the live\\n/// region as its siblings.\\nconst PAGE: usize = 8;\\n\\n/// Search-and-select over past sessions.\\n///\\n/// Shaped like `AgentPickerState` \u2014 the same search-as-you-type and\\n/// Up/Down-over-a-filtered-list interaction, since that is the exact modal the\\n/// `/resume` command promises. Sessions are listed most-recently-active first\\n/// (the engine already orders them) and the currently open one is marked so a\\n/// user can tell a recollect from a restart.\\n#[derive(Debug, Clone, PartialEq, Eq)]\\npub struct SessionPickerState {\\n    sessions: Vec<SessionChoice>,\\n    /// The session this runtime is currently bound to, marked in the list and\\n    /// reselected on open.\\n    current_id: Option<String>,\\n    selected: usize,\\n    scroll: usize,\\n    search: String,\\n}\\n\\nimpl SessionPickerState {\\n    pub fn new(sessions: Vec<SessionChoice>, current_id: Option<String>) -> Self {\\n        let (selected, scroll) = current_id\\n            .as_ref()\\n            .and_then(|current| {\\n                sessions\\n                    .iter()\\n                    .position(|session| session.id == *current)\\n                    .map(|selected| (selected, selected.saturating_sub(PAGE - 1)))\\n            })\\n            // Nothing matches the current id \u2014 a list whose answered session\\n            // is not reported as one of them, or an empty list.\\n            .unwrap_or((0, 0));\\n        Self {\\n            sessions,\\n            current_id,\\n            selected,\\n            scroll,\\n            search: String::new(),\\n        }\\n    }\\n\\n    pub fn sessions(&self) -> &[SessionChoice] {\\n        &self.sessions\\n    }\\n\\n    pub fn current_id(&self) -> Option<&str> {\\n        self.current_id.as_deref()\\n    }\\n\\n    pub fn search(&self) -> &str {\\n        &self.search\\n    }\\n\\n    pub fn selected_session(&self) -> Option<&SessionChoice> {\\n        self.filtered_indices()\\n            .get(self.selected)\\n            .and_then(|index| self.sessions.get(*index))\\n    }\\n\\n    pub fn is_selected_session(&self, index: usize) -> bool {\\n        self.filtered_indices().get(self.selected) == Some(&index)\\n    }\\n\\n    pub fn filtered_indices(&self) -> Vec<usize> {\\n        let query = self.search.to_ascii_lowercase();\\n        self.sessions\\n            .iter()\\n            .enumerate()\\n            .filter(|(_, session)| {\\n                query.is_empty()\\n                    || session.id.to_ascii_lowercase().contains(&query)\\n                    || session.opening_prompt.to_ascii_lowercase().contains(&query)\\n            })\\n            .map(|(index, _)| index)\\n            .collect()\\n    }\\n\\n    pub fn visible_indices(&self, limit: usize) -> (Vec<usize>, usize) {\\n        let filtered = self.filtered_indices();\\n        let start = self.scroll.min(filtered.len());\\n        let end = (start + limit).min(filtered.len());\\n        (\\n            filtered[start..end].to_vec(),\\n            filtered.len().saturating_sub(end),\\n        )\\n    }\\n\\n    pub fn search_push(&mut self, character: char) {\\n        if !character.is_control() {\\n            self.search.push(character);\\n            self.reset_selection();\\n        }\\n    }\\n\\n    pub fn search_pop(&mut self) {\\n        self.search.pop();\\n        self.reset_selection();\\n    }\\n\\n    pub fn move_selection(&mut self, delta: isize) {\\n        let count = self.filtered_indices().len();\\n        if count == 0 {\\n            return;\\n        }\\n        self.selected = if delta.is_negative() {\\n            self.selected.saturating_sub(delta.unsigned_abs())\\n        } else {\\n            (self.selected + delta as usize).min(count - 1)\\n        };\\n        self.scroll = self.scroll.min(self.selected);\\n        if self.selected >= self.scroll + PAGE {\\n            self.scroll = self.selected - (PAGE - 1);\\n        }\\n    }\\n\\n    /// The id to resume, or `None` when the filter matched nothing.\\n    pub fn selection(&self) -> Option<String> {\\n        self.selected_session().map(|session| session.id.clone())\\n    }\\n\\n    fn reset_selection(&mut self) {\\n        let count = self.filtered_indices().len();\\n        self.selected = self.selected.min(count.saturating_sub(1));\\n        self.scroll = self.selected.saturating_sub(PAGE - 1);\\n    }\\n}\\n\\n#[cfg(test)]\\nmod tests {\\n    use super::*;\\n\\n    fn sessions() -> Vec<SessionChoice> {\\n        vec![\\n            SessionChoice::new(\\\"s-1\\\", \\\"fix the build\\\", 12),\\n            SessionChoice::new(\\\"s-2\\\", \\\"review the pluto diff\\\", 3),\\n            SessionChoice::new(\\\"s-3\\\", \\\"add a resume command\\\", 5),\\n        ]\\n    }\\n\\n    #[test]\\n    fn the_picker_opens_on_the_current_session_when_it_is_listed() {\\n        let picker = SessionPickerState::new(sessions(), Some(\\\"s-2\\\".to_string()));\\n        assert_eq!(picker.current_id(), Some(\\\"s-2\\\"));\\n        assert_eq!(picker.selection().as_deref(), Some(\\\"s-2\\\"));\\n    }\\n\\n    #[test]\\n    fn an_unlisted_current_id_falls_back_to_the_first_entry() {\\n        let picker = SessionPickerState::new(sessions(), Some(\\\"ghost\\\".to_string()));\\n        assert_eq!(picker.selection().as_deref(), Some(\\\"s-1\\\"));\\n    }\\n\\n    #[test]\\n    fn search_matches_the_id_and_the_opening_prompt() {\\n        let mut picker = SessionPickerState::new(sessions(), None);\\n        for character in \\\"resume\\\".chars() {\\n            picker.search_push(character);\\n        }\\n        assert_eq!(picker.filtered_indices(), vec![2]);\\n        assert_eq!(picker.selection().as_deref(), Some(\\\"s-3\\\"));\\n\\n        picker.search_pop();\\n        picker.search_pop();\\n        picker.search_pop();\\n        // \\\"build\\\" matches s-1's message (\\\"fix the build\\\") only; the reselect\\n        // reopens on the first filtered entry.\\n        for character in \\\"build\\\".chars() {\\n            picker.search_push(character);\\n        }\\n        assert_eq!(picker.selection().as_deref(), Some(\\\"s-1\\\"));\\n    }\\n\\n    #[test]\\n    fn a_filter_matching_nothing_selects_nothing_rather_than_a_wrong_session() {\\n        let mut picker = SessionPickerState::new(sessions(), None);\\n        for character in \\\"zzz\\\".chars() {\\n            picker.search_push(character);\\n        }\\n        assert!(picker.selection().is_none());\\n    }\\n\\n    #[test]\\n    fn navigation_is_clamped_to_the_filtered_list() {\\n        let mut picker = SessionPickerState::new(sessions(), None);\\n        picker.move_selection(50);\\n        assert_eq!(picker.selection().as_deref(), Some(\\\"s-3\\\"));\\n        picker.move_selection(-50);\\n        assert_eq!(picker.selection().as_deref(), Some(\\\"s-1\\\"));\\n    }\\n}\"}"
+      }
+    ]
+  },
+  {
+    "content": "This is a substantial refactor. Let me verify `Clone` on the types the loop will re-pass.\n\n",
+    "reasoning": "Now the bootstrap.rs `run()` loop-restart. Let me refactor. This is the big one. Let me re-read run() carefully (lines 91-230, already have). Let me now write the refactor.\n\nI'll hoist the once-computed values and loop on resume requests...",
+    "tool_calls": [
+      {
+        "id": "call_4699f62ec83445768d0e5e0a",
+        "name": "search_files",
+        "args": "{\"path\":\"pluto-cli/src/state.rs\",\"pattern\":\"struct CliState|derive|pub fn load|pub fn store\"}"
+      },
+      {
+        "id": "call_060fbc4d31664906b9d5675e",
+        "name": "search_files",
+        "args": "{\"path\":\"pluto-tui/src\",\"pattern\":\"pub struct ThemeCatalog|derive.*Clone.*]|impl Clone for ThemeCatalog\"}"
+      }
+    ]
+  },
+  {
+    "content": "Let me compile to catch errors.\n\n",
+    "reasoning": "Good, only bootstrap calls it. Now let me try compiling. Let me run cargo check for the workspace. But building everything may be slow. Let me at least check pluto-engine and pluto-cli.\n\nLet me run `cargo check -p pluto-engine` first (fo...",
+    "tool_calls": [
+      {
+        "id": "call_c1180abce85d4021a4d44130",
+        "name": "bash",
+        "args": "{\"command\":\"cd . && cargo check -p pluto-cli --all-targets 2>&1 | tail -60\"}"
+      }
+    ]
+  },
+  {
+    "content": "All gates are green. Let me give the final summary of what I built.\n\n## Summary\n\nAdded a `/resume` slash command with a search-as-you-type, navigable session overlay. `cargo test -p pluto-cli` (450 lib + acp + 19 tmux), `cargo test -p vi...",
+    "reasoning": "`pluto-feature-acp-2.cast` is untracked \u2014 that's a pre-existing file (a cast recording) that was in the initial listing; it's not mine. I'll leave it.\n\nNo `.snap.new` files remain. \n\nLet me reconsider whether I should also handle the cas...",
+    "tool_calls": []
+  },
+  {
+    "content": "That covers the exploration.",
+    "tool_calls": []
+  }
+]

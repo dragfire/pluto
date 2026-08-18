@@ -2159,6 +2159,225 @@ mod tests {
         insta::assert_snapshot!(text.join("\n"));
     }
 
+    /// The `/permissions` overlay, including the two states that are easy to
+    /// get wrong: the prefix marker that says a grant covers more than it
+    /// shows, and an empty list that has to distinguish "nothing saved" from
+    /// "nothing matched your search".
+    #[test]
+    fn golden_permissions_lists_grants_and_distinguishes_the_two_empties() {
+        use crate::ui::permissions_picker::GrantChoice;
+
+        let render = |screen: &Screen| {
+            layout(screen, 80, 40, &Theme::dark())
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut screen = Screen::new();
+        screen.open_permissions_picker(vec![
+            GrantChoice::new(
+                "7",
+                "bash",
+                "cargo test",
+                true,
+                // The real vocabulary, not a stand-in: the golden is the one
+                // place the whole row is read as a user would read it, so a
+                // reworded reason should show up here rather than leaving the
+                // snapshot quietly describing text nobody ships.
+                None,
+                "7h 58m",
+            ),
+            GrantChoice::new(
+                "9",
+                "bash",
+                "cargo test && ./deploy.sh",
+                false,
+                Some(ApprovalReason::ExplicitHostRequest.to_string()),
+                "12m",
+            ),
+        ]);
+        insta::assert_snapshot!("permissions-list", render(&screen));
+
+        let mut filtered = screen.clone();
+        // Reached through the overlay's own key handling, so the golden shows
+        // what a real search produces rather than a hand-built state.
+        for character in "zzz".chars() {
+            filtered.handle_overlay_key(crate::ui::contract::Key::Char(character));
+        }
+        insta::assert_snapshot!("permissions-no-match", render(&filtered));
+
+        let mut empty = Screen::new();
+        empty.open_permissions_picker(Vec::new());
+        insta::assert_snapshot!("permissions-empty", render(&empty));
+    }
+
+    use crate::ui::model::ApprovalAction;
+
+    fn approval_call(id: &str, command: &str, reason: ApprovalReason) -> ApprovalCall {
+        ApprovalCall {
+            id: id.to_string(),
+            name: "bash".to_string(),
+            args: format!(r#"{{"command":"{command}"}}"#),
+            reason,
+        }
+    }
+
+    fn rendered(screen: &Screen, width: u16, height: u16) -> String {
+        layout(screen, width, height, &Theme::dark())
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn prompt_for(calls: Vec<ApprovalCall>) -> Screen {
+        let mut screen = Screen::new();
+        screen.on_event(AgentEvent::ApprovalRequested {
+            request_id: "golden".to_string(),
+            calls,
+        });
+        screen
+    }
+
+    /// The prompt every user sees by default, which had never been rendered by
+    /// any test.
+    ///
+    /// Both existing approval goldens use `ExplicitHostRequest` — the rare
+    /// case, where the model deliberately asks to leave the sandbox. With no
+    /// `[tools.external_runner]` configured, which is the shipped default,
+    /// every prompt is `SandboxUnavailable` instead. That screen appeared in
+    /// zero snapshots, so the line that repeated on all of them was invisible
+    /// to review; it took running the real binary to notice.
+    #[test]
+    fn golden_approval_in_the_default_no_sandbox_configuration() {
+        let screen = prompt_for(vec![approval_call(
+            "call-default",
+            "printf \\\"alpha again\\\"",
+            ApprovalReason::SandboxUnavailable,
+        )]);
+        insta::assert_snapshot!("approval-sandbox-unavailable", rendered(&screen, 80, 40));
+    }
+
+    /// One batch carrying both reasons.
+    ///
+    /// The point of keeping the two wordings unalike is that the alarming one
+    /// stands out; that claim is only testable where they sit next to each
+    /// other, and it is exactly the case a single-call golden cannot show.
+    #[test]
+    fn golden_approval_mixed_reasons_keep_the_alarming_one_distinct() {
+        let screen = prompt_for(vec![
+            approval_call("c1", "cargo test", ApprovalReason::SandboxUnavailable),
+            approval_call(
+                "c2",
+                "curl example.com",
+                ApprovalReason::ExplicitHostRequest,
+            ),
+            approval_call("c3", "ls -la", ApprovalReason::SandboxUnavailable),
+        ]);
+        let text = rendered(&screen, 80, 40);
+
+        assert!(
+            text.contains("Run these commands?"),
+            "a multi-call batch must use the plural heading: {text}"
+        );
+        insta::assert_snapshot!("approval-mixed-reasons", text);
+    }
+
+    /// A long command at a narrow width, where wrapping and truncation happen.
+    #[test]
+    fn golden_approval_wraps_a_long_command_at_a_narrow_width() {
+        let screen = prompt_for(vec![approval_call(
+            "call-long",
+            "cargo test --workspace --all-features -- --nocapture --test-threads 1",
+            ApprovalReason::SandboxUnavailable,
+        )]);
+        insta::assert_snapshot!("approval-narrow", rendered(&screen, 39, 40));
+    }
+
+    /// Every action row renders, with the marker on exactly the selected one,
+    /// at every selection index.
+    ///
+    /// Not a golden: the property is "the marker tracks the selection for all
+    /// N rows", and pinning five snapshots would assert the wording five times
+    /// while still not saying that. The two goldens above cover the wording.
+    #[test]
+    fn every_approval_action_can_be_selected_and_marks_exactly_one_row() {
+        let mut screen = prompt_for(vec![approval_call(
+            "call-nav",
+            "ls",
+            ApprovalReason::SandboxUnavailable,
+        )]);
+
+        for index in 0..ApprovalAction::COUNT {
+            let text = rendered(&screen, 80, 40);
+            let marked = text.lines().filter(|line| line.contains('▸')).count();
+            // The heading carries a marker too, so the action list contributes
+            // exactly one more.
+            assert_eq!(
+                marked, 2,
+                "selection {index} marked {marked} rows, expected the heading plus one action:\n{text}"
+            );
+
+            let expected = ApprovalAction::from_index(index).expect("index within COUNT");
+            assert!(
+                text.lines()
+                    .any(|line| line.contains('▸') && line.contains(expected.label())),
+                "selection {index} did not mark {:?}:\n{text}",
+                expected
+            );
+            for action in ApprovalAction::ALL {
+                assert!(
+                    text.contains(action.label()),
+                    "row {action:?} missing at selection {index}:\n{text}"
+                );
+            }
+            screen.move_approval(1);
+        }
+    }
+
+    /// No approval line may reach the terminal's final column at any width.
+    ///
+    /// Writing it puts xterm-compatible terminals into wrap-pending state,
+    /// where a later resize reflows volatile rows into native scrollback. The
+    /// repaint sweep asserts this for the transcript; the approval palette is
+    /// rendered by its own component, and a long reason string pushed against
+    /// that limit is exactly how it would first be broken here.
+    #[test]
+    fn approval_lines_never_reach_the_wrap_pending_column() {
+        use unicode_width::UnicodeWidthStr;
+        use pluto_tui::geometry::inline_content_width;
+
+        let screen = prompt_for(vec![
+            approval_call(
+                "c1",
+                "cargo test --workspace --all-features -- --nocapture",
+                ApprovalReason::ExplicitHostRequest,
+            ),
+            approval_call("c2", "ls", ApprovalReason::SandboxUnavailable),
+        ]);
+
+        for terminal_width in [20u16, 24, 40, 60, 80, 120] {
+            // `layout` takes the *content* width, which is what reserves the
+            // final column; passing the terminal width here would assert
+            // against a frame the renderer never produces. Mirrors how
+            // `repaint_invariants` drives the same property.
+            let content_width =
+                inline_content_width(terminal_width).expect("widths above start at 20");
+            let frame = layout(&screen, content_width, 40, &Theme::dark());
+            for line in &frame.lines {
+                let text = line.plain_text();
+                assert!(
+                    UnicodeWidthStr::width(text.as_str()) < terminal_width as usize,
+                    "terminal width {terminal_width}: line reached the wrap-pending column: {text:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn golden_approval_hides_composer_and_renders_selection() {
         let mut screen = Screen::new();

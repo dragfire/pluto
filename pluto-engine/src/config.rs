@@ -516,9 +516,13 @@ pub struct ToolsConfig {
     #[serde(default = "default_tool_command_timeout")]
     pub command_timeout_secs: u64,
     /// External executable implementing `pluto.external-runner/v1`.
-    /// Without one, sandboxed bash calls fail closed.
+    /// Without one, Pluto falls back to a built-in platform sandbox; without
+    /// either, sandboxed bash calls require host approval.
     #[serde(default)]
     pub sandbox_runner: Option<SandboxRunnerConfig>,
+    /// Whether to confine sandboxed bash calls at all.
+    #[serde(default)]
+    pub sandbox: SandboxMode,
     /// How host-execution requirements are resolved before the UI is asked.
     #[serde(default)]
     pub approval: ApprovalPolicy,
@@ -594,6 +598,23 @@ fn default_web_search_max_results() -> usize {
     5
 }
 
+/// Whether Pluto may confine `bash` itself.
+///
+/// An explicit off switch exists because confinement is not always wanted: a
+/// build that legitimately writes outside the workspace has no way to succeed
+/// under the built-in policy, and "edit the code" is not an acceptable escape
+/// hatch. `Off` also restores the pre-sandbox behavior exactly, which is what
+/// makes the feature safe to roll out.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    /// Use a configured runner, else a platform sandbox, else ask for approval.
+    #[default]
+    Auto,
+    /// Never confine. Sandboxed calls require host approval, as before.
+    Off,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SandboxRunnerConfig {
     pub executable: String,
@@ -623,6 +644,7 @@ impl Default for ToolsConfig {
             max_file_bytes: default_tool_file_bytes(),
             command_timeout_secs: default_tool_command_timeout(),
             sandbox_runner: None,
+            sandbox: SandboxMode::default(),
             approval: ApprovalPolicy::Ask,
             web_search: default_web_search_config(),
         }

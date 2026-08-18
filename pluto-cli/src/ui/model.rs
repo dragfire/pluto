@@ -21,6 +21,7 @@ use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, PlanHandoffChoice, SessionLaunch, UiEffect};
 use crate::ui::model_picker::{ModelChoice, ModelPickerState};
 use crate::ui::overlay::{OverlayAction, OverlayState};
+use crate::ui::permissions_picker::{GrantChoice, PermissionsPickerState};
 use crate::ui::plan::PlanHandoffState;
 use crate::ui::provider_setup::{ProviderOption, ProviderSetupState};
 use crate::ui::session_picker::{SessionChoice, SessionPickerState};
@@ -783,19 +784,34 @@ pub struct PaletteState {
 pub enum ApprovalAction {
     AllowOnce,
     AllowSession,
+    AllowWorkspace,
     Reject,
     RejectWithFeedback,
 }
 
 impl ApprovalAction {
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 5;
+
+    /// Every action, in the order they are offered.
+    ///
+    /// The renderer iterates this rather than listing the variants again:
+    /// a second spelling of the order is a second place to forget a variant,
+    /// and one that would show a shorter menu without failing to compile.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::AllowOnce,
+        Self::AllowSession,
+        Self::AllowWorkspace,
+        Self::Reject,
+        Self::RejectWithFeedback,
+    ];
 
     pub fn from_index(index: usize) -> Option<Self> {
         match index {
             0 => Some(Self::AllowOnce),
             1 => Some(Self::AllowSession),
-            2 => Some(Self::Reject),
-            3 => Some(Self::RejectWithFeedback),
+            2 => Some(Self::AllowWorkspace),
+            3 => Some(Self::Reject),
+            4 => Some(Self::RejectWithFeedback),
             _ => None,
         }
     }
@@ -804,15 +820,20 @@ impl ApprovalAction {
         match self {
             Self::AllowOnce => 0,
             Self::AllowSession => 1,
-            Self::Reject => 2,
-            Self::RejectWithFeedback => 3,
+            Self::AllowWorkspace => 2,
+            Self::Reject => 3,
+            Self::RejectWithFeedback => 4,
         }
     }
 
+    /// Ordered least-durable first, so the cheapest answer is the one under
+    /// the cursor when the list opens and the durable one takes a deliberate
+    /// keystroke to reach.
     pub const fn label(self) -> &'static str {
         match self {
             Self::AllowOnce => "Approve once",
             Self::AllowSession => "Approve for this session",
+            Self::AllowWorkspace => "Approve for this project (8h)",
             Self::Reject => "Reject",
             Self::RejectWithFeedback => "Reject with feedback",
         }
@@ -1234,10 +1255,13 @@ impl Screen {
                 ApprovalDecision::Deny
             }
             ApprovalAction::AllowSession => ApprovalDecision::AllowSession,
+            ApprovalAction::AllowWorkspace => ApprovalDecision::AllowWorkspace,
         };
         if matches!(
             action,
-            ApprovalAction::AllowOnce | ApprovalAction::AllowSession
+            ApprovalAction::AllowOnce
+                | ApprovalAction::AllowSession
+                | ApprovalAction::AllowWorkspace
         ) {
             self.live = LiveContent::Empty;
         }
@@ -2301,13 +2325,50 @@ impl Screen {
         self.overlay.as_ref()?.session_picker_ref()
     }
 
+    /// Open `/permissions` over this workspace's persisted grants.
+    ///
+    /// Populated by the runtime for the same reason the resume picker is: the
+    /// model stays store-free, so the store read happens at the effect
+    /// boundary and arrives back as already-rendered rows.
+    pub fn open_permissions_picker(&mut self, grants: Vec<GrantChoice>) {
+        self.palette = None;
+        self.input.clear();
+        self.command_error = None;
+        self.overlay = Some(OverlayState::permissions_picker(
+            PermissionsPickerState::new(grants),
+        ));
+    }
+
+    pub fn permissions_picker(&self) -> Option<&PermissionsPickerState> {
+        self.overlay.as_ref()?.permissions_picker_ref()
+    }
+
+    /// Drop a revoked grant's row once the store has confirmed the deletion.
+    ///
+    /// Closes the overlay when the last grant goes, so an empty list does not
+    /// sit there implying there is still something to revoke.
+    pub fn on_grant_revoked(&mut self, id: &str) {
+        let Some(picker) = self
+            .overlay
+            .as_mut()
+            .and_then(OverlayState::permissions_picker_mut)
+        else {
+            return;
+        };
+        picker.remove(id);
+        if picker.is_empty() {
+            self.overlay = None;
+        }
+    }
+
     pub fn plan_handoff(&self) -> Option<&PlanHandoffState> {
         match self.overlay.as_ref()? {
             OverlayState::PlanHandoff(plan) => Some(plan),
             OverlayState::ModelPicker(_)
             | OverlayState::AgentPicker(_)
             | OverlayState::ProviderSetup(_)
-            | OverlayState::SessionPicker(_) => None,
+            | OverlayState::SessionPicker(_)
+            | OverlayState::PermissionsPicker(_) => None,
         }
     }
 
@@ -3561,7 +3622,7 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 12);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 13);
         assert!(screen.palette_enter_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/provider ");
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 1);

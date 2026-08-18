@@ -150,6 +150,12 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     for notice in provider_state.notices() {
         state.note_session(&notice);
     }
+    if let Some(notice) = sandbox_notice(
+        auto_approve,
+        runner.execution_context().policy().sandbox().is_available(),
+    ) {
+        state.note_session(notice);
+    }
     // The notices above explain what happened; these stop a prompt being
     // accepted and put the remedy on screen — the form when there is no
     // provider, the picker when there is no model.
@@ -822,7 +828,9 @@ async fn handle_ui_message(
                 UiCommand::Cancel
                 | UiCommand::Quit
                 | UiCommand::ProviderSetupFinished(_)
-                | UiCommand::ResumePicker(_) => PromptDispatch::SubmitToRunner,
+                | UiCommand::ResumePicker(_)
+                | UiCommand::PermissionsPicker(_)
+                | UiCommand::GrantRevoked(_) => PromptDispatch::SubmitToRunner,
             };
             (
                 state.reduce(UiEvent::App(PlutoEvent::Command(command))),
@@ -892,12 +900,67 @@ fn translate_key(key: crossterm::event::KeyEvent) -> Key {
     }
 }
 
+/// The one-time startup line explaining that `bash` runs unsandboxed, or
+/// `None` when saying so would be noise.
+///
+/// Said once at boot rather than on every approval prompt: the absence of a
+/// runner is a property of the configuration, identical for every call in the
+/// session, so repeating it per prompt trains the reader to skip the line where
+/// a real warning would appear. That is the mistake this replaced.
+///
+/// A function rather than an `if` inline in `run_app` so the decision is
+/// reachable from a test; the boot path around it needs a full runtime to
+/// stand up, which is how it went untested in the first place.
+fn sandbox_notice(auto_approve: bool, has_runner: bool) -> Option<&'static str> {
+    // Auto-approving sessions are never prompted, so there is nothing to
+    // explain — and telling someone their commands need approval when they
+    // will not be asked is worse than silence.
+    if auto_approve || has_runner {
+        return None;
+    }
+    Some(
+        "No sandbox runner is configured, so bash commands run directly on this machine. \
+         Each one will ask for approval.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        RESIZE_FOLLOWUP_DELAY, RESIZE_PREVIEW_INTERVAL, exit_epilogue, resume_hint, translate_key,
+        RESIZE_FOLLOWUP_DELAY, RESIZE_PREVIEW_INTERVAL, exit_epilogue, resume_hint, sandbox_notice,
+        translate_key,
     };
     use crate::ui::contract::Key;
+
+    /// The full matrix, not just the interesting corner. Three of these four
+    /// must stay silent, and each is silent for a different reason: a
+    /// configured runner means the claim is false, and auto-approve means
+    /// there are no prompts to explain.
+    #[test]
+    fn the_sandbox_notice_appears_only_when_it_is_both_true_and_useful() {
+        let notice = sandbox_notice(false, false).expect("no runner and prompts are coming");
+        assert!(
+            notice.contains("run directly on this machine"),
+            "the notice must say what happens, not name a config key: {notice:?}"
+        );
+        assert!(
+            notice.contains("approval"),
+            "the notice must say prompts are coming: {notice:?}"
+        );
+
+        assert_eq!(
+            sandbox_notice(false, true),
+            None,
+            "with a runner configured the claim would be false"
+        );
+        assert_eq!(
+            sandbox_notice(true, false),
+            None,
+            "auto-approve is never prompted, so there is nothing to explain"
+        );
+        assert_eq!(sandbox_notice(true, true), None);
+    }
+
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::time::Duration;
     use pluto_engine::history::SessionSummary;

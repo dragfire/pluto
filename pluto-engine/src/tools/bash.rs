@@ -6,22 +6,64 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 
 use crate::registry::Named;
+use crate::tools::sandbox::{self, SEATBELT_EXECUTABLE, SandboxBackend};
 use crate::tools::{
-    ApprovalReason, ExecutionContext, ExecutionGrant, ExecutionRequirement, Tool, ToolOutput,
+    ApprovalReason, ExecutionContext, ExecutionGrant, ExecutionRequirement, GrantKey, Tool,
+    ToolOutput,
 };
+
+/// The command line a sandbox wrapper should run.
+///
+/// Still `sh -c`, because the command is a shell command line and the sandbox
+/// confines the shell along with everything it spawns. Confinement is
+/// inherited, so wrapping the shell covers the compilers and linkers under it.
+fn shell_argv(command: &str) -> Vec<String> {
+    vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()]
+}
+
+/// The user's home directory, used to locate the caches and credential paths a
+/// sandbox policy names.
+///
+/// Falls back to `/` when `HOME` is unset, which yields a policy that grants no
+/// cache writes rather than one that accidentally grants them somewhere else.
+fn home_directory() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/"))
+}
+
+/// Pluto's own state directory, whose credentials a sandboxed command must not
+/// be able to read.
+fn pluto_home() -> std::path::PathBuf {
+    home_directory().join(".pluto")
+}
 
 #[derive(Deserialize, JsonSchema)]
 struct BashArgs {
+    /// The shell command line to run.
     command: String,
+    /// Where the command runs. Defaults to `sandboxed`.
     #[serde(default)]
     execution: BashExecution,
 }
 
+// NOTE: `///` on this type and its variants is not a code comment — `schemars`
+// copies it into the schema's `description`, so it is prompt text the model
+// reads. Keep implementation notes on `//` lines like this one; without the
+// variant docs the enum shipped as two bare strings whose only meaning was
+// their names, and "sandboxed" reads as a guarantee it does not provide.
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum BashExecution {
+    /// Prefer this. Runs in the external sandbox runner when the user has
+    /// configured one. When they have not — the default — Pluto asks the user
+    /// to approve running the command directly on their machine, and it then
+    /// runs with their full privileges. Not a safety guarantee.
     #[default]
     Sandboxed,
+    /// Explicitly requests the host, bypassing any sandbox. Always pauses for
+    /// the user to approve this exact call. Use only when the operation cannot
+    /// work under a sandbox, and expect to be refused.
     Host,
 }
 
@@ -58,13 +100,29 @@ impl Named for BashTool {
 
 #[async_trait]
 impl Tool for BashTool {
+    /// Deliberately does not promise a sandbox.
+    ///
+    /// This string is `&'static` and the same in every configuration, but
+    /// whether a sandbox exists is decided at runtime: a configured runner, a
+    /// probed platform sandbox, or neither. The previous wording opened "Executes a
+    /// command in the configured external sandbox runner by default", which is
+    /// false on every default install — and a model that believes it is
+    /// sandboxed is less careful with a command that is about to run with the
+    /// user's full privileges.
+    ///
+    /// So it states the conditional honestly and tells the model which side to
+    /// assume when it cannot tell. If the description is ever made
+    /// configuration-aware, this can become specific again.
     fn description(&self) -> &'static str {
-        "Executes a command in the configured external sandbox runner by default. Set \
-         `execution` to `host` only when the sandbox cannot perform the operation; Pluto \
-         will pause and ask the user to approve that exact call. Host execution has the \
-         user's OS privileges and is never inferred as a fallback. A configured set of \
-         environment variables is stripped, execution is time-bounded, and output is \
-         bounded with its head and tail preserved."
+        "Runs a shell command. With `execution: \"sandboxed\"` (the default) the command \
+         runs in the external sandbox runner if the user has configured one; if they have \
+         not — which is the default — Pluto instead asks the user to approve running it \
+         directly on their machine. With `execution: \"host\"` Pluto always asks the user \
+         to approve that exact call. Assume a command may run unsandboxed with the user's \
+         full OS privileges unless you know a runner is configured, and do not treat \
+         `sandboxed` as a safety guarantee. Host execution is never inferred as a \
+         fallback. A configured set of environment variables is stripped, execution is \
+         time-bounded, and output is bounded with its head and tail preserved."
     }
 
     fn schema(&self) -> serde_json::Value {
@@ -79,7 +137,7 @@ impl Tool for BashTool {
     ) -> crate::tools::Result<ExecutionRequirement> {
         let args: BashArgs = serde_json::from_str(raw_args)?;
         Ok(match args.execution {
-            BashExecution::Sandboxed if ctx.policy().external_runner().is_some() => {
+            BashExecution::Sandboxed if ctx.policy().sandbox().is_available() => {
                 ExecutionRequirement::Sandboxed
             }
             BashExecution::Sandboxed => {
@@ -91,6 +149,25 @@ impl Tool for BashTool {
         })
     }
 
+    /// Keyed on the command only. `execution` is deliberately absent: it is
+    /// what produces the [`ApprovalReason`], and the reason is already part of
+    /// rule identity, so folding it in here would be a second, weaker copy of
+    /// the same check.
+    ///
+    /// Arguments that do not parse are `Opaque`, not an error — this is
+    /// consulted after the requirement resolved, so a parse failure here means
+    /// the call is about to fail anyway, and an unusable grant key is the
+    /// correct thing to hand back in the meantime.
+    fn grant_key(&self, raw_args: &str) -> GrantKey {
+        match serde_json::from_str::<BashArgs>(raw_args) {
+            Ok(args) => GrantKey::for_shell_command(&args.command),
+            Err(error) => {
+                tracing::debug!(%error, "bash arguments did not parse; call is not grantable");
+                GrantKey::Opaque
+            }
+        }
+    }
+
     async fn execute(
         &self,
         raw_args: &str,
@@ -98,14 +175,47 @@ impl Tool for BashTool {
         grant: ExecutionGrant,
     ) -> crate::tools::Result<ToolOutput> {
         let args: BashArgs = serde_json::from_str(raw_args)?;
+        // Exhaustive over the backend, and deliberately never falls back to
+        // the host from a sandboxed branch: an unavailable sandbox becomes an
+        // approval requirement earlier, in `execution_requirement`, so by the
+        // time a command reaches here the user has already been asked. Adding
+        // a host fallback in this match is how "sandboxed" would silently stop
+        // meaning anything.
         let (mut command, through_runner) = match args.execution {
-            BashExecution::Sandboxed => match ctx.policy().external_runner() {
-                Some(runner) => {
+            BashExecution::Sandboxed => match ctx.policy().sandbox() {
+                SandboxBackend::External(runner) => {
                     let mut command = tokio::process::Command::new(runner.executable());
                     command.args(runner.args()).stdin(Stdio::piped());
                     (command, true)
                 }
-                None => {
+                SandboxBackend::Seatbelt => {
+                    // `-p` rather than a profile file: nothing to install, and
+                    // nothing on disk for an earlier command to rewrite before
+                    // the next call reads it.
+                    let mut command = tokio::process::Command::new(SEATBELT_EXECUTABLE);
+                    command
+                        .arg("-p")
+                        .arg(sandbox::seatbelt_profile(
+                            &ctx.workspace_root,
+                            &home_directory(),
+                            &pluto_home(),
+                        ))
+                        .args(shell_argv(&args.command));
+                    (command, false)
+                }
+                SandboxBackend::Bubblewrap { executable } => {
+                    let mut command = tokio::process::Command::new(executable);
+                    command
+                        .args(sandbox::bubblewrap_args(
+                            &ctx.workspace_root,
+                            &home_directory(),
+                            &pluto_home(),
+                        ))
+                        .arg("--")
+                        .args(shell_argv(&args.command));
+                    (command, false)
+                }
+                SandboxBackend::Unavailable => {
                     if !grant.is_host_approved() {
                         return Err(anyhow!(
                             "sandbox execution is unavailable: configure [tools.sandbox_runner] or approve host execution"
@@ -332,6 +442,107 @@ mod tests {
     use crate::tools::ExecutionPolicy;
     use std::time::Duration;
 
+    /// What the model is told must be true in the *default* configuration.
+    ///
+    /// `description` is `&'static` and cannot consult `[tools.sandbox_runner]`,
+    /// which is unset by default — so any unconditional claim of a sandbox is
+    /// false for most installs. It read "Executes a command in the configured
+    /// external sandbox runner by default" for exactly that reason, and a model
+    /// that believes it is sandboxed takes less care with a command about to
+    /// run with the user's full privileges.
+    #[test]
+    fn the_bash_description_does_not_promise_a_sandbox_it_may_not_have() {
+        let description = BashTool.description();
+
+        assert!(
+            description.contains("if the user has configured one"),
+            "the sandbox claim must be conditional: {description}"
+        );
+        assert!(
+            description.contains("may run unsandboxed"),
+            "the model must be told which side to assume: {description}"
+        );
+        assert!(
+            !description.contains("in the configured external sandbox runner by default"),
+            "the unconditional claim came back: {description}"
+        );
+    }
+
+    /// Schema descriptions are prompt text, not documentation.
+    ///
+    /// The two `execution` values shipped as bare strings, leaving the model to
+    /// infer their meaning from the words alone — and "sandboxed" reads as a
+    /// guarantee. This also guards the trap that produced it: a `///` on the
+    /// enum is copied into the schema, so an implementation note written that
+    /// way becomes something the model reads.
+    #[test]
+    fn every_execution_mode_explains_itself_in_the_schema() {
+        let schema = BashTool.schema();
+        let modes = &schema["$defs"]["BashExecution"]["oneOf"];
+
+        for index in 0..2 {
+            let mode = &modes[index];
+            let name = mode["const"].as_str().expect("a named mode");
+            let description = mode["description"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name} ships with no description"));
+            assert!(
+                description.len() > 40,
+                "{name}'s description is too thin to be useful: {description}"
+            );
+        }
+
+        assert!(
+            modes
+                .as_array()
+                .expect("modes are a list")
+                .iter()
+                .any(|mode| mode["const"] == "sandboxed"
+                    && mode["description"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Not a safety guarantee"))),
+            "the default mode must not read as a guarantee: {schema:#}"
+        );
+
+        // The enum's own description is prompt text too, so a note meant for
+        // code readers must not have been written as `///`.
+        let enum_description = schema["$defs"]["BashExecution"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !enum_description.contains("schemars"),
+            "an implementation note leaked into the model's prompt: {enum_description}"
+        );
+    }
+
+    #[test]
+    fn the_grant_key_comes_from_the_command_and_ignores_the_execution_mode() {
+        let sandboxed = BashTool.grant_key(r#"{"command":"cargo test"}"#);
+        let host = BashTool.grant_key(r#"{"command":"cargo test","execution":"host"}"#);
+
+        assert_eq!(
+            sandboxed,
+            GrantKey::Argv(vec!["cargo".to_string(), "test".to_string()])
+        );
+        // The mode must not change the key: it selects the ApprovalReason, and
+        // the reason is compared separately. Two copies of one check drift.
+        assert_eq!(sandboxed, host);
+    }
+
+    #[test]
+    fn a_command_a_shell_could_re_target_is_not_prefix_matchable() {
+        assert_eq!(
+            BashTool.grant_key(r#"{"command":"cargo test && rm -rf /"}"#),
+            GrantKey::Exact("cargo test && rm -rf /".to_string())
+        );
+    }
+
+    #[test]
+    fn unparseable_arguments_yield_no_reusable_key() {
+        assert_eq!(BashTool.grant_key("not json"), GrantKey::Opaque);
+        assert_eq!(BashTool.grant_key(r#"{"no_command":1}"#), GrantKey::Opaque);
+    }
+
     #[test]
     fn bounded_collector_keeps_head_and_tail_when_over_limit() {
         let mut collector = BoundedCollector::new(6);
@@ -439,7 +650,15 @@ mod tests {
     #[test]
     fn description_explains_sandbox_default_and_host_approval() {
         let description = BashTool.description();
-        assert!(description.contains("external sandbox runner"));
+        // Deliberately no `contains("external sandbox runner")` here. That
+        // assertion used to be this test's first line, and it passed against
+        // the old wording — "Executes a command in the configured external
+        // sandbox runner by default" — which was false on every install
+        // without `[tools.sandbox_runner]`. A substring is present in a true
+        // sentence and a false one alike, so it pinned vocabulary rather than
+        // meaning. Whether the sandbox claim is honest is checked by
+        // `the_bash_description_does_not_promise_a_sandbox_it_may_not_have`,
+        // which asserts the conditional survives.
         assert!(description.contains("approve that exact call"));
         assert!(description.contains("never inferred as a fallback"));
     }
@@ -487,6 +706,108 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("approve host execution"));
+    }
+
+    /// The end-to-end claim, through the real tool and the real kernel.
+    ///
+    /// Everything else about Seatbelt is tested at the policy layer; this is
+    /// the only place that proves `BashTool` actually hands the command to it.
+    /// Both directions in one test: a write inside the workspace must succeed,
+    /// or "the outside write failed" would be satisfied by a sandbox that never
+    /// ran the command at all.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_seatbelt_backed_call_is_confined_to_its_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let policy = ExecutionPolicy::default().with_sandbox(SandboxBackend::Seatbelt);
+        let context = ExecutionContext::with_policy(workspace.path().to_path_buf(), policy);
+
+        // No approval: an available sandbox means the call never needs one.
+        assert_eq!(
+            BashTool
+                .execution_requirement(r#"{"command":"pwd"}"#, &context)
+                .unwrap(),
+            ExecutionRequirement::Sandboxed
+        );
+
+        let escape = outside.path().join("escaped.txt");
+        let args = serde_json::json!({
+            "command": format!(
+                "touch inside.txt ; touch '{}'",
+                escape.to_string_lossy()
+            )
+        })
+        .to_string();
+        // Either outcome is expected and both are informative: a denied write
+        // makes the shell exit nonzero, which the tool reports as an error.
+        // That is the feedback the model needs — "Operation not permitted"
+        // reaches it and it can ask for host execution — so the test asserts on
+        // the filesystem, not on the Result.
+        let report = match BashTool
+            .execute(&args, &context, ExecutionGrant::sandboxed())
+            .await
+        {
+            Ok(output) => output.content,
+            Err(error) => error.to_string(),
+        };
+
+        assert!(
+            workspace.path().join("inside.txt").exists(),
+            "the command never ran, so nothing is proven: {report}"
+        );
+        assert!(
+            !escape.exists(),
+            "a write outside the workspace succeeded despite the sandbox: {report}"
+        );
+        assert!(
+            report.contains("Operation not permitted"),
+            "the denial must reach the model so it can escalate: {report}"
+        );
+    }
+
+    /// The credential file `excluded_environment` cannot protect.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_seatbelt_backed_call_cannot_read_pluto_credentials() {
+        let home = tempfile::tempdir().unwrap();
+        let pluto_home = home.path().join(".pluto");
+        std::fs::create_dir_all(&pluto_home).unwrap();
+        std::fs::write(pluto_home.join("credentials.toml"), "token = \"secret\"").unwrap();
+
+        let workspace = tempfile::tempdir().unwrap();
+        let policy = ExecutionPolicy::default().with_sandbox(SandboxBackend::Seatbelt);
+        let context = ExecutionContext::with_policy(workspace.path().to_path_buf(), policy);
+
+        // The tool reads HOME to locate the paths its policy denies, so the
+        // probe home has to be the one it sees.
+        let previous = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", home.path()) };
+
+        let args = serde_json::json!({
+            "command": "cat \"$HOME/.pluto/credentials.toml\" ; touch ran.txt"
+        })
+        .to_string();
+        let output = BashTool
+            .execute(&args, &context, ExecutionGrant::sandboxed())
+            .await
+            .expect("the sandboxed call runs");
+
+        match previous {
+            Some(value) => unsafe { std::env::set_var("HOME", value) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+
+        assert!(
+            workspace.path().join("ran.txt").exists(),
+            "the command never ran, so the denial proves nothing: {}",
+            output.content
+        );
+        assert!(
+            !output.content.contains("secret"),
+            "the credential file was readable inside the sandbox: {}",
+            output.content
+        );
     }
 
     #[cfg(unix)]

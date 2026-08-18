@@ -1,0 +1,25 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: text
+---
+────────────────────────────────────────────────────────────────────────────────
+
+▸ Run these commands?
+
+$ cargo test
+bash: runs directly on your machine
+
+$ curl example.com
+bash: the model asked to bypass the sandbox
+
+$ ls -la
+bash: runs directly on your machine
+
+▸ 1. Approve once
+  2. Approve for this session
+  3. Approve for this project (8h)
+  4. Reject
+  5. Reject with feedback
+
+↑/↓ select · 1/2/3/4/5 choose · ↵ confirm
+────────────────────────────────────────────────────────────────────────────────

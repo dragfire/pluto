@@ -1,0 +1,19 @@
+---
+source: pluto-cli/src/ui/view.rs
+expression: "rendered(&screen, 80, 40)"
+---
+────────────────────────────────────────────────────────────────────────────────
+
+▸ Run this command?
+
+$ printf "alpha again"
+bash: runs directly on your machine
+
+▸ 1. Approve once
+  2. Approve for this session
+  3. Approve for this project (8h)
+  4. Reject
+  5. Reject with feedback
+
+↑/↓ select · 1/2/3/4/5 choose · ↵ confirm
+────────────────────────────────────────────────────────────────────────────────

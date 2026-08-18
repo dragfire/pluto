@@ -10,7 +10,7 @@ use pluto_engine::agent::{AgentEvent, ApprovalCall};
 use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
-use crate::ui::model::Screen;
+use crate::ui::model::{ApprovalAction, Screen};
 use crate::ui::view;
 use pluto_tui::backend::{Backend, TerminalCommand};
 use pluto_tui::driver::{FrameDriver, live_count};
@@ -391,8 +391,14 @@ pub fn profile_approval_workload(
         frames: 1,
         ..Default::default()
     };
+    // A triangle wave over the whole action list rather than a toggle between
+    // the first two rows: the palette's repaint cost depends on which row the
+    // marker leaves and enters, and the old oscillation never moved past row
+    // one — it profiled two rows of a list that had four, and now has five.
+    // Derived from `COUNT` so it keeps covering the list as that changes.
+    let span = ApprovalAction::COUNT.saturating_sub(1).max(1);
     for step in 0..navigation_steps {
-        screen.move_approval(if step % 2 == 0 { 1 } else { -1 });
+        screen.move_approval(if step % (2 * span) < span { 1 } else { -1 });
         let next = compiler.compile_layout(
             view::layout_with_registry(
                 &screen,

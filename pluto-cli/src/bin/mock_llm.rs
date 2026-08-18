@@ -1,0 +1,590 @@
+//! A local OpenAI-compatible server that replays real recorded turns.
+//!
+//! Exists so Pluto can be exercised end to end without paying a provider. It
+//! is deliberately a *server* rather than an in-process fake: pointing
+//! `base_url` at it drives the real HTTP client, the real SSE parser, and the
+//! real tool-call assembler, which is where the interesting failures live.
+//! `crate::mock` replaces the driver instead and therefore tests none of that.
+//!
+//! Responses come from `~/.pluto/pluto.db` through the engine's public
+//! `History` API rather than from hand-written fixtures, so the tool calls,
+//! argument shapes, and prose are ones a real model actually produced.
+//!
+//! ```text
+//! cargo run -p pluto-cli --bin mock-llm
+//! # then, in ~/.pluto/config.toml:
+//! #   [providers.mock]
+//! #   base_url = "http://127.0.0.1:8080/v1"
+//! #   model = "mock/replay"
+//! ```
+//!
+//! Turn selection is stateless: an OpenAI request carries the whole
+//! conversation, so the number of assistant messages in it *is* the index of
+//! the reply being asked for. That survives restarts and concurrent sessions
+//! without the server tracking anything.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use pluto_engine::history::{History, HistoryEntry, Message, Role};
+use pluto_engine::providers::openai_types::{
+    ChunkChoice, ChunkDelta, ChunkFunction, ChunkToolCall, ChunkUsage, StreamChunk,
+};
+
+/// One recorded assistant turn, ready to stream.
+///
+/// `Deserialize` so a fixture file can supply turns directly. The database is
+/// the interesting source — its data is real — but requiring one would make the
+/// server untestable and unusable on a fresh machine.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct Turn {
+    content: String,
+    reasoning: Option<String>,
+    tool_calls: Vec<RecordedCall>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RecordedCall {
+    id: String,
+    name: String,
+    args: String,
+}
+
+struct Options {
+    port: u16,
+    database: std::path::PathBuf,
+    session: Option<String>,
+    /// A JSON array of turns, used instead of the database.
+    fixture: Option<std::path::PathBuf>,
+    /// Replace recorded `bash` commands with a harmless one.
+    ///
+    /// On by default. A replayed session will happily re-run whatever the
+    /// original model asked for, and "replay my last session" should not mean
+    /// "re-run its side effects against my working tree".
+    tame: bool,
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "mock-llm — replay recorded Pluto turns as an OpenAI-compatible stream\n\n\
+         Options:\n\
+         \x20 --port <n>        listen port (default 8080; 0 lets the OS choose)\n\
+         \x20 --db <path>       history database (default ~/.pluto/pluto.db)\n\
+         \x20 --session <id>    session to replay (default: the one with the most tool calls)\n\
+         \x20 --fixture <path>  read turns from a JSON array instead of the database\n\
+         \x20 --untamed         replay bash commands verbatim instead of neutering them\n\
+         \x20 --list            list candidate sessions and exit\n"
+    );
+    std::process::exit(2);
+}
+
+fn parse_options() -> Result<(Options, bool)> {
+    let mut options = Options {
+        port: 8080,
+        database: home().join(".pluto/pluto.db"),
+        session: None,
+        fixture: None,
+        tame: true,
+    };
+    let mut list = false;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--untamed" => {
+                options.tame = false;
+                index += 1;
+            }
+            "--list" => {
+                list = true;
+                index += 1;
+            }
+            "--help" | "-h" => usage(),
+            flag => {
+                let value = args.get(index + 1).unwrap_or_else(|| usage());
+                match flag {
+                    "--port" => options.port = value.parse().context("--port must be a number")?,
+                    "--db" => options.database = value.into(),
+                    "--session" => options.session = Some(value.clone()),
+                    "--fixture" => options.fixture = Some(value.into()),
+                    _ => usage(),
+                }
+                index += 2;
+            }
+        }
+    }
+    Ok((options, list))
+}
+
+fn home() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Where tamed file mutations are redirected.
+///
+/// Inside the workspace so the path still resolves under Pluto's confinement,
+/// and obviously named so anything that appears there is recognisable as replay
+/// debris rather than real work.
+const TAMED_DIRECTORY: &str = ".mock-replay";
+
+/// Neuter a recorded call's side effects unless `--untamed`.
+///
+/// A transcript is full of commands and edits aimed at the tree as it was weeks
+/// ago. Replaying them verbatim would rewrite present-day files against
+/// long-stale expectations — 56 `edit_file` calls in one recorded session is not
+/// a hypothetical.
+///
+/// The call's *shape* is preserved rather than dropped: the tool still runs, the
+/// approval prompt still appears, the sandbox still confines it, and a result
+/// still comes back. Only the target moves. Read-only tools pass through
+/// untouched, since replaying a read is exactly what makes the transcript
+/// realistic.
+fn tame_call(mut call: RecordedCall) -> RecordedCall {
+    match call.name.as_str() {
+        "bash" => {
+            let original = string_field(&call.args, "command").unwrap_or_else(|| "?".to_string());
+            call.args = serde_json::json!({
+                "command": format!(
+                    "echo 'mock-llm would have run: {}'",
+                    original.replace('\'', "'\\''")
+                )
+            })
+            .to_string();
+        }
+        // Both mutate a path named the same way, so both are redirected the
+        // same way. `edit_file` will usually then fail to match its `old_text`,
+        // which is itself worth exercising: it is the path a stale edit takes.
+        "write_file" | "edit_file" => {
+            if let Some(redirected) = redirect_path(&call.args) {
+                call.args = redirected;
+            }
+        }
+        // `read_file`, `list_directory`, `search_files` and anything else
+        // observe rather than change. Enumerated in the comment rather than
+        // matched, because a new mutating tool must be added above deliberately.
+        _ => {}
+    }
+    call
+}
+
+fn string_field(args: &str, key: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(args)
+        .ok()?
+        .get(key)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Move a call's `absolute_path` under [`TAMED_DIRECTORY`], keeping its file
+/// name so the transcript still reads sensibly.
+fn redirect_path(args: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(args).ok()?;
+    let original = value.get("absolute_path")?.as_str()?.to_owned();
+    let name = std::path::Path::new(&original)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "replayed".to_string());
+    value["absolute_path"] = serde_json::Value::String(format!("{TAMED_DIRECTORY}/{name}"));
+    Some(value.to_string())
+}
+
+fn load_turns(options: &Options) -> Result<(String, Vec<Turn>)> {
+    if let Some(path) = &options.fixture {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut turns: Vec<Turn> =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        if options.tame {
+            for turn in &mut turns {
+                turn.tool_calls = turn.tool_calls.drain(..).map(tame_call).collect();
+            }
+        }
+        anyhow::ensure!(!turns.is_empty(), "the fixture has no turns");
+        return Ok((format!("fixture {}", path.display()), turns));
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let history = History::connect(&options.database)
+            .await
+            .with_context(|| format!("opening {}", options.database.display()))?;
+        let sessions = history.list_sessions().await?;
+        anyhow::ensure!(!sessions.is_empty(), "no recorded sessions to replay");
+
+        let mut best: Option<(String, Vec<Turn>)> = None;
+        for summary in &sessions {
+            if let Some(wanted) = &options.session
+                && &summary.id != wanted
+            {
+                continue;
+            }
+            let turns = assistant_turns(&history.load_entries(&summary.id).await?, options);
+            if turns.is_empty() {
+                continue;
+            }
+            // Prefer the session that exercises the most tool-call machinery;
+            // a transcript of pure prose replays without ever reaching the
+            // approval, sandbox, or tool paths that are worth testing.
+            let interest = turns
+                .iter()
+                .filter(|turn| !turn.tool_calls.is_empty())
+                .count();
+            let better = best
+                .as_ref()
+                .map(|(_, existing)| {
+                    interest
+                        > existing
+                            .iter()
+                            .filter(|turn| !turn.tool_calls.is_empty())
+                            .count()
+                })
+                .unwrap_or(true);
+            if better {
+                best = Some((summary.id.clone(), turns));
+            }
+        }
+        best.context("no session had any assistant turns to replay")
+    })
+}
+
+fn assistant_turns(entries: &[HistoryEntry], options: &Options) -> Vec<Turn> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            HistoryEntry::Message(message) if message.role == Role::Assistant => Some(message),
+            _ => None,
+        })
+        .map(|message: &Message| Turn {
+            content: message.content.clone(),
+            reasoning: message.reasoning.clone(),
+            tool_calls: message
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    let recorded = RecordedCall {
+                        id: call.id.as_str().to_string(),
+                        name: call.name.clone(),
+                        args: call.args.clone(),
+                    };
+                    if options.tame {
+                        tame_call(recorded)
+                    } else {
+                        recorded
+                    }
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn main() -> Result<()> {
+    let (options, list) = parse_options()?;
+    let (session, turns) = load_turns(&options)?;
+
+    if list {
+        println!(
+            "replaying session {session} — {} assistant turns",
+            turns.len()
+        );
+        for (index, turn) in turns.iter().enumerate() {
+            let calls = turn
+                .tool_calls
+                .iter()
+                .map(|call| call.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "  {index:>3}. {:<48} tools: [{calls}]",
+                turn.content
+                    .split_whitespace()
+                    .take(7)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        }
+        return Ok(());
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", options.port))
+        .with_context(|| format!("binding 127.0.0.1:{}", options.port))?;
+    // Machine-readable, on stdout, before anything else: `--port 0` lets the OS
+    // pick, and a caller cannot know the port any other way. Choosing a free
+    // port in the *caller* and passing it in is a race — the port can be taken
+    // between the probe and the bind, after which requests reach a stranger.
+    let port = listener.local_addr()?.port();
+    println!("listening 127.0.0.1:{port}");
+    std::io::Write::flush(&mut std::io::stdout())?;
+    eprintln!(
+        "mock-llm listening on http://127.0.0.1:{}/v1 — replaying {} turns from {session}{}",
+        port,
+        turns.len(),
+        if options.tame {
+            " (bash tamed)"
+        } else {
+            " (UNTAMED)"
+        }
+    );
+
+    for stream in listener.incoming() {
+        match stream {
+            // Handled one at a time on purpose: a single Pluto session issues
+            // one request per turn, and serialising them keeps the log readable.
+            Ok(stream) => {
+                if let Err(error) = serve(stream, &turns) {
+                    eprintln!("mock-llm: {error:#}");
+                }
+            }
+            Err(error) => eprintln!("mock-llm: accept failed: {error}"),
+        }
+    }
+    Ok(())
+}
+
+fn serve(mut stream: TcpStream, turns: &[Turn]) -> Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line)?;
+    if request_line.trim().is_empty() {
+        return Ok(());
+    }
+
+    let mut content_length = 0usize;
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header)? == 0 || header.trim().is_empty() {
+            break;
+        }
+        if let Some(value) = header
+            .to_ascii_lowercase()
+            .strip_prefix("content-length:")
+            .map(str::trim)
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            content_length = value;
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    reader.read_exact(&mut body)?;
+
+    let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+    if path.contains("/models") {
+        return respond_json(&mut stream, &models_body());
+    }
+    if !path.contains("/chat/completions") {
+        return respond(&mut stream, "404 Not Found", "text/plain", b"unknown route");
+    }
+
+    // The request carries the whole conversation, so the number of assistant
+    // messages already in it is the index of the reply being requested.
+    let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let served = request["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|message| message["role"] == "assistant")
+                .count()
+        })
+        .unwrap_or(0);
+
+    let turn = turns.get(served);
+    eprintln!(
+        "-> turn {served}{}",
+        match turn {
+            Some(turn) if !turn.tool_calls.is_empty() => format!(
+                " ({} tool call(s): {})",
+                turn.tool_calls.len(),
+                turn.tool_calls
+                    .iter()
+                    .map(|call| call.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Some(_) => " (text)".to_string(),
+            None => " (past the end — closing the turn)".to_string(),
+        }
+    );
+
+    stream_turn(&mut stream, turn)
+}
+
+fn stream_turn(stream: &mut TcpStream, turn: Option<&Turn>) -> Result<()> {
+    let headers = "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream\r\n\
+         Cache-Control: no-cache\r\n\
+         Connection: close\r\n\r\n";
+    stream.write_all(headers.as_bytes())?;
+
+    // Past the end of the recording: end the turn cleanly rather than hanging,
+    // so a session that outlives the transcript still reaches Idle.
+    let Some(turn) = turn else {
+        send(stream, &finish("stop"))?;
+        send(stream, &usage_chunk())?;
+        stream.write_all(b"data: [DONE]\n\n")?;
+        return stream.flush().map_err(Into::into);
+    };
+
+    if let Some(reasoning) = &turn.reasoning {
+        for piece in chunks_of(reasoning) {
+            send(
+                stream,
+                &chunk(
+                    ChunkDelta {
+                        reasoning: Some(serde_json::Value::String(piece)),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+            )?;
+        }
+    }
+
+    // Split rather than sent whole: a single-chunk response would never
+    // exercise the incremental rendering or the streaming assembler.
+    for piece in chunks_of(&turn.content) {
+        send(
+            stream,
+            &chunk(
+                ChunkDelta {
+                    content: Some(piece),
+                    ..Default::default()
+                },
+                None,
+            ),
+        )?;
+    }
+
+    if turn.tool_calls.is_empty() {
+        send(stream, &finish("stop"))?;
+    } else {
+        for (index, call) in turn.tool_calls.iter().enumerate() {
+            // Id and name first, arguments in a second delta: that is how a
+            // real endpoint splits them, and it is what the assembler is for.
+            let opening = ChunkDelta {
+                tool_calls: Some(vec![ChunkToolCall {
+                    index: index as u32,
+                    id: Some(call.id.clone()),
+                    call_type: None,
+                    function: Some(ChunkFunction {
+                        name: Some(call.name.clone()),
+                        arguments: None,
+                    }),
+                }]),
+                ..Default::default()
+            };
+            send(stream, &chunk(opening, None))?;
+
+            for piece in chunks_of(&call.args) {
+                let argument = ChunkDelta {
+                    tool_calls: Some(vec![ChunkToolCall {
+                        index: index as u32,
+                        id: None,
+                        call_type: None,
+                        function: Some(ChunkFunction {
+                            name: None,
+                            arguments: Some(piece),
+                        }),
+                    }]),
+                    ..Default::default()
+                };
+                send(stream, &chunk(argument, None))?;
+            }
+        }
+        send(stream, &finish("tool_calls"))?;
+    }
+
+    send(stream, &usage_chunk())?;
+    stream.write_all(b"data: [DONE]\n\n")?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Split text into stream-sized pieces on character boundaries.
+///
+/// Chars rather than bytes: slicing a multi-byte character in half would send
+/// invalid UTF-8, and a recorded transcript is full of `—` and box drawing.
+fn chunks_of(text: &str) -> Vec<String> {
+    const PIECE: usize = 24;
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let characters: Vec<char> = text.chars().collect();
+    characters
+        .chunks(PIECE)
+        .map(|piece| piece.iter().collect())
+        .collect()
+}
+
+fn chunk(delta: ChunkDelta, finish_reason: Option<&str>) -> StreamChunk {
+    StreamChunk {
+        id: "chatcmpl-mock".to_string(),
+        object: "chat.completion.chunk".to_string(),
+        created: 0,
+        model: "mock/replay".to_string(),
+        choices: vec![ChunkChoice {
+            index: 0,
+            delta,
+            finish_reason: finish_reason.map(str::to_string),
+            native_finish_reason: None,
+        }],
+        usage: None,
+    }
+}
+
+fn finish(reason: &str) -> StreamChunk {
+    chunk(ChunkDelta::default(), Some(reason))
+}
+
+/// The trailing usage-only chunk, which carries an empty `choices` array.
+fn usage_chunk() -> StreamChunk {
+    let mut chunk = chunk(ChunkDelta::default(), None);
+    chunk.choices.clear();
+    chunk.usage = Some(ChunkUsage {
+        prompt_tokens: 1_000,
+        completion_tokens: 250,
+        total_tokens: 1_250,
+    });
+    chunk
+}
+
+fn send(stream: &mut TcpStream, chunk: &StreamChunk) -> Result<()> {
+    let payload = serde_json::to_string(chunk)?;
+    stream.write_all(format!("data: {payload}\n\n").as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn models_body() -> String {
+    serde_json::json!({
+        "object": "list",
+        "data": [{
+            "id": "mock/replay",
+            "object": "model",
+            "context_length": 200_000,
+        }],
+    })
+    .to_string()
+}
+
+fn respond_json(stream: &mut TcpStream, body: &str) -> Result<()> {
+    respond(stream, "200 OK", "application/json", body.as_bytes())
+}
+
+fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) -> Result<()> {
+    stream.write_all(
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    )?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    Ok(())
+}

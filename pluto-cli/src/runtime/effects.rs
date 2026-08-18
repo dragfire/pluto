@@ -17,7 +17,10 @@ use crate::ui::contract::SessionLaunch;
 use crate::ui::contract::{PromptDispatch, UiEffect};
 use crate::ui::model::Screen;
 use crate::ui::model::StatusLine;
+use crate::ui::permissions_picker::GrantChoice;
 use crate::ui::session_picker::SessionChoice;
+use std::time::SystemTime;
+use pluto_engine::tools::{ApprovalReason, GrantKey, GrantScope};
 use pluto_tui::theme::ThemeCatalog;
 
 /// The dependencies effect execution draws on that never change over a run.
@@ -234,6 +237,66 @@ impl EffectDeps {
             UiEffect::ResumeSession { id } => {
                 ExecutionOutcome::LaunchSession(SessionLaunch::Resume { session_id: id })
             }
+            UiEffect::OpenPermissionsPicker => {
+                // Same split as `OpenResumePicker`: an async store read the
+                // reducer cannot perform, spawned here and returned as a
+                // command, so effects keep taking `&Screen`.
+                let runner = Arc::clone(&self.runner);
+                let control = self.control.clone();
+                let task = tokio::spawn(async move {
+                    let grants = match runner.list_grants().await {
+                        Ok(grants) => grants.iter().map(grant_choice).collect(),
+                        Err(error) => {
+                            // Not fatal — the picker opens with an empty list
+                            // and Esc still works — but spoken, so an empty
+                            // list is never silently mistaken for "no grants".
+                            tracing::warn!(%error, "could not list grants for /permissions");
+                            Vec::new()
+                        }
+                    };
+                    if control
+                        .send(crate::control::UiCommand::PermissionsPicker(grants))
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("grant listing finished after the UI closed");
+                    }
+                });
+                self.tasks.register("permissions_picker", task);
+                ExecutionOutcome::Continue
+            }
+            UiEffect::RevokeGrant { id } => {
+                let runner = Arc::clone(&self.runner);
+                let control = self.control.clone();
+                let task = tokio::spawn(async move {
+                    let parsed = match id.parse::<pluto_engine::history::GrantId>() {
+                        Ok(parsed) => parsed,
+                        Err(error) => {
+                            tracing::warn!(%error, grant = %id, "not a revocable grant id");
+                            return;
+                        }
+                    };
+                    match runner.revoke_grant(parsed).await {
+                        // The row is dropped only here, so a refused delete
+                        // leaves the grant visible rather than looking gone
+                        // while the next session still honors it.
+                        Ok(()) => {
+                            if control
+                                .send(crate::control::UiCommand::GrantRevoked(id))
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!("grant revocation finished after the UI closed");
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, grant = %id, "could not revoke the grant")
+                        }
+                    }
+                });
+                self.tasks.register("revoke_grant", task);
+                ExecutionOutcome::Continue
+            }
             UiEffect::PlanHandoff { .. } => {
                 tracing::warn!("plan handoff effect reached runtime without reducer resolution");
                 ExecutionOutcome::Continue
@@ -377,5 +440,68 @@ fn persist_ui_config(screen: &Screen, selection: &ThemeSelection, cli_state: &Cl
     }
     if let Err(error) = CliConfig::persist_ui_activity_detail(config_path, screen.activity_detail) {
         tracing::warn!(%error, "failed to persist activity detail");
+    }
+}
+
+/// Render one stored grant for the `/permissions` list.
+///
+/// The display boundary: `ui/` is handed finished text and never sees an
+/// engine type, exactly as `SessionSummary` becomes a `SessionChoice` above.
+/// Whether a grant is a prefix travels as a flag rather than as a "…" already
+/// baked into the string, because the picker decides how to mark it.
+fn grant_choice(stored: &pluto_engine::history::StoredGrant) -> GrantChoice {
+    let (covers, prefix) = match stored.rule.key() {
+        GrantKey::Argv(argv) => (argv.join(" "), true),
+        GrantKey::Exact(command) => (command.clone(), false),
+        // Unreachable: a rule cannot be built from an opaque key, and the
+        // store refuses one. Rendered rather than skipped so a row that
+        // somehow existed is visible and revocable instead of invisible and
+        // permanent.
+        GrantKey::Opaque => ("(not reusable)".to_string(), false),
+    };
+    let expires_in = match stored.rule.scope() {
+        GrantScope::Workspace { expires_at } => expires_at
+            .duration_since(SystemTime::now())
+            .map(humanize)
+            // Already expired but not yet pruned. Saying so beats a "0m" that
+            // reads like a grant still doing something.
+            .unwrap_or_else(|_| "expired".to_string()),
+        // A session rule has no row, so this cannot come from the store.
+        GrantScope::Session => "this session".to_string(),
+    };
+    // Only the reason that changes what the row means gets a label. Nearly
+    // every grant exists because no sandbox runner is configured, so printing
+    // that on each row would repeat one constant string down the list and
+    // crowd out the expiry — while burying the rows where the model asked to
+    // leave the sandbox, which are the ones worth spotting.
+    let reason = match stored.rule.reason() {
+        ApprovalReason::ExplicitHostRequest => {
+            Some(ApprovalReason::ExplicitHostRequest.to_string())
+        }
+        ApprovalReason::SandboxUnavailable => None,
+        // Network access is its own privilege level, and unlike the routine
+        // sandbox case it is not what most grants are for — so it earns a
+        // label on the row.
+        ApprovalReason::ExternalNetworkRequest => {
+            Some(ApprovalReason::ExternalNetworkRequest.to_string())
+        }
+    };
+    GrantChoice::new(
+        stored.id.to_string(),
+        stored.rule.tool(),
+        covers,
+        prefix,
+        reason,
+        expires_in,
+    )
+}
+
+/// Coarse remaining-time text: hours and minutes, or minutes alone under an
+/// hour. Seconds would be false precision on an eight-hour grant.
+fn humanize(left: std::time::Duration) -> String {
+    let minutes = left.as_secs() / 60;
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes}m"),
+        (hours, minutes) => format!("{hours}h {minutes:02}m"),
     }
 }
