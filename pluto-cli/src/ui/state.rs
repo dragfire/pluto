@@ -1576,6 +1576,15 @@ mod tests {
     }
 
     #[test]
+    fn multiline_paste_keeps_newlines_in_the_composer() {
+        let mut state = UiState::new(test_registry());
+        let pasted = "const first = 1;\nconst second = 2;\nsecond + first";
+
+        assert!(state.reduce(UiEvent::Paste(pasted.to_string())).is_empty());
+        assert_eq!(state.screen().input_chars(), pasted);
+    }
+
+    #[test]
     fn escape_closes_an_overlay_without_reaching_the_composer() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().open_model_picker();

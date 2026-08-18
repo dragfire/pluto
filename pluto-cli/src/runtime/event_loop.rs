@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures::StreamExt;
 use tokio::sync::{mpsc, watch};
 use pluto_engine::agent::{AgentEvent, AgentRunner};
@@ -168,6 +168,15 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         state.restore_transcript(&resumed, super::bootstrap::RESUMED_BLOCKS_SHOWN);
     }
     crossterm::terminal::enable_raw_mode()?;
+    // Bracketed paste keeps a paste as one payload. Without it, crossterm's
+    // raw-mode parser turns each pasted LF into Ctrl-J; the ordinary key path
+    // then renders that control character as `j` and repaints once per byte.
+    if let Err(error) = enable_bracketed_paste() {
+        if let Err(restore) = crossterm::terminal::disable_raw_mode() {
+            tracing::warn!(%restore, "could not leave raw mode after enabling bracketed paste failed");
+        }
+        return Err(error).context("failed to enable bracketed paste");
+    }
     let (initial_width, initial_height) = crossterm::terminal::size().unwrap_or((80, 24));
     // Cursor position queries consume a terminal response. Perform this before
     // EventStream exists so the event reader cannot race that response.
@@ -196,6 +205,9 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         // Best-effort: `error` is what the caller needs, but a terminal left
         // in raw mode outlives this process, so a failure to restore it is
         // worth a line of its own rather than silence.
+        if let Err(restore) = disable_bracketed_paste() {
+            tracing::warn!(%restore, "could not disable bracketed paste after a render failure");
+        }
         if let Err(restore) = crossterm::terminal::disable_raw_mode() {
             tracing::warn!(%restore, "could not leave raw mode after a render failure");
         }
@@ -467,9 +479,11 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         }
     }
 
-    // Raw mode is off here either way, so the bootstrap's next `run_app` (for
-    // a resume) starts from a clean terminal. Whether the frame is left behind
-    // in the scrollback depends on this being a real exit or a restart.
+    // Restore terminal input modes here either way, so the bootstrap's next
+    // `run_app` (for a resume) starts from a clean terminal. Whether the frame
+    // is left behind in the scrollback depends on this being a real exit or a
+    // restart.
+    let bracketed_paste_result = disable_bracketed_paste();
     let raw_mode_result = crossterm::terminal::disable_raw_mode();
 
     if resume_next.is_some() {
@@ -478,6 +492,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         // iterate redraws the entire frame — and the parting hint would point
         // back at the session we are leaving, so both are skipped.
         result?;
+        bracketed_paste_result?;
         raw_mode_result?;
         return Ok(resume_next);
     }
@@ -496,6 +511,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         exit_epilogue(host.renderer.rows_below_cursor(), hint.as_deref())
     );
     result?;
+    bracketed_paste_result?;
     raw_mode_result?;
     Ok(None)
 }
@@ -781,14 +797,14 @@ async fn handle_terminal_event(
     deps: &EffectDeps,
     host: &mut HostState,
 ) -> Result<(bool, ExecutionOutcome)> {
-    match event {
-        crossterm::event::Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press => {
-            let effects = state.reduce(UiEvent::Key(translate_key(key)));
+    match translate_terminal_event(event) {
+        Some(TerminalEvent::Input(input)) => {
+            let effects = state.reduce(input);
             execute_effects(effects, PromptDispatch::SubmitToRunner, state, deps, host)
                 .await
                 .map(|outcome| (true, outcome))
         }
-        crossterm::event::Event::Resize(width, height) => {
+        Some(TerminalEvent::Resize { width, height }) => {
             let _ = state.reduce(UiEvent::Resize { width, height });
             host.renderer.observe_resize(
                 width,
@@ -798,8 +814,44 @@ async fn handle_terminal_event(
             );
             Ok((true, ExecutionOutcome::Continue))
         }
-        _ => Ok((false, ExecutionOutcome::Continue)),
+        None => Ok((false, ExecutionOutcome::Continue)),
     }
+}
+
+/// Translate terminal events at the application boundary. Bracketed paste must
+/// remain one owned event so embedded newlines are data, not key sequences,
+/// and a large paste causes one reducer/render pass rather than one pass per
+/// character.
+#[derive(Debug, PartialEq)]
+enum TerminalEvent {
+    Input(UiEvent),
+    Resize { width: u16, height: u16 },
+}
+
+fn translate_terminal_event(event: crossterm::event::Event) -> Option<TerminalEvent> {
+    match event {
+        crossterm::event::Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press => {
+            Some(TerminalEvent::Input(UiEvent::Key(translate_key(key))))
+        }
+        crossterm::event::Event::Paste(text) => Some(TerminalEvent::Input(UiEvent::Paste(text))),
+        crossterm::event::Event::Resize(width, height) => {
+            Some(TerminalEvent::Resize { width, height })
+        }
+        crossterm::event::Event::FocusGained
+        | crossterm::event::Event::FocusLost
+        | crossterm::event::Event::Mouse(_)
+        | crossterm::event::Event::Key(_) => None,
+    }
+}
+
+fn enable_bracketed_paste() -> std::io::Result<()> {
+    let mut stdout = std::io::stdout();
+    crossterm::execute!(stdout, crossterm::event::EnableBracketedPaste)
+}
+
+fn disable_bracketed_paste() -> std::io::Result<()> {
+    let mut stdout = std::io::stdout();
+    crossterm::execute!(stdout, crossterm::event::DisableBracketedPaste)
 }
 
 async fn handle_ui_message(
@@ -927,10 +979,10 @@ fn sandbox_notice(auto_approve: bool, has_runner: bool) -> Option<&'static str> 
 #[cfg(test)]
 mod tests {
     use super::{
-        RESIZE_FOLLOWUP_DELAY, RESIZE_PREVIEW_INTERVAL, exit_epilogue, resume_hint, sandbox_notice,
-        translate_key,
+        RESIZE_FOLLOWUP_DELAY, RESIZE_PREVIEW_INTERVAL, TerminalEvent, exit_epilogue, resume_hint,
+        sandbox_notice, translate_key, translate_terminal_event,
     };
-    use crate::ui::contract::Key;
+    use crate::ui::contract::{Key, UiEvent};
 
     /// The full matrix, not just the interesting corner. Three of these four
     /// must stay silent, and each is silent for a different reason: a
@@ -991,6 +1043,17 @@ mod tests {
         assert_eq!(
             translate_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
             Key::ShiftDown
+        );
+    }
+
+    #[test]
+    fn bracketed_paste_is_forwarded_as_one_event_with_literal_newlines() {
+        let pasted = "first line\nsecond line\nthird line";
+        let event = crossterm::event::Event::Paste(pasted.to_string());
+
+        assert_eq!(
+            translate_terminal_event(event),
+            Some(TerminalEvent::Input(UiEvent::Paste(pasted.to_string())))
         );
     }
 

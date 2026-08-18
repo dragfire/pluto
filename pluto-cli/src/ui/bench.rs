@@ -9,8 +9,10 @@ use pluto_engine::config::ModelDescriptor;
 use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
+use crate::ui::contract::{Reducer, UiEvent};
 use crate::ui::model::{ActivityDetail, Screen, UiLayout};
 use crate::ui::provider_setup::ProviderOption;
+use crate::ui::state::UiState;
 use crate::ui::view;
 use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
@@ -53,6 +55,10 @@ pub fn benchmark_registry() -> Arc<CommandRegistry> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workload {
     Keystroke,
+    /// One multiline bracketed-paste event through the production reducer and
+    /// frame path. This is intentionally one event: the terminal adapter no
+    /// longer turns each pasted character into a separate repaint.
+    BracketedPaste,
     /// First Ctrl-C while a slash palette is open: preserve the transient UI
     /// and composer while adding the timed exit-confirmation row.
     ExitConfirmation,
@@ -159,6 +165,9 @@ impl RenderCase {
                 screen.on_text_chunk("A stable live answer above the input.".repeat(4));
                 screen.input = "hello worl".to_string();
                 screen.input.push('d');
+            }
+            Workload::BracketedPaste => {
+                screen.input = BRACKETED_PASTE_TEXT.to_string();
             }
             Workload::ExitConfirmation => {
                 screen.set_input_with_registry("/theme", &registry);
@@ -613,6 +622,9 @@ pub fn plan(frame: &RenderFrame) -> usize {
 }
 
 pub fn new_end_to_end(mut case: RenderCase) -> usize {
+    if case.workload == Workload::BracketedPaste {
+        return new_bracketed_paste_cycle(case.registry, case.screen.layout, case.size);
+    }
     if case.workload == Workload::Resize {
         return new_resize_cycle(case);
     }
@@ -732,6 +744,39 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
             previous_approval = next;
         }
     }
+    driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
+}
+
+const BRACKETED_PASTE_TEXT: &str = concat!(
+    "// A multiline paste should arrive as one reducer event.\n",
+    "fn pasted_source() -> &'static str {\n",
+    "    \"literal newlines stay intact\"\n",
+    "}\n",
+);
+
+fn new_bracketed_paste_cycle(
+    registry: Arc<CommandRegistry>,
+    layout: UiLayout,
+    size: Size,
+) -> usize {
+    let mut state = UiState::new(registry);
+    state.apply_config(Some(layout));
+    assert!(
+        state
+            .reduce(UiEvent::Paste(BRACKETED_PASTE_TEXT.to_owned()))
+            .is_empty(),
+        "composer paste should only mutate UI state"
+    );
+
+    let compiler = FrameCompiler::new(Theme::dark());
+    let frame = compiler.compile_layout(
+        state.render_frame(compiler.theme(), size.width, size.height),
+        size,
+    );
+    let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+    driver
+        .render(&frame, &RenderFrame::default())
+        .expect("virtual frame driver");
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
 }
 
@@ -1082,6 +1127,18 @@ mod tests {
             UiLayout::Transcript,
             Size::new(120, 40),
             Arc::clone(&registry),
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn bracketed_paste_workload_runs_through_the_production_reducer() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::BracketedPaste,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            registry,
         ));
         assert!(rows > 0);
     }
