@@ -107,7 +107,14 @@ mod tests {
             .lines
             .iter()
             .filter(|l| l.region == Region::Cement)
-            .map(|l| (l.cement_id.unwrap_or(0), l.spans[0].text().to_string()))
+            // Every span, not just the first: an echo row leads with its own
+            // marker span, so the words live past it.
+            .map(|l| {
+                (
+                    l.cement_id.unwrap_or(0),
+                    l.spans.iter().map(|span| span.text()).collect::<String>(),
+                )
+            })
             .collect();
         assert_eq!(cement.len(), 3);
         assert!(cement.iter().any(|(id, t)| *id == 1 && t.contains("hello")));
@@ -198,7 +205,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 (Some(1), String::new()),
-                (Some(2), "› next prompt".to_string())
+                (Some(2), "❯ next prompt".to_string())
             ]
         );
 

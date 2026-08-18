@@ -67,7 +67,7 @@ impl RegionView for SessionPickerView {
                         if selected {
                             ctx.theme.status
                         } else {
-                            ctx.theme.user
+                            ctx.theme.foreground
                         },
                     )],
                     cement_id: None,

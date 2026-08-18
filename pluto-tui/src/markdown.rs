@@ -380,8 +380,11 @@ impl<'a> Renderer<'a> {
                     )]);
                 }
                 self.prefixes.push(vec![Span::plain("  ")]);
+                // The block's base ink, matching the highlighter's own default
+                // (see `syntax_theme`) so a highlighted block and an
+                // unhighlightable one read as the same kind of thing.
                 self.styles.push(Style {
-                    foreground: Some(self.theme.tool_call),
+                    foreground: Some(self.theme.assistant),
                     ..Default::default()
                 });
                 self.code = Some(CodeBlock {
@@ -829,6 +832,21 @@ fn syntax_color(color: TerminalColor) -> syntect::highlighting::Color {
 /// the boundary means syntax highlighting remains semantic and custom Pluto
 /// themes still control the resulting terminal colors.
 fn syntax_theme(theme: &Theme) -> SyntectTheme {
+    // Four inks, deliberately. An earlier version colored six scopes and left
+    // the *default* foreground on the accent, so every token matching none of
+    // them — punctuation, operators, identifiers, every variable and property
+    // name — came out in the accent too. That is most of the characters in real
+    // code, which is how a code block became a wall of one color that no theme
+    // switch could fix: every theme defines an accent, so the switch only
+    // changed which color flooded the block.
+    //
+    // Functions and types are deliberately absent: they render as body text,
+    // like the identifiers they sit among. Distinguishing them cost two more
+    // inks in a block that already had five, and the reader can see a call from
+    // its parentheses.
+    //
+    // Bold is confined to keywords for the same reason. Weight applied to a
+    // large share of tokens stops being emphasis and becomes texture.
     let scopes = [
         ("comment", theme.muted, FontStyle::ITALIC),
         (
@@ -842,16 +860,6 @@ fn syntax_theme(theme: &Theme) -> SyntectTheme {
             FontStyle::empty(),
         ),
         ("keyword | storage", theme.status, FontStyle::BOLD),
-        (
-            "entity.name.function | support.function",
-            theme.assistant,
-            FontStyle::BOLD,
-        ),
-        (
-            "entity.name.type | support.type",
-            theme.tool_call,
-            FontStyle::BOLD,
-        ),
     ]
     .into_iter()
     .filter_map(|(selector, color, font_style)| {
@@ -876,7 +884,10 @@ fn syntax_theme(theme: &Theme) -> SyntectTheme {
     SyntectTheme {
         name: Some("Pluto".to_string()),
         settings: ThemeSettings {
-            foreground: Some(syntax_color(theme.tool_call)),
+            // Body ink, not the accent: this is what every unscoped token gets,
+            // so it is the ink the block is mostly written in. Code is text
+            // first and syntax second.
+            foreground: Some(syntax_color(theme.assistant)),
             ..Default::default()
         },
         scopes,
@@ -929,8 +940,11 @@ fn merge_spans(spans: impl IntoIterator<Item = Span>) -> Row {
 /// responsible for caching: a fresh syntect theme and `HighlightLines` are
 /// built per call, which is fine once per code block but not once per frame.
 pub fn highlight_code(source: &str, language: Option<&str>, theme: &Theme) -> Vec<Row> {
+    // A block with no language, no syntax, or a failed parse is plain text, and
+    // renders as plain text. Inking it with the accent said "this is special" of
+    // the one case the highlighter could tell us nothing about.
     let fallback = Style {
-        foreground: Some(theme.tool_call),
+        foreground: Some(theme.assistant),
         ..Default::default()
     };
     let source = source.trim_end_matches('\n');
@@ -1272,11 +1286,56 @@ mod tests {
         }
     }
 
+    /// A block the highlighter cannot parse is plain text and renders as plain
+    /// text, in the same ink a parsed block uses for everything it has nothing
+    /// to say about.
     #[test]
     fn unknown_fenced_language_keeps_plain_code_fallback() {
         let theme = Theme::dark();
         let rows = render("```not-a-language\nfn main() {}\n```", 80, &theme);
-        assert_eq!(style_of(&rows, "fn main").foreground, Some(theme.tool_call));
+        assert_eq!(style_of(&rows, "fn main").foreground, Some(theme.assistant));
+    }
+
+    /// Body ink is a code block's default; only the four scopes that carry
+    /// meaning depart from it, and the accent — UI chrome, meaning "a tool ran"
+    /// — appears nowhere inside one.
+    ///
+    /// The default ink is most of the characters in real code, so getting it
+    /// wrong colors the whole block and no theme switch can undo it.
+    #[test]
+    fn code_blocks_are_body_ink_with_only_meaningful_scopes_colored() {
+        let theme = Theme::dark();
+        let rows = render(
+            "```rust\nlet baseUrl: String = compute(x, 1); // note\n```",
+            80,
+            &theme,
+        );
+        // Unscoped tokens — an identifier, a type position, a call — are text.
+        for plain in ["baseUrl", "String", "compute"] {
+            assert_eq!(
+                style_of(&rows, plain).foreground,
+                Some(theme.assistant),
+                "{plain} should be body ink"
+            );
+        }
+        // The scopes that do carry meaning still do.
+        assert_eq!(style_of(&rows, "let").foreground, Some(theme.status));
+        assert_eq!(style_of(&rows, "1").foreground, Some(theme.reasoning));
+        assert_eq!(style_of(&rows, "note").foreground, Some(theme.muted));
+        // Weight is confined to keywords, so it still reads as emphasis.
+        assert!(style_of(&rows, "let").attributes.bold);
+        assert!(!style_of(&rows, "compute").attributes.bold);
+        // Nothing in the block wears the accent.
+        for row in &rows {
+            for span in row {
+                assert!(
+                    !matches!(span, Span::Styled { style, .. }
+                        if style.foreground == Some(theme.tool_call)),
+                    "accent leaked into a code block: {:?}",
+                    span.text()
+                );
+            }
+        }
     }
 
     #[test]

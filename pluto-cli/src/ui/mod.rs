@@ -1,3 +1,15 @@
+/// The mark introducing the person's prompt: in the composer, in a queued
+/// steer, and on the cemented echo.
+///
+/// One constant rather than a literal at each site — the composer computes its
+/// caret column from this mark's width, so a site that disagreed about the
+/// glyph would put the caret in the wrong column rather than merely look odd.
+///
+/// U+276F is East Asian *Ambiguous*, so a terminal configured to render
+/// ambiguous width as 2 will disagree with `unicode-width`. That was already
+/// true of the U+203A it replaces; it is not a new exposure.
+pub(crate) const PROMPT_MARKER: &str = "\u{276F}";
+
 pub mod agent_picker;
 pub mod bench;
 pub mod command;
@@ -216,7 +228,8 @@ mod regression_seeds {
     use crate::ui::model::Screen;
     use crate::ui::test_utils::norm;
     use crate::ui::view;
-    use pluto_engine::agent::{AgentEvent, ToolStatus};
+    use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
+    use pluto_engine::tools::ApprovalReason;
     use pluto_tui::backend::CrosstermBackend;
     use pluto_tui::driver::FrameDriver;
     use pluto_tui::frame::FrameCompiler;
@@ -368,7 +381,7 @@ mod regression_seeds {
             "the transcript does not explain why the turn ended: {rendered:?}"
         );
         assert!(
-            rendered.contains("│ ›"),
+            rendered.contains("│ ❯"),
             "cancellation did not restore the composer: {rendered:?}"
         );
         assert!(!screen.is_busy());
@@ -422,6 +435,112 @@ mod regression_seeds {
         );
     }
 
+    /// A long approval palette can exceed the terminal height. Its command is
+    /// multiline, so every source newline must become a logical row; otherwise
+    /// the terminal advances farther than the frame believes and the collapse
+    /// leaves stale rows that look like earlier activity rails.
+    #[test]
+    fn multiline_approval_collapse_does_not_duplicate_growing_activity_rail() {
+        let size = Size::new(100, 24);
+        let compiler = FrameCompiler::new(Theme::dark());
+        let mut screen = Screen::new();
+        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+
+        let long_command = r#"for url in \
+  "https://raw.githubusercontent.com/anomalyco/opencode/main/packages/opencode/src/permission/index.ts" \
+  "https://raw.githubusercontent.com/anomalyco/opencode/main/packages/opencode/src/session/storage.ts" \
+  "https://raw.githubusercontent.com/anomalyco/opencode/main/packages/opencode/src/session/message.ts" \
+  "https://raw.githubusercontent.com/anomalyco/opencode/main/packages/opencode/src/tool/bash.ts" \
+  "https://raw.githubusercontent.com/anomalyco/opencode/main/packages/opencode/src/project/state.ts" \
+  ; do echo "=== $url ==="; curl -fsSL --max-time 20 "$url" 2>&1 | head -80; echo; done"#;
+        screen.on_event(AgentEvent::ApprovalRequested {
+            request_id: "approval".into(),
+            calls: vec![ApprovalCall {
+                id: "approval-call".into(),
+                name: "bash".into(),
+                args: serde_json::json!({"command": long_command}).to_string(),
+                reason: ApprovalReason::ExplicitHostRequest,
+            }],
+        });
+
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        let mut previous = RenderFrame::default();
+        fn render_next(
+            screen: &mut Screen,
+            compiler: &FrameCompiler,
+            driver: &mut FrameDriver<VirtualTerminal>,
+            previous: &mut RenderFrame,
+            size: Size,
+        ) {
+            let content_width =
+                inline_content_width(size.width).expect("fixture has content width");
+            let frame = compiler.compile_layout(
+                view::normalize(screen, compiler.theme(), content_width, size.height),
+                size,
+            );
+            driver.render(&frame, previous).unwrap();
+            *previous = frame;
+        }
+
+        render_next(&mut screen, &compiler, &mut driver, &mut previous, size);
+        assert!(
+            previous
+                .lines
+                .iter()
+                .filter(|line| line.region != pluto_tui::render::Region::Cement)
+                .count()
+                > size.height as usize,
+            "fixture must exercise a clipped approval frame: {:?}",
+            previous.lines
+        );
+        assert!(screen.select_approval(crate::ui::model::ApprovalAction::AllowSession.index()));
+        assert!(screen.confirm_approval().is_some());
+        render_next(&mut screen, &compiler, &mut driver, &mut previous, size);
+
+        screen.on_event(AgentEvent::ToolBatch {
+            calls: (0..3)
+                .map(|index| ToolBatchCall {
+                    id: format!("call-{index}"),
+                    name: "bash".into(),
+                })
+                .collect(),
+        });
+        for index in 0..3 {
+            screen.on_event(AgentEvent::ToolStarted {
+                id: format!("call-{index}"),
+                name: "bash".into(),
+                args: serde_json::json!({
+                    "command": format!("{long_command} # call {index}")
+                })
+                .to_string(),
+            });
+            render_next(&mut screen, &compiler, &mut driver, &mut previous, size);
+
+            let visible = driver.backend().visible_lines();
+            let expected = if index == 0 {
+                "╭─ Working… · 1 tool"
+            } else {
+                match index {
+                    1 => "╭─ Working… · 2 tools",
+                    2 => "╭─ Working… · 3 tools",
+                    _ => unreachable!(),
+                }
+            };
+            assert_eq!(
+                visible
+                    .iter()
+                    .filter(|row| row.starts_with("╭─ Working… ·"))
+                    .count(),
+                1,
+                "activity headings accumulated after call {index}: {visible:?}"
+            );
+            assert!(
+                visible.iter().any(|row| row.starts_with(expected)),
+                "current activity heading is missing after call {index}: {visible:?}"
+            );
+        }
+    }
+
     /// Budget exhaustion is terminal but not a failure. The seed guards the
     /// whole contract in one place: the transcript survives, a tool that never
     /// reported a result stops rendering as running, the approval state is
@@ -471,7 +590,7 @@ mod regression_seeds {
             "the notice must say how to continue: {rendered:?}"
         );
         assert!(
-            rendered.contains("│ ›"),
+            rendered.contains("│ ❯"),
             "exhaustion did not restore the composer: {rendered:?}"
         );
         assert!(
@@ -777,7 +896,7 @@ mod regression_seeds {
             let input_rows: Vec<_> = visible
                 .iter()
                 .enumerate()
-                .filter(|(_, row)| row.contains("│ ›"))
+                .filter(|(_, row)| row.contains("│ ❯"))
                 .collect();
             assert_eq!(thinking_rows, 1, "duplicate thinking row: {visible:?}");
             assert_eq!(input_rows.len(), 1, "duplicate input box: {visible:?}");
@@ -907,7 +1026,7 @@ mod regression_seeds {
         }
         let visible = driver.backend().visible_lines();
         assert_eq!(
-            visible.iter().filter(|line| line.contains("│ ›")).count(),
+            visible.iter().filter(|line| line.contains("│ ❯")).count(),
             1,
             "duplicate composer: {visible:?}"
         );
@@ -1007,11 +1126,11 @@ mod regression_seeds {
             blank_runs, 0,
             "blank rows leaked into scrollback: {scrollback:?}"
         );
-        let mut expected: std::collections::BTreeSet<String> = ["›uniquefirstprompt".to_string()]
+        let mut expected: std::collections::BTreeSet<String> = ["❯uniquefirstprompt".to_string()]
             .into_iter()
             .chain((0..24).map(|line| format!("uniqueansweroneline{line:02}")))
             .collect();
-        expected.insert("›uniquesecondprompt".to_string());
+        expected.insert("❯uniquesecondprompt".to_string());
         expected.extend((0..24).map(|line| format!("uniqueanswertwoline{line:02}")));
         let mut seen = std::collections::BTreeSet::new();
         for row in &scrollback {
@@ -1042,8 +1161,8 @@ mod regression_seeds {
             )
             .collect::<Vec<_>>();
         for (turn, prompt) in [
-            ("one", "›uniquefirstprompt"),
-            ("two", "›uniquesecondprompt"),
+            ("one", "❯uniquefirstprompt"),
+            ("two", "❯uniquesecondprompt"),
         ] {
             assert_eq!(
                 transcript.iter().filter(|row| **row == prompt).count(),
@@ -1481,7 +1600,7 @@ mod regression_seeds {
         // is available for the next prompt.
         assert!(!screen.is_busy());
         assert!(screen.running.is_empty());
-        assert!(lines.iter().any(|line| line.contains("›")));
+        assert!(lines.iter().any(|line| line.contains("❯")));
     }
 
     #[test]

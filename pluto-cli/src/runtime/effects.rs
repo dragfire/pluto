@@ -479,6 +479,12 @@ fn grant_choice(stored: &pluto_engine::history::StoredGrant) -> GrantChoice {
             Some(ApprovalReason::ExplicitHostRequest.to_string())
         }
         ApprovalReason::SandboxUnavailable => None,
+        // Network access is its own privilege level, and unlike the routine
+        // sandbox case it is not what most grants are for — so it earns a
+        // label on the row.
+        ApprovalReason::ExternalNetworkRequest => {
+            Some(ApprovalReason::ExternalNetworkRequest.to_string())
+        }
     };
     GrantChoice::new(
         stored.id.to_string(),

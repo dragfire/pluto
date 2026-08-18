@@ -8,9 +8,9 @@ expression: "text.join(\"\\n\")"
 ╰───────────┴──────────────────────────────────────────────────────────────────╯
 Tip: tip
 
-› refactor the budget
+❯ refactor the budget
 
-✓ Read  {"path":"runner.rs"}
+✓ Read  runner.rs
   fn run_loop() {}
 
 I started the rewrite and
@@ -19,6 +19,6 @@ Stopped: this request reached its limit of 800 model requests after 1600 tool
 calls (2.0 per model request). Send a follow-up message to continue.
 
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ ›                                                                            │
+│ ❯                                                                            │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 [build]  transcript  ctx 0/200k  in 0  out 0

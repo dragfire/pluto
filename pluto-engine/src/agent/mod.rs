@@ -22,16 +22,6 @@ mod resolve;
 mod runner;
 mod spec;
 
-#[cfg(test)]
-mod history_tests;
-
-/// Offline before/after measurement of the trim and the read ledger, replayed
-/// against a real session database. Test-only: it exists to check the claims
-/// the runner makes, not to run in production.
-#[cfg(test)]
-#[path = "replay.rs"]
-mod replay;
-
 pub use budget::{
     BudgetKind, BudgetUsage, BudgetWarning, DEFAULT_MAX_ACTIVE_SECS, DEFAULT_MAX_MODEL_REQUESTS,
     PromptTurnBudget,

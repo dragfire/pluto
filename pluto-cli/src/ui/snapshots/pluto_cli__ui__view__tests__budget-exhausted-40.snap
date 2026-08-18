@@ -8,9 +8,9 @@ session  session-id
 ────────────────────────────────────────
 Tip: tip
 
-› refactor the budget
+❯ refactor the budget
 
-✓ Read  {"path":"runner.rs"}
+✓ Read  runner.rs
   fn run_loop() {}
 
 I started the rewrite and
@@ -21,7 +21,7 @@ calls (2.0 per model request). Send a
 follow-up message to continue.
 
 ╭──────────────────────────────────────╮
-│ ›                                    │
+│ ❯                                    │
 ╰──────────────────────────────────────╯
 [build]  transcript  ctx 0/200k  in 0  
 out 0

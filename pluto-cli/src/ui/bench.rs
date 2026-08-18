@@ -907,11 +907,6 @@ fn batch_read_result(index: usize) -> AgentEvent {
     }
 }
 
-/// The `mutation_report` JSON a `write_file` returns, shaped like the engine's
-/// (`pluto_engine::tools::diff`): several hunks of context, deletions and
-/// insertions, past `toolview::MAX_DIFF_BODY_LINES` so the render walks a whole
-/// diff to number a truncated body — and starting far enough into the file that
-/// the gutter is several columns wide.
 /// A `list_directory` result as the engine's `Listing` serializes one. Long
 /// enough that deserializing it is not free — the per-frame truncation check
 /// parses this for every cemented listing on every frame.
@@ -938,6 +933,12 @@ fn long_command() -> String {
     )
 }
 
+/// The `mutation_report` JSON a `write_file` returns, shaped like the engine's
+/// (`pluto_engine::tools::diff`): four hunks of context, deletions and
+/// insertions, starting far enough into the file that the gutter is several
+/// columns wide. Forty rows, all of which now render — a mutation has no body
+/// budget — so the workload walks and numbers the whole diff, as production
+/// does.
 fn mutation_report() -> String {
     let mut diff = String::new();
     for hunk in 0..4 {

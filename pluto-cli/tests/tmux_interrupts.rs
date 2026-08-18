@@ -79,7 +79,7 @@ async fn a_first_run_offers_provider_setup_instead_of_an_unknown_provider_error(
         "the refusal must name the remedy:\n{pane}"
     );
     assert!(
-        pane.contains("│ › hello"),
+        pane.contains("│ ❯ hello"),
         "the refused prompt must stay in the composer:\n{pane}"
     );
 
@@ -137,7 +137,7 @@ async fn an_unusable_provider_starts_the_session_and_names_the_reason() {
     session.send_enter().unwrap();
     let pane = session.capture_until(TIMEOUT, |pane| pane.contains("Not sent"));
     assert!(
-        pane.contains("│ › hello"),
+        pane.contains("│ ❯ hello"),
         "the prompt was discarded:\n{pane}"
     );
 
@@ -183,7 +183,7 @@ async fn a_broken_section_warns_without_costing_the_working_provider() {
     )
     .expect("launch Pluto with one working and one broken provider");
 
-    let pane = session.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    let pane = session.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
     assert!(
         pane.contains("broken"),
         "the unusable section must still be reported:\n{pane}"
@@ -286,7 +286,7 @@ async fn every_persisted_setting_survives_a_restart() {
 
     // The half a file check cannot make: that the next session reads them.
     let second = launch(home);
-    let pane = second.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    let pane = second.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
     assert!(
         !pane.contains("Select a model") && !pane.contains("No model selected"),
         "the saved model did not survive the restart:\n{pane}"
@@ -366,7 +366,7 @@ async fn choosing_the_first_model_is_saved_and_the_next_launch_skips_the_picker(
     // The second process is the point: a saved choice means no picker, and a
     // composer that is ready for a prompt rather than for another decision.
     let second = spec(home);
-    let pane = second.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    let pane = second.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
     assert!(
         !pane.contains("Select a model"),
         "the picker reopened despite a saved model:\n{pane}"
@@ -416,9 +416,9 @@ async fn escape_cancels_provider_request_and_permits_another_prompt() {
     )
     .expect("launch Pluto in tmux");
 
-    let initial = session.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    let initial = session.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
     assert!(
-        initial.contains("│ ›"),
+        initial.contains("│ ❯"),
         "editable composer did not appear:\n{initial}"
     );
     session.send_text("first cancellation prompt").unwrap();
@@ -435,7 +435,7 @@ async fn escape_cancels_provider_request_and_permits_another_prompt() {
     let idle = session.capture_until(TIMEOUT, |pane| {
         pane.contains("first cancellation prompt")
             && pane.contains("steer restored after cancellation")
-            && pane.contains("│ ›")
+            && pane.contains("│ ❯")
             && pane.contains("Interrupted")
             && !pane.contains("Thinking")
             && !pane.contains("Cancelling")
@@ -443,7 +443,7 @@ async fn escape_cancels_provider_request_and_permits_another_prompt() {
     assert!(
         idle.contains("first cancellation prompt")
             && idle.contains("steer restored after cancellation")
-            && idle.contains("│ ›")
+            && idle.contains("│ ❯")
             && idle.contains("Interrupted")
             && !idle.contains("Thinking")
             && !idle.contains("Cancelling"),
@@ -487,9 +487,9 @@ async fn cancelled_provider_turn_resumes_idle_with_history_and_accepts_a_new_pro
     let base_url = format!("{}/v1", mock_server.uri());
     let home = IsolatedHome::openai(&base_url);
     let first = launch_openai(home.clone(), workspace, Vec::new());
-    let initial = first.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    let initial = first.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
     assert!(
-        initial.contains("│ ›"),
+        initial.contains("│ ❯"),
         "editable composer did not appear:\n{initial}"
     );
 
@@ -662,14 +662,14 @@ async fn escape_during_real_bash_kills_the_process_tree_and_restores_idle() {
     session.send_escape().unwrap();
     let cancelled = session.capture_until(TIMEOUT, |pane| {
         pane.contains("run a cancellable process tree")
-            && pane.contains("│ ›")
+            && pane.contains("│ ❯")
             && pane.contains("Interrupted")
             && !pane.contains("Thinking")
             && !pane.contains("Cancelling")
             && !pane.contains("Run this command?")
     });
     assert!(
-        cancelled.contains("│ ›")
+        cancelled.contains("│ ❯")
             && cancelled.contains("Interrupted")
             && !cancelled.contains("Thinking")
             && !cancelled.contains("Cancelling")
@@ -711,13 +711,13 @@ async fn cancelled_bash_turn_resumes_idle_without_restarting_the_command() {
     first.send_escape().unwrap();
     let cancelled = first.capture_until(TIMEOUT, |pane| {
         pane.contains("persist this cancelled tool turn")
-            && pane.contains("│ ›")
+            && pane.contains("│ ❯")
             && pane.contains("Interrupted")
             && !pane.contains("Thinking")
             && !pane.contains("Cancelling")
     });
     assert!(
-        cancelled.contains("│ ›") && cancelled.contains("Interrupted"),
+        cancelled.contains("│ ❯") && cancelled.contains("Interrupted"),
         "tool cancellation did not settle:\n{cancelled}"
     );
     wait_for_process_exit(pid, &first).await;
@@ -727,14 +727,14 @@ async fn cancelled_bash_turn_resumes_idle_without_restarting_the_command() {
     let resumed = launch_openai(home, workspace, vec!["--resume".into()]);
     let restored = resumed.capture_until(TIMEOUT, |pane| {
         pane.contains("persist this cancelled tool turn")
-            && pane.contains("│ ›")
+            && pane.contains("│ ❯")
             && !pane.contains("Thinking")
             && !pane.contains("Cancelling")
             && !pane.contains("Run this command?")
     });
     assert!(
         restored.contains("persist this cancelled tool turn")
-            && restored.contains("│ ›")
+            && restored.contains("│ ❯")
             && !restored.contains("Thinking")
             && !restored.contains("Cancelling")
             && !restored.contains("Run this command?"),
@@ -787,13 +787,13 @@ async fn escape_at_approval_rejects_the_call_and_allows_the_turn_to_finish() {
     wait_for_request_count(&mock_server, 2, &session).await;
     let settled = session.capture_until(TIMEOUT, |pane| {
         pane.contains("rejection acknowledged")
-            && pane.contains("│ ›")
+            && pane.contains("│ ❯")
             && !pane.contains("Run this command?")
             && !pane.contains("Cancelling")
     });
     assert!(
         settled.contains("rejection acknowledged")
-            && settled.contains("│ ›")
+            && settled.contains("│ ❯")
             && !settled.contains("Run this command?")
             && !settled.contains("Cancelling"),
         "Escape did not reject and finish the turn:\n{settled}"
@@ -868,7 +868,7 @@ async fn double_ctrl_c_during_active_turn_persists_process_ended_for_resume() {
     let workspace = workspace();
     let home = IsolatedHome::openai(&format!("{}/v1", mock_server.uri()));
     let first = launch_openai(home.clone(), workspace, Vec::new());
-    first.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    first.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
     first.send_text("persist active shutdown").unwrap();
     first.send_enter().unwrap();
     wait_for_request_count(&mock_server, 1, &first).await;
@@ -883,10 +883,10 @@ async fn double_ctrl_c_during_active_turn_persists_process_ended_for_resume() {
     let restored = resumed.capture_until(TIMEOUT, |pane| {
         pane.contains("persist active shutdown")
             && pane.contains("Interrupted because Pluto exited")
-            && pane.contains("│ ›")
+            && pane.contains("│ ❯")
     });
     assert!(
-        restored.contains("Interrupted because Pluto exited") && restored.contains("│ ›"),
+        restored.contains("Interrupted because Pluto exited") && restored.contains("│ ❯"),
         "active shutdown did not restore a durable ProcessEnded marker:\n{restored}"
     );
     assert_eq!(mock_server.received_requests().await.unwrap().len(), 1);
@@ -939,7 +939,7 @@ async fn budget_exhaustion_restores_the_composer_and_permits_another_prompt() {
     session.send_enter().unwrap();
 
     let stopped = session.capture_until(TIMEOUT, |pane| {
-        pane.contains("Stopped:") && pane.contains("│ ›")
+        pane.contains("Stopped:") && pane.contains("│ ❯")
     });
     assert!(
         stopped.contains("exhaust the budget"),
@@ -950,7 +950,7 @@ async fn budget_exhaustion_restores_the_composer_and_permits_another_prompt() {
         "the notice does not say how to continue:\n{stopped}"
     );
     assert!(
-        stopped.contains("│ ›") && !stopped.contains("Thinking"),
+        stopped.contains("│ ❯") && !stopped.contains("Thinking"),
         "budget exhaustion did not restore an editable composer; running={}:\n{stopped}",
         session.child_running()
     );
@@ -1226,16 +1226,16 @@ fn launch_openai(home: IsolatedHome, workspace: &Path, args: Vec<String>) -> Tmu
 }
 
 fn wait_for_initial_composer(session: &TmuxSession) {
-    let initial = session.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    let initial = session.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
     assert!(
-        initial.contains("│ ›"),
+        initial.contains("│ ❯"),
         "editable composer did not appear:\n{initial}"
     );
 }
 
 fn cancelled_turn_is_idle(pane: &str) -> bool {
     pane.contains("persist this cancelled prompt")
-        && pane.contains("│ ›")
+        && pane.contains("│ ❯")
         && !pane.contains("Thinking")
         && !pane.contains("Cancelling")
 }
@@ -1249,7 +1249,7 @@ fn cancelled_turn_is_marked_idle(pane: &str) -> bool {
 fn turn_idle_with(answer: &str) -> impl Fn(&str) -> bool {
     move |pane: &str| {
         pane.contains(answer)
-            && pane.contains("│ ›")
+            && pane.contains("│ ❯")
             && !pane.contains("Thinking")
             && !pane.contains("Cancelling")
     }
@@ -1261,7 +1261,7 @@ fn turn_idle_with(answer: &str) -> impl Fn(&str) -> bool {
 fn resumed_pane_is_ready(pane: &str) -> bool {
     pane.contains("the first answer")
         && pane.contains("track the first question")
-        && pane.contains("│ ›")
+        && pane.contains("│ ❯")
         && !pane.contains("Resume a past session")
         && !pane.contains("Thinking")
         && !pane.contains("Cancelling")
@@ -1331,9 +1331,9 @@ async fn a_session_switch_leaves_config_untouched_and_save_writes_it() {
     let config = session.home().join(".pluto/config.toml");
     let before = std::fs::read(&config).expect("read the isolated config");
 
-    let initial = session.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    let initial = session.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
     assert!(
-        initial.contains("│ ›"),
+        initial.contains("│ ❯"),
         "editable composer did not appear:\n{initial}"
     );
 

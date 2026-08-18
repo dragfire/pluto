@@ -6,20 +6,6 @@ pub use pluto_tui::theme::{
     ThemeSelection,
 };
 
-/// Resolve the CLI theme configuration after the config layer has selected it.
-/// A file is authoritative when present; a named theme uses the renderer's
-/// warning-preserving fallback behavior.
-pub fn resolve(config: &crate::config::ThemeConfig) -> Result<Theme> {
-    if let Some(path) = &config.file {
-        return Theme::load_file(path)
-            .map(|loaded| loaded.theme)
-            .with_context(|| format!("failed to load configured theme file {}", path));
-    }
-    Ok(Theme::by_name(
-        config.name.as_deref().unwrap_or("kanagawa-wave"),
-    ))
-}
-
 pub fn selection_from_config(
     config: &crate::config::ThemeConfig,
     config_path: impl AsRef<Path>,
@@ -71,12 +57,6 @@ pub fn theme_file_arg(args: &[String]) -> Result<Option<PathBuf>> {
         index += 1;
     }
     Ok(path)
-}
-
-impl From<&crate::config::ThemeConfig> for Theme {
-    fn from(config: &crate::config::ThemeConfig) -> Self {
-        Theme::by_name(config.name.as_deref().unwrap_or("kanagawa-wave"))
-    }
 }
 
 #[cfg(test)]

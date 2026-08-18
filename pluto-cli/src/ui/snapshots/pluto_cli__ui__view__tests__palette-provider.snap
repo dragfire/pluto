@@ -6,7 +6,7 @@ expression: "text.join(\"\\n\")"
 ▸ add  add a provid…
 ↑↓ move  →/Enter op…
 ╭──────────────────╮
-│ › /provider      │
+│ ❯ /provider      │
 ╰──────────────────╯
 [build]  transcript 
  ctx 0/200k  in 0  

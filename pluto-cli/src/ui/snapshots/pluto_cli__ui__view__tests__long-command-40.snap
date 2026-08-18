@@ -11,7 +11,7 @@ src/ui/component_2.rs src/ui/com…
   … call truncated · ctrl+o to expand
 
 ╭──────────────────────────────────────╮
-│ ›                                    │
+│ ❯                                    │
 ╰──────────────────────────────────────╯
 [build]  transcript  ctx 0/200k  in 0  
 out 0

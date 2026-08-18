@@ -3,15 +3,15 @@ source: pluto-cli/src/ui/view.rs
 expression: "text.join(\"\\n\")"
 ---
 ↳ Read 4 files — full output
-  ✓ read_file(src/main.rs)
+  ✓ Read  src/main.rs
   fn main() {}
-  ✓ read_file(src/lib.rs)
+  ✓ Read  src/lib.rs
   pub mod ui;
-  ✓ read_file(src/state.rs)
+  ✓ Read  src/state.rs
   #[derive(Default)]
   pub struct State;
-  ✓ read_file(Cargo.toml)
+  ✓ Read  Cargo.toml
   [workspace]
   members = []
 
-›
+❯

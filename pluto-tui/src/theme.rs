@@ -43,7 +43,21 @@ fn parse_error(path: &Path, message: impl Into<String>) -> ThemeError {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
-    pub user: Color,
+    /// Primary text inside interactive surfaces: palette entries, picker rows
+    /// and tabs, the command an approval is asking about, a masked credential.
+    /// Paired with [`Theme::muted`], which carries the secondary text beside it.
+    ///
+    /// Named for what it inks, not for who caused it. It was `user` while it
+    /// also carried the person's prompt; the prompt has [`Theme::prompt`] now,
+    /// and what is left is a list of options someone is choosing *from*.
+    pub foreground: Color,
+    /// The person's prompt, in the composer and once cemented.
+    ///
+    /// Separate from [`Theme::user`] because that role also inks lists of
+    /// options the person is only *choosing* from, and from
+    /// [`Theme::assistant`] because a wrapped prompt sits directly above the
+    /// reply with nothing else to separate them.
+    pub prompt: Color,
     pub assistant: Color,
     pub reasoning: Color,
     pub tool_call: Color,
@@ -82,7 +96,15 @@ struct ThemeFile {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ThemeFileColors {
-    user: String,
+    /// `user` is the name this role shipped under, kept as an alias so a
+    /// palette written against it still loads.
+    #[serde(alias = "user")]
+    foreground: String,
+    /// Optional: a palette written before this role existed still loads, and
+    /// falls back to `user`, which is the ink the prompt had then. A documented
+    /// default, not error handling — an unparsable value is still rejected.
+    #[serde(default)]
+    prompt: Option<String>,
     assistant: String,
     reasoning: String,
     tool_call: String,
@@ -127,20 +149,6 @@ const fn rgb(hex: u32) -> Color {
 }
 
 impl Theme {
-    /// Resolve a theme by name. `by_name` is the only place that parses theme
-    /// names; unknown names fall back to dark and the fallback is logged, not
-    /// silent.
-    pub fn by_name(name: &str) -> Theme {
-        match name {
-            "dark" | "kanagawa-wave" => Theme::dark(),
-            "light" | "kanagawa-lotus" => Theme::light(),
-            other => {
-                tracing::warn!(name = other, "unknown theme name, falling back to dark");
-                Theme::dark()
-            }
-        }
-    }
-
     /// Kanagawa wave (default dark theme).
     ///
     /// Must stay byte-equal to `themes/kanagawa-wave.json` — this is the
@@ -152,7 +160,8 @@ impl Theme {
             // The person's own words read as ordinary text, in the same ink as
             // the reply: the `›` marker already says who is speaking, and a
             // second color spent on that is a color not available for meaning.
-            user: rgb(0xDCD7BA),        // fuji white
+            foreground: rgb(0xDCD7BA),  // fuji white
+            prompt: rgb(0xFFA066),      // surimi orange
             assistant: rgb(0xDCD7BA),   // fuji white
             reasoning: rgb(0xA6936A),   // ronin yellow, dimmed
             tool_call: rgb(0x957FB8),   // spring violet
@@ -167,7 +176,8 @@ impl Theme {
     /// [`Theme::dark`] for why the duplication is test-enforced.
     pub fn light() -> Self {
         Self {
-            user: rgb(0x545464),        // lotus ink
+            foreground: rgb(0x545464),  // lotus ink
+            prompt: rgb(0xBA5D00),      // lotus orange, darkened to AA
             assistant: rgb(0x545464),   // lotus ink
             reasoning: rgb(0x6D5E47),   // lotus brown, darkened to AA
             tool_call: rgb(0x624C83),   // lotus violet
@@ -179,7 +189,7 @@ impl Theme {
     }
 
     /// Classify the palette as light or dark from the relative luminance of
-    /// `user`, the body-text ink.
+    /// `foreground`, the primary ink.
     ///
     /// Derived rather than declared in the JSON schema: it needs no asset
     /// change, cannot disagree with the colors it describes, and works for
@@ -187,7 +197,7 @@ impl Theme {
     /// bundled catalog separates with wide margin — the four light themes sit
     /// below 0.20 and all four dark ones above 0.67.
     pub fn is_light(&self) -> bool {
-        relative_luminance(self.user) < LIGHT_LUMINANCE_MAX
+        relative_luminance(self.foreground) < LIGHT_LUMINANCE_MAX
     }
 
     /// Load the stable Theme Studio interchange format. Preview-only colors and
@@ -220,7 +230,11 @@ impl Theme {
         Ok(LoadedTheme {
             name: name.to_string(),
             theme: Theme {
-                user: parse_hex("user", &colors.user, path)?,
+                foreground: parse_hex("foreground", &colors.foreground, path)?,
+                prompt: match &colors.prompt {
+                    Some(value) => parse_hex("prompt", value, path)?,
+                    None => parse_hex("foreground", &colors.foreground, path)?,
+                },
                 assistant: parse_hex("assistant", &colors.assistant, path)?,
                 reasoning: parse_hex("reasoning", &colors.reasoning, path)?,
                 tool_call: parse_hex("tool_call", &colors.tool_call, path)?,
@@ -338,7 +352,7 @@ fn parse_hex(role: &str, value: &str, path: &Path) -> Result<Color, ThemeError> 
 
 #[cfg(test)]
 mod tests {
-    use super::{BUNDLED_THEME_SLUGS, Theme, ThemeCatalog, ThemeSelection};
+    use super::{BUNDLED_THEME_SLUGS, Theme, ThemeCatalog, ThemeError, ThemeSelection};
     use crossterm::style::Color;
     use std::fs;
 
@@ -355,6 +369,125 @@ mod tests {
             std::process::id(),
             std::thread::current().name().unwrap_or("test")
         ))
+    }
+
+    /// The role shipped as `user`, so a palette written against that spelling
+    /// still loads. Renaming a role in the type must not invalidate files
+    /// people already have on disk.
+    #[test]
+    fn a_palette_using_the_old_user_key_still_loads() {
+        let path = temp_theme_path("legacy-user-key");
+        fs::write(
+            &path,
+            r##"{
+                "version": 1,
+                "name": "Legacy Key",
+                "colors": {
+                    "user": "#010203",
+                    "assistant": "#111213",
+                    "reasoning": "#212223",
+                    "tool_call": "#313233",
+                    "tool_result": "#414243",
+                    "error": "#515253",
+                    "status": "#616263",
+                    "muted": "#717273"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let loaded = Theme::load_file(&path).unwrap();
+        assert_eq!(
+            loaded.theme.foreground,
+            Color::Rgb {
+                r: 0x01,
+                g: 0x02,
+                b: 0x03
+            }
+        );
+        // And the two spellings agree.
+        let renamed = temp_theme_path("new-foreground-key");
+        fs::write(
+            &renamed,
+            fs::read_to_string(&path)
+                .unwrap()
+                .replace("\"user\"", "\"foreground\""),
+        )
+        .unwrap();
+        assert_eq!(
+            Theme::load_file(&renamed).unwrap().theme,
+            loaded.theme,
+            "`user` and `foreground` must load identically"
+        );
+    }
+
+    /// A palette written before the `prompt` role existed still loads, and the
+    /// prompt keeps the ink it had then. The role is optional precisely so a
+    /// `--theme-file` a person wrote against v1 does not start failing.
+    #[test]
+    fn a_palette_without_a_prompt_role_falls_back_to_user() {
+        let path = temp_theme_path("legacy-no-prompt");
+        fs::write(
+            &path,
+            r##"{
+                "version": 1,
+                "name": "Legacy",
+                "colors": {
+                    "user": "#010203",
+                    "assistant": "#111213",
+                    "reasoning": "#212223",
+                    "tool_call": "#313233",
+                    "tool_result": "#414243",
+                    "error": "#515253",
+                    "status": "#616263",
+                    "muted": "#717273"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let loaded = Theme::load_file(&path).unwrap();
+        assert_eq!(loaded.theme.prompt, loaded.theme.foreground);
+        assert_eq!(
+            loaded.theme.prompt,
+            Color::Rgb {
+                r: 0x01,
+                g: 0x02,
+                b: 0x03
+            }
+        );
+    }
+
+    /// An unparsable `prompt` is still rejected: optional means "may be
+    /// omitted", not "may be malformed".
+    #[test]
+    fn a_malformed_prompt_role_is_rejected() {
+        let path = temp_theme_path("bad-prompt");
+        fs::write(
+            &path,
+            r##"{
+                "version": 1,
+                "name": "Bad",
+                "colors": {
+                    "user": "#010203",
+                    "prompt": "orange",
+                    "assistant": "#111213",
+                    "reasoning": "#212223",
+                    "tool_call": "#313233",
+                    "tool_result": "#414243",
+                    "error": "#515253",
+                    "status": "#616263",
+                    "muted": "#717273"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let error = Theme::load_file(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("prompt must be a six-digit #RRGGBB color"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -383,7 +516,7 @@ mod tests {
 
         assert_eq!(loaded.name, "Studio Theme");
         assert_eq!(
-            loaded.theme.user,
+            loaded.theme.foreground,
             Color::Rgb {
                 r: 0x01,
                 g: 0x02,
@@ -417,7 +550,7 @@ mod tests {
 
         let error = Theme::load_file(&path).unwrap_err().to_string();
 
-        assert!(error.contains("user must be a six-digit #RRGGBB color"));
+        assert!(error.contains("foreground must be a six-digit #RRGGBB color"));
         fs::remove_file(path).unwrap();
     }
 
@@ -432,7 +565,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(value["version"], 1);
-            assert_eq!(value["colors"].as_object().unwrap().len(), 8);
+            assert_eq!(value["colors"].as_object().unwrap().len(), 9);
             assert!(catalog.contains(slug));
         }
     }
@@ -451,6 +584,74 @@ mod tests {
                 .resolve(ThemeSelection::Bundled(slug.into()))
                 .unwrap();
             assert_eq!(loaded.theme, fallback, "{slug} drifted from its asset");
+        }
+    }
+
+    #[test]
+    fn an_unknown_bundled_slug_is_rejected() {
+        let catalog = ThemeCatalog::load(repo_root());
+        let error = catalog
+            .resolve(ThemeSelection::Bundled("does-not-exist".into()))
+            .unwrap_err();
+        assert!(matches!(error, ThemeError::UnknownSlug(slug) if slug == "does-not-exist"));
+    }
+
+    /// Both studios list the role names in JS, separately from the palettes
+    /// they colour. A role can therefore ship with values but no control to
+    /// edit it, which is what happened to `prompt`: the palettes matched on
+    /// every role the doc already knew, so the colour comparison passed.
+    ///
+    /// Compare the *names* against a shipped asset, so the lists cannot drift
+    /// from the roles that actually exist without failing here too.
+    #[test]
+    fn studio_role_lists_cover_every_shipped_role() {
+        let root = repo_root();
+        let asset: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(root.join("themes").join("kanagawa-wave.json")).unwrap(),
+        )
+        .unwrap();
+        // `serde_json` sorts object keys, so this is the role *set*; the order
+        // the studios list them in is the generator's business, not ours.
+        let roles: Vec<String> = asset["colors"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+
+        let listed = |doc: &str, name: &str| -> Vec<String> {
+            let text = fs::read_to_string(root.join("docs").join(doc)).unwrap();
+            let marker = format!("const {name} = [");
+            let start = text
+                .find(&marker)
+                .unwrap_or_else(|| panic!("{doc} has no `{marker}`; the generator writes into it"))
+                + marker.len();
+            let body = &text[start..start + text[start..].find(']').unwrap()];
+            body.split(',')
+                .filter_map(|entry| {
+                    let entry = entry.trim().trim_matches('"');
+                    (!entry.is_empty()).then(|| entry.to_owned())
+                })
+                .collect()
+        };
+
+        for (doc, name) in [
+            ("pluto-theme-studio.html", "SEMANTIC_ROLES"),
+            ("pluto-statusline-studio.html", "SLOTS"),
+        ] {
+            let mut found = listed(doc, name);
+            found.sort();
+            assert_eq!(found, roles, "{doc} `{name}` is stale");
+        }
+
+        // The theme studio also needs an editable row per role, or a role is
+        // coloured by the palette but unreachable in the UI.
+        let studio = fs::read_to_string(root.join("docs").join("pluto-theme-studio.html")).unwrap();
+        for role in &roles {
+            assert!(
+                studio.contains(&format!("[\"{role}\", \"")),
+                "pluto-theme-studio.html COLOR_DEFS has no row for {role}"
+            );
         }
     }
 
@@ -475,7 +676,7 @@ mod tests {
         // No palette sits near the 0.35 threshold, so the rule is not a coin
         // flip for any bundled theme.
         for entry in catalog.entries() {
-            let luminance = super::relative_luminance(entry.theme().user);
+            let luminance = super::relative_luminance(entry.theme().foreground);
             let (low, high) = if entry.theme().is_light() {
                 (0.0, 0.25)
             } else {
@@ -512,7 +713,8 @@ mod tests {
                 }
             };
             for (role, color) in [
-                ("user", theme.user),
+                ("foreground", theme.foreground),
+                ("prompt", theme.prompt),
                 ("assistant", theme.assistant),
                 ("reasoning", theme.reasoning),
                 ("tool_call", theme.tool_call),

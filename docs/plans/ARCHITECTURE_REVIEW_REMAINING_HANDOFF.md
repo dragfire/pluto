@@ -146,8 +146,8 @@ internal helper at once; start at public/crate boundaries and preserve sources.
 
 ### 3. Extract context assembly/history policy from `AgentRunner` — DONE
 
-Disposition: shipped as `pluto-engine/src/context.rs`; preserve the replay
-corpus and structured artifact invalidation boundary.
+Disposition: shipped as `pluto-engine/src/context.rs`; preserve the property
+tests and structured artifact invalidation boundary.
 
 `ContextAssembler` now owns loading-independent history retention, byte-budget
 calculation, tool-result elision, prompt pinning, system-message framing, and
@@ -168,7 +168,7 @@ ContextAssembler
 
 Keep provider streaming, UI notices, and persistence writes outside the pure
 policy where possible. Preserve trimming behavior byte-for-byte initially; the
-existing replay corpus and trim tests are regression assets, not implementation
+trim and stateful property tests are regression assets, not implementation
 details to rewrite casually.
 
 ### 4. Make model switching acknowledgement-based — DONE
@@ -229,7 +229,7 @@ file split now would increase navigation cost without reducing coupling.
 - The reducer/effect UI boundary.
 - Concurrent tool batches with per-call supervised tasks.
 - Provider-local stream parsers.
-- Existing history-trimming semantics until extraction is covered by replay
+- Existing history-trimming semantics until extraction is covered by property
   and state-machine tests.
 - The external runner protocol as an optional extension point.
 

@@ -64,7 +64,7 @@ fn render_palette(
                     truncate_plain(&format!("{marker} [{check}] {}", status.label()), max_width);
                 RenderLine {
                     region: Region::Palette,
-                    spans: vec![styled(&text, theme.user)],
+                    spans: vec![styled(&text, theme.foreground)],
                     cement_id: None,
                     attributes: if index == palette.selected {
                         Attributes {
@@ -168,10 +168,10 @@ fn palette_row(
     let plain = format!("{name_segment}{}", item_summary(registry, item));
     let truncated = truncate_plain(&plain, width);
     let spans = if UnicodeWidthStr::width(truncated.as_str()) <= name_seg_width {
-        vec![styled(&truncated, theme.user)]
+        vec![styled(&truncated, theme.foreground)]
     } else {
         let (name_part, summary_part) = split_at_width(&truncated, name_seg_width);
-        let mut spans = vec![styled(&name_part, theme.user)];
+        let mut spans = vec![styled(&name_part, theme.foreground)];
         if !summary_part.is_empty() {
             spans.push(styled(&summary_part, theme.muted));
         }

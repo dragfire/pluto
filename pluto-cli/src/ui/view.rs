@@ -104,7 +104,7 @@ mod tests {
                 .iter()
                 .map(|line| line.plain_text())
                 .collect::<Vec<_>>(),
-            ["› middle", "", "› new界"]
+            ["❯ middle", "", "❯ new界"]
         );
         assert_eq!(lines[1].cement_id, Some(2));
         assert_eq!(emission.emitted_cement, 3);
@@ -249,7 +249,7 @@ mod tests {
             .rposition(|line| line.plain_text().starts_with("↑↓ move"))
             .unwrap();
         assert_eq!(zen.lines[footer + 1].region, Region::InputContent);
-        assert!(zen.lines[footer + 1].plain_text().starts_with('›'));
+        assert!(zen.lines[footer + 1].plain_text().starts_with('❯'));
 
         screen.set_input("");
         let zen_without_palette = layout(&screen, 80, 24, &Theme::dark());
@@ -606,7 +606,7 @@ mod tests {
     #[test]
     fn echo_chrome_varies_by_layout() {
         let theme = Theme::dark();
-        for (layout, expected) in [(UiLayout::Transcript, "› ping"), (UiLayout::Zen, "› ping")]
+        for (layout, expected) in [(UiLayout::Transcript, "❯ ping"), (UiLayout::Zen, "❯ ping")]
         {
             let rows = render_item(
                 &LiveContent::Echo("ping".to_string()),
@@ -616,6 +616,135 @@ mod tests {
                 layout,
             );
             assert_eq!(row_text(&rows[0]), expected, "layout {layout:?}");
+        }
+    }
+
+    /// Every row of a wrapped prompt is marked, not just the first.
+    ///
+    /// The marker used to live inside the wrapped text, so continuation rows
+    /// came out flush left in body ink — identical to the reply printed right
+    /// below them.
+    #[test]
+    fn a_wrapped_prompt_keeps_every_row_under_its_marker() {
+        let theme = Theme::dark();
+        let prompt = "pull the latest commits and review the two pending PRs for the renderer";
+        let rows = render_item(
+            &LiveContent::Echo(prompt.to_string()),
+            30,
+            0,
+            &theme,
+            UiLayout::Transcript,
+        );
+        assert!(rows.len() > 1, "prompt must wrap for this to mean anything");
+        let text: Vec<String> = rows.iter().map(|row| row_text(row)).collect();
+        assert!(text[0].starts_with("❯ "), "{text:?}");
+        for (at, line) in text.iter().enumerate().skip(1) {
+            assert!(
+                line.starts_with("  ") && !line.starts_with("   "),
+                "row {at} is not aligned under the marker: {text:?}"
+            );
+        }
+        // Wrapping still respects the frame once the indent is paid for.
+        assert!(
+            text.iter()
+                .all(|line| pluto_tui::geometry::str_width(line) <= 30),
+            "{text:?}"
+        );
+        // And the words survive the re-wrap intact.
+        let joined: String = text
+            .iter()
+            .map(|line| line.trim_start_matches(['❯', ' ']))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            joined.split_whitespace().collect::<Vec<_>>(),
+            prompt.split_whitespace().collect::<Vec<_>>()
+        );
+    }
+
+    /// The prompt marker occupies exactly one column.
+    ///
+    /// The composer derives its caret column from the width of the row it just
+    /// wrapped, marker included, so a marker whose real width differs from what
+    /// `unicode-width` reports puts the caret in the wrong place — not merely
+    /// looking wrong, but landing edits in the wrong spot. U+276F is East Asian
+    /// *Ambiguous*, so this pins the side we build against.
+    #[test]
+    fn the_prompt_marker_is_one_column() {
+        assert_eq!(
+            pluto_tui::geometry::str_width(crate::ui::PROMPT_MARKER),
+            1,
+            "{:?} is not one column",
+            crate::ui::PROMPT_MARKER
+        );
+        // And the composer's caret agrees: `│ ` + `❯ ` is four columns before
+        // the first typed character.
+        let mut screen = Screen::new();
+        screen.input = "x".to_string();
+        let caret = layout(&screen, 40, 40, &Theme::dark())
+            .caret
+            .expect("a caret");
+        assert_eq!(caret.col, 5, "border + marker + one typed column");
+    }
+
+    /// The cemented prompt is inked with the prompt role, not the reply's.
+    #[test]
+    fn a_cemented_prompt_uses_the_prompt_role() {
+        let theme = Theme::dark();
+        let rows = render_item(
+            &LiveContent::Echo("ping".to_string()),
+            40,
+            0,
+            &theme,
+            UiLayout::Transcript,
+        );
+        let inks: Vec<Option<crossterm::style::Color>> = rows[0]
+            .iter()
+            .map(|span| match span {
+                Span::Styled { style, .. } => style.foreground,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            inks,
+            vec![Some(theme.prompt), Some(theme.prompt)],
+            "marker and text, both in the prompt ink: {:?}",
+            rows[0]
+        );
+        // The marker carries the weight; the words the person wrote do not.
+        let weights: Vec<bool> = rows[0]
+            .iter()
+            .map(|span| matches!(span, Span::Styled { style, .. } if style.attributes.bold))
+            .collect();
+        assert_eq!(weights, vec![true, false], "{:?}", rows[0]);
+    }
+
+    /// A prompt and a reply must not share an ink, or a wrapped prompt runs
+    /// into the answer beneath it.
+    ///
+    /// Also asserts `prompt` is distinct from `user`: they were briefly the
+    /// same value, and reusing `user` for the prompt would recolor the command
+    /// palette, every picker and the approval dialog, which all ink
+    /// person-controlled *options* with that role.
+    #[test]
+    fn the_prompt_role_is_distinct_from_the_roles_it_sits_between() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let catalog = pluto_tui::theme::ThemeCatalog::load(&root);
+        for slug in pluto_tui::theme::BUNDLED_THEME_SLUGS {
+            let loaded = catalog
+                .resolve(pluto_tui::theme::ThemeSelection::Bundled(
+                    (*slug).to_string(),
+                ))
+                .expect("bundled theme");
+            let theme = loaded.theme;
+            assert_ne!(theme.prompt, theme.assistant, "{slug}: prompt vs reply");
+            assert_ne!(
+                theme.prompt, theme.foreground,
+                "{slug}: prompt vs interactive text"
+            );
         }
     }
 
@@ -921,7 +1050,7 @@ mod tests {
             inks(&rows[0]),
             vec![
                 ("✓ ".to_string(), Some(theme.tool_result), false),
-                ("Read  ".to_string(), Some(theme.tool_call), true),
+                ("Read  ".to_string(), Some(theme.status), true),
                 ("pluto-cli/src/ui/".to_string(), Some(theme.muted), false),
                 ("view.rs".to_string(), Some(theme.assistant), true),
             ]
@@ -943,7 +1072,7 @@ mod tests {
             None,
         );
         assert_eq!(inks(&rows[0])[0].1, Some(theme.error));
-        assert_eq!(inks(&rows[0])[1].1, Some(theme.tool_call));
+        assert_eq!(inks(&rows[0])[1].1, Some(theme.status));
 
         // A search has no directory: the pattern is lit whole and only its
         // glob scope is muted.
@@ -958,7 +1087,7 @@ mod tests {
             inks(&rows[0]),
             vec![
                 ("✓ ".to_string(), Some(theme.tool_result), false),
-                ("Searched  ".to_string(), Some(theme.tool_call), true),
+                ("Searched  ".to_string(), Some(theme.status), true),
                 ("component".to_string(), Some(theme.assistant), true),
                 (" in **/*.rs".to_string(), Some(theme.muted), false),
             ]
@@ -1017,10 +1146,10 @@ mod tests {
         assert_eq!(arg_col(&row_text(&search_rows[0])), 10);
     }
 
-    /// Bash uses the same verb styling as the built-in verbs while its command
-    /// remains the target worth reading.
+    /// Bash and a mutation use the same verb styling as the built-in verbs
+    /// while the command, or the file, remains the target worth reading.
     #[test]
-    fn bash_uses_verb_styling_and_a_mutation_does_not() {
+    fn bash_and_mutations_use_verb_styling() {
         let theme = Theme::dark();
 
         // Bash's command remains the target, but its label is capitalized and
@@ -1035,7 +1164,7 @@ mod tests {
         assert_eq!(row_text(&rows[0]), "✓ Bash  cargo test --workspace");
         let inked = inks(&rows[0]);
         assert!(
-            inked.contains(&("Bash  ".to_string(), Some(theme.tool_call), true)),
+            inked.contains(&("Bash  ".to_string(), Some(theme.status), true)),
             "{inked:?}"
         );
         assert!(
@@ -1047,8 +1176,8 @@ mod tests {
             "{inked:?}"
         );
 
-        // A mutation is the one exemption: its headline carries the path and
-        // the diff stat as a unit, which columns would break apart.
+        // A mutation reads the same way, with its line counts inked like the
+        // diff rows they count.
         let report = serde_json::json!({
             "operation": "edit",
             "path": "src/main.rs",
@@ -1065,7 +1194,26 @@ mod tests {
             ToolStatus::Ok,
         );
         let rows = render_tool(&item, &report, 60, &theme, UiLayout::Transcript, None);
-        assert_eq!(row_text(&rows[0]), "✓ edit_file(src/main.rs) +3 -1");
+        assert_eq!(row_text(&rows[0]), "✓ Edited  src/main.rs +3 -1");
+        let inked = inks(&rows[0]);
+        assert!(
+            inked.contains(&("Edited  ".to_string(), Some(theme.status), true)),
+            "{inked:?}"
+        );
+        assert!(
+            inked.contains(&("main.rs".to_string(), Some(theme.assistant), true)),
+            "{inked:?}"
+        );
+        // The counts carry the diff body's own inks, so green and red mean the
+        // same thing in the headline as they do in the rows below it.
+        assert!(
+            inked.contains(&(" +3".to_string(), Some(theme.tool_result), false)),
+            "{inked:?}"
+        );
+        assert!(
+            inked.contains(&(" -1".to_string(), Some(theme.error), false)),
+            "{inked:?}"
+        );
     }
 
     /// The caret follows the text on the composer's LAST row. Deriving it from
@@ -1084,8 +1232,8 @@ mod tests {
         };
 
         // A 40-column box leaves 36 inner columns. An unbroken 60-character
-        // token cannot share a row with the `› ` marker, so the wrap is
-        // `› ` / 36 / 24 — and the caret follows that last 24, two columns in
+        // token cannot share a row with the `❯ ` marker, so the wrap is
+        // `❯ ` / 36 / 24 — and the caret follows that last 24, two columns in
         // from the border.
         let wrapped = caret_of(&"x".repeat(60), UiLayout::Transcript, 40);
         assert_eq!(
@@ -1103,7 +1251,7 @@ mod tests {
         let trailing = caret_of("alpha\n", UiLayout::Transcript, 40);
         assert_eq!(trailing.col, 2);
 
-        // The single-row case is unchanged: `│ › ` is four columns.
+        // The single-row case is unchanged: `│ ❯ ` is four columns.
         let short = caret_of("hi", UiLayout::Transcript, 40);
         assert_eq!(short.col, 4 + 2);
         assert_eq!(caret_of("", UiLayout::Transcript, 40).col, 4);
@@ -1185,10 +1333,18 @@ mod tests {
                     .collect(),
             });
             for (index, name) in names.iter().enumerate() {
+                // Each tool keyed the way it actually declares its arguments:
+                // `bash` takes a command, not a path. The shared serde aliases
+                // this used to rely on let one key stand in for all of them.
+                let args = if *name == "bash" {
+                    format!(r#"{{"command":"cat src/f{index}.rs"}}"#)
+                } else {
+                    format!(r#"{{"absolute_path":"src/f{index}.rs"}}"#)
+                };
                 screen.on_event(AgentEvent::ToolStarted {
                     id: format!("c{index}"),
                     name: (*name).to_string(),
-                    args: format!(r#"{{"absolute_path":"src/f{index}.rs"}}"#),
+                    args,
                 });
             }
             for (index, name) in names.iter().enumerate() {
@@ -1220,7 +1376,7 @@ mod tests {
                 "│   body",
                 "│ ✓ Listed  src/f1.rs",
                 "│   body",
-                "╰ ✓ Bash  src/f2.rs",
+                "╰ ✓ Bash  cat src/f2.rs",
                 "    body",
                 "",
             ]
@@ -1263,12 +1419,12 @@ mod tests {
     }
 
     /// An `edit_file` result reaches the frame as a diff, not as the JSON
-    /// report the engine actually returned: a path-and-line-stat summary, one
-    /// colored row per diff line, and truncation at the *diff* budget rather
-    /// than the ordinary three-line one.
+    /// report the engine actually returned: a path-and-line-stat summary and
+    /// one colored row per diff line, however many there are. A mutation has no
+    /// body budget — the diff *is* the result — so it never collapses.
     #[test]
     fn file_mutations_render_as_a_colored_diff() {
-        use crate::ui::model::{MAX_DIFF_BODY_LINES, MAX_TOOL_BODY_LINES};
+        use crate::ui::model::MAX_TOOL_BODY_LINES;
         use pluto_tui::render::Span;
 
         let hunk = |lines: usize| {
@@ -1303,10 +1459,7 @@ mod tests {
         // (which carry the replacement text) never appear.
         let frame = layout(&screen_with(hunk(2)), 60, 40, &Theme::dark());
         let rows: Vec<String> = lines_in(&frame, Region::Cement);
-        assert!(
-            rows[0].contains("✓ edit_file(src/main.rs) +2 -1"),
-            "{rows:?}"
-        );
+        assert!(rows[0].contains("✓ Edited  src/main.rs +2 -1"), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("-gone")), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("+added1")), "{rows:?}");
         assert!(!rows.iter().any(|row| row.contains("sha256")), "{rows:?}");
@@ -1329,28 +1482,32 @@ mod tests {
         assert_eq!(colored("+added0"), theme.tool_result);
         assert_eq!(colored("@@ "), theme.tool_call);
 
-        // A diff longer than MAX_TOOL_BODY_LINES but within the diff budget is
-        // still shown whole; only past MAX_DIFF_BODY_LINES does it truncate.
+        // A diff past the opaque three-line budget is still shown whole — that
+        // budget governs tool *output*, not a mutation's diff.
         let mid = MAX_TOOL_BODY_LINES + 1;
-        assert!(mid + 2 <= MAX_DIFF_BODY_LINES, "budgets must leave a gap");
         let frame = layout(&screen_with(hunk(mid)), 60, 40, &Theme::dark());
         let rows = lines_in(&frame, Region::Cement);
         assert!(!rows.iter().any(|row| row.contains("ctrl+o")), "{rows:?}");
 
-        let long = MAX_DIFF_BODY_LINES + 3;
-        let frame = layout(&screen_with(hunk(long)), 60, 40, &Theme::dark());
+        // And so is a long one: no expand hint, no expand ordinal, and every
+        // insertion on screen. Not seeing the tail of an edit was the defect.
+        let long = 40;
+        let frame = layout(&screen_with(hunk(long)), 60, 60, &Theme::dark());
         let rows = lines_in(&frame, Region::Cement);
-        // A mutation keeps its raw `name(path) +a -r` headline; the expand
-        // ordinal sits at the right margin instead of inside it.
-        assert!(rows[0].starts_with("✓ edit_file"), "{rows:?}");
-        assert!(rows[0].ends_with(" 1"), "{rows:?}");
-        // long + 2 body lines (hunk header, deletion), MAX_DIFF_BODY_LINES shown.
-        let hidden = long + 2 - MAX_DIFF_BODY_LINES;
-        assert!(
-            rows.iter()
-                .any(|row| row.contains(&format!("… +{hidden} lines · ctrl+o to expand"))),
+        // A mutation keeps its raw `name(path) +a -r` headline, and with nothing
+        // held back there is no ordinal at the right margin.
+        assert_eq!(
+            rows[0].trim_end(),
+            format!("✓ Edited  src/main.rs +{long} -1"),
             "{rows:?}"
         );
+        assert!(!rows.iter().any(|row| row.contains("ctrl+o")), "{rows:?}");
+        for i in 0..long {
+            assert!(
+                rows.iter().any(|row| row.ends_with(&format!("+added{i}"))),
+                "insertion {i} missing: {rows:?}"
+            );
+        }
     }
 
     /// A canonical screen rendered across layouts/widths for golden tests: one
@@ -1746,7 +1903,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(text.contains("Press Ctrl+C again to exit"));
-            assert!(text.contains("› /theme"));
+            assert!(text.contains("❯ /theme"));
             assert!(text.contains("↑↓ move"));
         }
     }

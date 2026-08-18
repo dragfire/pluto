@@ -195,7 +195,7 @@ fn theme_switch_repaints_cemented_native_history() {
         .expect("submit the theme command and immediately start typing");
 
     let after = server.capture_pane_until(true, Duration::from_secs(10), |capture| {
-        capture.contains(&solarized) && !capture.contains(&wave) && capture.contains("│ › x")
+        capture.contains(&solarized) && !capture.contains(&wave) && capture.contains("│ ❯ x")
     });
     assert!(
         after.contains(&solarized),

@@ -320,7 +320,7 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
         Some((config, credentials)) => tools::build_registry_with_web_search(
             Some(config),
             credentials,
-            reqwest::Client::new(),
+            tools::web_search::http_client().map_err(tools::ToolConfigError::WebSearch)?,
         )?,
         None => tools::build_registry(),
     };
@@ -472,7 +472,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
             config.tools.web_search.as_ref()
         },
         &credentials,
-        reqwest::Client::new(),
+        tools::web_search::http_client().map_err(tools::ToolConfigError::WebSearch)?,
     )?;
     let runner = Arc::new(
         AgentRunner::new(

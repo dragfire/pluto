@@ -7,7 +7,7 @@ expression: "text.join(\"\\n\")"
   transcript  full …
 ↑↓ move  →/Enter op…
 ╭──────────────────╮
-│ › /layout        │
+│ ❯ /layout        │
 ╰──────────────────╯
 [build]  transcript 
  ctx 0/200k  in 0  

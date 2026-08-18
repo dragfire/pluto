@@ -222,44 +222,14 @@ pub(crate) fn render_tool(
     let view = tool_view(name, args, output);
     let truncated = view.is_truncated();
 
-    let mut headline = vec![styled(&format!("{marker} "), color)];
-    // A verb where one exists, otherwise the tool's own name. Bash is presented
-    // as a verb even though its command remains the target. A mutation is the
-    // one exemption: its headline is a unit (see `toolview::is_mutation`).
-    let verb = toolview::call_verb(name);
-    let label = verb.or_else(|| (!toolview::is_mutation(name)).then_some(name));
-    match label {
-        Some(label) => {
-            // Elided, not whole: a cemented row is a headline, and an unbounded
-            // `bash` command wraps over the result it introduces. The full
-            // command stays in the `ToolExpanded` companion.
-            let target = toolview::call_target(name, args).elided();
-            // Verbs, including `Bash`, use the same accent; the target carries
-            // the brighter ink that distinguishes the call.
-            if verb.is_some() {
-                headline.push(styled_bold(&pad(label), theme.tool_call));
-            } else {
-                headline.push(styled(&pad(label), theme.muted));
-            }
-            headline.push(styled(&target.directory, theme.muted));
-            headline.push(styled_bold(&target.name, theme.assistant));
-            headline.push(styled(&target.scope, theme.muted));
-        }
-        None => headline.push(styled(&view.headline, theme.assistant)),
-    }
-    // What the call amounted to, beside what it was called on: `Listed tests —
-    // 3 entries`. Muted, because it qualifies the target rather than naming it.
-    if let Some(detail) = &view.detail {
-        headline.push(styled(&format!(" — {detail}"), theme.muted));
-    }
+    let mut headline = tool_headline_spans(&view, name, marker, color, theme);
     if truncated && let Some(ordinal) = truncated_ordinal {
         push_ordinal(&mut headline, ordinal, width, theme);
     }
     let mut body: Vec<Row> = Vec::new();
     let mut rows: Vec<Row> = wrap_styled(&headline, width);
     if layout.shows_tool_output() {
-        let shown = if truncated { view.budget() } else { view.len() };
-        body.extend(view.rows(shown, body_width(width), theme));
+        body.extend(view.rows(view.shown_lines(), body_width(width), theme));
     }
     if truncated {
         // The hint renders in BOTH layouts: zen hides the body but still needs
@@ -288,15 +258,71 @@ fn pad(text: &str) -> String {
     format!("{text}{}", " ".repeat(TARGET_GAP))
 }
 
-/// Render a group headline (`Read 4 files`) as spans: the verb in the tool
-/// accent, the count in `muted`, and the same compact gap before its targets.
+/// A tool block's headline as spans: the marker in the outcome color, the verb
+/// subdued, the target lit, then a mutation's line counts and any detail.
+///
+/// Several surfaces render this same headline — the cemented row, the promoted
+/// mutation block, an expanded group's members — and all but the first used to
+/// hand the whole thing to `styled` as one string, in the marker's color. That
+/// is how a promoted edit arrived as a solid green line: the ink that means
+/// "this succeeded" was applied to the sentence it introduces, so the target
+/// the reader is looking for had no ink of its own.
+fn tool_headline_spans(
+    view: &toolview::ToolView,
+    name: &str,
+    marker: &str,
+    color: Color,
+    theme: &Theme,
+) -> Vec<Span> {
+    // Elided, not whole: a headline is scanned, and an unbounded `bash` command
+    // wraps over the result it introduces. The full command stays in the
+    // `ToolExpanded` companion.
+    let target = view.elided_target();
+    // The gap separates a verb from its target, so a call with no target to
+    // name does not pay for it — otherwise the row ends in trailing whitespace
+    // that no later trim can tell from content.
+    let gap = |label: &str| {
+        if target.is_empty() {
+            label.to_owned()
+        } else {
+            pad(label)
+        }
+    };
+    let mut spans = vec![styled(&format!("{marker} "), color)];
+    // A verb where one exists, otherwise the tool's own name.
+    //
+    // `theme.status`, the same ink the activity rail gives its verbs. These are
+    // not separate surfaces to the reader: a promoted mutation block renders
+    // directly beneath the rail rows of the receipt it belongs to, so a verb in
+    // the accent here put `Edited` in violet one line under an aqua `Read` and
+    // `Ran`. One thing, named the same way, gets one ink.
+    match toolview::call_verb(name) {
+        Some(verb) => spans.push(styled_bold(&gap(verb), theme.status)),
+        None => spans.push(styled(&gap(name), theme.muted)),
+    }
+    spans.push(styled(&target.directory, theme.muted));
+    spans.push(styled_bold(&target.name, theme.assistant));
+    spans.push(styled(&target.scope, theme.muted));
+    // A mutation's line counts, inked like the diff rows they count.
+    spans.extend(view.stat_spans(theme));
+    // What the call amounted to, beside what it was called on: `Listed tests —
+    // 3 entries`. Muted, because it qualifies the target rather than naming it.
+    if let Some(detail) = &view.detail {
+        spans.push(styled(&format!(" — {detail}"), theme.muted));
+    }
+    spans
+}
+
+/// Render a group headline (`Read 4 files`) as spans: the verb in the same ink
+/// every other tool verb takes, the count in `muted`, and the same compact gap
+/// before its targets.
 fn group_headline_spans(headline: &str, theme: &Theme) -> Vec<Span> {
     let Some((verb, rest)) = headline.split_once(' ') else {
         return vec![styled(&pad(headline), theme.muted)];
     };
     let rest = format!(" {rest}");
     vec![
-        styled_bold(verb, theme.tool_call),
+        styled_bold(verb, theme.status),
         styled(&rest, theme.muted),
         styled(&" ".repeat(TARGET_GAP), theme.muted),
     ]
@@ -403,11 +429,17 @@ fn render_expanded_group(
     ));
     for member in members {
         let view = tool_view(name, &member.args, &member.output);
-        lines.extend(rows(themed_wrapped(
-            &format!("  ✓ {}", view.headline_with_detail()),
-            width,
+        // Indented, but inked like the cemented row it stands in for: only the
+        // marker is green.
+        let mut headline = vec![Span::plain("  ")];
+        headline.extend(tool_headline_spans(
+            &view,
+            name,
+            "✓",
             theme.tool_result,
-        )));
+            theme,
+        ));
+        lines.extend(wrap_styled(&headline, width));
         lines.extend(view.rows(view.len(), body_width(width), theme));
     }
     trim_trailing_blank_rows(lines)
@@ -587,47 +619,127 @@ pub(crate) fn render_item(
         // A muted remark, so it reads as the system noting the turn said
         // nothing rather than as assistant content that faded out.
         LiveContent::Notice(message) => rows(themed_wrapped(message, width, theme.muted)),
-        LiveContent::Echo(text) => rows(themed_wrapped(&format!("› {text}"), width, theme.user)),
+        LiveContent::Echo(text) => render_echo(text, width, theme),
     }
+}
+
+/// Columns the echo marker and its hanging indent occupy.
+const ECHO_INDENT: u16 = 2;
+
+/// A cemented prompt: `❯ ` on the first row, every continuation row aligned
+/// under it.
+///
+/// The marker used to be part of the wrapped *text*, so it survived only on row
+/// one — a prompt that wrapped put naked, flush-left rows directly above the
+/// reply, in the same ink, and the two were indistinguishable. Making it a row
+/// prefix is what lets the block read as one utterance rather than as a marked
+/// line followed by prose.
+fn render_echo(text: &str, width: u16, theme: &Theme) -> Vec<Row> {
+    let body_width = width.saturating_sub(ECHO_INDENT).max(1);
+    wrap_text(text, body_width)
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if index == 0 {
+                // Weight on the mark alone, matching the composer: a bolded
+                // separator is invisible, but the two surfaces should not
+                // disagree about where the run ends.
+                vec![
+                    styled_bold(crate::ui::PROMPT_MARKER, theme.prompt),
+                    styled(&format!(" {line}"), theme.prompt),
+                ]
+            } else {
+                vec![styled(&format!("  {line}"), theme.prompt)]
+            }
+        })
+        .collect()
 }
 
 fn activity_call_label(call: &ActivityCall) -> String {
     toolview::call_label(&call.name, &call.args)
 }
 
-fn activity_single_label(call: &ActivityCall) -> String {
-    let target = toolview::compact_call_target_with_output(&call.name, &call.args, &call.output)
-        .activity_text_in(call.workspace_root.as_deref());
-    let class = toolview::call_class(&call.name);
-    let label = match class {
-        toolview::CallClass::Opaque { .. } => call.name.clone(),
-        _ => class.past().to_string(),
-    };
-    if target.is_empty() {
-        label
-    } else if matches!(class, toolview::CallClass::Shell { .. }) {
-        format!("{label} $ {target}")
-    } else {
-        format!("{label} {target}")
+/// A rail row's label, split at the ink boundary rather than pre-joined.
+///
+/// The two halves answer different questions and are colored differently: the
+/// lead says what happened and stays subdued, the target says to what and is the
+/// part the reader scans for. Joining them into one `String` is what made a
+/// whole row take the outcome color; a successful shell row was the only one
+/// that escaped, by rebuilding its own spans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActivityLabel {
+    /// The verb alone — `Read`, `Ran`, `Explored` — which every surface renders
+    /// bold, so weight marks the action and nothing else.
+    verb: String,
+    /// What qualifies the verb before the target: a group's count, and the
+    /// separator. `" 3 calls · "`, `" $ "`, or a single space.
+    qualifier: String,
+    /// Empty when the call has no target to name.
+    target: String,
+}
+
+impl ActivityLabel {
+    /// The label with no target: a verb and its qualifier carry no separator.
+    fn bare(lead: impl Into<String>) -> Self {
+        Self::joined(lead, "", String::new())
+    }
+
+    /// Split `lead` at its verb, then join `target` with `separator`.
+    ///
+    /// The verb is the leading word, matching how `group_headline_spans` splits
+    /// a cemented group headline — `Explored 3 calls` is one label but two
+    /// weights, because the count is not part of what happened.
+    fn joined(lead: impl Into<String>, separator: &str, target: String) -> Self {
+        let lead = lead.into();
+        let (verb, rest) = lead
+            .split_once(' ')
+            .map_or((lead.as_str(), ""), |(verb, rest)| (verb, rest));
+        let mut qualifier = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(" {rest}")
+        };
+        if !target.is_empty() {
+            qualifier.push_str(separator);
+        }
+        Self {
+            verb: verb.to_owned(),
+            qualifier,
+            target,
+        }
     }
 }
 
-fn activity_phase_label(call: &ActivityCall, settled: bool) -> String {
-    let target = toolview::compact_call_target_with_output(&call.name, &call.args, &call.output)
-        .activity_text_in(call.workspace_root.as_deref());
+/// The separator between a call's verb and its target. A shell command is
+/// introduced by a prompt; everything else by a space.
+fn activity_separator(class: &toolview::CallClass) -> &'static str {
+    match class {
+        toolview::CallClass::Shell { .. } => " $ ",
+        toolview::CallClass::Explore { .. }
+        | toolview::CallClass::Mutate { .. }
+        | toolview::CallClass::Opaque { .. } => " ",
+    }
+}
+
+fn activity_single_label(call: &ActivityCall) -> ActivityLabel {
+    let target = activity_target(call);
+    let class = toolview::call_class(&call.name);
+    let lead = match class {
+        toolview::CallClass::Opaque { .. } => call.name.clone(),
+        _ => class.past().to_string(),
+    };
+    ActivityLabel::joined(lead, activity_separator(&class), target)
+}
+
+fn activity_phase_label(call: &ActivityCall, settled: bool) -> ActivityLabel {
+    let target = activity_target(call);
     let class = toolview::call_class(&call.name);
     let verb = if settled {
         class.past()
     } else {
         class.present()
     };
-    if target.is_empty() {
-        verb.to_string()
-    } else if matches!(class, toolview::CallClass::Shell { .. }) {
-        format!("{verb} $ {target}")
-    } else {
-        format!("{verb} {target}")
-    }
+    ActivityLabel::joined(verb, activity_separator(&class), target)
 }
 
 fn activity_progress_heading(activity: &ActivityState) -> String {
@@ -689,7 +801,7 @@ fn can_join_activity_calls(first: &ActivityCall, next: &ActivityCall) -> bool {
 /// joins calls that already returned `Ok` — so its label is past tense on the
 /// live rail too. Present tense there paired a `✓` marker with a claim that the
 /// work was still happening.
-fn activity_group_label(row: &FoldedActivityRow<'_>) -> String {
+fn activity_group_label(row: &FoldedActivityRow<'_>) -> ActivityLabel {
     let first = &row.calls[0];
     let count = row.calls.len();
     let label = match toolview::call_class(&first.name) {
@@ -714,7 +826,7 @@ fn activity_group_label(row: &FoldedActivityRow<'_>) -> String {
         .take(3)
         .collect::<Vec<_>>();
     if targets.is_empty() {
-        label
+        ActivityLabel::bare(label)
     } else {
         let hidden = count.saturating_sub(targets.len());
         let target_list = if hidden == 0 {
@@ -722,7 +834,7 @@ fn activity_group_label(row: &FoldedActivityRow<'_>) -> String {
         } else {
             format!("{}, +{hidden}", targets.join(", "))
         };
-        format!("{label} · {target_list}")
+        ActivityLabel::joined(label, " · ", target_list)
     }
 }
 
@@ -731,16 +843,19 @@ fn activity_target(call: &ActivityCall) -> String {
         .activity_text_in(call.workspace_root.as_deref())
 }
 
-/// The span run for one rail row: marker, then label.
+/// The span run for one rail row: marker, then verb, then target.
 ///
-/// Only a successful shell call splits into more than one ink. The marker keeps
-/// the outcome color in every case, so scanning the rail for the failed row
-/// works on both glyph and color; the command's own ink is layered inside a row
-/// whose outcome is already established at its left edge.
+/// Three inks, and each one answers a different question. The marker carries the
+/// outcome color alone — green tick, red cross, muted circle, violet spinner —
+/// so scanning the rail for the failed row works on glyph and color together.
+/// The verb stays subdued; the target is the part the eye is actually looking
+/// for, so it is the lit one. This is the shape the successful shell row had
+/// first, and every other row read as a solid block of outcome color until it
+/// was generalized.
 ///
-/// Highlighting is deliberately confined to `Ok`: a cancelled or failed row is
-/// muted or red precisely so it reads differently, and a fully-lit command
-/// would undo that.
+/// Syntax highlighting the target is deliberately confined to a successful
+/// shell call: a cancelled or failed row is muted or red precisely so it reads
+/// differently, and a fully-lit command would undo that.
 fn activity_row_spans(
     row: &FoldedActivityRow<'_>,
     settled: bool,
@@ -748,41 +863,36 @@ fn activity_row_spans(
     theme: &Theme,
 ) -> Vec<Span> {
     let (marker, color, label) = activity_row(row, settled, tick, theme);
-    if row.calls.len() == 1 {
-        let call = &row.calls[0];
-        if call.status == Some(ToolStatus::Ok)
-            && matches!(
-                toolview::call_class(&call.name),
-                toolview::CallClass::Shell { .. }
-            )
-        {
-            let command =
-                toolview::compact_call_target_with_output(&call.name, &call.args, &call.output)
-                    .activity_text_in(call.workspace_root.as_deref());
-            if !command.trim().is_empty() {
-                let mut spans = vec![
-                    styled(&format!("{marker} "), color),
-                    styled(
-                        &format!("{} $ ", activity_row_verb(call, settled)),
-                        theme.status,
-                    ),
-                ];
-                spans.extend(highlighted_command(&command, theme));
-                return spans;
-            }
+    let mut spans = vec![
+        styled(&format!("{marker} "), color),
+        styled_bold(&label.verb, theme.status),
+    ];
+    if !label.qualifier.is_empty() {
+        // Muted, like the count in a cemented group headline: a qualifier
+        // narrows the verb, it does not name what the call touched.
+        spans.push(styled(&label.qualifier, theme.muted));
+    }
+    if !label.target.is_empty() {
+        if is_highlightable_shell(row) {
+            spans.extend(highlighted_command(&label.target, theme));
+        } else {
+            // Bold, like a cemented headline's basename: the target is what the
+            // eye is looking for on either surface.
+            spans.push(styled_bold(&label.target, theme.assistant));
         }
     }
-    vec![styled(&format!("{marker} {label}"), color)]
+    spans
 }
 
-/// The tense-matched verb for a single call's row, without its target.
-fn activity_row_verb(call: &ActivityCall, settled: bool) -> &'static str {
-    let class = toolview::call_class(&call.name);
-    if settled || call.status.is_some() {
-        class.past()
-    } else {
-        class.present()
-    }
+/// Whether this row's target is a shell command worth handing to the
+/// highlighter: one call, and one that succeeded.
+fn is_highlightable_shell(row: &FoldedActivityRow<'_>) -> bool {
+    let [call] = row.calls else { return false };
+    call.status == Some(ToolStatus::Ok)
+        && matches!(
+            toolview::call_class(&call.name),
+            toolview::CallClass::Shell { .. }
+        )
 }
 
 /// Distinct commands memoized before the cache is dropped wholesale. The live
@@ -854,7 +964,7 @@ fn activity_row(
     settled: bool,
     tick: usize,
     theme: &Theme,
-) -> (&'static str, Color, String) {
+) -> (&'static str, Color, ActivityLabel) {
     if row.calls.len() > 1 {
         return ("✓", theme.tool_result, activity_group_label(row));
     }
@@ -1147,13 +1257,8 @@ fn render_activity_edit(
     theme: &Theme,
 ) -> Vec<Row> {
     let view = tool_view(name, args, output);
-    let mut rendered = vec![vec![styled(
-        &truncate_middle(
-            &format!("✓ {}", view.headline_with_detail()),
-            width as usize,
-        ),
-        theme.tool_result,
-    )]];
+    let headline = tool_headline_spans(&view, name, "✓", theme.tool_result, theme);
+    let mut rendered = vec![truncate_middle_spans(&headline, width as usize)];
     // Show the diff when it fits the budget `tool_view` already sizes for a
     // mutation; fall back to the diffstat alone when it does not. `+66 -0` is
     // the whole story for a new file, but for a surgical `+2 -1` it says
@@ -1205,14 +1310,20 @@ fn render_activity_failure(
         status: Some(status),
         workspace_root: workspace_root.cloned(),
     };
-    let mut rendered = vec![truncate_middle_spans(
-        &[
-            vec![styled(&format!("{marker} "), color)],
-            vec![styled(&activity_single_label(&call), color)],
-        ]
-        .concat(),
-        width as usize,
-    )];
+    // Inked like a rail row (see `activity_row_spans`): the marker carries the
+    // outcome, the verb stays subdued, the target is the lit part.
+    let label = activity_single_label(&call);
+    let mut headline = vec![
+        styled(&format!("{marker} "), color),
+        styled_bold(&label.verb, theme.status),
+    ];
+    if !label.qualifier.is_empty() {
+        headline.push(styled(&label.qualifier, theme.muted));
+    }
+    if !label.target.is_empty() {
+        headline.push(styled_bold(&label.target, theme.assistant));
+    }
+    let mut rendered = vec![truncate_middle_spans(&headline, width as usize)];
     // An empty output would otherwise contribute a blank row to scrollback.
     if !output.trim().is_empty() {
         rendered.extend(trim_trailing_blank_rows(rows(themed_wrapped(
@@ -1737,24 +1848,76 @@ mod tests {
 
     /// A failed row is red precisely so it reads differently; a fully-lit
     /// command would undo that, so highlighting stays off outside `Ok`.
+    ///
+    /// The marker still carries the outcome alone — that is the point of
+    /// splitting it out — so the check is on the *command*: three spans, with
+    /// the command in one plain ink rather than the many the highlighter emits.
     #[test]
-    fn failed_and_cancelled_shell_rows_stay_single_ink() {
+    fn failed_and_cancelled_shell_rows_are_not_highlighted() {
         let theme = Theme::dark();
         for (status, expected) in [
             (ToolStatus::Err, theme.error),
             (ToolStatus::Cancelled, theme.muted),
         ] {
             let rendered = render_activity_receipt(&shell_call(status), 120, &theme);
-            // One ink, however many spans the row is built from: the marker
-            // and the label are separate spans but must not differ in colour.
-            let inks = foregrounds(&rendered[0])
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>();
             assert_eq!(
-                inks,
-                [Some(expected)].into_iter().collect(),
-                "{status:?} should be one ink"
+                foregrounds(&rendered[0]),
+                vec![
+                    Some(expected),
+                    Some(theme.status),
+                    Some(theme.muted),
+                    Some(theme.assistant)
+                ],
+                "{status:?} row should be marker, verb, ` $ `, unhighlighted command"
             );
+        }
+    }
+
+    /// Every row follows the shell row's shape: the outcome is stated once, by
+    /// the marker, and the target is the lit part. Rendered as one span, a
+    /// successful row hides its target inside a solid block of green.
+    #[test]
+    fn a_non_shell_row_splits_marker_verb_and_target() {
+        let theme = Theme::dark();
+        for (status, marker_ink) in [
+            (ToolStatus::Ok, theme.tool_result),
+            (ToolStatus::Err, theme.error),
+            (ToolStatus::Cancelled, theme.muted),
+        ] {
+            let activity = ActivityState {
+                reasoning: ReasoningState::new(String::new()),
+                calls: vec![ActivityCall {
+                    id: "read".into(),
+                    name: "read_file".into(),
+                    args: serde_json::json!({"absolute_path": "/w/src/ui/model.rs"}).to_string(),
+                    output: String::new(),
+                    status: Some(status),
+                    workspace_root: Some(std::path::PathBuf::from("/w").into()),
+                }],
+                heading: None,
+            };
+            let rendered = render_activity_receipt(&activity, 120, &theme);
+            assert_eq!(
+                foregrounds(&rendered[0]),
+                vec![
+                    Some(marker_ink),
+                    Some(theme.status),
+                    Some(theme.muted),
+                    Some(theme.assistant)
+                ],
+                "{status:?}: {:?}",
+                rendered[0]
+            );
+            let text: String = rendered[0].iter().map(|span| span.text()).collect();
+            assert!(text.ends_with("Read src/ui/model.rs"), "{text:?}");
+            // Weight marks the verb and the target — what happened, and to
+            // what — exactly as a cemented headline does. The separator between
+            // them carries neither.
+            let weights: Vec<bool> = rendered[0]
+                .iter()
+                .map(|span| matches!(span, Span::Styled { style, .. } if style.attributes.bold))
+                .collect();
+            assert_eq!(weights, vec![false, true, false, true], "{:?}", rendered[0]);
         }
     }
 
@@ -2050,28 +2213,145 @@ mod tests {
         }
     }
 
-    /// A diffstat is the whole story for a new file but says nothing
-    /// actionable for a surgical edit, so a small diff renders inline and a
-    /// large one collapses to the stat plus an expand hint.
+    /// A rail row and a cemented headline name a call with the same inks and
+    /// the same weights.
+    ///
+    /// They read as one group — a promoted block renders directly under the
+    /// receipt's rail rows — but three functions build them, so every part has
+    /// drifted at least once: the verb's ink, the verb's weight, the target's
+    /// weight, the separator's ink. Compare the surfaces to each other rather
+    /// than naming a constant in each, which is what let them diverge.
     #[test]
-    fn promoted_edits_show_small_diffs_and_collapse_large_ones() {
+    fn a_rail_row_and_a_cemented_headline_are_styled_alike() {
         let theme = Theme::dark();
-        let small = render_activity_receipt(&edit_activity(2), 120, &theme)
-            .iter()
-            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
-            .collect::<Vec<_>>();
+        let read_activity = |path: &str| ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![ActivityCall {
+                id: "read".into(),
+                name: "read_file".into(),
+                args: serde_json::json!({ "absolute_path": path }).to_string(),
+                output: String::new(),
+                status: Some(ToolStatus::Ok),
+                workspace_root: None,
+            }],
+            heading: None,
+        };
+        /// Ink and weight per span, which together are what "styled alike"
+        /// means — matching one while the other diverges is the bug.
+        fn style_of(row: &[Span]) -> Vec<(Option<Color>, bool)> {
+            row.iter()
+                .map(|span| match span {
+                    Span::Styled { style, .. } => (style.foreground, style.attributes.bold),
+                    _ => (None, false),
+                })
+                .collect()
+        }
+
+        let rail =
+            style_of(&render_activity_receipt(&read_activity("/w/src/model.rs"), 120, &theme)[0]);
+        let promoted = style_of(&render_activity_receipt(&edit_activity(2), 120, &theme)[0]);
+        let cemented = {
+            let view =
+                super::tool_view("read_file", r#"{"absolute_path":"/w/src/model.rs"}"#, "out");
+            style_of(&super::tool_headline_spans(
+                &view,
+                "read_file",
+                "✓",
+                theme.tool_result,
+                &theme,
+            ))
+        };
+
+        // The first four spans carry the same four concepts on every surface:
+        // marker, verb, the muted scaffolding before the target, and the lit
+        // target itself. Past that the shapes legitimately differ — a cemented
+        // headline splits a path into directory, basename and scope, and a
+        // mutation appends its line counts — so compare the shared prefix.
+        assert!(rail.len() >= 4, "rail row shape: {rail:?}");
+        assert!(cemented.len() >= 4, "cemented row shape: {cemented:?}");
+        assert!(promoted.len() >= 4, "promoted row shape: {promoted:?}");
+        for (at, part) in ["marker", "verb", "separator", "target"].iter().enumerate() {
+            assert_eq!(rail[at], cemented[at], "{part}: rail vs cemented");
+            assert_eq!(rail[at], promoted[at], "{part}: rail vs promoted");
+        }
+
+        // And the parts are actually distinguished, or the loop above would
+        // pass on a row rendered entirely in one ink.
+        let (verb_ink, verb_bold) = rail[1];
+        let (separator_ink, separator_bold) = rail[2];
+        let (target_ink, target_bold) = rail[3];
+        assert!(
+            verb_bold && target_bold,
+            "verb and target carry weight: {rail:?}"
+        );
+        assert!(!separator_bold, "the separator does not: {rail:?}");
+        assert_ne!(verb_ink, target_ink, "verb and target differ in ink");
+        assert_ne!(
+            separator_ink, target_ink,
+            "separator and target differ in ink"
+        );
+    }
+
+    /// A promoted edit's headline is inked like every other tool headline: the
+    /// marker alone is green.
+    ///
+    /// The neighbouring test covers this function's *text*; that is why the
+    /// whole line could stay green unnoticed. Ink needs its own assertion.
+    #[test]
+    fn a_promoted_edit_headline_inks_only_its_marker_green() {
+        let theme = Theme::dark();
+        let rendered = render_activity_receipt(&edit_activity(2), 120, &theme);
+        let headline = &rendered[0];
+        let inks = foregrounds(headline);
+        assert_eq!(inks[0], Some(theme.tool_result), "marker: {inks:?}");
+        assert_eq!(inks[1], Some(theme.status), "verb: {inks:?}");
+        assert!(
+            inks.contains(&Some(theme.assistant)),
+            "the target needs an ink of its own: {inks:?}"
+        );
+        // Green appears once, on the marker, and once more on the `+2` it also
+        // legitimately owns — never on the verb or the path between them.
+        let text: String = headline.iter().map(|span| span.text()).collect();
+        assert!(text.starts_with("✓ Edited  src/status.rs"), "{text:?}");
+        for (at, ink) in inks.iter().enumerate().skip(1) {
+            if *ink == Some(theme.tool_result) {
+                assert!(
+                    headline[at].text().trim_start().starts_with('+'),
+                    "green outside the marker and the added count: {:?}",
+                    headline[at].text()
+                );
+            }
+        }
+    }
+
+    /// A promoted edit shows its diff, however long it is. The diff *is* the
+    /// result of a mutation, and the budget that used to collapse it meant a
+    /// large edit reached the transcript as a line count and nothing else.
+    #[test]
+    fn promoted_edits_show_their_whole_diff() {
+        let theme = Theme::dark();
+        let rendered = |lines: usize| {
+            render_activity_receipt(&edit_activity(lines), 120, &theme)
+                .iter()
+                .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let small = rendered(2);
         assert!(small.iter().any(|line| line.contains("+line 0")));
         assert!(!small.iter().any(|line| line.contains("ctrl+o")));
         // The report's workspace-relative path, not the absolute argument.
         assert!(small[0].contains("src/status.rs"));
         assert!(!small.iter().any(|line| line.contains("/abs/root")));
 
-        let large = render_activity_receipt(&edit_activity(400), 120, &theme)
-            .iter()
-            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
-            .collect::<Vec<_>>();
-        assert!(large.iter().any(|line| line.contains("ctrl+o to expand")));
-        assert!(large.len() < small.len() + 400);
+        let large = rendered(400);
+        assert!(
+            !large.iter().any(|line| line.contains("ctrl+o")),
+            "collapsed"
+        );
+        // Every insertion is present, first and last included.
+        assert!(large.iter().any(|line| line.ends_with("+line 0")), "head");
+        assert!(large.iter().any(|line| line.ends_with("+line 399")), "tail");
+        assert!(large.len() >= small.len() + 398, "{} rows", large.len());
     }
 
     #[test]

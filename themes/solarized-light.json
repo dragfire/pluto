@@ -1,1 +1,1 @@
-{"version":1,"name":"Solarized Light","colors":{"user":"#657A82","assistant":"#657A82","reasoning":"#4C6168","tool_call":"#6A6FC2","tool_result":"#6C7E00","error":"#DC322F","status":"#007D75","muted":"#69797B"}}
+{"version":1,"name":"Solarized Light","colors":{"foreground":"#657A82","prompt":"#A8410F","assistant":"#657A82","reasoning":"#4C6168","tool_call":"#6A6FC2","tool_result":"#6C7E00","error":"#DC322F","status":"#007D75","muted":"#69797B"}}

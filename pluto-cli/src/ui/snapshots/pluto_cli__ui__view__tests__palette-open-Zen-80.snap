@@ -17,4 +17,4 @@ expression: "text.join(\"\\n\")"
   quit         exit pluto
   clear        clear the transcript
 ↑↓ move  →/Enter open  ← back  Tab complete  Esc close
-› /
+❯ /

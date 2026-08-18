@@ -641,11 +641,13 @@ struct ApprovalReasonDto;
 impl ApprovalReasonDto {
     const EXPLICIT_HOST_REQUEST: &'static str = "explicit_host_request";
     const SANDBOX_UNAVAILABLE: &'static str = "sandbox_unavailable";
+    const EXTERNAL_NETWORK_REQUEST: &'static str = "external_network_request";
 
     fn encode(reason: ApprovalReason) -> &'static str {
         match reason {
             ApprovalReason::ExplicitHostRequest => Self::EXPLICIT_HOST_REQUEST,
             ApprovalReason::SandboxUnavailable => Self::SANDBOX_UNAVAILABLE,
+            ApprovalReason::ExternalNetworkRequest => Self::EXTERNAL_NETWORK_REQUEST,
         }
     }
 
@@ -653,6 +655,7 @@ impl ApprovalReasonDto {
         match stored {
             Self::EXPLICIT_HOST_REQUEST => Ok(ApprovalReason::ExplicitHostRequest),
             Self::SANDBOX_UNAVAILABLE => Ok(ApprovalReason::SandboxUnavailable),
+            Self::EXTERNAL_NETWORK_REQUEST => Ok(ApprovalReason::ExternalNetworkRequest),
             other => Err(HistoryError::InvalidGrant {
                 detail: format!("unknown approval reason {other:?}"),
             }),

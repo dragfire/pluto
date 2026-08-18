@@ -13,7 +13,7 @@ studio-match tests in `pluto-cli/src/theme.rs` — so a contrast regression fail
 
 Method
 ------
-1.  Classify each theme by the WCAG relative luminance of its `user` color:
+1.  Classify each theme by the WCAG relative luminance of its `foreground` color:
     `< 0.35` is a light theme (reference background `#FFFFFF`), otherwise dark
     (`#1A1A1A`). Same rule as `Theme::is_light` in `pluto-cli/src/theme.rs`.
 2.  For every role under 4.5:1, convert to OKLab and binary-search *lightness
@@ -23,7 +23,7 @@ Method
     themes (both pinned to the same 4.5:1 floor at similar hues). `muted` is the
     floor role and holds at 4.5:1; secondary roles within OKLab dE < 0.08 of
     the final `muted` are re-lifted in 0.25 contrast-ratio steps until separated.
-    Primary `user` and `assistant` ink is exempt so that this heuristic cannot
+    Primary `foreground` and `assistant` ink is exempt so that this heuristic cannot
     distort the theme's body text.
 """
 
@@ -54,7 +54,8 @@ SLUGS = [
 ]
 
 ROLES = [
-    "user",
+    "foreground",
+    "prompt",
     "assistant",
     "reasoning",
     "tool_call",
@@ -75,7 +76,7 @@ MIN_SEPARATION = 0.08
 SEPARATION_STEP = 0.25
 # Primary body ink is already semantically distinct from secondary text. Do
 # not distort it merely to satisfy the muted-role separation heuristic.
-SEPARATION_EXEMPT_ROLES = {"user", "assistant"}
+SEPARATION_EXEMPT_ROLES = {"foreground", "assistant"}
 
 # ---------------------------------------------------------------- color math
 
@@ -191,7 +192,7 @@ def lift(color: str, background: str, target: float) -> str:
 
 
 def is_light(colors: dict[str, str]) -> bool:
-    return relative_luminance(parse_hex(colors["user"])) < LIGHT_LUMINANCE_MAX
+    return relative_luminance(parse_hex(colors["foreground"])) < LIGHT_LUMINANCE_MAX
 
 
 def correct(colors: dict[str, str]) -> dict[str, str]:
@@ -247,29 +248,101 @@ def studio_block(palettes: list[dict]) -> str:
     return f"[\n{rows}\n    ]"
 
 
+COLOR_DEFS_MARKER = "const COLOR_DEFS = ["
+
+
+def color_defs_block() -> str:
+    """The studio's editable rows: the terminal background, then every role.
+
+    Generated from [`ROLES`] so a role cannot be given a palette entry without
+    also getting a control to edit it — which is exactly what happened when
+    `prompt` was added and this table was not.
+    """
+    rows = ['      ["terminal", "Terminal background", false]']
+    rows += [f'      ["{role}", "{role_label(role)}", true]' for role in ROLES]
+    return ",\n".join(rows)
+
+
 def rewrite_studio(palettes: list[dict]) -> str:
     text = STUDIO.read_text()
+    if text.count(STUDIO_MARKER) != 1:
+        raise StudioDriftError(f"{STUDIO.name}: expected exactly one {STUDIO_MARKER!r}")
     start = text.index(STUDIO_MARKER) + len(STUDIO_MARKER)
     end = start + text[start:].index("`")
-    return text[:start] + studio_block(palettes) + text[end:]
+    text = text[:start] + studio_block(palettes) + text[end:]
+
+    text = replace_js_array(text, "SEMANTIC_ROLES", ROLES, STUDIO)
+
+    if text.count(COLOR_DEFS_MARKER) != 1:
+        raise StudioDriftError(f"{STUDIO.name}: expected exactly one {COLOR_DEFS_MARKER!r}")
+    start = text.index(COLOR_DEFS_MARKER) + len(COLOR_DEFS_MARKER)
+    end = start + text[start:].index("\n    ];")
+    return text[:start] + "\n" + color_defs_block() + text[end:]
+
+
+class StudioDriftError(RuntimeError):
+    """A studio doc no longer has the shape this generator writes into.
+
+    Raised rather than returned: a rewriter that cannot find its target must
+    not hand back the input unchanged. The statusline rewriter used to
+    substitute role-by-role and skip any role whose key was absent, so adding a
+    role left that studio silently missing it — the palettes still matched on
+    every role it *did* know about, so nothing failed.
+    """
+
+
+def role_label(role: str) -> str:
+    """`tool_call` -> `Tool call`. The studio's human-readable row label."""
+    words = role.replace("_", " ")
+    return words[:1].upper() + words[1:]
+
+
+def replace_js_array(text: str, name: str, values: list[str], doc: Path) -> str:
+    """Rewrite `const NAME = [...]` with `values`, as a one-line JS array."""
+    pattern = re.compile(rf"(const {name} = )\[[^\]]*\](;)", re.S)
+    rendered = ", ".join(f'"{value}"' for value in values)
+    replaced, count = pattern.subn(rf"\g<1>[{rendered}]\g<2>", text)
+    if count != 1:
+        raise StudioDriftError(
+            f"{doc.name}: expected exactly one `const {name} = [...]`, found {count}"
+        )
+    return replaced
 
 
 def rewrite_statusline_studio(palettes: list[dict]) -> str:
-    """Patch hex in place in the statusline studio's slug-keyed JS literal.
+    """Regenerate the statusline studio's slug-keyed palettes and slot list.
 
-    Its palettes are hand-aligned into columns, and every hex is the same
-    width, so substituting values keeps the table readable — worth more here
-    than regenerating the block from scratch.
+    The colors block is rebuilt from [`ROLES`] rather than patched key by key,
+    so a role the doc has never seen is *inserted* instead of skipped. Every hex
+    is the same width and the roles are written in one order, so the table stays
+    aligned without hand-maintaining the columns.
     """
+    text = STATUSLINE_STUDIO.read_text()
     colors = {slug: palette["colors"] for slug, palette in zip(SLUGS, palettes)}
+    names = {slug: palette["name"] for slug, palette in zip(SLUGS, palettes)}
+    width = max(len(name) for name in names.values())
+
     lines = []
-    for line in STATUSLINE_STUDIO.read_text().splitlines(keepends=True):
-        match = re.match(r'\s*"([a-z0-9-]+)":\s*\{ name:', line)
-        if match and match.group(1) in colors:
-            for role, value in colors[match.group(1)].items():
-                line = re.sub(rf'{role}:"#[0-9A-Fa-f]{{6}}"', f'{role}:"{value}"', line)
+    seen = set()
+    for line in text.splitlines(keepends=True):
+        match = re.match(r'(\s*)"([a-z0-9-]+)":\s*\{ name:', line)
+        if match and match.group(2) in colors:
+            indent, slug = match.group(1), match.group(2)
+            seen.add(slug)
+            quoted = f'"{names[slug]}",'
+            body = ", ".join(f'{role}:"{colors[slug][role]}"' for role in ROLES)
+            line = (
+                f'{indent}"{slug}":{" " * (width - len(slug) + 2)}'
+                f'{{ name: {quoted:<{width + 3}} colors: {{ {body} }} }},\n'
+            )
         lines.append(line)
-    return "".join(lines)
+
+    missing = [slug for slug in SLUGS if slug not in seen]
+    if missing:
+        raise StudioDriftError(
+            f"{STATUSLINE_STUDIO.name}: no palette row for " + ", ".join(missing)
+        )
+    return replace_js_array("".join(lines), "SLOTS", ROLES, STATUSLINE_STUDIO)
 
 
 # -------------------------------------------------------------------- report

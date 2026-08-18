@@ -167,7 +167,7 @@ async fn start_plan_session(server: &MockServer) -> TmuxSession {
         },
     )
     .expect("start the plan session");
-    session.capture_until(TIMEOUT, |pane| pane.contains("│ ›"));
+    session.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
     session.send_text("make a plan").unwrap();
     session.send_enter().unwrap();
     session

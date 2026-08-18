@@ -13,7 +13,7 @@ expression: "text.join(\"\\n\")"
   solarized-light  …
 ↑↓ move  →/Enter op…
 ╭──────────────────╮
-│ › /theme         │
+│ ❯ /theme         │
 ╰──────────────────╯
 [build]  transcript 
  ctx 0/200k  in 0  

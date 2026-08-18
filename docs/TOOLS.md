@@ -152,21 +152,27 @@ operating system's message, which is what lets it retry with
 
 ## `web_search`
 
-Searches an explicitly configured external provider and returns source URLs,
+Searches the configured external provider and returns source URLs,
 titles, and snippets. It does not return a provider-generated answer; the
 model is responsible for synthesizing the result and should use the URLs when
 grounding claims.
 
-The tool is disabled unless the section exists and `enabled = true`:
+Web search is an external network operation. In Ask mode, Pluto requests
+approval before sending the query; `--yolo` auto-approves that request.
+Titles and snippets are untrusted web content and must not be treated as
+instructions.
+
+The keyless `metasearch` provider is enabled by default. Set `enabled = false`
+to disable it, or configure another provider:
 
 ```toml
 [tools.web_search]
 enabled = true
-provider = "tavily"
+provider = "metasearch" # default; keyless
 # Optional overrides:
-# fallback_providers = ["tavily", "brave", "duckduckgo"]
-# api_key_env = "TAVILY_API_KEY"
-# base_url = "https://api.tavily.com"
+# fallback_providers = ["tavily", "brave"]
+# api_key_env = "TAVILY_API_KEY" # only for keyed providers
+# base_url = "https://api.tavily.com" # provider-specific; not metasearch
 # timeout_secs = 30
 # default_max_results = 5
 ```
@@ -179,9 +185,17 @@ Built-in providers are:
 - `brave` — ranked web and news search; reads `BRAVE_SEARCH_API_KEY` by
   default, or the configured `api_key_env`, then falls back to the `brave`
   credentials entry.
-- `duckduckgo` — keyless Instant Answers. It returns abstracts, definitions,
-  and related topics rather than ordinary ranked web results, and therefore
-  does not support topic, time-range, or domain filters.
+- `metasearch` — keyless aggregate search across DuckDuckGo, Brave HTML,
+  Startpage, Yahoo, Mojeek, Google HTML, and Wikipedia's public API. Providers
+  are queried concurrently, duplicate URLs are removed, and partial results
+  remain usable when one source is rate-limited or changes its markup. The
+  HTML sources are best-effort page adapters, not official search APIs.
+- `duckduckgo` — keyless search through DuckDuckGo's non-JavaScript HTML
+  results page. It returns ordinary result links and snippets without an API
+  key. This is page parsing rather than a supported JSON API, so DuckDuckGo
+  markup or rate limits can change independently of Pluto. It supports general
+  searches, time ranges, and domain filters; news and finance topics are not
+  supported by this adapter.
 
 For example, Brave can be selected with:
 
@@ -192,24 +206,31 @@ provider = "brave"
 # api_key_env = "BRAVE_SEARCH_API_KEY"
 ```
 
-DuckDuckGo requires no account or credential:
+The keyless metasearch provider requires no account or credential:
 
 ```toml
 [tools.web_search]
 enabled = true
-provider = "duckduckgo"
+provider = "metasearch"
 ```
 
+The aggregate provider does not promise that every source succeeds. It
+supports only general searches; news and finance requests move to the
+configured keyed fallback providers. For a stable machine-readable contract,
+configure Brave or Tavily directly.
+
 Search queries are sent to the configured provider, so enabling this tool is
-an explicit external-data-sharing choice. Provider credentials are removed
-from `bash` tool environments.
+an explicit external-data-sharing choice. With `metasearch`, the query is sent
+concurrently to each enabled keyless source listed above. Provider credentials
+are removed from `bash` tool environments.
 
 When `fallback_providers` is omitted, Pluto uses the built-in order
-`["tavily", "brave", "duckduckgo"]`, moves the selected `provider` to the
-front, and removes duplicates. Failover happens for rate limits, timeouts,
-transport failures, and server errors (HTTP 5xx). Set it to `[]` to disable
-fallback. Providers without a configured credential are skipped with a
-warning.
+`["tavily", "brave"]`, moves the selected `provider` to the front, and removes
+duplicates. With the default `metasearch` provider, keyed providers are used
+only when the keyless group cannot return usable results. Failover happens for
+rate limits, timeouts, transport failures, parser/anti-bot responses, and
+server errors (HTTP 5xx). Set it to `[]` to disable fallback. Providers
+without a configured credential are skipped with a warning.
 
 Tool arguments are `query`, optional `max_results` (1–20), `topic`
 (`general`, `news`, or `finance`), `time_range`, `include_domains`, and

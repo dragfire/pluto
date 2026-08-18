@@ -18,6 +18,7 @@ name = "mock-llm"
 path = "src/bin/mock_llm.rs"
 
 [dependencies]
+strum = { version = "0.28.0", features = ["derive"] }
 anyhow = "1.0.102"
 dotenvy = "0.15.7"
 pluto-engine = { version = "0.1.0", path = "../pluto-engine" }

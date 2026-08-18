@@ -125,9 +125,10 @@ Key arms run **before** the plain-char insertion arm, in this order:
 4. `Enter` → `if let Some(effect) = screen.execute_selected_or_input()`:
    clear input, close palette, apply:
    - `SetLayout(l)` → `screen.apply_effect(..)` + `persist_ui_config`;
-   - `SetTheme(name)` → `renderer.set_theme(Theme::by_name(&name))`
-     (add `Theme::by_name` next to `dark()/light()`), update a local
-     `theme_name: String` (initialized from `cli_config.theme.name`), persist.
+   - `SetTheme(name)` → resolve the name through the shared theme catalog and
+     apply the loaded palette; unknown names are rejected rather than mapped
+     to a different palette. Update a local `theme_name: String` (initialized
+     from `cli_config.theme.name`), persist.
    `needs_draw = true`. Else: existing submit path, unchanged.
 5. Plain `Char(c)`/`Backspace` — unchanged (they call `push_char`/`pop_char`,
    which now also refresh the palette).
@@ -178,6 +179,6 @@ that table rather than inventing a parallel key.
   early, before db persist and `runner.prompt` (same rule as `/expand`).
 - **Truncation, not wrap**: a wrapped palette row breaks the
   one-row-per-candidate contract and desyncs `selected` from what's visible.
-- **Theme name stringly-typed at the boundary**: `Theme::by_name` is the only
-  place that parses names; unknown names fall back to dark and the fallback
-  is logged, not silent.
+- **Theme name stringly-typed at the boundary**: the catalog is the single
+  name-resolution boundary; unknown names return a typed error rather than
+  selecting an unrelated fallback palette.

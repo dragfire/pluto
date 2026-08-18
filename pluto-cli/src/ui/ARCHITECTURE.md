@@ -49,7 +49,7 @@ is handed off.
   ▼        │  Region::Live         (spinner, running tool)  │
   │ LIVE   │  Region::Palette      (slash-command dropdown) │  ◀── live_height
   │        │  Region::InputChrome  (spacer / box rim)       │      = non-Cement count,
-  │redrawn │  Region::InputContent ("› /theme d▊")          │      the tail redrawn
+  │redrawn │  Region::InputContent ("❯ /theme d▊")          │      the tail redrawn
   │ every  │  Region::InputChrome  (box bottom)             │      every frame
   │ frame  │  Region::Status       ("[build]  transcript")   │
   ▼        │                                                │
@@ -192,7 +192,7 @@ replaying a capped canonical suffix.
   │     theme light   switch to the light theme    │      (only when open)
   │                                                │
   │   ╭──────────────────────────────────────────╮ │
-  │   │ › /theme d▊                              │ │  ── Region::InputChrome YES
+  │   │ ❯ /theme d▊                              │ │  ── Region::InputChrome YES
   │   ╰──────────────────────────────────────────╯ │      Region::InputContent
   │   [build]  transcript  ctx 0/200k  in 0  out 0│  ── Region::Status       YES
   └────────────────────────────────────────────────┘
