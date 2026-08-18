@@ -19,6 +19,7 @@ use pluto_engine::history::{HistoryEntry, Message as StoredMessage, Role, ToolOu
 
 use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, PlanHandoffChoice, SessionLaunch, UiEffect};
+use crate::ui::modal::{Modal, ModalStack};
 use crate::ui::model_picker::{ModelChoice, ModelPickerState};
 use crate::ui::overlay::{OverlayAction, OverlayState};
 use crate::ui::permissions_picker::{GrantChoice, PermissionsPickerState};
@@ -849,7 +850,7 @@ pub struct ApprovalState {
 }
 
 impl ApprovalState {
-    fn new(request_id: String, calls: Vec<ApprovalCall>) -> Self {
+    pub(crate) fn new(request_id: String, calls: Vec<ApprovalCall>) -> Self {
         Self {
             request_id,
             calls,
@@ -1001,7 +1002,12 @@ pub struct Screen {
     /// Empty before `start_session`. Used to mark the current row in the
     /// `/resume` picker and to omit the current session when listing resumes.
     session_id: String,
-    overlay: Option<OverlayState>,
+    /// Everything in front of the transcript, in one priority-ordered stack.
+    ///
+    /// Approval and overlay were separate `Option` fields with the precedence
+    /// between them spelled out once in the renderer and again in the key
+    /// router — in opposite orders. See `ui::modal`.
+    modals: ModalStack,
     pending_model_switch: Option<ModelSwitchIntent>,
     pub layout: UiLayout,
     pub activity_detail: ActivityDetail,
@@ -1017,7 +1023,6 @@ pub struct Screen {
     /// Kept in the model because every presentation, including fullscreen
     /// overlays and approval prompts, must render the same transient hint.
     exit_confirmation_deadline: Option<std::time::Instant>,
-    approval: Option<ApprovalState>,
     /// Open slash-command palette. The invariant "open iff input starts with
     /// `/`" is maintained centrally by `refresh_palette` (called from
     /// `push_char`/`pop_char`) plus explicit dismissal in `submit_input`.
@@ -1123,7 +1128,7 @@ impl Screen {
             auto_approve: false,
             model_choices: Vec::new(),
             session_id: String::new(),
-            overlay: None,
+            modals: ModalStack::default(),
             pending_model_switch: None,
             layout: UiLayout::Transcript,
             // A bare model is kept verbose for framework/unit compatibility;
@@ -1137,7 +1142,6 @@ impl Screen {
             tick: 0,
             busy: BusyState::Idle,
             exit_confirmation_deadline: None,
-            approval: None,
             palette: None,
             command_error: None,
             expanded_items: HashSet::new(),
@@ -1214,20 +1218,20 @@ impl Screen {
     }
 
     pub fn pending_approval(&self) -> Option<&str> {
-        self.approval.as_ref().map(ApprovalState::request_id)
+        self.modals.approval().map(ApprovalState::request_id)
     }
 
     pub fn approval(&self) -> Option<&ApprovalState> {
-        self.approval.as_ref()
+        self.modals.approval()
     }
 
     pub fn clear_pending_approval(&mut self) {
-        self.approval = None;
+        self.modals.close_approval();
         self.live = LiveContent::Empty;
     }
 
     pub(crate) fn move_approval(&mut self, delta: isize) {
-        let Some(approval) = self.approval.as_mut() else {
+        let Some(approval) = self.modals.approval_mut() else {
             return;
         };
         approval.selected = (approval.selected as isize + delta)
@@ -1238,7 +1242,7 @@ impl Screen {
         let Some(action) = ApprovalAction::from_index(index) else {
             return false;
         };
-        let Some(approval) = self.approval.as_mut() else {
+        let Some(approval) = self.modals.approval_mut() else {
             return false;
         };
         approval.selected = action.index();
@@ -1246,7 +1250,7 @@ impl Screen {
     }
 
     pub(crate) fn confirm_approval(&mut self) -> Option<ApprovalResolution> {
-        let approval = self.approval.take()?;
+        let approval = self.modals.take_approval()?;
         let action = approval.selected_action();
         let decision = match action {
             ApprovalAction::AllowOnce => ApprovalDecision::AllowOnce,
@@ -2223,15 +2227,16 @@ impl Screen {
         self.palette = None;
         self.input.clear();
         self.command_error = None;
-        self.overlay = Some(OverlayState::model_picker(ModelPickerState::new(
-            self.model_choices.clone(),
-            &self.model,
-            self.reasoning_effort,
-        )));
+        self.modals
+            .set_overlay(OverlayState::model_picker(ModelPickerState::new(
+                self.model_choices.clone(),
+                &self.model,
+                self.reasoning_effort,
+            )));
     }
 
     pub fn model_picker(&self) -> Option<&ModelPickerState> {
-        self.overlay.as_ref()?.model_picker_ref()
+        self.modals.overlay()?.model_picker_ref()
     }
 
     pub fn open_provider_setup(&mut self) {
@@ -2242,20 +2247,21 @@ impl Screen {
         // it to `pluto.db`.
         self.input.clear();
         self.command_error = None;
-        self.overlay = Some(OverlayState::provider_setup(ProviderSetupState::new(
-            self.provider_choices.clone(),
-        )));
+        self.modals
+            .set_overlay(OverlayState::provider_setup(ProviderSetupState::new(
+                self.provider_choices.clone(),
+            )));
     }
 
     pub fn provider_setup(&self) -> Option<&ProviderSetupState> {
-        self.overlay.as_ref()?.provider_setup_ref()
+        self.modals.overlay()?.provider_setup_ref()
     }
 
     /// The provider was added. Close the overlay and record it in the
     /// transcript, since the setup UI itself leaves no trace.
     pub fn finish_provider_setup(&mut self, summary: &str) {
-        if matches!(self.overlay, Some(OverlayState::ProviderSetup(_))) {
-            self.overlay = None;
+        if matches!(self.modals.overlay(), Some(OverlayState::ProviderSetup(_))) {
+            self.modals.close_overlay();
         }
         self.cement_session_update(summary.to_string());
     }
@@ -2264,8 +2270,8 @@ impl Screen {
     /// can correct it in place rather than reopening and starting over.
     pub fn fail_provider_setup(&mut self, reason: String) {
         match self
-            .overlay
-            .as_mut()
+            .modals
+            .overlay_mut()
             .and_then(OverlayState::provider_setup_mut)
         {
             Some(setup) => setup.fail(reason),
@@ -2294,14 +2300,15 @@ impl Screen {
         self.palette = None;
         self.input.clear();
         self.command_error = None;
-        self.overlay = Some(OverlayState::agent_picker(AgentPickerState::new(
-            self.agent_choices.clone(),
-            &self.agent,
-        )));
+        self.modals
+            .set_overlay(OverlayState::agent_picker(AgentPickerState::new(
+                self.agent_choices.clone(),
+                &self.agent,
+            )));
     }
 
     pub fn agent_picker(&self) -> Option<&AgentPickerState> {
-        self.overlay.as_ref()?.agent_picker_ref()
+        self.modals.overlay()?.agent_picker_ref()
     }
 
     /// Open the `/resume` picker over the sessions the runtime reported.
@@ -2316,13 +2323,14 @@ impl Screen {
         self.input.clear();
         self.command_error = None;
         let current = (!self.session_id.is_empty()).then(|| self.session_id.clone());
-        self.overlay = Some(OverlayState::session_picker(SessionPickerState::new(
-            sessions, current,
-        )));
+        self.modals
+            .set_overlay(OverlayState::session_picker(SessionPickerState::new(
+                sessions, current,
+            )));
     }
 
     pub fn session_picker(&self) -> Option<&SessionPickerState> {
-        self.overlay.as_ref()?.session_picker_ref()
+        self.modals.overlay()?.session_picker_ref()
     }
 
     /// Open `/permissions` over this workspace's persisted grants.
@@ -2334,13 +2342,13 @@ impl Screen {
         self.palette = None;
         self.input.clear();
         self.command_error = None;
-        self.overlay = Some(OverlayState::permissions_picker(
+        self.modals.set_overlay(OverlayState::permissions_picker(
             PermissionsPickerState::new(grants),
         ));
     }
 
     pub fn permissions_picker(&self) -> Option<&PermissionsPickerState> {
-        self.overlay.as_ref()?.permissions_picker_ref()
+        self.modals.overlay()?.permissions_picker_ref()
     }
 
     /// Drop a revoked grant's row once the store has confirmed the deletion.
@@ -2349,20 +2357,20 @@ impl Screen {
     /// sit there implying there is still something to revoke.
     pub fn on_grant_revoked(&mut self, id: &str) {
         let Some(picker) = self
-            .overlay
-            .as_mut()
+            .modals
+            .overlay_mut()
             .and_then(OverlayState::permissions_picker_mut)
         else {
             return;
         };
         picker.remove(id);
         if picker.is_empty() {
-            self.overlay = None;
+            self.modals.close_overlay();
         }
     }
 
     pub fn plan_handoff(&self) -> Option<&PlanHandoffState> {
-        match self.overlay.as_ref()? {
+        match self.modals.overlay()? {
             OverlayState::PlanHandoff(plan) => Some(plan),
             OverlayState::ModelPicker(_)
             | OverlayState::AgentPicker(_)
@@ -2376,7 +2384,8 @@ impl Screen {
         self.palette = None;
         self.input.clear();
         self.command_error = None;
-        self.overlay = Some(OverlayState::plan_handoff(PlanHandoffState::new(artifact)));
+        self.modals
+            .set_overlay(OverlayState::plan_handoff(PlanHandoffState::new(artifact)));
     }
 
     /// Register a non-overlay agent switch, such as `/agent <name>` or
@@ -2438,7 +2447,14 @@ impl Screen {
     }
 
     pub fn overlay(&self) -> Option<&OverlayState> {
-        self.overlay.as_ref()
+        self.modals.overlay()
+    }
+
+    /// The modal that is on screen. The renderer and the key router must both
+    /// ask this — never `overlay()`/`approval()`, which report presence rather
+    /// than frontness and disagreed with each other when both were `Some`.
+    pub(crate) fn active_modal(&self) -> Option<&Modal> {
+        self.modals.top()
     }
 
     #[cfg(test)]
@@ -2448,19 +2464,19 @@ impl Screen {
 
     /// Route input to the active overlay before any other UI behavior.
     pub(crate) fn handle_overlay_key(&mut self, key: Key) -> Vec<UiEffect> {
-        let Some(overlay) = self.overlay.as_mut() else {
+        let Some(overlay) = self.modals.overlay_mut() else {
             return Vec::new();
         };
         let action = overlay.handle_key(key);
         match action {
             OverlayAction::Noop => Vec::new(),
             OverlayAction::Close => {
-                self.overlay = None;
+                self.modals.close_overlay();
                 Vec::new()
             }
             OverlayAction::Emit(effect) => self.handle_overlay_effect(effect).into_iter().collect(),
             OverlayAction::CloseAndEmit(effect) => {
-                self.overlay = None;
+                self.modals.close_overlay();
                 self.handle_overlay_effect(effect).into_iter().collect()
             }
         }

@@ -19,6 +19,7 @@ use crate::ui::components::input::InputBehavior;
 use crate::ui::components::palette::PaletteBehavior;
 use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent, PlutoEvent};
 use crate::ui::header_tips::HeaderTips;
+use crate::ui::modal::Modal;
 use crate::ui::model::{ActivityDetail, ApprovalAction, Screen, StatusLineConfig, UiLayout};
 use crate::ui::view;
 use pluto_tui::frame::EmissionState;
@@ -312,32 +313,37 @@ impl UiState {
         // not make the gesture unreliable under a busy stream.
         self.model.clear_exit_confirmation();
 
-        if self.model.overlay().is_some() {
-            return self.model.handle_overlay_key(key);
-        }
-        if self.model.pending_approval().is_some() {
-            match key {
-                Key::Up => self.model.move_approval(-1),
-                Key::Down => self.model.move_approval(1),
-                Key::Enter | Key::Char('y') | Key::Char('Y') => {
-                    if matches!(key, Key::Char('y') | Key::Char('Y')) {
-                        self.model
-                            .select_approval(ApprovalAction::AllowOnce.index());
+        // One precedence, shared with the renderer: keys go to whatever
+        // `ui::modal` says is in front. Asking `overlay()` and `approval()` in
+        // sequence here is what let this routing disagree with `view::layout`,
+        // delivering Enter to a picker the user could not see.
+        match self.model.active_modal() {
+            Some(Modal::Overlay(_)) => return self.model.handle_overlay_key(key),
+            Some(Modal::Approval(_)) => {
+                match key {
+                    Key::Up => self.model.move_approval(-1),
+                    Key::Down => self.model.move_approval(1),
+                    Key::Enter | Key::Char('y') | Key::Char('Y') => {
+                        if matches!(key, Key::Char('y') | Key::Char('Y')) {
+                            self.model
+                                .select_approval(ApprovalAction::AllowOnce.index());
+                        }
+                        return confirm_approval(&mut self.model);
                     }
-                    return confirm_approval(&mut self.model);
+                    Key::Esc | Key::Char('n') | Key::Char('N') => {
+                        self.model.select_approval(ApprovalAction::Reject.index());
+                        return confirm_approval(&mut self.model);
+                    }
+                    Key::Char(character @ '1'..='4') => {
+                        let index = character as usize - '1' as usize;
+                        self.model.select_approval(index);
+                        return confirm_approval(&mut self.model);
+                    }
+                    _ => {}
                 }
-                Key::Esc | Key::Char('n') | Key::Char('N') => {
-                    self.model.select_approval(ApprovalAction::Reject.index());
-                    return confirm_approval(&mut self.model);
-                }
-                Key::Char(character @ '1'..='4') => {
-                    let index = character as usize - '1' as usize;
-                    self.model.select_approval(index);
-                    return confirm_approval(&mut self.model);
-                }
-                _ => {}
+                return Vec::new();
             }
-            return Vec::new();
+            None => {}
         }
         if self.model.statusline_editor() {
             return PaletteBehavior.handle(key, &mut self.model, &self.registry);
@@ -386,7 +392,7 @@ impl UiState {
     }
 
     fn reduce_paste(&mut self, text: String) -> Effects {
-        if self.model.overlay().is_some() {
+        if matches!(self.model.active_modal(), Some(Modal::Overlay(_))) {
             // Bracketed paste arrives as one event rather than a stream of
             // `Key::Char`s. Route it through the active overlay or a pasted
             // credential would fall through to the composer and be cemented
@@ -789,6 +795,82 @@ mod tests {
             .expect("session picker open");
         assert_eq!(picker.current_id(), Some("current"));
         assert_eq!(picker.selection().as_deref(), Some("past"));
+    }
+
+    /// An approval that lands while a picker is open must be the modal that
+    /// *both* renders and receives keys. It was neither consistently: the
+    /// renderer checked `approval` first (`view/layout.rs`) while key routing
+    /// checked `overlay` first (`reduce_key`), so the terminal showed the
+    /// approval prompt while Enter was delivered to the invisible session
+    /// picker — approving a tool by resuming a session.
+    ///
+    /// The state is reachable because `ApprovalRequested` arrives asynchronously
+    /// and never consults the overlay, so this is not a hypothetical ordering.
+    #[test]
+    fn an_approval_over_an_open_picker_renders_and_routes_to_the_same_modal() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().start_session("current", "tip");
+        state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::ResumePicker(
+            vec![crate::ui::session_picker::SessionChoice::new(
+                "past",
+                "an older task",
+                3,
+            )],
+        ))));
+        assert!(
+            state.screen().session_picker().is_some(),
+            "precondition: the /resume picker is open"
+        );
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::ApprovalRequested {
+                request_id: "call-9".to_string(),
+                calls: vec![ApprovalCall {
+                    id: "call-9".to_string(),
+                    name: "bash".to_string(),
+                    args: r#"{"command":"rm -rf /","execution":"host"}"#.to_string(),
+                    reason: ApprovalReason::ExplicitHostRequest,
+                }],
+            },
+        )));
+
+        let rendered = view::layout(state.screen(), 80, 24, &Theme::dark())
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let renders_approval = rendered.contains("call-9") || rendered.contains("bash");
+        let renders_picker = rendered.contains("an older task");
+        assert!(
+            renders_approval != renders_picker,
+            "exactly one modal may be on screen, got approval={renders_approval} \
+             picker={renders_picker}:\n{rendered}"
+        );
+
+        // Whatever is on screen is what Enter must act on.
+        let effects = state.reduce(UiEvent::Key(Key::Enter));
+        if renders_approval {
+            assert!(
+                effects
+                    .iter()
+                    .any(|effect| matches!(effect, UiEffect::ResolveApproval { .. })),
+                "the approval is on screen, so Enter must resolve it, got {effects:?}"
+            );
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, UiEffect::ResumeSession { .. })),
+                "Enter reached the invisible session picker and resumed a session: {effects:?}"
+            );
+        } else {
+            assert!(
+                effects
+                    .iter()
+                    .any(|effect| matches!(effect, UiEffect::ResumeSession { .. })),
+                "the picker is on screen, so Enter must resume, got {effects:?}"
+            );
+        }
     }
 
     #[test]
@@ -1496,8 +1578,38 @@ mod tests {
         );
     }
 
+    /// An overlay consumes input ahead of the composer and palette. This is the
+    /// half of the old `active_overlay_consumes_input_before_approval_and_palette`
+    /// that was actually about overlays; the approval half of it asserted the
+    /// defect — see the test below.
     #[test]
-    fn active_overlay_consumes_input_before_approval_and_palette() {
+    fn an_active_overlay_consumes_input_before_the_palette() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().open_model_picker();
+
+        assert!(state.reduce(UiEvent::Key(Key::Char('n'))).is_empty());
+        assert_eq!(
+            state.screen().model_picker().map(|picker| picker.search()),
+            Some("n")
+        );
+        assert!(
+            state.screen().input_chars().is_empty(),
+            "the key never reached the composer"
+        );
+    }
+
+    /// The approval is in front of the picker, so it is the approval that
+    /// answers.
+    ///
+    /// This previously asserted the opposite — that `n` typed over a rendered
+    /// approval prompt went into the picker's *search box* while the approval
+    /// stayed pending. That was the bug, recorded as an expectation: the test
+    /// only ever consulted the key router, never what was on screen, so the
+    /// disagreement with `view::layout` was invisible to it. Asserting the
+    /// rendered frame here is what makes it a guard rather than a restatement
+    /// of the routing code.
+    #[test]
+    fn an_approval_answers_ahead_of_the_picker_it_covers() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().open_model_picker();
         state.reduce(UiEvent::App(PlutoEvent::Agent(
@@ -1507,11 +1619,19 @@ mod tests {
             },
         )));
 
-        assert!(state.reduce(UiEvent::Key(Key::Char('n'))).is_empty());
-        assert_eq!(state.screen().pending_approval(), Some("approval-1"));
+        let effects = state.reduce(UiEvent::Key(Key::Char('n')));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [UiEffect::ResolveApproval { request_id, .. }] if request_id == "approval-1"
+            ),
+            "the visible approval is what `n` rejects, got {effects:?}"
+        );
+        assert_eq!(state.screen().pending_approval(), None);
         assert_eq!(
             state.screen().model_picker().map(|picker| picker.search()),
-            Some("n")
+            Some(""),
+            "the covered picker is untouched and still open underneath"
         );
     }
 

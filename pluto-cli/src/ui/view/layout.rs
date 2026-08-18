@@ -14,6 +14,7 @@ use crate::ui::components::session_picker::SessionPickerView;
 use crate::ui::components::status::StatusView;
 use crate::ui::components::transcript::TranscriptView;
 use crate::ui::components::{RegionView, ViewContext, ViewEnv};
+use crate::ui::modal::Modal;
 use crate::ui::model::{LiveContent, Screen};
 use crate::ui::overlay::OverlayState;
 use pluto_tui::theme::Theme;
@@ -67,21 +68,20 @@ fn layout_impl(
         TranscriptView::render_live_only(&mut ctx)
     };
 
-    // Approval is a focused palette: it owns the live tail while pending and
-    // deliberately suppresses the composer below it.
-    if screen.approval().is_some() {
-        ApprovalView.render(&mut ctx);
-    } else if let Some(overlay) = screen.overlay() {
-        match overlay {
+    // One precedence, shared with `UiState::reduce_key`: the front modal owns
+    // the live tail and suppresses the composer below it. Deciding here with a
+    // second if-chain is what let the renderer and the key router disagree.
+    match screen.active_modal() {
+        Some(Modal::Approval(_)) => ApprovalView.render(&mut ctx),
+        Some(Modal::Overlay(overlay)) => match overlay {
             OverlayState::ModelPicker(_) => ModelPickerView.render(&mut ctx),
             OverlayState::AgentPicker(_) => AgentPickerView.render(&mut ctx),
             OverlayState::ProviderSetup(_) => ProviderSetupView.render(&mut ctx),
             OverlayState::SessionPicker(_) => SessionPickerView.render(&mut ctx),
             OverlayState::PermissionsPicker(_) => PermissionsPickerView.render(&mut ctx),
             OverlayState::PlanHandoff(_) => PlanHandoffView.render(&mut ctx),
-        }
-    } else {
-        PaletteView.render(&mut ctx);
+        },
+        None => PaletteView.render(&mut ctx),
     }
     let compact_session_update = matches!(
         screen.cemented.last().map(|item| &item.content),

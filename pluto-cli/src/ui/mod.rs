@@ -17,6 +17,7 @@ pub mod components;
 pub mod contract;
 pub mod frame;
 mod header_tips;
+pub mod modal;
 pub mod model;
 pub mod model_picker;
 pub mod overlay;

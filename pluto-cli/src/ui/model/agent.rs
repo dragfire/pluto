@@ -141,7 +141,8 @@ impl Screen {
                     self.cement_live();
                     self.live = LiveContent::Activity(ActivityState::new());
                 }
-                self.approval = Some(super::ApprovalState::new(request_id, calls));
+                self.modals
+                    .set_approval(super::ApprovalState::new(request_id, calls));
             }
             AgentEvent::ToolBatch { calls } => self.on_tool_batch(&calls),
             AgentEvent::ToolStarted { id, name, args } => self.on_tool_started(id, name, args),
@@ -544,7 +545,7 @@ impl Screen {
         self.end_turn_dispatch();
         self.live = LiveContent::Empty;
         self.busy = BusyState::Idle;
-        self.approval = None;
+        self.modals.close_approval();
     }
 
     fn on_prompt_turn_complete_with_response(&mut self, response: String) {
@@ -568,7 +569,7 @@ impl Screen {
         self.live = LiveContent::Empty;
         self.cement(LiveContent::Notice("Interrupted by user".to_string()));
         self.busy = BusyState::Idle;
-        self.approval = None;
+        self.modals.close_approval();
     }
 
     pub fn on_error(&mut self, message: String) {
@@ -576,7 +577,7 @@ impl Screen {
         self.cement_live();
         self.live = LiveContent::Error(message);
         self.busy = BusyState::Idle;
-        self.approval = None;
+        self.modals.close_approval();
     }
 
     /// A notice ends the turn, so it clears the same in-flight state
@@ -590,7 +591,7 @@ impl Screen {
         self.cement(LiveContent::Notice(message));
         self.end_turn_dispatch();
         self.busy = BusyState::Idle;
-        self.approval = None;
+        self.modals.close_approval();
     }
 
     /// The prompt turn used up a budget dimension and stopped.
