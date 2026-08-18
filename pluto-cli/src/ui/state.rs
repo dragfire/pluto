@@ -686,9 +686,12 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_plan_response_stays_visible_and_does_not_open_handoff() {
+    fn ordinary_plan_discussion_stays_visible_without_a_handoff_notice() {
         let mut state = UiState::new(test_registry());
         state.set_agent("plan".to_string());
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
+            "## Summary\n\nThe plan is still being considered.".to_string(),
+        ))));
         state.reduce(UiEvent::App(PlutoEvent::Agent(
             AgentEvent::PromptTurnComplete {
                 response: "## Summary\n\nThe plan is still being considered.".to_string(),
@@ -697,6 +700,11 @@ mod tests {
 
         assert!(state.screen().plan_handoff().is_none());
         assert!(state.screen().cemented.iter().any(|item| matches!(
+            &item.content,
+            LiveContent::Markdown(message)
+                if message == "## Summary\n\nThe plan is still being considered."
+        )));
+        assert!(!state.screen().cemented.iter().any(|item| matches!(
             &item.content,
             LiveContent::Notice(message) if message.contains("not finalized")
         )));

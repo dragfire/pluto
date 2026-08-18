@@ -552,11 +552,12 @@ impl Screen {
         if self.agent != "plan" {
             return;
         }
-        match extract_plan_artifact(&response) {
-            Some(artifact) => self.open_plan_handoff(artifact),
-            None => self.cement(LiveContent::Notice(
-                "Plan response is not finalized. Ask the plan agent to finish with a non-empty `## Implementation Plan` section and nothing after it.".to_string(),
-            )),
+        // The plan agent is also a conversational agent. Only a response that
+        // explicitly contains a valid final artifact opens the handoff; an
+        // ordinary discussion response has already been rendered and should
+        // end like any other completed turn.
+        if let Some(artifact) = extract_plan_artifact(&response) {
+            self.open_plan_handoff(artifact);
         }
     }
 
