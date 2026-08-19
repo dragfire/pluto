@@ -393,7 +393,13 @@ pub struct CommandRegistry {
     groups: Vec<GroupDescriptor>,
     by_id: HashMap<CommandId, usize>,
     by_group_id: HashMap<GroupId, usize>,
-    by_path: HashMap<CommandPath, usize>,
+}
+
+/// What already claimed a path, so `build` can name the right collision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathOwner {
+    Command,
+    Group,
 }
 
 #[derive(Debug, Default)]
@@ -431,15 +437,19 @@ impl CommandRegistryBuilder {
             groups: self.groups,
             by_id: HashMap::new(),
             by_group_id: HashMap::new(),
-            by_path: HashMap::new(),
         };
+        // Local, not a field. This was retained on the registry for the process
+        // lifetime under a name that reads as a lookup index, but nothing ever
+        // looked anything up in it — `command_exact_at_path` scans, and the
+        // group entries were stored as `usize::MAX - index`, a sentinel no
+        // reader ever decoded. It is a set of claimed paths, used once, here.
+        let mut claimed: HashMap<CommandPath, PathOwner> = HashMap::new();
         for (index, command) in registry.commands.iter().enumerate() {
             if registry.by_id.insert(command.id.clone(), index).is_some() {
                 return Err(RegistryError::DuplicateCommandId(command.id.clone()));
             }
-            if registry
-                .by_path
-                .insert(command.path.clone(), index)
+            if claimed
+                .insert(command.path.clone(), PathOwner::Command)
                 .is_some()
             {
                 return Err(RegistryError::DuplicatePath(command.path.clone()));
@@ -453,20 +463,19 @@ impl CommandRegistryBuilder {
             {
                 return Err(RegistryError::DuplicateGroupId(group.id.clone()));
             }
-            if registry.by_path.contains_key(group.path()) {
-                return Err(RegistryError::PathCollision(group.path().clone()));
+            // A command may be a *prefix* of another command's path, but a group
+            // may not sit on a path something else already claimed. Which error
+            // is reported depends on what claimed it first, so the two cases
+            // stay distinguishable to a reader of the failure.
+            match claimed.insert(group.path.clone(), PathOwner::Group) {
+                Some(PathOwner::Command) => {
+                    return Err(RegistryError::PathCollision(group.path().clone()));
+                }
+                Some(PathOwner::Group) => {
+                    return Err(RegistryError::DuplicatePath(group.path().clone()));
+                }
+                None => {}
             }
-            // A command is allowed to be a prefix of another command path, but
-            // a real group may not share a command's exact path.
-            if registry.groups[..index]
-                .iter()
-                .any(|other| other.path() == group.path())
-            {
-                return Err(RegistryError::DuplicatePath(group.path().clone()));
-            }
-            registry
-                .by_path
-                .insert(group.path.clone(), usize::MAX - index);
         }
         Ok(registry)
     }
@@ -495,6 +504,16 @@ impl CommandRegistry {
             .find(|command| command.path.starts_with(path))
     }
 
+    /// Deliberately a scan, not a map lookup.
+    ///
+    /// `CommandPath` owns `Vec<Arc<str>>`, so querying a `HashMap` keyed by it
+    /// from a `&[&str]` means building one first — an allocation per lookup,
+    /// against a real registry of fifteen commands where the `segment_count`
+    /// test rejects almost every candidate before comparing a byte. The
+    /// `command/completion-scaling/path-lookup` benchmark reaches a thousand
+    /// commands, but only a synthetic plugin registry gets there, and plugins
+    /// are not a feature. Index this when something actually registers at that
+    /// scale, and measure the allocation before believing it is faster.
     pub fn command_exact_at_path(&self, path: &[&str]) -> Option<&CommandDescriptor> {
         self.commands.iter().find(|command| {
             command.path().segment_count() == path.len() && command.path.starts_with(path)
@@ -884,6 +903,88 @@ mod tests {
             parse(&registry, "/theme/dark"),
             Err(CommandParseError::UnknownCommand(_))
         ));
+    }
+
+    /// Registering two commands on one path, or a group on a path a command
+    /// already holds, is an authoring mistake that must name itself rather than
+    /// leaving whichever entry lost the race silently missing from the palette.
+    ///
+    /// These four errors lost their coverage when
+    /// `validates_duplicates_collisions_and_namespaces` was deleted for
+    /// asserting scaffolding. Half of it was — identifier *format* checks over
+    /// constructors that no longer validate — but the collision half is live
+    /// behavior in `build`, and deleting it wholesale took a real guard with it.
+    #[test]
+    fn build_reports_what_collided_and_with_what() {
+        let path = |segments: &[&str]| CommandPath::new(segments.iter().copied()).unwrap();
+        let command = |id: &str, segments: &[&str]| {
+            CommandDescriptor::new(
+                CommandId::new(id).unwrap(),
+                path(segments),
+                "a summary",
+                ArgumentSchema::None,
+                CommandOrigin::BuiltIn,
+            )
+            .unwrap()
+        };
+        let group = |id: &str, segments: &[&str]| {
+            GroupDescriptor::new(
+                GroupId::new(id).unwrap(),
+                path(segments),
+                "a summary",
+                CommandOrigin::BuiltIn,
+            )
+            .unwrap()
+        };
+
+        assert!(matches!(
+            CommandRegistryBuilder::new()
+                .command(command("pluto.one", &["one"]))
+                .command(command("pluto.one", &["two"]))
+                .build(),
+            Err(RegistryError::DuplicateCommandId(_))
+        ));
+        assert!(matches!(
+            CommandRegistryBuilder::new()
+                .command(command("pluto.one", &["same"]))
+                .command(command("pluto.two", &["same"]))
+                .build(),
+            Err(RegistryError::DuplicatePath(_))
+        ));
+        // A group over a command's exact path: reported as a collision, which
+        // says something else already owns it.
+        assert!(matches!(
+            CommandRegistryBuilder::new()
+                .command(command("pluto.one", &["shared"]))
+                .group(group("pluto.group", &["shared"]))
+                .build(),
+            Err(RegistryError::PathCollision(_))
+        ));
+        // Two groups on one path: a plain duplicate, and a distinct error from
+        // the case above so a reader can tell which kind of clash happened.
+        assert!(matches!(
+            CommandRegistryBuilder::new()
+                .group(group("pluto.alpha", &["dup"]))
+                .group(group("pluto.beta", &["dup"]))
+                .build(),
+            Err(RegistryError::DuplicateGroupId(_) | RegistryError::DuplicatePath(_))
+        ));
+        assert!(matches!(
+            CommandRegistryBuilder::new()
+                .group(group("pluto.same", &["a"]))
+                .group(group("pluto.same", &["b"]))
+                .build(),
+            Err(RegistryError::DuplicateGroupId(_))
+        ));
+        // A command whose path is a *prefix* of another is legal: `/model` and
+        // `/model save` both ship.
+        assert!(
+            CommandRegistryBuilder::new()
+                .command(command("pluto.model", &["model"]))
+                .command(command("pluto.model.save", &["model", "save"]))
+                .build()
+                .is_ok()
+        );
     }
 
     #[test]
