@@ -3,7 +3,7 @@
 ## Status
 
 Shipped, in four commits on `ref/transcript-extraction` (`a013eed`, `2211538`,
-`a1b7dc5`, `f8764ef`). `ui::transcript::Transcript` owns ten fields and
+`b70905f`, `46da9ee`). `ui::transcript::Transcript` owns ten fields and
 twenty-five methods with private fields; `Screen` went from 42 fields to 33.
 Both open questions were answered yes: `activity_detail` moved in, and the
 four-step sequencing held.
@@ -25,7 +25,8 @@ Where the survey below was wrong, measured against the shipped result:
   outside `screen.rs` only ever read the transcript, which is why `cemented()`
   could ship as `&[CementedItem]` with no production mutator at all.
 
-Two findings from the mutation testing in step 3, neither fixed there:
+Two findings from the mutation testing in step 3, both closed afterwards in
+`ca297a0`:
 
 - Removing the `railed` re-render guard fails the sweep but passes **all 27
   regression seeds**. The seeds do not cover the defect that set exists to
@@ -34,6 +35,11 @@ Two findings from the mutation testing in step 3, neither fixed there:
   seeds; only `expansion_uses_normal_cement_ids` catches it. Neither guard
   constrains cement-id uniqueness, though `expanded_items` is keyed by that id
   — so a duplicate id would let one `/expand` target two items.
+
+The first is now guarded by the named seed
+`a_result_after_a_text_chunk_cemented_its_rail_renders_once`, the second by
+sweep property (8); each was verified to fail against the mutation it was
+written for.
 
 Also worth correcting in `AGENTS.md`: a proptest failure here writes
 `pluto-cli/proptest-regressions/ui/repaint_invariants.txt`, not the
