@@ -2678,7 +2678,7 @@ fn golden_compact_activity_rail() {
         for width in [20u16, 80u16, 120u16] {
             let mut screen = Screen::new();
             screen.layout = ui_layout;
-            screen.activity_detail = ActivityDetail::Compact;
+            screen.set_activity_detail(ActivityDetail::Compact);
             screen.on_event(AgentEvent::ReasoningChunk(
                 "Fixing the inconsistent statusline gap. ".into(),
             ));

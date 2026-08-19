@@ -46,7 +46,7 @@ impl Screen {
             // first keeps an interrupted answer or thought readable instead of
             // dropping it at the exact moment the user asks the agent to stop.
             self.cement_live();
-            self.live = LiveContent::Spinner {
+            self.transcript.live = LiveContent::Spinner {
                 label: "Cancelling".to_string(),
             };
         }
@@ -58,13 +58,17 @@ impl Screen {
     /// unresolved rows would be frozen into scrollback where no later result
     /// can reach them.
     pub(crate) fn has_unresolved_rail(&self) -> bool {
-        let LiveContent::Activity(activity) = &self.live else {
+        let LiveContent::Activity(activity) = &self.transcript.live else {
             return false;
         };
-        activity
-            .calls
-            .iter()
-            .any(|call| call.status.is_none() && self.running.iter().any(|tool| tool.id == call.id))
+        activity.calls.iter().any(|call| {
+            call.status.is_none()
+                && self
+                    .transcript
+                    .running
+                    .iter()
+                    .any(|tool| tool.id == call.id)
+        })
     }
 
     /// Report activity from the live turn (`Busy`), without downgrading a
@@ -82,18 +86,20 @@ impl Screen {
 
     /// Whether a batch is holding resolved calls that have not cemented yet.
     pub(crate) fn has_held_results(&self) -> bool {
-        !self.settled.is_empty()
+        !self.transcript.settled.is_empty()
     }
 
     /// The in-flight tool rows, in dispatch order, collapsed by the same rule
     /// the batch flush uses.
     pub(crate) fn live_tool_rows(&self) -> Vec<LiveToolRow> {
         let mut calls: Vec<(u64, &str, &str)> = self
+            .transcript
             .running
             .iter()
             .map(|tool| (tool.seq, tool.name.as_str(), tool.args.as_str()))
             .chain(
-                self.settled
+                self.transcript
+                    .settled
                     .iter()
                     .map(|tool| (tool.seq, tool.name.as_str(), tool.args.as_str())),
             )
@@ -131,15 +137,15 @@ impl Screen {
             AgentEvent::TextChunk(chunk) => self.on_text_chunk(chunk),
             AgentEvent::ReasoningChunk(chunk) => self.on_reasoning_chunk(chunk),
             AgentEvent::ApprovalRequested { request_id, calls } => {
-                if self.activity_detail == ActivityDetail::Verbose {
+                if self.transcript.activity_detail == ActivityDetail::Verbose {
                     self.cement_live();
-                    self.live = LiveContent::Empty;
-                } else if !matches!(self.live, LiveContent::Activity(_)) {
+                    self.transcript.live = LiveContent::Empty;
+                } else if !matches!(self.transcript.live, LiveContent::Activity(_)) {
                     // Overwriting the live region here discarded whatever it
                     // held — a partial answer streamed just before the approval
                     // landed vanished without ever reaching scrollback.
                     self.cement_live();
-                    self.live = LiveContent::Activity(ActivityState::new());
+                    self.transcript.live = LiveContent::Activity(ActivityState::new());
                 }
                 self.modals
                     .set_approval(super::ApprovalState::new(request_id, calls));
@@ -190,47 +196,47 @@ impl Screen {
     }
 
     pub fn on_text_chunk(&mut self, chunk: String) {
-        if self.activity_detail == ActivityDetail::Compact && !chunk.trim().is_empty() {
-            match &mut self.live {
+        if self.transcript.activity_detail == ActivityDetail::Compact && !chunk.trim().is_empty() {
+            match &mut self.transcript.live {
                 LiveContent::Markdown(text) => text.push_str(&chunk),
                 _ => {
                     self.cement_live();
-                    self.live = LiveContent::Markdown(chunk);
+                    self.transcript.live = LiveContent::Markdown(chunk);
                 }
             }
             self.mark_busy();
             return;
         }
-        match &mut self.live {
+        match &mut self.transcript.live {
             LiveContent::Markdown(text) => text.push_str(&chunk),
             _ if chunk.trim().is_empty() => {}
             _ => {
                 self.cement_live();
-                self.live = LiveContent::Markdown(chunk);
+                self.transcript.live = LiveContent::Markdown(chunk);
             }
         }
         self.mark_busy();
     }
 
     pub fn on_reasoning_chunk(&mut self, chunk: String) {
-        if self.activity_detail == ActivityDetail::Compact {
-            match &mut self.live {
+        if self.transcript.activity_detail == ActivityDetail::Compact {
+            match &mut self.transcript.live {
                 LiveContent::Activity(activity) => activity.push_reasoning(&chunk),
                 _ => {
                     self.cement_live();
                     let mut activity = ActivityState::new();
                     activity.push_reasoning(&chunk);
-                    self.live = LiveContent::Activity(activity);
+                    self.transcript.live = LiveContent::Activity(activity);
                 }
             }
             self.mark_busy();
             return;
         }
-        match &mut self.live {
+        match &mut self.transcript.live {
             LiveContent::Reasoning(reasoning) => reasoning.push_str(&chunk),
             _ => {
                 self.cement_live();
-                self.live = LiveContent::Reasoning(super::ReasoningState::new(chunk));
+                self.transcript.live = LiveContent::Reasoning(super::ReasoningState::new(chunk));
             }
         }
         self.mark_busy();
@@ -240,17 +246,18 @@ impl Screen {
     /// preserves dispatch ordering and lets cemented turn rails be decided once
     /// the complete roster is known.
     pub fn on_tool_batch(&mut self, calls: &[ToolBatchCall]) {
-        self.batch = (calls.len() > 1).then(|| calls.iter().map(|call| call.id.clone()).collect());
+        self.transcript.batch =
+            (calls.len() > 1).then(|| calls.iter().map(|call| call.id.clone()).collect());
         self.mark_busy();
     }
 
     pub fn on_tool_started(&mut self, id: String, name: String, args: String) {
-        if self.activity_detail == ActivityDetail::Compact {
-            if !matches!(self.live, LiveContent::Activity(_)) {
+        if self.transcript.activity_detail == ActivityDetail::Compact {
+            if !matches!(self.transcript.live, LiveContent::Activity(_)) {
                 self.cement_live();
-                self.live = LiveContent::Activity(ActivityState::new());
+                self.transcript.live = LiveContent::Activity(ActivityState::new());
             }
-            if let LiveContent::Activity(activity) = &mut self.live {
+            if let LiveContent::Activity(activity) = &mut self.transcript.live {
                 activity.calls.push(ActivityCall {
                     id: id.clone(),
                     name: name.clone(),
@@ -259,15 +266,15 @@ impl Screen {
                     status: None,
                     workspace_root: self.workspace_root.clone(),
                 });
-                self.railed.insert(id.clone());
+                self.transcript.railed.insert(id.clone());
             }
         } else {
             self.cement_live();
-            self.live = LiveContent::Empty;
+            self.transcript.live = LiveContent::Empty;
         }
-        let seq = self.next_tool_seq;
-        self.next_tool_seq += 1;
-        self.running.push(RunningTool {
+        let seq = self.transcript.next_tool_seq;
+        self.transcript.next_tool_seq += 1;
+        self.transcript.running.push(RunningTool {
             id,
             name,
             args,
@@ -281,19 +288,20 @@ impl Screen {
     pub fn on_tool_result(&mut self, id: &str, name: String, output: String, status: ToolStatus) {
         let cancelling = matches!(self.busy, BusyState::Cancelling);
         let dispatched = self
+            .transcript
             .running
             .iter()
             .position(|tool| tool.id == id)
-            .map(|index| self.running.remove(index));
-        if self.activity_detail == ActivityDetail::Compact {
+            .map(|index| self.transcript.running.remove(index));
+        if self.transcript.activity_detail == ActivityDetail::Compact {
             let (resolved_name, args) = dispatched
                 .as_ref()
                 .map(|tool| (tool.name.clone(), tool.args.clone()))
                 .unwrap_or((name.clone(), String::new()));
             // Resolved as an index rather than a `&mut` row: the miss arms need
-            // to reassign `self.live`, which a borrow held across the match
+            // to reassign `self.transcript.live`, which a borrow held across the match
             // would forbid.
-            let live_row = match &self.live {
+            let live_row = match &self.transcript.live {
                 LiveContent::Activity(activity) => {
                     activity.calls.iter().position(|call| call.id == id)
                 }
@@ -301,7 +309,7 @@ impl Screen {
             };
             match live_row {
                 Some(index) => {
-                    if let LiveContent::Activity(activity) = &mut self.live {
+                    if let LiveContent::Activity(activity) = &mut self.transcript.live {
                         let call = &mut activity.calls[index];
                         call.output = output.clone();
                         call.status = Some(status);
@@ -312,7 +320,7 @@ impl Screen {
                 // rail is what made the same call render two and three times,
                 // so the update is dropped instead — loudly, because the user
                 // is left looking at an unresolved `•` row.
-                None if self.railed.contains(id) => {
+                None if self.transcript.railed.contains(id) => {
                     tracing::warn!(
                         tool_id = id,
                         tool = %resolved_name,
@@ -320,10 +328,10 @@ impl Screen {
                     );
                 }
                 None => {
-                    if !matches!(self.live, LiveContent::Activity(_)) {
-                        self.live = LiveContent::Activity(ActivityState::new());
+                    if !matches!(self.transcript.live, LiveContent::Activity(_)) {
+                        self.transcript.live = LiveContent::Activity(ActivityState::new());
                     }
-                    if let LiveContent::Activity(activity) = &mut self.live {
+                    if let LiveContent::Activity(activity) = &mut self.transcript.live {
                         activity.calls.push(ActivityCall {
                             id: id.to_string(),
                             name: resolved_name.clone(),
@@ -332,7 +340,7 @@ impl Screen {
                             status: Some(status),
                             workspace_root: self.workspace_root.clone(),
                         });
-                        self.railed.insert(id.to_string());
+                        self.transcript.railed.insert(id.to_string());
                     }
                 }
             }
@@ -351,6 +359,7 @@ impl Screen {
             return;
         }
         if self
+            .transcript
             .batch
             .as_ref()
             .is_some_and(|roster| roster.contains(id))
@@ -359,7 +368,7 @@ impl Screen {
                 Some(tool) => (tool.seq, tool.name, tool.args, true),
                 None => (u64::MAX, name, String::new(), false),
             };
-            self.settled.push(SettledTool {
+            self.transcript.settled.push(SettledTool {
                 seq,
                 name,
                 args,
@@ -368,14 +377,15 @@ impl Screen {
                 groupable,
             });
             if self
+                .transcript
                 .batch
                 .as_ref()
-                .is_some_and(|roster| roster.len() == self.settled.len())
+                .is_some_and(|roster| roster.len() == self.transcript.settled.len())
             {
                 self.flush_batch();
             }
             if cancelling {
-                self.live = LiveContent::Spinner {
+                self.transcript.live = LiveContent::Spinner {
                     label: "Cancelling".to_string(),
                 };
             }
@@ -395,7 +405,7 @@ impl Screen {
         });
         self.settle_live();
         if cancelling {
-            self.live = LiveContent::Spinner {
+            self.transcript.live = LiveContent::Spinner {
                 label: "Cancelling".to_string(),
             };
         }
@@ -405,16 +415,16 @@ impl Screen {
     /// Cement a held batch in dispatch order, grouping successful compatible
     /// calls and adding a rail only when multiple blocks remain.
     pub(super) fn flush_batch(&mut self) {
-        if self.activity_detail == ActivityDetail::Compact {
-            self.batch = None;
-            self.settled.clear();
+        if self.transcript.activity_detail == ActivityDetail::Compact {
+            self.transcript.batch = None;
+            self.transcript.settled.clear();
             return;
         }
-        self.batch = None;
-        if self.settled.is_empty() {
+        self.transcript.batch = None;
+        if self.transcript.settled.is_empty() {
             return;
         }
-        let mut settled = std::mem::take(&mut self.settled);
+        let mut settled = std::mem::take(&mut self.transcript.settled);
         settled.sort_by_key(|tool| tool.seq);
         self.cement_live();
 
@@ -490,10 +500,10 @@ impl Screen {
     /// duplication `railed` guards against; cementing a read-only batch would
     /// split the chronology into segments that gained the reader nothing.
     fn close_activity_segment_if_settled(&mut self) {
-        if !self.running.is_empty() {
+        if !self.transcript.running.is_empty() {
             return;
         }
-        let LiveContent::Activity(activity) = &self.live else {
+        let LiveContent::Activity(activity) = &self.transcript.live else {
             return;
         };
         // Mutations only, not every promoted call. A failure is promoted too,
@@ -513,37 +523,38 @@ impl Screen {
         // empty: the text belongs to the receipt now, and carrying a copy would
         // repeat it in the next expansion.
         let heading = activity.heading.clone();
-        self.batch = None;
+        self.transcript.batch = None;
         self.cement_activity_segment();
-        self.live = LiveContent::Activity(ActivityState::resumed(heading));
+        self.transcript.live = LiveContent::Activity(ActivityState::resumed(heading));
     }
 
     /// Drop the dispatch bookkeeping a finished turn owns. `railed` is scoped to
     /// the turn for the same reason `running` is: the next turn's calls carry
     /// fresh ids, and retaining the old set would only grow without bound.
     fn end_turn_dispatch(&mut self) {
-        self.running.clear();
-        self.railed.clear();
+        self.transcript.running.clear();
+        self.transcript.railed.clear();
     }
 
     fn settle_live(&mut self) {
-        if self.activity_detail == ActivityDetail::Compact {
+        if self.transcript.activity_detail == ActivityDetail::Compact {
             return;
         }
-        self.live = if self.running.is_empty() && self.settled.is_empty() {
-            LiveContent::Spinner {
-                label: "Thinking".to_string(),
-            }
-        } else {
-            LiveContent::Empty
-        };
+        self.transcript.live =
+            if self.transcript.running.is_empty() && self.transcript.settled.is_empty() {
+                LiveContent::Spinner {
+                    label: "Thinking".to_string(),
+                }
+            } else {
+                LiveContent::Empty
+            };
     }
 
     pub fn on_prompt_turn_complete(&mut self) {
         self.flush_batch();
         self.cement_live();
         self.end_turn_dispatch();
-        self.live = LiveContent::Empty;
+        self.transcript.live = LiveContent::Empty;
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }
@@ -566,7 +577,7 @@ impl Screen {
         self.flush_batch();
         self.cement_live();
         self.end_turn_dispatch();
-        self.live = LiveContent::Empty;
+        self.transcript.live = LiveContent::Empty;
         self.cement(LiveContent::Notice("Interrupted by user".to_string()));
         self.busy = BusyState::Idle;
         self.modals.close_approval();
@@ -575,7 +586,7 @@ impl Screen {
     pub fn on_error(&mut self, message: String) {
         self.flush_batch();
         self.cement_live();
-        self.live = LiveContent::Error(message);
+        self.transcript.live = LiveContent::Error(message);
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }

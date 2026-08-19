@@ -342,7 +342,7 @@ impl RenderCase {
                 }
             }
             Workload::CompactActivity => {
-                screen.activity_detail = ActivityDetail::Compact;
+                screen.set_activity_detail(ActivityDetail::Compact);
                 screen.on_event(AgentEvent::ReasoningChunk(
                     "Planning the next set of independent checks. ".into(),
                 ));
@@ -379,7 +379,7 @@ impl RenderCase {
                 }
             }
             Workload::CompactReadBurst => {
-                screen.activity_detail = ActivityDetail::Compact;
+                screen.set_activity_detail(ActivityDetail::Compact);
                 screen.on_event(AgentEvent::ReasoningChunk(
                     "Inspecting the workspace before reporting the result. ".into(),
                 ));

@@ -31,6 +31,7 @@ pub mod state;
 #[cfg(test)]
 pub mod test_utils;
 pub mod toolview;
+pub mod transcript;
 pub mod view;
 
 #[cfg(test)]

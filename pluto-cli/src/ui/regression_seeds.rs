@@ -181,7 +181,7 @@ fn cancellation_preserves_streamed_body_and_marks_the_turn_interrupted() {
 #[test]
 fn a_cancelled_turn_renders_each_tool_call_once() {
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     screen.input = "read both call sites".into();
     screen.submit_input();
     screen.on_event(AgentEvent::ToolStarted {
@@ -227,7 +227,7 @@ fn multiline_approval_collapse_does_not_duplicate_growing_activity_rail() {
     let size = Size::new(100, 24);
     let compiler = FrameCompiler::new(Theme::dark());
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
 
     let long_command = r#"for url in \
   "https://raw.githubusercontent.com/anomalyco/opencode/main/packages/opencode/src/permission/index.ts" \
@@ -1150,7 +1150,7 @@ fn compact_frame_lines(screen: &Screen, width: u16) -> Vec<String> {
 #[test]
 fn compact_long_shell_command_stays_one_rail_row() {
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     screen.on_reasoning_chunk("Committing the fix. ".into());
     let command = "cd /Users/devajitasem/dev/worktrees/pluto-feat-ux_tool_call_reasoning_activity && git commit -m \"fix(ui): render a uniformly consistent activity rail\" | grep result | head";
     screen.on_event(AgentEvent::ToolStarted {
@@ -1184,7 +1184,7 @@ fn compact_long_shell_command_stays_one_rail_row() {
 #[test]
 fn compact_failed_exploration_breaks_the_fold_run() {
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     for (index, status) in [ToolStatus::Ok, ToolStatus::Err, ToolStatus::Ok]
         .into_iter()
         .enumerate()
@@ -1225,7 +1225,7 @@ fn compact_failed_exploration_breaks_the_fold_run() {
 fn compact_rows_show_paths_relative_to_the_workspace() {
     let root = "/Users/dev/worktrees/pluto-feat-ux_tool_call_reasoning_activity";
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     screen.set_workspace_root(root);
     for (id, name, path) in [
         ("list", "list_directory", root.to_string()),
@@ -1275,7 +1275,7 @@ fn compact_rows_show_paths_relative_to_the_workspace() {
 #[test]
 fn compact_promoted_calls_render_once_and_below_their_receipt() {
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     screen.on_reasoning_chunk("Creating the file. ".into());
     for (id, name, args, output) in [
         (
@@ -1341,7 +1341,7 @@ fn compact_promoted_calls_render_once_and_below_their_receipt() {
 #[test]
 fn compact_notice_closes_a_turn_that_ran_tools_without_replying() {
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     screen.on_reasoning_chunk("Running the typescript file. ".into());
     screen.on_event(AgentEvent::ToolStarted {
         id: "sh".into(),
@@ -1377,7 +1377,7 @@ fn compact_notice_closes_a_turn_that_ran_tools_without_replying() {
 #[test]
 fn compact_mutation_breaks_exploration_without_coalescing_across_it() {
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     let calls = [
         ("read-1", "read_file", r#"{"absolute_path":"src/one.rs"}"#),
         (
@@ -1453,7 +1453,7 @@ fn compact_mutation_breaks_exploration_without_coalescing_across_it() {
 #[test]
 fn a_batch_promotes_its_mutations_together_and_in_dispatch_order() {
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     let edit_output = |path: &str| {
         serde_json::json!({
             "operation": "edit",
@@ -1540,7 +1540,7 @@ fn a_batch_promotes_its_mutations_together_and_in_dispatch_order() {
 #[test]
 fn a_read_only_batch_does_not_close_its_segment() {
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     for index in 0..3 {
         let id = format!("r-{index}");
         screen.on_event(AgentEvent::ToolStarted {
@@ -1569,7 +1569,7 @@ fn a_read_only_batch_does_not_close_its_segment() {
 #[test]
 fn a_failed_mutation_is_promoted_with_its_error() {
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     screen.on_event(AgentEvent::ToolStarted {
         id: "e-1".into(),
         name: "edit_file".into(),
@@ -1603,7 +1603,7 @@ fn a_failed_mutation_is_promoted_with_its_error() {
 #[test]
 fn compact_heading_does_not_churn_across_a_reasoning_burst() {
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     screen.on_reasoning_chunk("Inspecting the workspace. ".into());
     let first = compact_frame_lines(&screen, 120)
         .into_iter()

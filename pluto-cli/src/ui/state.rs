@@ -101,7 +101,7 @@ impl UiState {
         self.model.statusline =
             StatusLineConfig::from_labels_with_order(statusline, statusline_order);
         if let Some(detail) = activity_detail {
-            self.model.activity_detail = detail;
+            self.model.set_activity_detail(detail);
         }
     }
 

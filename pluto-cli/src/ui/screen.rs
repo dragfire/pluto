@@ -8,7 +8,7 @@
 //! Agent-event transitions live in [`agent`]; everything else — composer,
 //! palette, transcript, modals, session — is here.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::ui::command::{
     AGENT_SELECT_COMMAND, ArgumentSchema, CommandId, CommandParseError, CommandPath,
@@ -36,6 +36,7 @@ use crate::ui::permissions_picker::{GrantChoice, PermissionsPickerState};
 use crate::ui::plan::PlanHandoffState;
 use crate::ui::provider_setup::{ProviderOption, ProviderSetupState};
 use crate::ui::session_picker::{SessionChoice, SessionPickerState};
+use crate::ui::transcript::Transcript;
 
 mod agent;
 
@@ -949,36 +950,13 @@ pub(crate) struct PendingSteer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Screen {
-    live: LiveContent,
+    /// Cemented scrollback, the live region, and the bookkeeping that governs
+    /// what may cross between them. See `ui::transcript`.
+    transcript: Transcript,
     /// Prompt tokens of the most recent call — how full the model's context
     /// window currently is. Distinct from `input_tokens`, which totals the
     /// session's spend.
     pub context_tokens: u32,
-    /// Tool calls dispatched and not yet resolved, in dispatch order. Part of
-    /// the live region — a running tool cannot be cemented, since cement is
-    /// written to terminal scrollback once and never revised.
-    running: Vec<RunningTool>,
-    /// Every call id that has already been written into an `ActivityState`
-    /// during this turn, whether that state is still live or has since been
-    /// cemented.
-    ///
-    /// Cement is appended to terminal scrollback and never revised, so a call
-    /// whose row is already cemented cannot be updated in place — and must not
-    /// be re-created in a fresh rail either, which is exactly how the same call
-    /// came to render two and three times. Membership here is the structural
-    /// guard: `on_tool_result` may only push a call this set has never seen.
-    pub(crate) railed: HashSet<String>,
-    /// Ids of the open batch, or `None` when nothing is being held.
-    ///
-    /// Set for every batch of two or more calls (see `on_tool_batch`); a lone
-    /// call keeps cementing the moment it lands. Holding is what makes grouping
-    /// and the turn rail possible, and it is also what reorders cement into
-    /// dispatch order.
-    batch: Option<HashSet<String>>,
-    /// Resolved calls of the open batch, awaiting `flush_batch`.
-    settled: Vec<SettledTool>,
-    next_tool_seq: u64,
-    cemented: Vec<CementedItem>,
     pub input: String,
     pending_steers: Vec<PendingSteer>,
     steer_notice: Option<String>,
@@ -1020,7 +998,6 @@ pub struct Screen {
     modals: ModalStack,
     pending_model_switch: Option<ModelSwitchIntent>,
     pub layout: UiLayout,
-    pub activity_detail: ActivityDetail,
     /// The workspace every tool call in this session resolves against, stamped
     /// onto each activity call so its row can drop the shared prefix.
     workspace_root: Option<std::sync::Arc<std::path::Path>>,
@@ -1038,15 +1015,6 @@ pub struct Screen {
     /// `push_char`/`pop_char`) plus explicit dismissal in `submit_input`.
     palette: Option<PaletteState>,
     command_error: Option<CommandParseError>,
-    /// Cement ids of clipped items — truncated tools and clipped reasoning —
-    /// that already have an expansion companion (created via `ctrl+o` or
-    /// `/expand`). Repeated `ctrl+o` picks the most recent clipped item NOT in
-    /// this set, so it walks back through the transcript instead of duplicating
-    /// the newest expansion. Explicit `/expand <n>` ignores the set for selection
-    /// (explicit is explicit) but still records its target, keeping the
-    /// "one companion per tool" rule consistent across both entry points.
-    expanded_items: HashSet<u64>,
-    next_cement_id: u64,
     /// Why this session cannot answer a prompt yet, if it cannot.
     ///
     /// Set at bootstrap from what the provider registry found, and cleared the
@@ -1112,14 +1080,8 @@ impl Default for Screen {
 impl Screen {
     pub fn new() -> Self {
         Self {
-            live: LiveContent::Empty,
+            transcript: Transcript::default(),
             context_tokens: 0,
-            running: Vec::new(),
-            railed: HashSet::new(),
-            batch: None,
-            settled: Vec::new(),
-            next_tool_seq: 0,
-            cemented: Vec::new(),
             input: String::new(),
             pending_steers: Vec::new(),
             steer_notice: None,
@@ -1141,10 +1103,6 @@ impl Screen {
             modals: ModalStack::default(),
             pending_model_switch: None,
             layout: UiLayout::Transcript,
-            // A bare model is kept verbose for framework/unit compatibility;
-            // the product bootstrap applies the persisted compact default
-            // before any user-visible event arrives.
-            activity_detail: ActivityDetail::Verbose,
             workspace_root: None,
             statusline: StatusLineConfig::default(),
             statusline_draft: None,
@@ -1154,8 +1112,6 @@ impl Screen {
             exit_confirmation_deadline: None,
             palette: None,
             command_error: None,
-            expanded_items: HashSet::new(),
-            next_cement_id: 1,
             prompt_block: None,
         }
     }
@@ -1214,13 +1170,14 @@ impl Screen {
     /// the same sentence three times is noise, not emphasis.
     pub(crate) fn refuse_blocked_prompt(&mut self, block: PromptBlock) {
         let refusal = block.refusal();
-        let already_said = self
-            .cemented
-            .last()
-            .is_some_and(|item| match &item.content {
-                LiveContent::SessionUpdate(message) => message == refusal,
-                _ => false,
-            });
+        let already_said =
+            self.transcript
+                .cemented
+                .last()
+                .is_some_and(|item| match &item.content {
+                    LiveContent::SessionUpdate(message) => message == refusal,
+                    _ => false,
+                });
         if already_said {
             return;
         }
@@ -1237,7 +1194,7 @@ impl Screen {
 
     pub fn clear_pending_approval(&mut self) {
         self.modals.close_approval();
-        self.live = LiveContent::Empty;
+        self.transcript.live = LiveContent::Empty;
     }
 
     pub(crate) fn move_approval(&mut self, delta: isize) {
@@ -1265,7 +1222,7 @@ impl Screen {
         let decision = match action {
             ApprovalAction::AllowOnce => ApprovalDecision::AllowOnce,
             ApprovalAction::Reject | ApprovalAction::RejectWithFeedback => {
-                self.live = rejected_approval(&approval.calls);
+                self.transcript.live = rejected_approval(&approval.calls);
                 ApprovalDecision::Deny
             }
             ApprovalAction::AllowSession => ApprovalDecision::AllowSession,
@@ -1277,7 +1234,7 @@ impl Screen {
                 | ApprovalAction::AllowSession
                 | ApprovalAction::AllowWorkspace
         ) {
-            self.live = LiveContent::Empty;
+            self.transcript.live = LiveContent::Empty;
         }
         Some(ApprovalResolution {
             request_id: approval.request_id,
@@ -1307,17 +1264,22 @@ impl Screen {
     /// revise a row the terminal has already emitted, which is precisely the
     /// invariant `ui::repaint_invariants` sweeps for.
     pub(crate) fn cemented(&self) -> &[CementedItem] {
-        &self.cemented
+        self.transcript.cemented()
     }
 
     /// The in-progress region: what the model is currently producing.
     pub fn live(&self) -> &LiveContent {
-        &self.live
+        self.transcript.live()
+    }
+
+    /// How much of each tool call the transcript renders.
+    pub fn activity_detail(&self) -> ActivityDetail {
+        self.transcript.activity_detail()
     }
 
     /// Tool calls dispatched and not yet resolved, in dispatch order.
     pub(crate) fn running(&self) -> &[RunningTool] {
-        &self.running
+        self.transcript.running()
     }
 
     /// Append a cemented item without going through a turn.
@@ -1328,7 +1290,7 @@ impl Screen {
     /// get one.
     #[cfg(test)]
     pub(crate) fn push_cemented_for_test(&mut self, item: CementedItem) {
-        self.cemented.push(item);
+        self.transcript.cemented.push(item);
     }
 
     /// Drop the newest cemented item. Test-only, and the counterpart of
@@ -1336,7 +1298,7 @@ impl Screen {
     /// canonical screen and swap its tail rather than reconstructing it.
     #[cfg(test)]
     pub(crate) fn pop_cemented_for_test(&mut self) -> Option<CementedItem> {
-        self.cemented.pop()
+        self.transcript.cemented.pop()
     }
 
     /// Put the live region into a given state directly.
@@ -1346,7 +1308,7 @@ impl Screen {
     /// maintains the batch and rail bookkeeping around it.
     #[cfg(test)]
     pub(crate) fn set_live_for_test(&mut self, live: LiveContent) {
-        self.live = live;
+        self.transcript.live = live;
     }
 
     /// Record the workspace every subsequent tool call resolves against.
@@ -1358,11 +1320,11 @@ impl Screen {
     }
 
     pub fn set_activity_detail(&mut self, detail: ActivityDetail) -> bool {
-        if self.activity_detail == detail {
+        if self.transcript.activity_detail == detail {
             return false;
         }
         self.cement_activity_segment();
-        self.activity_detail = detail;
+        self.transcript.activity_detail = detail;
         true
     }
 
@@ -1410,13 +1372,14 @@ impl Screen {
     /// share one definition of what a rail row is.
     #[cfg(test)]
     pub(crate) fn rail_rows(&self) -> Vec<(String, bool)> {
-        self.cemented
+        self.transcript
+            .cemented
             .iter()
             .filter_map(|item| match &item.content {
                 LiveContent::ActivityReceipt(activity) => Some(activity),
                 _ => None,
             })
-            .chain(match &self.live {
+            .chain(match &self.transcript.live {
                 LiveContent::Activity(activity) => Some(activity),
                 _ => None,
             })
@@ -1426,7 +1389,7 @@ impl Screen {
     }
 
     pub fn restore_entries(&mut self, entries: &[HistoryEntry], limit: usize) {
-        if self.activity_detail == ActivityDetail::Compact {
+        if self.transcript.activity_detail == ActivityDetail::Compact {
             self.restore_compact_entries(entries, limit);
             return;
         }
@@ -1499,7 +1462,7 @@ impl Screen {
                         .as_deref()
                         .and_then(|id| dispatched.get(id).copied())
                         .unwrap_or(("tool", ""));
-                    if self.activity_detail == ActivityDetail::Compact {
+                    if self.transcript.activity_detail == ActivityDetail::Compact {
                         activity.calls.push(ActivityCall {
                             id: message.tool_call_id.clone().unwrap_or_default(),
                             name: name.to_string(),
@@ -1525,7 +1488,7 @@ impl Screen {
             };
             blocks.push(content);
         }
-        if self.activity_detail == ActivityDetail::Compact && activity.has_content() {
+        if self.transcript.activity_detail == ActivityDetail::Compact && activity.has_content() {
             blocks.push(LiveContent::ActivityReceipt(activity));
         }
         for content in blocks
@@ -2140,7 +2103,7 @@ impl Screen {
         self.steer_notice = None;
         self.palette = None;
         self.cement(LiveContent::Echo(input.clone()));
-        self.live = LiveContent::Spinner {
+        self.transcript.live = LiveContent::Spinner {
             label: "Thinking".to_string(),
         };
         self.busy = BusyState::Busy;
@@ -2647,6 +2610,7 @@ impl Screen {
     /// history. A session gets exactly one root header.
     pub fn start_session(&mut self, session_id: impl Into<String>, tip: impl Into<String>) {
         if self
+            .transcript
             .cemented
             .iter()
             .any(|item| matches!(item.content, LiveContent::SessionHeader { .. }))
@@ -2695,13 +2659,15 @@ impl Screen {
     /// `expanded_items` entries are dropped here — their items are gone for
     /// good.
     pub(crate) fn clear_transcript(&mut self) {
-        self.cemented
+        self.transcript
+            .cemented
             .retain(|item| matches!(item.content, LiveContent::SessionHeader { .. }));
-        self.expanded_items.clear();
+        self.transcript.expanded_items.clear();
     }
 
     fn cement_session_update(&mut self, message: String) {
         if !self
+            .transcript
             .cemented
             .iter()
             .any(|item| matches!(item.content, LiveContent::SessionHeader { .. }))
@@ -2728,8 +2694,8 @@ impl Screen {
     /// Returns `false` (no-op, no cement, no status flash) when nothing clipped
     /// is left unexpanded — the caller stays silent.
     pub fn expand_latest(&mut self) -> bool {
-        let item = self.cemented.iter().rev().find(|item| {
-            !self.expanded_items.contains(&item.id)
+        let item = self.transcript.cemented.iter().rev().find(|item| {
+            !self.transcript.expanded_items.contains(&item.id)
                 && (item.content.is_expandable_tool() || item.content.is_clippable_reasoning())
         });
         let Some(item) = item else {
@@ -2740,7 +2706,7 @@ impl Screen {
             return false;
         };
         self.cement(expansion);
-        self.expanded_items.insert(id);
+        self.transcript.expanded_items.insert(id);
         true
     }
 
@@ -2764,7 +2730,7 @@ impl Screen {
             return false;
         };
         self.cement(expansion);
-        self.expanded_items.insert(id);
+        self.transcript.expanded_items.insert(id);
         true
     }
 
@@ -2774,17 +2740,18 @@ impl Screen {
     /// The renderer prefixes each with a `#n` ordinal computed from this
     /// ordering, keeping `/expand <n>` discoverable.
     fn expandable_items(&self) -> Vec<&CementedItem> {
-        self.cemented
+        self.transcript
+            .cemented
             .iter()
             .filter(|item| item.content.is_expandable_tool())
             .collect()
     }
 
     fn cement_activity_segment(&mut self) {
-        let activity = match std::mem::replace(&mut self.live, LiveContent::Empty) {
+        let activity = match std::mem::replace(&mut self.transcript.live, LiveContent::Empty) {
             LiveContent::Activity(activity) => activity,
             other => {
-                self.live = other;
+                self.transcript.live = other;
                 return;
             }
         };
@@ -2794,7 +2761,7 @@ impl Screen {
     }
 
     pub fn cement_live(&mut self) {
-        let content = std::mem::replace(&mut self.live, LiveContent::Empty);
+        let content = std::mem::replace(&mut self.transcript.live, LiveContent::Empty);
         match content {
             LiveContent::Activity(activity) if activity.has_content() => {
                 self.cement(LiveContent::ActivityReceipt(activity));
@@ -2822,7 +2789,7 @@ impl Screen {
     /// viewport clips the live region instead — a briefly oversized tail is
     /// recoverable on the next frame, corrupted scrollback is not.
     pub(crate) fn cement_live_prefix(&mut self) {
-        let split = match &self.live {
+        let split = match &self.transcript.live {
             LiveContent::Markdown(markdown) => paragraph_boundary(markdown),
             // An in-flight rail is the activity equivalent of a mid-fence
             // split: cementing it freezes `•` rows into scrollback that no
@@ -2839,7 +2806,7 @@ impl Screen {
         let Some(at) = split else {
             return;
         };
-        let LiveContent::Markdown(markdown) = &mut self.live else {
+        let LiveContent::Markdown(markdown) = &mut self.transcript.live else {
             unreachable!("only the markdown arm reaches here");
         };
         let rest = markdown.split_off(at);
@@ -2852,10 +2819,10 @@ impl Screen {
     }
 
     fn cement_railed(&mut self, content: LiveContent, rail: Option<Rail>) {
-        let mut item = CementedItem::new(self.next_cement_id, content);
+        let mut item = CementedItem::new(self.transcript.next_cement_id, content);
         item.rail = rail;
-        self.cemented.push(item);
-        self.next_cement_id = self.next_cement_id.saturating_add(1);
+        self.transcript.cemented.push(item);
+        self.transcript.next_cement_id = self.transcript.next_cement_id.saturating_add(1);
     }
 }
 
@@ -3047,7 +3014,7 @@ mod tests {
 
         assert_eq!(screen.queued_agent.as_deref(), Some("plan"));
         assert_eq!(screen.agent, "build");
-        assert!(screen.cemented.iter().any(|item| matches!(
+        assert!(screen.transcript.cemented.iter().any(|item| matches!(
             &item.content,
             LiveContent::SessionUpdate(text) if text.contains("queued")
         )));
@@ -3064,7 +3031,7 @@ mod tests {
         screen.reject_agent_switch("ghost", "unknown agent".to_string());
 
         assert_eq!(screen.agent, "build");
-        assert!(screen.cemented.iter().any(|item| matches!(
+        assert!(screen.transcript.cemented.iter().any(|item| matches!(
             &item.content,
             LiveContent::SessionUpdate(text) if text.contains("unknown agent")
         )));
@@ -3091,20 +3058,23 @@ mod tests {
         screen.accept_agent_switch("plan".to_string());
         screen.set_layout(UiLayout::Zen);
         assert!(matches!(
-            screen.cemented[0].content,
+            screen.transcript.cemented[0].content,
             LiveContent::SessionHeader { .. }
         ));
-        assert!(matches!(screen.cemented[1].content, LiveContent::Echo(_)));
         assert!(matches!(
-            screen.cemented[2].content,
+            screen.transcript.cemented[1].content,
+            LiveContent::Echo(_)
+        ));
+        assert!(matches!(
+            screen.transcript.cemented[2].content,
             LiveContent::SessionUpdate(_)
         ));
         assert!(matches!(
-            screen.cemented[3].content,
+            screen.transcript.cemented[3].content,
             LiveContent::SessionUpdate(_)
         ));
         assert!(matches!(
-            screen.cemented[4].content,
+            screen.transcript.cemented[4].content,
             LiveContent::SessionUpdate(_)
         ));
     }
@@ -3114,23 +3084,29 @@ mod tests {
         let mut screen = Screen::new();
         screen.set_model("provider/kept".to_string());
         screen.start_session("session-id", "stable tip");
-        screen
-            .cemented
-            .push(truncated_tool(2, &long_tool_output("first")));
-        screen.cemented.push(CementedItem::new(
+        screen.push_cemented_for_test(truncated_tool(2, &long_tool_output("first")));
+        screen.transcript.cemented.push(CementedItem::new(
             3,
             LiveContent::Echo("a whole conversation".to_string()),
         ));
         // Make `expand_latest` track an id so the clear's cleanup is observable.
         assert!(screen.expand_latest(), "tool is truncated enough to expand");
-        assert_eq!(screen.cemented.len(), 4, "header + tool + echo + expansion");
+        assert_eq!(
+            screen.transcript.cemented.len(),
+            4,
+            "header + tool + echo + expansion"
+        );
 
-        let id_before = screen.next_cement_id;
+        let id_before = screen.transcript.next_cement_id;
         screen.clear_transcript();
 
-        assert_eq!(screen.cemented.len(), 1, "only the session header survives");
+        assert_eq!(
+            screen.transcript.cemented.len(),
+            1,
+            "only the session header survives"
+        );
         assert!(matches!(
-            screen.cemented[0].content,
+            screen.transcript.cemented[0].content,
             LiveContent::SessionHeader { .. }
         ));
         assert_eq!(
@@ -3138,7 +3114,7 @@ mod tests {
             "model is session state, not transcript"
         );
         assert_eq!(
-            screen.next_cement_id, id_before,
+            screen.transcript.next_cement_id, id_before,
             "cement ids stay monotonic so the emit-once watermark never regresses"
         );
         // Expansions reference cleared ids; dropping them keeps future
@@ -3147,13 +3123,13 @@ mod tests {
             !screen.expand_latest(),
             "no expandable block survives a clear"
         );
-        assert_eq!(screen.cemented.len(), 1);
+        assert_eq!(screen.transcript.cemented.len(), 1);
     }
 
     #[test]
     fn clear_transcript_without_a_header_drops_everything() {
         let mut screen = Screen::new();
-        screen.cemented.push(CementedItem::new(
+        screen.transcript.cemented.push(CementedItem::new(
             1,
             LiveContent::Echo("no session ever started".to_string()),
         ));
@@ -3161,7 +3137,7 @@ mod tests {
 
         screen.clear_transcript();
 
-        assert!(screen.cemented.is_empty());
+        assert!(screen.transcript.cemented.is_empty());
         assert_eq!(screen.model, "provider/kept");
     }
 
@@ -3170,16 +3146,14 @@ mod tests {
         let mut screen = Screen::new();
         screen.set_model("provider/kept".to_string());
         screen.start_session("session-id", "stable tip");
-        screen
-            .cemented
-            .push(CementedItem::new(2, LiveContent::Echo("old".to_string())));
+        screen.push_cemented_for_test(CementedItem::new(2, LiveContent::Echo("old".to_string())));
         screen.clear_transcript();
 
         // The surviving header keeps `cement_session_update` working, so the
         // session continues to narrate itself after the clear.
         screen.cement_session_metadata_update(false);
         assert!(matches!(
-            screen.cemented.last().unwrap().content,
+            screen.transcript.cemented.last().unwrap().content,
             LiveContent::SessionUpdate(_)
         ));
     }
@@ -3190,9 +3164,12 @@ mod tests {
         screen.on_text_chunk("answer".to_string());
         screen.on_reasoning_chunk("reason".to_string());
 
-        assert_eq!(screen.live, LiveContent::Reasoning("reason".into()));
         assert_eq!(
-            screen.cemented[0].content,
+            screen.transcript.live,
+            LiveContent::Reasoning("reason".into())
+        );
+        assert_eq!(
+            screen.transcript.cemented[0].content,
             LiveContent::Markdown("answer".to_string())
         );
     }
@@ -3203,17 +3180,20 @@ mod tests {
         screen.on_reasoning_chunk("reasoning".to_string());
         screen.on_text_chunk("    \n\t\n  \n".to_string());
 
-        assert!(screen.cemented.is_empty());
-        assert_eq!(screen.live, LiveContent::Reasoning("reasoning".into()));
+        assert!(screen.transcript.cemented.is_empty());
+        assert_eq!(
+            screen.transcript.live,
+            LiveContent::Reasoning("reasoning".into())
+        );
 
         screen.on_text_chunk("A real answer starts here.".to_string());
-        assert_eq!(screen.cemented.len(), 1);
+        assert_eq!(screen.transcript.cemented.len(), 1);
         assert_eq!(
-            screen.cemented[0].content,
+            screen.transcript.cemented[0].content,
             LiveContent::Reasoning("reasoning".into())
         );
         assert_eq!(
-            screen.live,
+            screen.transcript.live,
             LiveContent::Markdown("A real answer starts here.".to_string())
         );
     }
@@ -3225,11 +3205,11 @@ mod tests {
 
         assert_eq!(screen.submit_input().as_deref(), Some("ls"));
         assert_eq!(
-            screen.cemented[0].content,
+            screen.transcript.cemented[0].content,
             LiveContent::Echo("ls".to_string())
         );
         assert_eq!(
-            screen.live,
+            screen.transcript.live,
             LiveContent::Spinner {
                 label: "Thinking".to_string()
             }
@@ -3247,14 +3227,14 @@ mod tests {
         screen.on_notice("no reply".to_string());
 
         assert!(!screen.is_busy());
-        assert_eq!(screen.live, LiveContent::Empty);
-        assert_eq!(screen.cemented.len(), 2);
+        assert_eq!(screen.transcript.live, LiveContent::Empty);
+        assert_eq!(screen.transcript.cemented.len(), 2);
         assert_eq!(
-            screen.cemented[0].content,
+            screen.transcript.cemented[0].content,
             LiveContent::Reasoning("thinking…".into())
         );
         assert_eq!(
-            screen.cemented[1].content,
+            screen.transcript.cemented[1].content,
             LiveContent::Notice("no reply".to_string())
         );
     }
@@ -3271,10 +3251,10 @@ mod tests {
         screen.on_notice("no reply".to_string());
 
         assert!(!screen.is_busy());
-        assert!(screen.running.is_empty());
+        assert!(screen.transcript.running.is_empty());
         assert!(screen.pending_approval().is_none());
         assert_eq!(
-            screen.cemented.last().map(|item| &item.content),
+            screen.transcript.cemented.last().map(|item| &item.content),
             Some(&LiveContent::Notice("no reply".to_string()))
         );
     }
@@ -3308,7 +3288,7 @@ mod tests {
     #[test]
     fn cancelling_mid_flight_does_not_duplicate_the_rail() {
         let mut screen = Screen::new();
-        screen.activity_detail = ActivityDetail::Compact;
+        screen.transcript.activity_detail = ActivityDetail::Compact;
         screen.on_tool_started("t-1".to_string(), "read_file".to_string(), "{}".to_string());
         screen.on_tool_started("t-2".to_string(), "read_file".to_string(), "{}".to_string());
 
@@ -3336,7 +3316,7 @@ mod tests {
     #[test]
     fn repeated_overflow_cement_does_not_triplicate_the_rail() {
         let mut screen = Screen::new();
-        screen.activity_detail = ActivityDetail::Compact;
+        screen.transcript.activity_detail = ActivityDetail::Compact;
         screen.on_tool_started("t-1".to_string(), "read_file".to_string(), "{}".to_string());
 
         // Two overflow transitions while the call is still in flight.
@@ -3365,11 +3345,11 @@ mod tests {
 
         assert!(
             screen
-                .cemented
+                .cemented()
                 .iter()
                 .any(|item| item.content == LiveContent::Markdown("partial answer".to_string())),
             "the interrupted answer should be cemented, not dropped: {:?}",
-            screen.cemented
+            screen.transcript.cemented
         );
     }
 
@@ -3425,7 +3405,7 @@ mod tests {
         screen.cement_live_prefix();
 
         // The complete paragraph cements; the half-built table stays live.
-        match &screen.cemented[..] {
+        match &screen.transcript.cemented[..] {
             [item] => assert_eq!(
                 item.content,
                 LiveContent::Markdown("settled paragraph\n\n".to_string())
@@ -3433,17 +3413,17 @@ mod tests {
             other => panic!("expected one cemented block, got {other:?}"),
         }
         assert_eq!(
-            screen.live,
+            screen.transcript.live,
             LiveContent::Markdown("| a | b |\n|---|---|\n| 1 |".to_string())
         );
 
         // With nothing safe to cut, cementing is declined rather than forced —
         // the viewport clips instead of corrupting scrollback.
-        let before = screen.cemented.len();
+        let before = screen.transcript.cemented.len();
         screen.cement_live_prefix();
-        assert_eq!(screen.cemented.len(), before);
+        assert_eq!(screen.transcript.cemented.len(), before);
         assert_eq!(
-            screen.live,
+            screen.transcript.live,
             LiveContent::Markdown("| a | b |\n|---|---|\n| 1 |".to_string())
         );
     }
@@ -3497,8 +3477,12 @@ mod tests {
 
         let mut screen = Screen::new();
         screen.restore(&stored, 50);
-        let contents: Vec<&LiveContent> =
-            screen.cemented.iter().map(|item| &item.content).collect();
+        let contents: Vec<&LiveContent> = screen
+            .transcript
+            .cemented
+            .iter()
+            .map(|item| &item.content)
+            .collect();
 
         // The text-free assistant turn contributes no block of its own; its
         // call surfaces as the result.
@@ -3547,11 +3531,11 @@ mod tests {
         screen.restore_entries(&entries, 50);
 
         assert!(matches!(
-            &screen.cemented[2].content,
+            &screen.transcript.cemented[2].content,
             LiveContent::ToolComplete { name, status: ToolStatus::Cancelled, .. } if name == "bash"
         ));
         assert_eq!(
-            screen.cemented[3].content,
+            screen.transcript.cemented[3].content,
             LiveContent::Notice("Interrupted by user".into())
         );
     }
@@ -3574,13 +3558,13 @@ mod tests {
 
         let mut screen = Screen::new();
         screen.restore(&stored, 5);
-        assert_eq!(screen.cemented.len(), 5);
+        assert_eq!(screen.transcript.cemented.len(), 5);
         assert_eq!(
-            screen.cemented[0].content,
+            screen.transcript.cemented[0].content,
             LiveContent::Echo("turn25".into())
         );
         assert_eq!(
-            screen.cemented[4].content,
+            screen.transcript.cemented[4].content,
             LiveContent::Echo("turn29".into())
         );
     }
@@ -3607,16 +3591,26 @@ mod tests {
 
         screen.on_event(started("a", "edit.rs"));
         screen.on_event(started("b", "write.rs"));
-        assert_eq!(screen.running.len(), 2, "both calls are in flight");
-        assert!(screen.cemented.is_empty(), "neither has resolved yet");
+        assert_eq!(
+            screen.transcript.running.len(),
+            2,
+            "both calls are in flight"
+        );
+        assert!(
+            screen.transcript.cemented.is_empty(),
+            "neither has resolved yet"
+        );
 
         // Resolved in reverse dispatch order, as a slower first call would.
         screen.on_event(finished("b", "WRITE BODY"));
         screen.on_event(finished("a", "EDIT BODY"));
 
-        assert!(screen.running.is_empty(), "no dispatch is left dangling");
+        assert!(
+            screen.transcript.running.is_empty(),
+            "no dispatch is left dangling"
+        );
         let pairs: Vec<(&str, &str)> = screen
-            .cemented
+            .cemented()
             .iter()
             .map(|item| match &item.content {
                 LiveContent::ToolComplete { args, output, .. } => (args.as_str(), output.as_str()),
@@ -3641,7 +3635,7 @@ mod tests {
             output: "orphaned output".to_string(),
             status: ToolStatus::Ok,
         });
-        match &screen.cemented[..] {
+        match &screen.transcript.cemented[..] {
             [item] => assert!(
                 matches!(&item.content, LiveContent::ToolComplete { name, args, output, .. }
                     if name == "bash" && args.is_empty() && output == "orphaned output"),
@@ -3667,13 +3661,13 @@ mod tests {
             status: ToolStatus::Ok,
         });
 
-        assert_eq!(screen.cemented.len(), 1);
+        assert_eq!(screen.transcript.cemented.len(), 1);
         assert!(matches!(
-            screen.cemented[0].content,
+            screen.transcript.cemented[0].content,
             LiveContent::ToolComplete { .. }
         ));
         assert_eq!(
-            screen.live,
+            screen.transcript.live,
             LiveContent::Spinner {
                 label: "Thinking".to_string()
             }
@@ -3722,24 +3716,26 @@ mod tests {
     #[test]
     fn expand_latest_returns_false_when_nothing_truncated() {
         let mut screen = Screen::new();
-        screen.cemented.push(truncated_tool(1, "short\noutput"));
-        screen.cemented.push(truncated_tool(2, "also short"));
+        screen
+            .transcript
+            .cemented
+            .push(truncated_tool(1, "short\noutput"));
+        screen
+            .transcript
+            .cemented
+            .push(truncated_tool(2, "also short"));
         assert!(!screen.expand_latest());
-        assert_eq!(screen.cemented.len(), 2, "no-op must not cement");
+        assert_eq!(screen.transcript.cemented.len(), 2, "no-op must not cement");
     }
 
     #[test]
     fn expand_latest_cements_the_most_recent_truncated_tool() {
         let mut screen = Screen::new();
-        screen
-            .cemented
-            .push(truncated_tool(1, &long_tool_output("first")));
-        screen
-            .cemented
-            .push(truncated_tool(2, &long_tool_output("second")));
+        screen.push_cemented_for_test(truncated_tool(1, &long_tool_output("first")));
+        screen.push_cemented_for_test(truncated_tool(2, &long_tool_output("second")));
         assert!(screen.expand_latest());
-        assert_eq!(screen.cemented.len(), 3);
-        match &screen.cemented[2].content {
+        assert_eq!(screen.transcript.cemented.len(), 3);
+        match &screen.transcript.cemented[2].content {
             LiveContent::ToolExpanded { name, output, .. } => {
                 assert_eq!(name, "bash");
                 assert_eq!(output, &long_tool_output("second"));
@@ -3768,23 +3764,21 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let mut screen = Screen::new();
-        screen
-            .cemented
-            .push(CementedItem::new(1, LiveContent::Reasoning("brief".into())));
-        screen.cemented.push(CementedItem::new(
+        screen.push_cemented_for_test(CementedItem::new(1, LiveContent::Reasoning("brief".into())));
+        screen.transcript.cemented.push(CementedItem::new(
             2,
             LiveContent::Reasoning(long.clone().into()),
         ));
 
         assert!(screen.expand_latest());
         assert_eq!(
-            screen.cemented.last().unwrap().content,
+            screen.transcript.cemented.last().unwrap().content,
             LiveContent::ReasoningExpanded(long)
         );
 
         // The short block is not clippable, so there is nothing left to expand.
         assert!(!screen.expand_latest());
-        assert_eq!(screen.cemented.len(), 3);
+        assert_eq!(screen.transcript.cemented.len(), 3);
     }
 
     /// One key, one ordering: the newest clipped block wins whether it is a
@@ -3793,23 +3787,21 @@ mod tests {
     fn expand_latest_interleaves_tools_and_reasoning() {
         let long = "reasoning ".repeat(60);
         let mut screen = Screen::new();
-        screen
-            .cemented
-            .push(truncated_tool(1, &long_tool_output("older")));
-        screen.cemented.push(CementedItem::new(
+        screen.push_cemented_for_test(truncated_tool(1, &long_tool_output("older")));
+        screen.transcript.cemented.push(CementedItem::new(
             2,
             LiveContent::Reasoning(long.clone().into()),
         ));
 
         assert!(screen.expand_latest());
         assert_eq!(
-            screen.cemented.last().unwrap().content,
+            screen.transcript.cemented.last().unwrap().content,
             LiveContent::ReasoningExpanded(long)
         );
 
         assert!(screen.expand_latest());
         assert!(matches!(
-            &screen.cemented.last().unwrap().content,
+            &screen.transcript.cemented.last().unwrap().content,
             LiveContent::ToolExpanded { .. }
         ));
 
@@ -3819,18 +3811,14 @@ mod tests {
     #[test]
     fn expand_tool_picks_the_nth_truncated_tool() {
         let mut screen = Screen::new();
-        screen
-            .cemented
-            .push(truncated_tool(1, &long_tool_output("first")));
-        screen.cemented.push(truncated_tool(2, "small"));
-        screen
-            .cemented
-            .push(truncated_tool(3, &long_tool_output("third")));
+        screen.push_cemented_for_test(truncated_tool(1, &long_tool_output("first")));
+        screen.transcript.cemented.push(truncated_tool(2, "small"));
+        screen.push_cemented_for_test(truncated_tool(3, &long_tool_output("third")));
 
         // n is 1-based in chronological order: #2 skips the small tool.
         assert!(screen.expand_tool(2));
-        assert_eq!(screen.cemented.len(), 4);
-        match &screen.cemented[3].content {
+        assert_eq!(screen.transcript.cemented.len(), 4);
+        match &screen.transcript.cemented[3].content {
             LiveContent::ToolExpanded { output, .. } => {
                 assert_eq!(output, &long_tool_output("third"));
             }
@@ -3840,80 +3828,68 @@ mod tests {
         // n == 0 and out-of-range ordinals are silent no-ops.
         assert!(!screen.expand_tool(0));
         assert!(!screen.expand_tool(9));
-        assert_eq!(screen.cemented.len(), 4);
+        assert_eq!(screen.transcript.cemented.len(), 4);
     }
 
     #[test]
     fn expansion_uses_normal_cement_ids() {
         let mut screen = Screen::new();
-        screen
-            .cemented
-            .push(truncated_tool(1, &long_tool_output("tag")));
-        let base = screen.next_cement_id;
+        screen.push_cemented_for_test(truncated_tool(1, &long_tool_output("tag")));
+        let base = screen.transcript.next_cement_id;
         assert!(screen.expand_latest());
-        assert_eq!(screen.cemented.last().unwrap().id, base);
-        assert_eq!(screen.next_cement_id, base + 1);
+        assert_eq!(screen.transcript.cemented.last().unwrap().id, base);
+        assert_eq!(screen.transcript.next_cement_id, base + 1);
     }
 
     #[test]
     fn expand_latest_cycles_to_older_tools_on_repeat() {
         let mut screen = Screen::new();
-        screen
-            .cemented
-            .push(truncated_tool(1, &long_tool_output("first")));
-        screen
-            .cemented
-            .push(truncated_tool(2, &long_tool_output("second")));
-        screen
-            .cemented
-            .push(truncated_tool(3, &long_tool_output("third")));
+        screen.push_cemented_for_test(truncated_tool(1, &long_tool_output("first")));
+        screen.push_cemented_for_test(truncated_tool(2, &long_tool_output("second")));
+        screen.push_cemented_for_test(truncated_tool(3, &long_tool_output("third")));
 
         // Repeated ctrl+o expands newest → older → oldest, never duplicating.
         assert!(screen.expand_latest());
         assert!(matches!(
-            &screen.cemented[3].content,
+            &screen.transcript.cemented[3].content,
             LiveContent::ToolExpanded { output, .. }
                 if output == &long_tool_output("third")
         ));
         assert!(screen.expand_latest());
         assert!(matches!(
-            &screen.cemented[4].content,
+            &screen.transcript.cemented[4].content,
             LiveContent::ToolExpanded { output, .. }
                 if output == &long_tool_output("second")
         ));
         assert!(screen.expand_latest());
         assert!(matches!(
-            &screen.cemented[5].content,
+            &screen.transcript.cemented[5].content,
             LiveContent::ToolExpanded { output, .. }
                 if output == &long_tool_output("first")
         ));
 
         // All three expanded: further ctrl+o is a silent no-op.
         assert!(!screen.expand_latest());
-        assert_eq!(screen.cemented.len(), 6);
+        assert_eq!(screen.transcript.cemented.len(), 6);
     }
 
     #[test]
     fn explicit_expand_is_unconditional_but_records_the_id() {
         let mut screen = Screen::new();
-        screen
-            .cemented
-            .push(truncated_tool(1, &long_tool_output("first")));
-        screen
-            .cemented
-            .push(truncated_tool(2, &long_tool_output("second")));
+        screen.push_cemented_for_test(truncated_tool(1, &long_tool_output("first")));
+        screen.push_cemented_for_test(truncated_tool(2, &long_tool_output("second")));
 
         // Explicit /expand 1 twice appends twice — explicit is explicit.
         assert!(screen.expand_tool(1));
         assert!(screen.expand_tool(1));
-        assert_eq!(screen.cemented.len(), 4);
+        assert_eq!(screen.transcript.cemented.len(), 4);
         assert!(matches!(
-            &screen.cemented[2].content,
+            &screen.transcript.cemented[2].content,
             LiveContent::ToolExpanded { output, .. }
                 if output == &long_tool_output("first")
         ));
         assert!(matches!(
-            &screen.cemented[3].content,
+            &screen.transcript.cemented[3].content,
             LiveContent::ToolExpanded { output, .. }
                 if output == &long_tool_output("first")
         ));
@@ -3921,12 +3897,12 @@ mod tests {
         // The recorded ids make ctrl+o pick the never-expanded tool.
         assert!(screen.expand_latest());
         assert!(matches!(
-            &screen.cemented[4].content,
+            &screen.transcript.cemented[4].content,
             LiveContent::ToolExpanded { output, .. }
                 if output == &long_tool_output("second")
         ));
         assert!(!screen.expand_latest());
-        assert_eq!(screen.cemented.len(), 5);
+        assert_eq!(screen.transcript.cemented.len(), 5);
     }
 
     // --- Tool batch hold/flush/grouping ---
@@ -3975,12 +3951,15 @@ mod tests {
 
         resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
         assert!(!screen.has_held_results());
-        assert_eq!(screen.cemented.len(), 1);
+        assert_eq!(screen.transcript.cemented.len(), 1);
         assert!(matches!(
-            screen.cemented[0].content,
+            screen.transcript.cemented[0].content,
             LiveContent::ToolComplete { .. }
         ));
-        assert_eq!(screen.cemented[0].rail, None, "one block needs no rail");
+        assert_eq!(
+            screen.transcript.cemented[0].rail, None,
+            "one block needs no rail"
+        );
     }
 
     /// A pair is below the collapse threshold but still a turn: it is held so
@@ -3993,11 +3972,19 @@ mod tests {
 
         resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
         assert!(screen.has_held_results());
-        assert!(screen.cemented.is_empty(), "the roster is still open");
+        assert!(
+            screen.transcript.cemented.is_empty(),
+            "the roster is still open"
+        );
 
         resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
         assert!(!screen.has_held_results());
-        let rails: Vec<Option<Rail>> = screen.cemented.iter().map(|item| item.rail).collect();
+        let rails: Vec<Option<Rail>> = screen
+            .transcript
+            .cemented
+            .iter()
+            .map(|item| item.rail)
+            .collect();
         assert_eq!(
             rails,
             vec![Some(Rail::Opening { calls: 2 }), Some(Rail::Closing)]
@@ -4013,8 +4000,12 @@ mod tests {
         for id in &ids {
             resolve(&mut screen, id, "read_file", ToolStatus::Ok);
         }
-        assert_eq!(screen.cemented.len(), 1, "three reads collapse into one");
-        assert_eq!(screen.cemented[0].rail, None);
+        assert_eq!(
+            screen.transcript.cemented.len(),
+            1,
+            "three reads collapse into one"
+        );
+        assert_eq!(screen.transcript.cemented[0].rail, None);
 
         // The same three calls, one of them failed: three blocks, one rail, and
         // the header still counts the three calls that were dispatched.
@@ -4023,7 +4014,12 @@ mod tests {
         resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
         resolve(&mut screen, &ids[1], "read_file", ToolStatus::Err);
         resolve(&mut screen, &ids[2], "read_file", ToolStatus::Ok);
-        let rails: Vec<Option<Rail>> = screen.cemented.iter().map(|item| item.rail).collect();
+        let rails: Vec<Option<Rail>> = screen
+            .transcript
+            .cemented
+            .iter()
+            .map(|item| item.rail)
+            .collect();
         assert_eq!(
             rails,
             vec![
@@ -4047,13 +4043,13 @@ mod tests {
         // Held, not cemented: a group cannot be assembled from rows already
         // written to scrollback.
         assert!(screen.has_held_results());
-        assert!(screen.cemented.is_empty());
+        assert!(screen.transcript.cemented.is_empty());
 
         resolve(&mut screen, &ids[3], "read_file", ToolStatus::Ok);
         resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
         assert!(!screen.has_held_results());
-        assert_eq!(screen.cemented.len(), 1);
-        match &screen.cemented[0].content {
+        assert_eq!(screen.transcript.cemented.len(), 1);
+        match &screen.transcript.cemented[0].content {
             LiveContent::ToolGroup { name, members } => {
                 assert_eq!(name, "read_file");
                 let targets: Vec<&str> =
@@ -4083,8 +4079,8 @@ mod tests {
         resolve(&mut screen, &ids[1], "read_file", ToolStatus::Err);
         resolve(&mut screen, &ids[2], "read_file", ToolStatus::Ok);
 
-        assert_eq!(screen.cemented.len(), 3);
-        for (index, item) in screen.cemented.iter().enumerate() {
+        assert_eq!(screen.transcript.cemented.len(), 3);
+        for (index, item) in screen.transcript.cemented.iter().enumerate() {
             match &item.content {
                 LiveContent::ToolComplete { name, status, .. } => {
                     assert_eq!(name, "read_file");
@@ -4141,12 +4137,12 @@ mod tests {
             resolve(&mut screen, id, "read_file", ToolStatus::Ok);
         }
 
-        assert_eq!(screen.cemented.len(), 2);
+        assert_eq!(screen.transcript.cemented.len(), 2);
         assert!(matches!(
-            screen.cemented[0].content,
+            screen.transcript.cemented[0].content,
             LiveContent::ToolGroup { .. }
         ));
-        match &screen.cemented[1].content {
+        match &screen.transcript.cemented[1].content {
             LiveContent::ToolComplete { name, .. } => assert_eq!(name, "bash"),
             other => panic!("expected ToolComplete, got {other:?}"),
         }
@@ -4205,10 +4201,10 @@ mod tests {
         assert!(!screen.has_held_results());
         // The roster never closed, so the held results cement individually —
         // a partial batch cannot form a truthful group.
-        assert_eq!(screen.cemented.len(), 2);
+        assert_eq!(screen.transcript.cemented.len(), 2);
         assert!(
             screen
-                .cemented
+                .cemented()
                 .iter()
                 .all(|item| matches!(item.content, LiveContent::ToolComplete { .. }))
         );
@@ -4224,13 +4220,13 @@ mod tests {
         screen.cancel();
 
         assert!(!screen.has_held_results());
-        assert_eq!(screen.cemented.len(), 2);
+        assert_eq!(screen.transcript.cemented.len(), 2);
         assert!(matches!(
-            screen.cemented[0].content,
+            screen.transcript.cemented[0].content,
             LiveContent::ToolComplete { .. }
         ));
         assert_eq!(
-            screen.cemented[1].content,
+            screen.transcript.cemented[1].content,
             LiveContent::Notice("Interrupted by user".to_string())
         );
     }
@@ -4244,11 +4240,11 @@ mod tests {
         for id in &ids {
             resolve(&mut screen, id, "read_file", ToolStatus::Ok);
         }
-        assert_eq!(screen.cemented.len(), 1);
+        assert_eq!(screen.transcript.cemented.len(), 1);
 
         assert!(screen.expand_tool(1));
-        assert_eq!(screen.cemented.len(), 2);
-        match &screen.cemented[1].content {
+        assert_eq!(screen.transcript.cemented.len(), 2);
+        match &screen.transcript.cemented[1].content {
             LiveContent::ToolGroupExpanded { name, members } => {
                 assert_eq!(name, "read_file");
                 assert_eq!(members.len(), 3);
@@ -4270,7 +4266,7 @@ mod tests {
     #[test]
     fn compact_activity_spans_sequential_calls_and_cements_at_prose() {
         let mut screen = Screen::new();
-        screen.activity_detail = ActivityDetail::Compact;
+        screen.transcript.activity_detail = ActivityDetail::Compact;
         screen.on_reasoning_chunk("private thought".into());
         screen.on_tool_started("read".into(), "read_file".into(), "a.rs".into());
         screen.on_tool_result(
@@ -4282,24 +4278,24 @@ mod tests {
         screen.on_tool_started("shell".into(), "bash".into(), "cargo test".into());
         screen.on_tool_result("shell", "bash".into(), "passed".into(), ToolStatus::Ok);
 
-        assert!(matches!(screen.live, LiveContent::Activity(_)));
-        assert_eq!(screen.cemented.len(), 0);
+        assert!(matches!(screen.transcript.live, LiveContent::Activity(_)));
+        assert_eq!(screen.transcript.cemented.len(), 0);
 
         screen.on_text_chunk("The answer is ready.".into());
         assert!(matches!(
-            screen.cemented[0].content,
+            screen.transcript.cemented[0].content,
             LiveContent::ActivityReceipt(_)
         ));
-        assert!(matches!(screen.live, LiveContent::Markdown(_)));
+        assert!(matches!(screen.transcript.live, LiveContent::Markdown(_)));
         screen.on_text_chunk(" More detail follows.".into());
         assert!(matches!(
-            &screen.live,
+            &screen.transcript.live,
             LiveContent::Markdown(text) if text == "The answer is ready. More detail follows."
         ));
-        assert_eq!(screen.cemented.len(), 1);
+        assert_eq!(screen.transcript.cemented.len(), 1);
         assert!(screen.expand_latest());
         assert!(matches!(
-            screen.cemented[1].content,
+            screen.transcript.cemented[1].content,
             LiveContent::ActivityExpanded(_)
         ));
     }
@@ -4307,17 +4303,17 @@ mod tests {
     #[test]
     fn compact_activity_keeps_full_reasoning_until_expansion() {
         let mut screen = Screen::new();
-        screen.activity_detail = ActivityDetail::Compact;
+        screen.transcript.activity_detail = ActivityDetail::Compact;
         screen.on_reasoning_chunk("do not show this automatically".into());
-        assert!(matches!(screen.live, LiveContent::Activity(_)));
+        assert!(matches!(screen.transcript.live, LiveContent::Activity(_)));
         screen.on_prompt_turn_complete();
         assert!(matches!(
-            screen.cemented[0].content,
+            screen.transcript.cemented[0].content,
             LiveContent::ActivityReceipt(_)
         ));
         assert!(screen.expand_latest());
         assert!(matches!(
-            screen.cemented[1].content,
+            screen.transcript.cemented[1].content,
             LiveContent::ActivityExpanded(_)
         ));
     }

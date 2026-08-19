@@ -45,7 +45,7 @@ proptest! {
             inline_content_width(width).expect("width strategy starts at 10");
         let mut screen = Screen::new();
         screen.layout = layout;
-        screen.activity_detail = detail;
+        screen.set_activity_detail(detail);
         let compiler = FrameCompiler::new(Theme::dark());
         let mut driver = FrameDriver::new(VirtualTerminal::new(width, height));
 

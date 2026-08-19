@@ -513,7 +513,7 @@ fn profile_compact_activity_workload_with_mode(
     let content_width =
         inline_content_width(size.width).context("compact activity profile width is too narrow")?;
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     screen.submit_input();
 
     let compiler = FrameCompiler::new(Theme::dark());

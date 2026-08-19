@@ -72,7 +72,7 @@ const MAX_LIVE_ACTIVITY_ROWS: usize = 8;
 /// `write_file` of a large file, a `bash` that builds — would then be
 /// indistinguishable from a hung UI.
 pub(crate) fn render_running(screen: &Screen, width: u16, tick: usize, theme: &Theme) -> Vec<Row> {
-    if screen.activity_detail == ActivityDetail::Compact {
+    if screen.activity_detail() == ActivityDetail::Compact {
         return Vec::new();
     }
     let frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
