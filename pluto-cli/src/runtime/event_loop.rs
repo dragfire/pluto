@@ -12,7 +12,6 @@ use super::effects::{EffectDeps, ExecutionOutcome, HostState};
 use super::renderer::ActiveRenderer;
 use super::session::RuntimeSession;
 use crate::config::CliConfig;
-use crate::control;
 use crate::mock;
 use crate::theme::ThemeSelection;
 use crate::ui::agent_picker::AgentChoice;
@@ -78,7 +77,7 @@ pub(super) struct RunAppArgs<'a> {
 
 enum UiMessage {
     Agent(AgentEvent),
-    Command(control::UiCommand),
+    Command(UiCommand),
     Tick,
 }
 
@@ -216,7 +215,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
 
     let mocked = mock_mode.is_some();
     let (ui_tx, mut ui_rx) = mpsc::channel::<UiMessage>(128);
-    let (control_tx, control_rx) = mpsc::channel::<control::UiCommand>(16);
+    let (control_tx, control_rx) = mpsc::channel::<UiCommand>(16);
     let deps = EffectDeps::new(
         Arc::clone(&runner),
         session_id,
@@ -302,7 +301,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                     // just configured is usable in this session.
                     let provider_added = matches!(
                         &message,
-                        UiMessage::Command(control::UiCommand::ProviderSetupFinished(Ok(_)))
+                        UiMessage::Command(UiCommand::ProviderSetupFinished(Ok(_)))
                     );
                     // The engine only accepts a switch it could resolve to a
                     // registered provider, so this is the moment a session
@@ -587,7 +586,7 @@ struct ProviderReloadArgs<'a> {
     /// The actor loop's receiver while no loop is running. Taken exactly once,
     /// when a reload finally makes a loop worth starting.
     deferred_input_rx: &'a mut Option<mpsc::Receiver<pluto_engine::agent::AgentInput>>,
-    control: &'a mpsc::Sender<control::UiCommand>,
+    control: &'a mpsc::Sender<UiCommand>,
     session_id: &'a str,
     mock_mode: Option<mock::MockMode>,
 }
@@ -667,7 +666,7 @@ struct AgentLoopStart<'a> {
     runner: &'a Arc<AgentRunner>,
     session: &'a mut RuntimeSession,
     deferred_input_rx: &'a mut Option<mpsc::Receiver<pluto_engine::agent::AgentInput>>,
-    control: &'a mpsc::Sender<control::UiCommand>,
+    control: &'a mpsc::Sender<UiCommand>,
     session_id: &'a str,
     mock_mode: Option<mock::MockMode>,
 }
@@ -710,7 +709,7 @@ fn spawn_agent_loop(
     runner: Arc<AgentRunner>,
     session_id: &str,
     input_rx: mpsc::Receiver<pluto_engine::agent::AgentInput>,
-    control_tx: mpsc::Sender<control::UiCommand>,
+    control_tx: mpsc::Sender<UiCommand>,
 ) -> tokio::task::JoinHandle<()> {
     match mock_mode {
         None => {
@@ -740,7 +739,7 @@ fn spawn_agent_loop(
 /// `RuntimeSession::shutdown`'s doc comment).
 fn spawn_message_bridge(
     mut event_rx: mpsc::Receiver<AgentEvent>,
-    mut control_rx: mpsc::Receiver<control::UiCommand>,
+    mut control_rx: mpsc::Receiver<UiCommand>,
     ui_tx: mpsc::Sender<UiMessage>,
     mut cancel: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -866,8 +865,7 @@ async fn handle_ui_message(
             PromptDispatch::SubmitToRunner,
             true,
         ),
-        UiMessage::Command(control_command) => {
-            let command = UiCommand::from(control_command);
+        UiMessage::Command(command) => {
             // Exhaustive rather than a `_` arm: `PromptDispatch` exists so
             // double-submission is a type error instead of a boolean
             // discipline, and a catch-all defaulting it would hand a new

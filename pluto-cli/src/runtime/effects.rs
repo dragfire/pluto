@@ -41,7 +41,7 @@ pub(super) struct EffectDeps {
     workspace: PathBuf,
     /// Where an effect sends work whose result must reach the reducer. Only
     /// the provider flow uses it today; it is the same route the driver takes.
-    control: tokio::sync::mpsc::Sender<crate::control::UiCommand>,
+    control: tokio::sync::mpsc::Sender<crate::ui::contract::UiCommand>,
     /// Where an effect hands a task it spawned, so the session owns it and
     /// shutdown can account for it.
     tasks: TaskRegistrar,
@@ -62,7 +62,7 @@ impl EffectDeps {
         session_id: impl Into<String>,
         catalog: ThemeCatalog,
         workspace: impl Into<PathBuf>,
-        control: tokio::sync::mpsc::Sender<crate::control::UiCommand>,
+        control: tokio::sync::mpsc::Sender<crate::ui::contract::UiCommand>,
         tasks: TaskRegistrar,
     ) -> Self {
         Self {
@@ -256,7 +256,7 @@ impl EffectDeps {
             };
             deliver(
                 &control,
-                crate::control::UiCommand::ResumePicker(sessions),
+                crate::ui::contract::UiCommand::ResumePicker(sessions),
                 "session listing",
             )
             .await;
@@ -280,7 +280,7 @@ impl EffectDeps {
             };
             deliver(
                 &control,
-                crate::control::UiCommand::PermissionsPicker(grants),
+                crate::ui::contract::UiCommand::PermissionsPicker(grants),
                 "grant listing",
             )
             .await;
@@ -305,7 +305,7 @@ impl EffectDeps {
                 Ok(()) => {
                     deliver(
                         &control,
-                        crate::control::UiCommand::GrantRevoked(id),
+                        crate::ui::contract::UiCommand::GrantRevoked(id),
                         "grant revocation",
                     )
                     .await;
@@ -338,7 +338,7 @@ impl EffectDeps {
             .map_err(|error| format!("{error:#}"));
             deliver(
                 &control,
-                crate::control::UiCommand::ProviderSetupFinished(outcome),
+                crate::ui::contract::UiCommand::ProviderSetupFinished(outcome),
                 "provider setup",
             )
             .await;
@@ -366,8 +366,8 @@ impl EffectDeps {
 /// the work may well have completed, and `/provider add` in particular may have
 /// written a credential that nothing else would record.
 async fn deliver(
-    control: &tokio::sync::mpsc::Sender<crate::control::UiCommand>,
-    command: crate::control::UiCommand,
+    control: &tokio::sync::mpsc::Sender<crate::ui::contract::UiCommand>,
+    command: crate::ui::contract::UiCommand,
     what: &str,
 ) {
     if control.send(command).await.is_err() {

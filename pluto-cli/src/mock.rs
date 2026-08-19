@@ -25,8 +25,8 @@ use pluto_engine::agent::{AgentEvent, AgentInput, ToolBatchCall, ToolStatus};
 
 use std::sync::Arc;
 
-use crate::control::UiCommand;
 use crate::ui::contract::PromptDispatch;
+use crate::ui::contract::UiCommand;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MockMode {

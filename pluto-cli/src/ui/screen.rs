@@ -2324,7 +2324,7 @@ impl Screen {
     /// Open the `/resume` picker over the sessions the runtime reported.
     ///
     /// The list arrives from the effect executor (which reads the engine's
-    /// history store) as a `control::UiCommand`, mirroring the provider-setup
+    /// history store) as a `UiCommand`, mirroring the provider-setup
     /// handoff; the model itself stays store-free. The current session is
     /// marked, and it is legal to select it back, so the picker's contract is
     /// the uniform "Enter resumes the highlighted row".

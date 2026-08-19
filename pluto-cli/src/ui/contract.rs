@@ -2,7 +2,7 @@
 //! `Reducer` shape (UI_FRAMEWORK_PLAN.md, Phase 1).
 //!
 //! The controller owns the boundary. It translates raw terminal/engine events
-//! and `control::UiCommand` bridge messages into `UiEvent`, feeds the `Reducer`,
+//! and driver bridge messages into `UiEvent`, feeds the `Reducer`,
 //! then executes the `UiEffect`s the reducer returns. The UI model never names
 //! a terminal or engine type directly.
 
@@ -78,7 +78,7 @@ pub enum UiCommand {
     },
     Cancel,
     Quit,
-    /// See `control::UiCommand::ProviderSetupFinished`.
+    /// Sent by the effect executor once the flow finishes.
     ProviderSetupFinished(Result<String, String>),
     /// The runtime reported the stored sessions that should populate the
     /// `/resume` picker. Routed as a command rather than mutating the screen
