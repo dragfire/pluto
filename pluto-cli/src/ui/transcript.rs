@@ -22,30 +22,32 @@
 
 use std::collections::{HashMap, HashSet};
 
-use pluto_engine::agent::ToolStatus;
+use pluto_engine::agent::{ToolBatchCall, ToolStatus};
 
 use super::components::transcript::is_promoted_call;
 use super::screen::{
-    ActivityDetail, ActivityState, CementedItem, LiveContent, Rail, RunningTool, SettledTool,
-    ToolGroupMember, expansion_of, paragraph_boundary,
+    ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow, Rail,
+    ReasoningState, RunningTool, SettledTool, ToolGroupMember, expansion_of, paragraph_boundary,
 };
-use super::toolview::GROUP_MIN;
+use super::toolview::{GROUP_MIN, is_groupable};
 
 /// The transcript's state: cemented scrollback, the live region, and the
 /// bookkeeping that governs what may cross between them.
 ///
-/// Fields are `pub(super)` only while `Screen` still holds the methods that
-/// operate on them; they become private as those methods move.
+/// Fields are private: every transition that touches them is a method here, so
+/// there is exactly one place each invariant can be broken. `Screen` composes
+/// this type and sequences it against `busy` and the modal stack, but cannot
+/// reach past the methods below.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transcript {
     /// The in-progress region.
-    pub(super) live: LiveContent,
+    live: LiveContent,
     /// Terminal scrollback, oldest first. Append-once.
-    pub(super) cemented: Vec<CementedItem>,
+    cemented: Vec<CementedItem>,
     /// Tool calls dispatched and not yet resolved, in dispatch order. Part of
     /// the live region — a running tool cannot be cemented, since cement is
     /// written to terminal scrollback once and never revised.
-    pub(super) running: Vec<RunningTool>,
+    running: Vec<RunningTool>,
     /// Every call id that has already been written into an `ActivityState`
     /// during this turn, whether that state is still live or has since been
     /// cemented.
@@ -55,17 +57,17 @@ pub struct Transcript {
     /// be re-created in a fresh rail either, which is exactly how the same call
     /// came to render two and three times. Membership here is the structural
     /// guard: `on_tool_result` may only push a call this set has never seen.
-    pub(super) railed: HashSet<String>,
+    railed: HashSet<String>,
     /// Ids of the open batch, or `None` when nothing is being held.
     ///
     /// Set for every batch of two or more calls (see `on_tool_batch`); a lone
     /// call keeps cementing the moment it lands. Holding is what makes grouping
     /// and the turn rail possible, and it is also what reorders cement into
     /// dispatch order.
-    pub(super) batch: Option<HashSet<String>>,
+    batch: Option<HashSet<String>>,
     /// Resolved calls of the open batch, awaiting `flush_batch`.
-    pub(super) settled: Vec<SettledTool>,
-    pub(super) next_tool_seq: u64,
+    settled: Vec<SettledTool>,
+    next_tool_seq: u64,
     /// Cement ids of clipped items — truncated tools and clipped reasoning —
     /// that already have an expansion companion (created via `ctrl+o` or
     /// `/expand`). Repeated `ctrl+o` picks the most recent clipped item NOT in
@@ -73,10 +75,15 @@ pub struct Transcript {
     /// the newest expansion. Explicit `/expand <n>` ignores the set for selection
     /// (explicit is explicit) but still records its target, keeping the
     /// "one companion per tool" rule consistent across both entry points.
-    pub(super) expanded_items: HashSet<u64>,
-    pub(super) next_cement_id: u64,
+    expanded_items: HashSet<u64>,
+    next_cement_id: u64,
     /// How much of each tool call the transcript renders.
-    pub(super) activity_detail: ActivityDetail,
+    activity_detail: ActivityDetail,
+    /// The workspace every call in this session resolves against, stamped onto
+    /// each activity call so its row can drop the shared prefix. Stamped rather
+    /// than read at render time: a restored session's rows belong to the
+    /// workspace they were made in, which need not be the one running now.
+    workspace_root: Option<std::sync::Arc<std::path::Path>>,
 }
 
 impl Default for Transcript {
@@ -97,6 +104,7 @@ impl Default for Transcript {
             // the product bootstrap applies the persisted compact default
             // before any user-visible event arrives.
             activity_detail: ActivityDetail::Verbose,
+            workspace_root: None,
         }
     }
 }
@@ -124,6 +132,67 @@ impl Transcript {
     /// How much of each tool call is rendered.
     pub fn activity_detail(&self) -> ActivityDetail {
         self.activity_detail
+    }
+
+    /// The id the next cemented item will take. Test-only: production code has
+    /// no business predicting an id `cement_railed` has not assigned yet.
+    #[cfg(test)]
+    pub(crate) fn next_cement_id(&self) -> u64 {
+        self.next_cement_id
+    }
+
+    /// The workspace calls are stamped with, cloned for the stamp.
+    pub(super) fn workspace_root(&self) -> Option<std::sync::Arc<std::path::Path>> {
+        self.workspace_root.clone()
+    }
+
+    /// Record the workspace every subsequent call is stamped with.
+    pub(super) fn set_workspace_root(&mut self, root: std::path::PathBuf) {
+        self.workspace_root = Some(std::sync::Arc::from(root.as_path()));
+    }
+
+    /// Cement what the live region holds, then put `content` in its place.
+    ///
+    /// The pair exists as one call because splitting it is the trap: writing
+    /// `live` without cementing first discards whatever was streaming, which is
+    /// how a partial answer vanished when an approval landed on top of it.
+    /// `replace_live` is the deliberate opposite and says so.
+    pub(super) fn cement_and_replace_live(&mut self, content: LiveContent) {
+        self.cement_live();
+        self.live = content;
+    }
+
+    /// Settle any open batch and cement what the live region holds, without
+    /// ending the turn or deciding what comes next. The callers differ on that
+    /// last part — an error puts itself in the live region, a notice and a
+    /// steer cement one more item — but all three must not leave a held batch
+    /// behind, which is the ordering bug this pair exists to prevent.
+    pub(super) fn settle_and_cement(&mut self) {
+        self.flush_batch();
+        self.cement_live();
+    }
+
+    /// End the turn: settle any open batch, cement what the turn produced, and
+    /// close the dispatch bookkeeping. The live region is left empty.
+    ///
+    /// Shared by the three turn-enders because getting this order wrong is how
+    /// a held batch outlived its turn: `flush_batch` must run before
+    /// `cement_live`, or the batch cements below the answer that followed it.
+    pub(super) fn end_turn(&mut self) {
+        self.settle_and_cement();
+        self.end_turn_dispatch();
+        self.live = LiveContent::Empty;
+    }
+
+    /// Replace the live region, discarding whatever was there.
+    ///
+    /// Discarding is the point, and it is also the trap: overwriting `live`
+    /// when an approval resolved once dropped a streamed answer outright. A
+    /// caller that wants the current content kept must `cement_live()` first —
+    /// this is deliberately not done here, because the turn-enders and the
+    /// cancel path differ on exactly that question.
+    pub(super) fn replace_live(&mut self, content: LiveContent) {
+        self.live = content;
     }
 
     pub(super) fn cement(&mut self, content: LiveContent) {
@@ -506,5 +575,255 @@ impl Transcript {
     #[cfg(test)]
     pub(crate) fn set_live_for_test(&mut self, live: LiveContent) {
         self.live = live;
+    }
+
+    pub(super) fn push_text(&mut self, chunk: String) {
+        if self.activity_detail() == ActivityDetail::Compact && !chunk.trim().is_empty() {
+            match &mut self.live {
+                LiveContent::Markdown(text) => text.push_str(&chunk),
+                _ => {
+                    self.cement_live();
+                    self.replace_live(LiveContent::Markdown(chunk));
+                }
+            }
+            return;
+        }
+        match &mut self.live {
+            LiveContent::Markdown(text) => text.push_str(&chunk),
+            _ if chunk.trim().is_empty() => {}
+            _ => {
+                self.cement_live();
+                self.replace_live(LiveContent::Markdown(chunk));
+            }
+        }
+    }
+
+    pub(super) fn push_reasoning(&mut self, chunk: String) {
+        if self.activity_detail() == ActivityDetail::Compact {
+            match &mut self.live {
+                LiveContent::Activity(activity) => activity.push_reasoning(&chunk),
+                _ => {
+                    self.cement_live();
+                    let mut activity = ActivityState::new();
+                    activity.push_reasoning(&chunk);
+                    self.replace_live(LiveContent::Activity(activity));
+                }
+            }
+            return;
+        }
+        match &mut self.live {
+            LiveContent::Reasoning(reasoning) => reasoning.push_str(&chunk),
+            _ => {
+                self.cement_live();
+                self.replace_live(LiveContent::Reasoning(ReasoningState::new(chunk)));
+            }
+        }
+    }
+
+    /// Open a batch whenever it dispatched more than one call. Holding results
+    /// preserves dispatch ordering and lets cemented turn rails be decided once
+    /// the complete roster is known.
+    pub(super) fn open_batch(&mut self, calls: &[ToolBatchCall]) {
+        self.batch = (calls.len() > 1).then(|| calls.iter().map(|call| call.id.clone()).collect());
+    }
+
+    pub(super) fn on_tool_started(&mut self, id: String, name: String, args: String) {
+        if self.activity_detail() == ActivityDetail::Compact {
+            if !matches!(self.live, LiveContent::Activity(_)) {
+                self.cement_live();
+                self.replace_live(LiveContent::Activity(ActivityState::new()));
+            }
+            if let LiveContent::Activity(activity) = &mut self.live {
+                activity.calls.push(ActivityCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    args: args.clone(),
+                    output: String::new(),
+                    status: None,
+                    workspace_root: self.workspace_root.clone(),
+                });
+                self.railed.insert(id.clone());
+            }
+        } else {
+            self.cement_live();
+            self.replace_live(LiveContent::Empty);
+        }
+        let seq = self.next_tool_seq;
+        self.next_tool_seq += 1;
+        self.running.push(RunningTool {
+            id,
+            name,
+            args,
+            seq,
+        });
+    }
+
+    /// Resolve a dispatch by its engine id, retaining its original name and
+    /// arguments even when concurrently dispatched calls settle out of order.
+    pub(super) fn on_tool_result(
+        &mut self,
+        id: &str,
+        name: String,
+        output: String,
+        status: ToolStatus,
+        cancelling: bool,
+    ) {
+        let dispatched = self
+            .running
+            .iter()
+            .position(|tool| tool.id == id)
+            .map(|index| self.running.remove(index));
+        if self.activity_detail() == ActivityDetail::Compact {
+            let (resolved_name, args) = dispatched
+                .as_ref()
+                .map(|tool| (tool.name.clone(), tool.args.clone()))
+                .unwrap_or((name.clone(), String::new()));
+            // Resolved as an index rather than a `&mut` row: the miss arms need
+            // to reassign `self.live`, which a borrow held across the match
+            // would forbid.
+            let live_row = match &self.live {
+                LiveContent::Activity(activity) => {
+                    activity.calls.iter().position(|call| call.id == id)
+                }
+                _ => None,
+            };
+            match live_row {
+                Some(index) => {
+                    if let LiveContent::Activity(activity) = &mut self.live {
+                        let call = &mut activity.calls[index];
+                        call.output = output.clone();
+                        call.status = Some(status);
+                    }
+                }
+                // The row exists, but in a receipt that is already in terminal
+                // scrollback and cannot be revised. Re-creating it in a fresh
+                // rail is what made the same call render two and three times,
+                // so the update is dropped instead — loudly, because the user
+                // is left looking at an unresolved `•` row.
+                None if self.railed.contains(id) => {
+                    tracing::warn!(
+                        tool_id = id,
+                        tool = %resolved_name,
+                        "tool result arrived after its rail row was cemented; row stays unresolved"
+                    );
+                }
+                None => {
+                    if !matches!(self.live, LiveContent::Activity(_)) {
+                        self.replace_live(LiveContent::Activity(ActivityState::new()));
+                    }
+                    if let LiveContent::Activity(activity) = &mut self.live {
+                        activity.calls.push(ActivityCall {
+                            id: id.to_string(),
+                            name: resolved_name.clone(),
+                            args: args.clone(),
+                            output: output.clone(),
+                            status: Some(status),
+                            workspace_root: self.workspace_root.clone(),
+                        });
+                        self.railed.insert(id.to_string());
+                    }
+                }
+            }
+            // Mutations and failures are never cemented on *arrival*: doing so
+            // put them above the live rail that was still counting them, so the
+            // same call rendered twice and out of order. The batch boundary is
+            // the earliest point at which that cannot happen, because no call
+            // dispatched alongside them is still in flight.
+            self.close_activity_segment_if_settled();
+            if cancelling {
+                // Keep the compact chronology alive until cancellation is
+                // confirmed; the final receipt gets the cancellation marker.
+            }
+            return;
+        }
+        if self
+            .batch
+            .as_ref()
+            .is_some_and(|roster| roster.contains(id))
+        {
+            let (seq, name, args, groupable) = match dispatched {
+                Some(tool) => (tool.seq, tool.name, tool.args, true),
+                None => (u64::MAX, name, String::new(), false),
+            };
+            self.settled.push(SettledTool {
+                seq,
+                name,
+                args,
+                output,
+                status,
+                groupable,
+            });
+            if self
+                .batch
+                .as_ref()
+                .is_some_and(|roster| roster.len() == self.settled.len())
+            {
+                self.flush_batch();
+            }
+            if cancelling {
+                self.replace_live(LiveContent::Spinner {
+                    label: "Cancelling".to_string(),
+                });
+            }
+            return;
+        }
+        let (name, args) = match dispatched {
+            Some(tool) => (tool.name, tool.args),
+            None => (name, String::new()),
+        };
+        self.cement_live();
+        self.cement(LiveContent::ToolComplete {
+            name,
+            args,
+            output,
+            status,
+        });
+        self.settle_live();
+        if cancelling {
+            self.replace_live(LiveContent::Spinner {
+                label: "Cancelling".to_string(),
+            });
+        }
+    }
+
+    /// The in-flight tool rows, in dispatch order, collapsed by the same rule
+    /// the batch flush uses.
+    pub(crate) fn live_tool_rows(&self) -> Vec<LiveToolRow> {
+        let mut calls: Vec<(u64, &str, &str)> = self
+            .running
+            .iter()
+            .map(|tool| (tool.seq, tool.name.as_str(), tool.args.as_str()))
+            .chain(
+                self.settled
+                    .iter()
+                    .map(|tool| (tool.seq, tool.name.as_str(), tool.args.as_str())),
+            )
+            .collect();
+        calls.sort_by_key(|&(seq, _, _)| seq);
+
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for &(_, name, _) in &calls {
+            if is_groupable(name) {
+                *counts.entry(name).or_default() += 1;
+            }
+        }
+
+        let mut rows = Vec::new();
+        let mut emitted: HashSet<&str> = HashSet::new();
+        for &(_, name, args) in &calls {
+            let count = counts.get(name).copied().unwrap_or(0);
+            if count < GROUP_MIN {
+                rows.push(LiveToolRow::Individual {
+                    name: name.to_string(),
+                    args: args.to_string(),
+                });
+            } else if emitted.insert(name) {
+                rows.push(LiveToolRow::Group {
+                    name: name.to_string(),
+                    count,
+                });
+            }
+        }
+        rows
     }
 }

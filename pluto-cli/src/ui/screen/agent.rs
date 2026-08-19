@@ -3,19 +3,13 @@
 //! Keeping these transitions separate from the composer and presentation state
 //! makes the stream/tool lifecycle explicit without broadening `Screen`'s API.
 
-use std::collections::{HashMap, HashSet};
-
 use pluto_engine::agent::{
     AgentEvent, BudgetKind, BudgetUsage, BudgetWarning, ToolBatchCall, ToolStatus,
 };
 
 use crate::ui::plan::extract_plan_artifact;
-use crate::ui::toolview::{GROUP_MIN, is_groupable};
 
-use super::{
-    ActivityCall, ActivityDetail, ActivityState, BusyState, LiveContent, LiveToolRow, RunningTool,
-    Screen, SettledTool,
-};
+use super::{ActivityDetail, ActivityState, BusyState, LiveContent, Screen};
 
 impl Screen {
     /// Immediate cancel: preserve whatever the turn already produced, record
@@ -44,10 +38,10 @@ impl Screen {
             // Otherwise the spinner replaces the live region, and cementing
             // first keeps an interrupted answer or thought readable instead of
             // dropping it at the exact moment the user asks the agent to stop.
-            self.transcript.cement_live();
-            self.transcript.live = LiveContent::Spinner {
-                label: "Cancelling".to_string(),
-            };
+            self.transcript
+                .cement_and_replace_live(LiveContent::Spinner {
+                    label: "Cancelling".to_string(),
+                });
         }
         self.busy = BusyState::Cancelling;
     }
@@ -65,63 +59,19 @@ impl Screen {
         }
     }
 
-    /// The in-flight tool rows, in dispatch order, collapsed by the same rule
-    /// the batch flush uses.
-    pub(crate) fn live_tool_rows(&self) -> Vec<LiveToolRow> {
-        let mut calls: Vec<(u64, &str, &str)> = self
-            .transcript
-            .running
-            .iter()
-            .map(|tool| (tool.seq, tool.name.as_str(), tool.args.as_str()))
-            .chain(
-                self.transcript
-                    .settled
-                    .iter()
-                    .map(|tool| (tool.seq, tool.name.as_str(), tool.args.as_str())),
-            )
-            .collect();
-        calls.sort_by_key(|&(seq, _, _)| seq);
-
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for &(_, name, _) in &calls {
-            if is_groupable(name) {
-                *counts.entry(name).or_default() += 1;
-            }
-        }
-
-        let mut rows = Vec::new();
-        let mut emitted: HashSet<&str> = HashSet::new();
-        for &(_, name, args) in &calls {
-            let count = counts.get(name).copied().unwrap_or(0);
-            if count < GROUP_MIN {
-                rows.push(LiveToolRow::Individual {
-                    name: name.to_string(),
-                    args: args.to_string(),
-                });
-            } else if emitted.insert(name) {
-                rows.push(LiveToolRow::Group {
-                    name: name.to_string(),
-                    count,
-                });
-            }
-        }
-        rows
-    }
-
     pub fn on_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::TextChunk(chunk) => self.on_text_chunk(chunk),
             AgentEvent::ReasoningChunk(chunk) => self.on_reasoning_chunk(chunk),
             AgentEvent::ApprovalRequested { request_id, calls } => {
-                if self.transcript.activity_detail == ActivityDetail::Verbose {
-                    self.transcript.cement_live();
-                    self.transcript.live = LiveContent::Empty;
-                } else if !matches!(self.transcript.live, LiveContent::Activity(_)) {
+                if self.transcript.activity_detail() == ActivityDetail::Verbose {
+                    self.transcript.cement_and_replace_live(LiveContent::Empty);
+                } else if !matches!(self.transcript.live(), LiveContent::Activity(_)) {
                     // Overwriting the live region here discarded whatever it
                     // held — a partial answer streamed just before the approval
                     // landed vanished without ever reaching scrollback.
-                    self.transcript.cement_live();
-                    self.transcript.live = LiveContent::Activity(ActivityState::new());
+                    self.transcript
+                        .cement_and_replace_live(LiveContent::Activity(ActivityState::new()));
                 }
                 self.modals
                     .set_approval(super::ApprovalState::new(request_id, calls));
@@ -167,54 +117,13 @@ impl Screen {
     /// screen to idle; a model-switch acknowledgement can arrive while the
     /// current turn is still streaming, so its notice is cemented alongside
     /// the existing live region instead.
-    pub fn on_model_switch_rejected(&mut self, message: String) {
-        self.transcript.cement(LiveContent::Notice(message));
-    }
-
     pub fn on_text_chunk(&mut self, chunk: String) {
-        if self.transcript.activity_detail == ActivityDetail::Compact && !chunk.trim().is_empty() {
-            match &mut self.transcript.live {
-                LiveContent::Markdown(text) => text.push_str(&chunk),
-                _ => {
-                    self.transcript.cement_live();
-                    self.transcript.live = LiveContent::Markdown(chunk);
-                }
-            }
-            self.mark_busy();
-            return;
-        }
-        match &mut self.transcript.live {
-            LiveContent::Markdown(text) => text.push_str(&chunk),
-            _ if chunk.trim().is_empty() => {}
-            _ => {
-                self.transcript.cement_live();
-                self.transcript.live = LiveContent::Markdown(chunk);
-            }
-        }
+        self.transcript.push_text(chunk);
         self.mark_busy();
     }
 
     pub fn on_reasoning_chunk(&mut self, chunk: String) {
-        if self.transcript.activity_detail == ActivityDetail::Compact {
-            match &mut self.transcript.live {
-                LiveContent::Activity(activity) => activity.push_reasoning(&chunk),
-                _ => {
-                    self.transcript.cement_live();
-                    let mut activity = ActivityState::new();
-                    activity.push_reasoning(&chunk);
-                    self.transcript.live = LiveContent::Activity(activity);
-                }
-            }
-            self.mark_busy();
-            return;
-        }
-        match &mut self.transcript.live {
-            LiveContent::Reasoning(reasoning) => reasoning.push_str(&chunk),
-            _ => {
-                self.transcript.cement_live();
-                self.transcript.live = LiveContent::Reasoning(super::ReasoningState::new(chunk));
-            }
-        }
+        self.transcript.push_reasoning(chunk);
         self.mark_busy();
     }
 
@@ -222,177 +131,34 @@ impl Screen {
     /// preserves dispatch ordering and lets cemented turn rails be decided once
     /// the complete roster is known.
     pub fn on_tool_batch(&mut self, calls: &[ToolBatchCall]) {
-        self.transcript.batch =
-            (calls.len() > 1).then(|| calls.iter().map(|call| call.id.clone()).collect());
+        self.transcript.open_batch(calls);
         self.mark_busy();
     }
 
     pub fn on_tool_started(&mut self, id: String, name: String, args: String) {
-        if self.transcript.activity_detail == ActivityDetail::Compact {
-            if !matches!(self.transcript.live, LiveContent::Activity(_)) {
-                self.transcript.cement_live();
-                self.transcript.live = LiveContent::Activity(ActivityState::new());
-            }
-            if let LiveContent::Activity(activity) = &mut self.transcript.live {
-                activity.calls.push(ActivityCall {
-                    id: id.clone(),
-                    name: name.clone(),
-                    args: args.clone(),
-                    output: String::new(),
-                    status: None,
-                    workspace_root: self.workspace_root.clone(),
-                });
-                self.transcript.railed.insert(id.clone());
-            }
-        } else {
-            self.transcript.cement_live();
-            self.transcript.live = LiveContent::Empty;
-        }
-        let seq = self.transcript.next_tool_seq;
-        self.transcript.next_tool_seq += 1;
-        self.transcript.running.push(RunningTool {
-            id,
-            name,
-            args,
-            seq,
-        });
+        self.transcript.on_tool_started(id, name, args);
         self.mark_busy();
     }
 
     /// Resolve a dispatch by its engine id, retaining its original name and
     /// arguments even when concurrently dispatched calls settle out of order.
+    ///
+    /// `cancelling` is passed in rather than read: the transcript does not know
+    /// about `BusyState`, it only needs to know whether to leave a cancellation
+    /// spinner behind.
     pub fn on_tool_result(&mut self, id: &str, name: String, output: String, status: ToolStatus) {
         let cancelling = matches!(self.busy, BusyState::Cancelling);
-        let dispatched = self
-            .transcript
-            .running
-            .iter()
-            .position(|tool| tool.id == id)
-            .map(|index| self.transcript.running.remove(index));
-        if self.transcript.activity_detail == ActivityDetail::Compact {
-            let (resolved_name, args) = dispatched
-                .as_ref()
-                .map(|tool| (tool.name.clone(), tool.args.clone()))
-                .unwrap_or((name.clone(), String::new()));
-            // Resolved as an index rather than a `&mut` row: the miss arms need
-            // to reassign `self.transcript.live`, which a borrow held across the match
-            // would forbid.
-            let live_row = match &self.transcript.live {
-                LiveContent::Activity(activity) => {
-                    activity.calls.iter().position(|call| call.id == id)
-                }
-                _ => None,
-            };
-            match live_row {
-                Some(index) => {
-                    if let LiveContent::Activity(activity) = &mut self.transcript.live {
-                        let call = &mut activity.calls[index];
-                        call.output = output.clone();
-                        call.status = Some(status);
-                    }
-                }
-                // The row exists, but in a receipt that is already in terminal
-                // scrollback and cannot be revised. Re-creating it in a fresh
-                // rail is what made the same call render two and three times,
-                // so the update is dropped instead — loudly, because the user
-                // is left looking at an unresolved `•` row.
-                None if self.transcript.railed.contains(id) => {
-                    tracing::warn!(
-                        tool_id = id,
-                        tool = %resolved_name,
-                        "tool result arrived after its rail row was cemented; row stays unresolved"
-                    );
-                }
-                None => {
-                    if !matches!(self.transcript.live, LiveContent::Activity(_)) {
-                        self.transcript.live = LiveContent::Activity(ActivityState::new());
-                    }
-                    if let LiveContent::Activity(activity) = &mut self.transcript.live {
-                        activity.calls.push(ActivityCall {
-                            id: id.to_string(),
-                            name: resolved_name.clone(),
-                            args: args.clone(),
-                            output: output.clone(),
-                            status: Some(status),
-                            workspace_root: self.workspace_root.clone(),
-                        });
-                        self.transcript.railed.insert(id.to_string());
-                    }
-                }
-            }
-            // Mutations and failures are never cemented on *arrival*: doing so
-            // put them above the live rail that was still counting them, so the
-            // same call rendered twice and out of order. The batch boundary is
-            // the earliest point at which that cannot happen, because no call
-            // dispatched alongside them is still in flight.
-            self.transcript.close_activity_segment_if_settled();
-            if cancelling {
-                // Keep the compact chronology alive until cancellation is
-                // confirmed; the final receipt gets the cancellation marker.
-                self.mark_busy();
-            }
-            self.mark_busy();
-            return;
-        }
-        if self
-            .transcript
-            .batch
-            .as_ref()
-            .is_some_and(|roster| roster.contains(id))
-        {
-            let (seq, name, args, groupable) = match dispatched {
-                Some(tool) => (tool.seq, tool.name, tool.args, true),
-                None => (u64::MAX, name, String::new(), false),
-            };
-            self.transcript.settled.push(SettledTool {
-                seq,
-                name,
-                args,
-                output,
-                status,
-                groupable,
-            });
-            if self
-                .transcript
-                .batch
-                .as_ref()
-                .is_some_and(|roster| roster.len() == self.transcript.settled.len())
-            {
-                self.transcript.flush_batch();
-            }
-            if cancelling {
-                self.transcript.live = LiveContent::Spinner {
-                    label: "Cancelling".to_string(),
-                };
-            }
-            self.mark_busy();
-            return;
-        }
-        let (name, args) = match dispatched {
-            Some(tool) => (tool.name, tool.args),
-            None => (name, String::new()),
-        };
-        self.transcript.cement_live();
-        self.transcript.cement(LiveContent::ToolComplete {
-            name,
-            args,
-            output,
-            status,
-        });
-        self.transcript.settle_live();
-        if cancelling {
-            self.transcript.live = LiveContent::Spinner {
-                label: "Cancelling".to_string(),
-            };
-        }
+        self.transcript
+            .on_tool_result(id, name, output, status, cancelling);
         self.mark_busy();
     }
 
+    pub fn on_model_switch_rejected(&mut self, message: String) {
+        self.transcript.cement(LiveContent::Notice(message));
+    }
+
     pub fn on_prompt_turn_complete(&mut self) {
-        self.transcript.flush_batch();
-        self.transcript.cement_live();
-        self.transcript.end_turn_dispatch();
-        self.transcript.live = LiveContent::Empty;
+        self.transcript.end_turn();
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }
@@ -412,10 +178,7 @@ impl Screen {
     }
 
     pub fn on_prompt_turn_cancelled(&mut self) {
-        self.transcript.flush_batch();
-        self.transcript.cement_live();
-        self.transcript.end_turn_dispatch();
-        self.transcript.live = LiveContent::Empty;
+        self.transcript.end_turn();
         self.transcript
             .cement(LiveContent::Notice("Interrupted by user".to_string()));
         self.busy = BusyState::Idle;
@@ -423,9 +186,8 @@ impl Screen {
     }
 
     pub fn on_error(&mut self, message: String) {
-        self.transcript.flush_batch();
-        self.transcript.cement_live();
-        self.transcript.live = LiveContent::Error(message);
+        self.transcript.settle_and_cement();
+        self.transcript.replace_live(LiveContent::Error(message));
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }
@@ -436,8 +198,7 @@ impl Screen {
     /// aborted without ever reporting a result would otherwise keep rendering
     /// as running under a turn that is over.
     pub fn on_notice(&mut self, message: String) {
-        self.transcript.flush_batch();
-        self.transcript.cement_live();
+        self.transcript.settle_and_cement();
         self.transcript.cement(LiveContent::Notice(message));
         self.transcript.end_turn_dispatch();
         self.busy = BusyState::Idle;
