@@ -95,6 +95,13 @@ impl TaskRegistrar {
     /// Hand a spawned task to the session. Dropped on the floor with a log if
     /// the session is already gone, which means shutdown has passed the point
     /// where it could join anything anyway.
+    /// A registrar over a caller-owned channel, so a test can observe what an
+    /// effect hands over without standing up a whole [`RuntimeSession`].
+    #[cfg(test)]
+    pub(super) fn for_test(tx: mpsc::UnboundedSender<(&'static str, JoinHandle<()>)>) -> Self {
+        Self(tx)
+    }
+
     pub fn register(&self, name: &'static str, handle: JoinHandle<()>) {
         if self.0.send((name, handle)).is_err() {
             tracing::debug!(task = name, "task registered after the session ended");

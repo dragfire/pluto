@@ -534,3 +534,86 @@ fn humanize(left: std::time::Duration) -> String {
         (hours, minutes) => format!("{hours}h {minutes:02}m"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+    use pluto_engine::agent::{Agent, AgentSpec, PromptTurnBudget, ToolFilter};
+    use pluto_engine::history::History;
+    use pluto_engine::registry::Registry;
+    use pluto_engine::tools::ExecutionContext;
+
+    async fn runner() -> Arc<AgentRunner> {
+        let store = Arc::new(History::in_memory().await.expect("in-memory history"));
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let (input_tx, _input_rx) = mpsc::channel(16);
+        Arc::new(AgentRunner::new(
+            store,
+            Registry::new(),
+            Registry::new(),
+            ExecutionContext::with_test_policy(std::env::current_dir().expect("cwd")),
+            event_tx,
+            input_tx,
+            Arc::new(AgentSpec {
+                name: "build".to_string(),
+                provider: String::new(),
+                system_prompt: "test".to_string(),
+                tools: ToolFilter::All,
+                budget: PromptTurnBudget::default(),
+                max_history_bytes: None,
+            }) as Arc<dyn Agent>,
+        ))
+    }
+
+    /// Every effect that spawns must hand its task to the session rather than
+    /// detaching it.
+    ///
+    /// The session side of this contract is covered by
+    /// `session::tests::a_registered_task_is_collected_before_shutdown_joins`,
+    /// which proves a registered task reaches the join/abort pass. What was
+    /// missing was the other half — that these effects register at all — and
+    /// the gap was real: replacing `EffectDeps::spawn`'s body with a bare
+    /// `tokio::spawn` passed every test in the workspace. Detaching once made a
+    /// quit during `/provider add` report a clean shutdown while the write to
+    /// `~/.pluto/config.toml` was still in flight.
+    ///
+    /// All four spawners are driven, not one, so a future spawner that calls
+    /// `tokio::spawn` directly instead of going through `spawn` is caught here
+    /// rather than at the next shutdown bug.
+    #[tokio::test]
+    async fn every_spawning_effect_hands_its_task_to_the_session() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (task_tx, mut task_rx) = mpsc::unbounded_channel();
+        let (control_tx, _control_rx) = mpsc::channel(16);
+        let deps = EffectDeps::new(
+            runner().await,
+            "s-1",
+            ThemeCatalog::load(workspace.path()),
+            workspace.path(),
+            control_tx,
+            TaskRegistrar::for_test(task_tx),
+        );
+
+        deps.spawn_session_listing();
+        deps.spawn_grant_listing();
+        deps.spawn_grant_revocation("grant-1".to_string());
+        deps.spawn_provider_setup("openrouter".to_string(), None);
+
+        let mut registered = Vec::new();
+        while let Ok((name, _handle)) = task_rx.try_recv() {
+            registered.push(name);
+        }
+        registered.sort_unstable();
+        assert_eq!(
+            registered,
+            [
+                "permissions_picker",
+                "provider_setup",
+                "resume_picker",
+                "revoke_grant"
+            ],
+            "a spawning effect detached its task instead of registering it"
+        );
+    }
+}
