@@ -12,6 +12,32 @@
 //! Transcript and status are stateless views (no behavior); input and palette
 //! pair a behavior with a view. The two behaviors are dispatched explicitly by
 //! `UiState`; this module deliberately has no registry or dynamic dispatch.
+//!
+//! # Where a component's halves live
+//!
+//! A component with its own state is split across two files that share a name,
+//! with the layer carried by the path:
+//!
+//! ```text
+//! ui/session_picker.rs              SessionChoice, SessionPickerState
+//! ui/components/session_picker.rs   SessionPickerView
+//! ```
+//!
+//! The same holds for `agent_picker`, `model_picker`, `permissions_picker` and
+//! `provider_setup`. The repeated file name is deliberate: the types differ
+//! (`…State` / `…View`), and the `…Choice` row types in the state half are
+//! imported across the runtime boundary — `runtime/effects.rs`, `control.rs`,
+//! `contract.rs`, `bootstrap.rs` — so a path like `ui::overlay::…` or a
+//! `_state` suffix would misdescribe what is actually a domain row.
+//!
+//! Two components do not follow it, and both are deliberate:
+//!
+//! - `plan_handoff`'s state is in `ui/plan.rs`, which is named for the wider
+//!   job it also does — parsing a final plan out of assistant markdown.
+//! - `approval`, `exit_confirmation`, `input`, `palette`, `status` and
+//!   `transcript` have no state file at all: they read `Screen` fields
+//!   directly, because their state is the composer and the transcript rather
+//!   than anything a modal owns.
 
 pub mod agent_picker;
 pub mod approval;
