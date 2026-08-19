@@ -218,6 +218,62 @@ fn a_cancelled_turn_renders_each_tool_call_once() {
     );
 }
 
+/// Found by the sweep, not by a user: `[ToolStart(0), Text("a"),
+/// ToolSettle(0, false)]` at 10x4 in compact.
+///
+/// A text chunk arriving while a call is in flight cements the activity
+/// segment the call's rail row lives in. Cement is never revised, so when the
+/// result lands the row cannot be updated in place — and re-creating it in a
+/// fresh rail is what rendered the same call twice. `on_tool_result` drops the
+/// update instead, guarded by membership in `railed`.
+///
+/// The seed exists because deleting that guard fails the sweep while **every**
+/// other named seed passes: the sibling seed above reaches the same defect
+/// through `begin_cancel`, which is a different arm. A streamed answer
+/// interleaved with a tool call is the ordinary case, and nothing guarded it.
+#[test]
+fn a_result_after_a_text_chunk_cemented_its_rail_renders_once() {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
+    screen.input = "read the fsm".into();
+    screen.submit_input();
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "t-1".into(),
+        name: "read_file".into(),
+        args: r#"{"path":"fsm.rs"}"#.into(),
+    });
+    // Cements the rail out from under the call still in flight.
+    screen.on_event(AgentEvent::TextChunk("Looking at it now.".into()));
+    screen.on_event(AgentEvent::ToolResult {
+        id: "t-1".into(),
+        name: "read_file".into(),
+        output: "ok".into(),
+        status: ToolStatus::Ok,
+    });
+
+    let rows = screen.transcript().rail_rows();
+    let occupied = rows.iter().filter(|(id, _)| id == "t-1").count();
+    assert_eq!(occupied, 1, "t-1 occupies {occupied} rail rows: {rows:?}");
+
+    let frame = view::layout(&screen, 80, 24, &Theme::dark());
+    let rendered = frame
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .filter(|line| line.contains("fsm.rs"))
+        .count();
+    assert_eq!(
+        rendered,
+        1,
+        "the call rendered {rendered} times: {:?}",
+        frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+    );
+}
+
 /// A long approval palette can exceed the terminal height. Its command is
 /// multiline, so every source newline must become a logical row; otherwise
 /// the terminal advances farther than the frame believes and the collapse

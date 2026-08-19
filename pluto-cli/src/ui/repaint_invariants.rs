@@ -87,6 +87,25 @@ proptest! {
                 );
             }
 
+            // (8) Cement ids are unique and strictly increasing. Nothing
+            // above notices a repeat: the rows still render, still append,
+            // and still only carry cement. But `expanded_items` is keyed by
+            // this id, so two items sharing one id means a single `/expand`
+            // gives both a companion — or gives the wrong one. Found by
+            // mutation, not by a shipped bug: freezing `next_cement_id`
+            // passed the whole sweep and all of `regression_seeds`.
+            let mut highest: Option<u64> = None;
+            for item in screen.cemented() {
+                prop_assert!(
+                    highest.is_none_or(|previous| item.id > previous),
+                    "cement id {} does not exceed {:?} after {step:?}: {:?}",
+                    item.id,
+                    highest,
+                    screen.cemented().iter().map(|item| item.id).collect::<Vec<_>>()
+                );
+                highest = Some(item.id);
+            }
+
             let before = watermark;
             let _ = plan_scrollback(&frame, &mut watermark);
             // (2) The append-once watermark never rewinds. A decrease
