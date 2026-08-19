@@ -2214,6 +2214,42 @@ mod tests {
         insta::assert_snapshot!("permissions-empty", render(&empty));
     }
 
+    /// The `/resume` picker had no golden at any width, so the one overlay whose
+    /// rows carry four optional segments — message count, originating workspace,
+    /// the current-session marker, and a filter that hides all of them — was
+    /// never read back as a user reads it. Added when the picker views moved
+    /// onto shared chrome; the frames here were verified byte-identical against
+    /// the pre-refactor renderer.
+    #[test]
+    fn golden_session_picker() {
+        let render = |screen: &Screen| {
+            layout(screen, 80, 40, &Theme::dark())
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut screen = Screen::new();
+        screen.start_session("s-2", "tip");
+        screen.open_resume_picker(vec![
+            crate::ui::session_picker::SessionChoice::new("s-1", "fix the build", 12),
+            // The running session: marked, and still selectable.
+            crate::ui::session_picker::SessionChoice::new("s-2", "write the parser", 3),
+            // A session from another checkout, which names its workspace.
+            crate::ui::session_picker::SessionChoice::new("s-3", "no messages yet", 0)
+                .from_elsewhere("~/dev/other"),
+        ]);
+        insta::assert_snapshot!("session-picker", render(&screen));
+
+        let mut filtered = screen.clone();
+        for character in "zzz".chars() {
+            filtered.handle_overlay_key(crate::ui::contract::Key::Char(character));
+        }
+        insta::assert_snapshot!("session-picker-no-match", render(&filtered));
+    }
+
     use crate::ui::model::ApprovalAction;
 
     fn approval_call(id: &str, command: &str, reason: ApprovalReason) -> ApprovalCall {

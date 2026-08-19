@@ -2,9 +2,9 @@
 //! mirroring the agent and model pickers so the three overlays read as one
 //! interaction family.
 
+use crate::ui::components::picker::{PickerChrome, PickerRow, render_picker};
 use crate::ui::components::{RegionView, ViewContext};
-use pluto_tui::render::{Attributes, Region, RenderLine};
-use pluto_tui::text::{styled, truncate_plain};
+use crate::ui::filter_list::PAGE;
 
 #[derive(Debug)]
 pub struct SessionPickerView;
@@ -14,33 +14,10 @@ impl RegionView for SessionPickerView {
         let Some(picker) = ctx.env.screen.session_picker() else {
             return;
         };
-        let width = ctx.width as usize;
-        ctx.push_plain(Region::Palette, "─".repeat(width.max(1)), None);
-        let search_hint = if picker.search().is_empty() {
-            styled("(type to search)", ctx.theme.muted)
-        } else {
-            styled(&format!("/{}", picker.search()), ctx.theme.status)
-        };
-        ctx.push(
-            Region::Palette,
-            vec![
-                styled("Resume a past session ", ctx.theme.status),
-                search_hint,
-            ],
-            None,
-        );
-        ctx.push_plain(
-            Region::Palette,
-            truncate_plain("↑↓ navigate • Enter resume • Esc cancel", width),
-            None,
-        );
-        ctx.push_plain(Region::Palette, "", None);
-
-        let (indices, remaining) = picker.visible_indices(8);
-        if indices.is_empty() {
-            ctx.push_plain(Region::Palette, "  no past sessions", None);
-        } else {
-            for index in indices {
+        let (indices, remaining) = picker.visible_indices(PAGE);
+        let rows = indices
+            .into_iter()
+            .map(|index| {
                 let session = &picker.sessions()[index];
                 let selected = picker.is_selected_session(index);
                 let current = picker.current_id() == Some(session.id.as_str());
@@ -59,38 +36,25 @@ impl RegionView for SessionPickerView {
                     None => String::new(),
                 };
                 let current_marker = if current { "  ← current" } else { "" };
-                let row = format!("{marker} {preview}{meta}{origin}{current_marker}");
-                let mut line = RenderLine {
-                    region: Region::Palette,
-                    spans: vec![styled(
-                        &truncate_plain(&row, width),
-                        if selected {
-                            ctx.theme.status
-                        } else {
-                            ctx.theme.foreground
-                        },
-                    )],
-                    cement_id: None,
-                    attributes: if selected {
-                        Attributes {
-                            reverse: true,
-                            ..Default::default()
-                        }
-                    } else {
-                        Attributes::default()
-                    },
-                };
-                if current && !selected {
-                    line.spans = vec![styled(&truncate_plain(&row, width), ctx.theme.tool_result)];
-                }
-                ctx.push_line(line);
-            }
-            if remaining > 0 {
-                ctx.push_plain(Region::Palette, format!("▼ {remaining} more"), None);
-            }
-        }
+                PickerRow::new(
+                    format!("{marker} {preview}{meta}{origin}{current_marker}"),
+                    selected,
+                )
+                .current(current)
+            })
+            .collect();
 
-        ctx.push_plain(Region::Palette, "─".repeat(width.max(1)), None);
+        render_picker(
+            ctx,
+            PickerChrome {
+                title: "Resume a past session ",
+                hint: "↑↓ navigate • Enter resume • Esc cancel",
+                empty: "  no past sessions",
+            },
+            picker.search(),
+            rows,
+            remaining,
+        );
     }
 }
 

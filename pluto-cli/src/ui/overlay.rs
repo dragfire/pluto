@@ -43,6 +43,78 @@ pub enum OverlayAction {
     CloseAndEmit(UiEffect),
 }
 
+/// The shared key handling for a search-filtered list picker.
+///
+/// `on_enter` is the only per-picker step: what the highlighted row means. Keys
+/// with nothing to mean here are enumerated rather than caught, so a new `Key`
+/// variant surfaces as a decision rather than silently becoming a selection.
+fn filtered_list_key<P>(
+    key: Key,
+    picker: &mut P,
+    on_enter: impl FnOnce(&P) -> Option<OverlayAction>,
+) -> OverlayAction
+where
+    P: FilteredList,
+{
+    match key {
+        Key::Esc => OverlayAction::Close,
+        Key::Up => {
+            picker.move_selection(-1);
+            OverlayAction::Noop
+        }
+        Key::Down => {
+            picker.move_selection(1);
+            OverlayAction::Noop
+        }
+        Key::Backspace => {
+            picker.search_pop();
+            OverlayAction::Noop
+        }
+        Key::Char(character) => {
+            picker.search_push(character);
+            OverlayAction::Noop
+        }
+        Key::Enter => on_enter(picker).unwrap_or(OverlayAction::Noop),
+        // These pickers have no provider tabs and no effort axis.
+        Key::Tab
+        | Key::BackTab
+        | Key::Left
+        | Key::Right
+        | Key::ShiftUp
+        | Key::ShiftDown
+        | Key::Ctrl(_)
+        | Key::Alt(_)
+        | Key::Noop => OverlayAction::Noop,
+    }
+}
+
+/// The navigation a picker must offer for [`filtered_list_key`] to drive it.
+trait FilteredList {
+    fn move_selection(&mut self, delta: isize);
+    fn search_push(&mut self, character: char);
+    fn search_pop(&mut self);
+}
+
+macro_rules! filtered_lists {
+    ($($state:ty),+ $(,)?) => {
+        $(
+            impl FilteredList for $state {
+                fn move_selection(&mut self, delta: isize) {
+                    Self::move_selection(self, delta);
+                }
+                fn search_push(&mut self, character: char) {
+                    Self::search_push(self, character);
+                }
+                fn search_pop(&mut self) {
+                    Self::search_pop(self);
+                }
+            }
+        )+
+    };
+}
+
+filtered_lists!(AgentPickerState, SessionPickerState, PermissionsPickerState);
+
 /// Generate the per-variant downcast accessors.
 ///
 /// These were written out by hand, and because a `_` arm is banned each one
@@ -172,129 +244,49 @@ impl OverlayState {
                 Key::Ctrl(_) | Key::ShiftUp | Key::ShiftDown | Key::Noop => OverlayAction::Noop,
                 Key::Alt(_) => OverlayAction::Noop,
             },
-            Self::AgentPicker(picker) => match key {
-                Key::Esc => OverlayAction::Close,
-                Key::Up => {
-                    picker.move_selection(-1);
-                    OverlayAction::Noop
-                }
-                Key::Down => {
-                    picker.move_selection(1);
-                    OverlayAction::Noop
-                }
-                Key::Backspace => {
-                    picker.search_pop();
-                    OverlayAction::Noop
-                }
-                Key::Char(character) => {
-                    picker.search_push(character);
-                    OverlayAction::Noop
-                }
-                Key::Enter => picker
-                    .selection()
-                    .map(|name| {
-                        OverlayAction::CloseAndEmit(UiEffect::RequestAgentSwitch {
-                            name,
-                            persist: true,
-                        })
+            // Agent, session and permissions share one interaction: arrows
+            // move, printable characters filter, Backspace unfilters, Escape
+            // closes, and Enter acts on the highlighted row. Only that last
+            // step differs, so only that last step is written out per picker.
+            // The three arms were previously identical for thirty-five lines
+            // each, which is three places for a key to be handled in two ways.
+            Self::AgentPicker(picker) => filtered_list_key(key, picker, |picker| {
+                picker.selection().map(|name| {
+                    OverlayAction::CloseAndEmit(UiEffect::RequestAgentSwitch {
+                        name,
+                        persist: true,
                     })
-                    .unwrap_or(OverlayAction::Noop),
-                // Agents have no provider tabs and no effort axis, so these
-                // keys have nothing to mean here. Enumerated rather than
-                // caught, so a new `Key` variant surfaces as a decision.
-                Key::Tab
-                | Key::BackTab
-                | Key::Left
-                | Key::Right
-                | Key::ShiftUp
-                | Key::ShiftDown
-                | Key::Ctrl(_)
-                | Key::Alt(_)
-                | Key::Noop => OverlayAction::Noop,
-            },
-            Self::SessionPicker(picker) => match key {
-                Key::Esc => OverlayAction::Close,
-                Key::Up => {
-                    picker.move_selection(-1);
-                    OverlayAction::Noop
-                }
-                Key::Down => {
-                    picker.move_selection(1);
-                    OverlayAction::Noop
-                }
-                Key::Backspace => {
-                    picker.search_pop();
-                    OverlayAction::Noop
-                }
-                Key::Char(character) => {
-                    picker.search_push(character);
-                    OverlayAction::Noop
-                }
-                // Resuming the currently-open session is allowed: it is a
-                // recollect, and refusing it makes every other row's contract
-                // harder to state ("all rows before this one are safe to
-                // enter"). An empty or fully filtered list selects nothing.
-                Key::Enter => picker
-                    .selection()
-                    .map(|id| OverlayAction::CloseAndEmit(UiEffect::ResumeSession { id }))
-                    .unwrap_or(OverlayAction::Noop),
-                // Enumerated rather than caught: the session list has no tabs
-                // and no effort axis, so these keys have nothing to mean here,
-                // and a new `Key` variant should surface as a decision.
-                Key::Tab
-                | Key::BackTab
-                | Key::Left
-                | Key::Right
-                | Key::ShiftUp
-                | Key::ShiftDown
-                | Key::Ctrl(_)
-                | Key::Alt(_)
-                | Key::Noop => OverlayAction::Noop,
-            },
-            Self::PermissionsPicker(picker) => match key {
-                Key::Esc => OverlayAction::Close,
-                Key::Up => {
-                    picker.move_selection(-1);
-                    OverlayAction::Noop
-                }
-                Key::Down => {
-                    picker.move_selection(1);
-                    OverlayAction::Noop
-                }
-                Key::Backspace => {
-                    picker.search_pop();
-                    OverlayAction::Noop
-                }
-                Key::Char(character) => {
-                    picker.search_push(character);
-                    OverlayAction::Noop
-                }
-                // Enter revokes rather than selects, and the overlay stays
-                // open: revoking is usually done in a batch, and reopening the
-                // list after each one would make the common case the tedious
-                // one. The row disappears when the store confirms, so a failed
-                // revocation cannot look like a successful one.
-                //
-                // Enter carries this because search owns every printable
-                // character; a `d`-to-delete binding would be swallowed by the
-                // filter. The hint line says "revoke" for the same reason.
-                Key::Enter => picker
-                    .selection()
-                    .map(|id| OverlayAction::Emit(UiEffect::RevokeGrant { id }))
-                    .unwrap_or(OverlayAction::Noop),
-                // Enumerated rather than caught, so a new `Key` variant
-                // surfaces as a decision rather than silently becoming a
-                // revocation.
-                Key::Tab
-                | Key::BackTab
-                | Key::Left
-                | Key::Right
-                | Key::ShiftUp
-                | Key::ShiftDown
-                | Key::Ctrl(_)
-                | Key::Alt(_)
-                | Key::Noop => OverlayAction::Noop,
-            },
+                })
+            }),
+            Self::SessionPicker(picker) => {
+                filtered_list_key(key, picker, |picker| {
+                    // Resuming the currently-open session is allowed: it is a
+                    // recollect, and refusing it makes every other row's
+                    // contract harder to state ("all rows before this one are
+                    // safe to enter"). An empty or fully filtered list selects
+                    // nothing.
+                    picker
+                        .selection()
+                        .map(|id| OverlayAction::CloseAndEmit(UiEffect::ResumeSession { id }))
+                })
+            }
+            Self::PermissionsPicker(picker) => {
+                filtered_list_key(key, picker, |picker| {
+                    // Enter revokes rather than selects, and the overlay stays
+                    // open: revoking is usually done in a batch, and reopening
+                    // the list after each one would make the common case the
+                    // tedious one. The row disappears when the store confirms,
+                    // so a failed revocation cannot look like a successful one.
+                    //
+                    // Enter carries this because search owns every printable
+                    // character; a `d`-to-delete binding would be swallowed by
+                    // the filter. The hint line says "revoke" for the same
+                    // reason.
+                    picker
+                        .selection()
+                        .map(|id| OverlayAction::Emit(UiEffect::RevokeGrant { id }))
+                })
+            }
             Self::ProviderSetup(setup) => match key {
                 Key::Esc => {
                     if setup.back() {

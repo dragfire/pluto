@@ -6,9 +6,9 @@
 //! from its siblings — the hint line says so, because a list where Enter
 //! deletes and every neighbouring list has Enter choose is worth spelling out.
 
+use crate::ui::components::picker::{PickerChrome, PickerRow, render_picker};
 use crate::ui::components::{RegionView, ViewContext};
-use pluto_tui::render::{Attributes, Region, RenderLine};
-use pluto_tui::text::{styled, truncate_plain};
+use crate::ui::filter_list::PAGE;
 
 #[derive(Debug)]
 pub struct PermissionsPickerView;
@@ -18,41 +18,10 @@ impl RegionView for PermissionsPickerView {
         let Some(picker) = ctx.env.screen.permissions_picker() else {
             return;
         };
-        let width = ctx.width as usize;
-        ctx.push_plain(Region::Palette, "─".repeat(width.max(1)), None);
-        let search_hint = if picker.search().is_empty() {
-            styled("(type to search)", ctx.theme.muted)
-        } else {
-            styled(&format!("/{}", picker.search()), ctx.theme.status)
-        };
-        ctx.push(
-            Region::Palette,
-            vec![
-                styled("Approvals saved for this project ", ctx.theme.status),
-                search_hint,
-            ],
-            None,
-        );
-        ctx.push_plain(
-            Region::Palette,
-            truncate_plain("↑↓ navigate • Enter revoke • Esc close", width),
-            None,
-        );
-        ctx.push_plain(Region::Palette, "", None);
-
-        let (indices, remaining) = picker.visible_indices(8);
-        if indices.is_empty() {
-            // Two different empties: nothing saved at all, versus a filter
-            // that hid everything. Telling them apart is the difference
-            // between "I have no grants" and "my search was wrong".
-            let message = if picker.is_empty() {
-                "  no saved approvals for this project"
-            } else {
-                "  no approval matches that search"
-            };
-            ctx.push_plain(Region::Palette, message, None);
-        } else {
-            for index in indices {
+        let (indices, remaining) = picker.visible_indices(PAGE);
+        let rows = indices
+            .into_iter()
+            .map(|index| {
                 let grant = &picker.grants()[index];
                 let selected = picker.is_selected_grant(index);
                 let marker = if selected { "›" } else { " " };
@@ -63,37 +32,34 @@ impl RegionView for PermissionsPickerView {
                     Some(reason) => format!("{reason} · "),
                     None => String::new(),
                 };
-                let row = format!(
-                    "{marker} {} · {reason}expires in {}",
-                    grant.summary(),
-                    grant.expires_in
-                );
-                ctx.push_line(RenderLine {
-                    region: Region::Palette,
-                    spans: vec![styled(
-                        &truncate_plain(&row, width),
-                        if selected {
-                            ctx.theme.status
-                        } else {
-                            ctx.theme.foreground
-                        },
-                    )],
-                    cement_id: None,
-                    attributes: if selected {
-                        Attributes {
-                            reverse: true,
-                            ..Default::default()
-                        }
-                    } else {
-                        Attributes::default()
-                    },
-                });
-            }
-            if remaining > 0 {
-                ctx.push_plain(Region::Palette, format!("▼ {remaining} more"), None);
-            }
-        }
+                PickerRow::new(
+                    format!(
+                        "{marker} {} · {reason}expires in {}",
+                        grant.summary(),
+                        grant.expires_in
+                    ),
+                    selected,
+                )
+            })
+            .collect();
 
-        ctx.push_plain(Region::Palette, "─".repeat(width.max(1)), None);
+        render_picker(
+            ctx,
+            PickerChrome {
+                title: "Approvals saved for this project ",
+                hint: "↑↓ navigate • Enter revoke • Esc close",
+                // Two different empties: nothing saved at all, versus a filter
+                // that hid everything. Telling them apart is the difference
+                // between "I have no grants" and "my search was wrong".
+                empty: if picker.is_empty() {
+                    "  no saved approvals for this project"
+                } else {
+                    "  no approval matches that search"
+                },
+            },
+            picker.search(),
+            rows,
+            remaining,
+        );
     }
 }

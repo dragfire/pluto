@@ -20,6 +20,7 @@ pub mod input;
 pub mod model_picker;
 pub mod palette;
 pub mod permissions_picker;
+pub mod picker;
 pub mod plan_handoff;
 pub mod provider_setup;
 pub mod session_picker;
