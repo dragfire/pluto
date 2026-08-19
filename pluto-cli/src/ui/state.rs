@@ -20,7 +20,7 @@ use crate::ui::components::palette::PaletteBehavior;
 use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent, PlutoEvent};
 use crate::ui::header_tips::HeaderTips;
 use crate::ui::modal::Modal;
-use crate::ui::model::{ActivityDetail, ApprovalAction, Screen, StatusLineConfig, UiLayout};
+use crate::ui::screen::{ActivityDetail, ApprovalAction, Screen, StatusLineConfig, UiLayout};
 use crate::ui::view;
 use pluto_tui::frame::EmissionState;
 use pluto_tui::geometry::inline_content_width;
@@ -530,7 +530,7 @@ mod tests {
     use crate::ui::contract::{
         Key, PromptDispatch, Reducer, SessionLaunch, UiCommand, UiEffect, UiEvent, PlutoEvent,
     };
-    use crate::ui::model::{ApprovalAction, CementedItem, LiveContent, StatusLine};
+    use crate::ui::screen::{ApprovalAction, CementedItem, LiveContent, StatusLine};
     use crate::ui::view;
     use pluto_engine::agent::{
         AgentEvent, ApprovalCall, ApprovalDecision, SteerRejection, ToolStatus,
@@ -1119,7 +1119,7 @@ mod tests {
                 .iter()
                 .filter(|item| {
                     matches!(&item.content, LiveContent::SessionUpdate(message)
-                        if message == crate::ui::model::ONBOARDING_PROMPT_REFUSED)
+                        if message == crate::ui::screen::ONBOARDING_PROMPT_REFUSED)
                 })
                 .count()
         };
@@ -1165,7 +1165,7 @@ mod tests {
         state.begin_provider_onboarding();
         assert_eq!(
             state.screen().prompt_block(),
-            Some(crate::ui::model::PromptBlock::NoProvider)
+            Some(crate::ui::screen::PromptBlock::NoProvider)
         );
 
         let models = std::collections::BTreeMap::from([(
@@ -1181,7 +1181,7 @@ mod tests {
 
         assert_eq!(
             state.screen().prompt_block(),
-            Some(crate::ui::model::PromptBlock::NoModel),
+            Some(crate::ui::screen::PromptBlock::NoModel),
             "a reload with nothing selected must not report the session ready"
         );
 
@@ -2026,7 +2026,7 @@ mod tests {
         assert!(
             !state
                 .screen()
-                .statusline_visible(crate::ui::model::StatusLine::Agent)
+                .statusline_visible(crate::ui::screen::StatusLine::Agent)
         );
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Enter)),
@@ -2035,7 +2035,7 @@ mod tests {
         assert!(
             !state
                 .screen()
-                .statusline_visible(crate::ui::model::StatusLine::Agent)
+                .statusline_visible(crate::ui::screen::StatusLine::Agent)
         );
         assert!(state.screen().input_chars().is_empty());
     }
@@ -2108,7 +2108,7 @@ mod tests {
         assert!(
             state
                 .screen()
-                .statusline_visible(crate::ui::model::StatusLine::Agent)
+                .statusline_visible(crate::ui::screen::StatusLine::Agent)
         );
     }
 

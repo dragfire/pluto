@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::ui::components::{RegionView, ViewContext};
-use crate::ui::model::{ApprovalAction, ApprovalState};
+use crate::ui::screen::{ApprovalAction, ApprovalState};
 use pluto_tui::render::{Attributes, Region, RenderLine, Span};
 use pluto_tui::text::{styled, truncate_plain, wrap_styled};
 

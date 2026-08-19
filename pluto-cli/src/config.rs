@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::ui::model::ActivityDetail;
+use crate::ui::screen::ActivityDetail;
 
 /// The smallest useful configuration: an agent, and deliberately no provider.
 ///

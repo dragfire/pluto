@@ -1,7 +1,7 @@
 //! Bounded replay of cemented transcript history.
 
 use crate::ui::components::transcript::{render_cemented_block, render_item};
-use crate::ui::model::{LiveContent, Screen};
+use crate::ui::screen::{LiveContent, Screen};
 use pluto_tui::frame::EmissionState;
 use pluto_tui::render::{Attributes, Span};
 use pluto_tui::theme::Theme;

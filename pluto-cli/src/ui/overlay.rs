@@ -1,4 +1,4 @@
-//! The small, statically-registered overlay host owned by [`Screen`](crate::ui::model::Screen).
+//! The small, statically-registered overlay host owned by [`Screen`](crate::ui::screen::Screen).
 //!
 //! An overlay owns its transient state and key behavior. The host only applies
 //! the lifecycle action, which keeps modal input ahead of approval, composer,

@@ -23,7 +23,7 @@ labeled explicitly as such — nothing here is aspirational unless marked.
 │  runtime/renderer.rs    — frame -> terminal bytes                     │
 │                                                                         │
 │  ui/ (state.rs, contract.rs, command/, components/, view/,            │
-│       frame.rs, model/, overlay.rs, toolview.rs, profile.rs)           │
+│       frame.rs, screen/, overlay.rs, toolview.rs, profile.rs)          │
 │       — reducer-based TUI: UiState::reduce(UiEvent) -> UiEffect.       │
 │         Screen is the centralized state; components/ holds the         │
 │         region views and behaviors; view/layout.rs composes them.      │

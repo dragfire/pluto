@@ -19,8 +19,8 @@
 //! router read it. A third modal class is a new [`Priority`] row, not two more
 //! branches that can drift apart.
 
-use crate::ui::model::ApprovalState;
 use crate::ui::overlay::OverlayState;
+use crate::ui::screen::ApprovalState;
 
 /// One modal, tagged by class.
 #[derive(Debug, Clone, PartialEq, Eq)]

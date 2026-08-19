@@ -15,8 +15,8 @@ use crate::ui::components::status::StatusView;
 use crate::ui::components::transcript::TranscriptView;
 use crate::ui::components::{RegionView, ViewContext, ViewEnv};
 use crate::ui::modal::Modal;
-use crate::ui::model::{LiveContent, Screen};
 use crate::ui::overlay::OverlayState;
+use crate::ui::screen::{LiveContent, Screen};
 use pluto_tui::theme::Theme;
 use pluto_tui::view::FrameBuilder;
 

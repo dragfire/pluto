@@ -10,8 +10,8 @@ use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::contract::{Reducer, UiEvent};
-use crate::ui::model::{ActivityDetail, Screen, UiLayout};
 use crate::ui::provider_setup::ProviderOption;
+use crate::ui::screen::{ActivityDetail, Screen, UiLayout};
 use crate::ui::state::UiState;
 use crate::ui::view;
 use pluto_tui::driver::FrameDriver;
@@ -1110,7 +1110,7 @@ mod tests {
     use super::{RenderCase, Workload, benchmark_registry, new_end_to_end};
     use crate::ui::contract::PlutoEvent;
     use crate::ui::frame::ScreenCompile;
-    use crate::ui::model::{CementedItem, LiveContent, Screen, UiLayout};
+    use crate::ui::screen::{CementedItem, LiveContent, Screen, UiLayout};
     use std::sync::Arc;
     use pluto_tui::driver::FrameDriver;
     use pluto_tui::frame::FrameCompiler;

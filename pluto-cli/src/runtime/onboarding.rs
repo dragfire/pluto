@@ -99,7 +99,7 @@ impl ProviderState {
 /// The notices live beside the state that decides to show them, and the
 /// refusal copy lives beside `PromptBlock`, which is what refuses. Neither
 /// module reaches into the other for words: `runtime/` used to import these
-/// from `ui::model`, which pointed the dependency at the layer that only
+/// from `ui::screen`, which pointed the dependency at the layer that only
 /// renders what it is handed.
 const ONBOARDING_WELCOME: &str =
     "No model provider yet — add one below, or press Esc and run /provider add later.";

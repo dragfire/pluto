@@ -6,7 +6,7 @@ use crate::ui::command::CommandRegistry;
 use crate::ui::command::dispatch::submit;
 use crate::ui::components::{Behavior, RegionView, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
-use crate::ui::model::{Screen, UiLayout};
+use crate::ui::screen::{Screen, UiLayout};
 use pluto_tui::render::{Region, Span};
 use pluto_tui::text::{styled, styled_bold, truncate_plain, wrap_text};
 use pluto_tui::theme::Theme;
@@ -190,7 +190,7 @@ mod tests {
         CommandPath, CommandRegistryBuilder, GroupDescriptor, GroupId, parse, test_registry,
     };
     use crate::ui::contract::{Key, Reducer, UiEffect, UiEvent};
-    use crate::ui::model::Screen;
+    use crate::ui::screen::Screen;
     use crate::ui::state::UiState;
     use crate::ui::view::layout_with_registry;
     use std::sync::Arc;

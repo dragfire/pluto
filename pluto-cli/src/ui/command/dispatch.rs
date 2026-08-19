@@ -10,7 +10,7 @@ use super::{
     YOLO_COMMAND,
 };
 use crate::ui::contract::UiEffect;
-use crate::ui::model::{ActivityDetail, Screen, UiLayout};
+use crate::ui::screen::{ActivityDetail, Screen, UiLayout};
 use pluto_engine::config::CompactionMode;
 
 /// Submit the composer contents, resolving an active palette selection before
@@ -341,8 +341,8 @@ mod tests {
         builtin_registry, test_registry,
     };
     use crate::ui::contract::UiEffect;
-    use crate::ui::model::{CementedItem, LiveContent, Screen};
     use crate::ui::provider_setup::ProviderOption;
+    use crate::ui::screen::{CementedItem, LiveContent, Screen};
     use pluto_tui::theme::ThemeCatalog;
 
     /// `/agent <name>` must behave exactly like `/model`: ask the engine, and
@@ -646,7 +646,7 @@ mod tests {
         assert!(screen.cemented.iter().any(|item| {
             matches!(
                 &item.content,
-                crate::ui::model::LiveContent::SessionUpdate(message)
+                crate::ui::screen::LiveContent::SessionUpdate(message)
                     if message == "Automatic approvals enabled"
             )
         }));
@@ -664,7 +664,7 @@ mod tests {
         assert!(screen.cemented.iter().any(|item| {
             matches!(
                 &item.content,
-                crate::ui::model::LiveContent::SessionUpdate(message)
+                crate::ui::screen::LiveContent::SessionUpdate(message)
                     if message == "Automatic approvals disabled"
             )
         }));

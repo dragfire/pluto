@@ -19,13 +19,13 @@ pub mod filter_list;
 pub mod frame;
 mod header_tips;
 pub mod modal;
-pub mod model;
 pub mod model_picker;
 pub mod overlay;
 pub mod permissions_picker;
 pub mod plan;
 pub mod profile;
 pub mod provider_setup;
+pub mod screen;
 pub mod session_picker;
 pub mod state;
 #[cfg(test)]
@@ -52,7 +52,7 @@ mod repaint_invariants {
     use proptest::prelude::*;
     use unicode_width::UnicodeWidthStr;
 
-    use crate::ui::model::{ActivityDetail, Screen, UiLayout};
+    use crate::ui::screen::{ActivityDetail, Screen, UiLayout};
     use crate::ui::test_utils::{Fixture, apply, norm, step_strategy};
     use crate::ui::view;
     use pluto_tui::driver::FrameDriver;
@@ -227,7 +227,7 @@ mod regression_seeds {
 
     use crate::ui::command::test_registry;
     use crate::ui::frame::ScreenCompile;
-    use crate::ui::model::Screen;
+    use crate::ui::screen::Screen;
     use crate::ui::test_utils::norm;
     use crate::ui::view;
     use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
@@ -278,7 +278,7 @@ mod regression_seeds {
 
             // Every selection, because the marker moves between rows of
             // different lengths and only the selected row carries it.
-            for _ in 0..crate::ui::model::ApprovalAction::COUNT {
+            for _ in 0..crate::ui::screen::ApprovalAction::COUNT {
                 for terminal_width in 20u16..=80 {
                     let content_width =
                         inline_content_width(terminal_width).expect("at least 20 wide");
@@ -307,7 +307,7 @@ mod regression_seeds {
     /// rows on offer, whatever that count becomes next.
     #[test]
     fn the_approval_hint_offers_a_digit_for_every_action_row() {
-        use crate::ui::model::ApprovalAction;
+        use crate::ui::screen::ApprovalAction;
 
         let mut screen = Screen::new();
         screen.on_event(AgentEvent::ApprovalRequested {
@@ -400,7 +400,7 @@ mod regression_seeds {
     #[test]
     fn a_cancelled_turn_renders_each_tool_call_once() {
         let mut screen = Screen::new();
-        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
         screen.input = "read both call sites".into();
         screen.submit_input();
         screen.on_event(AgentEvent::ToolStarted {
@@ -446,7 +446,7 @@ mod regression_seeds {
         let size = Size::new(100, 24);
         let compiler = FrameCompiler::new(Theme::dark());
         let mut screen = Screen::new();
-        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
 
         let long_command = r#"for url in \
   "https://raw.githubusercontent.com/anomalyco/opencode/main/packages/opencode/src/permission/index.ts" \
@@ -495,7 +495,7 @@ mod regression_seeds {
             "fixture must exercise a clipped approval frame: {:?}",
             previous.lines
         );
-        assert!(screen.select_approval(crate::ui::model::ApprovalAction::AllowSession.index()));
+        assert!(screen.select_approval(crate::ui::screen::ApprovalAction::AllowSession.index()));
         assert!(screen.confirm_approval().is_some());
         render_next(&mut screen, &compiler, &mut driver, &mut previous, size);
 
@@ -1381,7 +1381,7 @@ mod regression_seeds {
     #[test]
     fn compact_long_shell_command_stays_one_rail_row() {
         let mut screen = Screen::new();
-        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
         screen.on_reasoning_chunk("Committing the fix. ".into());
         let command = "cd /Users/devajitasem/dev/worktrees/pluto-feat-ux_tool_call_reasoning_activity && git commit -m \"fix(ui): render a uniformly consistent activity rail\" | grep result | head";
         screen.on_event(AgentEvent::ToolStarted {
@@ -1415,7 +1415,7 @@ mod regression_seeds {
     #[test]
     fn compact_failed_exploration_breaks_the_fold_run() {
         let mut screen = Screen::new();
-        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
         for (index, status) in [ToolStatus::Ok, ToolStatus::Err, ToolStatus::Ok]
             .into_iter()
             .enumerate()
@@ -1456,7 +1456,7 @@ mod regression_seeds {
     fn compact_rows_show_paths_relative_to_the_workspace() {
         let root = "/Users/dev/worktrees/pluto-feat-ux_tool_call_reasoning_activity";
         let mut screen = Screen::new();
-        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
         screen.set_workspace_root(root);
         for (id, name, path) in [
             ("list", "list_directory", root.to_string()),
@@ -1506,7 +1506,7 @@ mod regression_seeds {
     #[test]
     fn compact_promoted_calls_render_once_and_below_their_receipt() {
         let mut screen = Screen::new();
-        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
         screen.on_reasoning_chunk("Creating the file. ".into());
         for (id, name, args, output) in [
             (
@@ -1572,7 +1572,7 @@ mod regression_seeds {
     #[test]
     fn compact_notice_closes_a_turn_that_ran_tools_without_replying() {
         let mut screen = Screen::new();
-        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
         screen.on_reasoning_chunk("Running the typescript file. ".into());
         screen.on_event(AgentEvent::ToolStarted {
             id: "sh".into(),
@@ -1608,7 +1608,7 @@ mod regression_seeds {
     #[test]
     fn compact_mutation_breaks_exploration_without_coalescing_across_it() {
         let mut screen = Screen::new();
-        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
         let calls = [
             ("read-1", "read_file", r#"{"absolute_path":"src/one.rs"}"#),
             (
@@ -1684,7 +1684,7 @@ mod regression_seeds {
     #[test]
     fn a_batch_promotes_its_mutations_together_and_in_dispatch_order() {
         let mut screen = Screen::new();
-        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
         let edit_output = |path: &str| {
             serde_json::json!({
                 "operation": "edit",
@@ -1771,7 +1771,7 @@ mod regression_seeds {
     #[test]
     fn a_read_only_batch_does_not_close_its_segment() {
         let mut screen = Screen::new();
-        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
         for index in 0..3 {
             let id = format!("r-{index}");
             screen.on_event(AgentEvent::ToolStarted {
@@ -1800,7 +1800,7 @@ mod regression_seeds {
     #[test]
     fn a_failed_mutation_is_promoted_with_its_error() {
         let mut screen = Screen::new();
-        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
         screen.on_event(AgentEvent::ToolStarted {
             id: "e-1".into(),
             name: "edit_file".into(),
@@ -1834,7 +1834,7 @@ mod regression_seeds {
     #[test]
     fn compact_heading_does_not_churn_across_a_reasoning_burst() {
         let mut screen = Screen::new();
-        screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+        screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
         screen.on_reasoning_chunk("Inspecting the workspace. ".into());
         let first = compact_frame_lines(&screen, 120)
             .into_iter()

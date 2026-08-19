@@ -12,8 +12,8 @@ use pluto_engine::agent::AgentEvent;
 
 pub use pluto_tui::contract::{Key, Reducer};
 
-use crate::ui::model::UiLayout;
 use crate::ui::permissions_picker::GrantChoice;
+use crate::ui::screen::UiLayout;
 use crate::ui::session_picker::SessionChoice;
 
 /// The exact source slice of a finalized built-in plan response.

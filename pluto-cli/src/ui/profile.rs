@@ -10,7 +10,7 @@ use pluto_engine::agent::{AgentEvent, ApprovalCall};
 use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
-use crate::ui::model::{ApprovalAction, Screen};
+use crate::ui::screen::{ApprovalAction, Screen};
 use crate::ui::view;
 use pluto_tui::backend::{Backend, TerminalCommand};
 use pluto_tui::driver::{FrameDriver, live_count};
@@ -513,7 +513,7 @@ fn profile_compact_activity_workload_with_mode(
     let content_width =
         inline_content_width(size.width).context("compact activity profile width is too narrow")?;
     let mut screen = Screen::new();
-    screen.activity_detail = crate::ui::model::ActivityDetail::Compact;
+    screen.activity_detail = crate::ui::screen::ActivityDetail::Compact;
     screen.submit_input();
 
     let compiler = FrameCompiler::new(Theme::dark());

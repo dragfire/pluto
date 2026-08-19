@@ -21,8 +21,8 @@ use crate::ui::contract::{
     Key, PromptDispatch, Reducer, SessionLaunch, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
     PlutoEvent,
 };
-use crate::ui::model::{ActivityDetail, UiLayout};
 use crate::ui::provider_setup::ProviderOption;
+use crate::ui::screen::{ActivityDetail, UiLayout};
 use crate::ui::state::UiState;
 use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::RenderIntent;

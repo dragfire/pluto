@@ -1,6 +1,6 @@
 //! Transcript block and item rendering.
 
-use crate::ui::model::{
+use crate::ui::screen::{
     ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow, Rail,
     Screen, ToolGroupMember, UiLayout,
 };
@@ -1338,7 +1338,7 @@ fn render_activity_failure(
 #[cfg(test)]
 mod tests {
     use super::{group_headline_spans, pad, render_activity_receipt, render_item};
-    use crate::ui::model::{ActivityCall, ActivityState, LiveContent, ReasoningState, UiLayout};
+    use crate::ui::screen::{ActivityCall, ActivityState, LiveContent, ReasoningState, UiLayout};
     use crossterm::style::Color;
     use pluto_engine::agent::ToolStatus;
     use pluto_tui::geometry::str_width;

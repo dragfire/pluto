@@ -5,7 +5,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::ui::command::{ArgumentSchema, CommandRegistry, CompletionItem};
 use crate::ui::components::{Behavior, RegionView, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
-use crate::ui::model::Screen;
+use crate::ui::screen::Screen;
 use pluto_tui::render::{Attributes, Region, RenderLine};
 use pluto_tui::text::{split_at_width, styled, truncate_plain};
 use pluto_tui::theme::Theme;

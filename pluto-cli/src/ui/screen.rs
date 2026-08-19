@@ -1,3 +1,13 @@
+//! `Screen` — the centralized UI state the reducer owns, and its transitions.
+//!
+//! Named for the type rather than "model", which in this crate already means an
+//! LLM: `model_picker` chooses one, `Screen::model` holds the active id, and
+//! `MODEL_SELECT_COMMAND` selects it. A file called `model.rs` whose `self.model`
+//! referred to something else cost a beat on every read.
+//!
+//! Agent-event transitions live in [`agent`]; everything else — composer,
+//! palette, transcript, modals, session — is here.
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ui::command::{

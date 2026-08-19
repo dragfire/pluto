@@ -25,7 +25,7 @@
 //! policy without touching the compiler.
 
 use crate::ui::command::CommandRegistry;
-use crate::ui::model::Screen;
+use crate::ui::screen::Screen;
 use crate::ui::view;
 use pluto_tui::frame::FrameCompiler;
 use pluto_tui::geometry::{Size, inline_content_width};
@@ -77,7 +77,7 @@ mod tests {
     use super::ScreenCompile;
     use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
 
-    use crate::ui::model::{CementedItem, LiveContent, Screen};
+    use crate::ui::screen::{CementedItem, LiveContent, Screen};
     use pluto_tui::geometry::Size;
     use pluto_tui::render::Region;
     use pluto_tui::theme::Theme;

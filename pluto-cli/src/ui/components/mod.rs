@@ -28,7 +28,7 @@ pub mod status;
 pub mod transcript;
 
 use crate::ui::command::CommandRegistry;
-use crate::ui::model::Screen;
+use crate::ui::screen::Screen;
 pub use pluto_tui::view::Behavior;
 
 /// Everything a view needs to lay out its region: read-only `Screen` access

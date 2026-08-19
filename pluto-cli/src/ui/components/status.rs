@@ -2,7 +2,7 @@
 //! Stateless view; no behavior.
 
 use crate::ui::components::{RegionView, ViewContext};
-use crate::ui::model::StatusLine;
+use crate::ui::screen::StatusLine;
 use pluto_tui::render::{Region, Span};
 use pluto_tui::text::{styled, wrap_styled};
 
@@ -69,7 +69,7 @@ fn trim_leading_separator(span: &Span) -> Span {
 impl StatusLine {
     fn parts(
         self,
-        screen: &crate::ui::model::Screen,
+        screen: &crate::ui::screen::Screen,
         theme: &pluto_tui::theme::Theme,
     ) -> Vec<Span> {
         match self {

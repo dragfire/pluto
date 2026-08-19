@@ -4,7 +4,7 @@
 use proptest::prelude::*;
 use pluto_engine::agent::{AgentEvent, ToolStatus};
 
-use crate::ui::model::Screen;
+use crate::ui::screen::Screen;
 
 /// Whitespace + wide-char-copy normalization. Rows are space-padded and
 /// wrapping inserts whitespace; keep wide chars' content so duplicates are not

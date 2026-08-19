@@ -9,11 +9,11 @@ use super::{
 };
 use crate::ui::command::test_registry;
 use crate::ui::contract::Key;
-use crate::ui::model::{
+use crate::ui::provider_setup::ProviderOption;
+use crate::ui::screen::{
     ActivityDetail, CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLineConfig,
     ToolGroupMember, UiLayout,
 };
-use crate::ui::provider_setup::ProviderOption;
 use crossterm::style::Color;
 use unicode_width::UnicodeWidthStr;
 use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolStatus};
@@ -1398,7 +1398,7 @@ fn an_in_flight_tool_row_animates_its_marker() {
 /// body budget — the diff *is* the result — so it never collapses.
 #[test]
 fn file_mutations_render_as_a_colored_diff() {
-    use crate::ui::model::MAX_TOOL_BODY_LINES;
+    use crate::ui::screen::MAX_TOOL_BODY_LINES;
     use pluto_tui::render::Span;
 
     let hunk = |lines: usize| {
@@ -2222,7 +2222,7 @@ fn golden_session_picker() {
     insta::assert_snapshot!("session-picker-no-match", render(&filtered));
 }
 
-use crate::ui::model::ApprovalAction;
+use crate::ui::screen::ApprovalAction;
 
 fn approval_call(id: &str, command: &str, reason: ApprovalReason) -> ApprovalCall {
     ApprovalCall {
