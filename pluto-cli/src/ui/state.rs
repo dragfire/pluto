@@ -1753,10 +1753,13 @@ mod tests {
     fn model_picker_reflow_stays_inline_below_transcript_history() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().start_session("session-id", "stable tip");
-        state.screen_mut().push_cemented_for_test(CementedItem::new(
-            2,
-            LiveContent::Echo("history".to_string()),
-        ));
+        state
+            .screen_mut()
+            .transcript_mut()
+            .push_cemented_for_test(CementedItem::new(
+                2,
+                LiveContent::Echo("history".to_string()),
+            ));
         state.screen_mut().open_model_picker();
 
         let (frame, emission, formatted) = state.reflow_frame(&Theme::dark(), 79, 24, Some(10));
@@ -1957,10 +1960,13 @@ mod tests {
             .screen_mut()
             .set_model("opencode/deepseek-v4-flash-free".to_string());
         state.screen_mut().start_session("session-id", "stable tip");
-        state.screen_mut().push_cemented_for_test(CementedItem::new(
-            2,
-            LiveContent::Echo("old conversation".to_string()),
-        ));
+        state
+            .screen_mut()
+            .transcript_mut()
+            .push_cemented_for_test(CementedItem::new(
+                2,
+                LiveContent::Echo("old conversation".to_string()),
+            ));
         for c in "/clear".chars() {
             state.screen_mut().push_char(c);
         }

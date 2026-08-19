@@ -89,8 +89,12 @@ mod tests {
     /// A screen with two cemented items and some typed input.
     fn screen() -> Screen {
         let mut screen = Screen::new();
-        screen.push_cemented_for_test(CementedItem::new(1, LiveContent::Echo("hello".to_string())));
-        screen.push_cemented_for_test(CementedItem::new(2, LiveContent::Echo("world".to_string())));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(CementedItem::new(1, LiveContent::Echo("hello".to_string())));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(CementedItem::new(2, LiveContent::Echo("world".to_string())));
         screen.input = "hi".to_string();
         screen
     }
@@ -171,10 +175,12 @@ mod tests {
     fn planner_emits_separator_added_to_the_latest_cement_id_once() {
         let mut state = EmissionState::default();
         let mut screen = Screen::new();
-        screen.push_cemented_for_test(CementedItem::new(
-            1,
-            LiveContent::Markdown("answer".to_string()),
-        ));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(CementedItem::new(
+                1,
+                LiveContent::Markdown("answer".to_string()),
+            ));
 
         let first = compiler().compile(&screen, Size::new(80, 24));
         let plan1 = plan_scrollback(&first, &mut state);
@@ -187,10 +193,12 @@ mod tests {
             vec!["answer"]
         );
 
-        screen.push_cemented_for_test(CementedItem::new(
-            2,
-            LiveContent::Echo("next prompt".to_string()),
-        ));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(CementedItem::new(
+                2,
+                LiveContent::Echo("next prompt".to_string()),
+            ));
         let second = compiler().compile(&screen, Size::new(80, 24));
         let plan2 = plan_scrollback(&second, &mut state);
         assert_eq!(
@@ -215,10 +223,12 @@ mod tests {
         let mut prev_id = 0u64;
         for i in 0..3u64 {
             let mut screen = Screen::new();
-            screen.push_cemented_for_test(CementedItem::new(
-                i,
-                LiveContent::Echo(format!("echo{i}")),
-            ));
+            screen
+                .transcript_mut()
+                .push_cemented_for_test(CementedItem::new(
+                    i,
+                    LiveContent::Echo(format!("echo{i}")),
+                ));
             plan_scrollback(&compiler().compile(&screen, Size::new(80, 24)), &mut state);
             assert!(
                 state.emitted_cement >= prev_id,

@@ -1298,10 +1298,12 @@ mod tests {
         let size = Size::new(120, 40);
         let mut screen = Screen::new();
         for id in 1..=48 {
-            screen.push_cemented_for_test(CementedItem::new(
-                id,
-                LiveContent::Echo(format!("durable transcript {id:02}")),
-            ));
+            screen
+                .transcript_mut()
+                .push_cemented_for_test(CementedItem::new(
+                    id,
+                    LiveContent::Echo(format!("durable transcript {id:02}")),
+                ));
         }
         let compiler = FrameCompiler::new(Theme::dark());
         let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));

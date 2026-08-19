@@ -478,4 +478,33 @@ impl Transcript {
             .map(|call| (call.id.clone(), call.status.is_some()))
             .collect()
     }
+
+    /// Append a cemented item without going through a turn.
+    ///
+    /// Test-only: production cement has exactly one producer, `cement_live`,
+    /// which assigns the id and maintains `next_cement_id`. Tests that want a
+    /// transcript with history in it should not have to drive a whole turn to
+    /// get one.
+    #[cfg(test)]
+    pub(crate) fn push_cemented_for_test(&mut self, item: CementedItem) {
+        self.cemented.push(item);
+    }
+
+    /// Drop the newest cemented item. Test-only, and the counterpart of
+    /// `push_cemented_for_test`: goldens that vary one transcript row build the
+    /// canonical screen and swap its tail rather than reconstructing it.
+    #[cfg(test)]
+    pub(crate) fn pop_cemented_for_test(&mut self) -> Option<CementedItem> {
+        self.cemented.pop()
+    }
+
+    /// Put the live region into a given state directly.
+    ///
+    /// Test-only: production reaches every live state through a transition
+    /// (`on_text_chunk`, `settle_live`, a turn-ender), each of which also
+    /// maintains the batch and rail bookkeeping around it.
+    #[cfg(test)]
+    pub(crate) fn set_live_for_test(&mut self, live: LiveContent) {
+        self.live = live;
+    }
 }

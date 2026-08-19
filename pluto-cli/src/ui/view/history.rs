@@ -26,7 +26,7 @@ pub fn render_history_tail(
     // A live or held tool row needs the same separator as a rendered live
     // block, even when no tool remains in `running`.
     let live_visible = !screen.running().is_empty()
-        || screen.has_held_results()
+        || screen.transcript().has_held_results()
         || !render_item(screen.live(), width, screen.tick, theme, screen.layout).is_empty();
     let mut truncated_ordinal = truncated_total;
     let mut blocks = Vec::new();

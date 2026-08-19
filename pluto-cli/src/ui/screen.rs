@@ -1277,6 +1277,24 @@ impl Screen {
         self.transcript.activity_detail()
     }
 
+    /// The transcript, for readers that want the region itself rather than one
+    /// of the four accessors above.
+    ///
+    /// Read-only on purpose: every mutation of the transcript is a named
+    /// operation on `Screen`, because each one also has a turn-state or modal
+    /// consequence that `Screen` — not the transcript — is responsible for
+    /// sequencing.
+    pub(crate) fn transcript(&self) -> &Transcript {
+        &self.transcript
+    }
+
+    /// Test-only mutable access, for setup that would otherwise have to drive a
+    /// whole turn to reach the state under test.
+    #[cfg(test)]
+    pub(crate) fn transcript_mut(&mut self) -> &mut Transcript {
+        &mut self.transcript
+    }
+
     /// Settle the live region into cement. See `Transcript::cement_live`.
     pub fn cement_live(&mut self) {
         self.transcript.cement_live();
@@ -1308,50 +1326,9 @@ impl Screen {
         self.transcript.set_activity_detail(detail)
     }
 
-    /// Whether a batch is holding resolved calls that have not yet cemented.
-    pub(crate) fn has_held_results(&self) -> bool {
-        self.transcript.has_held_results()
-    }
-
-    /// Every rail row this screen holds, cemented and live, as
-    /// `(call id, resolved)`. Test-only; see `Transcript::rail_rows`.
-    #[cfg(test)]
-    pub(crate) fn rail_rows(&self) -> Vec<(String, bool)> {
-        self.transcript.rail_rows()
-    }
-
     /// Tool calls dispatched and not yet resolved, in dispatch order.
     pub(crate) fn running(&self) -> &[RunningTool] {
         self.transcript.running()
-    }
-
-    /// Append a cemented item without going through a turn.
-    ///
-    /// Test-only: production cement has exactly one producer, `cement_live`,
-    /// which assigns the id and maintains `next_cement_id`. Tests that want a
-    /// transcript with history in it should not have to drive a whole turn to
-    /// get one.
-    #[cfg(test)]
-    pub(crate) fn push_cemented_for_test(&mut self, item: CementedItem) {
-        self.transcript.cemented.push(item);
-    }
-
-    /// Drop the newest cemented item. Test-only, and the counterpart of
-    /// `push_cemented_for_test`: goldens that vary one transcript row build the
-    /// canonical screen and swap its tail rather than reconstructing it.
-    #[cfg(test)]
-    pub(crate) fn pop_cemented_for_test(&mut self) -> Option<CementedItem> {
-        self.transcript.cemented.pop()
-    }
-
-    /// Put the live region into a given state directly.
-    ///
-    /// Test-only: production reaches every live state through a transition
-    /// (`on_text_chunk`, `settle_live`, a turn-ender), each of which also
-    /// maintains the batch and rail bookkeeping around it.
-    #[cfg(test)]
-    pub(crate) fn set_live_for_test(&mut self, live: LiveContent) {
-        self.transcript.live = live;
     }
 
     /// Record the workspace every subsequent tool call resolves against.
@@ -2928,7 +2905,9 @@ mod tests {
         let mut screen = Screen::new();
         screen.set_model("provider/kept".to_string());
         screen.start_session("session-id", "stable tip");
-        screen.push_cemented_for_test(truncated_tool(2, &long_tool_output("first")));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_tool(2, &long_tool_output("first")));
         screen.transcript.cemented.push(CementedItem::new(
             3,
             LiveContent::Echo("a whole conversation".to_string()),
@@ -2990,7 +2969,9 @@ mod tests {
         let mut screen = Screen::new();
         screen.set_model("provider/kept".to_string());
         screen.start_session("session-id", "stable tip");
-        screen.push_cemented_for_test(CementedItem::new(2, LiveContent::Echo("old".to_string())));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(CementedItem::new(2, LiveContent::Echo("old".to_string())));
         screen.clear_transcript();
 
         // The surviving header keeps `cement_session_update` working, so the
@@ -3108,7 +3089,7 @@ mod tests {
     /// the assertions below count across both.
     #[cfg(test)]
     fn rail_rows(screen: &Screen) -> Vec<(String, bool)> {
-        screen.rail_rows()
+        screen.transcript().rail_rows()
     }
 
     #[cfg(test)]
@@ -3575,8 +3556,12 @@ mod tests {
     #[test]
     fn expand_latest_cements_the_most_recent_truncated_tool() {
         let mut screen = Screen::new();
-        screen.push_cemented_for_test(truncated_tool(1, &long_tool_output("first")));
-        screen.push_cemented_for_test(truncated_tool(2, &long_tool_output("second")));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_tool(1, &long_tool_output("first")));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_tool(2, &long_tool_output("second")));
         assert!(screen.expand_latest());
         assert_eq!(screen.transcript.cemented.len(), 3);
         match &screen.transcript.cemented[2].content {
@@ -3608,7 +3593,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let mut screen = Screen::new();
-        screen.push_cemented_for_test(CementedItem::new(1, LiveContent::Reasoning("brief".into())));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(CementedItem::new(1, LiveContent::Reasoning("brief".into())));
         screen.transcript.cemented.push(CementedItem::new(
             2,
             LiveContent::Reasoning(long.clone().into()),
@@ -3631,7 +3618,9 @@ mod tests {
     fn expand_latest_interleaves_tools_and_reasoning() {
         let long = "reasoning ".repeat(60);
         let mut screen = Screen::new();
-        screen.push_cemented_for_test(truncated_tool(1, &long_tool_output("older")));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_tool(1, &long_tool_output("older")));
         screen.transcript.cemented.push(CementedItem::new(
             2,
             LiveContent::Reasoning(long.clone().into()),
@@ -3655,9 +3644,13 @@ mod tests {
     #[test]
     fn expand_tool_picks_the_nth_truncated_tool() {
         let mut screen = Screen::new();
-        screen.push_cemented_for_test(truncated_tool(1, &long_tool_output("first")));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_tool(1, &long_tool_output("first")));
         screen.transcript.cemented.push(truncated_tool(2, "small"));
-        screen.push_cemented_for_test(truncated_tool(3, &long_tool_output("third")));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_tool(3, &long_tool_output("third")));
 
         // n is 1-based in chronological order: #2 skips the small tool.
         assert!(screen.expand_tool(2));
@@ -3678,7 +3671,9 @@ mod tests {
     #[test]
     fn expansion_uses_normal_cement_ids() {
         let mut screen = Screen::new();
-        screen.push_cemented_for_test(truncated_tool(1, &long_tool_output("tag")));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_tool(1, &long_tool_output("tag")));
         let base = screen.transcript.next_cement_id;
         assert!(screen.expand_latest());
         assert_eq!(screen.transcript.cemented.last().unwrap().id, base);
@@ -3688,9 +3683,15 @@ mod tests {
     #[test]
     fn expand_latest_cycles_to_older_tools_on_repeat() {
         let mut screen = Screen::new();
-        screen.push_cemented_for_test(truncated_tool(1, &long_tool_output("first")));
-        screen.push_cemented_for_test(truncated_tool(2, &long_tool_output("second")));
-        screen.push_cemented_for_test(truncated_tool(3, &long_tool_output("third")));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_tool(1, &long_tool_output("first")));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_tool(2, &long_tool_output("second")));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_tool(3, &long_tool_output("third")));
 
         // Repeated ctrl+o expands newest → older → oldest, never duplicating.
         assert!(screen.expand_latest());
@@ -3720,8 +3721,12 @@ mod tests {
     #[test]
     fn explicit_expand_is_unconditional_but_records_the_id() {
         let mut screen = Screen::new();
-        screen.push_cemented_for_test(truncated_tool(1, &long_tool_output("first")));
-        screen.push_cemented_for_test(truncated_tool(2, &long_tool_output("second")));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_tool(1, &long_tool_output("first")));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_tool(2, &long_tool_output("second")));
 
         // Explicit /expand 1 twice appends twice — explicit is explicit.
         assert!(screen.expand_tool(1));
@@ -3794,7 +3799,7 @@ mod tests {
         let ids = dispatch_batch(&mut screen, "read_file", 1);
 
         resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
-        assert!(!screen.has_held_results());
+        assert!(!screen.transcript().has_held_results());
         assert_eq!(screen.transcript.cemented.len(), 1);
         assert!(matches!(
             screen.transcript.cemented[0].content,
@@ -3815,14 +3820,14 @@ mod tests {
         let ids = dispatch_batch(&mut screen, "read_file", 2);
 
         resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
-        assert!(screen.has_held_results());
+        assert!(screen.transcript().has_held_results());
         assert!(
             screen.transcript.cemented.is_empty(),
             "the roster is still open"
         );
 
         resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
-        assert!(!screen.has_held_results());
+        assert!(!screen.transcript().has_held_results());
         let rails: Vec<Option<Rail>> = screen
             .transcript
             .cemented
@@ -3886,12 +3891,12 @@ mod tests {
         resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
         // Held, not cemented: a group cannot be assembled from rows already
         // written to scrollback.
-        assert!(screen.has_held_results());
+        assert!(screen.transcript().has_held_results());
         assert!(screen.transcript.cemented.is_empty());
 
         resolve(&mut screen, &ids[3], "read_file", ToolStatus::Ok);
         resolve(&mut screen, &ids[1], "read_file", ToolStatus::Ok);
-        assert!(!screen.has_held_results());
+        assert!(!screen.transcript().has_held_results());
         assert_eq!(screen.transcript.cemented.len(), 1);
         match &screen.transcript.cemented[0].content {
             LiveContent::ToolGroup { name, members } => {
@@ -4042,7 +4047,7 @@ mod tests {
             response: String::new(),
         });
 
-        assert!(!screen.has_held_results());
+        assert!(!screen.transcript().has_held_results());
         // The roster never closed, so the held results cement individually —
         // a partial batch cannot form a truthful group.
         assert_eq!(screen.transcript.cemented.len(), 2);
@@ -4063,7 +4068,7 @@ mod tests {
         resolve(&mut screen, &ids[0], "read_file", ToolStatus::Ok);
         screen.cancel();
 
-        assert!(!screen.has_held_results());
+        assert!(!screen.transcript().has_held_results());
         assert_eq!(screen.transcript.cemented.len(), 2);
         assert!(matches!(
             screen.transcript.cemented[0].content,

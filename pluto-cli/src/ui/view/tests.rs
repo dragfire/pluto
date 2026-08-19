@@ -75,7 +75,9 @@ fn tool_item(id: u64, status: ToolStatus) -> CementedItem {
 fn history_tail_keeps_exact_newest_rows_and_separator_ownership() {
     let mut screen = Screen::new();
     for (id, text) in [(1, "old"), (2, "middle"), (3, "new界")] {
-        screen.push_cemented_for_test(CementedItem::new(id, LiveContent::Echo(text.to_string())));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(CementedItem::new(id, LiveContent::Echo(text.to_string())));
     }
     let (lines, emission, formatted) = render_history_tail(&screen, 40, &Theme::dark(), Some(3));
     assert_eq!(
@@ -95,14 +97,18 @@ fn history_tail_keeps_exact_newest_rows_and_separator_ownership() {
 fn history_tail_keeps_the_initial_header_before_a_bounded_suffix() {
     let mut screen = Screen::new();
     screen.start_session("7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa", "stable tip");
-    screen.push_cemented_for_test(CementedItem::new(
-        2,
-        LiveContent::Echo("old transcript".to_string()),
-    ));
-    screen.push_cemented_for_test(CementedItem::new(
-        3,
-        LiveContent::Echo("new transcript".to_string()),
-    ));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(
+            2,
+            LiveContent::Echo("old transcript".to_string()),
+        ));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(
+            3,
+            LiveContent::Echo("new transcript".to_string()),
+        ));
     let (lines, _, _) = render_history_tail(&screen, 80, &Theme::dark(), Some(1));
     let text = lines
         .iter()
@@ -296,7 +302,9 @@ fn layout_live_height_counts_non_cement_lines() {
 #[test]
 fn cement_lines_are_tagged_with_ids() {
     let mut screen = Screen::new();
-    screen.push_cemented_for_test(CementedItem::new(7, LiveContent::Echo("hi".to_string())));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(7, LiveContent::Echo("hi".to_string())));
     let frame = layout(&screen, 40, 20, &Theme::dark());
     assert!(frame.lines.iter().any(|l| l.cement_id == Some(7)));
 }
@@ -317,7 +325,9 @@ fn cemented_blocks_have_one_owned_separator_between_them() {
         LiveContent::Error("failure".to_string()),
     ];
     for (index, content) in contents.into_iter().enumerate() {
-        screen.push_cemented_for_test(CementedItem::new(index as u64 + 1, content));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(CementedItem::new(index as u64 + 1, content));
     }
 
     let frame = layout(&screen, 80, 40, &Theme::dark());
@@ -339,11 +349,15 @@ fn cemented_blocks_have_one_owned_separator_between_them() {
 #[test]
 fn wrapped_and_multiline_blocks_have_no_internal_spacers() {
     let mut screen = Screen::new();
-    screen.push_cemented_for_test(CementedItem::new(
-        1,
-        LiveContent::Markdown("one two three four five six".to_string()),
-    ));
-    screen.push_cemented_for_test(CementedItem::new(2, tool_content(ToolStatus::Ok)));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(
+            1,
+            LiveContent::Markdown("one two three four five six".to_string()),
+        ));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(2, tool_content(ToolStatus::Ok)));
 
     let frame = layout(&screen, 10, 40, &Theme::dark());
     let cement: Vec<_> = frame
@@ -365,11 +379,15 @@ fn wrapped_and_multiline_blocks_have_no_internal_spacers() {
 #[test]
 fn live_content_has_one_cement_owned_boundary_without_input_duplicate() {
     let mut screen = Screen::new();
-    screen.push_cemented_for_test(CementedItem::new(
-        7,
-        LiveContent::Echo("question".to_string()),
-    ));
-    screen.set_live_for_test(LiveContent::Markdown("answer".to_string()));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(
+            7,
+            LiveContent::Echo("question".to_string()),
+        ));
+    screen
+        .transcript_mut()
+        .set_live_for_test(LiveContent::Markdown("answer".to_string()));
 
     let frame = layout(&screen, 80, 40, &Theme::dark());
     let boundary = frame
@@ -403,18 +421,24 @@ fn empty_transcript_preserves_input_spacer() {
 fn hidden_zen_reasoning_does_not_create_a_spacer() {
     let mut screen = Screen::new();
     screen.layout = UiLayout::Zen;
-    screen.push_cemented_for_test(CementedItem::new(
-        1,
-        LiveContent::Echo("question".to_string()),
-    ));
-    screen.push_cemented_for_test(CementedItem::new(
-        2,
-        LiveContent::Reasoning("hidden".into()),
-    ));
-    screen.push_cemented_for_test(CementedItem::new(
-        3,
-        LiveContent::Markdown("answer".to_string()),
-    ));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(
+            1,
+            LiveContent::Echo("question".to_string()),
+        ));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(
+            2,
+            LiveContent::Reasoning("hidden".into()),
+        ));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(
+            3,
+            LiveContent::Markdown("answer".to_string()),
+        ));
 
     let frame = layout(&screen, 80, 40, &Theme::dark());
     let blank_ids: Vec<_> = frame
@@ -1410,7 +1434,7 @@ fn file_mutations_render_as_a_colored_diff() {
     };
     let screen_with = |output: String| {
         let mut screen = Screen::new();
-        screen.push_cemented_for_test(CementedItem::new(
+        screen.transcript_mut().push_cemented_for_test(CementedItem::new(
             1,
             LiveContent::ToolComplete {
                 name: "edit_file".to_string(),
@@ -1482,19 +1506,27 @@ fn file_mutations_render_as_a_colored_diff() {
 /// input containing a wide character.
 fn canonical_screen() -> Screen {
     let mut screen = Screen::new();
-    screen.push_cemented_for_test(CementedItem::new(
-        1,
-        LiveContent::Echo("summarize".to_string()),
-    ));
-    screen.push_cemented_for_test(CementedItem::new(
-        2,
-        LiveContent::Markdown("**bold** and `code` table".to_string()),
-    ));
-    screen.push_cemented_for_test(CementedItem::new(
-        3,
-        LiveContent::Reasoning("reasoning text".into()),
-    ));
-    screen.push_cemented_for_test(CementedItem::new(4, tool_content(ToolStatus::Ok)));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(
+            1,
+            LiveContent::Echo("summarize".to_string()),
+        ));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(
+            2,
+            LiveContent::Markdown("**bold** and `code` table".to_string()),
+        ));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(
+            3,
+            LiveContent::Reasoning("reasoning text".into()),
+        ));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(4, tool_content(ToolStatus::Ok)));
     screen.input = "界cmd".to_string();
     screen
 }
@@ -1556,8 +1588,10 @@ fn region_rank(region: Region) -> u8 {
 fn golden_renders_ok_and_err_tools() {
     for status in [ToolStatus::Ok, ToolStatus::Err] {
         let mut screen = canonical_screen();
-        screen.pop_cemented_for_test();
-        screen.push_cemented_for_test(CementedItem::new(4, tool_content(status)));
+        screen.transcript_mut().pop_cemented_for_test();
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(CementedItem::new(4, tool_content(status)));
         let frame = layout(&screen, 40, 40, &Theme::dark());
         let text: Vec<String> = frame
             .lines
@@ -1609,7 +1643,9 @@ fn golden_truncated_and_expanded_tools() {
     // to one block (the expanded body would re-introduce the hidden lines).
     for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
         let mut truncated_screen = Screen::new();
-        truncated_screen.push_cemented_for_test(truncated_item.clone());
+        truncated_screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_item.clone());
         truncated_screen.layout = ui_layout;
         let frame = layout(&truncated_screen, 40, 40, &Theme::dark());
         let joined = frame
@@ -1655,7 +1691,9 @@ fn golden_truncated_and_expanded_tools() {
         }
 
         let mut expanded_screen = Screen::new();
-        expanded_screen.push_cemented_for_test(expanded_item.clone());
+        expanded_screen
+            .transcript_mut()
+            .push_cemented_for_test(expanded_item.clone());
         expanded_screen.layout = ui_layout;
         let frame = layout(&expanded_screen, 40, 40, &Theme::dark());
         let joined = frame
@@ -1680,8 +1718,12 @@ fn golden_truncated_and_expanded_tools() {
     for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
         for width in [20u16, 40u16, 80u16] {
             let mut screen = Screen::new();
-            screen.push_cemented_for_test(truncated_item.clone());
-            screen.push_cemented_for_test(expanded_item.clone());
+            screen
+                .transcript_mut()
+                .push_cemented_for_test(truncated_item.clone());
+            screen
+                .transcript_mut()
+                .push_cemented_for_test(expanded_item.clone());
             screen.layout = ui_layout;
             let frame = layout(&screen, width, 40, &Theme::dark());
             let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
@@ -1726,7 +1768,9 @@ fn golden_long_command_elides_to_a_two_row_headline() {
     );
 
     let mut screen = Screen::new();
-    screen.push_cemented_for_test(truncated_item.clone());
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(truncated_item.clone());
     let frame = layout(&screen, 120, 40, &Theme::dark());
     let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
     let joined = text.join("\n");
@@ -1752,7 +1796,9 @@ fn golden_long_command_elides_to_a_two_row_headline() {
     assert!(truncated_item.content.is_expandable_tool(), "{joined}");
 
     let mut expanded_screen = Screen::new();
-    expanded_screen.push_cemented_for_test(expanded_item);
+    expanded_screen
+        .transcript_mut()
+        .push_cemented_for_test(expanded_item);
     let frame = layout(&expanded_screen, 120, 40, &Theme::dark());
     let expanded: String = frame
         .lines
@@ -1766,7 +1812,9 @@ fn golden_long_command_elides_to_a_two_row_headline() {
 
     for width in [20u16, 40u16, 120u16] {
         let mut screen = Screen::new();
-        screen.push_cemented_for_test(truncated_item.clone());
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(truncated_item.clone());
         let frame = layout(&screen, width, 40, &Theme::dark());
         let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
         insta::assert_snapshot!(format!("long-command-{width}"), text.join("\n"));
@@ -2475,7 +2523,7 @@ fn mutation_screen() -> Screen {
         })
         .to_string()
     };
-    screen.push_cemented_for_test(CementedItem::new(
+    screen.transcript_mut().push_cemented_for_test(CementedItem::new(
         1,
         LiveContent::ToolComplete {
             name: "edit_file".to_string(),
@@ -2492,7 +2540,7 @@ fn mutation_screen() -> Screen {
             status: ToolStatus::Ok,
         },
     ));
-    screen.push_cemented_for_test(CementedItem::new(
+    screen.transcript_mut().push_cemented_for_test(CementedItem::new(
         2,
         LiveContent::ToolComplete {
             name: "write_file".to_string(),
@@ -2507,21 +2555,23 @@ fn mutation_screen() -> Screen {
             status: ToolStatus::Ok,
         },
     ));
-    screen.push_cemented_for_test(CementedItem::new(
-        3,
-        LiveContent::ToolComplete {
-            name: "list_directory".to_string(),
-            args: r#"{"absolute_path":"pluto-cli/src/ui"}"#.to_string(),
-            output: serde_json::json!({
-                "entries": ["toolview.rs\t9210", "view.rs\t41880"],
-                "directories": 0,
-                "files": 2,
-                "truncated": false,
-            })
-            .to_string(),
-            status: ToolStatus::Ok,
-        },
-    ));
+    screen
+        .transcript_mut()
+        .push_cemented_for_test(CementedItem::new(
+            3,
+            LiveContent::ToolComplete {
+                name: "list_directory".to_string(),
+                args: r#"{"absolute_path":"pluto-cli/src/ui"}"#.to_string(),
+                output: serde_json::json!({
+                    "entries": ["toolview.rs\t9210", "view.rs\t41880"],
+                    "directories": 0,
+                    "files": 2,
+                    "truncated": false,
+                })
+                .to_string(),
+                status: ToolStatus::Ok,
+            },
+        ));
     screen
 }
 
@@ -2740,13 +2790,15 @@ fn golden_batch_group() {
         for width in [20u16, 40u16, 80u16] {
             let mut collapsed = Screen::new();
             collapsed.layout = ui_layout;
-            collapsed.push_cemented_for_test(CementedItem::new(
-                1,
-                LiveContent::ToolGroup {
-                    name: "read_file".to_string(),
-                    members: members.clone(),
-                },
-            ));
+            collapsed
+                .transcript_mut()
+                .push_cemented_for_test(CementedItem::new(
+                    1,
+                    LiveContent::ToolGroup {
+                        name: "read_file".to_string(),
+                        members: members.clone(),
+                    },
+                ));
             let frame = layout(&collapsed, width, 40, &Theme::dark());
             let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
             let name = format!("batch-group-{ui_layout:?}-{width}");
@@ -2754,13 +2806,15 @@ fn golden_batch_group() {
 
             let mut expanded = Screen::new();
             expanded.layout = ui_layout;
-            expanded.push_cemented_for_test(CementedItem::new(
-                1,
-                LiveContent::ToolGroupExpanded {
-                    name: "read_file".to_string(),
-                    members: members.clone(),
-                },
-            ));
+            expanded
+                .transcript_mut()
+                .push_cemented_for_test(CementedItem::new(
+                    1,
+                    LiveContent::ToolGroupExpanded {
+                        name: "read_file".to_string(),
+                        members: members.clone(),
+                    },
+                ));
             let frame = layout(&expanded, width, 40, &Theme::dark());
             let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
             let name = format!("batch-expanded-{ui_layout:?}-{width}");

@@ -580,10 +580,12 @@ mod tests {
         let mut screen = Screen::new();
         screen.set_model("opencode/deepseek-v4-flash-free".to_string());
         screen.start_session("session-id", "stable tip");
-        screen.push_cemented_for_test(CementedItem::new(
-            2,
-            LiveContent::Echo("old conversation".to_string()),
-        ));
+        screen
+            .transcript_mut()
+            .push_cemented_for_test(CementedItem::new(
+                2,
+                LiveContent::Echo("old conversation".to_string()),
+            ));
         screen.input = "/clear".into();
 
         let effects = dispatch(

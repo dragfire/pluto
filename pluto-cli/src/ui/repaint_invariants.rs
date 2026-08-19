@@ -76,14 +76,14 @@ proptest! {
             // Three of these in one turn is what shipped.
             let mut rows_by_id: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::new();
-            for (id, _) in screen.rail_rows() {
+            for (id, _) in screen.transcript().rail_rows() {
                 *rows_by_id.entry(id).or_default() += 1;
             }
             if let Some((id, count)) = rows_by_id.iter().find(|&(_, count)| *count > 1) {
                 prop_assert!(
                     false,
                     "call {id:?} occupies {count} rail rows after {step:?}: {:?}",
-                    screen.rail_rows()
+                    screen.transcript().rail_rows()
                 );
             }
 
