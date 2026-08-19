@@ -1798,26 +1798,7 @@ impl Screen {
     }
 
     pub fn palette_up_with_registry(&mut self, registry: &CommandRegistry) {
-        if self.statusline_editor() {
-            self.palette_move(-1);
-            return;
-        }
-        if self.palette.is_none() {
-            return;
-        }
-        let count = self.palette_candidates_with_registry(registry).len();
-        if count == 0 {
-            return;
-        }
-        let selected = (self.palette.as_ref().expect("guarded above").selected + count - 1) % count;
-        let selected_key = self
-            .palette_candidates_with_registry(registry)
-            .get(selected)
-            .cloned();
-        let palette = self.palette.as_mut().expect("guarded above");
-        palette.index_hint = selected;
-        palette.selected = selected;
-        palette.selected_key = selected_key;
+        self.palette_step(registry, -1);
     }
 
     /// Move the palette selection down (wrap-around). No-op when closed.
@@ -1828,23 +1809,34 @@ impl Screen {
     }
 
     pub fn palette_down_with_registry(&mut self, registry: &CommandRegistry) {
+        self.palette_step(registry, 1);
+    }
+
+    /// Move the palette selection by `delta`, wrapping at both ends. No-op when
+    /// the palette is closed or nothing matches.
+    ///
+    /// The current index is read out before the mutable borrow is taken: the
+    /// candidate list is derived from `&self`, which is why this was previously
+    /// written as an `is_none` check followed by two `expect("guarded above")`
+    /// re-assertions of it. Binding the value instead of the palette lets the
+    /// borrows stay disjoint without either.
+    fn palette_step(&mut self, registry: &CommandRegistry, delta: isize) {
         if self.statusline_editor() {
-            self.palette_move(1);
+            self.palette_move(delta);
             return;
         }
-        if self.palette.is_none() {
+        let Some(current) = self.palette.as_ref().map(|palette| palette.selected) else {
+            return;
+        };
+        let candidates = self.palette_candidates_with_registry(registry);
+        if candidates.is_empty() {
             return;
         }
-        let count = self.palette_candidates_with_registry(registry).len();
-        if count == 0 {
+        let selected = (current as isize + delta).rem_euclid(candidates.len() as isize) as usize;
+        let selected_key = candidates.get(selected).cloned();
+        let Some(palette) = self.palette.as_mut() else {
             return;
-        }
-        let selected = (self.palette.as_ref().expect("guarded above").selected + 1) % count;
-        let selected_key = self
-            .palette_candidates_with_registry(registry)
-            .get(selected)
-            .cloned();
-        let palette = self.palette.as_mut().expect("guarded above");
+        };
         palette.index_hint = selected;
         palette.selected = selected;
         palette.selected_key = selected_key;
@@ -2077,7 +2069,9 @@ impl Screen {
             .and_then(|key| candidates.iter().position(|candidate| candidate == &key))
             .unwrap_or_else(|| old_hint.min(count.saturating_sub(1)));
         let selected_key = candidates.get(selected).cloned();
-        let palette = self.palette.as_mut().expect("palette opened above");
+        let Some(palette) = self.palette.as_mut() else {
+            return;
+        };
         palette.selected = selected;
         palette.index_hint = selected;
         palette.selected_key = selected_key;

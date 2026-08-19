@@ -2000,6 +2000,36 @@ mod tests {
         );
     }
 
+    /// Palette navigation wraps at both ends: Up from the first row selects the
+    /// last, Down from the last selects the first.
+    ///
+    /// Driven through the real key path rather than `Screen::palette_step`,
+    /// because the wrap is only observable as what the next Enter selects.
+    /// Untested until now — swapping the wrap for a clamp passed all 522 tests,
+    /// which is how it was found.
+    #[test]
+    fn palette_selection_wraps_at_both_ends() {
+        let selected = |state: &UiState| state.screen().palette().expect("palette open").selected;
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().set_input("/");
+        let last = state.screen().palette_candidates().len() - 1;
+        assert!(last > 0, "the wrap is only meaningful with several rows");
+
+        assert_eq!(selected(&state), 0);
+        state.reduce(UiEvent::Key(Key::Up));
+        assert_eq!(
+            selected(&state),
+            last,
+            "Up from the first row wraps to the last"
+        );
+        state.reduce(UiEvent::Key(Key::Down));
+        assert_eq!(
+            selected(&state),
+            0,
+            "Down from the last row wraps to the first"
+        );
+    }
+
     #[test]
     fn palette_enter_executes_leaf_but_group_enter_only_drills_down() {
         let mut state = UiState::new(test_registry());
