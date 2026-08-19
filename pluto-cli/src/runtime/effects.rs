@@ -176,125 +176,18 @@ impl EffectDeps {
                 ExecutionOutcome::Continue
             }
             UiEffect::OpenResumePicker => {
-                // The session listing is an async store read the reducer cannot
-                // perform, so it is spawned and the rows are returned as a
-                // `UiCommand::ResumePicker` — the same handoff the provider
-                // flow uses, so effects keep taking `&Screen` while the model
-                // gains the list on the bridge's turn. Listing goes through the
-                // runner, not a store, so the executor's "talk to the engine
-                // only via the AgentRunner" rule holds.
-                let runner = Arc::clone(&self.runner);
-                let control = self.control.clone();
-                // The store is global to the machine, so the picker can list
-                // sessions from other checkouts. They stay listed — resuming
-                // across workspaces is allowed and reported, not blocked — but
-                // the comparison happens here, where the process workspace and
-                // the engine's `WorkspaceKey` are both in scope.
-                let here = WorkspaceKey::new(&self.workspace);
-                let task = tokio::spawn(async move {
-                    let sessions = match runner.list_sessions().await {
-                        // Most recent first (the engine already orders the
-                        // store), flattened to UI-facing rows at this boundary.
-                        Ok(sessions) => sessions
-                            .iter()
-                            .map(|summary| {
-                                let choice = SessionChoice::new(
-                                    summary.id.clone(),
-                                    summary.opening_prompt.clone(),
-                                    summary.messages,
-                                );
-                                match &summary.workspace {
-                                    Some(origin) if *origin != here => {
-                                        choice.from_elsewhere(home_relative(origin.as_path()))
-                                    }
-                                    // Recorded here, or recorded before sessions
-                                    // carried a workspace at all.
-                                    Some(_) | None => choice,
-                                }
-                            })
-                            .collect(),
-                        Err(error) => {
-                            // A failed listing is not fatal: the picker opens
-                            // empty, and the user can still Esc out. But it must
-                            // be a spoken warning, not a silent empty list.
-                            tracing::warn!(%error, "could not list sessions for /resume");
-                            Vec::new()
-                        }
-                    };
-                    if control
-                        .send(crate::control::UiCommand::ResumePicker(sessions))
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!("session listing finished after the UI closed");
-                    }
-                });
-                // Registered so a quit during the listing is joined or aborted,
-                // never detached.
-                self.tasks.register("resume_picker", task);
+                self.spawn_session_listing();
                 ExecutionOutcome::Continue
             }
             UiEffect::ResumeSession { id } => {
                 ExecutionOutcome::LaunchSession(SessionLaunch::Resume { session_id: id })
             }
             UiEffect::OpenPermissionsPicker => {
-                // Same split as `OpenResumePicker`: an async store read the
-                // reducer cannot perform, spawned here and returned as a
-                // command, so effects keep taking `&Screen`.
-                let runner = Arc::clone(&self.runner);
-                let control = self.control.clone();
-                let task = tokio::spawn(async move {
-                    let grants = match runner.list_grants().await {
-                        Ok(grants) => grants.iter().map(grant_choice).collect(),
-                        Err(error) => {
-                            // Not fatal — the picker opens with an empty list
-                            // and Esc still works — but spoken, so an empty
-                            // list is never silently mistaken for "no grants".
-                            tracing::warn!(%error, "could not list grants for /permissions");
-                            Vec::new()
-                        }
-                    };
-                    if control
-                        .send(crate::control::UiCommand::PermissionsPicker(grants))
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!("grant listing finished after the UI closed");
-                    }
-                });
-                self.tasks.register("permissions_picker", task);
+                self.spawn_grant_listing();
                 ExecutionOutcome::Continue
             }
             UiEffect::RevokeGrant { id } => {
-                let runner = Arc::clone(&self.runner);
-                let control = self.control.clone();
-                let task = tokio::spawn(async move {
-                    let parsed = match id.parse::<pluto_engine::history::GrantId>() {
-                        Ok(parsed) => parsed,
-                        Err(error) => {
-                            tracing::warn!(%error, grant = %id, "not a revocable grant id");
-                            return;
-                        }
-                    };
-                    match runner.revoke_grant(parsed).await {
-                        // The row is dropped only here, so a refused delete
-                        // leaves the grant visible rather than looking gone
-                        // while the next session still honors it.
-                        Ok(()) => {
-                            if control
-                                .send(crate::control::UiCommand::GrantRevoked(id))
-                                .await
-                                .is_err()
-                            {
-                                tracing::warn!("grant revocation finished after the UI closed");
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, grant = %id, "could not revoke the grant")
-                        }
-                    }
-                });
-                self.tasks.register("revoke_grant", task);
+                self.spawn_grant_revocation(id);
                 ExecutionOutcome::Continue
             }
             UiEffect::PlanHandoff { .. } => {
@@ -307,42 +200,178 @@ impl EffectDeps {
                 ExecutionOutcome::Continue
             }
             UiEffect::AddProvider { name, api_key } => {
-                // Spawned, and the result returns as a `UiCommand` the reducer
-                // handles. Effects take `&Screen` and may not write to the
-                // model — the engine's model-switch acknowledgement takes the
-                // same route for the same reason. Awaiting here would also
-                // block the whole event loop for the length of two network
-                // round trips, freezing input and rendering with it.
-                let control = self.control.clone();
-                let task = tokio::spawn(async move {
-                    let outcome = crate::runtime::providers::add(
-                        crate::runtime::providers::ProviderSetup::for_name(&name, api_key),
-                    )
-                    .await
-                    .map(|outcome| describe_setup(&outcome))
-                    // `{error:#}` walks the chain: the useful sentence is
-                    // usually the innermost context, not the outermost.
-                    .map_err(|error| format!("{error:#}"));
-                    if control
-                        .send(crate::control::UiCommand::ProviderSetupFinished(outcome))
-                        .await
-                        .is_err()
-                    {
-                        // The UI is gone, so there is nowhere to report to —
-                        // but the provider may well have been written, and a
-                        // silent drop would leave no record of that at all.
-                        tracing::warn!("provider setup finished after the UI closed");
-                    }
-                });
-                // Handed to the session rather than detached: this writes
-                // `~/.pluto/config.toml`, and a quit during it used to be
-                // reported as a clean shutdown with the write still in flight.
-                self.tasks.register("provider_setup", task);
+                self.spawn_provider_setup(name, api_key);
                 ExecutionOutcome::Continue
             }
             UiEffect::Quit => ExecutionOutcome::Quit,
         };
         Ok(outcome)
+    }
+
+    /// Spawn the `/resume` listing.
+    ///
+    /// The session list is an async store read the reducer cannot perform, so
+    /// the rows come back as a `UiCommand` and reach the model on the bridge's
+    /// turn. That is what lets every effect take `&Screen` rather than `&mut`.
+    /// Listing goes through the runner, not a store, so the executor's "talk to
+    /// the engine only via the AgentRunner" rule holds.
+    fn spawn_session_listing(&self) {
+        let runner = Arc::clone(&self.runner);
+        let control = self.control.clone();
+        // The store is global to the machine, so the picker can list sessions
+        // from other checkouts. They stay listed — resuming across workspaces is
+        // allowed and reported, not blocked — but the comparison happens here,
+        // where the process workspace and the engine's `WorkspaceKey` are both
+        // in scope.
+        let here = WorkspaceKey::new(&self.workspace);
+        self.spawn("resume_picker", async move {
+            let sessions = match runner.list_sessions().await {
+                // Most recent first (the engine already orders the store),
+                // flattened to UI-facing rows at this boundary.
+                Ok(sessions) => sessions
+                    .iter()
+                    .map(|summary| {
+                        let choice = SessionChoice::new(
+                            summary.id.clone(),
+                            summary.opening_prompt.clone(),
+                            summary.messages,
+                        );
+                        match &summary.workspace {
+                            Some(origin) if *origin != here => {
+                                choice.from_elsewhere(home_relative(origin.as_path()))
+                            }
+                            // Recorded here, or recorded before sessions carried
+                            // a workspace at all.
+                            Some(_) | None => choice,
+                        }
+                    })
+                    .collect(),
+                Err(error) => {
+                    // A failed listing is not fatal: the picker opens empty, and
+                    // the user can still Esc out. But it must be a spoken
+                    // warning, not a silent empty list.
+                    tracing::warn!(%error, "could not list sessions for /resume");
+                    Vec::new()
+                }
+            };
+            deliver(
+                &control,
+                crate::control::UiCommand::ResumePicker(sessions),
+                "session listing",
+            )
+            .await;
+        });
+    }
+
+    /// Spawn the `/permissions` listing. Same split as [`Self::spawn_session_listing`].
+    fn spawn_grant_listing(&self) {
+        let runner = Arc::clone(&self.runner);
+        let control = self.control.clone();
+        self.spawn("permissions_picker", async move {
+            let grants = match runner.list_grants().await {
+                Ok(grants) => grants.iter().map(grant_choice).collect(),
+                Err(error) => {
+                    // Not fatal — the picker opens with an empty list and Esc
+                    // still works — but spoken, so an empty list is never
+                    // silently mistaken for "no grants".
+                    tracing::warn!(%error, "could not list grants for /permissions");
+                    Vec::new()
+                }
+            };
+            deliver(
+                &control,
+                crate::control::UiCommand::PermissionsPicker(grants),
+                "grant listing",
+            )
+            .await;
+        });
+    }
+
+    fn spawn_grant_revocation(&self, id: String) {
+        let runner = Arc::clone(&self.runner);
+        let control = self.control.clone();
+        self.spawn("revoke_grant", async move {
+            let parsed = match id.parse::<pluto_engine::history::GrantId>() {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    tracing::warn!(%error, grant = %id, "not a revocable grant id");
+                    return;
+                }
+            };
+            match runner.revoke_grant(parsed).await {
+                // The row is dropped only here, so a refused delete leaves the
+                // grant visible rather than looking gone while the next session
+                // still honors it.
+                Ok(()) => {
+                    deliver(
+                        &control,
+                        crate::control::UiCommand::GrantRevoked(id),
+                        "grant revocation",
+                    )
+                    .await;
+                }
+                Err(error) => tracing::warn!(%error, grant = %id, "could not revoke the grant"),
+            }
+        });
+    }
+
+    /// Spawn `/provider add`.
+    ///
+    /// Spawned rather than awaited for two reasons: effects take `&Screen` and
+    /// may not write to the model, so the result must return as a `UiCommand`;
+    /// and awaiting here would block the event loop for two network round
+    /// trips, freezing input and rendering with it.
+    fn spawn_provider_setup(
+        &self,
+        name: String,
+        api_key: Option<pluto_engine::credentials::SecretString>,
+    ) {
+        let control = self.control.clone();
+        self.spawn("provider_setup", async move {
+            let outcome = crate::runtime::providers::add(
+                crate::runtime::providers::ProviderSetup::for_name(&name, api_key),
+            )
+            .await
+            .map(|outcome| describe_setup(&outcome))
+            // `{error:#}` walks the chain: the useful sentence is usually the
+            // innermost context, not the outermost.
+            .map_err(|error| format!("{error:#}"));
+            deliver(
+                &control,
+                crate::control::UiCommand::ProviderSetupFinished(outcome),
+                "provider setup",
+            )
+            .await;
+        });
+    }
+
+    /// Spawn background work and hand the task to the session.
+    ///
+    /// Registered rather than detached: `/provider add` writes
+    /// `~/.pluto/config.toml`, and a quit during it was once reported as a clean
+    /// shutdown with the write still in flight. Everything spawned here is
+    /// joined or aborted at shutdown.
+    fn spawn(
+        &self,
+        name: &'static str,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        self.tasks.register(name, tokio::spawn(work));
+    }
+}
+
+/// Hand a result back to the reducer, or say so when the UI is already gone.
+///
+/// A dropped send is not an error — the user quit — but it is never silent:
+/// the work may well have completed, and `/provider add` in particular may have
+/// written a credential that nothing else would record.
+async fn deliver(
+    control: &tokio::sync::mpsc::Sender<crate::control::UiCommand>,
+    command: crate::control::UiCommand,
+    what: &str,
+) {
+    if control.send(command).await.is_err() {
+        tracing::warn!(work = what, "background work finished after the UI closed");
     }
 }
 
