@@ -85,7 +85,7 @@ fn layout_impl(
         None => PaletteView.render(&mut ctx),
     }
     let compact_session_update = matches!(
-        screen.cemented.last().map(|item| &item.content),
+        screen.cemented().last().map(|item| &item.content),
         Some(LiveContent::SessionUpdate(_))
     );
     let palette_visible = screen.palette().is_some_and(|palette| !palette.dismissed);

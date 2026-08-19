@@ -1298,7 +1298,7 @@ mod tests {
         let size = Size::new(120, 40);
         let mut screen = Screen::new();
         for id in 1..=48 {
-            screen.cemented.push(CementedItem::new(
+            screen.push_cemented_for_test(CementedItem::new(
                 id,
                 LiveContent::Echo(format!("durable transcript {id:02}")),
             ));

@@ -580,7 +580,7 @@ mod tests {
         let mut screen = Screen::new();
         screen.set_model("opencode/deepseek-v4-flash-free".to_string());
         screen.start_session("session-id", "stable tip");
-        screen.cemented.push(CementedItem::new(
+        screen.push_cemented_for_test(CementedItem::new(
             2,
             LiveContent::Echo("old conversation".to_string()),
         ));
@@ -594,9 +594,13 @@ mod tests {
         .unwrap();
 
         assert_eq!(effects, vec![UiEffect::ClearTranscript]);
-        assert_eq!(screen.cemented.len(), 1, "only the session header survives");
+        assert_eq!(
+            screen.cemented().len(),
+            1,
+            "only the session header survives"
+        );
         assert!(matches!(
-            screen.cemented[0].content,
+            screen.cemented()[0].content,
             LiveContent::SessionHeader { .. }
         ));
         assert_eq!(
@@ -623,7 +627,7 @@ mod tests {
             Err(DispatchError::InvalidInvocation(_))
         ));
         assert_eq!(screen.input_chars(), "/clear extra");
-        assert!(screen.cemented.is_empty());
+        assert!(screen.cemented().is_empty());
     }
 
     #[test]
@@ -643,7 +647,7 @@ mod tests {
         assert_eq!(effects, vec![UiEffect::SetAutoApprove(true)]);
         assert!(screen.auto_approve);
         assert!(screen.input_chars().is_empty());
-        assert!(screen.cemented.iter().any(|item| {
+        assert!(screen.cemented().iter().any(|item| {
             matches!(
                 &item.content,
                 crate::ui::screen::LiveContent::SessionUpdate(message)
@@ -661,7 +665,7 @@ mod tests {
 
         assert_eq!(effects, vec![UiEffect::SetAutoApprove(false)]);
         assert!(!screen.auto_approve);
-        assert!(screen.cemented.iter().any(|item| {
+        assert!(screen.cemented().iter().any(|item| {
             matches!(
                 &item.content,
                 crate::ui::screen::LiveContent::SessionUpdate(message)

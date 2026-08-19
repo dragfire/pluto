@@ -1370,7 +1370,7 @@ fn compact_notice_closes_a_turn_that_ran_tools_without_replying() {
     // The turn is over: nothing renders as still running, and the composer
     // is available for the next prompt.
     assert!(!screen.is_busy());
-    assert!(screen.running.is_empty());
+    assert!(screen.running().is_empty());
     assert!(lines.iter().any(|line| line.contains("❯")));
 }
 

@@ -118,7 +118,7 @@ impl Fixture {
 
     fn is_in_flight(&self, screen: &Screen, id: u8) -> bool {
         let id = self.call_id(id);
-        screen.running.iter().any(|tool| tool.id == id)
+        screen.running().iter().any(|tool| tool.id == id)
     }
 
     fn end_turn(&mut self) {

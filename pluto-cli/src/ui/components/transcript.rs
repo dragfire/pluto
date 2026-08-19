@@ -28,7 +28,7 @@ impl RegionView<TranscriptHints> for TranscriptView {
         // also the numbering `/expand <n>` uses — see render_tool).
         let mut truncated_seen = 0usize;
         let mut preceding_block_id = None;
-        for item in &ctx.env.screen.cemented {
+        for item in ctx.env.screen.cemented() {
             let truncated_ordinal = item.content.is_expandable_tool().then(|| {
                 truncated_seen += 1;
                 truncated_seen
@@ -63,7 +63,7 @@ impl TranscriptView {
     /// Render only volatile transcript content. Resize previews use this path
     /// so their cost and model access are independent of transcript length.
     pub(crate) fn render_live_only(ctx: &mut ViewContext) -> TranscriptHints {
-        let preceding = ctx.env.screen.cemented.last().map(|item| item.id);
+        let preceding = ctx.env.screen.cemented().last().map(|item| item.id);
         Self::render_live(ctx, preceding, false)
     }
 
@@ -76,7 +76,7 @@ impl TranscriptView {
         let mut live_spans =
             render_running(ctx.env.screen, ctx.width, ctx.env.screen.tick, ctx.theme);
         live_spans.extend(render_item(
-            &ctx.env.screen.live,
+            ctx.env.screen.live(),
             ctx.width,
             ctx.env.screen.tick,
             ctx.theme,

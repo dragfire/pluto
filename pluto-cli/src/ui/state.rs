@@ -569,7 +569,7 @@ mod tests {
         )));
 
         assert!(state.screen().approval().is_some());
-        assert_eq!(state.screen().live, LiveContent::Empty);
+        assert_eq!(state.screen().live(), &LiveContent::Empty);
         assert!(state.reduce(UiEvent::Key(Key::Char('x'))).is_empty());
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Char('y'))),
@@ -659,7 +659,7 @@ mod tests {
 
         assert!(state.screen().plan_handoff().is_none());
         assert_eq!(state.screen().input_chars(), "");
-        assert!(state.screen().cemented.iter().any(|item| matches!(
+        assert!(state.screen().cemented().iter().any(|item| matches!(
             &item.content,
             LiveContent::Notice(message) if message == "What would you like to change in the plan?"
         )));
@@ -705,12 +705,12 @@ mod tests {
         )));
 
         assert!(state.screen().plan_handoff().is_none());
-        assert!(state.screen().cemented.iter().any(|item| matches!(
+        assert!(state.screen().cemented().iter().any(|item| matches!(
             &item.content,
             LiveContent::Markdown(message)
                 if message == "## Summary\n\nThe plan is still being considered."
         )));
-        assert!(!state.screen().cemented.iter().any(|item| matches!(
+        assert!(!state.screen().cemented().iter().any(|item| matches!(
             &item.content,
             LiveContent::Notice(message) if message.contains("not finalized")
         )));
@@ -1080,7 +1080,7 @@ mod tests {
         );
         assert_eq!(state.screen().pending_approval(), None);
         assert!(matches!(
-            state.screen().live,
+            state.screen().live(),
             LiveContent::ApprovalRejected { .. }
         ));
     }
@@ -1115,7 +1115,7 @@ mod tests {
         let refusals = |state: &UiState| {
             state
                 .screen()
-                .cemented
+                .cemented()
                 .iter()
                 .filter(|item| {
                     matches!(&item.content, LiveContent::SessionUpdate(message)
@@ -1142,7 +1142,7 @@ mod tests {
         state.begin_provider_onboarding();
 
         assert!(state.screen().provider_setup().is_some());
-        assert!(state.screen().cemented.iter().any(|item| {
+        assert!(state.screen().cemented().iter().any(|item| {
             matches!(&item.content, LiveContent::SessionUpdate(message)
                 if message == "No model provider yet")
         }));
@@ -1245,7 +1245,7 @@ mod tests {
         };
         let id = request.id.clone();
 
-        assert!(!state.screen().cemented.iter().any(
+        assert!(!state.screen().cemented().iter().any(
             |item| matches!(&item.content, LiveContent::Echo(text) if text == "focus the parser")
         ));
         let pending =
@@ -1265,18 +1265,18 @@ mod tests {
             id,
         })));
         assert_eq!(state.screen().pending_steers().count(), 0);
-        assert!(state.screen().cemented.iter().any(
+        assert!(state.screen().cemented().iter().any(
             |item| matches!(&item.content, LiveContent::Echo(text) if text == "focus the parser")
         ));
         let answer = state
             .screen()
-            .cemented
+            .cemented()
             .iter()
             .position(|item| matches!(&item.content, LiveContent::Markdown(text) if text == "current answer"))
             .unwrap();
         let steer = state
             .screen()
-            .cemented
+            .cemented()
             .iter()
             .position(|item| matches!(&item.content, LiveContent::Echo(text) if text == "focus the parser"))
             .unwrap();
@@ -1392,7 +1392,7 @@ mod tests {
             status: ToolStatus::Cancelled,
         })));
         assert!(matches!(
-            &state.screen().live,
+            &state.screen().live(),
             LiveContent::Spinner { label } if label == "Cancelling"
         ));
 
@@ -1753,7 +1753,7 @@ mod tests {
     fn model_picker_reflow_stays_inline_below_transcript_history() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().start_session("session-id", "stable tip");
-        state.screen_mut().cemented.push(CementedItem::new(
+        state.screen_mut().push_cemented_for_test(CementedItem::new(
             2,
             LiveContent::Echo("history".to_string()),
         ));
@@ -1840,7 +1840,7 @@ mod tests {
                 .map(|intent| intent.id.as_str()),
             Some("provider/requested")
         );
-        assert!(state.screen().cemented.is_empty());
+        assert!(state.screen().cemented().is_empty());
     }
 
     #[test]
@@ -1862,7 +1862,7 @@ mod tests {
 
         assert_eq!(effects, vec![UiEffect::PersistPreferences]);
         assert_eq!(state.screen().model, "provider/accepted");
-        assert!(state.screen().cemented.iter().any(|item| {
+        assert!(state.screen().cemented().iter().any(|item| {
             matches!(
                 &item.content,
                 LiveContent::SessionUpdate(message)
@@ -1893,7 +1893,7 @@ mod tests {
 
         assert!(effects.is_empty(), "{effects:?}");
         assert_eq!(state.screen().model, "provider/accepted");
-        assert!(state.screen().cemented.iter().any(|item| {
+        assert!(state.screen().cemented().iter().any(|item| {
             matches!(
                 &item.content,
                 LiveContent::SessionUpdate(message)
@@ -1919,7 +1919,7 @@ mod tests {
 
         assert!(effects.is_empty());
         assert_eq!(state.screen().model, "provider/initial");
-        assert!(state.screen().cemented.iter().any(|item| {
+        assert!(state.screen().cemented().iter().any(|item| {
             matches!(
                 &item.content,
                 LiveContent::Notice(message)
@@ -1945,7 +1945,7 @@ mod tests {
         )));
 
         assert!(state.screen().is_busy());
-        assert!(state.screen().cemented.iter().any(|item| {
+        assert!(state.screen().cemented().iter().any(|item| {
             matches!(&item.content, LiveContent::Notice(message) if message.contains("rejected"))
         }));
     }
@@ -1957,7 +1957,7 @@ mod tests {
             .screen_mut()
             .set_model("opencode/deepseek-v4-flash-free".to_string());
         state.screen_mut().start_session("session-id", "stable tip");
-        state.screen_mut().cemented.push(CementedItem::new(
+        state.screen_mut().push_cemented_for_test(CementedItem::new(
             2,
             LiveContent::Echo("old conversation".to_string()),
         ));
@@ -1968,9 +1968,9 @@ mod tests {
         let effects = state.reduce(UiEvent::Key(Key::Enter));
 
         assert_eq!(effects, vec![UiEffect::ClearTranscript]);
-        assert_eq!(state.screen().cemented.len(), 1);
+        assert_eq!(state.screen().cemented().len(), 1);
         assert!(matches!(
-            state.screen().cemented[0].content,
+            state.screen().cemented()[0].content,
             LiveContent::SessionHeader { .. }
         ));
         assert_eq!(
@@ -2175,10 +2175,10 @@ mod tests {
         state
             .screen_mut()
             .on_text_chunk("preview remains live".repeat(20));
-        let before = state.screen().cemented.len();
+        let before = state.screen().cemented().len();
         let _ = state.preview_frame(&Theme::dark(), 12, 2);
-        assert_eq!(state.screen().cemented.len(), before);
-        assert!(matches!(state.screen().live, LiveContent::Markdown(_)));
+        assert_eq!(state.screen().cemented().len(), before);
+        assert!(matches!(state.screen().live(), LiveContent::Markdown(_)));
     }
 
     #[test]

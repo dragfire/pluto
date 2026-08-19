@@ -949,7 +949,7 @@ pub(crate) struct PendingSteer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Screen {
-    pub live: LiveContent,
+    live: LiveContent,
     /// Prompt tokens of the most recent call — how full the model's context
     /// window currently is. Distinct from `input_tokens`, which totals the
     /// session's spend.
@@ -957,7 +957,7 @@ pub struct Screen {
     /// Tool calls dispatched and not yet resolved, in dispatch order. Part of
     /// the live region — a running tool cannot be cemented, since cement is
     /// written to terminal scrollback once and never revised.
-    pub(crate) running: Vec<RunningTool>,
+    running: Vec<RunningTool>,
     /// Every call id that has already been written into an `ActivityState`
     /// during this turn, whether that state is still live or has since been
     /// cemented.
@@ -978,7 +978,7 @@ pub struct Screen {
     /// Resolved calls of the open batch, awaiting `flush_batch`.
     settled: Vec<SettledTool>,
     next_tool_seq: u64,
-    pub(crate) cemented: Vec<CementedItem>,
+    cemented: Vec<CementedItem>,
     pub input: String,
     pending_steers: Vec<PendingSteer>,
     steer_notice: Option<String>,
@@ -1297,6 +1297,56 @@ impl Screen {
 
     pub fn set_auto_approve(&mut self, enabled: bool) {
         self.auto_approve = enabled;
+    }
+
+    /// Terminal scrollback, oldest first.
+    ///
+    /// Handed out as a slice, never as `&mut Vec`: cement is append-only and
+    /// written to the terminal once, so the only legal mutation is the one
+    /// `cement_live` performs. A caller holding `&mut Vec` could truncate or
+    /// revise a row the terminal has already emitted, which is precisely the
+    /// invariant `ui::repaint_invariants` sweeps for.
+    pub(crate) fn cemented(&self) -> &[CementedItem] {
+        &self.cemented
+    }
+
+    /// The in-progress region: what the model is currently producing.
+    pub fn live(&self) -> &LiveContent {
+        &self.live
+    }
+
+    /// Tool calls dispatched and not yet resolved, in dispatch order.
+    pub(crate) fn running(&self) -> &[RunningTool] {
+        &self.running
+    }
+
+    /// Append a cemented item without going through a turn.
+    ///
+    /// Test-only: production cement has exactly one producer, `cement_live`,
+    /// which assigns the id and maintains `next_cement_id`. Tests that want a
+    /// transcript with history in it should not have to drive a whole turn to
+    /// get one.
+    #[cfg(test)]
+    pub(crate) fn push_cemented_for_test(&mut self, item: CementedItem) {
+        self.cemented.push(item);
+    }
+
+    /// Drop the newest cemented item. Test-only, and the counterpart of
+    /// `push_cemented_for_test`: goldens that vary one transcript row build the
+    /// canonical screen and swap its tail rather than reconstructing it.
+    #[cfg(test)]
+    pub(crate) fn pop_cemented_for_test(&mut self) -> Option<CementedItem> {
+        self.cemented.pop()
+    }
+
+    /// Put the live region into a given state directly.
+    ///
+    /// Test-only: production reaches every live state through a transition
+    /// (`on_text_chunk`, `settle_live`, a turn-ender), each of which also
+    /// maintains the batch and rail bookkeeping around it.
+    #[cfg(test)]
+    pub(crate) fn set_live_for_test(&mut self, live: LiveContent) {
+        self.live = live;
     }
 
     /// Record the workspace every subsequent tool call resolves against.
