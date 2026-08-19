@@ -337,8 +337,8 @@ mod tests {
     use crate::ui::command::{
         AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, CommandDescriptor, CommandId,
         CommandInvocation, CommandOrigin, CommandPath, CommandRegistryBuilder, MODEL_SAVE_COMMAND,
-        MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, PluginId, RESUME_COMMAND,
-        YOLO_COMMAND, builtin_registry, test_registry,
+        MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, RESUME_COMMAND, YOLO_COMMAND,
+        builtin_registry, test_registry,
     };
     use crate::ui::contract::UiEffect;
     use crate::ui::model::{CementedItem, LiveContent, Screen};
@@ -540,13 +540,12 @@ mod tests {
         ));
         assert_eq!(screen.input_chars(), "/layout");
 
-        let plugin = PluginId::new("acme").unwrap();
         let descriptor = CommandDescriptor::new(
             CommandId::new("plugin.acme.run").unwrap(),
             CommandPath::new(["run"]).unwrap(),
             "plugin command",
             ArgumentSchema::None,
-            CommandOrigin::Plugin(plugin),
+            CommandOrigin::Plugin,
         )
         .unwrap();
         let plugin_registry = CommandRegistryBuilder::new()

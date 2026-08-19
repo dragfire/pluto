@@ -1,0 +1,235 @@
+//! The built-in command table.
+//!
+//! Split out of `command.rs` because that file was the registry *types* and
+//! this is the one place that lists what Pluto actually offers — two things
+//! that change for unrelated reasons. Keeping them apart also makes the
+//! conditional registrations below visible instead of buried mid-file.
+
+use std::collections::BTreeMap;
+
+use pluto_engine::config::ModelDescriptor;
+use pluto_tui::theme::ThemeCatalog;
+
+use crate::ui::agent_picker::AgentChoice;
+use crate::ui::command::{
+    ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, COMPACT_COMMAND,
+    CommandDescriptor, CommandId, CommandOrigin, CommandPath, CommandRegistry,
+    CommandRegistryBuilder, EXPAND_COMMAND, EnumSchema, EnumValue, GroupDescriptor, GroupId,
+    LAYOUT_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND,
+    PROVIDER_ADD_COMMAND, QUIT_COMMAND, RESUME_COMMAND, RegistryError, STATUSLINE_COMMAND,
+    THEME_SELECT_COMMAND, YOLO_COMMAND,
+};
+
+/// Theme entries, dark group first.
+///
+/// `entries()` is slug-ordered, so light and dark palettes interleave in the
+/// picker. Partition by variant instead of adding section headers the flat
+/// palette list cannot render — the same "flat id list, grouped in place"
+/// treatment models get below. `sort_by_key` is stable, so slug order survives
+/// inside each group.
+fn theme_values(catalog: &ThemeCatalog) -> Vec<EnumValue> {
+    let mut entries = catalog.entries().collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry.theme().is_light());
+    entries
+        .into_iter()
+        .map(|entry| {
+            let aliases: &[&str] = match entry.slug() {
+                "kanagawa-wave" => &["dark"],
+                "kanagawa-lotus" => &["light"],
+                _ => &[],
+            };
+            // The suffix is what tells a reader where one group ends, since
+            // `item_summary` renders `display()` and nothing else.
+            let variant = if entry.theme().is_light() {
+                "light"
+            } else {
+                "dark"
+            };
+            EnumValue::new(
+                entry.slug(),
+                format!("{} · {variant}", entry.display_name()),
+                aliases.iter().copied(),
+            )
+        })
+        .collect()
+}
+
+/// One entry per catalog id, keyed `provider/model`, so iteration is already
+/// grouped by provider prefix — the "flat id list, grouped in place".
+fn model_values(models: &BTreeMap<String, ModelDescriptor>) -> Vec<EnumValue> {
+    models
+        .keys()
+        .map(String::as_str)
+        .map(EnumValue::plain)
+        .collect()
+}
+
+/// Description as the display text, so `/agent ` reads as a menu rather than a
+/// list of bare names.
+fn agent_values(agents: &[AgentChoice]) -> Vec<EnumValue> {
+    agents
+        .iter()
+        .map(|agent| {
+            EnumValue::new(
+                agent.name.as_str(),
+                agent
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| agent.name.clone()),
+                Vec::<&str>::new(),
+            )
+        })
+        .collect()
+}
+
+fn labelled(values: &[(&str, &str)]) -> EnumSchema {
+    EnumSchema::new(
+        values
+            .iter()
+            .map(|(canonical, display)| EnumValue::new(*canonical, *display, Vec::<&str>::new())),
+    )
+}
+
+pub fn builtin_registry(
+    catalog: &ThemeCatalog,
+    models: &BTreeMap<String, ModelDescriptor>,
+    agents: &[AgentChoice],
+) -> Result<CommandRegistry, RegistryError> {
+    let command = |id, path: &[&str], summary, schema| {
+        CommandDescriptor::new(
+            CommandId::new(id)?,
+            CommandPath::new(path.iter().copied())?,
+            summary,
+            schema,
+            CommandOrigin::BuiltIn,
+        )
+    };
+    let mut builder = CommandRegistryBuilder::new();
+
+    // Catalog-backed commands are registered only when their catalog has
+    // something to offer. A `/model` in the palette that cannot resolve any
+    // argument is worse than no `/model`: it looks like a broken command rather
+    // than an unconfigured install.
+    let themes = theme_values(catalog);
+    if !themes.is_empty() {
+        builder.register_command(command(
+            THEME_SELECT_COMMAND,
+            &["theme"],
+            "choose a theme",
+            ArgumentSchema::Enum(EnumSchema::new(themes)),
+        )?);
+    }
+    let models = model_values(models);
+    if !models.is_empty() {
+        builder.register_command(command(
+            MODEL_SELECT_COMMAND,
+            &["model"],
+            "choose a model for this session",
+            ArgumentSchema::Enum(EnumSchema::new(models.clone())),
+        )?);
+        // Saving is a separate command rather than a flag on the first: the
+        // argument schema holds exactly one enum value, and widening it to
+        // carry trailing flags would change parsing for every command to give
+        // one of them an option. Two paths cost one registration and keep the
+        // difference visible in the palette.
+        builder.register_command(command(
+            MODEL_SAVE_COMMAND,
+            &["model", "save"],
+            "choose a model and write it to config.toml",
+            ArgumentSchema::Enum(EnumSchema::new(models)),
+        )?);
+    }
+    let agents = agent_values(agents);
+    if !agents.is_empty() {
+        builder.register_command(command(
+            AGENT_SELECT_COMMAND,
+            &["agent"],
+            "choose an agent",
+            ArgumentSchema::Enum(EnumSchema::new(agents)),
+        )?);
+    }
+
+    builder.register_group(GroupDescriptor::new(
+        GroupId::new("pluto.provider")?,
+        CommandPath::new(["provider"])?,
+        "manage providers",
+        CommandOrigin::BuiltIn,
+    )?);
+
+    for descriptor in [
+        command(
+            PROVIDER_ADD_COMMAND,
+            &["provider", "add"],
+            "add a provider and store its credential",
+            ArgumentSchema::None,
+        )?,
+        command(
+            LAYOUT_COMMAND,
+            &["layout"],
+            "choose a layout",
+            ArgumentSchema::Enum(labelled(&[
+                ("zen", "distraction-free mode"),
+                ("transcript", "full terminal chrome"),
+            ])),
+        )?,
+        command(
+            STATUSLINE_COMMAND,
+            &["statusline"],
+            "show or hide status-line segments",
+            ArgumentSchema::None,
+        )?,
+        command(
+            YOLO_COMMAND,
+            &["yolo"],
+            "auto-approve host tool execution",
+            ArgumentSchema::None,
+        )?,
+        command(
+            ACTIVITY_COMMAND,
+            &["activity"],
+            "choose activity detail",
+            ArgumentSchema::Enum(labelled(&[
+                ("compact", "progressive activity receipts"),
+                ("verbose", "full reasoning and tool calls"),
+            ])),
+        )?,
+        command(
+            COMPACT_COMMAND,
+            &["compact"],
+            "choose conversation compaction",
+            ArgumentSchema::Enum(labelled(&[
+                ("auto", "compact against the model-aware budget"),
+                ("off", "send complete durable history"),
+            ])),
+        )?,
+        command(
+            EXPAND_COMMAND,
+            &["expand"],
+            "expand tool output",
+            ArgumentSchema::optional_unsigned(1, None),
+        )?,
+        command(
+            RESUME_COMMAND,
+            &["resume"],
+            "resume a past session",
+            ArgumentSchema::None,
+        )?,
+        command(
+            PERMISSIONS_COMMAND,
+            &["permissions"],
+            "review and revoke saved approvals",
+            ArgumentSchema::None,
+        )?,
+        command(QUIT_COMMAND, &["quit"], "exit pluto", ArgumentSchema::None)?,
+        command(
+            CLEAR_COMMAND,
+            &["clear"],
+            "clear the transcript",
+            ArgumentSchema::None,
+        )?,
+    ] {
+        builder.register_command(descriptor);
+    }
+
+    builder.build()
+}

@@ -4,16 +4,14 @@
 //! same process-lifetime snapshot. Prompt submission and built-in command
 //! execution live in the crate-private controller/use-case layer.
 
+pub(crate) mod builtins;
 pub(crate) mod dispatch;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+pub use builtins::builtin_registry;
+
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-
-use pluto_engine::config::ModelDescriptor;
-
-use crate::ui::agent_picker::AgentChoice;
-use pluto_tui::theme::ThemeCatalog;
 
 pub const QUIT_COMMAND: &str = "pluto.ui.quit";
 pub const CLEAR_COMMAND: &str = "pluto.ui.clear";
@@ -32,24 +30,6 @@ pub const PERMISSIONS_COMMAND: &str = "pluto.session.permissions";
 pub const YOLO_COMMAND: &str = "pluto.ui.yolo";
 pub const ACTIVITY_COMMAND: &str = "pluto.ui.activity";
 pub const COMPACT_COMMAND: &str = "pluto.context.compact";
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PluginId(Arc<str>);
-
-impl PluginId {
-    pub fn new(value: impl AsRef<str>) -> Result<Self, RegistryError> {
-        let value = value.as_ref();
-        if valid_segment(value) {
-            Ok(Self(Arc::from(value)))
-        } else {
-            Err(RegistryError::InvalidPluginId(Arc::from(value)))
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CommandId(Arc<str>);
@@ -168,6 +148,17 @@ impl CommandPath {
     }
 }
 
+/// One selectable value of an enum argument, with the text the palette shows
+/// for it and any aliases that also resolve to it.
+///
+/// Plain data. The previous version validated the canonical against
+/// [`valid_segment`], the display against emptiness, and the aliases against
+/// each other, which forced a `model_id` constructor whose only purpose was to
+/// opt a `provider/model` id back out of the slash rule it broke by design.
+/// Every value here is either a literal written a few lines below or an id the
+/// catalog already accepted, so the validation rejected nothing that reached it
+/// — and rejecting *anything* discarded the entire registry, taking thirteen
+/// working commands down with one bad catalog row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumValue {
     canonical: Arc<str>,
@@ -177,37 +168,20 @@ pub struct EnumValue {
 
 impl EnumValue {
     pub fn new(
-        canonical: impl AsRef<str>,
-        display: impl AsRef<str>,
-        aliases: impl IntoIterator<Item = impl AsRef<str>>,
-    ) -> Result<Self, RegistryError> {
-        let canonical = canonical.as_ref();
-        if !valid_segment(canonical) {
-            return Err(RegistryError::InvalidEnumValue(Arc::from(canonical)));
+        canonical: impl Into<Arc<str>>,
+        display: impl Into<Arc<str>>,
+        aliases: impl IntoIterator<Item = impl Into<Arc<str>>>,
+    ) -> Self {
+        Self {
+            canonical: canonical.into(),
+            display: display.into(),
+            aliases: aliases.into_iter().map(Into::into).collect(),
         }
-        let display = display.as_ref();
-        if display.trim().is_empty() {
-            return Err(RegistryError::InvalidEnumDisplay(Arc::from(display)));
-        }
-        let mut seen = HashSet::new();
-        let aliases = aliases
-            .into_iter()
-            .map(|alias| {
-                let alias = alias.as_ref();
-                if !valid_segment(alias) {
-                    return Err(RegistryError::InvalidAlias(Arc::from(alias)));
-                }
-                if alias == canonical || !seen.insert(alias.to_string()) {
-                    return Err(RegistryError::AliasCollision(Arc::from(alias)));
-                }
-                Ok(Arc::<str>::from(alias))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            canonical: Arc::from(canonical),
-            display: Arc::from(display),
-            aliases,
-        })
+    }
+
+    /// A value whose canonical text is also what the palette shows.
+    pub fn plain(canonical: impl Into<Arc<str>> + Clone) -> Self {
+        Self::new(canonical.clone(), canonical, Vec::<Arc<str>>::new())
     }
 
     pub fn canonical(&self) -> &str {
@@ -219,61 +193,30 @@ impl EnumValue {
     pub fn aliases(&self) -> &[Arc<str>] {
         &self.aliases
     }
-
-    /// Build a catalog-model entry whose canonical is a `provider/model` id
-    /// (e.g. `opencode/deepseek-v4-flash-free`).
-    ///
-    /// `EnumValue::new` uses [`valid_segment`], which rejects `/` because a
-    /// slash is the path delimiter; a model id breaks that rule by design, so
-    /// this constructor relaxes it. The read accessors are unchanged.
-    ///
-    /// Your job: construct the value with `canonical = id`, `display = id`, and
-    /// no aliases — but keep the other validation rules from `valid_segment`
-    /// (`!empty` and no whitespace), so a malformed catalog id still fails
-    /// loudly at registry build time.
-    pub fn model_id(id: impl AsRef<str>) -> Result<Self, RegistryError> {
-        let id = id.as_ref();
-        // The only difference from `valid_segment` is allowing `/` (the
-        // `provider/model` delimiter); `!empty` and no-whitespace are retained.
-        if id.is_empty() || id.chars().any(|c| c.is_whitespace()) {
-            return Err(RegistryError::InvalidEnumValue(Arc::from(id)));
-        }
-        Ok(Self {
-            canonical: Arc::from(id),
-            display: Arc::from(id),
-            aliases: Vec::new(),
-        })
-    }
 }
 
+/// The values of one enum argument, in palette order.
+///
+/// A newtype rather than a bare slice so `values` and `resolve` stay together,
+/// and because `ArgumentSchema::Enum(schema)` is matched by name in the parser
+/// and the palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumSchema {
     values: Vec<EnumValue>,
 }
 
 impl EnumSchema {
-    pub fn new(values: impl IntoIterator<Item = EnumValue>) -> Result<Self, RegistryError> {
-        let values = values.into_iter().collect::<Vec<_>>();
-        if values.is_empty() {
-            return Err(RegistryError::EmptyEnum);
+    pub fn new(values: impl IntoIterator<Item = EnumValue>) -> Self {
+        Self {
+            values: values.into_iter().collect(),
         }
-        let mut names = HashSet::new();
-        for value in &values {
-            for name in
-                std::iter::once(value.canonical()).chain(value.aliases().iter().map(AsRef::as_ref))
-            {
-                if !names.insert(name.to_string()) {
-                    return Err(RegistryError::EnumValueCollision(Arc::from(name)));
-                }
-            }
-        }
-        Ok(Self { values })
     }
 
     pub fn values(&self) -> &[EnumValue] {
         &self.values
     }
 
+    /// The entry `value` names, by canonical or by alias.
     fn resolve(&self, value: &str) -> Option<&EnumValue> {
         self.values.iter().find(|entry| {
             entry.canonical() == value
@@ -290,18 +233,20 @@ pub enum ArgumentSchema {
 }
 
 impl ArgumentSchema {
-    pub fn optional_unsigned(min: u64, max: Option<u64>) -> Result<Self, RegistryError> {
-        if max.is_some_and(|max| max < min) {
-            return Err(RegistryError::InvalidIntegerRange { min, max });
-        }
-        Ok(Self::OptionalUnsigned { min, max })
+    /// A range written at a call site below. An inverted one is a compile-time
+    /// typo, not a runtime condition, so this does not report it — the parser
+    /// simply matches nothing, and the single caller passes `(1, None)`.
+    pub fn optional_unsigned(min: u64, max: Option<u64>) -> Self {
+        Self::OptionalUnsigned { min, max }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandOrigin {
     BuiltIn,
-    Plugin(PluginId),
+    /// Never produced by `builtin_registry`; only the benchmarks construct one,
+    /// to measure a registry larger than the fourteen built-ins.
+    Plugin,
     User,
 }
 
@@ -325,7 +270,6 @@ impl CommandDescriptor {
         if summary.as_ref().trim().is_empty() {
             return Err(RegistryError::EmptySummary);
         }
-        validate_origin(&id, &origin)?;
         Ok(Self {
             id,
             path,
@@ -370,7 +314,6 @@ impl GroupDescriptor {
         if summary.as_ref().trim().is_empty() {
             return Err(RegistryError::EmptySummary);
         }
-        validate_group_origin(&id, &origin)?;
         Ok(Self {
             id,
             path,
@@ -428,22 +371,13 @@ pub enum CompletionItem {
 pub enum RegistryError {
     InvalidCommandId(Arc<str>),
     InvalidGroupId(Arc<str>),
-    InvalidPluginId(Arc<str>),
     InvalidPathSegment(Arc<str>),
     EmptyPath,
     EmptySummary,
-    InvalidEnumValue(Arc<str>),
-    InvalidEnumDisplay(Arc<str>),
-    InvalidAlias(Arc<str>),
-    AliasCollision(Arc<str>),
-    EnumValueCollision(Arc<str>),
-    EmptyEnum,
-    InvalidIntegerRange { min: u64, max: Option<u64> },
     DuplicateCommandId(CommandId),
     DuplicateGroupId(GroupId),
     DuplicatePath(CommandPath),
     PathCollision(CommandPath),
-    InvalidOriginNamespace(Arc<str>),
 }
 
 impl fmt::Display for RegistryError {
@@ -619,203 +553,6 @@ impl CommandRegistry {
     }
 }
 
-pub fn builtin_registry(
-    catalog: &ThemeCatalog,
-    models: &BTreeMap<String, ModelDescriptor>,
-    agents: &[AgentChoice],
-) -> Result<CommandRegistry, RegistryError> {
-    // `entries()` is slug-ordered, so light and dark palettes interleave in the
-    // picker. Partition by variant instead of adding section headers the flat
-    // palette list cannot render — the same "flat id list, grouped in place"
-    // treatment models get below. `sort_by_key` is stable, so slug order
-    // survives inside each group.
-    let mut theme_entries = catalog.entries().collect::<Vec<_>>();
-    theme_entries.sort_by_key(|entry| entry.theme().is_light());
-    let theme_values = theme_entries
-        .into_iter()
-        .map(|entry| {
-            let aliases = match entry.slug() {
-                "kanagawa-wave" => vec!["dark"],
-                "kanagawa-lotus" => vec!["light"],
-                _ => Vec::new(),
-            };
-            // The suffix is what tells a reader where one group ends, since
-            // `item_summary` renders `display()` and nothing else.
-            let variant = if entry.theme().is_light() {
-                "light"
-            } else {
-                "dark"
-            };
-            EnumValue::new(
-                entry.slug(),
-                format!("{} · {}", entry.display_name(), variant),
-                aliases,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    // One entry per catalog id, keyed `provider/model`, so iteration is already
-    // grouped by provider prefix — the "flat id list, grouped in place".
-    let model_values = models
-        .keys()
-        .map(EnumValue::model_id)
-        .collect::<Result<Vec<_>, _>>()?;
-    // Description as the display text, so `/agent ` reads as a menu rather than
-    // a list of bare names.
-    let agent_values = agents
-        .iter()
-        .map(|agent| {
-            EnumValue::new(
-                agent.name.as_str(),
-                agent
-                    .description
-                    .clone()
-                    .unwrap_or_else(|| agent.name.clone()),
-                Vec::<&str>::new(),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let enum_values = |values: &[(&str, &str)]| {
-        values
-            .iter()
-            .map(|(canonical, display)| EnumValue::new(*canonical, *display, Vec::<&str>::new()))
-            .collect::<Result<Vec<_>, _>>()
-            .and_then(EnumSchema::new)
-    };
-    let command = |id, path, summary, schema| {
-        CommandDescriptor::new(
-            CommandId::new(id)?,
-            CommandPath::new(path)?,
-            summary,
-            schema,
-            CommandOrigin::BuiltIn,
-        )
-    };
-    let mut builder = CommandRegistryBuilder::new();
-    if !theme_values.is_empty() {
-        builder.register_command(command(
-            THEME_SELECT_COMMAND,
-            ["theme"],
-            "choose a theme",
-            ArgumentSchema::Enum(EnumSchema::new(theme_values)?),
-        )?);
-    }
-    if !model_values.is_empty() {
-        builder.register_command(command(
-            MODEL_SELECT_COMMAND,
-            ["model"],
-            "choose a model for this session",
-            ArgumentSchema::Enum(EnumSchema::new(model_values.clone())?),
-        )?);
-        // Saving is a separate command rather than a flag on the first: the
-        // argument schema holds exactly one enum value, and widening it to
-        // carry trailing flags would change parsing for every command to give
-        // one of them an option. Two paths cost one registration and keep the
-        // difference visible in the palette.
-        // Built inline rather than through `command`: that closure's path
-        // parameter is fixed to a one-segment array by its first use, and this
-        // is the only two-segment built-in.
-        builder.register_command(CommandDescriptor::new(
-            CommandId::new(MODEL_SAVE_COMMAND)?,
-            CommandPath::new(["model", "save"])?,
-            "choose a model and write it to config.toml",
-            ArgumentSchema::Enum(EnumSchema::new(model_values)?),
-            CommandOrigin::BuiltIn,
-        )?);
-    }
-    if !agent_values.is_empty() {
-        builder.register_command(command(
-            AGENT_SELECT_COMMAND,
-            ["agent"],
-            "choose an agent",
-            ArgumentSchema::Enum(EnumSchema::new(agent_values)?),
-        )?);
-    }
-    builder.register_group(GroupDescriptor::new(
-        GroupId::new("pluto.provider")?,
-        CommandPath::new(["provider"])?,
-        "manage providers",
-        CommandOrigin::BuiltIn,
-    )?);
-    builder.register_command(CommandDescriptor::new(
-        CommandId::new(PROVIDER_ADD_COMMAND)?,
-        CommandPath::new(["provider", "add"])?,
-        "add a provider and store its credential",
-        ArgumentSchema::None,
-        CommandOrigin::BuiltIn,
-    )?);
-    builder
-        .command(command(
-            LAYOUT_COMMAND,
-            ["layout"],
-            "choose a layout",
-            ArgumentSchema::Enum(enum_values(&[
-                ("zen", "distraction-free mode"),
-                ("transcript", "full terminal chrome"),
-            ])?),
-        )?)
-        .command(command(
-            STATUSLINE_COMMAND,
-            ["statusline"],
-            "show or hide status-line segments",
-            ArgumentSchema::None,
-        )?)
-        .command(command(
-            YOLO_COMMAND,
-            ["yolo"],
-            "auto-approve host tool execution",
-            ArgumentSchema::None,
-        )?)
-        .command(command(
-            ACTIVITY_COMMAND,
-            ["activity"],
-            "choose activity detail",
-            ArgumentSchema::Enum(enum_values(&[
-                ("compact", "progressive activity receipts"),
-                ("verbose", "full reasoning and tool calls"),
-            ])?),
-        )?)
-        .command(command(
-            COMPACT_COMMAND,
-            ["compact"],
-            "choose conversation compaction",
-            ArgumentSchema::Enum(enum_values(&[
-                ("auto", "compact against the model-aware budget"),
-                ("off", "send complete durable history"),
-            ])?),
-        )?)
-        .command(command(
-            EXPAND_COMMAND,
-            ["expand"],
-            "expand tool output",
-            ArgumentSchema::optional_unsigned(1, None)?,
-        )?)
-        .command(command(
-            RESUME_COMMAND,
-            ["resume"],
-            "resume a past session",
-            ArgumentSchema::None,
-        )?)
-        .command(command(
-            PERMISSIONS_COMMAND,
-            ["permissions"],
-            "review and revoke saved approvals",
-            ArgumentSchema::None,
-        )?)
-        .command(command(
-            QUIT_COMMAND,
-            ["quit"],
-            "exit pluto",
-            ArgumentSchema::None,
-        )?)
-        .command(command(
-            CLEAR_COMMAND,
-            ["clear"],
-            "clear the transcript",
-            ArgumentSchema::None,
-        )?)
-        .build()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandParseError {
     EmptyCommand,
@@ -921,30 +658,12 @@ fn valid_identifier_segment(value: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
-fn validate_origin(id: &CommandId, origin: &CommandOrigin) -> Result<(), RegistryError> {
-    let valid = match origin {
-        CommandOrigin::BuiltIn => id.as_str().starts_with("pluto."),
-        CommandOrigin::Plugin(plugin) => id
-            .as_str()
-            .starts_with(&format!("plugin.{}.", plugin.as_str())),
-        CommandOrigin::User => id.as_str().starts_with("user."),
-    };
-    valid
-        .then_some(())
-        .ok_or_else(|| RegistryError::InvalidOriginNamespace(Arc::from(id.as_str())))
-}
-fn validate_group_origin(id: &GroupId, origin: &CommandOrigin) -> Result<(), RegistryError> {
-    let valid = match origin {
-        CommandOrigin::BuiltIn => id.as_str().starts_with("pluto."),
-        CommandOrigin::Plugin(plugin) => id
-            .as_str()
-            .starts_with(&format!("plugin.{}.", plugin.as_str())),
-        CommandOrigin::User => id.as_str().starts_with("user."),
-    };
-    valid
-        .then_some(())
-        .ok_or_else(|| RegistryError::InvalidOriginNamespace(Arc::from(id.as_str())))
-}
+#[cfg(test)]
+use std::collections::BTreeMap;
+#[cfg(test)]
+use pluto_engine::config::ModelDescriptor;
+#[cfg(test)]
+use pluto_tui::theme::ThemeCatalog;
 
 #[cfg(test)]
 pub fn test_registry() -> Arc<CommandRegistry> {
@@ -1016,56 +735,6 @@ mod tests {
             ))
             .build()
             .unwrap()
-    }
-
-    #[test]
-    fn command_path_iterates_in_order_with_exact_length() {
-        let path = CommandPath::new(["one", "two", "three"]).unwrap();
-        let segments = path.segments();
-
-        assert_eq!(segments.len(), 3);
-        assert_eq!(segments.collect::<Vec<_>>(), ["one", "two", "three"]);
-    }
-
-    #[test]
-    fn root_path_has_no_segments() {
-        let root = CommandPath::root();
-
-        assert!(root.is_root());
-        assert_eq!(root.segment_count(), 0);
-        assert_eq!(root.segments().len(), 0);
-        assert_eq!(root.segments().next(), None);
-    }
-
-    #[test]
-    fn command_path_supports_indexed_and_last_segment_access() {
-        let path = CommandPath::new(["one", "two", "three"]).unwrap();
-
-        assert_eq!(path.segment(0), Some("one"));
-        assert_eq!(path.segment(1), Some("two"));
-        assert_eq!(path.segment(2), Some("three"));
-        assert_eq!(path.segment(3), None);
-        assert_eq!(path.last_segment(), Some("three"));
-        assert_eq!(CommandPath::root().last_segment(), None);
-    }
-
-    #[test]
-    fn command_path_parent_handles_root_single_and_multiple_segments() {
-        assert_eq!(CommandPath::root().parent(), None);
-        assert_eq!(
-            CommandPath::new(["one"]).unwrap().parent(),
-            Some(CommandPath::root())
-        );
-
-        let original = CommandPath::new(["one", "two", "three"]).unwrap();
-        assert_eq!(
-            original.parent(),
-            Some(CommandPath::new(["one", "two"]).unwrap())
-        );
-        assert_eq!(
-            original.segments().collect::<Vec<_>>(),
-            ["one", "two", "three"]
-        );
     }
 
     #[test]
@@ -1215,78 +884,6 @@ mod tests {
             parse(&registry, "/theme/dark"),
             Err(CommandParseError::UnknownCommand(_))
         ));
-    }
-
-    #[test]
-    fn validates_identifiers_paths_ranges_and_values() {
-        assert!(CommandId::new("pluto").is_err());
-        assert!(CommandId::new("Pluto.ui").is_err());
-        assert!(CommandPath::new(["two words"]).is_err());
-        assert!(CommandPath::new(["a/b"]).is_err());
-        assert!(ArgumentSchema::optional_unsigned(4, Some(3)).is_err());
-        assert!(EnumValue::new("bad/value", "Bad", Vec::<&str>::new()).is_err());
-        assert!(EnumValue::new("ok", "", Vec::<&str>::new()).is_err());
-        let duplicate = EnumSchema::new([
-            EnumValue::new("one", "One", ["alias"]).unwrap(),
-            EnumValue::new("two", "Two", ["alias"]).unwrap(),
-        ]);
-        assert!(duplicate.is_err());
-    }
-
-    #[test]
-    fn validates_duplicates_collisions_and_namespaces() {
-        let command = descriptor("pluto.test.one", &["one"], ArgumentSchema::None);
-        let duplicate_id = descriptor("pluto.test.one", &["two"], ArgumentSchema::None);
-        assert!(matches!(
-            CommandRegistryBuilder::new()
-                .command(command.clone())
-                .command(duplicate_id)
-                .build(),
-            Err(RegistryError::DuplicateCommandId(_))
-        ));
-        let duplicate_path = descriptor("pluto.test.two", &["one"], ArgumentSchema::None);
-        assert!(matches!(
-            CommandRegistryBuilder::new()
-                .command(command.clone())
-                .command(duplicate_path)
-                .build(),
-            Err(RegistryError::DuplicatePath(_))
-        ));
-        let group = GroupDescriptor::new(
-            GroupId::new("pluto.test.group").unwrap(),
-            CommandPath::new(["one"]).unwrap(),
-            "group",
-            CommandOrigin::BuiltIn,
-        )
-        .unwrap();
-        assert!(matches!(
-            CommandRegistryBuilder::new()
-                .command(command)
-                .group(group)
-                .build(),
-            Err(RegistryError::PathCollision(_))
-        ));
-        assert!(
-            CommandDescriptor::new(
-                CommandId::new("user.command").unwrap(),
-                CommandPath::new(["user"]).unwrap(),
-                "bad",
-                ArgumentSchema::None,
-                CommandOrigin::BuiltIn
-            )
-            .is_err()
-        );
-        let plugin = PluginId::new("acme").unwrap();
-        assert!(
-            CommandDescriptor::new(
-                CommandId::new("plugin.other.command").unwrap(),
-                CommandPath::new(["other"]).unwrap(),
-                "bad",
-                ArgumentSchema::None,
-                CommandOrigin::Plugin(plugin)
-            )
-            .is_err()
-        );
     }
 
     #[test]

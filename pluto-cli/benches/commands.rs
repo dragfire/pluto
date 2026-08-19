@@ -5,7 +5,7 @@ use std::time::Duration;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use pluto_cli::ui::command::{
     ArgumentSchema, CommandDescriptor, CommandId, CommandOrigin, CommandPath, CommandRegistry,
-    CommandRegistryBuilder, PluginId, builtin_registry, parse,
+    CommandRegistryBuilder, builtin_registry, parse,
 };
 use pluto_cli::ui::contract::{Key, Reducer, UiEvent};
 use pluto_cli::ui::state::UiState;
@@ -174,7 +174,6 @@ fn parser_scaling(c: &mut Criterion) {
 }
 
 fn synthetic_registry(command_count: usize) -> CommandRegistry {
-    let plugin = PluginId::new("synthetic").expect("valid benchmark plugin");
     let mut builder = CommandRegistryBuilder::new();
     for index in 0..command_count {
         let id = CommandId::new(format!("plugin.synthetic.command{index}"))
@@ -186,7 +185,7 @@ fn synthetic_registry(command_count: usize) -> CommandRegistry {
                 path,
                 "synthetic command",
                 ArgumentSchema::None,
-                CommandOrigin::Plugin(plugin.clone()),
+                CommandOrigin::Plugin,
             )
             .expect("valid synthetic command"),
         );
