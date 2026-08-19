@@ -1,3 +1,16 @@
+//! Command-domain benchmarks.
+//!
+//! Two halves, and they carry different weight.
+//!
+//! The `production_registry` benchmarks — palette, statusline, `/yolo`, and
+//! `command/parser` — drive real UI paths over the real fifteen built-ins
+//! through public entry points. They held within ~2% across repeated runs, so a
+//! change they report is worth reading.
+//!
+//! `command/parser-scaling` and `command/completion-scaling` build a
+//! `synthetic_registry` of up to a thousand commands. Read their numbers with
+//! the caveats on [`synthetic_registry`] in mind before acting on one.
+
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
@@ -173,6 +186,30 @@ fn parser_scaling(c: &mut Criterion) {
     group.finish();
 }
 
+/// A registry of `command_count` plugin commands, for the scaling groups.
+///
+/// Three things to know before optimizing against anything it measures.
+///
+/// **It models a scale nothing reaches.** `builtin_registry` produces fifteen
+/// commands and no mechanism adds more: `CommandOrigin::Plugin` exists only for
+/// this function, and plugins are not a feature. The 10 and 100 tiers are
+/// already past any real install; 1000 is hypothetical.
+///
+/// **The 1000 tier cannot resolve small changes.** Two runs of *identical*
+/// code measured `parser-scaling/unknown/1000` at 663 ns and 968 ns — a 46%
+/// spread — while every 10 and 100 case stayed within ~2%. That case fails on
+/// the first byte of each path, so it pointer-chases a thousand separately
+/// allocated `Arc<str>`s and reports whatever layout the allocator happened to
+/// hand out; it measures the allocator as much as the code. Treat anything
+/// under ~50% there as noise, and re-run before believing a result. (Measured
+/// on a developer laptop with other builds running, so the true floor may be
+/// lower — but it has never been shown to be.)
+///
+/// **It can reward the wrong change.** Turning `command_exact_at_path` into a
+/// map lookup would improve `path-lookup/1000` and make production *slower*:
+/// `CommandPath` owns `Vec<Arc<str>>`, so a lookup from `&[&str]` allocates a
+/// key first, against fifteen commands that a `segment_count` check rejects
+/// almost entirely before comparing a byte. A win here is not a win.
 fn synthetic_registry(command_count: usize) -> CommandRegistry {
     let mut builder = CommandRegistryBuilder::new();
     for index in 0..command_count {
