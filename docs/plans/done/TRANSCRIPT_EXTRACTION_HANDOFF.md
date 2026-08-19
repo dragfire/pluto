@@ -2,9 +2,44 @@
 
 ## Status
 
-Not started. Branch `ref/transcript-extraction` exists off `master` with no commits
-on it. Everything below is a survey of the code as of `bd8f3d4` plus the
-decisions already taken; nothing has been changed.
+Shipped, in four commits on `ref/transcript-extraction` (`a013eed`, `2211538`,
+`a1b7dc5`, `f8764ef`). `ui::transcript::Transcript` owns ten fields and
+twenty-five methods with private fields; `Screen` went from 42 fields to 33.
+Both open questions were answered yes: `activity_detail` moved in, and the
+four-step sequencing held.
+
+Where the survey below was wrong, measured against the shipped result:
+
+- **The coupling was overstated.** Classifying methods by *direct* field access
+  reports thirteen mixed. Classifying by transitive closure — a method that only
+  calls other transcript-only methods is itself transcript-only — moves
+  seventeen methods wholly inside `Transcript` and leaves fourteen on `Screen`.
+  The fourteen depend on exactly `busy`, `modals`, `mark_busy`,
+  `workspace_root` and the composer fields, as predicted. Step 3 did not
+  resist; the stop-after-step-2 escape hatch was not needed.
+- **`.running` had 3 external sites, not 7.** The other four were
+  `Turn::text(…).running(…)` in `mock_headless.rs`, an unrelated builder.
+- **The cluster is ten fields, not eight.** `next_tool_seq` sits alongside
+  `next_cement_id`.
+- **Every external write was test, bench or profiler setup.** Production code
+  outside `screen.rs` only ever read the transcript, which is why `cemented()`
+  could ship as `&[CementedItem]` with no production mutator at all.
+
+Two findings from the mutation testing in step 3, neither fixed there:
+
+- Removing the `railed` re-render guard fails the sweep but passes **all 27
+  regression seeds**. The seeds do not cover the defect that set exists to
+  prevent.
+- Stopping `next_cement_id` from advancing passes the sweep **and** all 27
+  seeds; only `expansion_uses_normal_cement_ids` catches it. Neither guard
+  constrains cement-id uniqueness, though `expanded_items` is keyed by that id
+  — so a duplicate id would let one `/expand` target two items.
+
+Also worth correcting in `AGENTS.md`: a proptest failure here writes
+`pluto-cli/proptest-regressions/ui/repaint_invariants.txt`, not the
+`ui/mod.txt` that file names.
+
+What follows is the original survey, kept as written.
 
 ## Why
 
