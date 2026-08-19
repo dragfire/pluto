@@ -23,7 +23,8 @@ use pluto_tui::view::FrameBuilder;
 #[cfg(test)]
 use crate::ui::command::test_registry;
 
-use super::{Frame, Region};
+use pluto_tui::frame::Frame;
+use pluto_tui::render::Region;
 
 #[cfg(test)]
 pub fn layout(screen: &Screen, width: u16, term_height: u16, theme: &Theme) -> Frame {

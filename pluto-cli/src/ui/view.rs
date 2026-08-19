@@ -1,17 +1,19 @@
-//! Render-frame facade. Layout composition and bounded history replay live in
-//! submodules; callers continue to use the established view API.
+//! Render-frame facade over `view/layout.rs` and `view/history.rs`.
+//!
+//! Re-exports only what this module *produces*. It used to pass `Caret`,
+//! `RenderLine`, `Region`, `strip_ansi` and `wrap_text` through as well, which
+//! made framework types read as Pluto types and gave `Region` two paths to one
+//! type — reached directly from `pluto_tui` five times as often as through
+//! here. Those are named at their own crate now, including by this module's own
+//! submodules, which were routing back up through the parent to reach them.
+//!
+//! `Frame` stays: it is what `layout` returns, so naming it here says something
+//! about this module rather than merely forwarding.
 
 mod history;
 mod layout;
 
-#[cfg(test)]
-pub(crate) use crate::ui::components::transcript::{render_item, render_tool};
-pub use pluto_tui::frame::{Caret, Frame};
-pub use pluto_tui::render::{Region, RenderLine};
-#[cfg(test)]
-pub use pluto_tui::text::strip_ansi;
-#[cfg(test)]
-pub(crate) use pluto_tui::text::wrap_text;
+pub use pluto_tui::frame::Frame;
 
 pub use history::render_history_tail;
 #[cfg(test)]

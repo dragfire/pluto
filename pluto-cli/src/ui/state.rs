@@ -1764,19 +1764,19 @@ mod tests {
             frame
                 .lines
                 .iter()
-                .any(|line| line.region == crate::ui::view::Region::Cement)
+                .any(|line| line.region == pluto_tui::render::Region::Cement)
         );
         assert!(
             frame
                 .lines
                 .iter()
-                .any(|line| line.region == crate::ui::view::Region::Palette)
+                .any(|line| line.region == pluto_tui::render::Region::Palette)
         );
         assert!(
             frame
                 .lines
                 .iter()
-                .any(|line| line.region == crate::ui::view::Region::InputContent)
+                .any(|line| line.region == pluto_tui::render::Region::InputContent)
         );
         assert!(!frame.cement_live);
         assert!(formatted > 0);

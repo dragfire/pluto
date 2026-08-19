@@ -245,8 +245,19 @@ impl ArgumentSchema {
 pub enum CommandOrigin {
     BuiltIn,
     /// Never produced by `builtin_registry`; only the benchmarks construct one,
-    /// to measure a registry larger than the fourteen built-ins.
+    /// to measure a registry larger than the sixteen built-ins.
     Plugin,
+    /// Reserved. **Nothing constructs this**, and no loader exists — there is no
+    /// directory scan, config key, or path that turns a user-authored file into
+    /// a command, and `dispatch` refuses any origin but `BuiltIn` before it
+    /// looks at the arguments.
+    ///
+    /// Kept as the name the feature would take, not as evidence that it is
+    /// half-built. Custom *agents* are the extension point that does exist
+    /// (`pluto_engine::agent::catalog`); if commands follow, that module is the
+    /// shape to copy — a real scan, typed errors for unknown names, and
+    /// per-item failures collected so one bad definition cannot discard the
+    /// rest.
     User,
 }
 

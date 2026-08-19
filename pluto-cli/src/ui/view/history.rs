@@ -6,7 +6,7 @@ use pluto_tui::frame::EmissionState;
 use pluto_tui::render::{Attributes, Span};
 use pluto_tui::theme::Theme;
 
-use super::{Region, RenderLine};
+use pluto_tui::render::{Region, RenderLine};
 
 /// Render the newest canonical cement rows needed for resize replay.
 ///

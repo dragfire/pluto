@@ -4,10 +4,9 @@
 //! module path is unchanged (`ui::view::tests`), so the committed snapshot
 //! names under `ui/snapshots/` are unaffected.
 
-use super::{
-    Frame, Region, layout, render_history_tail, render_item, render_tool, strip_ansi, wrap_text,
-};
+use super::{Frame, layout, render_history_tail};
 use crate::ui::command::test_registry;
+use crate::ui::components::transcript::{render_item, render_tool};
 use crate::ui::contract::Key;
 use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::{
@@ -18,8 +17,10 @@ use crossterm::style::Color;
 use unicode_width::UnicodeWidthStr;
 use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolStatus};
 use pluto_engine::tools::ApprovalReason;
+use pluto_tui::render::Region;
 use pluto_tui::render::{Span, encode_line};
 use pluto_tui::text::row_text;
+use pluto_tui::text::{strip_ansi, wrap_text};
 use pluto_tui::theme::Theme;
 
 fn lines_in(frame: &Frame, region: Region) -> Vec<String> {
