@@ -2,11 +2,22 @@
 
 ## Status
 
-Shipped, in four commits on `ref/transcript-extraction` (`a013eed`, `2211538`,
-`b70905f`, `46da9ee`). `ui::transcript::Transcript` owns ten fields and
-twenty-five methods with private fields; `Screen` went from 42 fields to 33.
-Both open questions were answered yes: `activity_detail` moved in, and the
-four-step sequencing held.
+Shipped, in five commits on `ref/transcript-extraction` (`a013eed`, `2211538`,
+`b70905f`, `46da9ee`, `ea32be5`). `ui::transcript::Transcript` owns eleven
+private fields and 38 methods; `Screen` went from 42 fields to 32, and
+`screen/agent.rs` from 513 lines to 274. Both open questions were answered
+yes: `activity_detail` moved in, and the four-step sequencing held.
+
+The four steps planned below were not enough. They left the fields
+`pub(super)`, with `Screen` reaching through them 53 times — 32 of those
+writes — so the boundary held against the rest of the crate but not against
+`Screen`, which is where the invariants get broken. A fifth commit moved the
+streaming transitions in (`push_text`, `push_reasoning`, `open_batch`,
+`on_tool_started`, `on_tool_result`, `live_tool_rows`) plus `workspace_root`,
+and replaced the bare `live` assignments with `replace_live`,
+`cement_and_replace_live`, `settle_and_cement` and `end_turn`. Plan for that
+step from the start next time: "move the fields, then move the methods" reads
+as complete and is not.
 
 Where the survey below was wrong, measured against the shipped result:
 
