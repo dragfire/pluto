@@ -160,7 +160,7 @@ impl ActivityState {
     /// A rail reopened after its predecessor cemented at a batch boundary.
     /// It inherits the heading so the reader sees one continuing task, but not
     /// the reasoning, which now belongs to the cemented receipt.
-    fn resumed(heading: Option<String>) -> Self {
+    pub(in crate::ui) fn resumed(heading: Option<String>) -> Self {
         Self {
             reasoning: ReasoningState::new(String::new()),
             calls: Vec::new(),
@@ -175,7 +175,7 @@ impl ActivityState {
         }
     }
 
-    fn has_content(&self) -> bool {
+    pub(in crate::ui) fn has_content(&self) -> bool {
         !self.reasoning.text().trim().is_empty() || !self.calls.is_empty()
     }
 }
@@ -409,7 +409,7 @@ impl LiveContent {
 /// The expansion companion for a clipped block, or `None` for a block that
 /// shows everything it holds. Shared by `ctrl+o` and `/expand <n>` so the two
 /// entry points cannot disagree about what expanding something produces.
-fn expansion_of(content: &LiveContent) -> Option<LiveContent> {
+pub(in crate::ui) fn expansion_of(content: &LiveContent) -> Option<LiveContent> {
     match content {
         LiveContent::ToolComplete {
             name, args, output, ..
@@ -692,7 +692,7 @@ impl CementedItem {
 /// A trailing blank line is never a boundary: the stream has not yet shown what
 /// follows it, and that could be the header of a table whose body would then
 /// land on the other side of the cut.
-fn paragraph_boundary(markdown: &str) -> Option<usize> {
+pub(in crate::ui) fn paragraph_boundary(markdown: &str) -> Option<usize> {
     let mut fenced = false;
     let mut boundary = None;
     let mut candidate = None;
@@ -1277,6 +1277,49 @@ impl Screen {
         self.transcript.activity_detail()
     }
 
+    /// Settle the live region into cement. See `Transcript::cement_live`.
+    pub fn cement_live(&mut self) {
+        self.transcript.cement_live();
+    }
+
+    /// Cement only the completed prefix of the live region.
+    pub(crate) fn cement_live_prefix(&mut self) {
+        self.transcript.cement_live_prefix();
+    }
+
+    /// Drop every cemented item and reset the live region.
+    pub(crate) fn clear_transcript(&mut self) {
+        self.transcript.clear_transcript();
+    }
+
+    /// Give the most recent clipped item an expansion companion.
+    pub(crate) fn expand_latest(&mut self) -> bool {
+        self.transcript.expand_latest()
+    }
+
+    /// Give the nth expandable item an expansion companion.
+    pub(crate) fn expand_tool(&mut self, ordinal: usize) -> bool {
+        self.transcript.expand_tool(ordinal)
+    }
+
+    /// Change how much of each tool call is rendered, cementing the open
+    /// activity segment first so the change applies from here on.
+    pub fn set_activity_detail(&mut self, detail: ActivityDetail) -> bool {
+        self.transcript.set_activity_detail(detail)
+    }
+
+    /// Whether a batch is holding resolved calls that have not yet cemented.
+    pub(crate) fn has_held_results(&self) -> bool {
+        self.transcript.has_held_results()
+    }
+
+    /// Every rail row this screen holds, cemented and live, as
+    /// `(call id, resolved)`. Test-only; see `Transcript::rail_rows`.
+    #[cfg(test)]
+    pub(crate) fn rail_rows(&self) -> Vec<(String, bool)> {
+        self.transcript.rail_rows()
+    }
+
     /// Tool calls dispatched and not yet resolved, in dispatch order.
     pub(crate) fn running(&self) -> &[RunningTool] {
         self.transcript.running()
@@ -1319,15 +1362,6 @@ impl Screen {
         self.workspace_root = Some(std::sync::Arc::from(root.into().as_path()));
     }
 
-    pub fn set_activity_detail(&mut self, detail: ActivityDetail) -> bool {
-        if self.transcript.activity_detail == detail {
-            return false;
-        }
-        self.cement_activity_segment();
-        self.transcript.activity_detail = detail;
-        true
-    }
-
     /// Toggle automatic host approval from the interactive `/yolo` command.
     ///
     /// This is a session preference, so record the transition in the durable
@@ -1361,31 +1395,6 @@ impl Screen {
             .map(HistoryEntry::Message)
             .collect::<Vec<_>>();
         self.restore_entries(&entries, limit);
-    }
-
-    /// Every rail row this screen holds, cemented and live, as
-    /// `(call id, resolved)`.
-    ///
-    /// Duplication is a property of the whole screen rather than of one region
-    /// — the failure mode is a row frozen in a cemented receipt reappearing in
-    /// a later live rail — so both are walked here and the sweep and the seeds
-    /// share one definition of what a rail row is.
-    #[cfg(test)]
-    pub(crate) fn rail_rows(&self) -> Vec<(String, bool)> {
-        self.transcript
-            .cemented
-            .iter()
-            .filter_map(|item| match &item.content {
-                LiveContent::ActivityReceipt(activity) => Some(activity),
-                _ => None,
-            })
-            .chain(match &self.transcript.live {
-                LiveContent::Activity(activity) => Some(activity),
-                _ => None,
-            })
-            .flat_map(|activity| activity.calls.iter())
-            .map(|call| (call.id.clone(), call.status.is_some()))
-            .collect()
     }
 
     pub fn restore_entries(&mut self, entries: &[HistoryEntry], limit: usize) {
@@ -1498,7 +1507,7 @@ impl Screen {
             .rev()
             .collect::<Vec<_>>()
         {
-            self.cement(content);
+            self.transcript.cement(content);
         }
     }
 
@@ -1595,7 +1604,7 @@ impl Screen {
         }
         flush(&mut activity, &mut blocks);
         for content in blocks.into_iter().rev().take(limit).rev() {
-            self.cement(content);
+            self.transcript.cement(content);
         }
     }
 
@@ -2102,7 +2111,7 @@ impl Screen {
         self.restored_steer_prefix_bytes = 0;
         self.steer_notice = None;
         self.palette = None;
-        self.cement(LiveContent::Echo(input.clone()));
+        self.transcript.cement(LiveContent::Echo(input.clone()));
         self.transcript.live = LiveContent::Spinner {
             label: "Thinking".to_string(),
         };
@@ -2153,9 +2162,9 @@ impl Screen {
             return;
         };
         let steer = self.pending_steers.remove(index);
-        self.flush_batch();
-        self.cement_live();
-        self.cement(LiveContent::Echo(steer.text));
+        self.transcript.flush_batch();
+        self.transcript.cement_live();
+        self.transcript.cement(LiveContent::Echo(steer.text));
         self.steer_notice = None;
     }
 
@@ -2509,7 +2518,7 @@ impl Screen {
             )),
             PlanHandoffChoice::ModifyPlan => {
                 self.input.clear();
-                self.cement(LiveContent::Notice(
+                self.transcript.cement(LiveContent::Notice(
                     "What would you like to change in the plan?".to_string(),
                 ));
                 None
@@ -2619,7 +2628,7 @@ impl Screen {
         }
         let session_id = session_id.into();
         self.session_id = session_id.clone();
-        self.cement(LiveContent::SessionHeader {
+        self.transcript.cement(LiveContent::SessionHeader {
             session_id,
             model: self.model.clone(),
             tip: tip.into(),
@@ -2642,29 +2651,6 @@ impl Screen {
         self.cement_session_update(format!("Model changed to {}{scope}", self.model));
     }
 
-    /// `/clear`: drop the visible transcript, keeping only the durable session
-    /// header. The session stays anchored — resumed history and later
-    /// `cement_session_update` notes still stack under the same root header —
-    /// and `model` (a `Screen` field, not a cemented block) survives untouched.
-    ///
-    /// The live region is deliberately preserved: an in-flight turn keeps
-    /// streaming, and its output cements onto the freshly cleared transcript
-    /// when it settles. The idle "session preserves itself" invariant only
-    /// concerns durable scrollback, not the active region.
-    ///
-    /// `next_cement_id` is NOT reset. Cement ids index `expanded_items`
-    /// (expansion companions) and feed the renderer's emit-once watermark,
-    /// which compares ids monotonically; recycling a cleared id could re-append
-    /// stale rows. Ids keep increasing instead, which is also why the stale
-    /// `expanded_items` entries are dropped here — their items are gone for
-    /// good.
-    pub(crate) fn clear_transcript(&mut self) {
-        self.transcript
-            .cemented
-            .retain(|item| matches!(item.content, LiveContent::SessionHeader { .. }));
-        self.transcript.expanded_items.clear();
-    }
-
     fn cement_session_update(&mut self, message: String) {
         if !self
             .transcript
@@ -2674,155 +2660,13 @@ impl Screen {
         {
             return;
         }
-        self.cement(LiveContent::SessionUpdate(message));
+        self.transcript.cement(LiveContent::SessionUpdate(message));
     }
 
     pub fn tick(&mut self) {
         if self.busy != BusyState::Idle {
             self.tick = self.tick.wrapping_add(1);
         }
-    }
-    /// Expand the most recent clipped block that does NOT already have an
-    /// expansion companion — a truncated `ToolComplete` (output exceeding
-    /// `MAX_TOOL_BODY_LINES`), a `ToolGroup` (whose members' bodies are hidden
-    /// entirely), or a reasoning block the 3-row window can clip — by cementing
-    /// a NEW `ToolExpanded` / `ToolGroupExpanded` / `ReasoningExpanded` item
-    /// holding the full content. Tools and thinking share one key and one
-    /// ordering: `ctrl+o` means "show me all of the last thing I could only
-    /// partly see", and repeated presses walk backwards through the transcript.
-    ///
-    /// Returns `false` (no-op, no cement, no status flash) when nothing clipped
-    /// is left unexpanded — the caller stays silent.
-    pub fn expand_latest(&mut self) -> bool {
-        let item = self.transcript.cemented.iter().rev().find(|item| {
-            !self.transcript.expanded_items.contains(&item.id)
-                && (item.content.is_expandable_tool() || item.content.is_clippable_reasoning())
-        });
-        let Some(item) = item else {
-            return false;
-        };
-        let id = item.id;
-        let Some(expansion) = expansion_of(&item.content) else {
-            return false;
-        };
-        self.cement(expansion);
-        self.transcript.expanded_items.insert(id);
-        true
-    }
-
-    /// Expand the n-th (1-based) expandable block in chronological order, for
-    /// `/expand <n>`. Unconditional selection: `/expand 1` twice appends a
-    /// second companion (explicit is explicit). The target id is still recorded
-    /// so a later `ctrl+o` won't re-pick it. Returns `false` (silent no-op) for
-    /// `n == 0` or an out-of-range ordinal.
-    ///
-    /// A group is selected whole; there is no syntax for a single member.
-    pub fn expand_tool(&mut self, n: usize) -> bool {
-        if n == 0 {
-            return false;
-        }
-        let expandable = self.expandable_items();
-        let Some(item) = expandable.get(n - 1) else {
-            return false;
-        };
-        let id = item.id;
-        let Some(expansion) = expansion_of(&item.content) else {
-            return false;
-        };
-        self.cement(expansion);
-        self.transcript.expanded_items.insert(id);
-        true
-    }
-
-    /// Expandable cemented items in chronological order: tools whose body
-    /// exceeds the budget for their kind of result (see
-    /// `toolview::is_truncated`) and groups, which hide every member's body.
-    /// The renderer prefixes each with a `#n` ordinal computed from this
-    /// ordering, keeping `/expand <n>` discoverable.
-    fn expandable_items(&self) -> Vec<&CementedItem> {
-        self.transcript
-            .cemented
-            .iter()
-            .filter(|item| item.content.is_expandable_tool())
-            .collect()
-    }
-
-    fn cement_activity_segment(&mut self) {
-        let activity = match std::mem::replace(&mut self.transcript.live, LiveContent::Empty) {
-            LiveContent::Activity(activity) => activity,
-            other => {
-                self.transcript.live = other;
-                return;
-            }
-        };
-        if activity.has_content() {
-            self.cement(LiveContent::ActivityReceipt(activity));
-        }
-    }
-
-    pub fn cement_live(&mut self) {
-        let content = std::mem::replace(&mut self.transcript.live, LiveContent::Empty);
-        match content {
-            LiveContent::Activity(activity) if activity.has_content() => {
-                self.cement(LiveContent::ActivityReceipt(activity));
-            }
-            content if !matches!(content, LiveContent::Empty | LiveContent::Spinner { .. }) => {
-                self.cement(content);
-            }
-            _ => {}
-        }
-    }
-
-    /// Cement only as much of the live region as stands alone, keeping the rest
-    /// live. This is the overflow transition, and the only cement that happens
-    /// while content is still arriving — every other caller cements at a
-    /// natural end, where the whole block is already complete.
-    ///
-    /// Markdown is the case that matters. Cement is appended to terminal
-    /// scrollback and never revised, so cementing a prefix that ends mid-table,
-    /// mid-fence, or mid-word leaves two halves the renderer treats as
-    /// separate documents: the table grows a second header, a numbered list
-    /// restarts, an unclosed fence swallows what follows. Splitting only at a
-    /// paragraph boundary keeps each cemented piece a valid document.
-    ///
-    /// When nothing can be split off safely this cements nothing and the
-    /// viewport clips the live region instead — a briefly oversized tail is
-    /// recoverable on the next frame, corrupted scrollback is not.
-    pub(crate) fn cement_live_prefix(&mut self) {
-        let split = match &self.transcript.live {
-            LiveContent::Markdown(markdown) => paragraph_boundary(markdown),
-            // An in-flight rail is the activity equivalent of a mid-fence
-            // split: cementing it freezes `•` rows into scrollback that no
-            // later result can revise, and on a short viewport this fires
-            // repeatedly within one turn — which is how the same call reached
-            // three copies. Clipping an oversized tail is recoverable on the
-            // next frame; corrupted scrollback is not.
-            LiveContent::Activity(_) if self.has_unresolved_rail() => return,
-            _ => {
-                self.cement_live();
-                return;
-            }
-        };
-        let Some(at) = split else {
-            return;
-        };
-        let LiveContent::Markdown(markdown) = &mut self.transcript.live else {
-            unreachable!("only the markdown arm reaches here");
-        };
-        let rest = markdown.split_off(at);
-        let settled = std::mem::replace(markdown, rest);
-        self.cement(LiveContent::Markdown(settled));
-    }
-
-    fn cement(&mut self, content: LiveContent) {
-        self.cement_railed(content, None);
-    }
-
-    fn cement_railed(&mut self, content: LiveContent, rail: Option<Rail>) {
-        let mut item = CementedItem::new(self.transcript.next_cement_id, content);
-        item.rail = rail;
-        self.transcript.cemented.push(item);
-        self.transcript.next_cement_id = self.transcript.next_cement_id.saturating_add(1);
     }
 }
 
