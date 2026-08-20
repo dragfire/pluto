@@ -7,7 +7,7 @@ use pluto_engine::agent::{
     AgentEvent, BudgetKind, BudgetUsage, BudgetWarning, ToolBatchCall, ToolStatus,
 };
 
-use crate::ui::plan::extract_plan_artifact;
+use crate::ui::plan::{PlanExtractError, extract_plan_artifact};
 
 use super::{ActivityDetail, ActivityState, BusyState, LiveContent, Screen};
 
@@ -172,8 +172,19 @@ impl Screen {
         // explicitly contains a valid final artifact opens the handoff; an
         // ordinary discussion response has already been rendered and should
         // end like any other completed turn.
-        if let Some(artifact) = extract_plan_artifact(&response) {
-            self.open_plan_handoff(artifact);
+        match extract_plan_artifact(&response) {
+            Ok(artifact) => self.open_plan_handoff(artifact),
+            // An ordinary discussion response has already been rendered and
+            // ends like any other completed turn.
+            Err(PlanExtractError::NoPlanSection) => {}
+            // The model ended on a plan and the artifact was rejected. Say so:
+            // silence here looks exactly like a handoff modal that failed to
+            // open, and the reason is only recoverable from the session store.
+            Err(error) => self
+                .transcript
+                .cement(LiveContent::Notice(format!(
+                    "Plan handoff unavailable: {error}. Ask for the plan again as a final \"## Implementation Plan\" section."
+                ))),
         }
     }
 
