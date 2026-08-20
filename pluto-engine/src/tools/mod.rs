@@ -25,7 +25,7 @@ pub enum ToolConfigError {
     WebSearch(#[from] web_search::WebSearchError),
 }
 
-pub use context::{ApprovalPolicy, ExecutionContext, ExecutionPolicy};
+pub use context::{ApprovalPolicy, ExecutionContext, ExecutionPolicy, WorkspacePath};
 pub use grants::{GrantKey, GrantScope, PermissionRule};
 pub use sandbox::{ExternalRunnerConfig, SandboxBackend};
 pub use session_changes::{ChangeKind, ChangeLedgerHandle, DiffError, DiffOutcome};

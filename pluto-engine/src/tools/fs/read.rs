@@ -100,10 +100,11 @@ impl Tool for ReadFileTool {
         let file_limit = ctx.policy().max_file_bytes();
         let forced = args.force;
         let path = target.clone();
-        let outcome =
-            tokio::task::spawn_blocking(move || read_file(target, args, output_limit, file_limit))
-                .await
-                .context("read_file worker failed")??;
+        let outcome = tokio::task::spawn_blocking(move || {
+            read_file(target.into_path_buf(), args, output_limit, file_limit)
+        })
+        .await
+        .context("read_file worker failed")??;
 
         // Only a complete, unranged read identifies the file well enough to
         // answer a later one. A window says nothing about the rest.
@@ -115,10 +116,10 @@ impl Tool for ReadFileTool {
         // must be able to tell the ledger to forget this path, or the ledger
         // keeps answering for a stub the model can no longer see.
         let metadata = Some(ToolResultMetadata {
-            artifact_path: path.display().to_string(),
+            artifact_path: path.as_path().display().to_string(),
         });
         if !forced
-            && let Some(previous) = ctx.previous_read(&path)
+            && let Some(previous) = ctx.previous_read(path.as_path())
             && previous.digest == identity.digest
         {
             // The bytes are already in the conversation. Resending them is how
@@ -130,14 +131,14 @@ impl Tool for ReadFileTool {
                      (sha256 {}, {} lines), so its content is omitted — the earlier read still \
                      stands. Pass force: true to read it again, or use start_line/end_line to \
                      look at a specific region.",
-                    path.display(),
+                    path.as_path().display(),
                     &identity.digest[..12],
                     identity.lines,
                 ),
                 metadata,
             });
         }
-        ctx.note_read(&path, identity.digest, identity.lines);
+        ctx.note_read(path.as_path(), identity.digest, identity.lines);
         Ok(ToolOutput {
             content: outcome.rendered,
             metadata,

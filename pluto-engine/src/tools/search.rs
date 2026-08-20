@@ -84,7 +84,7 @@ impl Tool for SearchFilesTool {
             return Err(anyhow::anyhow!("pattern must not be empty").into());
         }
         let root = match &args.path {
-            Some(path) => ctx.resolve_existing(path)?,
+            Some(path) => ctx.resolve_existing(path)?.into_path_buf(),
             None => ctx.workspace_root.clone(),
         };
         let output_limit = ctx.policy().max_output_bytes();

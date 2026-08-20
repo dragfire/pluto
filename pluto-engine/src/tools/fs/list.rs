@@ -81,7 +81,7 @@ impl Tool for ListDirectoryTool {
             return Err(anyhow::anyhow!("max_depth must not exceed {MAX_DEPTH}").into());
         }
         let root = match &args.absolute_path {
-            Some(path) => ctx.resolve_existing(path)?,
+            Some(path) => ctx.resolve_existing(path)?.into_path_buf(),
             None => ctx.workspace_root.clone(),
         };
         let output_limit = ctx.policy().max_output_bytes();

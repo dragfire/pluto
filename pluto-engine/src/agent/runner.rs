@@ -746,15 +746,17 @@ impl AgentRunner {
         &self,
         path: Option<&str>,
     ) -> anyhow::Result<Vec<crate::tools::DiffOutcome>> {
-        let root = self.execution_context.workspace_root.clone();
         let handle = self.execution_context.change_handle();
-        let selected = path.map(String::from);
+        // Resolve here, where the `ExecutionContext` is: the ledger module has
+        // no business owning a second copy of the workspace confinement rules.
+        let selected =
+            path.map(|raw| (raw.to_string(), self.execution_context.resolve_lookup(raw)));
         let outcomes = tokio::task::spawn_blocking(move || match selected {
-            Some(raw) => {
-                let outcome = crate::tools::session_changes::render_change(handle, &root, &raw);
+            Some((raw, key)) => {
+                let outcome = crate::tools::session_changes::render_change(handle, &raw, key);
                 vec![outcome]
             }
-            None => crate::tools::session_changes::render_changes(handle, &root),
+            None => crate::tools::session_changes::render_changes(handle),
         })
         .await?;
         Ok(outcomes)

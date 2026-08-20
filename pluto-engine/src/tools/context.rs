@@ -198,6 +198,65 @@ pub struct ExecutionContext {
     changes: ChangeLedger,
 }
 
+/// An absolute path that has been resolved against the workspace root.
+///
+/// Constructible only by [`ExecutionContext`]'s resolvers, so *holding* one is
+/// proof of the two properties its consumers would otherwise each have to
+/// re-check: the path is canonical, and it lies inside the workspace root.
+/// Canonical matters more than it looks — on macOS the temp and home trees are
+/// symlinked (`/var` -> `/private/var`), so a path that reads correctly can
+/// still fail to share the root's prefix.
+///
+/// The workspace-relative form is computed once here rather than by
+/// `strip_prefix` at each display site, which is what lets the change ledger
+/// drop its "this should never happen" branch entirely.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WorkspacePath {
+    absolute: PathBuf,
+    relative: PathBuf,
+}
+
+impl WorkspacePath {
+    /// The absolute, canonical path.
+    pub fn as_path(&self) -> &Path {
+        &self.absolute
+    }
+
+    /// The path relative to the workspace root — what a user should see.
+    pub fn relative(&self) -> &Path {
+        &self.relative
+    }
+
+    /// The workspace-relative path as a display string.
+    pub fn display_relative(&self) -> String {
+        self.relative.to_string_lossy().into_owned()
+    }
+
+    /// Consume into the owned absolute path, for callers that need a `PathBuf`
+    /// to walk from.
+    pub fn into_path_buf(self) -> PathBuf {
+        self.absolute
+    }
+}
+
+/// Derefs to `Path` the way `PathBuf` does, so a resolved path is usable
+/// anywhere a `&Path` is expected. This costs nothing in safety: the guarantee
+/// lives in *construction*, which stays private to `ExecutionContext`, not in
+/// withholding read access to the bytes.
+impl std::ops::Deref for WorkspacePath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.absolute
+    }
+}
+
+impl AsRef<Path> for WorkspacePath {
+    fn as_ref(&self) -> &Path {
+        &self.absolute
+    }
+}
+
 impl ExecutionContext {
     /// A context under `ExecutionPolicy::default()`, whose limits are sized
     /// for tests: a 4 KiB output budget truncates ordinary source files
@@ -247,7 +306,7 @@ impl ExecutionContext {
     pub fn forget_read(&self, raw_path: &str) {
         match self.resolve_existing(raw_path) {
             Ok(path) => {
-                self.ledger().remove(&path);
+                self.ledger().remove(path.as_path());
             }
             // A path that no longer resolves cannot be read either, so its
             // ledger entry is unreachable rather than wrong.
@@ -316,11 +375,37 @@ impl ExecutionContext {
         })
     }
 
-    pub fn resolve_sandboxed(&self, raw: &str) -> Result<PathBuf> {
+    /// The single place a [`WorkspacePath`] comes into existence. `absolute`
+    /// must already have passed `ensure_in_workspace`, which is what makes the
+    /// `strip_prefix` below infallible in practice; it is still handled rather
+    /// than unwrapped, because a silent panic here would be a sandbox escape
+    /// reported as a crash.
+    fn workspace_path(&self, raw: &str, absolute: PathBuf) -> Result<WorkspacePath> {
+        let relative = absolute
+            .strip_prefix(&self.workspace_root)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Permission denied: '{}' resolves outside workspace root '{}'",
+                    raw,
+                    self.workspace_root.display()
+                )
+            })?
+            .to_path_buf();
+        Ok(WorkspacePath { absolute, relative })
+    }
+
+    /// Resolve `raw` for a *lookup* rather than an operation: the same
+    /// canonicalization and confinement, but a miss is `None` instead of an
+    /// error, because "not a path this session touched" is an ordinary answer.
+    pub fn resolve_lookup(&self, raw: &str) -> Option<WorkspacePath> {
+        self.resolve_existing(raw).ok()
+    }
+
+    pub fn resolve_sandboxed(&self, raw: &str) -> Result<WorkspacePath> {
         self.resolve_existing(raw)
     }
 
-    pub fn resolve_existing(&self, raw: &str) -> Result<PathBuf> {
+    pub fn resolve_existing(&self, raw: &str) -> Result<WorkspacePath> {
         let candidate = self.candidate(raw)?;
         // Names the root on failure. A caller that guessed the wrong absolute
         // path gets the right one here and recovers on its next call, rather
@@ -335,10 +420,10 @@ impl ExecutionContext {
             )
         })?;
         self.ensure_in_workspace(raw, &canonical)?;
-        Ok(canonical)
+        self.workspace_path(raw, canonical)
     }
 
-    pub fn resolve_write_target(&self, raw: &str) -> Result<PathBuf> {
+    pub fn resolve_write_target(&self, raw: &str) -> Result<WorkspacePath> {
         let candidate = self.candidate(raw)?;
         let mut ancestor = candidate.as_path();
         let mut missing = Vec::new();
@@ -357,7 +442,7 @@ impl ExecutionContext {
             resolved.push(component);
         }
         self.ensure_in_workspace(raw, &resolved)?;
-        Ok(resolved)
+        self.workspace_path(raw, resolved)
     }
 
     fn candidate(&self, raw: &str) -> Result<PathBuf> {
@@ -460,7 +545,7 @@ mod tests {
         File::create(&file_path).unwrap();
 
         let resolved = ctx.resolve_sandboxed("test.txt").unwrap();
-        assert_eq!(resolved, fs::canonicalize(file_path).unwrap());
+        assert_eq!(resolved.as_path(), fs::canonicalize(file_path).unwrap());
     }
 
     #[test]
@@ -470,7 +555,7 @@ mod tests {
         File::create(&file_path).unwrap();
 
         let resolved = ctx.resolve_sandboxed(file_path.to_str().unwrap()).unwrap();
-        assert_eq!(resolved, fs::canonicalize(file_path).unwrap());
+        assert_eq!(resolved.as_path(), fs::canonicalize(file_path).unwrap());
     }
 
     /// A caller that guessed the wrong root learns the right one from the
@@ -555,7 +640,7 @@ mod tests {
 
         let resolved = ctx.resolve_write_target("subdir/new_file.txt").unwrap();
         let expected = fs::canonicalize(&sub_dir).unwrap().join("new_file.txt");
-        assert_eq!(resolved, expected);
+        assert_eq!(resolved.as_path(), expected);
     }
 
     #[test]
@@ -576,7 +661,7 @@ mod tests {
         fs::create_dir(&real).unwrap();
         symlink(&real, dir.path().join("internal")).unwrap();
         assert_eq!(
-            ctx.resolve_write_target("internal/file").unwrap(),
+            ctx.resolve_write_target("internal/file").unwrap().as_path(),
             fs::canonicalize(&real).unwrap().join("file")
         );
         symlink("/tmp", dir.path().join("escape")).unwrap();
