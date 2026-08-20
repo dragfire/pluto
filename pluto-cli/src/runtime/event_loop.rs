@@ -880,7 +880,8 @@ async fn handle_ui_message(
                 | UiCommand::ProviderSetupFinished(_)
                 | UiCommand::ResumePicker(_)
                 | UiCommand::PermissionsPicker(_)
-                | UiCommand::GrantRevoked(_) => PromptDispatch::SubmitToRunner,
+                | UiCommand::GrantRevoked(_)
+                | UiCommand::DiffScanned(_) => PromptDispatch::SubmitToRunner,
             };
             (
                 state.reduce(UiEvent::App(PlutoEvent::Command(command))),

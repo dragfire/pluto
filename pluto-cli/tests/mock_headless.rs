@@ -326,3 +326,57 @@ fn the_recorded_session_fixture_carries_nothing_personal() {
         "the fixture must contain turns"
     );
 }
+/// `/diff --path` surfaces a real end-to-end session: a scripted model calls
+/// the *real* `write_file` against the workspace, the run completes with
+/// `--diff <path>`, and the recorded `session_diff` event carries the actual
+/// hunks the engine produced — not a capture-only representation in the
+/// report. A missing `record_change` wiring would leave the product with no
+/// change ledger entry and this test empty, which is the point.
+#[test]
+fn headless_diff_records_real_hunks_from_a_scripted_write() {
+    let mock = MockLlm::serving(&[
+        Turn::text("Writing the file.").calling(
+            "write_file",
+            "w1",
+            json!({"absolute_path": "f.txt", "content": "alpha\nbeta\n"}),
+        ),
+        Turn::text("Done."),
+    ]);
+    let run = Headless::new(&mock)
+        .arg("--diff")
+        .arg("f.txt")
+        .run("create f.txt with two lines");
+
+    let Some(record) = run
+        .events
+        .iter()
+        // `run.events` holds the already-unwrapped inner event, not the
+        // `{schema_version, event}` record the log file stores, so `kind` is a
+        // top-level key here — the same shape `summary()` renders.
+        .find(|event| event["kind"] == "session_diff")
+    else {
+        panic!("no session_diff event recorded:\n{}", run.summary());
+    };
+    let files = record["files"].as_array().expect("a files list");
+    assert!(
+        files.iter().any(|file| file["path"] == "f.txt"),
+        "expected the written path in the session diff:\n{}",
+        run.summary()
+    );
+    let diff = files
+        .iter()
+        .find(|file| file["path"] == "f.txt")
+        .expect("the written file")["diff"]
+        .as_str()
+        .expect("diff text");
+    // A create diffs against an empty floor, so the written lines read as
+    // insertions — real hunks, not placeholders.
+    assert!(diff.contains("+alpha"), "{diff}");
+    assert!(diff.contains("+beta"), "{diff}");
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+}

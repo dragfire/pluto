@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use super::sandbox::{ExternalRunnerConfig, SandboxBackend};
+use super::session_changes::{ChangeLedger, ChangeLedgerHandle};
 
 const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -194,6 +195,7 @@ pub struct ExecutionContext {
     policy: ExecutionPolicy,
     read_ledger: ReadLedger,
     artifact_ledger: ArtifactLedger,
+    changes: ChangeLedger,
 }
 
 impl ExecutionContext {
@@ -217,6 +219,7 @@ impl ExecutionContext {
             policy,
             read_ledger: ReadLedger::default(),
             artifact_ledger: ArtifactLedger::default(),
+            changes: ChangeLedger::default(),
         }
     }
 
@@ -263,6 +266,15 @@ impl ExecutionContext {
     /// second is judged stale against a change its own sibling just made.
     pub fn read_ledger_handle(&self) -> ReadLedgerHandle {
         ReadLedgerHandle(Arc::clone(&self.read_ledger))
+    }
+
+    /// A handle to the change ledger, for the same placement reason as
+    /// [`Self::read_ledger_handle`]: `write_file`/`edit_file` records a path's
+    /// session change inside the mutation lock it already holds, and `/diff`
+    /// reads it back under the same handle so capture and render share one
+    /// accumulator rather than racing two.
+    pub fn change_handle(&self) -> ChangeLedgerHandle {
+        ChangeLedgerHandle::wrap(Arc::clone(&self.changes))
     }
 
     /// The ledger is a cache, so a panic in another thread must not take reads

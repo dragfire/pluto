@@ -734,6 +734,32 @@ impl AgentRunner {
         Ok(())
     }
 
+    /// Render `/`: the cumulative workspace changes this session's tracked
+    /// tools made, optionally narrowed to one path.
+    ///
+    /// The engine owns capture and composition; this is the one surface a
+    /// frontend calls. The filesystem reads run under `spawn_blocking` so the
+    /// async caller never stalls on disk while the actor loop is live. A path
+    /// that resolves to nothing the session touched yields a `NotTracked`
+    /// outcome rather than an empty view.
+    pub async fn workspace_diff(
+        &self,
+        path: Option<&str>,
+    ) -> anyhow::Result<Vec<crate::tools::DiffOutcome>> {
+        let root = self.execution_context.workspace_root.clone();
+        let handle = self.execution_context.change_handle();
+        let selected = path.map(String::from);
+        let outcomes = tokio::task::spawn_blocking(move || match selected {
+            Some(raw) => {
+                let outcome = crate::tools::session_changes::render_change(handle, &root, &raw);
+                vec![outcome]
+            }
+            None => crate::tools::session_changes::render_changes(handle, &root),
+        })
+        .await?;
+        Ok(outcomes)
+    }
+
     fn validate_configuration(&self) -> Result<()> {
         // No budget check here: every `PromptTurnBudget` limit is a `NonZero`,
         // so "this agent may not do anything" fails at deserialization rather

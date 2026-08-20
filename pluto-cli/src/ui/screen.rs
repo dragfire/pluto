@@ -26,6 +26,7 @@ use pluto_engine::agent::{
 };
 use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
 use pluto_engine::history::{HistoryEntry, Message as StoredMessage, Role, ToolOutcome};
+use pluto_engine::tools::{DiffError, DiffOutcome};
 
 use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, PlanHandoffChoice, SessionLaunch, UiEffect};
@@ -1138,6 +1139,65 @@ impl Screen {
     /// the config, and reported here, which owns the transcript.
     pub fn note_session(&mut self, message: &str) {
         self.cement_session_update(message.to_string());
+    }
+
+    /// Render `/diff`: turn the engine's per-path outcomes into cemented
+    /// blocks. A changed path becomes a themed, collapsible mutation block
+    /// (reusing the synthetic `diff` tool name so `toolview` renders the real
+    /// colored rows); no changes becomes a muted notice; and a lone `NotTracked`
+    /// becomes the corresponding muted notice rather than an empty view.
+    pub fn cement_session_diff(&mut self, outcomes: Vec<DiffOutcome>) {
+        if outcomes.is_empty() {
+            self.transcript.cement(LiveContent::Notice(
+                "No workspace changes this session.".to_string(),
+            ));
+            return;
+        }
+        if outcomes.len() == 1 {
+            match &outcomes[0] {
+                DiffOutcome::Error { path, error, .. } if *error == DiffError::NotTracked => {
+                    self.transcript.cement(LiveContent::Notice(format!(
+                        "No changes for {} in this session",
+                        path,
+                    )));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        for outcome in outcomes {
+            match outcome {
+                DiffOutcome::Rendered {
+                    path,
+                    operation,
+                    diff,
+                } => {
+                    let report = serde_json::json!({
+                        "operation": operation.report_operation(),
+                        "path": path.clone(),
+                        "lines_added": diff.lines_added,
+                        "lines_removed": diff.lines_removed,
+                        "diff": diff.text,
+                        "diff_truncated": diff.truncated,
+                    })
+                    .to_string();
+                    self.transcript.cement(LiveContent::ToolComplete {
+                        name: "diff".to_string(),
+                        args: path.clone(),
+                        output: report,
+                        status: ToolStatus::Ok,
+                    });
+                }
+                DiffOutcome::Error { path, error } => {
+                    self.transcript.cement(LiveContent::ToolComplete {
+                        name: "diff".to_string(),
+                        args: path.clone(),
+                        output: format!("{}: {error}", path),
+                        status: ToolStatus::Err,
+                    });
+                }
+            }
+        }
     }
 
     /// A provider was configured mid-session and the registry now has
@@ -3516,7 +3576,7 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 13);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 14);
         assert!(screen.palette_enter_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/provider ");
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 1);

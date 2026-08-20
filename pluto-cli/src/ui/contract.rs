@@ -89,9 +89,14 @@ pub enum UiCommand {
     /// `/permissions` picker. Same handoff as `ResumePicker`.
     PermissionsPicker(Vec<GrantChoice>),
     /// A grant was revoked in the store; the overlay may now drop its row.
-    /// Carries the id rather than "the selected row" so a selection that moved
-    /// while the delete was in flight cannot remove the wrong one.
+    /// Carries the id so a selection that moved while the delete was in flight
+    /// cannot remove the wrong one.
     GrantRevoked(String),
+    /// The runtime rendered this session's cumulative workspace changes (or an
+    /// ask for a single path came back with no diffable history). Cemented as
+    /// mutation blocks per changed path, or a muted notice when there is
+    /// nothing to show.
+    DiffScanned(Vec<pluto_engine::tools::DiffOutcome>),
 }
 
 /// Whether the bridge already dispatched a `Prompt` to the agent runner and
@@ -185,6 +190,13 @@ pub enum UiEffect {
     /// for a successful one.
     RevokeGrant {
         id: String,
+    },
+    /// `/diff`: ask the runtime to render this session's workspace changes.
+    /// The blocks come back as `UiCommand::DiffScanned`, split across the
+    /// effect boundary for the same reason `/resume` is: the reducer never
+    /// reads the filesystem or store itself.
+    Diff {
+        path: Option<String>,
     },
     /// Complete a built-in plan handoff. The screen consumes the choice and
     /// only the resulting switch or launch effect reaches the runtime.

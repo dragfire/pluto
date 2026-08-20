@@ -14,8 +14,8 @@ use crate::ui::agent_picker::AgentChoice;
 use crate::ui::command::{
     ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, COMPACT_COMMAND,
     CommandDescriptor, CommandId, CommandOrigin, CommandPath, CommandRegistry,
-    CommandRegistryBuilder, EXPAND_COMMAND, EnumSchema, EnumValue, GroupDescriptor, GroupId,
-    LAYOUT_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND,
+    CommandRegistryBuilder, DIFF_COMMAND, EXPAND_COMMAND, EnumSchema, EnumValue, GroupDescriptor,
+    GroupId, LAYOUT_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND,
     PROVIDER_ADD_COMMAND, QUIT_COMMAND, RESUME_COMMAND, RegistryError, STATUSLINE_COMMAND,
     THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
@@ -213,6 +213,12 @@ pub fn builtin_registry(
             &["resume"],
             "resume a past session",
             ArgumentSchema::None,
+        )?,
+        command(
+            DIFF_COMMAND,
+            &["diff"],
+            "show this session's workspace changes",
+            ArgumentSchema::OptionalText,
         )?,
         command(
             PERMISSIONS_COMMAND,

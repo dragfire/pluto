@@ -4,8 +4,8 @@ use std::fmt;
 
 use super::{
     ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, CLEAR_COMMAND, COMPACT_COMMAND, CommandId,
-    CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem, EXPAND_COMMAND,
-    LAYOUT_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND,
+    CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem, DIFF_COMMAND,
+    EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND,
     PROVIDER_ADD_COMMAND, ParsedArgument, QUIT_COMMAND, RESUME_COMMAND, THEME_SELECT_COMMAND,
     YOLO_COMMAND,
 };
@@ -100,6 +100,7 @@ enum DispatchPlan {
     ProviderAdd,
     Resume,
     Permissions,
+    Diff(Option<String>),
     Clear,
     Yolo,
     Activity(ActivityDetail),
@@ -203,6 +204,15 @@ pub(crate) fn dispatch(
             no_arguments(&invocation, "permissions accepts no arguments")?;
             DispatchPlan::Permissions
         }
+        DIFF_COMMAND => match invocation.arguments() {
+            [] => DispatchPlan::Diff(None),
+            [ParsedArgument::Text(path)] => DispatchPlan::Diff(Some(path.clone())),
+            _ => {
+                return Err(DispatchError::InvalidInvocation(
+                    "diff accepts at most one path".into(),
+                ));
+            }
+        },
         CLEAR_COMMAND => {
             no_arguments(&invocation, "clear accepts no arguments")?;
             DispatchPlan::Clear
@@ -288,6 +298,13 @@ pub(crate) fn dispatch(
             screen.clear_input_and_dismiss();
             vec![UiEffect::OpenResumePicker]
         }
+        DispatchPlan::Diff(path) => {
+            screen.clear_input_and_dismiss();
+            // The /diff blocks are rendered by the runtime from the engine's
+            // change ledger; dispatch only asks, and the blocks arrive as
+            // `UiCommand::DiffScanned`.
+            vec![UiEffect::Diff { path }]
+        }
         DispatchPlan::Permissions => {
             // Same split as `/resume`: the grant list is an async store read,
             // so the overlay opens on the runtime's answer.
@@ -336,9 +353,9 @@ mod tests {
     use super::{DispatchError, dispatch};
     use crate::ui::command::{
         AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, CommandDescriptor, CommandId,
-        CommandInvocation, CommandOrigin, CommandPath, CommandRegistryBuilder, MODEL_SAVE_COMMAND,
-        MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, RESUME_COMMAND, YOLO_COMMAND,
-        builtin_registry, test_registry,
+        CommandInvocation, CommandOrigin, CommandPath, CommandRegistryBuilder, DIFF_COMMAND,
+        MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument,
+        RESUME_COMMAND, YOLO_COMMAND, builtin_registry, test_registry,
     };
     use crate::ui::contract::UiEffect;
     use crate::ui::provider_setup::ProviderOption;
@@ -449,6 +466,46 @@ mod tests {
             Err(DispatchError::InvalidInvocation(_))
         ));
         assert_eq!(screen.input_chars(), "/resume extra");
+    }
+
+    /// `/diff` is a pure effect emission: clear the composer and ask the
+    /// runtime to render the change blocks, with the optional path carried
+    /// through to the effect.
+    #[test]
+    fn dispatch_diff_emits_the_diff_effect_with_and_without_a_path() {
+        let registry = test_registry();
+
+        let mut screen = Screen::new();
+        screen.input = "/diff".to_string();
+        let effects = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(CommandId::new(DIFF_COMMAND).unwrap(), Vec::new()),
+        )
+        .expect("diff dispatch");
+        assert_eq!(effects, vec![UiEffect::Diff { path: None }]);
+        assert!(
+            screen.input_chars().is_empty(),
+            "the command line is consumed"
+        );
+
+        let mut screen = Screen::new();
+        screen.input = "/diff src/a.rs".to_string();
+        let tracked = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(
+                CommandId::new(DIFF_COMMAND).unwrap(),
+                vec![ParsedArgument::Text("src/a.rs".to_string())],
+            ),
+        )
+        .expect("path diff dispatch");
+        assert_eq!(
+            tracked,
+            vec![UiEffect::Diff {
+                path: Some("src/a.rs".to_string())
+            }]
+        );
     }
 
     #[test]

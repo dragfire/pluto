@@ -14,6 +14,7 @@ use crate::tools::fs::{
     atomic_persist, check_expected_digest, mutation_lock, mutation_report, revalidate_target,
     sha256_bytes, validate_digest,
 };
+use crate::tools::session_changes::{ChangeKind, ChangeLedgerHandle, record_change};
 use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
 
 #[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
@@ -76,9 +77,10 @@ impl Tool for WriteFileTool {
         let workspace = ctx.workspace_root.clone();
         let max_file_bytes = ctx.policy().max_file_bytes();
         let ledger = ctx.read_ledger_handle();
+        let changes = ctx.change_handle();
         let artifact_path = target.clone();
         let report = tokio::task::spawn_blocking(move || {
-            write_file(target, workspace, args, max_file_bytes, ledger)
+            write_file(target, workspace, args, max_file_bytes, ledger, changes)
         })
         .await
         .context("write_file worker failed")??;
@@ -100,6 +102,7 @@ fn write_file(
     args: WriteFileArgs,
     limit: usize,
     ledger: ReadLedgerHandle,
+    changes: ChangeLedgerHandle,
 ) -> Result<String> {
     let lock = mutation_lock(&target);
     let _guard = lock
@@ -152,6 +155,15 @@ fn write_file(
         &workspace,
         args.expected_sha256.as_deref(),
     )?;
+    // Captured here, still holding the per-path mutation lock, so `/diff`
+    // reports this write as one cumulative change against the session floor.
+    // `append` targets an existing file, hence `Modified`; only `create`
+    // establishes a file that was not there.
+    let kind = match args.mode {
+        WriteMode::Create => ChangeKind::Created,
+        WriteMode::Overwrite | WriteMode::Append => ChangeKind::Modified,
+    };
+    record_change(changes, &target, &previous, kind, &updated);
     let operation = match args.mode {
         WriteMode::Overwrite => "overwrite",
         WriteMode::Create => "create",

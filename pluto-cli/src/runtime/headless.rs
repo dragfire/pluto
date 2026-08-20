@@ -21,11 +21,24 @@ use crate::config::ensure_config_file;
 use crate::paths::{config_path, credentials_path, migrate_workspace_config};
 
 /// v2 adds the `budget_exhausted` and `warning` kinds. v1 closed `kind` to a
-/// fixed enum, so those are not an additive change to it — a v1 consumer
+/// fixed enum so those were not an additive change to it — a v1 consumer
 /// validating against the published schema would reject the stream. The v1
 /// schema file stays on disk unchanged as the historical contract; the binary
 /// emits v2 only.
 const EVENT_SCHEMA: &str = "pluto.events/v2";
+
+/// One rendered `/diff` file in a `SessionDone` payload: the workspace-relative
+/// path, what the session did to it, and the unified diff against the session
+/// floor. This is the headless surface over the same engine query the TUI
+/// `/diff` block renders.
+#[derive(Serialize)]
+struct DiffBlock {
+    path: String,
+    operation: String,
+    lines_added: usize,
+    lines_removed: usize,
+    diff: String,
+}
 
 #[derive(Debug, Default)]
 struct RunArgs {
@@ -50,6 +63,9 @@ struct RunArgs {
     /// call then requires host approval, which headless has no channel for and
     /// therefore denies.
     no_sandbox: bool,
+    /// Narrows the recorded session diff to one path (`--diff <path>`); the
+    /// whole workspace's changes are recorded when absent.
+    diff: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +127,10 @@ enum EventData {
     },
     Error {
         message: String,
+    },
+    SessionDiff {
+        path: Option<String>,
+        files: Vec<DiffBlock>,
     },
     /// A budget could not be enforced as configured. Nonterminal — the run
     /// continues and still reaches one of the terminal statuses below.
@@ -365,6 +385,10 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         return Ok(3);
                     }
                     AgentEvent::PromptTurnComplete { response: _ } => {
+                        // Record the request-end diff (when `--diff` was given)
+                        // before the terminal event, so a consumer sees the
+                        // final state this run produced.
+                        record_diff(args.diff, &runner, &mut recorder).await?;
                         recorder.record(EventData::Terminal { status: "completed" })?;
                         shutdown_actor(&runner, &mut loop_handle).await;
                         let mut stdout = std::io::stdout().lock();
@@ -410,6 +434,49 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
             }
         }
     }
+}
+
+/// Render the session's cumulative diff into the event stream when `--diff`
+/// asked for it. A no-op otherwise, so the flag and the default stay coupled.
+/// Rendered files only; the headless stream has no surface for per-file errors.
+/// A failure to render is logged and skipped, never fatal.
+async fn record_diff(
+    path: Option<String>,
+    runner: &Arc<pluto_engine::agent::AgentRunner>,
+    recorder: &mut Recorder,
+) -> Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let outcomes = match runner.workspace_diff(Some(&path)).await {
+        Ok(outcomes) => outcomes,
+        Err(error) => {
+            tracing::warn!(%error, "could not render --diff session changes");
+            return Ok(());
+        }
+    };
+    let files: Vec<DiffBlock> = outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            pluto_engine::tools::DiffOutcome::Rendered {
+                path,
+                operation,
+                diff,
+            } => Some(DiffBlock {
+                path: path.clone(),
+                operation: operation.report_operation().to_string(),
+                lines_added: diff.lines_added,
+                lines_removed: diff.lines_removed,
+                diff: diff.text.clone(),
+            }),
+            pluto_engine::tools::DiffOutcome::Error { .. } => None,
+        })
+        .collect();
+    recorder.record(EventData::SessionDiff {
+        path: Some(path),
+        files,
+    })?;
+    Ok(())
 }
 
 async fn shutdown_actor(
@@ -479,6 +546,7 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
             "--max-file-bytes" => {
                 parsed.max_file_bytes = Some(value.parse().context("invalid --max-file-bytes")?)
             }
+            "--diff" => parsed.diff = Some(value.clone()),
             _ => bail!("unknown pluto run argument: {flag}"),
         }
         index += 2;

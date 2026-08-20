@@ -18,6 +18,7 @@ use crate::tools::fs::{
     atomic_persist, check_expected_digest, mutation_lock, mutation_report, revalidate_target,
     sha256_bytes, validate_digest,
 };
+use crate::tools::session_changes::{ChangeKind, ChangeLedgerHandle, record_change};
 use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
 use rejection::Rejection;
 use trust::{Trust, Verdict};
@@ -80,11 +81,12 @@ impl Tool for EditFileTool {
         validate_digest(args.expected_sha256.as_deref())?;
         let target = ctx.resolve_existing(&args.absolute_path)?;
         let ledger = ctx.read_ledger_handle();
+        let changes = ctx.change_handle();
         let workspace = ctx.workspace_root.clone();
         let max_file_bytes = ctx.policy().max_file_bytes();
         let artifact_path = target.clone();
         let report = tokio::task::spawn_blocking(move || {
-            edit_file(target, workspace, args, max_file_bytes, ledger)
+            edit_file(target, workspace, args, max_file_bytes, ledger, changes)
         })
         .await
         .context("edit_file worker failed")??;
@@ -267,6 +269,7 @@ fn edit_file(
     args: EditFileArgs,
     limit: usize,
     ledger: ReadLedgerHandle,
+    changes: ChangeLedgerHandle,
 ) -> Result<String> {
     let lock = mutation_lock(&target);
     let _guard = lock
@@ -394,6 +397,9 @@ fn edit_file(
         &workspace,
         args.expected_sha256.as_deref(),
     )?;
+    // Recorded here, still holding the mutation lock, as a cumulative change
+    // against the session floor (the pre-session content that `text` holds).
+    record_change(changes, &target, text, ChangeKind::Modified, &output);
     // Refreshed before the lock is released, for the same reason the check
     // above happens under it: the model held the pre-image and authored the
     // diff, so it knows the post-image as well as a read would have told it,

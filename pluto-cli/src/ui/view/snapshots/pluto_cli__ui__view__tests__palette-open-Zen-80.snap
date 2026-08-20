@@ -1,5 +1,5 @@
 ---
-source: pluto-cli/src/ui/view.rs
+source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
 ────────────────────────────────────────────────────────────────────────────────
@@ -13,6 +13,7 @@ expression: "text.join(\"\\n\")"
   compact      choose conversation compaction
   expand       expand tool output
   resume       resume a past session
+  diff         show this session's workspace changes
   permissions  review and revoke saved approvals
   quit         exit pluto
   clear        clear the transcript

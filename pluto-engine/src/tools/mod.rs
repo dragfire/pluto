@@ -5,6 +5,7 @@ pub mod fs;
 pub mod grants;
 pub mod sandbox;
 pub mod search;
+pub mod session_changes;
 pub mod web_search;
 
 use std::{fmt, sync::Arc};
@@ -27,6 +28,7 @@ pub enum ToolConfigError {
 pub use context::{ApprovalPolicy, ExecutionContext, ExecutionPolicy};
 pub use grants::{GrantKey, GrantScope, PermissionRule};
 pub use sandbox::{ExternalRunnerConfig, SandboxBackend};
+pub use session_changes::{ChangeKind, ChangeLedgerHandle, DiffError, DiffOutcome};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

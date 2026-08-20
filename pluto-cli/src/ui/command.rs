@@ -30,6 +30,9 @@ pub const PERMISSIONS_COMMAND: &str = "pluto.session.permissions";
 pub const YOLO_COMMAND: &str = "pluto.ui.yolo";
 pub const ACTIVITY_COMMAND: &str = "pluto.ui.activity";
 pub const COMPACT_COMMAND: &str = "pluto.context.compact";
+/// Show this session's cumulative workspace changes. The optional argument is
+/// a single path to narrow the report to.
+pub const DIFF_COMMAND: &str = "pluto.session.diff";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CommandId(Arc<str>);
@@ -229,7 +232,13 @@ impl EnumSchema {
 pub enum ArgumentSchema {
     None,
     Enum(EnumSchema),
-    OptionalUnsigned { min: u64, max: Option<u64> },
+    OptionalUnsigned {
+        min: u64,
+        max: Option<u64>,
+    },
+    /// At most one free-text argument, kept whole (a path may contain a slash,
+    /// which `split_whitespace` preserves inside a single token).
+    OptionalText,
 }
 
 impl ArgumentSchema {
@@ -351,6 +360,7 @@ impl GroupDescriptor {
 pub enum ParsedArgument {
     Enum(Arc<str>),
     Unsigned(u64),
+    Text(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -671,6 +681,18 @@ pub fn parse(
                 vec![ParsedArgument::Unsigned(value)]
             }
         }
+        // The one optional positional argument: none, or exactly one. A second
+        // token is rejected so `/diff a b` cannot be miscounted as a path.
+        ArgumentSchema::OptionalText => {
+            if args.is_empty() {
+                Vec::new()
+            } else {
+                if args.len() > 1 {
+                    return Err(CommandParseError::ExtraArguments);
+                }
+                vec![ParsedArgument::Text(args[0].to_string())]
+            }
+        }
     };
     Ok(CommandInvocation::new(command.id().clone(), arguments))
 }
@@ -804,7 +826,7 @@ mod tests {
     #[test]
     fn builtins_are_catalog_backed_and_deterministic() {
         let registry = test_registry();
-        assert_eq!(registry.commands().len(), 13);
+        assert_eq!(registry.commands().len(), 14);
         assert_eq!(registry.commands()[0].path().display(), "/theme");
         let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
         let ArgumentSchema::Enum(values) = theme.schema() else {
@@ -1074,6 +1096,29 @@ mod tests {
         assert!(invocation.arguments().is_empty());
         assert!(matches!(
             parse(&registry, "/clear extra"),
+            Err(CommandParseError::ExtraArguments)
+        ));
+    }
+
+    /// `/diff` takes at most one free-text argument, kept whole (a path may
+    /// carry a slash); a second token is an error, not a second path.
+    #[test]
+    fn diff_parses_with_or_without_a_path() {
+        let registry = test_registry();
+        assert!(registry.command_by_str(DIFF_COMMAND).is_some());
+
+        let none = parse(&registry, "/diff").unwrap();
+        assert_eq!(none.command().as_str(), DIFF_COMMAND);
+        assert!(none.arguments().is_empty());
+
+        let tracked = parse(&registry, "/diff src/main.rs").unwrap();
+        assert_eq!(
+            tracked.arguments(),
+            &[ParsedArgument::Text("src/main.rs".to_string())]
+        );
+
+        assert!(matches!(
+            parse(&registry, "/diff a b"),
             Err(CommandParseError::ExtraArguments)
         ));
     }

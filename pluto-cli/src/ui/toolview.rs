@@ -75,6 +75,12 @@ pub(crate) enum KnownTool {
     EditFile,
     WriteFile,
     Bash,
+    /// The synthetic `/diff` block. Not an engine tool: `cement_session_diff`
+    /// emits a `LiveContent::ToolComplete` under this name so the mutation
+    /// renderer below draws its report the way it draws `write_file`/`edit_file`
+    /// results. It is excluded from the engine-registry cross-check for that
+    /// reason — the name cannot drift because no engine owns it.
+    Diff,
 }
 
 impl KnownTool {
@@ -85,9 +91,10 @@ impl KnownTool {
     }
 
     /// Whether this tool's result is the `mutation_report` JSON from
-    /// `pluto-engine`'s fs tools. Anything else is treated as opaque output.
+    /// `pluto-engine`'s `fs` tools, or the synthetic `/diff` variant. Anything
+    /// else is treated as opaque output.
     fn is_mutation(self) -> bool {
-        matches!(self, Self::WriteFile | Self::EditFile)
+        matches!(self, Self::WriteFile | Self::EditFile | Self::Diff)
     }
 
     /// Whether this tool's result is a `Listing` payload.
@@ -158,6 +165,10 @@ pub(crate) fn call_class(name: &str) -> CallClass {
         KnownTool::WriteFile => CallClass::Mutate {
             present: "Writing",
             past: "Wrote",
+        },
+        KnownTool::Diff => CallClass::Mutate {
+            present: "Changing",
+            past: "Changed",
         },
         KnownTool::Bash => CallClass::Shell {
             present: "Running",
@@ -867,8 +878,14 @@ fn is_hunk_header(line: &str) -> bool {
 /// same lines. A listing counts its rows rather than its serialized length, or
 /// the `/expand` ordinals would number tools the renderer did not truncate.
 pub(crate) fn is_truncated(name: &str, args: &str, output: &str) -> bool {
-    // A mutation renders its diff whole (`ToolView::budget` is `None`), so it is
-    // never expandable: `/expand` would reprint the rows already on screen.
+    // The synthetic `/diff` report's truncation survives in the report (an
+    // oversized baseline or an LCS that hit MAX_DIFF_LINES), so `diff` is the
+    // one mutation this predicate answers true for while the headline flags it.
+    if name == "diff" {
+        return mutation_report("diff", output).is_some_and(|report| report.diff_truncated);
+    }
+    // A mutation renders its diff whole (`ToolView::budget` is `None`), so it
+    // is never expandable: `/expand` would reprint the rows already on screen.
     // Whatever the engine cut is gone from the result entirely and no expansion
     // can recover it; the headline's ` (diff truncated)` is what says so.
     if mutation_report(name, output).is_some() {
@@ -1248,6 +1265,14 @@ fn call_identity(name: &str) -> Option<Identity> {
             is_path: true,
             default: None,
         },
+        // `/diff` names no actual file the way the fs tools do — its target is
+        // the report's workspace-relative path, which the mutation branch
+        // already reads. Treated as a path so a bare output falls back cleanly.
+        KnownTool::Diff => Identity {
+            keys: PATH_KEYS,
+            is_path: true,
+            default: None,
+        },
         // The one tool whose path is optional: omitting it means the workspace
         // root, which is what `.` names.
         KnownTool::ListDirectory => Identity {
@@ -1392,9 +1417,14 @@ mod tests {
     fn every_known_tool_exists_in_the_engine_registry() {
         use strum::IntoEnumIterator;
 
-        let registry = pluto_engine::tools::build_registry();
-        let registered = registry.exposed_tool_names(|_| true);
+        let root = pluto_engine::tools::build_registry();
+        let registered = root.exposed_tool_names(|_| true);
         for tool in KnownTool::iter() {
+            // `/diff` is synthetic (a transcript-only name), so there is no
+            // engine registry entry to pin against; the rest must round-trip.
+            if tool == KnownTool::Diff {
+                continue;
+            }
             let name: &'static str = tool.into();
             assert!(
                 registered.iter().any(|known| known == name),
@@ -1405,6 +1435,21 @@ mod tests {
             // `serialize_all` spelling matches what `parse` accepts.
             assert_eq!(KnownTool::parse(name), Some(tool));
         }
+    }
+
+    /// `/diff` blocks reuse the mutation renderer: a `Changed` headline over a
+    /// colored, numbered diff body, with the engine's truncation flag tracked
+    /// by the cheap predicate (unlike ordinary mutations, whose truncation is
+    /// purely the headline).
+    #[test]
+    fn the_diff_name_renders_as_a_mutation_and_tracks_engine_truncation() {
+        let view = tool_view("diff", "{}", &report("a\n-b\n+B", true));
+        assert!(view.headline.contains("Changed"), "{}", view.headline);
+        assert!(is_truncated("diff", "{}", &report("a\n-b\n+B", true)));
+        assert!(!is_truncated("diff", "{}", &report("a\n-b\n+B", false)));
+        // An ordinary mutation stays a whole-body render; only the diff report
+        // carries engine truncation forward.
+        assert!(!is_truncated("edit_file", "{}", &report("a\n-b\n+B", true)));
     }
 
     /// The body's rendered rows as plain text, gutter included.

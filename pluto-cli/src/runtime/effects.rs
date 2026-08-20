@@ -190,6 +190,10 @@ impl EffectDeps {
                 self.spawn_grant_revocation(id);
                 ExecutionOutcome::Continue
             }
+            UiEffect::Diff { path } => {
+                self.spawn_diff(path);
+                ExecutionOutcome::Continue
+            }
             UiEffect::PlanHandoff { .. } => {
                 tracing::warn!("plan handoff effect reached runtime without reducer resolution");
                 ExecutionOutcome::Continue
@@ -312,6 +316,34 @@ impl EffectDeps {
                 }
                 Err(error) => tracing::warn!(%error, grant = %id, "could not revoke the grant"),
             }
+        });
+    }
+
+    /// Render `/diff` and hand the blocks back as `UiCommand::DiffScanned`.
+    ///
+    /// The diff is an async engine read (the change ledger plus filesystem
+    /// holds) the reducer cannot perform, so it runs here and the blocks reach
+    /// the model on the bridge's turn — the same split `/resume` uses.
+    fn spawn_diff(&self, path: Option<String>) {
+        let runner = Arc::clone(&self.runner);
+        let control = self.control.clone();
+        self.spawn("session_diff", async move {
+            let outcomes = match runner.workspace_diff(path.as_deref()).await {
+                Ok(outcomes) => outcomes,
+                Err(error) => {
+                    // An infrastructure failure (a poisoned ledger) leaves no
+                    // changes to show; a typed error block is better, but the
+                    // empty diff is never silent while the terminal is open.
+                    tracing::warn!(%error, "could not render /diff");
+                    Vec::new()
+                }
+            };
+            deliver(
+                &control,
+                crate::ui::contract::UiCommand::DiffScanned(outcomes),
+                "session diff",
+            )
+            .await;
         });
     }
 

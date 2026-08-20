@@ -16,10 +16,14 @@ const MAX_DIFF_LINES: usize = 160;
 
 /// Inputs above this size skip diffing entirely — the line-level LCS is
 /// quadratic in the worst case and the result would be truncated anyway.
-const MAX_DIFF_INPUT_BYTES: usize = 512 * 1024;
+///
+/// [`session_changes`](`super::session_changes`) reuses the same cap as the
+/// per-path session floor, so a hedged baseline and the diff that operates on
+/// it are bounded by one number.
+pub const MAX_DIFF_INPUT_BYTES: usize = 512 * 1024;
 
 /// A rendered unified diff plus its line statistics.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FileDiff {
     /// Unified diff hunks (`@@` headers plus ` `/`-`/`+` lines), without the
     /// `---`/`+++` file header: the caller already reports the path.

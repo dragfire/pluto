@@ -454,6 +454,12 @@ impl UiState {
                 self.model.on_grant_revoked(&id);
                 Vec::new()
             }
+            UiCommand::DiffScanned(outcomes) => {
+                // The engine already rendered each path against the session
+                // floor; the screen only turns the outcome list into blocks.
+                self.model.cement_session_diff(outcomes);
+                Vec::new()
+            }
             UiCommand::Quit => vec![UiEffect::Quit],
         }
     }
@@ -2270,5 +2276,52 @@ mod tests {
         let effects = state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::Cancel)));
         assert!(effects.is_empty());
         assert!(!state.screen().is_busy());
+    }
+
+    /// `/diff` reaches the model only as `DiffScanned`; the reducer cements a
+    /// themed mutation block per rendered item and a muted notice when nothing
+    /// is there.
+    #[test]
+    fn diff_scanned_cements_mutation_blocks_and_hits_a_notice_when_empty() {
+        use pluto_engine::tools::diff::FileDiff;
+        use pluto_engine::tools::{ChangeKind, DiffOutcome};
+
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().start_session("test-id", "tip");
+        let outcomes = vec![DiffOutcome::Rendered {
+            path: "src/main.rs".to_string(),
+            operation: ChangeKind::Modified,
+            diff: FileDiff {
+                text: "@@ -1,1 +1,2 @@\n-a\n+B\n".to_string(),
+                lines_added: 1,
+                lines_removed: 1,
+                truncated: false,
+            },
+        }];
+        let effects = state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::DiffScanned(
+            outcomes,
+        ))));
+        assert!(effects.is_empty());
+
+        let rendered =
+            crate::ui::view::layout(state.screen(), 80, 24, &pluto_tui::theme::Theme::dark())
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+                .join("\n");
+        assert!(rendered.contains("src/main.rs"), "{rendered}");
+        assert!(rendered.contains("-a"), "{rendered}");
+        assert!(rendered.contains("+B"), "{rendered}");
+
+        // No changes → a muted notice, never an empty view.
+        let mut empty = UiState::new(test_registry());
+        empty.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::DiffScanned(
+            Vec::new(),
+        ))));
+        assert!(empty.screen().cemented().iter().any(|item| {
+            matches!(&item.content, LiveContent::Notice(message)
+                if message == "No workspace changes this session.")
+        }));
     }
 }
