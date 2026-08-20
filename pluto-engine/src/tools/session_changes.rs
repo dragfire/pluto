@@ -16,12 +16,12 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use super::context::WorkspacePath;
 use super::diff::{FileDiff, MAX_DIFF_INPUT_BYTES, unified_diff};
 
 /// Guard against unbounded ledger growth in a very long session.
@@ -76,7 +76,7 @@ pub(in crate::tools) struct TrackedFile {
     post_digest: String,
 }
 
-pub(in crate::tools) type ChangeLedger = Arc<Mutex<HashMap<PathBuf, TrackedFile>>>;
+pub(in crate::tools) type ChangeLedger = Arc<Mutex<HashMap<WorkspacePath, TrackedFile>>>;
 
 /// The change ledger detached from its [`ExecutionContext`], so a blocking
 /// worker can consult and update it inside the per-path mutation lock it
@@ -98,7 +98,7 @@ impl ChangeLedgerHandle {
     /// The ledger the handle names. Recovered from poison rather than
     /// propagated, like the read ledger: a panic in another thread must not
     /// take this session's diff history down with it.
-    fn ledger(&self) -> MutexGuard<'_, HashMap<PathBuf, TrackedFile>> {
+    fn ledger(&self) -> MutexGuard<'_, HashMap<WorkspacePath, TrackedFile>> {
         self.0.lock().unwrap_or_else(|poisoned| {
             tracing::warn!("change ledger lock was poisoned; continuing with its contents");
             poisoned.into_inner()
@@ -112,35 +112,14 @@ impl ChangeLedgerHandle {
 /// refreshed, so a later edit still diffs against the session-start content.
 /// Only the post-write digest advances on subsequent mutations. That is the
 /// `session floor`/cumulative property the plan pins with a test.
-/// The ledger key for a target path.
-///
-/// Keys must share the prefix of the canonicalized `workspace_root` that
-/// `ExecutionContext` stores, or rendering strips no prefix and every outcome
-/// degrades to `Unreadable`. On macOS the temp and home trees are symlinked
-/// (`/var` -> `/private/var`), so a caller-supplied path that looks correct can
-/// still miss. Canonicalize the parent rather than the target: a `Created`
-/// entry is recorded for a path that need not exist yet.
-fn canonical_key(target: &Path) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(target) {
-        return canonical;
-    }
-    match (target.parent(), target.file_name()) {
-        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
-            .map(|parent| parent.join(name))
-            .unwrap_or_else(|_| target.to_path_buf()),
-        _ => target.to_path_buf(),
-    }
-}
-
 pub fn record_change(
     ledger: ChangeLedgerHandle,
-    target: &Path,
+    target: &WorkspacePath,
     previous: &str,
     kind: ChangeKind,
     content: &str,
 ) {
     let post_digest = sha256_string(content.as_bytes());
-    let target = &canonical_key(target);
     let mut entries = ledger.ledger();
     if let Some(existing) = entries.get_mut(target) {
         // The floor stands; only the digest `/diff` compares against moves, so
@@ -164,7 +143,7 @@ pub fn record_change(
         Baseline::String(previous.to_string())
     };
     entries.insert(
-        target.to_path_buf(),
+        target.clone(),
         TrackedFile {
             kind,
             baseline,
@@ -224,8 +203,8 @@ pub enum DiffOutcome {
 }
 
 /// Render `/diff` for every tracked path, sorted by display path.
-pub fn render_changes(handle: ChangeLedgerHandle, workspace_root: &Path) -> Vec<DiffOutcome> {
-    let snapshot: Vec<(PathBuf, TrackedFile)> = {
+pub fn render_changes(handle: ChangeLedgerHandle) -> Vec<DiffOutcome> {
+    let snapshot: Vec<(WorkspacePath, TrackedFile)> = {
         let entries = handle.ledger();
         entries
             .iter()
@@ -234,7 +213,7 @@ pub fn render_changes(handle: ChangeLedgerHandle, workspace_root: &Path) -> Vec<
     };
     let mut outcomes = snapshot
         .iter()
-        .map(|(path, tracked)| render_tracked(workspace_root, path, tracked))
+        .map(|(path, tracked)| render_tracked(path, tracked))
         .collect::<Vec<_>>();
     outcomes.sort_by_key(outcome_path);
     outcomes
@@ -242,23 +221,29 @@ pub fn render_changes(handle: ChangeLedgerHandle, workspace_root: &Path) -> Vec<
 
 /// Render `/diff <raw>`: render the one tracked path, or a `NotTracked` error
 /// when the name does not resolve to a path the session touched.
-pub fn render_change(handle: ChangeLedgerHandle, workspace_root: &Path, raw: &str) -> DiffOutcome {
-    let Some(path) = resolve_workspace_path(workspace_root, raw) else {
-        return DiffOutcome::Error {
-            path: raw.to_string(),
-            error: DiffError::NotTracked,
-        };
+/// `key` is the caller's already-resolved path, or `None` when `raw` did not
+/// resolve inside the workspace at all. Resolution belongs to
+/// `ExecutionContext::resolve_lookup` — this module used to reimplement it,
+/// which meant two copies of the confinement rules that had to agree.
+pub fn render_change(
+    handle: ChangeLedgerHandle,
+    raw: &str,
+    key: Option<WorkspacePath>,
+) -> DiffOutcome {
+    let not_tracked = || DiffOutcome::Error {
+        path: raw.to_string(),
+        error: DiffError::NotTracked,
+    };
+    let Some(path) = key else {
+        return not_tracked();
     };
     let tracked = {
         let entries = handle.ledger();
         entries.get(&path).cloned()
     };
     match tracked {
-        Some(tracked) => render_tracked(workspace_root, &path, &tracked),
-        None => DiffOutcome::Error {
-            path: raw.to_string(),
-            error: DiffError::NotTracked,
-        },
+        Some(tracked) => render_tracked(&path, &tracked),
+        None => not_tracked(),
     }
 }
 
@@ -270,16 +255,13 @@ fn outcome_path(outcome: &DiffOutcome) -> String {
 }
 
 /// Render one tracked path against the session floor.
-fn render_tracked(workspace_root: &Path, path: &Path, tracked: &TrackedFile) -> DiffOutcome {
-    let Ok(display) = path.strip_prefix(workspace_root) else {
-        // The ledger only ever holds workspace-resolved paths, so this is
-        // defensive against one that somehow escaped the workspace.
-        return DiffOutcome::Error {
-            path: path.display().to_string(),
-            error: DiffError::Unreadable,
-        };
-    };
-    let display = display.to_string_lossy().into_owned();
+///
+/// Takes a [`WorkspacePath`], so the workspace-relative display name is already
+/// computed and confinement is already proven. The previous version stripped the
+/// root here and needed an "impossible" branch for the failure; keying the
+/// ledger by a resolved path deleted both.
+fn render_tracked(path: &WorkspacePath, tracked: &TrackedFile) -> DiffOutcome {
+    let display = path.display_relative();
     if matches!(tracked.baseline, Baseline::TooLarge { .. }) {
         return DiffOutcome::Error {
             path: display,
@@ -324,29 +306,6 @@ fn render_tracked(workspace_root: &Path, path: &Path, tracked: &TrackedFile) -> 
     }
 }
 
-/// Resolve a user-supplied `/diff` path to its canonical workspace path, or
-/// `None` when it does not exist, would escape, or lies outside the workspace.
-fn resolve_workspace_path(workspace_root: &Path, raw: &str) -> Option<PathBuf> {
-    if raw.is_empty() {
-        return None;
-    }
-    let raw_path = PathBuf::from(raw);
-    let candidate = if raw_path.is_absolute() {
-        raw_path
-    } else {
-        workspace_root.join(raw_path)
-    };
-    if candidate
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return None;
-    }
-    fs::canonicalize(&candidate)
-        .ok()
-        .filter(|path| path.starts_with(workspace_root))
-}
-
 fn sha256_string(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -371,7 +330,7 @@ mod tests {
         .await
         .unwrap();
 
-        let outcomes = render_changes(ctx.change_handle(), &ctx.workspace_root);
+        let outcomes = render_changes(ctx.change_handle());
         let [outcome] = outcomes.as_slice() else {
             panic!("created file must be rendered");
         };
@@ -420,7 +379,7 @@ mod tests {
         .await
         .unwrap();
 
-        let outcomes = render_changes(ctx.change_handle(), &ctx.workspace_root);
+        let outcomes = render_changes(ctx.change_handle());
         let [outcome] = outcomes.as_slice() else {
             panic!("write+edit must record one cumulative entry");
         };
@@ -459,7 +418,7 @@ mod tests {
         .await
         .unwrap();
 
-        let outcomes = render_changes(ctx.change_handle(), &ctx.workspace_root);
+        let outcomes = render_changes(ctx.change_handle());
         let [outcome] = outcomes.as_slice() else {
             panic!("edited preexisting file must render");
         };
@@ -495,7 +454,7 @@ mod tests {
         .unwrap();
 
         let DiffOutcome::Rendered { path, .. } =
-            render_change(ctx.change_handle(), &ctx.workspace_root, "a.txt")
+            render_change(ctx.change_handle(), "a.txt", ctx.resolve_lookup("a.txt"))
         else {
             panic!("a.txt must render");
         };
@@ -503,8 +462,8 @@ mod tests {
 
         let DiffOutcome::Error { path, error } = render_change(
             ctx.change_handle(),
-            &ctx.workspace_root,
             "never-touched.txt",
+            ctx.resolve_lookup("never-touched.txt"),
         ) else {
             panic!("untracked path must be an error");
         };
@@ -514,18 +473,22 @@ mod tests {
 
     #[test]
     fn render_all_sorts_by_display_path() {
-        let handle = ChangeLedgerHandle::wrap(ChangeLedger::default());
-        let root = Path::new(".");
+        let root = tempfile::tempdir().unwrap();
+        let ctx = ExecutionContext::with_test_policy(root.path().to_path_buf());
         for (name, content) in [("z.txt", "z"), ("a.txt", "a"), ("m.txt", "m")] {
+            // Through the resolver: a `WorkspacePath` cannot be fabricated, which
+            // is the property that makes an uncanonicalized ledger key
+            // unrepresentable rather than merely unlikely.
+            let target = ctx.resolve_write_target(name).unwrap();
             record_change(
-                handle.clone(),
-                Path::new(name),
+                ctx.change_handle(),
+                &target,
                 "",
                 ChangeKind::Created,
                 content,
             );
         }
-        let paths = render_changes(handle, root)
+        let paths = render_changes(ctx.change_handle())
             .iter()
             .map(outcome_path_of)
             .collect::<Vec<_>>();
@@ -546,20 +509,21 @@ mod tests {
     /// there now.
     #[tokio::test]
     async fn a_path_with_no_file_on_disk_reports_path_gone() {
-        let (root, ctx) = context(4096, 4096);
-        let path = root.path().join("ghost.txt");
+        // The `TempDir` must outlive the context, so it is bound even though the
+        // path below is resolved through `ctx` rather than joined by hand.
+        let (_root, ctx) = context(4096, 4096);
         // A session tool recorded a change here, but the file never exists on
         // disk (deleted out of band, or a recorded change whose write never
         // landed). Either way the tracked path is gone.
         record_change(
             ctx.change_handle(),
-            &path,
+            &ctx.resolve_write_target("ghost.txt").unwrap(),
             "",
             ChangeKind::Created,
             "content\n",
         );
 
-        let outcomes = render_changes(ctx.change_handle(), &ctx.workspace_root);
+        let outcomes = render_changes(ctx.change_handle());
         let [outcome] = outcomes.as_slice() else {
             panic!("a missing tracked path must produce a per-file error");
         };
@@ -584,7 +548,7 @@ mod tests {
         // last tracked post-image.
         std::fs::write(&path, "external\n").unwrap();
 
-        let outcomes = render_changes(ctx.change_handle(), &ctx.workspace_root);
+        let outcomes = render_changes(ctx.change_handle());
         let [outcome] = outcomes.as_slice() else {
             panic!("expected a changed-outside error row");
         };
@@ -607,7 +571,7 @@ mod tests {
         .unwrap();
         std::fs::write(&path, [0xff, 0xfe]).unwrap();
 
-        let outcomes = render_changes(ctx.change_handle(), &ctx.workspace_root);
+        let outcomes = render_changes(ctx.change_handle());
         let [outcome] = outcomes.as_slice() else {
             panic!("binary current bytes must yield a per-file error");
         };
@@ -626,13 +590,13 @@ mod tests {
         let huge = "x\n".repeat(MAX_DIFF_INPUT_BYTES + 1);
         record_change(
             ctx.change_handle(),
-            &path,
+            &ctx.resolve_write_target("f.txt").unwrap(),
             &huge,
             ChangeKind::Modified,
             "current",
         );
 
-        let outcomes = render_changes(ctx.change_handle(), &ctx.workspace_root);
+        let outcomes = render_changes(ctx.change_handle());
         let [outcome] = outcomes.as_slice() else {
             panic!("an over-cap baseline must still name the path as too large");
         };

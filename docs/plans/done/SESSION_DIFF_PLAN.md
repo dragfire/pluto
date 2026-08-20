@@ -29,11 +29,14 @@ tool-block path that the render workloads already cover. `/diff` adds no
 recurring hot path of its own — it runs once per invocation, off the keystroke
 path, with the scan on a blocking task.
 
-**Follow-up, deliberately not done here:** `session_changes` still records the
-invariant "the ledger only ever holds workspace-resolved paths" in a comment,
-with a defensive `Unreadable` branch behind it. Making that unrepresentable —
-a `WorkspacePath` newtype only the resolver can construct — is a wider-radius
-change and belongs in its own commit.
+**Follow-up, since done:** `session_changes` recorded the invariant "the ledger
+only ever holds workspace-resolved paths" in a comment, with a defensive
+`Unreadable` branch behind it. That is now a `WorkspacePath` newtype
+constructible only by `ExecutionContext`'s resolvers, so the invariant is in the
+type. The work turned up more than the comment implied: `session_changes` held
+its own `resolve_workspace_path`, a second copy of the confinement rules that
+had to agree with `context.rs` — and `canonical_key` had made a third. All three
+are now one resolver. See the `refactor(tools)` commit that follows this one.
 
 ## Goal
 

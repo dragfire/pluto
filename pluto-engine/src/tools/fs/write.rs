@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::registry::Named;
-use crate::tools::context::ReadLedgerHandle;
+use crate::tools::context::{ReadLedgerHandle, WorkspacePath};
 use crate::tools::fs::{
     atomic_persist, check_expected_digest, mutation_lock, mutation_report, revalidate_target,
     sha256_bytes, validate_digest,
@@ -90,21 +90,21 @@ impl Tool for WriteFileTool {
         Ok(ToolOutput {
             content: report,
             metadata: Some(ToolResultMetadata {
-                artifact_path: artifact_path.display().to_string(),
+                artifact_path: artifact_path.as_path().display().to_string(),
             }),
         })
     }
 }
 
 fn write_file(
-    target: PathBuf,
+    target: WorkspacePath,
     workspace: PathBuf,
     args: WriteFileArgs,
     limit: usize,
     ledger: ReadLedgerHandle,
     changes: ChangeLedgerHandle,
 ) -> Result<String> {
-    let lock = mutation_lock(&target);
+    let lock = mutation_lock(target.as_path());
     let _guard = lock
         .lock()
         .map_err(|_| anyhow::anyhow!("mutation lock poisoned"))?;

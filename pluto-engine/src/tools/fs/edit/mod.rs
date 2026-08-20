@@ -13,7 +13,7 @@ mod rejection;
 mod trust;
 
 use crate::registry::Named;
-use crate::tools::context::ReadLedgerHandle;
+use crate::tools::context::{ReadLedgerHandle, WorkspacePath};
 use crate::tools::fs::{
     atomic_persist, check_expected_digest, mutation_lock, mutation_report, revalidate_target,
     sha256_bytes, validate_digest,
@@ -97,7 +97,7 @@ impl Tool for EditFileTool {
         Ok(ToolOutput {
             content: report,
             metadata: Some(ToolResultMetadata {
-                artifact_path: artifact_path.display().to_string(),
+                artifact_path: artifact_path.as_path().display().to_string(),
             }),
         })
     }
@@ -264,14 +264,14 @@ fn explain_missing_anchor(text: &str, old_text: &str, new_text: &str, index: usi
 }
 
 fn edit_file(
-    target: PathBuf,
+    target: WorkspacePath,
     workspace: PathBuf,
     args: EditFileArgs,
     limit: usize,
     ledger: ReadLedgerHandle,
     changes: ChangeLedgerHandle,
 ) -> Result<String> {
-    let lock = mutation_lock(&target);
+    let lock = mutation_lock(target.as_path());
     let _guard = lock
         .lock()
         .map_err(|_| anyhow::anyhow!("mutation lock poisoned"))?;
