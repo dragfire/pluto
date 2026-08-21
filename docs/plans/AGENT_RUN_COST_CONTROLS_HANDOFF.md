@@ -251,8 +251,19 @@ The rejected alternatives, so they are not re-proposed:
 
 - *Prewarm the ledger from paths in the initial prompt.* Grants evidence for
   bytes nothing has read, which is the exact thing the guard exists to refuse.
-- *Have `edit_file` read the file itself.* Removes the error but not the cost,
-  and silently drops the staleness check that makes an anchored edit safe.
+- *Have `edit_file` read the file itself.* **This rejection was wrong, and the
+  live evaluation on 2026-08-21 disproved it — see
+  `TOOL_AFFORDANCE_AND_HARNESS_FINDINGS.md`.** The reasoning was "removes the
+  error but not the cost". The cost is paid anyway: the observed recovery from a
+  rejection was a full whole-file re-read, which is strictly more expensive than
+  the read `edit_file` already performs internally *before* it decides to
+  refuse. It computes `sha256_bytes(&bytes)` and is holding the revision at the
+  moment it reports having none. The second half — that this drops the
+  staleness check — does not follow either: the check compares a digest against
+  bytes just read, and reading them in `edit_file` rather than in a prior
+  `read_file` does not change what is compared. What it would genuinely give up
+  is *content visibility*, which is now a separate fact from revision evidence
+  and can simply not be granted. Treat this as open, not settled.
 - *Persist the ledger across sessions keyed by digest.* Evidence would outlive
   the conversation that justified it; a new session would vouch for content no
   longer in any context.
