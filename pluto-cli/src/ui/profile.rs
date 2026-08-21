@@ -450,7 +450,7 @@ pub fn profile_auto_approve_status_workload(
         .render(&previous, &RenderFrame::default())
         .context("production auto-approve initial render failed")?;
     for input_tokens in 1..=frames {
-        screen.input_tokens = input_tokens as u32;
+        screen.input_tokens = input_tokens as u64;
         let next = compiler.compile_layout(
             view::layout_with_registry(
                 &screen,

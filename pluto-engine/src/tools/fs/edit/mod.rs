@@ -13,10 +13,10 @@ mod rejection;
 mod trust;
 
 use crate::registry::Named;
-use crate::tools::context::{ReadLedgerHandle, WorkspacePath};
+use crate::tools::context::{ReadEvidence, ReadLedgerHandle, WorkspacePath};
 use crate::tools::fs::{
-    atomic_persist, check_expected_digest, mutation_lock, mutation_report, revalidate_target,
-    sha256_bytes, validate_digest,
+    atomic_persist, check_expected_digest_preflight, mutation_lock, mutation_report,
+    revalidate_target, sha256_bytes, validate_digest,
 };
 use crate::tools::session_changes::{ChangeKind, ChangeLedgerHandle, record_change};
 use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
@@ -32,15 +32,20 @@ impl Named for EditFileTool {
     }
 }
 
+/// Advertised in snake_case only; the camelCase aliases exist because
+/// `deny_unknown_fields` turns a model reaching for `oldText` into a hard
+/// failure that costs a full context resend to recover from.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct EditFileArgs {
     /// Path to edit. Absolute, or relative to the workspace root.
+    #[serde(alias = "absolutePath")]
     absolute_path: String,
     /// One or more disjoint replacements. Every `old_text` is matched exactly
     /// once against the original file; edits cannot depend on or overlap one another.
     #[schemars(length(min = 1))]
     edits: Vec<TextEdit>,
+    #[serde(alias = "expectedSha256")]
     expected_sha256: Option<String>,
 }
 
@@ -51,8 +56,10 @@ struct TextEdit {
     /// Prefer the smallest anchor that is still unique: a single distinctive
     /// line beats a multi-line block, which is likelier to carry stale or
     /// reindented context and miss.
+    #[serde(alias = "oldText")]
     old_text: String,
     /// Replacement text. It must differ from `old_text`.
+    #[serde(alias = "newText")]
     new_text: String,
 }
 
@@ -281,13 +288,20 @@ fn edit_file(
         metadata.file_type().is_file(),
         "edit_file supports regular files only"
     );
-    check_expected_digest(&target, args.expected_sha256.as_deref())?;
+    // Consulted here, inside the mutation lock, so a sibling edit that already
+    // committed is visible rather than judged as an external change. Read
+    // before the digest check because that check needs it to tell a mistyped
+    // digest from a real conflict.
+    let recorded = ledger.previous_read(&target).map(|record| record.digest);
+    check_expected_digest_preflight(
+        &target,
+        args.expected_sha256.as_deref(),
+        recorded.as_deref(),
+    )?;
     let bytes = fs::read(&target)?;
     let text = std::str::from_utf8(&bytes).context("edit_file supports UTF-8 text files only")?;
     let found = sha256_bytes(&bytes);
-    // Consulted here, inside the mutation lock, so a sibling edit that already
-    // committed is visible rather than judged as an external change.
-    let known = Trust::from_ledger(ledger.previous_read(&target).map(|record| record.digest));
+    let known = Trust::from_ledger(recorded);
     match trust::verdict(&known, &found, args.expected_sha256.is_some()) {
         Verdict::Trusted => {}
         Verdict::NeverRead => anyhow::bail!(Rejection::NeverRead.render(&target)),
@@ -404,10 +418,18 @@ fn edit_file(
     // above happens under it: the model held the pre-image and authored the
     // diff, so it knows the post-image as well as a read would have told it,
     // and a chain of edits needs exactly one read at the front.
+    //
+    // `Carried`, not `Whole`: the model knows the post-image exactly as well as
+    // it knew the pre-image, and no better. An edit anchored inside a window
+    // from a ranged read leaves the rest of the file as unseen as it was.
     ledger.note_read(
         &target,
         sha256_bytes(output.as_bytes()),
         output.lines().count(),
+        // `found` is the digest of the bytes this edit actually read, which is
+        // not necessarily what the ledger holds: `expected_sha256` can satisfy
+        // the trust gate for content the session never saw.
+        ReadEvidence::Carried { pre_image: &found },
     );
     let report = mutation_report(
         "edit",

@@ -380,3 +380,146 @@ fn headless_diff_records_real_hunks_from_a_scripted_write() {
         run.summary()
     );
 }
+
+/// Cache accounting survives the whole path: nested wire JSON, real SSE
+/// framing, the parser, the agent, and the headless event log.
+///
+/// The nesting under `prompt_tokens_details` is the part a unit test cannot
+/// vouch for — a hand-built `ChunkUsage` proves the struct round-trips, not
+/// that the provider's actual shape is read. The scripted model emits the
+/// documented payload and this reads the far end of the pipe.
+#[test]
+fn cached_prompt_tokens_reach_the_event_log_through_real_sse() {
+    let mock = MockLlm::serving(&[Turn::text("Answered from a warm cache.")]);
+    let run = Headless::new(&mock).run("hello?");
+
+    let usage = run
+        .events
+        .iter()
+        .find(|event| event["kind"] == "usage")
+        .unwrap_or_else(|| panic!("no usage event:\n{}", run.summary()));
+
+    assert_eq!(
+        usage["cached_input_tokens"].as_u64(),
+        Some(800),
+        "{}",
+        run.summary()
+    );
+    // The full billed count, not the uncached remainder. A consumer can
+    // subtract; one given only the difference could never recover the total.
+    assert_eq!(
+        usage["input_tokens"].as_u64(),
+        Some(1_000),
+        "{}",
+        run.summary()
+    );
+    assert_eq!(
+        usage["output_tokens"].as_u64(),
+        Some(250),
+        "{}",
+        run.summary()
+    );
+    // Both cache counters, on an ordinary completed request. Reads alone cannot
+    // tell a cache that is working from one being rewritten every turn, and the
+    // run that needs that diagnosis is the one that never hits a budget.
+    assert_eq!(
+        usage["cache_write_tokens"].as_u64(),
+        Some(200),
+        "{}",
+        run.summary()
+    );
+}
+
+/// A run that keeps making the same call gets stopped, even though no spend
+/// limit is anywhere near being reached.
+///
+/// This is the incident in miniature and the reason the dimension exists: the
+/// model-request budget here is 50 and never binds, tokens are uncapped, and
+/// wall time is trivial. Nothing but convergence detection can end this run.
+#[test]
+fn a_run_that_repeats_one_call_is_stopped_for_lack_of_progress() {
+    let looping: Vec<Turn> = (0..30)
+        .map(|index| {
+            Turn::text(format!("Checking again ({index}).")).calling(
+                "read_file",
+                format!("r{index}"),
+                json!({"absolute_path": "notes.md"}),
+            )
+        })
+        .collect();
+    let mock = MockLlm::serving(&looping);
+    let run = Headless::new(&mock)
+        .with_file("notes.md", "content")
+        .max_model_requests(50)
+        .run("keep going");
+
+    let stop = run
+        .events
+        .iter()
+        .find(|event| event["kind"] == "budget_exhausted")
+        .unwrap_or_else(|| panic!("the run was never stopped:\n{}", run.summary()));
+    assert_eq!(
+        stop["budget"].as_str(),
+        Some("no_progress"),
+        "stopped for the wrong reason:\n{}",
+        run.summary()
+    );
+    // The spend limit must not be what actually ended it, or this test would
+    // pass for a reason unrelated to what it claims.
+    assert!(
+        stop["usage"]["round_trips"].as_u64().unwrap_or(0) < 50,
+        "the model-request budget bound first, so this proves nothing:\n{}",
+        run.summary()
+    );
+
+    // The user is warned before the stop, not only by it.
+    let warned = run
+        .events
+        .iter()
+        .any(|event| event["kind"] == "warning" && event["warning"] == "no_progress_suspected");
+    assert!(warned, "no warning preceded the stop:\n{}", run.summary());
+}
+
+/// The false-positive control, and the more important half: a run doing new
+/// work every step must never be stopped, however many steps it takes.
+///
+/// Same length and same tool as the test above — only the arguments differ — so
+/// a detector keyed on anything other than call novelty fails here.
+#[test]
+fn a_run_making_novel_calls_is_never_stopped_for_lack_of_progress() {
+    let turns: Vec<Turn> = (0..25)
+        .map(|index| {
+            Turn::text(format!("Reading file {index}.")).calling(
+                "read_file",
+                format!("r{index}"),
+                json!({"absolute_path": format!("f{index}.md")}),
+            )
+        })
+        .chain(std::iter::once(Turn::text("Done reading everything.")))
+        .collect();
+    let mock = MockLlm::serving(&turns);
+    let mut run = Headless::new(&mock).max_model_requests(50);
+    for index in 0..25 {
+        run = run.with_file(&format!("f{index}.md"), &format!("contents of {index}"));
+    }
+    let run = run.run("read them all");
+
+    assert!(
+        !run.has_kind("budget_exhausted"),
+        "novel work was mistaken for a stall:\n{}",
+        run.summary()
+    );
+    assert!(
+        !run.events
+            .iter()
+            .any(|event| event["warning"] == "no_progress_suspected"),
+        "novel work should not even warn:\n{}",
+        run.summary()
+    );
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "{}",
+        run.summary()
+    );
+}

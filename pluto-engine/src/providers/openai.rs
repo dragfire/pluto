@@ -154,9 +154,12 @@ impl SseStreamParser for OpenAiParser {
                 }
             })?;
         if let Some(u) = &stream_chunk.usage {
+            let details = u.prompt_tokens_details.unwrap_or_default();
             self.last_usage = Some(TokenUsage {
                 input_tokens: u.prompt_tokens,
                 output_tokens: u.completion_tokens,
+                cached_input_tokens: details.cached_tokens,
+                cache_write_tokens: details.cache_write_tokens,
             });
         }
         let Some(choice) = stream_chunk.choices.first() else {
@@ -668,6 +671,66 @@ mod tests {
             .expect("Done must carry the usage from the trailing chunk");
         assert_eq!(usage.input_tokens, 1234);
         assert_eq!(usage.output_tokens, 56);
+        // Absent details read as zero, not as an error: a provider that does
+        // not report caching is not a protocol violation.
+        assert_eq!(usage.cached_input_tokens, 0);
+        assert_eq!(usage.cache_write_tokens, 0);
+    }
+
+    /// The nesting is the whole point, and it is easy to get wrong from a
+    /// summary: the cache counters live under `usage.prompt_tokens_details`,
+    /// not beside `prompt_tokens`. This payload is the shape OpenRouter
+    /// documents and OpenAI emits.
+    #[test]
+    fn cached_prompt_tokens_are_read_from_the_nested_details_object() {
+        let mut parser = OpenAiParser::new();
+        let events = parser
+            .parse_event(event(
+                r#"{"choices":[],"usage":{"prompt_tokens":194,"completion_tokens":2,"total_tokens":196,"prompt_tokens_details":{"cached_tokens":128,"cache_write_tokens":64,"audio_tokens":0}}}"#,
+            ))
+            .unwrap();
+        let mut events = events;
+        events.extend(parser.parse_event(event("[DONE]")).unwrap());
+
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done { usage, .. } => Some(usage.clone()),
+                _ => None,
+            })
+            .expect("stream must finish with Done")
+            .expect("Done must carry usage");
+        assert_eq!(usage.cached_input_tokens, 128);
+        assert_eq!(usage.cache_write_tokens, 64);
+        // Cached tokens are a *share of* the prompt tokens, not additional to
+        // them. Asserting this pins the interpretation: a reader who assumed
+        // otherwise would double-count every cached request.
+        assert_eq!(usage.input_tokens, 194);
+        assert!(usage.cached_input_tokens <= usage.input_tokens);
+    }
+
+    /// `audio_tokens` is real and unread. A details object carrying only fields
+    /// this struct does not name must still parse, or one unfamiliar provider
+    /// extension costs the whole usage record.
+    #[test]
+    fn unknown_details_fields_do_not_discard_the_usage_record() {
+        let mut parser = OpenAiParser::new();
+        let mut events = parser
+            .parse_event(event(
+                r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11,"prompt_tokens_details":{"audio_tokens":3,"something_new":7}}}"#,
+            ))
+            .unwrap();
+        events.extend(parser.parse_event(event("[DONE]")).unwrap());
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done { usage, .. } => Some(usage.clone()),
+                _ => None,
+            })
+            .expect("stream must finish with Done")
+            .expect("an unfamiliar details field must not discard the usage");
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(usage.cached_input_tokens, 0);
     }
 
     #[test]

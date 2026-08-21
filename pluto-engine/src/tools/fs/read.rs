@@ -15,27 +15,42 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::registry::Named;
+use crate::tools::context::ReadEvidence;
 use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
 
+/// Advertised in snake_case only. The aliases exist because a model that has
+/// seen camelCase tool schemas elsewhere reaches for them, and an
+/// `#[serde(default)]` field silently ignoring `startLine` is worse than either
+/// accepting it or refusing it — the read succeeds and returns the wrong
+/// window. `deny_unknown_fields` makes anything outside this list loud.
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ReadFileArgs {
     /// Path to read. Absolute, or relative to the workspace root — relative is
     /// usually what you want, since the root is given in the system prompt.
+    #[serde(alias = "absolutePath")]
     absolute_path: String,
     /// First line to return, one-based and inclusive. Omit to start at line 1.
+    #[serde(alias = "startLine")]
     start_line: Option<usize>,
     /// Last line to return, one-based and inclusive. Omit to read to the end of
     /// the file; values past the end are clamped rather than rejected.
+    #[serde(alias = "endLine")]
     end_line: Option<usize>,
     /// Prefix each returned line with its one-based number.
     #[serde(default)]
+    #[serde(alias = "includeLineNumbers")]
     include_line_numbers: bool,
-    /// Always append the metadata footer (sha256, line counts). These are
-    /// whole-file facts, so this walks the entire file and is refused for very
-    /// large ones — omit it unless you need the digest to guard a later edit.
-    /// The footer is appended regardless when the read was truncated, so a
-    /// partial read can never be mistaken for a whole one.
+    /// Always append the metadata footer (sha256, line counts), and capture the
+    /// file's revision for a later mutation. These are whole-file facts, so
+    /// this walks the entire file and is refused for very large ones. The
+    /// captured revision is held by this session, so `edit_file` and
+    /// `write_file` will accept the path afterwards without you passing
+    /// `expected_sha256` — set this on a ranged read of a file you intend to
+    /// edit. The footer is appended regardless when the read was truncated, so
+    /// a partial read can never be mistaken for a whole one.
     #[serde(default)]
+    #[serde(alias = "includeMetadata")]
     include_metadata: bool,
     /// Return the content even if this session already read this exact file and
     /// it has not changed since. Off by default: an unchanged re-read answers
@@ -106,20 +121,43 @@ impl Tool for ReadFileTool {
         .await
         .context("read_file worker failed")??;
 
-        // Only a complete, unranged read identifies the file well enough to
-        // answer a later one. A window says nothing about the rest.
-        let Some(identity) = outcome.whole_file else {
+        // A read that never reached EOF establishes nothing: it saw a window
+        // and cannot speak for the rest of the file.
+        let Some(revision) = outcome.revision else {
             return Ok(outcome.rendered.into());
         };
-        // Both branches below are whole-file reads that touch the ledger, so
-        // both attach the artifact: a later trim that elides either result
-        // must be able to tell the ledger to forget this path, or the ledger
-        // keeps answering for a stub the model can no longer see.
+        // Every branch below touches the ledger, so every one attaches the
+        // artifact: a later trim that elides the result must be able to tell
+        // the ledger to forget this path, or the ledger keeps vouching for a
+        // stub the model can no longer see. The revision-only branch needs this
+        // as much as the others — an elided ranged read leaves the model
+        // without the window it authored anchors from.
         let metadata = Some(ToolResultMetadata {
             artifact_path: path.as_path().display().to_string(),
         });
+        // Only a complete, unranged read identifies the file well enough to
+        // answer a later one. A window says nothing about the rest, but it does
+        // pin the revision, which is what a later mutation actually needs.
+        let Some(identity) = outcome.whole_file else {
+            ctx.note_read(
+                path.as_path(),
+                revision.digest,
+                revision.lines,
+                ReadEvidence::RevisionOnly,
+            );
+            return Ok(ToolOutput {
+                content: outcome.rendered,
+                metadata,
+            });
+        };
+        // `previous.visible` is the load-bearing condition, not `previous`
+        // existing: a ranged `include_metadata` read records the same digest
+        // without ever showing the bytes, and answering "unchanged since this
+        // session last read it" against that would withhold content the model
+        // has never seen.
         if !forced
             && let Some(previous) = ctx.previous_read(path.as_path())
+            && previous.visible
             && previous.digest == identity.digest
         {
             // The bytes are already in the conversation. Resending them is how
@@ -138,7 +176,12 @@ impl Tool for ReadFileTool {
                 metadata,
             });
         }
-        ctx.note_read(path.as_path(), identity.digest, identity.lines);
+        ctx.note_read(
+            path.as_path(),
+            identity.digest,
+            identity.lines,
+            ReadEvidence::Whole,
+        );
         Ok(ToolOutput {
             content: outcome.rendered,
             metadata,
@@ -146,11 +189,18 @@ impl Tool for ReadFileTool {
     }
 }
 
-/// A read's output plus, when the read was complete and unranged, what it says
-/// about the file as a whole.
+/// A read's output plus what it establishes about the file.
+///
+/// The two are not the same question, and were one field until a ranged
+/// `include_metadata` read — which walks to EOF and therefore *does* know the
+/// revision — was refused a subsequent edit as though it had never looked.
+/// `whole_file` is set only when the complete contents were returned;
+/// `revision` is set whenever the scan reached EOF, so `whole_file.is_some()`
+/// implies `revision.is_some()`.
 struct ReadOutcome {
     rendered: String,
     whole_file: Option<ReadIdentity>,
+    revision: Option<ReadIdentity>,
 }
 
 /// Identifies the exact file state a whole-file read returned.
@@ -313,6 +363,13 @@ fn read_file(
         }
         _ => None,
     };
+    // Revision evidence has a weaker precondition than visibility: the scan
+    // reached EOF, so the digest describes the whole file, whatever subset of
+    // it was rendered.
+    let revision = sha256.as_ref().map(|digest| ReadIdentity {
+        digest: digest.clone(),
+        lines: total_lines,
+    });
     // Emitted when asked for, and unconditionally when the read was truncated:
     // a partial read that looked complete would be indistinguishable from the
     // whole file, so `truncated` overrides the caller's preference upward.
@@ -320,6 +377,7 @@ fn read_file(
         return Ok(ReadOutcome {
             rendered,
             whole_file,
+            revision,
         });
     }
     let footer = metadata_footer(ReadMetadata {
@@ -338,6 +396,7 @@ fn read_file(
     Ok(ReadOutcome {
         rendered,
         whole_file,
+        revision,
     })
 }
 

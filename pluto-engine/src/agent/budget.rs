@@ -15,6 +15,8 @@
 //! work is persisted coherently, and the session returns to `Idle` ready for a
 //! follow-up prompt — which starts a completely fresh budget.
 
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
@@ -24,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::providers::TokenUsage;
+use crate::providers::{ToolCall, ToolCallId};
 
 /// Default provider model requests per prompt turn.
 ///
@@ -40,6 +43,20 @@ pub const DEFAULT_MAX_MODEL_REQUESTS: NonZeroUsize = NonZeroUsize::new(800).unwr
 /// Default active wall-clock seconds per prompt turn (4 hours).
 pub const DEFAULT_MAX_ACTIVE_SECS: NonZeroU64 = NonZeroU64::new(14_400).unwrap();
 
+/// Default consecutive model requests allowed without observable progress.
+///
+/// Sized against what a legitimate run looks like, not against the incident.
+/// Novelty is per *call*, so exploration stays free: every `read_file` of a
+/// path not yet read this prompt turn counts, as does every distinct `bash`.
+/// Reaching twelve consecutive model requests where nothing new succeeded means
+/// the run is re-issuing calls it has already made — the incident's shape, and
+/// not a shape correct work takes for long.
+///
+/// Deliberately generous. A false stop in the middle of correct work is a real
+/// cost too, and the failure this guards against is measured in hours, so
+/// trading a later stop for a safer one is the right side to err on.
+pub const DEFAULT_MAX_NO_PROGRESS_MODEL_REQUESTS: NonZeroUsize = NonZeroUsize::new(12).unwrap();
+
 /// Which budget dimension ran out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +65,14 @@ pub enum BudgetKind {
     ModelRequests,
     ActiveTime,
     TotalTokens,
+    /// Model requests kept arriving without the run doing anything new.
+    ///
+    /// The other three dimensions bound *spend*. This one bounds *futility*,
+    /// and it is the only one that would have caught the incident this came
+    /// from: 24M tokens between two checkpoints, no budget exceeded, nothing
+    /// accomplished. A flat token ceiling fires identically on a run that is
+    /// converging perfectly, which is why it is not a substitute.
+    NoProgress,
 }
 
 impl BudgetKind {
@@ -62,6 +87,7 @@ impl BudgetKind {
             Self::ModelRequests => "round_trips",
             Self::ActiveTime => "active_time",
             Self::TotalTokens => "total_tokens",
+            Self::NoProgress => "no_progress",
         }
     }
 
@@ -71,6 +97,7 @@ impl BudgetKind {
             Self::ModelRequests => "model requests",
             Self::ActiveTime => "active time",
             Self::TotalTokens => "reported tokens",
+            Self::NoProgress => "model requests without progress",
         }
     }
 }
@@ -90,6 +117,16 @@ pub struct BudgetUsage {
     pub tool_calls: usize,
     pub reported_input_tokens: u64,
     pub reported_output_tokens: u64,
+    /// The share of `reported_input_tokens` served from cache.
+    ///
+    /// Diagnostic, not enforced: `max_total_tokens` deliberately keeps counting
+    /// cached input at full weight, because the budget measures how much work
+    /// the turn is causing, not what it costs. Splitting them out is what makes
+    /// the difference visible — a run at 53.8M input tokens against a 386.8k
+    /// context is either a caching failure or an expensive convergence failure,
+    /// and one number cannot tell you which.
+    pub cached_input_tokens: u64,
+    pub cache_write_tokens: u64,
 }
 
 impl BudgetUsage {
@@ -115,6 +152,11 @@ impl BudgetUsage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetWarning {
+    /// Halfway to the no-progress limit. Emitted once per prompt turn, and
+    /// deliberately *before* the stop: the whole complaint behind this feature
+    /// is that nothing noticed, and a notice that arrives only with the
+    /// termination has still not given anyone a chance to steer.
+    NoProgressSuspected,
     /// A token cap is configured but the provider returned a response without
     /// usage. The cap cannot be enforced against that request. Emitted once per
     /// prompt turn — a provider that omits usage once omits it every time, and
@@ -126,6 +168,7 @@ impl BudgetWarning {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::TokenUsageUnavailable => "token_usage_unavailable",
+            Self::NoProgressSuspected => "no_progress_suspected",
         }
     }
 
@@ -134,6 +177,10 @@ impl BudgetWarning {
             Self::TokenUsageUnavailable => {
                 "the provider did not report token usage, so the token budget cannot be enforced \
                  for this prompt turn; model-request and active-time limits still apply"
+            }
+            Self::NoProgressSuspected => {
+                "several model requests in a row have produced no new successful tool call; \
+                 the run may be repeating itself. Steer it, or let it stop on its own."
             }
         }
     }
@@ -157,6 +204,79 @@ pub struct PromptTurnBudget {
     /// like a guarantee.
     #[serde(default)]
     pub max_total_tokens: Option<NonZeroU64>,
+    /// Consecutive model requests permitted without observable progress.
+    ///
+    /// Defaulted on, unlike `max_total_tokens`, because this one is enforceable
+    /// against every provider: it is derived from tool dispatch and outcomes,
+    /// which Pluto observes directly, never from anything a provider chooses to
+    /// report.
+    ///
+    /// Written in TOML as a positive integer, or `false` to switch the
+    /// dimension off:
+    ///
+    /// ```toml
+    /// max_no_progress_model_requests = 20     # stop after 20 futile requests
+    /// max_no_progress_model_requests = false  # never stop for this reason
+    /// ```
+    ///
+    /// The `false` spelling exists because the alternative was a promise the
+    /// format could not keep. `Option<NonZeroUsize>` has no TOML surface for
+    /// `None` — TOML has no null, omission means "take the default", and `0` is
+    /// refused by `NonZeroUsize` — so a default-on limit was undisableable
+    /// while the documentation said otherwise. `0` is still refused rather than
+    /// quietly meaning "off": zero futile requests is a coherent thing to ask
+    /// for and an absurd thing to mean, and reading it as its own opposite is
+    /// the kind of overload that hides a typo.
+    #[serde(default = "default_max_no_progress")]
+    #[serde(
+        deserialize_with = "deserialize_no_progress",
+        serialize_with = "serialize_no_progress"
+    )]
+    pub max_no_progress_model_requests: Option<NonZeroUsize>,
+}
+
+fn default_max_no_progress() -> Option<NonZeroUsize> {
+    Some(DEFAULT_MAX_NO_PROGRESS_MODEL_REQUESTS)
+}
+
+/// A configured no-progress limit: a count, or an explicit refusal to have one.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NoProgressSetting {
+    /// Only `false` is meaningful. `true` is rejected below rather than
+    /// silently meaning "the default", which would make a typo look like a
+    /// deliberate setting.
+    Switch(bool),
+    Limit(NonZeroUsize),
+}
+
+fn deserialize_no_progress<'de, D>(deserializer: D) -> Result<Option<NonZeroUsize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match NoProgressSetting::deserialize(deserializer)? {
+        NoProgressSetting::Switch(false) => Ok(None),
+        NoProgressSetting::Switch(true) => Err(serde::de::Error::custom(
+            "max_no_progress_model_requests = true has no meaning; write a positive integer to \
+             set the limit, or false to disable it",
+        )),
+        NoProgressSetting::Limit(limit) => Ok(Some(limit)),
+    }
+}
+
+/// Round-trips the `false` spelling, so a serialized budget deserializes back
+/// to the same value rather than silently regaining the default.
+fn serialize_no_progress<S>(
+    value: &Option<NonZeroUsize>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(limit) => serializer.serialize_u64(limit.get() as u64),
+        None => serializer.serialize_bool(false),
+    }
 }
 
 fn default_max_model_requests() -> NonZeroUsize {
@@ -173,6 +293,7 @@ impl Default for PromptTurnBudget {
             max_model_requests: default_max_model_requests(),
             max_active_secs: default_max_active_secs(),
             max_total_tokens: None,
+            max_no_progress_model_requests: default_max_no_progress(),
         }
     }
 }
@@ -191,6 +312,9 @@ impl PromptTurnBudget {
             BudgetKind::ModelRequests => self.max_model_requests.get() as u64,
             BudgetKind::ActiveTime => self.max_active_secs.get(),
             BudgetKind::TotalTokens => self.max_total_tokens.map_or(0, NonZeroU64::get),
+            BudgetKind::NoProgress => self
+                .max_no_progress_model_requests
+                .map_or(0, |limit| limit.get() as u64),
         }
     }
 }
@@ -216,6 +340,8 @@ pub(super) struct PromptTurnBudgetTracker {
     tool_calls: usize,
     reported_input_tokens: u64,
     reported_output_tokens: u64,
+    cached_input_tokens: u64,
+    cache_write_tokens: u64,
     /// Active time already banked from completed active intervals.
     accumulated_active: Duration,
     /// When the current active interval began, or `None` while the FSM sits in
@@ -223,6 +349,107 @@ pub(super) struct PromptTurnBudgetTracker {
     /// `AwaitingApproval`).
     active_since: Option<Instant>,
     token_usage_warned: bool,
+    /// Consecutive model requests since the last observed progress.
+    model_requests_without_progress: usize,
+    no_progress_warned: bool,
+    /// Fingerprints of calls dispatched but not yet resolved, so an outcome —
+    /// which arrives carrying only an id — can be matched back to what was
+    /// asked for.
+    in_flight: HashMap<ToolCallId, u64>,
+    /// Fingerprints of calls that have already succeeded this prompt turn.
+    ///
+    /// Hashes, never the arguments themselves. Tool arguments routinely carry
+    /// file contents and can carry secrets, and this set exists only to answer
+    /// "have I seen this exact call before" — a question a 64-bit digest
+    /// answers without holding anything worth leaking. Nothing here is logged,
+    /// persisted, or put in an event.
+    succeeded: HashSet<u64>,
+}
+
+/// A tool call's identity, for deciding whether issuing it again is progress.
+///
+/// Name plus arguments, with the arguments canonicalized through `serde_json`
+/// so that formatting differences — key order and whitespace — do not disguise
+/// a repeat as something new. Arguments that do not parse as JSON are hashed
+/// raw, which is the conservative answer: an unparseable argument string is
+/// compared literally rather than being treated as novel.
+///
+/// It does not see through *numeric spelling*: `1` and `1.0` parse to different
+/// `serde_json` number types and hash differently, so a caller alternating
+/// between them would look novel each time. Left that way deliberately — a
+/// model re-emitting a call reproduces its formatting, key order is the
+/// variance that actually occurs, and normalizing floats invites its own
+/// rounding bugs. The failure mode is a missed detection, never a false one,
+/// which is the right direction for a limit that stops work.
+///
+/// The *outcome* is deliberately not part of this. It is tempting, and wrong:
+/// re-reading a file between two edits returns different bytes each time, so an
+/// outcome-sensitive fingerprint would call a read/edit/read cycle novel
+/// forever — and that cycle is exactly the shape the incident took.
+fn fingerprint(name: &str, args: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    match serde_json::from_str::<serde_json::Value>(args) {
+        Ok(value) => hash_canonical(&value, &mut hasher),
+        Err(_) => args.hash(&mut hasher),
+    }
+    hasher.finish()
+}
+
+/// Hash a JSON value with object keys sorted at every depth.
+///
+/// The keys are sorted *here* rather than relying on `serde_json::Map` being a
+/// `BTreeMap`, because in this workspace it is not: `agent-client-protocol`,
+/// `serde_with`, and `tree-sitter` each enable `serde_json/preserve_order`, and
+/// Cargo unifies features across the build. The map is an `IndexMap` in the
+/// shipped binary and preserves insertion order.
+///
+/// This is worth stating because the first version did rely on it, and
+/// `cargo test -p pluto-engine` agreed: built alone, the engine gets a
+/// `BTreeMap` and re-serializing really does sort. Only `--workspace` — and the
+/// real binary — sees the other map. A per-crate test run cannot be trusted to
+/// settle a question about a dependency's features.
+///
+/// Each variant is tagged with a discriminant byte so `1` and `"1"` cannot
+/// collide, and lengths are hashed so `["a","b"]` cannot collide with
+/// `["ab"]`.
+fn hash_canonical(value: &serde_json::Value, hasher: &mut DefaultHasher) {
+    match value {
+        serde_json::Value::Null => 0u8.hash(hasher),
+        serde_json::Value::Bool(flag) => {
+            1u8.hash(hasher);
+            flag.hash(hasher);
+        }
+        serde_json::Value::Number(number) => {
+            2u8.hash(hasher);
+            // Through its string form: `serde_json::Number` is not `Hash`, and
+            // its display is stable for a given parse.
+            number.to_string().hash(hasher);
+        }
+        serde_json::Value::String(text) => {
+            3u8.hash(hasher);
+            text.hash(hasher);
+        }
+        serde_json::Value::Array(items) => {
+            4u8.hash(hasher);
+            items.len().hash(hasher);
+            for item in items {
+                hash_canonical(item, hasher);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for key in keys {
+                key.hash(hasher);
+                if let Some(value) = map.get(key) {
+                    hash_canonical(value, hasher);
+                }
+            }
+        }
+    }
 }
 
 impl PromptTurnBudgetTracker {
@@ -233,9 +460,15 @@ impl PromptTurnBudgetTracker {
             tool_calls: 0,
             reported_input_tokens: 0,
             reported_output_tokens: 0,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
             accumulated_active: Duration::ZERO,
             active_since: None,
             token_usage_warned: false,
+            model_requests_without_progress: 0,
+            no_progress_warned: false,
+            in_flight: HashMap::new(),
+            succeeded: HashSet::new(),
         }
     }
 
@@ -254,10 +487,77 @@ impl PromptTurnBudgetTracker {
 
     pub(super) fn record_model_request(&mut self) {
         self.model_requests = self.model_requests.saturating_add(1);
+        self.model_requests_without_progress =
+            self.model_requests_without_progress.saturating_add(1);
     }
 
-    pub(super) fn record_dispatched_calls(&mut self, count: usize) {
-        self.tool_calls = self.tool_calls.saturating_add(count);
+    /// Note a dispatched batch, remembering what each call asked for so its
+    /// outcome can be judged when it comes back.
+    ///
+    /// Takes the calls rather than a count because the count alone cannot
+    /// answer the only question that matters here — whether this call has been
+    /// made before.
+    pub(super) fn record_dispatched_calls(&mut self, calls: &[ToolCall]) {
+        self.tool_calls = self.tool_calls.saturating_add(calls.len());
+        for call in calls {
+            self.in_flight
+                .insert(call.id.clone(), fingerprint(&call.name, &call.args));
+        }
+    }
+
+    /// Fold one tool outcome in, and report whether it counted as progress.
+    ///
+    /// Progress is a *successful* call whose fingerprint has not already
+    /// succeeded this prompt turn. A failure is not progress — a run retrying a
+    /// call that keeps failing is the case this exists to catch — and neither
+    /// is a repeat of something that already worked.
+    pub(super) fn record_tool_outcome(&mut self, id: &ToolCallId, succeeded: bool) -> bool {
+        let Some(print) = self.in_flight.remove(id) else {
+            return false;
+        };
+        if !succeeded {
+            return false;
+        }
+        // `insert` returns false when the fingerprint was already present, so
+        // novelty and recording are one operation and cannot disagree.
+        let novel = self.succeeded.insert(print);
+        if novel {
+            self.note_progress();
+        }
+        novel
+    }
+
+    /// Reset the no-progress counter.
+    ///
+    /// Also called for a user steer: a person who just told the run what to do
+    /// has supplied exactly the correction the limit exists to prompt, and
+    /// stopping immediately afterwards would discard it. It does *not* reset
+    /// the spend dimensions — a steer is direction, not a fresh allowance.
+    pub(super) fn note_progress(&mut self) {
+        self.model_requests_without_progress = 0;
+    }
+
+    /// Whether the run has gone too long without progress.
+    pub(super) fn no_progress_exhausted(&self) -> bool {
+        self.budget
+            .max_no_progress_model_requests
+            .is_some_and(|limit| self.model_requests_without_progress >= limit.get())
+    }
+
+    /// A one-shot warning at half the limit, so there is time to intervene.
+    pub(super) fn no_progress_warning(&mut self) -> Option<BudgetWarning> {
+        if self.no_progress_warned {
+            return None;
+        }
+        let limit = self.budget.max_no_progress_model_requests?.get();
+        // Integer halving, so a limit of 1 warns at 0 — that is, never, because
+        // the stop arrives on the same model request. A limit that small has no
+        // room for a warning and should not pretend otherwise.
+        if self.model_requests_without_progress >= limit / 2 && limit / 2 > 0 {
+            self.no_progress_warned = true;
+            return Some(BudgetWarning::NoProgressSuspected);
+        }
+        None
     }
 
     /// Fold one response's reported usage into the prompt turn total.
@@ -271,10 +571,16 @@ impl PromptTurnBudgetTracker {
             Some(usage) => {
                 self.reported_input_tokens = self
                     .reported_input_tokens
-                    .saturating_add(u64::from(usage.input_tokens));
+                    .saturating_add(usage.input_tokens);
                 self.reported_output_tokens = self
                     .reported_output_tokens
-                    .saturating_add(u64::from(usage.output_tokens));
+                    .saturating_add(usage.output_tokens);
+                self.cached_input_tokens = self
+                    .cached_input_tokens
+                    .saturating_add(usage.cached_input_tokens);
+                self.cache_write_tokens = self
+                    .cache_write_tokens
+                    .saturating_add(usage.cache_write_tokens);
                 None
             }
             None if self.budget.max_total_tokens.is_some() && !self.token_usage_warned => {
@@ -353,6 +659,8 @@ impl PromptTurnBudgetTracker {
             tool_calls: self.tool_calls,
             reported_input_tokens: self.reported_input_tokens,
             reported_output_tokens: self.reported_output_tokens,
+            cached_input_tokens: self.cached_input_tokens,
+            cache_write_tokens: self.cache_write_tokens,
         }
     }
 }
@@ -418,16 +726,94 @@ mod tests {
         }
     }
 
+    /// The dimension is on by default and must be switchable off *in the
+    /// format users actually write*.
+    ///
+    /// This was a documentation-only promise once: `Option<NonZeroUsize>` gives
+    /// TOML no way to say `None`, so a default-on limit could not be disabled
+    /// while its doc comment said it could. Asserting through `toml::from_str`
+    /// rather than through a constructed struct is the point — a Rust-level
+    /// test would have passed the whole time.
+    #[test]
+    fn the_no_progress_limit_is_configurable_and_disableable_from_toml() {
+        let parse = |src: &str| toml::from_str::<PromptTurnBudget>(src);
+
+        assert_eq!(
+            parse("")
+                .expect("an empty table is valid")
+                .max_no_progress_model_requests,
+            Some(DEFAULT_MAX_NO_PROGRESS_MODEL_REQUESTS),
+            "omission means the default"
+        );
+        assert_eq!(
+            parse("max_no_progress_model_requests = 20")
+                .expect("a positive integer is a limit")
+                .max_no_progress_model_requests,
+            NonZeroUsize::new(20)
+        );
+        assert_eq!(
+            parse("max_no_progress_model_requests = false")
+                .expect("false disables the dimension")
+                .max_no_progress_model_requests,
+            None,
+            "there must be a spelling that turns this off"
+        );
+
+        // Zero is refused rather than overloaded into "off": it is a coherent
+        // request and an absurd intent, and reading it as its own opposite
+        // would hide a typo.
+        assert!(parse("max_no_progress_model_requests = 0").is_err());
+        // `true` is not "the default" — it is a mistake, and says so.
+        let error = parse("max_no_progress_model_requests = true")
+            .expect_err("true has no meaning here")
+            .to_string();
+        assert!(error.contains("no meaning"), "unhelpful error: {error}");
+    }
+
+    /// A disabled limit stays disabled across a serialize/deserialize round
+    /// trip. Without a matching `serialize_with`, `None` would serialize in a
+    /// way that reads back as the default and quietly re-enable itself.
+    #[test]
+    fn a_disabled_no_progress_limit_survives_a_round_trip() {
+        let disabled = PromptTurnBudget {
+            max_no_progress_model_requests: None,
+            ..PromptTurnBudget::default()
+        };
+        let encoded = toml::to_string(&disabled).expect("serialize");
+        assert_eq!(
+            toml::from_str::<PromptTurnBudget>(&encoded)
+                .expect("round trip")
+                .max_no_progress_model_requests,
+            None,
+            "re-reading a disabled budget re-enabled it: {encoded}"
+        );
+
+        let limited = PromptTurnBudget {
+            max_no_progress_model_requests: NonZeroUsize::new(7),
+            ..PromptTurnBudget::default()
+        };
+        let encoded = toml::to_string(&limited).expect("serialize");
+        assert_eq!(
+            toml::from_str::<PromptTurnBudget>(&encoded)
+                .expect("round trip")
+                .max_no_progress_model_requests,
+            NonZeroUsize::new(7),
+            "{encoded}"
+        );
+    }
+
     #[test]
     fn limit_for_reports_the_configured_number() {
         let budget = PromptTurnBudget {
             max_model_requests: NonZeroUsize::new(7).unwrap(),
             max_active_secs: NonZeroU64::new(60).unwrap(),
             max_total_tokens: NonZeroU64::new(500),
+            max_no_progress_model_requests: NonZeroUsize::new(9),
         };
         assert_eq!(budget.limit_for(BudgetKind::ModelRequests), 7);
         assert_eq!(budget.limit_for(BudgetKind::ActiveTime), 60);
         assert_eq!(budget.limit_for(BudgetKind::TotalTokens), 500);
+        assert_eq!(budget.limit_for(BudgetKind::NoProgress), 9);
         assert_eq!(budget.max_active_duration(), Duration::from_secs(60));
     }
 
@@ -451,6 +837,196 @@ mod tests {
         // The prompt turn is still charged for the time it spends, so the usage
         // report stays truthful even with no deadline to hit.
         assert!(tracker.active_elapsed(now) < Duration::from_secs(1));
+    }
+
+    fn call(id: &str, name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: ToolCallId::from(id),
+            name: name.to_string(),
+            args: args.to_string(),
+        }
+    }
+
+    fn convergence_tracker(limit: usize) -> PromptTurnBudgetTracker {
+        PromptTurnBudgetTracker::new(PromptTurnBudget {
+            max_no_progress_model_requests: NonZeroUsize::new(limit),
+            ..PromptTurnBudget::default()
+        })
+    }
+
+    /// Novel successful work resets the counter, so a long legitimate sequence
+    /// never trips the limit however many model requests it takes.
+    #[tokio::test]
+    async fn distinct_successful_calls_never_exhaust_the_no_progress_budget() {
+        let mut tracker = convergence_tracker(3);
+        for index in 0..20 {
+            tracker.record_model_request();
+            let call = call(
+                &format!("c{index}"),
+                "read_file",
+                &format!(r#"{{"absolute_path":"file{index}.rs"}}"#),
+            );
+            tracker.record_dispatched_calls(std::slice::from_ref(&call));
+            assert!(
+                tracker.record_tool_outcome(&call.id, true),
+                "a path never read before is new work"
+            );
+            assert!(!tracker.no_progress_exhausted(), "at request {index}");
+        }
+    }
+
+    /// The incident's shape: the same call, made over and over, succeeding
+    /// every time and accomplishing nothing.
+    #[tokio::test]
+    async fn repeating_one_successful_call_exhausts_the_no_progress_budget() {
+        let mut tracker = convergence_tracker(3);
+        // Four, not three: the first read is genuine progress and resets the
+        // counter, so the limit is reached by the three useless requests after
+        // it. The counter measures requests *since* progress, not in total.
+        for index in 0..4 {
+            tracker.record_model_request();
+            let call = call(
+                &format!("c{index}"),
+                "read_file",
+                r#"{"absolute_path":"a.rs"}"#,
+            );
+            tracker.record_dispatched_calls(std::slice::from_ref(&call));
+            let novel = tracker.record_tool_outcome(&call.id, true);
+            assert_eq!(novel, index == 0, "only the first read is new");
+        }
+        assert!(tracker.no_progress_exhausted());
+    }
+
+    /// A call that keeps failing is not progress. This is the other half of the
+    /// incident: a read-guard rejection retried against the same path.
+    #[tokio::test]
+    async fn repeated_failures_exhaust_the_no_progress_budget() {
+        let mut tracker = convergence_tracker(3);
+        for index in 0..3 {
+            tracker.record_model_request();
+            let call = call(
+                &format!("c{index}"),
+                "edit_file",
+                r#"{"absolute_path":"a.rs"}"#,
+            );
+            tracker.record_dispatched_calls(std::slice::from_ref(&call));
+            assert!(!tracker.record_tool_outcome(&call.id, false));
+        }
+        assert!(tracker.no_progress_exhausted());
+    }
+
+    /// Argument formatting must not disguise a repeat: key order and
+    /// whitespace differ, the call does not.
+    #[tokio::test]
+    async fn canonicalization_sees_through_key_order_and_whitespace() {
+        let mut tracker = convergence_tracker(9);
+        let first = call(
+            "a",
+            "read_file",
+            r#"{"absolute_path":"a.rs","start_line":1}"#,
+        );
+        let second = call(
+            "b",
+            "read_file",
+            r#"{ "start_line": 1, "absolute_path" : "a.rs" }"#,
+        );
+        tracker.record_dispatched_calls(&[first.clone(), second.clone()]);
+        assert!(tracker.record_tool_outcome(&first.id, true));
+        assert!(
+            !tracker.record_tool_outcome(&second.id, true),
+            "the same call spelled differently is not new work"
+        );
+    }
+
+    /// ...but a genuinely different argument is genuinely different work.
+    #[tokio::test]
+    async fn a_changed_argument_is_new_work() {
+        let mut tracker = convergence_tracker(9);
+        let first = call("a", "read_file", r#"{"absolute_path":"a.rs"}"#);
+        let second = call("b", "read_file", r#"{"absolute_path":"b.rs"}"#);
+        tracker.record_dispatched_calls(&[first.clone(), second.clone()]);
+        assert!(tracker.record_tool_outcome(&first.id, true));
+        assert!(tracker.record_tool_outcome(&second.id, true));
+    }
+
+    /// The same arguments to a different tool are a different call.
+    #[tokio::test]
+    async fn the_tool_name_is_part_of_the_fingerprint() {
+        let mut tracker = convergence_tracker(9);
+        let read = call("a", "read_file", r#"{"absolute_path":"a.rs"}"#);
+        let list = call("b", "list_directory", r#"{"absolute_path":"a.rs"}"#);
+        tracker.record_dispatched_calls(&[read.clone(), list.clone()]);
+        assert!(tracker.record_tool_outcome(&read.id, true));
+        assert!(tracker.record_tool_outcome(&list.id, true));
+    }
+
+    /// A steer is the correction the limit exists to prompt, so it resets the
+    /// counter — and only that counter.
+    #[tokio::test]
+    async fn a_steer_resets_convergence_but_not_spend() {
+        let mut tracker = convergence_tracker(3);
+        for index in 0..2 {
+            tracker.record_model_request();
+            let call = call(
+                &format!("c{index}"),
+                "read_file",
+                r#"{"absolute_path":"a.rs"}"#,
+            );
+            tracker.record_dispatched_calls(std::slice::from_ref(&call));
+            tracker.record_tool_outcome(&call.id, true);
+        }
+        tracker.note_progress();
+        assert!(!tracker.no_progress_exhausted());
+        // Spend is untouched: three model requests were made and are still
+        // counted. A steer is direction, not a fresh allowance.
+        assert_eq!(tracker.usage(Instant::now()).model_requests, 2);
+    }
+
+    /// The warning has to arrive with room to act on it, and only once.
+    #[tokio::test]
+    async fn the_convergence_warning_precedes_the_stop_and_fires_once() {
+        let mut tracker = convergence_tracker(4);
+        tracker.record_model_request();
+        assert!(tracker.no_progress_warning().is_none(), "too early");
+        tracker.record_model_request();
+        assert_eq!(
+            tracker.no_progress_warning(),
+            Some(BudgetWarning::NoProgressSuspected),
+            "half of four is where the warning belongs"
+        );
+        assert!(!tracker.no_progress_exhausted(), "warning is not the stop");
+        assert!(tracker.no_progress_warning().is_none(), "once per turn");
+        tracker.record_model_request();
+        tracker.record_model_request();
+        assert!(tracker.no_progress_exhausted());
+    }
+
+    /// Disabling the dimension must actually disable it, rather than falling
+    /// back to a default the user thought they had removed.
+    #[tokio::test]
+    async fn an_absent_limit_disables_the_dimension() {
+        let mut tracker = convergence_tracker(0); // NonZeroUsize::new(0) is None
+        for _ in 0..100 {
+            tracker.record_model_request();
+        }
+        assert!(!tracker.no_progress_exhausted());
+        assert!(tracker.no_progress_warning().is_none());
+    }
+
+    /// An outcome for a call that was never dispatched must not count. Ids are
+    /// provider-supplied, and a duplicate delivery would otherwise let one
+    /// success reset the counter twice.
+    #[tokio::test]
+    async fn an_unknown_or_duplicate_outcome_is_not_progress() {
+        let mut tracker = convergence_tracker(3);
+        let call = call("a", "read_file", r#"{"absolute_path":"a.rs"}"#);
+        tracker.record_dispatched_calls(std::slice::from_ref(&call));
+        assert!(tracker.record_tool_outcome(&call.id, true));
+        assert!(
+            !tracker.record_tool_outcome(&call.id, true),
+            "the same id must not be counted twice"
+        );
+        assert!(!tracker.record_tool_outcome(&ToolCallId::from("never-sent"), true));
     }
 
     /// The ordinary case, for contrast: a representable limit does arm a

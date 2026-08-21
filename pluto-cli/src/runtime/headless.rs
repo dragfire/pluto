@@ -122,8 +122,18 @@ enum EventData {
         reasons: Vec<ApprovalReason>,
     },
     Usage {
-        input_tokens: u32,
-        output_tokens: u32,
+        input_tokens: u64,
+        output_tokens: u64,
+        /// The share of `input_tokens` the provider served from cache. Emitted
+        /// as its own field rather than subtracted from `input_tokens`, which
+        /// stays the full billed count — a consumer that wants the uncached
+        /// share can subtract, but one that wanted the total could not have
+        /// recovered it.
+        cached_input_tokens: u64,
+        /// Input tokens written to cache on this request. A run showing writes
+        /// on every request and reads on none is a caching failure, and that is
+        /// only visible with both numbers.
+        cache_write_tokens: u64,
     },
     Error {
         message: String,
@@ -350,8 +360,18 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                             },
                         })?;
                     }
-                    AgentEvent::StreamUsage { input_tokens, output_tokens } => {
-                        recorder.record(EventData::Usage { input_tokens, output_tokens })?;
+                    AgentEvent::StreamUsage {
+                        input_tokens,
+                        output_tokens,
+                        cached_input_tokens,
+                        cache_write_tokens,
+                    } => {
+                        recorder.record(EventData::Usage {
+                            input_tokens,
+                            output_tokens,
+                            cached_input_tokens,
+                            cache_write_tokens,
+                        })?;
                     }
                     AgentEvent::BudgetWarning(warning) => {
                         eprintln!("pluto: {}", warning.message());
@@ -572,6 +592,10 @@ fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Resul
             // configured cap alone, and there is no flag spelling that means
             // "remove the cap".
             max_total_tokens: args.max_total_tokens.or(config.budget.max_total_tokens),
+            // No flag: this dimension is not a spend allowance a caller tunes
+            // per invocation, and a headless run is exactly where nobody is
+            // watching for a stall. Configuration can still disable it.
+            max_no_progress_model_requests: config.budget.max_no_progress_model_requests,
         },
         command_timeout_secs: args
             .command_timeout_secs
@@ -658,6 +682,8 @@ mod tests {
             tool_calls: 42,
             reported_input_tokens: 1_000,
             reported_output_tokens: 200,
+            cached_input_tokens: 750,
+            cache_write_tokens: 250,
         };
         let warning = pluto_engine::agent::BudgetWarning::TokenUsageUnavailable;
 
@@ -691,6 +717,8 @@ mod tests {
             EventData::Usage {
                 input_tokens: 10,
                 output_tokens: 4,
+                cached_input_tokens: 6,
+                cache_write_tokens: 2,
             },
             EventData::Warning {
                 warning: warning.as_str(),
@@ -849,6 +877,7 @@ mod tests {
                     max_model_requests: NonZeroUsize::new(40).unwrap(),
                     max_active_secs: NonZeroU64::new(900).unwrap(),
                     max_total_tokens: NonZeroU64::new(5_000),
+                    max_no_progress_model_requests: NonZeroUsize::new(12),
                 },
                 command_timeout_secs: 60,
                 max_output_bytes: 8_192,

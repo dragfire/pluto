@@ -110,10 +110,23 @@ pub enum StopReason {
     Error,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TokenUsage {
-    pub input_tokens: u32,
-    pub output_tokens: u32,
+    /// Every input token the request was billed for, cached ones included.
+    /// Cache reads are a discount on these, not a separate pool, so summing
+    /// `input_tokens` and `cached_input_tokens` would double-count.
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// The share of `input_tokens` served from cache, when the provider says.
+    /// Zero means "no cache activity reported", which a provider that does not
+    /// report caching at all is indistinguishable from — deliberately, since
+    /// neither case gives us anything to act on.
+    pub cached_input_tokens: u64,
+    /// Input tokens written to cache on this request. Separate from
+    /// `cached_input_tokens` because a run that writes the cache on every
+    /// request and reads it on none is paying a premium for nothing, and that
+    /// is invisible if the two are added together.
+    pub cache_write_tokens: u64,
 }
 
 /// Per-request controls that are intentionally separate from a provider's

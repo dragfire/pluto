@@ -39,10 +39,7 @@ pub use resolve::resolve_agent;
 pub use runner::{AgentRunner, AgentSelection, SpecResolver};
 pub use spec::{Agent, AgentSpec, RESERVED_AGENTS, ToolFilter};
 
-pub use crate::context::{
-    BYTES_PER_TOKEN, DEFAULT_MAX_HISTORY_BYTES, ResolvedHistoryBudget, history_budget_bytes,
-    history_budget_tokens,
-};
+pub use crate::context::{BYTES_PER_TOKEN, DEFAULT_MAX_HISTORY_BYTES, ResolvedHistoryBudget};
 
 /// Stable failures returned by the engine's public runner boundary.
 #[derive(Debug, Error)]

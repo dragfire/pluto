@@ -379,6 +379,72 @@ fn multiline_approval_collapse_does_not_duplicate_growing_activity_rail() {
     }
 }
 
+/// A convergence stop must not read as a resource limit the user should raise.
+///
+/// Every other dimension names a resource that ran out, and the obvious next
+/// move is to configure more of it. This one is the opposite: no resource ran
+/// out, and raising anything would only buy more of the same repetition. The
+/// wording is the whole feature here — a message saying "limit of 12" without
+/// saying 12 *of what* would send the user to the config file.
+#[test]
+fn a_no_progress_stop_explains_repetition_rather_than_naming_a_resource() {
+    let mut screen = Screen::new();
+    screen.input = "finish the refactor".into();
+    screen.submit_input();
+    screen.on_text_chunk("Checking the file again.".into());
+
+    screen.on_event(AgentEvent::BudgetExhausted {
+        kind: pluto_engine::agent::BudgetKind::NoProgress,
+        limit: 12,
+        usage: pluto_engine::agent::BudgetUsage {
+            model_requests: 140,
+            active_millis: 900_000,
+            tool_calls: 142,
+            reported_input_tokens: 53_800_000,
+            reported_output_tokens: 120_000,
+            cached_input_tokens: 40_000_000,
+            cache_write_tokens: 1_000_000,
+        },
+    });
+
+    let frame = view::layout(&screen, 80, 24, &Theme::dark());
+    let rendered = frame
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Collapsed, because the notice wraps at the frame width and an assertion
+    // spanning a wrap point tests the layout rather than the wording.
+    let flowed = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    assert!(
+        flowed.contains("without a new successful tool call"),
+        "the notice must say what was missing, not what ran out: {rendered:?}"
+    );
+    assert!(
+        flowed.contains("stopped making progress"),
+        "the actionable fact is repetition: {rendered:?}"
+    );
+    assert!(
+        flowed.contains("Send a follow-up message to continue"),
+        "a convergence stop is still recoverable: {rendered:?}"
+    );
+    // No resource is named, because none ran out.
+    assert!(
+        !flowed.contains("limit of"),
+        "a convergence stop must not read as a raisable limit: {rendered:?}"
+    );
+    assert!(
+        !screen.is_busy(),
+        "the screen is still busy after a terminal event"
+    );
+    assert!(
+        rendered.contains("│ ❯"),
+        "the composer must come back: {rendered:?}"
+    );
+}
+
 /// Budget exhaustion is terminal but not a failure. The seed guards the
 /// whole contract in one place: the transcript survives, a tool that never
 /// reported a result stops rendering as running, the approval state is
@@ -405,6 +471,8 @@ fn budget_exhaustion_ends_the_turn_without_losing_the_transcript() {
             tool_calls: 300,
             reported_input_tokens: 0,
             reported_output_tokens: 0,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
         },
     });
 

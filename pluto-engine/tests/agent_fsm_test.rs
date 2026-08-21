@@ -1604,6 +1604,7 @@ tools = "maybe"
                     usage: Some(TokenUsage {
                         input_tokens: 10,
                         output_tokens: 5,
+                        ..Default::default()
                     }),
                 },
             ],
@@ -1805,6 +1806,7 @@ tools = "maybe"
                     usage: Some(TokenUsage {
                         input_tokens: 1,
                         output_tokens: 1,
+                        ..Default::default()
                     }),
                 },
             ],
@@ -4369,7 +4371,7 @@ tools = "maybe"
             }
         }
 
-        fn tool_call_turn(id: &str, input_tokens: u32, output_tokens: u32) -> Vec<StreamEvent> {
+        fn tool_call_turn(id: &str, input_tokens: u64, output_tokens: u64) -> Vec<StreamEvent> {
             vec![
                 StreamEvent::ToolCalls(vec![ToolCall {
                     id: id.into(),
@@ -4381,6 +4383,7 @@ tools = "maybe"
                     usage: Some(TokenUsage {
                         input_tokens,
                         output_tokens,
+                        ..Default::default()
                     }),
                 },
             ]

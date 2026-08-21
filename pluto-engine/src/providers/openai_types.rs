@@ -54,9 +54,30 @@ pub struct ChunkFunction {
 #[derive(Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct ChunkUsage {
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
-    pub total_tokens: u32,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    /// Absent on providers that do not report caching, and on requests that hit
+    /// no cache. `#[serde(default)]` on the struct makes both read as zeroes,
+    /// which is the honest answer: no cache activity was reported.
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+/// The cache breakdown of an input-token count.
+///
+/// Both OpenAI and OpenRouter nest these under `usage.prompt_tokens_details`
+/// with these names; the fields are `u64` for the same reason the totals are.
+/// Only the two cache counters are read — `audio_tokens` is real but nothing
+/// here has any use for it, and a field this struct does not name is simply
+/// ignored rather than being an error.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy)]
+#[serde(default)]
+pub struct PromptTokensDetails {
+    /// Input tokens served from cache. Part of `prompt_tokens`, not additional
+    /// to it.
+    pub cached_tokens: u64,
+    /// Input tokens written to cache on this request.
+    pub cache_write_tokens: u64,
 }
 
 // ---------- Model catalog ----------

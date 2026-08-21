@@ -127,7 +127,7 @@ pub trait Agent: Send + Sync + std::fmt::Debug {
     /// than one that grows until the provider silently truncates the task.
     ///
     /// Implementors serving a known model should size this with
-    /// [`history_budget_bytes`] instead of accepting the default: the default is
+    /// [`ResolvedHistoryBudget::automatic_bytes`] instead of accepting the default: the default is
     /// a floor for "window unknown", and leaving a large-window model on it
     /// throws away most of the conversation on every call.
     fn max_history_bytes(&self) -> usize {
@@ -179,7 +179,7 @@ pub struct AgentSpec {
     /// Optional rather than defaulted because the two states are not the same
     /// decision: a number here is a deliberate cap the caller wants honoured,
     /// while `None` means "nobody said", which is what lets the bootstrap derive
-    /// a budget from the model's declared window ([`history_budget_bytes`]). A
+    /// a budget from the model's declared window ([`ResolvedHistoryBudget::automatic_bytes`]). A
     /// serde default collapsed both into one value, and every large-window model
     /// silently ran on the small-model floor.
     #[serde(default)]

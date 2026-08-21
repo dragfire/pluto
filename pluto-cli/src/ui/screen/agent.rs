@@ -87,6 +87,13 @@ impl Screen {
             AgentEvent::StreamUsage {
                 input_tokens,
                 output_tokens,
+                // The status line reports how full the window is and what the
+                // session spent; the cached share changes neither. It is bound
+                // and dropped here rather than stored, because a field kept
+                // "for later" is how `UiIntent` came to sit behind
+                // `#[allow(dead_code)]` until it was deleted unused.
+                cached_input_tokens: _,
+                cache_write_tokens: _,
             } => self.on_usage(input_tokens, output_tokens),
             AgentEvent::PromptTurnComplete { response } => {
                 self.on_prompt_turn_complete_with_response(response)
@@ -236,7 +243,7 @@ impl Screen {
             .cement(LiveContent::Notice(warning.message().to_string()));
     }
 
-    pub fn on_usage(&mut self, input_tokens: u32, output_tokens: u32) {
+    pub fn on_usage(&mut self, input_tokens: u64, output_tokens: u64) {
         self.context_tokens = input_tokens;
         self.input_tokens = self.input_tokens.saturating_add(input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(output_tokens);
@@ -267,6 +274,15 @@ fn budget_exhausted_message(kind: BudgetKind, limit: u64, usage: &BudgetUsage) -
         BudgetKind::TotalTokens => format!(
             "reached its limit of {limit} tokens after {} model requests ({} in, {} out)",
             usage.model_requests, usage.reported_input_tokens, usage.reported_output_tokens
+        ),
+        // The only message that does not name a resource, because no resource
+        // ran out. Saying "limit of 12" without saying 12 *of what* would read
+        // as an arbitrary cap the user should raise, when the actionable fact
+        // is that the run was repeating itself.
+        BudgetKind::NoProgress => format!(
+            "made {limit} model requests in a row without a new successful tool call, \
+             after {} tool calls in total — it appears to have stopped making progress",
+            usage.tool_calls
         ),
     };
     format!("Stopped: this request {detail}. Send a follow-up message to continue.")

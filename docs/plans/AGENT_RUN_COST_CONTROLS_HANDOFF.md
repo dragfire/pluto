@@ -1,9 +1,145 @@
 # Agent Run Cost Controls — Handoff
 
 ## Status
-Not started. Investigation and design only; no code has been written for any
-item below. This file describes future work — it does not belong in
-`docs/plans/done/` until something ships.
+**Workstreams 2 (tool-contract taxes) and 3 (stall detection) have shipped, plus
+the token accounting both depend on. Workstreams 1, 4, and 5 are still
+investigation and design only.**
+
+What landed, and what it changes about the rest of this document:
+
+- The read ledger now distinguishes *revision evidence* (Pluto scanned the file
+  through EOF and knows its digest) from *content visibility* (the model was
+  actually shown the bytes). `ReadRecord` carries both; `ReadEvidence` in
+  `pluto-engine/src/tools/context.rs` says which a call establishes.
+- `include_metadata: true` on a **ranged** read now captures the revision
+  server-side, so `edit_file` accepts the path without a whole-file re-read and
+  without the model transcribing 64 hex characters. This is the "read ledger"
+  and "digest UX" bullets under item 2, and it removes the tax at its source:
+  a plan naming a dozen paths no longer costs a full-file read per path before
+  the first edit. No new tool flag was added — `include_metadata` already
+  forced the EOF scan, so a second `capture_revision` flag would have been two
+  spellings of one concept.
+- A mismatched `expected_sha256` is now told apart from a genuine conflict: when
+  the session's record matches what the file hashes to right now, the file
+  demonstrably has not changed and the message says *mistyped digest, not a
+  concurrent edit*. Both incident digest failures were single adjacent
+  transpositions reported as conflicts, which is what sent the agent hunting a
+  writer that did not exist.
+- The fs tool inputs accept the camelCase spellings (`oldText`, `startLine`,
+  `absolutePath`, …) as serde aliases, and `read_file`/`write_file` gained
+  `deny_unknown_fields` to match `edit_file`. `content` deliberately has **no**
+  `text` alias: that is a guess at a different tool's schema, not a spelling of
+  this one's field.
+
+Guards: `tools::fs::regression_seeds` (ten named tests, one of them added
+because a code-derived mutation slipped past the other nine) and the extended
+stateful sweep in `tools::fs::model_invariants`, which now asserts revision and
+visibility separately. The sweep found two real defects during implementation —
+a scan that erased visibility it had not granted, and a one-line window that
+does reach EOF and therefore does know the revision.
+
+No profiling or benchmark change was needed: the workloads in
+`pluto-cli/src/ui/profile.rs` and `bench.rs` drive `AgentEvent` with
+pre-rendered tool names and output, and never deserialize fs tool arguments or
+touch the read ledger. This change adds no interaction, render state, hot-path
+allocation, or repaint volume.
+
+### Token accounting
+
+Provider usage is now `u64` end to end and carries the cache breakdown:
+`prompt_tokens_details.cached_tokens` and `cache_write_tokens`, parsed from the
+final streaming usage event and surfaced on `AgentEvent::StreamUsage`,
+`BudgetUsage`, and the headless `usage` record. Both counters travel on ordinary
+completed requests, not only on budget exhaustion — the run that most needs a
+caching diagnosis is the one that never hits a limit. The nesting was verified against OpenRouter's published usage
+accounting format, not inferred.
+
+Cached input is **diagnostic, not discounted**: `max_total_tokens` still counts
+it at full weight, because the budget measures how much work a turn causes, not
+what it costs. Splitting it out is what makes the incident's central question
+answerable at all — 53.8M input tokens against a 386.8k context is either a
+caching failure or an expensive convergence failure, and one number cannot say
+which.
+
+### Convergence
+
+`BudgetKind::NoProgress` is a fourth dimension inside the existing
+`PromptTurnBudgetTracker`, not a parallel subsystem. It counts consecutive model
+requests since the last *observable progress*, where progress is a successful
+tool call whose fingerprint (tool name + canonicalized arguments) has not
+already succeeded this prompt turn. Failures are not progress; repeats are not
+progress; a user steer resets the counter, because a steer is the correction the
+limit exists to ask for.
+
+Fingerprints are 64-bit hashes held in memory for the prompt turn and never
+logged, persisted, or put in an event — tool arguments routinely carry file
+contents and can carry secrets.
+
+Defaults to 12, on for every provider, because it is derived from tool dispatch
+that Pluto observes directly rather than from anything a provider reports.
+Configured as `max_no_progress_model_requests = <n>`, or `= false` to switch the
+dimension off — `Option<NonZeroUsize>` alone gives TOML no way to say "none", so
+the `false` spelling is what makes the default-on limit actually disableable. A
+warning fires at half the limit so there is room to intervene before the stop.
+Termination goes through the existing single exit, so the run lands in `Idle`
+with a durable `InterruptionCause::BudgetExhausted(NoProgress)` whose annotation
+tells the model what to do differently — the "inject a corrective instruction"
+idea, using machinery that already existed.
+
+### Visibility carries only across a pre-image that was seen
+
+`ReadEvidence::Carried` names the digest the mutation actually started from, and
+carries visibility only when that matches what was visible. Carrying on the flag
+alone was transitive through content nobody saw: read a file whole, let another
+process rewrite it, append — and the result inherited visibility from a record
+describing bytes that were gone, so the next read answered "unchanged" and
+withheld the substitution. `expected_sha256` opened the same path through
+`edit_file`, since it satisfies the trust gate for content the session never
+read. Both are guarded in `tools::fs::regression_seeds`.
+
+**What this deliberately is not:** a modal that pauses mid-run with
+Continue/Steer/Stop. `AwaitingApproval` looked like the state to reuse, but
+every field of it is tool-call-shaped (`request_id: ToolCallId`,
+`calls: Vec<ToolCall>`, per-call `GrantResolution`) and `ApprovalDecision` is
+about grant *lifetimes*. Representing "the run is not converging" there would
+mean inventing a synthetic tool call. Stopping into `Idle` already gives the
+user the same three choices — retype, steer, or walk away — without a second
+waiting state.
+
+### Not done, and why
+
+- **No token-denominated request ceiling.** `[[agents]] max_history_bytes`
+  already is one, with a validated minimum, and `automatic_bytes` already sizes
+  from the real window. A second knob in different units would be two answers to
+  one question. Note also that a low fixed ceiling is actively harmful here:
+  `context.rs` records that "a budget far below the window turns exploration
+  into a loop", which is the failure being fixed, not a fix for it.
+- **The silent fallback is gone rather than fixed.** It lived only in
+  `history_budget_bytes`/`history_budget_tokens`, two public functions with no
+  callers anywhere in the workspace. Substituting `DEFAULT_MAX_HISTORY_BYTES`
+  for an irreducible window was worse than the failure it hid — 128 KB is
+  *larger* than a 2k-token window can carry. The live path already returns a
+  typed configuration error; that path now has a test.
+- **No durable per-request metrics table.** There is no session deletion
+  lifecycle to hang retention off — the only `DELETE FROM` in `store/sqlite.rs`
+  targets expired permission grants — and no prompt-turn identifier exists in
+  the schema. That is its own piece of work, not a detail of this one.
+
+### Profiling gate
+
+No profiling or benchmark change was needed. The workloads in
+`pluto-cli/src/ui/profile.rs` and `bench.rs` drive `AgentEvent` with pre-rendered
+tool names and output; they never deserialize fs tool arguments, touch the read
+ledger, or exercise the budget tracker. Nothing here adds a user interaction, a
+render state, a hot-path allocation, or repaint volume — `NoProgress` renders
+through the same notice path as the three existing exhaustion messages, and the
+`BudgetExhausted` bench workload already covers it.
+
+### Still unverified
+
+The failure counts in the table below have **not** been re-verified against the
+session store. Re-run the SQL in "Reproducing the evidence" before citing or
+correcting them.
 
 ## The incident this comes from
 
@@ -102,40 +238,48 @@ multiplier. Likely the highest value-per-hour item here.
 **Open:** where this lives in `config.toml`, and interaction with the existing
 `/model` selection and its persistence.
 
-### 2. Tool-contract taxes (10 of 15 failures)
-- **Read ledger.** Any plan-driven session starts with an empty ledger while the
-  plan names a dozen paths, so the first edit to each is guaranteed to fail.
-  Options: prewarm the ledger from paths in the initial prompt; have
-  `edit_file` read the file itself instead of bouncing the call; or persist the
-  ledger across sessions keyed by digest. Each has a different safety story —
-  the guard exists because stale anchors are dangerous, and weakening it
-  silently is worse than the tax.
-- **Digest UX.** Stop requiring a model to transcribe 64 hex characters. A short
-  prefix, an opaque token, or a server-side digest. Separately and regardless:
-  distinguish a malformed digest from a genuine conflict in the error message.
+### 2. Tool-contract taxes (10 of 15 failures) — **shipped**
 
-**Open:** whether the read guard can be satisfied without a full re-read.
+The open question was "whether the read guard can be satisfied without a full
+re-read." It can, and the answer was already latent in the code: `trust.rs`
+noted that "a window says nothing about the rest of the file, but a whole-file
+digest the caller can state does." The guard never actually needed the model to
+*see* the file — it needed Pluto to *know the revision*. Those were one bit, and
+splitting them satisfies the guard from a ranged read.
 
-### 3. Stall detection
-The structural fix, and the one with real design questions. Halt or warn on
-observable no-progress rather than on a token total — a flat cap is equally
-blind, just cheaper.
+The rejected alternatives, so they are not re-proposed:
 
-Candidate signals, all already in the store: N consecutive `tool_status = 'err'`;
-the same tool + args hash repeated; the same path failing twice; edits
-accumulating with no test command run.
+- *Prewarm the ledger from paths in the initial prompt.* Grants evidence for
+  bytes nothing has read, which is the exact thing the guard exists to refuse.
+- *Have `edit_file` read the file itself.* Removes the error but not the cost,
+  and silently drops the staleness check that makes an anchored edit safe.
+- *Persist the ledger across sessions keyed by digest.* Evidence would outlive
+  the conversation that justified it; a new session would vouch for content no
+  longer in any context.
 
-Against the incident: three back-to-back pairs of read-guard failures and two
-same-path digest retries. A threshold as crude as "3 consecutive tool errors"
-trips on all of them.
+See the Status block for what actually landed.
 
-**Open, and genuinely hard:**
-- What counts as progress? A long legitimate tool sequence must not trip it.
-- Hard halt, or a prompt injected into the agent's context?
-- Where does this live — engine (`AgentRunner`), or CLI? It must not become a
-  render-policy concern.
-- What is the failure mode when the detector itself is wrong? A false halt in
-  the middle of correct work is a real cost too.
+### 3. Stall detection — **shipped**
+
+The four open questions, answered:
+
+- *What counts as progress?* A successful tool call not already made this prompt
+  turn. Novelty is per call, so exploration stays free — every read of a new
+  path counts. The "3 consecutive tool errors" heuristic sketched here was
+  dropped: it fires on a run recovering correctly from three unrelated errors
+  and misses the incident's dominant case, which was *successful* repeated
+  reads.
+- *Halt, or inject a prompt?* Both, and they are the same mechanism.
+  `InterruptionCause::annotation()` already writes a durable note into history
+  explaining why work stopped; the `NoProgress` annotation tells the model to
+  state what is left and what is blocking it, and not to re-issue calls already
+  made.
+- *Where does it live?* `pluto-engine/src/agent/budget.rs`, as a `BudgetKind`
+  beside the other three. The CLI only renders the resulting event.
+- *What if the detector is wrong?* The counter resets on any novel success and
+  on any steer, the default is deliberately generous, and a warning precedes the
+  stop. The regression suite includes a false-positive control — 25 novel reads
+  in a row, same tool, which must never warn or stop.
 
 ### 4. Gate-as-terminator
 The deepest issue: "am I done?" was left to model judgment on a 386k context,
@@ -153,13 +297,19 @@ At 386.8k each turn resent roughly a quarter-million tokens, mostly the 913 KB
 of accumulated tool output. `/compact` already exists; this is a threshold and a
 trigger, not a new capability.
 
-**Open:** threshold value, whether it is a hard trigger or a prompt, and whether
-compaction can lose the read-ledger state item 2 depends on.
+**Open:** threshold value, and whether it is a hard trigger or a prompt.
+Compaction losing the read-ledger state is *not* open: `TrimOutcome::
+elided_tool_calls` already drives `ExecutionContext::forget_call`, and the
+revision-only reads added by item 2 carry their artifact for the same reason, so
+elision drops their evidence too.
 
 ## Framing for whoever picks this up
 
 Items 1 and 2 reduce the *rate* of waste. Items 3 and 4 cap its *duration*.
-They are complementary and 1 is a config line, so start there.
+Items 2 and 3 are done. Item 1 is a config line and is now the cheapest thing
+left; item 4 still needs its own plan; item 5 is partly obsoleted, since
+compaction already exists, is already switchable via `[context]`, and already
+invalidates the read-ledger evidence item 2 depends on.
 
 Do not implement a bare token ceiling and call this done. It would have
 truncated the incident run at an arbitrary point with no diagnosis, and it fires

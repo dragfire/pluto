@@ -13,6 +13,8 @@ mod list;
 #[cfg(test)]
 mod model_invariants;
 mod read;
+#[cfg(test)]
+mod regression_seeds;
 mod write;
 
 pub use edit::EditFileTool;
@@ -135,6 +137,49 @@ fn check_expected_digest(path: &Path, expected: Option<&str>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The pre-flight digest check, which — unlike [`check_expected_digest`] — can
+/// tell a mistyped digest from a real one.
+///
+/// A caller-supplied digest that disagrees with the file has two causes, and
+/// the bare conflict message names only the rarer one. When the session's own
+/// ledger holds exactly what the file hashes to right now, the file demonstrably
+/// has *not* changed since Pluto scanned it, so the disagreement is in the
+/// caller's copy of the digest. Two incident failures were single adjacent
+/// transpositions of a correct digest; both were reported as concurrent edits,
+/// and both sent the agent looking for a writer that did not exist.
+///
+/// `known` is the ledger's digest for the path, read under the same mutation
+/// lock as `path` itself, so "unchanged" is a claim about one instant.
+fn check_expected_digest_preflight(
+    path: &Path,
+    expected: Option<&str>,
+    known: Option<&str>,
+) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let actual = sha256_file(path)?;
+    if actual.eq_ignore_ascii_case(expected) {
+        return Ok(());
+    }
+    let unchanged = known.is_some_and(|known| known.eq_ignore_ascii_case(&actual));
+    if unchanged {
+        anyhow::bail!(
+            "expected_sha256 does not match {}: you passed {expected}, the file is {actual}. \
+             The file has not changed since this session read it, so this is a mistyped digest, \
+             not a concurrent edit — do not go looking for one. Omit expected_sha256 entirely; \
+             this session already holds the file's revision and will check it for you.",
+            path.display()
+        );
+    }
+    anyhow::bail!(
+        "SHA-256 conflict on {}: expected {expected}, found {actual}. This session has no \
+         matching record of the file, so it may genuinely have changed — re-read it before \
+         editing.",
+        path.display()
+    );
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
