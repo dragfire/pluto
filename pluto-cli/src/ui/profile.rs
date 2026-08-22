@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use pluto_engine::agent::{AgentEvent, ApprovalCall};
+use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall};
 use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
@@ -249,6 +249,103 @@ pub fn profile_phased_llm_live_workload(
     screen.tick = 175;
     render(&screen, &mut previous, &mut metrics)?;
     screen.on_text_chunk("The answer is ready.".into());
+    render(&screen, &mut previous, &mut metrics)?;
+
+    let work = driver.backend_mut().take_work();
+    metrics.payload_bytes = work.payload_bytes;
+    metrics.line_breaks = work.line_breaks;
+    Ok(metrics)
+}
+
+#[derive(Debug, Default)]
+pub struct StateBandWorkloadMetrics {
+    pub frames: usize,
+    pub max_frame_rows: usize,
+    pub payload_bytes: usize,
+    pub line_breaks: usize,
+}
+
+/// Profile the persistent state band's recurring repaint path. The scripted
+/// events cover its owned states in the same production frame pipeline: a
+/// connecting request, an executing batch, a held approval, and the terminal
+/// fault block that combines with `terminal-blocks`.
+pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBandWorkloadMetrics> {
+    let size = Size::new(100, 30);
+    let content_width =
+        inline_content_width(size.width).context("state-band profile width is too narrow")?;
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[
+        Experiment::StateBand,
+        Experiment::TerminalBlocks,
+    ]));
+    screen.set_model("anthropic/claude-opus-5".into());
+    screen.input = "profile state-band rendering".into();
+    screen
+        .submit_input()
+        .context("state-band profile prompt was not accepted")?;
+
+    let mut driver = FrameDriver::new(CountingBackend::new(size.width, size.height));
+    let mut previous = RenderFrame::default();
+    let mut metrics = StateBandWorkloadMetrics::default();
+    let mut render = |screen: &Screen,
+                      previous: &mut RenderFrame,
+                      metrics: &mut StateBandWorkloadMetrics|
+     -> Result<()> {
+        let frame = compiler.compile_layout(
+            view::layout_with_registry(
+                screen,
+                content_width,
+                size.height,
+                compiler.theme(),
+                registry,
+            ),
+            size,
+        );
+        metrics.max_frame_rows = metrics.max_frame_rows.max(frame.lines.len());
+        driver
+            .render(&frame, previous)
+            .context("production state-band render failed")?;
+        *previous = frame;
+        metrics.frames += 1;
+        Ok(())
+    };
+
+    render(&screen, &mut previous, &mut metrics)?;
+    screen.tick = 63;
+    render(&screen, &mut previous, &mut metrics)?;
+
+    let calls = (0..5)
+        .map(|index| ToolBatchCall {
+            id: format!("state-band-profile-tool-{index}"),
+            name: "read_file".into(),
+        })
+        .collect::<Vec<_>>();
+    screen.on_event(AgentEvent::ToolBatch { calls });
+    for index in 0..5 {
+        screen.on_event(AgentEvent::ToolStarted {
+            id: format!("state-band-profile-tool-{index}"),
+            name: "read_file".into(),
+            args: format!(r#"{{"absolute_path":"src/profile_{index}.rs"}}"#),
+        });
+    }
+    screen.input = "draft while the batch runs".into();
+    render(&screen, &mut previous, &mut metrics)?;
+
+    screen.on_event(AgentEvent::ApprovalRequested {
+        request_id: "state-band-profile-approval".into(),
+        calls: vec![ApprovalCall {
+            id: "state-band-profile-call".into(),
+            name: "bash".into(),
+            args: r#"{"command":"cargo test -p pluto-cli","cwd":"/workspace/pluto"}"#.into(),
+            reason: ApprovalReason::ExplicitHostRequest,
+        }],
+    });
+    render(&screen, &mut previous, &mut metrics)?;
+
+    screen.on_event(AgentEvent::Error(
+        "profile terminal fault after held approval".into(),
+    ));
     render(&screen, &mut previous, &mut metrics)?;
 
     let work = driver.backend_mut().take_work();
@@ -707,6 +804,14 @@ pub fn run_resize_profiler() -> Result<()> {
         "source-backed phased llm live: frames={} max-rows={} bytes={} line-breaks={}",
         phased.frames, phased.max_frame_rows, phased.payload_bytes, phased.line_breaks,
     );
+    let state_band = profile_state_band_workload(&registry)?;
+    println!(
+        "source-backed state band: frames={} max-rows={} bytes={} line-breaks={}",
+        state_band.frames,
+        state_band.max_frame_rows,
+        state_band.payload_bytes,
+        state_band.line_breaks,
+    );
     Ok(())
 }
 
@@ -716,7 +821,8 @@ mod tests {
         profile_approval_workload, profile_auto_approve_status_workload,
         profile_compact_activity_workload, profile_compact_read_burst_workload,
         profile_large_cement_append_workload, profile_phased_llm_live_workload,
-        profile_production_resize_workload, profile_theme_switch_workload,
+        profile_production_resize_workload, profile_state_band_workload,
+        profile_theme_switch_workload,
     };
     use crate::ui::command::test_registry;
 
@@ -768,6 +874,15 @@ mod tests {
     fn phased_llm_live_profile_covers_each_busy_transition() {
         let metrics = profile_phased_llm_live_workload(&test_registry()).unwrap();
         assert_eq!(metrics.frames, 4);
+        assert!(metrics.max_frame_rows > 0);
+        assert!(metrics.payload_bytes > 0);
+        assert!(metrics.line_breaks > 0);
+    }
+
+    #[test]
+    fn state_band_profile_covers_its_owned_state_transitions() {
+        let metrics = profile_state_band_workload(&test_registry()).unwrap();
+        assert_eq!(metrics.frames, 5);
         assert!(metrics.max_frame_rows > 0);
         assert!(metrics.payload_bytes > 0);
         assert!(metrics.line_breaks > 0);

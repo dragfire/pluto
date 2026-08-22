@@ -1,13 +1,12 @@
 # UI Experiment Gate — Implementation Plan
 
 ## Status
-Implemented 2026-08-22. Phases 1–5 are shipped. Phase 6 (`state-band`) is the
-last experiment and has a handoff but no code; Phase 7 (graduation and
+Implemented 2026-08-22. Phases 1–6 are shipped. Phase 7 (graduation and
 retirement) has not started and is what removes the flags all of these add.
 
 Per-phase handoffs carry the detail this document deliberately does not:
 `docs/plans/done/UNIFIED_PICKERS_HANDOFF.md` (shipped) and
-`docs/plans/STATE_BAND_HANDOFF.md` (not started). The Phase 2, 3 and 4 handoffs were written
+`docs/plans/done/STATE_BAND_HANDOFF.md` (shipped). The Phase 2, 3 and 4 handoffs were written
 outside the repository and are gone; their commits (`2587dc2`, `f2f2309`,
 `0ac4b77`) and this document are what survive of them. Write later handoffs
 here, not in a scratch directory.
@@ -51,7 +50,7 @@ Companion artifact (the design study this implements): `Pluto Interface
 Directions`, https://claude.ai/code/artifact/0df529ee-59a2-49fc-82b1-dccdf72f4013
 — **private to its author and not reachable from a build environment.** Do not
 send an agent to fetch it. What each phase needs is reproduced in that phase's
-handoff; `docs/plans/STATE_BAND_HANDOFF.md` carries the Direction B excerpt.
+handoff; `docs/plans/done/STATE_BAND_HANDOFF.md` carries the Direction B excerpt.
 
 ## Why this exists
 
@@ -77,10 +76,9 @@ regression check while the experiments are developed.
 
 **In scope, specified at lower resolution (each gets its own handoff before
 implementation):** Phases 3–6 (`terminal-blocks`, `palette-groups`,
-`unified-pickers`, `state-band`). Phases 3 and 4 have shipped from their own
-handoffs; Phases 5 and 6 remain here because Phase 1 registered their names and
-their shape constrains the Phase 1 API. **Do not implement Phases 5–6 from this
-document.**
+`unified-pickers`, `state-band`). All four have shipped from their own
+handoffs; they remain here because Phase 1 registered their names and their
+shape constrains the Phase 1 API.
 
 **Explicitly out of scope:** any change to `pluto-engine`. Everything below is
 renderer- and reducer-side. In particular, `LlmPhase` is *already* derivable in
@@ -565,7 +563,7 @@ consumer.
 | `terminal-blocks` | **Shipped.** `BudgetExhausted` and `Faulted` render as blocks stating cause, what survived, and the recovering key | `components/transcript/render.rs`, `screen.rs` | Faulted states the engine's real rule: `Faulted + Prompt → AwaitingLlm`. `PromptTurnCancelled` was left out of scope |
 | `palette-groups` | **Shipped.** Grouped root, `▸`/`⚠` glyphs, subsequence match, three-way availability | `command/builtins.rs`, `components/palette.rs` | Availability is a typed enum (`Available` / `Deferred(reason)` / `Refused(reason)`), never a bool |
 | `unified-pickers` | **Shipped.** palette, model, agent, session, permissions share one component and one hint vocabulary | `components/picker.rs`, `filter_list.rs`, the five `*_picker.rs` | `›` owns selection, trailing `▸` keeps "opens a second stage". `provider_setup`, `plan_handoff` and the status-line editor stay out: different input grammars and failure semantics |
-| `state-band` | **Next.** pinned state rows above the composer; transcript becomes pure history — see `docs/plans/STATE_BAND_HANDOFF.md` | `view/layout.rs`, new `components/state_band.rs` | Highest risk: variable-height live region. Sweep arm is mandatory, not optional. **Classified Default** (§7.5): it replaces the inline rail rather than coexisting, so it must answer for narrow/short terminals itself |
+| `state-band` | **Shipped.** pinned state rows above the composer; streamed model markdown remains volatile while status, phase, approval, tools, and current terminal state move to the band — see `docs/plans/done/STATE_BAND_HANDOFF.md` | `view/layout.rs`, `components/state_band.rs` | Highest risk was variable-height chrome: `Region::StateBand` is excluded from model cement pressure, the sweep arm is active, and narrow/short terminals shrink the band before composer displacement. **Classified Default** (§7.5): it replaces the inline rail rather than coexisting |
 
 ## Phase 7 — graduation and retirement (the final phase)
 
@@ -694,7 +692,7 @@ a document someone has to remember to open:
   surface needed an escape hatch.
 - **`state-band`** → **Default. Decided 2026-08-22, before implementation.**
   It is not a preference: the pinned band replaces the inline rail rather than
-  sitting beside it, so Phase 6 deletes the rail's live rendering at graduation
+  sitting beside it, so Phase 7 deletes the rail's live rendering at graduation
   instead of keeping both behind a switch. Graduates once it has held a long
   tool-heavy turn on a short terminal without the composer being pushed off
   screen. The cost this accepts is stated in 7.2.

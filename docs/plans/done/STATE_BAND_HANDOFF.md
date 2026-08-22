@@ -1,12 +1,27 @@
 # Phase 6 handoff — `state-band`
 
-Implement the last experiment in `docs/plans/done/UI_EXPERIMENT_GATE_PLAN.md`.
-`Experiment::StateBand` is already registered; reach it as
-`screen.experiments().state_band()` and run with
-`PLUTO_UI_EXPERIMENTS=state-band`. The gate needs no changes.
+## Status
 
-This is the highest-risk phase in the plan. Read the whole document before
-editing anything.
+Implemented 2026-08-22 on `ref/design_revamp`. The persistent band is a
+`StateBandView` over existing `Screen` state, not a second state machine.
+It uses the honest `Region::StateBand`: volatile like palette chrome, but not
+`Region::Live`, so it cannot arm model-content cementing by itself.
+
+The band reserves the composer/status tail before rendering and shrinks to its
+available budget; at impossibly short heights it retains one state row and is
+clipped rather than cementing in-progress model text. `phased-llm-live` yields
+phase wording to the band, while `terminal-blocks` renders its current terminal
+block in the band and returns it to durable history after the next prompt.
+Approval continues through `Screen::active_modal()` precedence. Raw approval
+arguments are deliberately omitted from the band because they can contain
+credentials.
+
+The implementation added six new snapshots, a 1,024-case repaint sweep arm,
+height and combination tests, plus production-path profiling and benchmark
+workloads. No pre-existing snapshot moved. The brief below is retained as the
+historical implementation record.
+
+## Historical implementation brief
 
 ## Read first, in this order
 

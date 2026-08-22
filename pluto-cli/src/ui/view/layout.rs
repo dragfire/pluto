@@ -11,6 +11,7 @@ use crate::ui::components::permissions_picker::PermissionsPickerView;
 use crate::ui::components::plan_handoff::PlanHandoffView;
 use crate::ui::components::provider_setup::ProviderSetupView;
 use crate::ui::components::session_picker::SessionPickerView;
+use crate::ui::components::state_band::StateBandView;
 use crate::ui::components::status::StatusView;
 use crate::ui::components::transcript::TranscriptView;
 use crate::ui::components::{RegionView, ViewContext, ViewEnv};
@@ -69,58 +70,170 @@ fn layout_impl(
         TranscriptView::render_live_only(&mut ctx)
     };
 
-    // One precedence, shared with `UiState::reduce_key`: the front modal owns
-    // the live tail and suppresses the composer below it. Deciding here with a
-    // second if-chain is what let the renderer and the key router disagree.
-    match screen.active_modal() {
-        Some(Modal::Approval(_)) => ApprovalView.render(&mut ctx),
-        Some(Modal::Overlay(overlay)) => match overlay {
-            OverlayState::ModelPicker(_) => ModelPickerView.render(&mut ctx),
-            OverlayState::AgentPicker(_) => AgentPickerView.render(&mut ctx),
-            OverlayState::ProviderSetup(_) => ProviderSetupView.render(&mut ctx),
-            OverlayState::SessionPicker(_) => SessionPickerView.render(&mut ctx),
-            OverlayState::PermissionsPicker(_) => PermissionsPickerView.render(&mut ctx),
-            OverlayState::PlanHandoff(_) => PlanHandoffView.render(&mut ctx),
-        },
-        None => PaletteView.render(&mut ctx),
+    if screen.experiments().state_band() {
+        compose_state_band_tail(&mut ctx, screen, width, term_height, theme, registry, hints);
+    } else {
+        // One precedence, shared with `UiState::reduce_key`: the front modal owns
+        // the live tail and suppresses the composer below it. Deciding here with a
+        // second if-chain is what let the renderer and the key router disagree.
+        match screen.active_modal() {
+            Some(Modal::Approval(_)) => ApprovalView.render(&mut ctx),
+            Some(Modal::Overlay(overlay)) => render_overlay(overlay, &mut ctx),
+            None => PaletteView.render(&mut ctx),
+        }
+        let compact_session_update = matches!(
+            screen.cemented().last().map(|item| &item.content),
+            Some(LiveContent::SessionUpdate(_))
+        );
+        let palette_visible = screen.palette().is_some_and(|palette| !palette.dismissed);
+        let approval_visible = screen.approval().is_some();
+        let overlay_visible = screen.overlay().is_some();
+        if !approval_visible {
+            if needs_input_spacer(
+                screen.layout.shows_input_chrome(),
+                hints.cement_live_separator,
+                compact_session_update,
+                palette_visible || overlay_visible,
+            ) {
+                ctx.push_plain(Region::InputChrome, "", None);
+            }
+            render_input_tail(&mut ctx);
+        } else {
+            ExitConfirmationView.render(&mut ctx);
+        }
     }
+
+    let overlay_visible = screen.overlay().is_some();
+
+    let has_live = ctx.lines.iter().any(|line| line.region == Region::Live);
+    let transcript_live_height = ctx
+        .lines
+        .iter()
+        .filter(|line| line.region != Region::Cement && line.region != Region::StateBand)
+        .count();
+    // An inline overlay must remain volatile even when the combined live
+    // frame is taller than the viewport; otherwise its rows could be
+    // accidentally promoted into transcript history.
+    // The state band is volatile chrome. It is budgeted against the composer
+    // above, and it may not turn that chrome pressure into a paragraph split
+    // in the model's in-progress answer.
+    let cement_live =
+        !overlay_visible && has_live && transcript_live_height > term_height.max(1) as usize;
+
+    FrameBuilder::new().cement_live(cement_live).finish(ctx)
+}
+
+/// Compose the experiment's state band without changing the shipped branch
+/// above. Its stable boundary is the same `Screen` state the old live tail
+/// used; the variation is only which region renders that state.
+fn compose_state_band_tail(
+    ctx: &mut ViewContext,
+    screen: &Screen,
+    width: u16,
+    term_height: u16,
+    theme: &Theme,
+    registry: &CommandRegistry,
+    hints: crate::ui::components::TranscriptHints,
+) {
+    // Keep modal precedence singular. An approval becomes the band rather than
+    // a second view beside it; an ordinary overlay remains the front surface
+    // and temporarily covers the band just as it covers other live chrome.
+    let (front_is_overlay, approval_is_front) = match screen.active_modal() {
+        Some(Modal::Approval(_)) => (false, true),
+        Some(Modal::Overlay(overlay)) => {
+            render_overlay(overlay, ctx);
+            (true, false)
+        }
+        None => {
+            PaletteView.render(ctx);
+            (false, false)
+        }
+    };
+
     let compact_session_update = matches!(
         screen.cemented().last().map(|item| &item.content),
         Some(LiveContent::SessionUpdate(_))
     );
-    let palette_visible = screen.palette().is_some_and(|palette| !palette.dismissed);
-    let approval_visible = screen.approval().is_some();
+    // A slash palette can remain behind a newly-arrived approval. It is not a
+    // front surface in that state, so it must not suppress the band selected
+    // by the same active-modal decision above.
+    let palette_visible =
+        !approval_is_front && screen.palette().is_some_and(|palette| !palette.dismissed);
     let overlay_visible = screen.overlay().is_some();
-    if !approval_visible {
-        if needs_input_spacer(
-            screen.layout.shows_input_chrome(),
-            hints.cement_live_separator,
-            compact_session_update,
-            palette_visible || overlay_visible,
-        ) {
-            ctx.push_plain(Region::InputChrome, "", None);
-        }
-        InputView.render(&mut ctx);
-        // Zen hides ordinary status metrics, but an automatic host-approval
-        // indicator is a security boundary and must remain visible.
-        if screen.layout.shows_status() || screen.auto_approve {
-            StatusView.render(&mut ctx);
-        }
-    }
-    ExitConfirmationView.render(&mut ctx);
+    let input_spacer = needs_input_spacer(
+        screen.layout.shows_input_chrome(),
+        hints.cement_live_separator,
+        compact_session_update,
+        palette_visible || overlay_visible,
+    );
 
-    let live_height = ctx
+    // Render the composer/status tail first into a scratch context. This is
+    // the actual production view path, not a hand-maintained row estimate, so
+    // wrapping input or statusline segments cannot let state chrome push the
+    // composer below the viewport.
+    let mut tail_without_spacer = ViewContext::new(ViewEnv { screen, registry }, width, theme);
+    render_input_tail(&mut tail_without_spacer);
+    let occupied_live = ctx
         .lines
         .iter()
         .filter(|line| line.region != Region::Cement)
-        .count();
-    let has_live = ctx.lines.iter().any(|line| line.region == Region::Live);
-    // An inline overlay must remain volatile even when the combined live
-    // frame is taller than the viewport; otherwise its rows could be
-    // accidentally promoted into transcript history.
-    let cement_live = !overlay_visible && has_live && live_height > term_height.max(1) as usize;
+        .count()
+        .saturating_add(tail_without_spacer.lines.len());
+    // A one-row state signal is non-negotiable when a turn is active. At an
+    // impossibly short height it may be clipped with the composer, but hiding
+    // the fact that Pluto is blocked or working is worse — and, critically,
+    // this row is excluded from the model-content cement threshold below.
+    // At ordinary heights the saturating subtraction is exact, so the band
+    // still shrinks before it can displace the composer.
+    let band_budget = (term_height.max(1) as usize)
+        .saturating_sub(occupied_live)
+        .max(1);
+    let band_rendered =
+        !front_is_overlay && !palette_visible && StateBandView::render_limited(ctx, band_budget);
 
-    FrameBuilder::new().cement_live(cement_live).finish(ctx)
+    if band_rendered {
+        append_tail(ctx, tail_without_spacer);
+        return;
+    }
+
+    // No state exists, so preserve the normal composer boundary. The band
+    // never consumes this spacer; that makes its height accounting a monotonic
+    // subtraction.
+    let mut tail = ViewContext::new(ViewEnv { screen, registry }, width, theme);
+    if input_spacer {
+        tail.push_plain(Region::InputChrome, "", None);
+    }
+    render_input_tail(&mut tail);
+    append_tail(ctx, tail);
+}
+
+fn render_overlay(overlay: &OverlayState, ctx: &mut ViewContext) {
+    match overlay {
+        OverlayState::ModelPicker(_) => ModelPickerView.render(ctx),
+        OverlayState::AgentPicker(_) => AgentPickerView.render(ctx),
+        OverlayState::ProviderSetup(_) => ProviderSetupView.render(ctx),
+        OverlayState::SessionPicker(_) => SessionPickerView.render(ctx),
+        OverlayState::PermissionsPicker(_) => PermissionsPickerView.render(ctx),
+        OverlayState::PlanHandoff(_) => PlanHandoffView.render(ctx),
+    }
+}
+
+/// The portion below the state band. It is rendered into the final context on
+/// the legacy path and into a scratch context on the experiment path so the
+/// latter can reserve its exact height before choosing band detail.
+fn render_input_tail(ctx: &mut ViewContext) {
+    InputView.render(ctx);
+    // Zen hides ordinary status metrics, but an automatic host-approval
+    // indicator is a security boundary and must remain visible.
+    if ctx.env.screen.layout.shows_status() || ctx.env.screen.auto_approve {
+        StatusView.render(ctx);
+    }
+    ExitConfirmationView.render(ctx);
+}
+
+fn append_tail(ctx: &mut ViewContext, tail: ViewContext) {
+    ctx.caret_column = tail.caret_column;
+    ctx.lines.extend(tail.lines);
 }
 
 /// Whether composition needs a blank boundary before the composer.

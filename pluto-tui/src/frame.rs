@@ -99,6 +99,7 @@ pub fn plan_scrollback(frame: &RenderFrame, state: &mut EmissionState) -> Scroll
             }
             Region::Live
             | Region::Palette
+            | Region::StateBand
             | Region::InputChrome
             | Region::InputContent
             | Region::Status => plan.live_tail.push(line.clone()),

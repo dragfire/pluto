@@ -16,7 +16,9 @@ use crate::ui::screen::{
 };
 use crossterm::style::Color;
 use unicode_width::UnicodeWidthStr;
-use pluto_engine::agent::{AgentEvent, ApprovalCall, BudgetKind, BudgetUsage, ToolStatus};
+use pluto_engine::agent::{
+    AgentEvent, ApprovalCall, BudgetKind, BudgetUsage, ToolBatchCall, ToolStatus,
+};
 use pluto_engine::tools::ApprovalReason;
 use pluto_tui::render::Region;
 use pluto_tui::render::{Span, encode_line};
@@ -1617,9 +1619,10 @@ fn region_rank(region: Region) -> u8 {
         Region::Cement => 0,
         Region::Live => 1,
         Region::Palette => 2,
-        // Input chrome + content interleave within the box: both rank 3.
-        Region::InputChrome | Region::InputContent => 3,
-        Region::Status => 4,
+        Region::StateBand => 3,
+        // Input chrome + content interleave within the box: both rank 4.
+        Region::InputChrome | Region::InputContent => 4,
+        Region::Status => 5,
     }
 }
 
@@ -2292,6 +2295,498 @@ fn golden_terminal_blocks() {
         ),
     ] {
         insta::assert_snapshot!(name, frame_text(&screen, width).join("\n"));
+    }
+}
+
+// -----------------------------------------------------------------------
+// state-band (Phase 6 of docs/plans/done/UI_EXPERIMENT_GATE_PLAN.md)
+// -----------------------------------------------------------------------
+
+/// Enter a busy turn through the same submission boundary as production. The
+/// band is rendering-only; setup deliberately does not construct a live state
+/// by hand because doing so would not prove the experiment branch is selected
+/// after a real prompt.
+fn state_band_busy_screen(layout_kind: UiLayout, experiments: Experiments) -> Screen {
+    let mut screen = Screen::new();
+    screen.layout = layout_kind;
+    screen.set_experiments(experiments);
+    screen.set_model("anthropic/claude-opus-5".into());
+    screen.set_input("inspect the state-band boundary");
+    assert_eq!(
+        screen.submit_input().as_deref(),
+        Some("inspect the state-band boundary")
+    );
+    // The state clock is turn-relative, just like the production repaint
+    // driver. A nonzero value makes snapshots catch a missing elapsed suffix.
+    screen.tick = 18;
+    screen
+}
+
+fn state_band_executing_screen(layout_kind: UiLayout) -> Screen {
+    let mut screen =
+        state_band_busy_screen(layout_kind, Experiments::with(&[Experiment::StateBand]));
+    screen.set_input("draft while the batch finishes");
+    let calls = (0..5)
+        .map(|index| ToolBatchCall {
+            id: format!("state-band-tool-{index}"),
+            name: "read_file".to_string(),
+        })
+        .collect::<Vec<_>>();
+    screen.on_event(AgentEvent::ToolBatch { calls });
+    for index in 0..5 {
+        screen.on_event(AgentEvent::ToolStarted {
+            id: format!("state-band-tool-{index}"),
+            name: "read_file".to_string(),
+            args: format!(r#"{{"absolute_path":"src/module_{index}.rs"}}"#),
+        });
+    }
+    screen
+}
+
+fn state_band_approval_screen(layout_kind: UiLayout) -> Screen {
+    let mut screen =
+        state_band_busy_screen(layout_kind, Experiments::with(&[Experiment::StateBand]));
+    screen.on_event(AgentEvent::ApprovalRequested {
+        request_id: "state-band-approval".to_string(),
+        calls: (0..3)
+            .map(|index| {
+                approval_call(
+                    &format!("state-band-approval-{index}"),
+                    &format!("git worktree remove /workspace/stale-{index}"),
+                    ApprovalReason::ExplicitHostRequest,
+                )
+            })
+            .collect(),
+    });
+    // Approval owns keyboard input, but the band must leave a visible composer
+    // beneath it. Keeping a draft here makes the boundary observable.
+    screen.set_input("review the held calls before deciding");
+    screen
+}
+
+fn assert_state_band_fits_with_composer(screen: &Screen, case: &str) {
+    for height in [10u16, 24] {
+        let frame = layout(screen, 80, height, &Theme::dark());
+        assert!(
+            frame.live_height <= height as usize,
+            "{case} at {height} rows left a live tail of {}: {:?}",
+            frame.live_height,
+            frame
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.region == Region::StateBand),
+            "{case} at {height} rows lost the state signal"
+        );
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.region == Region::InputContent),
+            "{case} at {height} rows lost the composer"
+        );
+        assert!(
+            frame
+                .lines
+                .iter()
+                .filter(|line| line.region == Region::StateBand)
+                .all(|line| line.cement_id.is_none()),
+            "{case} at {height} rows gave chrome a cement id"
+        );
+    }
+}
+
+/// The default branch is a real behavior boundary: it must keep using the
+/// shipped inline spinner. This fails if the layout gate is accidentally made
+/// unconditional, unlike a test that constructs `LiveContent::Spinner` and
+/// only verifies a renderer round-trip.
+#[test]
+fn state_band_off_keeps_the_shipped_inline_spinner() {
+    let screen = state_band_busy_screen(UiLayout::Transcript, Experiments::default());
+    let frame = layout(&screen, 80, 24, &Theme::dark());
+    assert!(lines_in(&frame, Region::StateBand).is_empty());
+    assert!(
+        lines_in(&frame, Region::Live)
+            .iter()
+            .any(|line| line.contains("Thinking")),
+        "off-path spinner disappeared: {:?}",
+        frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// At narrow widths the band drops the provider/model subjects whole instead
+/// of showing a misleading partial identity. The state glyph and elapsed
+/// clock are the last state-line facts to disappear, and the honest region tag
+/// still sorts between transcript content and input chrome.
+#[test]
+fn state_band_narrow_connecting_keeps_the_clock_and_region_order() {
+    let screen = state_band_busy_screen(
+        UiLayout::Transcript,
+        Experiments::with(&[Experiment::StateBand]),
+    );
+    let frame = layout(&screen, 20, 24, &Theme::dark());
+    let regions = frame
+        .lines
+        .iter()
+        .map(|line| line.region)
+        .collect::<Vec<_>>();
+    assert!(
+        regions
+            .windows(2)
+            .all(|pair| region_rank(pair[0]) <= region_rank(pair[1])),
+        "state band broke region order: {regions:?}"
+    );
+    let band = lines_in(&frame, Region::StateBand).join("\n");
+    assert!(
+        band.contains("◇ contacting · 1.4s"),
+        "narrow state line dropped its elapsed clock: {band:?}"
+    );
+    assert!(
+        !band.contains("anthro"),
+        "provider identity was clipped instead of dropped: {band:?}"
+    );
+}
+
+/// Approval wins the shared modal precedence even when a slash palette draft
+/// remains underneath it. The state-band compositor must use that one decision
+/// rather than independently treating the hidden palette as the front view.
+#[test]
+fn state_band_approval_outranks_a_palette_draft() {
+    let mut screen = state_band_busy_screen(
+        UiLayout::Transcript,
+        Experiments::with(&[Experiment::StateBand]),
+    );
+    screen.set_input("/");
+    assert!(
+        screen.palette().is_some(),
+        "slash draft did not open a palette"
+    );
+    screen.on_event(AgentEvent::ApprovalRequested {
+        request_id: "state-band-over-palette".to_string(),
+        calls: vec![approval_call(
+            "state-band-over-palette-call",
+            "git status",
+            ApprovalReason::ExplicitHostRequest,
+        )],
+    });
+
+    let frame = layout(&screen, 80, 24, &Theme::dark());
+    let text = frame
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        lines_in(&frame, Region::StateBand)
+            .iter()
+            .any(|line| line.contains("HELD")),
+        "approval band disappeared behind the palette: {text}"
+    );
+    assert!(
+        lines_in(&frame, Region::Palette).is_empty(),
+        "hidden palette rendered above approval: {text}"
+    );
+    assert!(
+        frame
+            .lines
+            .iter()
+            .any(|line| line.region == Region::InputContent),
+        "approval band lost its composer: {text}"
+    );
+}
+
+/// At ordinary terminal sizes a state band must shrink before it displaces the
+/// composer. Approval, a full executing batch, and a terminal block exercise
+/// the three variable-height forms; all retain an actionable state row and no
+/// volatile band row may ever become a scrollback record.
+#[test]
+fn state_band_bounds_every_variable_height_state_above_the_composer() {
+    assert_state_band_fits_with_composer(
+        &state_band_approval_screen(UiLayout::Transcript),
+        "approval",
+    );
+    assert_state_band_fits_with_composer(
+        &state_band_executing_screen(UiLayout::Transcript),
+        "executing batch",
+    );
+
+    let mut fault = terminal_event_screen(
+        UiLayout::Transcript,
+        Experiments::with(&[Experiment::StateBand, Experiment::TerminalBlocks]),
+        fault_event(),
+    );
+    fault.set_input("resume from the saved history");
+    assert_state_band_fits_with_composer(&fault, "fault block");
+}
+
+/// `phased-llm-live` has two independent render sites: the inline transcript
+/// and the status segment. The state band owns the phase at both sites. Do not
+/// count a shared word here: the band intentionally says `contacting` while
+/// the status segment says `connecting`.
+#[test]
+fn state_band_phase_has_one_owner_in_transcript_and_status() {
+    let phased = state_band_busy_screen(
+        UiLayout::Transcript,
+        Experiments::with(&[Experiment::StateBand, Experiment::PhasedLlmLive]),
+    );
+    assert_eq!(phased.llm_phase_label(), Some("connecting"));
+    assert!(phased.statusline_visible(StatusLine::Phase));
+    assert!(phased.layout.shows_status());
+
+    let phased_frame = layout(&phased, 80, 24, &Theme::dark());
+    let phased_rows = phased_frame
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        lines_in(&phased_frame, Region::StateBand)
+            .iter()
+            .any(|line| line.contains("contacting")),
+        "the band did not own the phase: {phased_rows:?}"
+    );
+    assert!(
+        lines_in(&phased_frame, Region::Live).is_empty(),
+        "the inline phase leaked through: {phased_rows:?}"
+    );
+
+    let status_rows = lines_in(&phased_frame, Region::Status);
+    assert!(
+        status_rows.iter().any(|line| line.contains("[build]")),
+        "the fixture did not render the status view: {status_rows:?}"
+    );
+    assert!(
+        !status_rows.iter().any(|line| line.contains("connecting")),
+        "the status phase duplicated the band: {status_rows:?}"
+    );
+}
+
+/// `terminal-blocks` moves only its current terminal record into the volatile
+/// band. Once a follow-up begins, the record returns to durable history.
+#[test]
+fn state_band_moves_current_terminal_block_without_duplication() {
+    let mut fault = terminal_event_screen(
+        UiLayout::Transcript,
+        Experiments::with(&[Experiment::StateBand, Experiment::TerminalBlocks]),
+        fault_event(),
+    );
+    let in_band = layout(&fault, 80, 24, &Theme::dark());
+    assert_eq!(
+        in_band
+            .lines
+            .iter()
+            .filter(|line| line.plain_text().contains("FAULTED"))
+            .count(),
+        1,
+        "terminal block rendered twice: {:?}",
+        in_band
+            .lines
+            .iter()
+            .map(|line| (line.region, line.plain_text()))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        lines_in(&in_band, Region::StateBand)
+            .iter()
+            .any(|line| line.contains("FAULTED")),
+    );
+    assert!(
+        !lines_in(&in_band, Region::Cement)
+            .iter()
+            .any(|line| line.contains("FAULTED")),
+    );
+
+    // The durable terminal record reappears after the recovery it advertises;
+    // only its *current* presentation moves into the band.
+    fault.set_input("continue after the fault");
+    assert_eq!(
+        fault.submit_input().as_deref(),
+        Some("continue after the fault")
+    );
+    let recovered = layout(&fault, 80, 24, &Theme::dark());
+    assert_eq!(
+        recovered
+            .lines
+            .iter()
+            .filter(|line| line.plain_text().contains("FAULTED"))
+            .count(),
+        1,
+        "terminal record did not return to history: {:?}",
+        recovered
+            .lines
+            .iter()
+            .map(|line| (line.region, line.plain_text()))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        lines_in(&recovered, Region::Cement)
+            .iter()
+            .any(|line| line.contains("FAULTED")),
+    );
+}
+
+/// Band chrome must not promote an in-progress answer merely because it is the
+/// extra row that crosses the viewport boundary. This active turn reaches the
+/// fixture through real tool transitions: two settled tool rows precede a
+/// Markdown value with a safe first paragraph and an unfinished suffix. The
+/// latter is essential — `cement_live_prefix` must have content it *could*
+/// promote for the band-on/off equality below to be falsifiable.
+#[test]
+fn state_band_chrome_never_cements_streaming_markdown_early() {
+    let mut base = state_band_busy_screen(UiLayout::Transcript, Experiments::default());
+    base.on_text_chunk("settled history used to establish the separator".to_string());
+    base.on_event(AgentEvent::PromptTurnComplete {
+        response: String::new(),
+    });
+    base.set_input("stream one answer across the constrained viewport");
+    assert!(base.submit_input().is_some());
+    for (id, name, args, output) in [
+        (
+            "state-band-cement-read",
+            "read_file",
+            r#"{"path":"src/state_band.rs"}"#,
+            "settled source row",
+        ),
+        (
+            "state-band-cement-search",
+            "search_files",
+            r#"{"pattern":"Region::StateBand"}"#,
+            "settled search row",
+        ),
+    ] {
+        base.on_event(AgentEvent::ToolStarted {
+            id: id.to_string(),
+            name: name.to_string(),
+            args: args.to_string(),
+        });
+        base.on_event(AgentEvent::ToolResult {
+            id: id.to_string(),
+            name: name.to_string(),
+            output: output.to_string(),
+            status: ToolStatus::Ok,
+        });
+    }
+    base.on_text_chunk("settled assistant paragraph after the tools.\n\n".to_string());
+    base.on_text_chunk("in-progress model content".to_string());
+    assert_eq!(
+        base.cemented()
+            .iter()
+            .filter(|item| matches!(&item.content, LiveContent::ToolComplete { .. }))
+            .count(),
+        2,
+        "the fixture must retain settled tool rows before Markdown"
+    );
+    assert!(
+        matches!(
+            base.live(),
+            LiveContent::Markdown(markdown)
+                if markdown == "settled assistant paragraph after the tools.\n\nin-progress model content"
+        ),
+        "the fixture must leave a safe Markdown prefix before the active suffix: {:?}",
+        base.live()
+    );
+
+    let mut off = base.clone();
+    let mut on = base;
+    on.set_experiments(Experiments::with(&[Experiment::StateBand]));
+    let off_height = layout(&off, 80, u16::MAX, &Theme::dark()).live_height;
+    let term_height = u16::try_from(off_height).expect("fixture live height fits a terminal");
+    let off_layout = layout(&off, 80, term_height, &Theme::dark());
+    let on_layout = layout(&on, 80, term_height, &Theme::dark());
+    assert!(
+        off_layout.live_height <= usize::from(term_height),
+        "off path should fit its exact live height: {:?}",
+        off_layout
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        on_layout.live_height > usize::from(term_height),
+        "band-on case did not create the pressure this seed guards: {:?}",
+        on_layout
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+    );
+
+    let _ = super::normalize(&mut off, &Theme::dark(), 80, term_height);
+    let _ = super::normalize(&mut on, &Theme::dark(), 80, term_height);
+    assert_eq!(
+        on.cemented(),
+        off.cemented(),
+        "state chrome changed the model transcript's cement boundary"
+    );
+    assert!(
+        on_layout
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::StateBand)
+            .all(|line| line.cement_id.is_none()),
+        "state rows must remain volatile"
+    );
+}
+
+/// The six study fixtures cover connecting, tool execution, held approval,
+/// constrained approval, Zen, and narrow width without moving any shipped
+/// snapshots.
+#[test]
+fn golden_state_band() {
+    let connecting = || {
+        state_band_busy_screen(
+            UiLayout::Transcript,
+            Experiments::with(&[Experiment::StateBand]),
+        )
+    };
+    for (name, screen, width, height) in [
+        ("state-band-connecting-80", connecting(), 80u16, 24u16),
+        (
+            "state-band-executing-80",
+            state_band_executing_screen(UiLayout::Transcript),
+            80,
+            24,
+        ),
+        (
+            "state-band-approval-80",
+            state_band_approval_screen(UiLayout::Transcript),
+            80,
+            40,
+        ),
+        (
+            "state-band-approval-24rows",
+            state_band_approval_screen(UiLayout::Transcript),
+            80,
+            24,
+        ),
+        (
+            "state-band-Zen-40",
+            state_band_busy_screen(UiLayout::Zen, Experiments::with(&[Experiment::StateBand])),
+            40,
+            24,
+        ),
+        ("state-band-20", connecting(), 20, 24),
+    ] {
+        let frame = layout(&screen, width, height, &Theme::dark());
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        insta::assert_snapshot!(name, text);
     }
 }
 

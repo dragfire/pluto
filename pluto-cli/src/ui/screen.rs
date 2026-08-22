@@ -1447,7 +1447,11 @@ impl Screen {
         }
     }
 
-    fn spinner_detail(&self) -> SpinnerDetail {
+    /// The provider/model pair for a newly-started turn. The state band needs
+    /// this even when phased live rendering is off, so it stays a screen-level
+    /// presentation fact rather than being inferred from a renderer-specific
+    /// spinner payload.
+    pub(crate) fn spinner_detail(&self) -> SpinnerDetail {
         if let Some(choice) = self
             .model_choices
             .iter()
@@ -1528,6 +1532,29 @@ impl Screen {
 
     pub(crate) fn running(&self) -> &[RunningTool] {
         self.transcript.running()
+    }
+
+    /// The newest terminal event moves into the state band while both relevant
+    /// experiments are active. It remains cemented in the model so a follow-up
+    /// can reveal it in durable transcript history; the view simply avoids
+    /// rendering the same block twice in that one terminal state.
+    pub(crate) fn state_band_terminal_item(&self) -> Option<&CementedItem> {
+        if !self.experiments.state_band() || !self.experiments.terminal_blocks() {
+            return None;
+        }
+        self.cemented().last().filter(|item| {
+            matches!(
+                item.content,
+                LiveContent::Error(_) | LiveContent::BudgetExhausted { .. }
+            )
+        })
+    }
+
+    /// Whether a cemented item is currently represented by the volatile state
+    /// band instead of transcript history.
+    pub(crate) fn renders_cemented_item_in_state_band(&self, item: &CementedItem) -> bool {
+        self.state_band_terminal_item()
+            .is_some_and(|terminal| terminal.id == item.id)
     }
 
     /// Record the workspace every subsequent tool call resolves against.

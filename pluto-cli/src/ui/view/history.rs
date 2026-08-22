@@ -21,22 +21,27 @@ pub fn render_history_tail(
     let truncated_total = screen
         .cemented()
         .iter()
+        .filter(|item| !screen.renders_cemented_item_in_state_band(item))
         .filter(|item| item.content.is_expandable_tool())
         .count();
     // A live or held tool row needs the same separator as a rendered live
     // block, even when no tool remains in `running`.
-    let live_visible = !screen.running().is_empty()
-        || screen.transcript().has_held_results()
-        || !render_item_with_policy(
-            screen.live(),
-            width,
-            screen.tick,
-            screen.live_elapsed(),
-            theme,
-            screen.layout,
-            screen.experiments(),
-        )
-        .is_empty();
+    let live_visible = if screen.experiments().state_band() {
+        matches!(screen.live(), LiveContent::Markdown(_))
+    } else {
+        !screen.running().is_empty()
+            || screen.transcript().has_held_results()
+            || !render_item_with_policy(
+                screen.live(),
+                width,
+                screen.tick,
+                screen.live_elapsed(),
+                theme,
+                screen.layout,
+                screen.experiments(),
+            )
+            .is_empty()
+    };
     let mut truncated_ordinal = truncated_total;
     let mut blocks = Vec::new();
     let mut rows = 0usize;
@@ -44,13 +49,21 @@ pub fn render_history_tail(
     let mut newer_visible = live_visible;
     let mut newer_continues_rail = false;
     let mut latest_rows = 0usize;
-    let latest_id = screen.cemented().last().map(|item| item.id);
+    let latest_id = screen
+        .cemented()
+        .iter()
+        .rev()
+        .find(|item| !screen.renders_cemented_item_in_state_band(item))
+        .map(|item| item.id);
     let initial_header = screen
         .cemented()
         .iter()
         .find(|item| matches!(item.content, LiveContent::SessionHeader { .. }));
 
     for item in screen.cemented().iter().rev() {
+        if screen.renders_cemented_item_in_state_band(item) {
+            continue;
+        }
         // The root header is orientation, not ordinary transcript tail. Replay
         // it once before the newest bounded suffix regardless of its age.
         if initial_header.is_some_and(|header| header.id == item.id) {

@@ -51,6 +51,7 @@ proptest! {
             Just(Experiments::with(&[Experiment::TerminalBlocks])),
             Just(Experiments::with(&[Experiment::UnifiedPickers])),
             Just(Experiments::with(&[Experiment::PaletteGroups])),
+            Just(Experiments::with(&[Experiment::StateBand])),
         ],
     ) {
         let size = Size::new(width, height);

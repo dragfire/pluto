@@ -19,6 +19,7 @@ fn main() {
         (Workload::ExitConfirmation, "exit-confirmation"),
         (Workload::StreamingMarkdown, "markdown"),
         (Workload::PhasedLlmLive, "phased-llm-live"),
+        (Workload::StateBand, "state-band"),
         (Workload::ToolOutput, "tool"),
         (Workload::LargeToolCancellation, "large-tool-cancellation"),
         (Workload::BudgetExhausted, "budget-exhausted"),

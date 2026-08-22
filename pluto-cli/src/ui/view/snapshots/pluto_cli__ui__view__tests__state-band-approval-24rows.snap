@@ -1,0 +1,19 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: text
+---
+❯ inspect the state-band boundary
+◆ HELD · 3 calls need approval
+  1. bash · the model asked to bypass the sandbox
+  2. bash · the model asked to bypass the sandbox
+  3. bash · the model asked to bypass the sandbox
+› 1. Approve once
+  2. Approve for this session
+  3. Approve for this project (8h)
+  4. Reject
+  5. Reject with feedback
+↑/↓ select · 1–5 choose · ↵ confirm
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ❯ review the held calls before deciding                                      │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build]  transcript  ctx 0/200k  in 0  out 0  model anthropic/claude-opus-5

@@ -32,6 +32,11 @@ impl RegionView for StatusView {
                 (screen.layout.shows_status() || *status == StatusLine::Approval)
                     && screen.statusline_visible(*status)
                     && !(*status == StatusLine::Phase && ctx.width < LLM_LIVE_COMPACT_WIDTH)
+                    // The state band owns phase wording when both experiments
+                    // are enabled. Leaving this status segment on would render
+                    // `connecting` once in the band and once below the
+                    // composer, which is not additional information.
+                    && !(*status == StatusLine::Phase && screen.experiments().state_band())
             })
             .flat_map(|status| status.parts(screen, theme))
             .collect::<Vec<_>>();

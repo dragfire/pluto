@@ -114,6 +114,11 @@ pub enum Region {
     Cement,
     Live,
     Palette,
+    /// Persistent application state rendered immediately above the composer.
+    ///
+    /// Like palette rows, this is volatile chrome; unlike [`Self::Live`], it
+    /// must not arm an application's model-content overflow policy.
+    StateBand,
     InputChrome,
     InputContent,
     Status,

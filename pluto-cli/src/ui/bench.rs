@@ -80,6 +80,11 @@ pub enum Workload {
     /// by its bounded reasoning rail. This keeps the new busy render path in
     /// the recurring renderer and allocation workloads.
     PhasedLlmLive,
+    /// A full executing batch rendered through the persistent `state-band`
+    /// branch, including a draft composer beneath it. This is separate from
+    /// `ToolBatch`: the band owns the live tool state and has different height
+    /// accounting on every busy repaint.
+    StateBand,
     ToolOutput,
     LargeToolCancellation,
     /// An operation stopped by its budget after a completed tool batch and a
@@ -242,6 +247,29 @@ impl RenderCase {
                 screen.on_reasoning_chunk(
                     "Inspecting the workspace before composing the answer.\n".repeat(12),
                 );
+                screen.tick = 175;
+            }
+            Workload::StateBand => {
+                screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
+                screen.set_model("anthropic/claude-opus-5".into());
+                screen.input = "profile state-band rendering".into();
+                screen.submit_input();
+                screen.on_event(AgentEvent::ToolBatch {
+                    calls: (0..5)
+                        .map(|index| ToolBatchCall {
+                            id: format!("bench-state-band-{index}"),
+                            name: "read_file".into(),
+                        })
+                        .collect(),
+                });
+                for index in 0..5 {
+                    screen.on_event(AgentEvent::ToolStarted {
+                        id: format!("bench-state-band-{index}"),
+                        name: "read_file".into(),
+                        args: format!(r#"{{"absolute_path":"src/module_{index}.rs"}}"#),
+                    });
+                }
+                screen.input = "draft while the batch runs".into();
                 screen.tick = 175;
             }
             Workload::ToolOutput => {
@@ -1261,6 +1289,18 @@ mod tests {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::PhasedLlmLive,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            registry,
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn state_band_workload_exercises_the_persistent_busy_renderer() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::StateBand,
             UiLayout::Transcript,
             Size::new(120, 40),
             registry,

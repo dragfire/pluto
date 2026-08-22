@@ -1,0 +1,16 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: text
+---
+❯ inspect the 
+  state-band 
+  boundary
+◇ contacting · 1.4s
+no tokens yet · esc…
+╭──────────────────╮
+│ ❯                │
+╰──────────────────╯
+[build]  transcript 
+ ctx 0/200k  in 0  
+out 0  model anthrop
+ic/claude-opus-5
