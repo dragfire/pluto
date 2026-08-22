@@ -63,32 +63,50 @@ pre-attentively, without reading a word.
 
 ## Traps — read before designing
 
-**A. `cement_live` is the one that will hurt.** At the end of `layout_impl`:
+**A. `cement_live` fires on height pressure, and the band supplies it.** At the
+end of `layout_impl`:
 
 ```rust
 let cement_live = !overlay_visible && has_live && live_height > term_height.max(1) as usize;
 ```
 
-When the live frame is taller than the viewport, live rows are **promoted into
-scrollback**. A state band is always present and variable-height, so it pushes
-`live_height` up on every frame — and a band row that gets cemented is a
-transient status line turned into permanent history. The sweep's
-"only cement reaches scrollback" and "append-only" properties exist for exactly
-this, and `AGENTS.md` records that the over-tall-block property passed against a
-reintroduced defect the first time it was written. Decide explicitly what
-happens when band + composer exceed the terminal, and prove it — the band
-should shrink, not leak.
+Read what this actually does before designing around it. It is a flag on the
+frame; `normalize` turns it into `screen.cement_live_prefix()`, which promotes
+the **model's live transcript content** into cement. It does *not* promote
+rendered rows by region, so band rows are never themselves turned into
+scrollback whatever tag they carry.
 
-**B. Which `Region` does the band occupy?** `Region` is defined in
-`pluto-tui/src/render.rs` — **framework**, not application. The order
-`Cement < Live < Palette < InputChrome/Content < Status` is pinned by
-`golden_region_tags_per_layout_and_width` and the `region_rank` assertion in
-`golden_palette`. Adding a `Region::StateBand` variant is a framework change;
-reusing `Region::Live` is not, but then the band and transcript live content
-share a tag. Pick one, state why, and check the boundary rule still holds:
-`rg -n '\b(Screen|CommandRegistry|cement_live_separator)\b' pluto-tui/src` must
-stay empty. A framework variant is defensible — `Region` is layout structure,
-not Pluto policy — but it is a decision to make out loud.
+The real hazard is the other direction: an always-present, variable-height band
+raises `live_height` on every busy frame, so height pressure created by
+**chrome** can cement the assistant's in-progress text early. Decide explicitly
+what the band does when it plus the composer exceed the terminal — it must
+shrink, and it must not be what pushes transcript content into history. Assert
+that directly: same transcript content, band on and off, at a height where only
+the band-on case overflows, and the cemented set must be identical.
+
+**B. Which `Region` does the band occupy?** `Region` lives in
+`pluto-tui/src/render.rs` and controls three things: cement vs not, the
+`has_live` flag above, and the total order pinned by `region_rank` and
+`golden_region_tags_per_layout_and_width`.
+
+`Region::Live` is **wrong** — `has_live` is keyed to it, so an always-present
+band would arm the `cement_live` decision on every busy frame, which is trap A.
+
+That leaves two defensible options, and the difference is legibility, not
+mechanism:
+
+- **`Region::Palette`** — already has the semantics the band wants: counts
+  toward `live_height`, does not set `has_live`, sits directly above the
+  composer, never cemented. No framework change. Cost: the tag lies. Frame
+  dumps and region goldens would call band rows "Palette", and both can be on
+  screen at once.
+- **A new `Region::StateBand`** — the tag is honest and the goldens stay
+  readable, at the cost of one framework variant and updating every exhaustive
+  match on `Region`. Note `Palette` is already an application-shaped name
+  living in the framework, so this sets no new precedent.
+
+Pick one and say why. Either way the boundary check must stay clean:
+`rg -n '\b(Screen|CommandRegistry|cement_live_separator)\b' pluto-tui/src`.
 
 **C. Two shipped experiments already own the live region.** `phased-llm-live`
 renders connecting/reasoning/streaming there; `terminal-blocks` renders the
@@ -177,9 +195,10 @@ covering the meaningful changes **and the preserved invariants**; match
 
 Before writing code, state — in the commit message or your handoff, not
 silently — the boundary, the variation point, and the failure modes, per
-`AGENTS.md` §8. Specifically: which `Region` the band uses and why, what
-happens when the band cannot fit, and how it combines with the two shipped
-experiments that already render into the live region.
+`AGENTS.md` §8. Specifically: which `Region` the band uses and why (trap B),
+what happens when the band cannot fit and how you keep it from cementing
+transcript content early (trap A), and how it combines with the two shipped
+experiments that already render into the live region (trap C).
 
 **Re-read any shared file immediately before writing it.** A previous phase
 rewrote `UI_EXPERIMENT_GATE_PLAN.md` from a stale in-memory copy and silently
