@@ -21,8 +21,9 @@ editing anything.
    most likely to bite you.
 4. `git show 875fd7f` (`unified-pickers`) for the sweep pattern, and
    `git show f2f2309`/`11412f7` (`terminal-blocks`) for the cleanest gating.
-5. The design study, Direction B ("Spine"):
-   https://claude.ai/code/artifact/0df529ee-59a2-49fc-82b1-dccdf72f4013
+5. §"The design study, Direction B" **below**. The study lives in a private
+   artifact that is not reachable from a build environment — do not try to
+   fetch it. Everything Phase 6 needs from it is reproduced here.
 
 ## The classification constrains the design
 
@@ -40,6 +41,66 @@ The cost being accepted, from the design study: 3–9 live-tail rows against the
 rail's 1–3, and degradation rather than parity at 20 columns. On a 24-row
 terminal a long approval band plus a composer is most of the screen. That is
 your problem to solve, not to document.
+
+## The design study, Direction B ("Spine")
+
+Reproduced so this handoff is self-contained. This is the target shape, not a
+literal rendering to match byte for byte.
+
+```
+❯ clean up the stale worktrees
+
+✓ Bash  git worktree list                                        0.1s
+  /Users/dev/pluto              41a000d [main]
+  /Users/dev/wt/ref-design      e5a3a19 [ref/design_revamp]
+✓ Read  .git/worktrees/ref-design/gitdir                         0.0s
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+◆ HELD  1 call needs approval  · held 6s · turn 41s
+  reason: the model asked to bypass the sandbox
+  cwd /Users/dev/pluto
+  $ git worktree remove --force /Users/dev/wt/ref-design
+
+  ▸ 1 Approve once
+    2 Approve for this session
+    3 Approve for this project · expires in 8h
+    4 Reject          5 Reject with feedback
+  1–5 choose · ↑↓ move · ↵ confirm · esc reject
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[build]  ctx 31k/200k  in 22.7k  out 2.4k  · held
+```
+
+The claims being tested, verbatim from the study:
+
+- **Wins.** State has one address — approval, budget, steer and fault all reuse
+  the same two rows. Destructive prompts land in a band that history cannot
+  imitate. Scrollback stays clean because no spinner frame or transient row
+  ever cements.
+- **Costs.** 2–8 permanent rows of live tail, expensive on a 24-row terminal.
+  It detaches a running tool from its own output, so per-call progress needs a
+  second cue. And it needs a rule for what the band says when two things are
+  true at once — held *and* a steer queued.
+
+That last one is a real design question, not a footnote. Answer it explicitly.
+
+Cross-cutting policies the study sets, which the band inherits:
+
+- **Colour has four meanings and no fifth.** Green = finished/succeeded; amber
+  = in flight, queued, nonterminal warning; red = failed, faulted, sandbox
+  bypass; **violet = waiting on *you*, approvals only**. Violet is reserved
+  hard enough that its appearance alone means "Pluto is blocked on a human"
+  without reading a word. Anything outside the four is dim or default.
+- **Motion.** One spinner on screen at a time; individual rows show elapsed
+  time instead. Spinner frames never cement. Elapsed clocks tick at 1s, not
+  100ms. Under `NO_COLOR` or a non-TTY every glyph needs a text equivalent
+  (`[ok]`, `[held]`, `[fail]`). Nothing flashes.
+- **Zen.** Zen drops the header, the box rim and the status line — but not the
+  state row. A distraction-free mode that hides whether the agent is running is
+  not distraction-free, it is uninformative. Zen keeps one row:
+  `◇ 2 running · 22s`.
+- **Narrow widths.** Degrade by dropping columns, never by truncating identity.
+  The state glyph and the elapsed clock are the last things to go.
+
 
 ## Contract
 

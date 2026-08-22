@@ -47,8 +47,11 @@ was not followed. The six Phase 2 snapshots are the only new snapshot files;
 no pre-existing `.snap` file was modified. The final acceptance gates passed,
 including the 1024-case repaint sweep and the mutation checks recorded in §2.6.
 
-Companion artifact (the design study this implements):
-`Pluto Interface Directions`, https://claude.ai/code/artifact/0df529ee-59a2-49fc-82b1-dccdf72f4013
+Companion artifact (the design study this implements): `Pluto Interface
+Directions`, https://claude.ai/code/artifact/0df529ee-59a2-49fc-82b1-dccdf72f4013
+— **private to its author and not reachable from a build environment.** Do not
+send an agent to fetch it. What each phase needs is reproduced in that phase's
+handoff; `docs/plans/STATE_BAND_HANDOFF.md` carries the Direction B excerpt.
 
 ## Why this exists
 
