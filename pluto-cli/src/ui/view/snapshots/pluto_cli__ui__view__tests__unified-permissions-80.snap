@@ -1,0 +1,12 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 3027
+expression: "picker_palette_lines(&permissions, 80)"
+---
+────────────────────────────────────────────────────────────────────────────────
+Approvals saved for this project (type to search)
+↑↓ navigate • Enter revoke • Esc cancel
+
+› bash cargo test … · expires in 7h 58m
+  bash cargo test && ./deploy.sh · the model asked to bypass the sandbox · expi…
+────────────────────────────────────────────────────────────────────────────────

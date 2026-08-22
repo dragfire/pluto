@@ -16,6 +16,7 @@ use crate::ui::screen::Screen;
 use crate::ui::state::UiState;
 use crate::ui::test_utils::norm;
 use crate::ui::view;
+use unicode_width::UnicodeWidthStr;
 use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
 use pluto_engine::tools::ApprovalReason;
 use pluto_tui::backend::CrosstermBackend;
@@ -25,6 +26,19 @@ use pluto_tui::geometry::{Size, inline_content_width};
 use pluto_tui::render::{RenderFrame, RenderIntent};
 use pluto_tui::term::{TermOp, VirtualTerminal};
 use pluto_tui::theme::Theme;
+
+fn assert_frame_fits_terminal(screen: &Screen, terminal_width: u16) {
+    let content_width =
+        inline_content_width(terminal_width).expect("test terminal has usable content width");
+    let frame = view::layout(screen, content_width, 24, &Theme::dark());
+    for line in &frame.lines {
+        let text = line.plain_text();
+        assert!(
+            UnicodeWidthStr::width(text.as_str()) < terminal_width as usize,
+            "picker line reached the final terminal column: {text:?}"
+        );
+    }
+}
 
 /// The grouped palette adds headers only at render time. This seed drives the
 /// reducer across the last session row and the first configure row, then
@@ -77,6 +91,123 @@ fn refused_palette_rows_do_not_advertise_a_second_stage() {
         rows.iter().any(|row| row.starts_with("▸ diff")),
         "busy palette did not select the first available row: {rows:?}"
     );
+}
+
+/// `›` says which row Enter will act on; `▸` says that the chosen command
+/// opens a second stage. The grouped palette used `▸` for both before the
+/// unified vocabulary existed, so a row such as `/resume` read like two
+/// unrelated affordances rather than one selection plus one transition.
+#[test]
+fn unified_palette_keeps_selection_and_second_stage_glyphs_distinct() {
+    let registry = test_registry();
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[
+        Experiment::UnifiedPickers,
+        Experiment::PaletteGroups,
+    ]));
+    screen.set_input_with_registry("/resume", &registry);
+
+    let rows = view::layout_with_registry(&screen, 80, 24, &Theme::dark(), &registry)
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    let resume = rows
+        .iter()
+        .find(|row| row.starts_with("› resume"))
+        .expect("the filtered palette renders /resume");
+    assert!(
+        resume.ends_with('▸'),
+        "the stage affordance must remain trailing: {resume:?}"
+    );
+    assert!(
+        !resume.contains("▸ resume"),
+        "the stage affordance was reused as the selection marker: {resume:?}"
+    );
+}
+
+/// Found when the expanded repaint sweep opened `/permissions` at ten columns:
+/// picker titles were styled spans and bypassed the row truncation path, so a
+/// live overlay wrote well past the terminal's final column. The model keeps
+/// its tabs and thinking control locally, so exercise those alongside the
+/// shared title under the experiment gate.
+#[test]
+fn picker_chrome_never_reaches_the_wrap_pending_column() {
+    use pluto_engine::config::ModelDescriptor;
+
+    let experiments = Experiments::with(&[Experiment::UnifiedPickers]);
+    let mut permissions = Screen::new();
+    permissions.set_experiments(experiments);
+    permissions.open_permissions_picker(vec![crate::ui::permissions_picker::GrantChoice::new(
+        "grant-1",
+        "bash",
+        "cargo test",
+        true,
+        None,
+        "7h",
+    )]);
+    assert_frame_fits_terminal(&permissions, 10);
+
+    let mut model = Screen::new();
+    model.set_experiments(experiments);
+    let models = std::collections::BTreeMap::from([(
+        "narrow/model".to_string(),
+        ModelDescriptor {
+            id: "narrow/model".to_string(),
+            provider: "narrow".to_string(),
+            wire_model: "model".to_string(),
+            display_name: Some("Narrow model".to_string()),
+            ..Default::default()
+        },
+    )]);
+    model.set_model_catalog(&models);
+    model.open_model_picker();
+    assert_frame_fits_terminal(&model, 10);
+}
+
+/// Found when the expanded repaint sweep opened the legacy model picker at ten
+/// columns. Its title was emitted as unbounded styled spans, so the off path
+/// reached the terminal's wrap-pending column even though model rows were
+/// already truncated. The experiment selects chrome, not whether the picker
+/// is a live region; both renderers must satisfy the same width invariant.
+#[test]
+fn legacy_model_picker_title_never_reaches_the_wrap_pending_column() {
+    use pluto_engine::config::ModelDescriptor;
+
+    let mut model = Screen::new();
+    let models = std::collections::BTreeMap::from([(
+        "legacy/narrow-model".to_string(),
+        ModelDescriptor {
+            id: "legacy/narrow-model".to_string(),
+            provider: "legacy".to_string(),
+            wire_model: "narrow-model".to_string(),
+            display_name: Some("Legacy narrow model".to_string()),
+            ..Default::default()
+        },
+    )]);
+    model.set_model_catalog(&models);
+    model.open_model_picker();
+
+    assert_frame_fits_terminal(&model, 10);
+}
+
+/// The first ungated sweep failure was the legacy permissions picker at ten
+/// columns. Its generated proptest seed was incorrectly deleted when the step
+/// was gated; preserve the direct reproduction now that both render paths are
+/// in the sweep.
+#[test]
+fn legacy_permissions_picker_title_never_reaches_the_wrap_pending_column() {
+    let mut permissions = Screen::new();
+    permissions.open_permissions_picker(vec![crate::ui::permissions_picker::GrantChoice::new(
+        "legacy-grant",
+        "bash",
+        "cargo test",
+        true,
+        None,
+        "7h",
+    )]);
+
+    assert_frame_fits_terminal(&permissions, 10);
 }
 
 /// The phased stream must replace the live reasoning window with one durable

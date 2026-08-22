@@ -1,0 +1,13 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 3020
+expression: "picker_palette_lines(&session, 80)"
+---
+────────────────────────────────────────────────────────────────────────────────
+Resume a past session (type to search)
+↑↓ navigate • Enter resume • Esc cancel
+
+  fix the build · 12 msgs
+› write the parser · 3 msgs  ← current
+  no messages yet · ~/dev/other
+────────────────────────────────────────────────────────────────────────────────

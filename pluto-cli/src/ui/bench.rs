@@ -123,6 +123,11 @@ pub enum Workload {
     /// model overlay. This covers live-region growth/shrink and repainting
     /// through the production frame pipeline.
     ModelPicker,
+    /// The same realistically sized catalog through the `unified-pickers`
+    /// branch. Keeping it separate makes the shared legend, row, and footer
+    /// allocations visible against the legacy model picker rather than
+    /// folding both shapes into one opaque average.
+    UnifiedPickers,
     /// Provider selection followed by masked key entry in the onboarding
     /// overlay. This covers the new modal's own input buffer and its live
     /// redraw path without ever putting a credential in the composer.
@@ -499,7 +504,10 @@ impl RenderCase {
                     });
                 }
             }
-            Workload::ModelPicker => {
+            Workload::ModelPicker | Workload::UnifiedPickers => {
+                if workload == Workload::UnifiedPickers {
+                    screen.set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
+                }
                 // Sized and shaped like a synced catalog, not a hand-written
                 // one. `pluto models sync` returns 342 tool-capable models
                 // from OpenRouter alone, under ids of the form
@@ -716,7 +724,10 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
     driver
         .render(&frame, &previous)
         .expect("virtual frame driver");
-    if case.workload == Workload::ModelPicker {
+    if matches!(
+        case.workload,
+        Workload::ModelPicker | Workload::UnifiedPickers
+    ) {
         let mut previous_overlay = frame.clone();
         for character in "model".chars() {
             let _ = case
@@ -1190,6 +1201,18 @@ mod tests {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::ModelPicker,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn unified_picker_workload_exercises_the_gated_inline_redraws() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::UnifiedPickers,
             UiLayout::Transcript,
             Size::new(120, 40),
             Arc::clone(&registry),

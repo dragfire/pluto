@@ -2805,6 +2805,285 @@ fn golden_session_picker() {
     insta::assert_snapshot!("session-picker-no-match", render(&filtered));
 }
 
+fn picker_palette_lines(screen: &Screen, width: u16) -> String {
+    layout(screen, width, 40, &Theme::dark())
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::Palette)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn model_picker_fixture() -> Screen {
+    use pluto_engine::config::{ModelCapability, ModelDescriptor, ReasoningEffort};
+
+    let mut screen = Screen::new();
+    let models = std::collections::BTreeMap::from([
+        (
+            "acme/atlas".to_string(),
+            ModelDescriptor {
+                id: "acme/atlas".to_string(),
+                provider: "acme".to_string(),
+                wire_model: "atlas".to_string(),
+                display_name: Some("Atlas".to_string()),
+                capabilities: vec![ModelCapability::Thinking],
+                support_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
+                ..Default::default()
+            },
+        ),
+        (
+            "openrouter/compact".to_string(),
+            ModelDescriptor {
+                id: "openrouter/compact".to_string(),
+                provider: "openrouter".to_string(),
+                wire_model: "compact".to_string(),
+                display_name: Some("Compact".to_string()),
+                ..Default::default()
+            },
+        ),
+    ]);
+    screen.set_model("acme/atlas".to_string());
+    screen.set_reasoning_effort(Some(ReasoningEffort::High));
+    screen.set_model_catalog(&models);
+    screen.open_model_picker();
+    screen
+}
+
+fn agent_picker_fixture() -> Screen {
+    let mut screen = Screen::new();
+    screen.set_agent_catalog(vec![
+        crate::ui::agent_picker::AgentChoice::new(
+            "build",
+            Some("Full-access coding agent".into()),
+            "built-in",
+        ),
+        crate::ui::agent_picker::AgentChoice::new(
+            "plan",
+            Some("Read-only planning agent".into()),
+            "built-in",
+        ),
+        crate::ui::agent_picker::AgentChoice::new(
+            "reviewer",
+            Some("Reviews a diff".into()),
+            "file",
+        ),
+    ]);
+    screen.open_agent_picker();
+    screen
+}
+
+fn session_picker_fixture() -> Screen {
+    let mut screen = Screen::new();
+    screen.start_session("s-2", "tip");
+    screen.open_resume_picker(vec![
+        crate::ui::session_picker::SessionChoice::new("s-1", "fix the build", 12),
+        crate::ui::session_picker::SessionChoice::new("s-2", "write the parser", 3),
+        crate::ui::session_picker::SessionChoice::new("s-3", "no messages yet", 0)
+            .from_elsewhere("~/dev/other"),
+    ]);
+    screen
+}
+
+fn permissions_picker_fixture() -> Screen {
+    let mut screen = Screen::new();
+    screen.open_permissions_picker(vec![
+        crate::ui::permissions_picker::GrantChoice::new(
+            "7",
+            "bash",
+            "cargo test",
+            true,
+            None,
+            "7h 58m",
+        ),
+        crate::ui::permissions_picker::GrantChoice::new(
+            "9",
+            "bash",
+            "cargo test && ./deploy.sh",
+            false,
+            Some(ApprovalReason::ExplicitHostRequest.to_string()),
+            "12m",
+        ),
+    ]);
+    screen
+}
+
+fn palette_picker_fixture() -> Screen {
+    let mut screen = Screen::new();
+    screen.set_input("/");
+    screen
+}
+
+/// Every legacy picker byte remains pinned separately from the experiment.
+/// These fixtures use the production `Screen` opening paths rather than view
+/// internals, so an accidental flag leak is a visible snapshot failure.
+fn assert_legacy_picker_bytes(name: &str, screen: Screen) {
+    insta::assert_snapshot!(
+        format!("unified-pickers-off-{name}"),
+        picker_palette_lines(&screen, 80)
+    );
+}
+
+#[test]
+fn unified_pickers_off_palette_preserves_legacy_bytes() {
+    assert_legacy_picker_bytes("palette", palette_picker_fixture());
+}
+
+#[test]
+fn unified_pickers_off_model_preserves_legacy_bytes() {
+    assert_legacy_picker_bytes("model", model_picker_fixture());
+}
+
+#[test]
+fn unified_pickers_off_agent_preserves_legacy_bytes() {
+    assert_legacy_picker_bytes("agent", agent_picker_fixture());
+}
+
+#[test]
+fn unified_pickers_off_session_preserves_legacy_bytes() {
+    assert_legacy_picker_bytes("session", session_picker_fixture());
+}
+
+#[test]
+fn unified_pickers_off_permissions_preserves_legacy_bytes() {
+    assert_legacy_picker_bytes("permissions", permissions_picker_fixture());
+}
+
+#[test]
+fn golden_unified_palette_wide() {
+    let mut palette = palette_picker_fixture();
+    palette.set_experiments(Experiments::with(&[
+        Experiment::UnifiedPickers,
+        Experiment::PaletteGroups,
+    ]));
+    insta::assert_snapshot!("unified-palette-80", picker_palette_lines(&palette, 80));
+}
+
+/// The experimental branch gets a narrow frame of its own; legacy snaps above
+/// stay untouched so review can compare both contracts side by side.
+#[test]
+fn golden_unified_palette_narrow() {
+    let mut palette = palette_picker_fixture();
+    palette.set_experiments(Experiments::with(&[
+        Experiment::UnifiedPickers,
+        Experiment::PaletteGroups,
+    ]));
+    insta::assert_snapshot!("unified-palette-20", picker_palette_lines(&palette, 20));
+}
+
+#[test]
+fn golden_unified_palette_busy() {
+    let mut busy_palette = palette_picker_fixture();
+    busy_palette.set_experiments(Experiments::with(&[
+        Experiment::UnifiedPickers,
+        Experiment::PaletteGroups,
+    ]));
+    busy_palette.set_input("work in progress");
+    assert_eq!(
+        busy_palette.submit_input().as_deref(),
+        Some("work in progress")
+    );
+    busy_palette.set_input("/");
+    insta::assert_snapshot!(
+        "unified-palette-busy-80",
+        picker_palette_lines(&busy_palette, 80)
+    );
+}
+
+#[test]
+fn golden_unified_model_picker() {
+    let mut model = model_picker_fixture();
+    model.set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
+    insta::assert_snapshot!("unified-model-80", picker_palette_lines(&model, 80));
+}
+
+#[test]
+fn golden_unified_agent_picker_busy() {
+    let mut busy_agent = agent_picker_fixture();
+    busy_agent.set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
+    busy_agent.set_input("switch agents after this turn");
+    assert_eq!(
+        busy_agent.submit_input().as_deref(),
+        Some("switch agents after this turn")
+    );
+    busy_agent.open_agent_picker();
+    insta::assert_snapshot!(
+        "unified-agent-busy-80",
+        picker_palette_lines(&busy_agent, 80)
+    );
+}
+
+#[test]
+fn golden_unified_session_picker() {
+    let mut session = session_picker_fixture();
+    session.set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
+    insta::assert_snapshot!("unified-session-80", picker_palette_lines(&session, 80));
+}
+
+#[test]
+fn golden_unified_permissions_picker() {
+    let mut permissions = permissions_picker_fixture();
+    permissions.set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
+    insta::assert_snapshot!(
+        "unified-permissions-80",
+        picker_palette_lines(&permissions, 80)
+    );
+}
+
+#[test]
+fn unified_picker_legends_share_navigation_and_dismissal_vocabulary() {
+    let mut fixtures = vec![
+        palette_picker_fixture(),
+        model_picker_fixture(),
+        agent_picker_fixture(),
+        session_picker_fixture(),
+        permissions_picker_fixture(),
+    ];
+    for screen in &mut fixtures {
+        screen.set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
+        let rows = picker_palette_lines(screen, 120);
+        let legend = rows
+            .lines()
+            .find(|line| line.contains("↑↓ navigate"))
+            .expect("every unified picker has a legend");
+        assert!(
+            legend.contains(" • "),
+            "legend lacks separators: {legend:?}"
+        );
+        assert!(
+            legend.contains("Esc cancel"),
+            "legend lacks dismissal: {legend:?}"
+        );
+        assert!(
+            !legend.contains("↑↓ move"),
+            "legacy movement wording leaked: {legend:?}"
+        );
+    }
+}
+
+#[test]
+fn unified_picker_reports_hidden_filtered_rows() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
+    screen.set_agent_catalog(
+        (0..9)
+            .map(|index| {
+                crate::ui::agent_picker::AgentChoice::new(
+                    format!("agent-{index}"),
+                    Some("picker pagination fixture".to_string()),
+                    "test",
+                )
+            })
+            .collect(),
+    );
+    screen.open_agent_picker();
+
+    assert!(
+        picker_palette_lines(&screen, 120).contains("▼ 1 more"),
+        "the shared picker must expose rows beyond its visible page"
+    );
+}
+
 use crate::ui::screen::ApprovalAction;
 
 fn approval_call(id: &str, command: &str, reason: ApprovalReason) -> ApprovalCall {

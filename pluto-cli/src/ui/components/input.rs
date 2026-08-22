@@ -266,20 +266,22 @@ mod tests {
         screen.set_input_with_registry("/unknown", &registry);
         screen.set_command_error(CommandParseError::UnknownCommand("unknown".into()));
         let frame = layout_with_registry(&screen, 80, 24, &Theme::dark(), &registry);
-        let palette = frame
+        let error = frame
             .lines
             .iter()
-            .filter(|line| line.region == Region::Palette)
-            .map(|line| line.plain_text())
-            .collect::<Vec<_>>();
-        let error = palette
+            .position(|line| {
+                line.region == Region::Palette && line.plain_text().starts_with("  error:")
+            })
+            .expect("the palette renders its command error");
+        // The palette footer is structurally the final `Region::Palette` row.
+        // Its wording belongs to the picker experiment and must not be the
+        // test's anchor; this still verifies the error stays above the footer
+        // on either rendering branch.
+        let footer = frame
+            .lines
             .iter()
-            .position(|line| line.starts_with("  error:"))
-            .unwrap();
-        let footer = palette
-            .iter()
-            .position(|line| line.starts_with("↑↓ move"))
-            .unwrap();
+            .rposition(|line| line.region == Region::Palette)
+            .expect("an open palette has a final palette row");
         assert!(error < footer);
     }
 

@@ -182,3 +182,46 @@ fails, show the output rather than working around it.
 `state-band` (Phase 6) and the graduation work (Phase 7). Note anything you
 learn that either should know — especially any surface you decided not to
 unify, and why.
+
+## Status
+
+Completed 2026-08-22.
+
+- The shared boundary is picker chrome only: title/search treatment, legend
+  grammar, selected-row marker, row tint, bounded remainder, and footer. The
+  five views retain their own state, Enter action, row content, and any
+  controls specific to that surface.
+- `›` owns leading selection. `▸` remains a trailing palette-only second-stage
+  affordance, so one glyph never means both selection and navigation.
+- Palette and agent selection consume typed availability; deferred and refused
+  reasons replace the normal summary and retain `⏸`/`✕`. Model, session, and
+  permissions have no independent availability policy: their overlays only
+  open after their existing command/runtime boundary admits the operation.
+- `provider_setup` does not join: its credential-entry stages deliberately use
+  a separate masked input grammar, where copying a generic picker contract
+  would risk displaying or routing secret input incorrectly. `plan_handoff`
+  does not join: numbered choices and `Esc edit plan` are a distinct decision
+  modal rather than a searchable selector. Either should join only if its
+  state machine becomes a real search-and-select list without those separate
+  interaction and failure semantics.
+- The status-line editor also stays on its own path: it is a toggle/reorder
+  editor, not the command palette's searchable chooser, so sharing picker
+  chrome would hide its distinct input contract.
+- The flag retains the legacy layout. The repaint sweep opens all five picker
+  surfaces with and without the flag: the flag selects chrome only, never
+  whether a variable-height live region is covered. That exposed real legacy
+  overflows at ten columns: the first was `/permissions`, whose generated seed
+  was mistakenly deleted when the step was suppressed; a later rerun produced
+  the retained model seed in `proptest-regressions/ui/repaint_invariants.txt`.
+  Both direct regressions (`legacy_permissions_picker_title_never_reaches_the_wrap_pending_column`
+  and `legacy_model_picker_title_never_reaches_the_wrap_pending_column`) now
+  remain alongside it. Title, empty, remainder, tabs, and thinking controls
+  share bounded width handling where applicable. The one intentional
+  pre-existing snapshot update is `agent-picker-20`: it encoded the same
+  unbounded legacy title at a width where the repaint invariant requires
+  truncation. It is a reviewed safety fix, not an experiment gate leak; all
+  other existing snapshots remain unchanged.
+- New failure modes are a gate leak, loss of the palette stage affordance,
+  incorrect availability classification, an Enter action changing beneath a
+  highlighted row, and either renderer reaching the terminal's wrap-pending
+  column at narrow widths.

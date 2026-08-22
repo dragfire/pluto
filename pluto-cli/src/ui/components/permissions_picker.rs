@@ -6,7 +6,10 @@
 //! from its siblings — the hint line says so, because a list where Enter
 //! deletes and every neighbouring list has Enter choose is worth spelling out.
 
-use crate::ui::components::picker::{PickerChrome, PickerRow, render_picker};
+use crate::ui::components::picker::{
+    PickerChrome, PickerLegend, PickerRow, render_picker, render_unified_footer,
+    render_unified_header, render_unified_message, render_unified_remaining, render_unified_row,
+};
 use crate::ui::components::{RegionView, ViewContext};
 use crate::ui::filter_list::PAGE;
 
@@ -15,6 +18,11 @@ pub struct PermissionsPickerView;
 
 impl RegionView for PermissionsPickerView {
     fn render(&self, ctx: &mut ViewContext) {
+        if ctx.env.screen.experiments().unified_pickers() {
+            render_unified(ctx);
+            return;
+        }
+
         let Some(picker) = ctx.env.screen.permissions_picker() else {
             return;
         };
@@ -62,4 +70,51 @@ impl RegionView for PermissionsPickerView {
             remaining,
         );
     }
+}
+
+fn render_unified(ctx: &mut ViewContext) {
+    let Some(picker) = ctx.env.screen.permissions_picker() else {
+        return;
+    };
+    render_unified_header(
+        ctx,
+        "Approvals saved for this project ",
+        picker.search(),
+        PickerLegend::new("Enter revoke"),
+    );
+
+    let (indices, remaining) = picker.visible_indices(PAGE);
+    if indices.is_empty() {
+        // Preserve the distinction between an empty store and a query that
+        // hid existing rows; only this surface owns that fact.
+        render_unified_message(
+            ctx,
+            if picker.is_empty() {
+                "  no saved approvals for this project"
+            } else {
+                "  no approval matches that search"
+            },
+        );
+    } else {
+        for index in indices {
+            let grant = &picker.grants()[index];
+            let reason = match &grant.reason {
+                Some(reason) => format!("{reason} · "),
+                None => String::new(),
+            };
+            render_unified_row(
+                ctx,
+                format!(
+                    "{} · {reason}expires in {}",
+                    grant.summary(),
+                    grant.expires_in
+                ),
+                picker.is_selected_grant(index),
+                false,
+            );
+        }
+        render_unified_remaining(ctx, remaining);
+    }
+
+    render_unified_footer(ctx);
 }

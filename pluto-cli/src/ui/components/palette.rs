@@ -3,8 +3,12 @@
 use unicode_width::UnicodeWidthStr;
 
 use crate::ui::command::{
-    ArgumentSchema, AvailabilityReason, CommandAvailability, CommandRegistry, CompletionItem,
-    PaletteAffordance, PaletteGroup, PaletteRisk,
+    ArgumentSchema, CommandAvailability, CommandRegistry, CompletionItem, PaletteAffordance,
+    PaletteGroup, PaletteRisk,
+};
+use crate::ui::components::picker::{
+    PickerLegend, SELECTED_MARKER, availability_marker, availability_reason, render_unified_footer,
+    render_unified_header,
 };
 use crate::ui::components::{Behavior, RegionView, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
@@ -18,6 +22,23 @@ pub struct PaletteView;
 
 impl RegionView for PaletteView {
     fn render(&self, ctx: &mut ViewContext) {
+        let unified = ctx.env.screen.experiments().unified_pickers()
+            && ctx
+                .env
+                .screen
+                .palette()
+                .is_some_and(|palette| !palette.dismissed && !palette.statusline_editor);
+        if unified {
+            // Palette choices are a live control surface, not continuation
+            // text. Keep the same cement boundary as the legacy branch while
+            // letting the shared picker draw both of its own rules.
+            if matches!(ctx.lines.last(), Some(line) if line.region == Region::Cement) {
+                ctx.push_plain(Region::Palette, "", None);
+            }
+            render_unified_palette(ctx);
+            return;
+        }
+
         let rows = render_palette(ctx.env.screen, ctx.env.registry, ctx.width, ctx.theme);
         if rows.is_empty() {
             return;
@@ -33,6 +54,121 @@ impl RegionView for PaletteView {
             ctx.push_line(row);
         }
     }
+}
+
+fn render_unified_palette(ctx: &mut ViewContext) {
+    let screen = ctx.env.screen;
+    let registry = ctx.env.registry;
+    let Some(palette) = screen.palette() else {
+        return;
+    };
+    let width = ctx.width as usize;
+    let query = screen.input_chars().strip_prefix('/').unwrap_or_default();
+    render_unified_header(
+        ctx,
+        "Command palette ",
+        query,
+        PickerLegend::new("→/Enter open").after_enter("← back • Tab complete"),
+    );
+
+    if let Some(error) = screen.command_error() {
+        ctx.push_line(palette_message(
+            &format!("  error: {error}"),
+            width,
+            ctx.theme.error,
+        ));
+    }
+
+    let candidates = screen.palette_candidates_with_registry(registry);
+    if candidates.is_empty() {
+        ctx.push_line(palette_message(
+            "  no matching command",
+            width,
+            ctx.theme.muted,
+        ));
+        if screen.experiments().palette_groups()
+            && palette.path.is_root()
+            && palette.argument_command.is_none()
+        {
+            ctx.push_line(palette_message(
+                &format!("  ↵ sends {:?} to the model as text", screen.input_chars()),
+                width,
+                ctx.theme.muted,
+            ));
+            let near_misses = registry
+                .palette_near_misses(&palette.path, screen.palette_prefix(), 3)
+                .into_iter()
+                .map(|item| item_name(registry, &item))
+                .collect::<Vec<_>>();
+            if !near_misses.is_empty() {
+                ctx.push_line(palette_message(
+                    &format!("  near misses: {}", near_misses.join(" · ")),
+                    width,
+                    ctx.theme.muted,
+                ));
+            }
+        }
+        render_unified_footer(ctx);
+        return;
+    }
+
+    let name_width = candidates
+        .iter()
+        .map(|item| UnicodeWidthStr::width(item_name(registry, item).as_str()))
+        .max()
+        .unwrap_or(0);
+    let prefix = screen.palette_prefix();
+    if screen.experiments().palette_groups() && palette.argument_command.is_none() {
+        // Candidate indices belong to the reducer's ranked list. The group
+        // headings below are renderer-only, so inserting them cannot change
+        // the index Enter dispatches.
+        for group in PaletteGroup::ALL {
+            let mut group_rows = candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| registry.palette_group(item) == Some(group))
+                .peekable();
+            if group_rows.peek().is_none() {
+                continue;
+            }
+            ctx.push_line(palette_section_header(group, width, ctx.theme));
+            for (index, item) in group_rows {
+                let matches = registry
+                    .palette_match_indices(item, prefix)
+                    .unwrap_or_default();
+                ctx.push_line(grouped_palette_row(GroupedPaletteRow {
+                    selected: index == palette.selected,
+                    selection_marker: SELECTED_MARKER,
+                    registry,
+                    item,
+                    matched_indices: &matches,
+                    name_width,
+                    width,
+                    theme: ctx.theme,
+                    availability: screen.palette_item_availability(registry, item),
+                }));
+            }
+        }
+    } else {
+        for (index, item) in candidates.iter().enumerate() {
+            let matches = registry
+                .palette_match_indices(item, prefix)
+                .unwrap_or_default();
+            ctx.push_line(grouped_palette_row(GroupedPaletteRow {
+                selected: index == palette.selected,
+                selection_marker: SELECTED_MARKER,
+                registry,
+                item,
+                matched_indices: &matches,
+                name_width,
+                width,
+                theme: ctx.theme,
+                availability: screen.palette_item_availability(registry, item),
+            }));
+        }
+    }
+
+    render_unified_footer(ctx);
 }
 
 fn render_palette(
@@ -177,6 +313,7 @@ fn render_grouped_palette(
             let availability = screen.palette_item_availability(registry, item);
             lines.push(grouped_palette_row(GroupedPaletteRow {
                 selected: index == palette.selected,
+                selection_marker: "▸",
                 registry,
                 item,
                 matched_indices: &matches,
@@ -243,6 +380,7 @@ fn palette_section_header(group: PaletteGroup, width: usize, theme: &Theme) -> R
 
 struct GroupedPaletteRow<'a> {
     selected: bool,
+    selection_marker: &'a str,
     registry: &'a CommandRegistry,
     item: &'a CompletionItem,
     matched_indices: &'a [usize],
@@ -255,6 +393,7 @@ struct GroupedPaletteRow<'a> {
 fn grouped_palette_row(row: GroupedPaletteRow<'_>) -> RenderLine {
     let GroupedPaletteRow {
         selected,
+        selection_marker,
         registry,
         item,
         matched_indices,
@@ -263,7 +402,11 @@ fn grouped_palette_row(row: GroupedPaletteRow<'_>) -> RenderLine {
         theme,
         availability,
     } = row;
-    let marker = if selected { "▸ " } else { "  " };
+    let marker = if selected {
+        format!("{selection_marker} ")
+    } else {
+        "  ".to_string()
+    };
     let item_name = item_name(registry, item);
     let name = format!("{}{:<name_width$}", marker, item_name);
     let name_segment = format!("{name}  ");
@@ -278,10 +421,8 @@ fn grouped_palette_row(row: GroupedPaletteRow<'_>) -> RenderLine {
         }
     };
     let mut decorations = String::new();
-    match availability {
-        CommandAvailability::Available => {}
-        CommandAvailability::Deferred(_) => decorations.push_str("  ⏸"),
-        CommandAvailability::Refused(_) => decorations.push_str("  ✕"),
+    if let Some(marker) = availability_marker(availability) {
+        decorations.push_str(&format!("  {marker}"));
     }
     if !matches!(availability, CommandAvailability::Refused(_))
         && matches!(
@@ -358,14 +499,6 @@ fn palette_name_spans(
         });
     }
     spans
-}
-
-fn availability_reason(reason: AvailabilityReason) -> &'static str {
-    match reason {
-        AvailabilityReason::AgentSwitchWaitsForTurn => "queued until this turn ends",
-        AvailabilityReason::TurnInProgress => "unavailable while a turn is running",
-        AvailabilityReason::CancellationInProgress => "unavailable while cancellation finishes",
-    }
 }
 
 /// Visually separates the command chooser from the durable transcript without

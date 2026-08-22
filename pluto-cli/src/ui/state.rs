@@ -1661,6 +1661,125 @@ mod tests {
         );
     }
 
+    fn state_with_unified_pickers() -> UiState {
+        let mut state = UiState::new(test_registry());
+        state
+            .screen_mut()
+            .set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
+        state
+    }
+
+    /// Rendering is gated, but the palette's reducer still has to dispatch the
+    /// highlighted command through the production key path.
+    #[test]
+    fn unified_palette_enter_dispatches_the_highlighted_command() {
+        let mut state = state_with_unified_pickers();
+        for character in "/yolo".chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
+        }
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::SetAutoApprove(true)]
+        );
+    }
+
+    #[test]
+    fn unified_model_picker_enter_dispatches_the_highlighted_model() {
+        let mut state = state_with_unified_pickers();
+        let models = std::collections::BTreeMap::from([(
+            "acme/atlas".to_string(),
+            ModelDescriptor {
+                id: "acme/atlas".to_string(),
+                provider: "acme".to_string(),
+                wire_model: "atlas".to_string(),
+                display_name: Some("Atlas".to_string()),
+                ..Default::default()
+            },
+        )]);
+        state.set_model_catalog(&models);
+        state.screen_mut().open_model_picker();
+
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::RequestModelSwitch {
+                id: "acme/atlas".to_string(),
+                reasoning_effort: None,
+                persist: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn unified_agent_picker_enter_dispatches_the_highlighted_agent() {
+        let mut state = state_with_unified_pickers();
+        state.set_agent_catalog(vec![
+            crate::ui::agent_picker::AgentChoice::new("build", None, "built-in"),
+            crate::ui::agent_picker::AgentChoice::new("plan", None, "built-in"),
+        ]);
+        state.screen_mut().open_agent_picker();
+        state.reduce(UiEvent::Key(Key::Down));
+
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::RequestAgentSwitch {
+                name: "plan".to_string(),
+                persist: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn unified_session_picker_enter_dispatches_the_highlighted_session() {
+        let mut state = state_with_unified_pickers();
+        state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::ResumePicker(
+            vec![
+                crate::ui::session_picker::SessionChoice::new("s-1", "first", 1),
+                crate::ui::session_picker::SessionChoice::new("s-2", "second", 2),
+            ],
+        ))));
+        state.reduce(UiEvent::Key(Key::Down));
+
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::ResumeSession {
+                id: "s-2".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn unified_permissions_picker_enter_dispatches_the_highlighted_grant() {
+        let mut state = state_with_unified_pickers();
+        state.reduce(UiEvent::App(PlutoEvent::Command(
+            UiCommand::PermissionsPicker(vec![
+                crate::ui::permissions_picker::GrantChoice::new(
+                    "grant-1",
+                    "bash",
+                    "cargo test",
+                    true,
+                    None,
+                    "7h",
+                ),
+                crate::ui::permissions_picker::GrantChoice::new(
+                    "grant-2",
+                    "bash",
+                    "cargo check",
+                    true,
+                    None,
+                    "7h",
+                ),
+            ]),
+        )));
+        state.reduce(UiEvent::Key(Key::Down));
+
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::RevokeGrant {
+                id: "grant-2".to_string()
+            }]
+        );
+    }
+
     /// An overlay consumes input ahead of the composer and palette. This is the
     /// half of the old `active_overlay_consumes_input_before_approval_and_palette`
     /// that was actually about overlays; the approval half of it asserted the

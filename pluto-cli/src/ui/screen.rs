@@ -1990,13 +1990,25 @@ impl Screen {
     /// is deferred rather than refused while a turn is running; commands that
     /// would discard or replace turn state wait until the turn is over.
     pub(crate) fn command_availability(&self, command: &CommandDescriptor) -> CommandAvailability {
+        self.command_id_availability(command.id().as_str())
+    }
+
+    /// The agent picker enters through a dedicated overlay rather than a
+    /// descriptor row, but it is the same operation as `/agent <name>`. Keep
+    /// the classification in one place so the palette and picker cannot
+    /// disagree about whether a busy switch queues or refuses.
+    pub(crate) fn agent_picker_availability(&self) -> CommandAvailability {
+        self.command_id_availability(AGENT_SELECT_COMMAND)
+    }
+
+    fn command_id_availability(&self, command_id: &str) -> CommandAvailability {
         if self.is_cancelling() {
             return CommandAvailability::Refused(AvailabilityReason::CancellationInProgress);
         }
         if !self.is_busy() {
             return CommandAvailability::Available;
         }
-        match command.id().as_str() {
+        match command_id {
             AGENT_SELECT_COMMAND => {
                 CommandAvailability::Deferred(AvailabilityReason::AgentSwitchWaitsForTurn)
             }

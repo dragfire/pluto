@@ -1,0 +1,13 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 2921
+expression: "picker_palette_lines(&screen, 80)"
+---
+────────────────────────────────────────────────────────────────────────────────
+Select an agent (type to search)
+↑↓ navigate • Enter select • Esc cancel
+
+› build                built-in  Full-access coding agent ← current
+  plan                 built-in  Read-only planning agent
+  reviewer             file      Reviews a diff
+────────────────────────────────────────────────────────────────────────────────

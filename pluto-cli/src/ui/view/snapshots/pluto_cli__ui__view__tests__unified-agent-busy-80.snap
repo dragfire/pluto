@@ -1,0 +1,13 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 3010
+expression: "picker_palette_lines(&busy_agent, 80)"
+---
+────────────────────────────────────────────────────────────────────────────────
+Select an agent (type to search)
+↑↓ navigate • Enter select • Esc cancel
+
+› build                queued until this turn ends  ⏸ ← current
+  plan                 queued until this turn ends  ⏸
+  reviewer             queued until this turn ends  ⏸
+────────────────────────────────────────────────────────────────────────────────

@@ -47,6 +47,21 @@ pub enum Step {
     /// Move the slash-command palette selection (no-op when closed).
     PaletteUp,
     PaletteDown,
+    /// Open one of the five selectable surfaces. The repaint sweep otherwise
+    /// exercises only the slash palette incidentally through typed `/` input,
+    /// leaving the other four shared-picker branches outside its search space.
+    OpenPicker(PickerSurface),
+}
+
+/// A picker surface the repaint sweep can open through the same `Screen`
+/// entry points production uses after command dispatch or runtime population.
+#[derive(Debug, Clone, Copy)]
+pub enum PickerSurface {
+    Palette,
+    Model,
+    Agent,
+    Session,
+    Permissions,
 }
 
 pub fn step_strategy() -> impl Strategy<Value = Step> {
@@ -95,6 +110,11 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
         Just(Step::Expand).boxed(),
         Just(Step::PaletteUp).boxed(),
         Just(Step::PaletteDown).boxed(),
+        Just(Step::OpenPicker(PickerSurface::Palette)).boxed(),
+        Just(Step::OpenPicker(PickerSurface::Model)).boxed(),
+        Just(Step::OpenPicker(PickerSurface::Agent)).boxed(),
+        Just(Step::OpenPicker(PickerSurface::Session)).boxed(),
+        Just(Step::OpenPicker(PickerSurface::Permissions)).boxed(),
     ]
 }
 
@@ -254,5 +274,84 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
         }
         Step::PaletteUp => screen.palette_up(),
         Step::PaletteDown => screen.palette_down(),
+        // The experiment selects the renderer, not whether the overlay exists.
+        // Exercise both paths: picker chrome is a variable-height live region,
+        // and a legacy width failure is still a repaint invariant failure.
+        Step::OpenPicker(surface) => open_picker(screen, *surface),
+    }
+}
+
+fn open_picker(screen: &mut Screen, surface: PickerSurface) {
+    match surface {
+        PickerSurface::Palette => screen.set_input("/"),
+        PickerSurface::Model => {
+            let models = std::collections::BTreeMap::from([(
+                "sweep/model".to_string(),
+                pluto_engine::config::ModelDescriptor {
+                    id: "sweep/model".to_string(),
+                    provider: "sweep".to_string(),
+                    wire_model: "model".to_string(),
+                    display_name: Some("Sweep model".to_string()),
+                    ..Default::default()
+                },
+            )]);
+            screen.set_model_catalog(&models);
+            screen.open_model_picker();
+        }
+        PickerSurface::Agent => {
+            screen.set_agent_catalog(vec![crate::ui::agent_picker::AgentChoice::new(
+                "sweep",
+                Some("repaint picker fixture".to_string()),
+                "test",
+            )]);
+            screen.open_agent_picker();
+        }
+        PickerSurface::Session => {
+            screen.open_resume_picker(vec![crate::ui::session_picker::SessionChoice::new(
+                "sweep-1",
+                "repaint picker fixture",
+                1,
+            )])
+        }
+        PickerSurface::Permissions => {
+            screen.open_permissions_picker(vec![crate::ui::permissions_picker::GrantChoice::new(
+                "sweep-1",
+                "bash",
+                "cargo test",
+                true,
+                None,
+                "7h",
+            )])
+        }
+    }
+}
+
+#[test]
+fn picker_steps_open_every_shared_picker_surface() {
+    for experiments in [
+        crate::ui::experiments::Experiments::default(),
+        crate::ui::experiments::Experiments::with(&[
+            crate::ui::experiments::Experiment::UnifiedPickers,
+        ]),
+    ] {
+        for surface in [
+            PickerSurface::Palette,
+            PickerSurface::Model,
+            PickerSurface::Agent,
+            PickerSurface::Session,
+            PickerSurface::Permissions,
+        ] {
+            let mut screen = Screen::new();
+            screen.set_experiments(experiments);
+            let mut fixture = Fixture::default();
+            apply(&mut screen, &Step::OpenPicker(surface), 0, &mut fixture);
+            match surface {
+                PickerSurface::Palette => assert!(screen.palette().is_some()),
+                PickerSurface::Model => assert!(screen.model_picker().is_some()),
+                PickerSurface::Agent => assert!(screen.agent_picker().is_some()),
+                PickerSurface::Session => assert!(screen.session_picker().is_some()),
+                PickerSurface::Permissions => assert!(screen.permissions_picker().is_some()),
+            }
+        }
     }
 }

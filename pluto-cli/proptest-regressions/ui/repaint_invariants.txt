@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 60e2c298bef7b65a45e808bfc8fd167dfbbb30951de36fba2ce3b03846fb56df # shrinks to steps = [OpenPicker(Model)], width = 10, height = 4, layout = Transcript, detail = Compact, experiments = Experiments { phased_llm_live: false, terminal_blocks: false, unified_pickers: false, palette_groups: false, state_band: false }

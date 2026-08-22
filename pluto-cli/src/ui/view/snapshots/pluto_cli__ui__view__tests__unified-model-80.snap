@@ -1,0 +1,15 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 2997
+expression: "picker_palette_lines(&model, 80)"
+---
+────────────────────────────────────────────────────────────────────────────────
+Select a model (type to search)
+Tab/Shift+Tab provider • ↑↓ navigate • Enter session • Alt+S save • Esc cancel
+
+ All    acme    openrouter 
+› Atlas                            acme         ← current
+  Compact                          openrouter  
+
+Thinking  (←→ to switch)   Off  low [ high ] 
+────────────────────────────────────────────────────────────────────────────────
