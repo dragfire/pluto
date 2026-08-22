@@ -65,6 +65,73 @@ async fn a_ranged_read_with_metadata_licenses_an_edit_without_a_whole_file_rerea
     );
 }
 
+/// `edit_file` has already read and hashed the file when it refuses an edit
+/// whose content was not shown. It must retain that revision evidence for the
+/// next attempt, but must not turn the hidden bytes into a visible read.
+#[tokio::test]
+async fn a_rejected_edit_keeps_revision_evidence_without_claiming_visibility() {
+    let (root, ctx) = context(64 * 1024, 64 * 1024);
+    let path = root.path().join("a.txt");
+    seed(&ctx, &path, "alpha\nbravo\n").await;
+    ctx.forget_read(path.to_str().unwrap());
+
+    let args = serde_json::json!({
+        "absolute_path": &path,
+        "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }]
+    });
+    let error = EditFileTool
+        .execute(
+            &args.to_string(),
+            &ctx,
+            crate::tools::ExecutionGrant::sandboxed(),
+        )
+        .await
+        .expect_err("the first edit still needs to report that content was not shown");
+    assert!(
+        matches!(
+            &error,
+            crate::tools::ToolError::ExecutionWithArtifact { artifact_path, .. }
+                if artifact_path.ends_with("a.txt")
+        ),
+        "the refused edit must carry its artifact through the tool boundary: {error:?}"
+    );
+    let error = error.to_string();
+    assert!(
+        error.contains("has not been read in this session"),
+        "{error}"
+    );
+
+    let target = ctx
+        .resolve_existing(path.to_str().unwrap())
+        .expect("the seeded path resolves");
+    let record = ctx
+        .previous_read(target.as_path())
+        .expect("the edit scan captured revision evidence");
+    assert_eq!(
+        record.digest,
+        crate::tools::fs::sha256_bytes(b"alpha\nbravo\n")
+    );
+    assert!(!record.visible, "a rejected edit did not show content");
+
+    // The retry uses the evidence captured by the refused call. No redundant
+    // whole-file read is supplied here; that is the cost this regression guards.
+    execute(&EditFileTool, args, &ctx)
+        .await
+        .expect("a retry must pass the freshness gate without re-reading");
+
+    let whole = execute(
+        &ReadFileTool,
+        serde_json::json!({ "absolute_path": &path }),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(
+        whole.contains("bravo") && !whole.contains(SUPPRESSED),
+        "revision evidence must not suppress unseen content, got {whole:?}"
+    );
+}
+
 /// The same read must *not* license suppressing a later whole-file read.
 ///
 /// Revision evidence says what the file hashes to; it says nothing about what

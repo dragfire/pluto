@@ -78,7 +78,10 @@ impl Tool for ReadFileTool {
          file you are about to edit, or one small enough to hold in view. When you want \
          one definition or one region of a large file, search_files for it first and then \
          read a range around the hit: one extra call costs far less than the file. Do not \
-         paginate through a file you could read in one call. Re-reading a file this \
+         use bash with cat, sed, head, or tail to read workspace files: those reads are \
+         not tracked by this session's revision ledger and resend bytes without this \
+         tool's bounded, UTF-8-aware contract. Do not paginate through a file you could \
+         read in one call. Re-reading a file this \
          session already read, unchanged since, answers with its digest instead of the \
          content — the earlier read still stands; pass force: true if you need the text \
          in front of you again."
@@ -435,6 +438,15 @@ mod tests {
     use crate::tools::fs::EditFileTool;
     use crate::tools::fs::tests::{context, execute};
     use crate::tools::fs::{sha256_bytes, sha256_file};
+
+    #[test]
+    fn description_routes_workspace_reads_through_ledger_tools() {
+        let description = ReadFileTool.description();
+
+        assert!(description.contains("Do not use bash with cat, sed, head, or tail"));
+        assert!(description.contains("search_files"));
+        assert!(description.contains("revision ledger"));
+    }
 
     #[tokio::test]
     async fn legacy_read_is_exact_and_advanced_read_is_paginated() {

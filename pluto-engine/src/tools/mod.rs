@@ -180,16 +180,66 @@ pub enum ToolError {
     InvalidArguments(String),
     #[error("tool execution failed: {message}")]
     Execution { message: String },
+    /// A failed tool call still established a path-keyed ledger fact that the
+    /// runner must be able to revoke if this error result is trimmed.
+    #[error("tool execution failed: {message}")]
+    ExecutionWithArtifact {
+        message: String,
+        artifact_path: String,
+    },
     #[error("host execution was not approved")]
     HostApprovalRequired,
     #[error("user denied host execution")]
     HostApprovalDenied,
 }
 
+#[derive(Debug)]
+pub(crate) struct ToolFailureArtifact {
+    pub(crate) message: String,
+    pub(crate) artifact_path: String,
+}
+
+impl fmt::Display for ToolFailureArtifact {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ToolFailureArtifact {}
+
+pub(crate) fn tool_error_with_artifact(
+    message: impl Into<String>,
+    artifact_path: impl Into<String>,
+) -> anyhow::Error {
+    anyhow::Error::new(ToolFailureArtifact {
+        message: message.into(),
+        artifact_path: artifact_path.into(),
+    })
+}
+
 impl From<anyhow::Error> for ToolError {
     fn from(error: anyhow::Error) -> Self {
+        if let Some(artifact) = error.downcast_ref::<ToolFailureArtifact>() {
+            return Self::ExecutionWithArtifact {
+                message: artifact.message.clone(),
+                artifact_path: artifact.artifact_path.clone(),
+            };
+        }
         Self::Execution {
             message: error.to_string(),
+        }
+    }
+}
+
+impl ToolError {
+    pub(crate) fn artifact_path(&self) -> Option<&str> {
+        match self {
+            Self::ExecutionWithArtifact { artifact_path, .. } => Some(artifact_path),
+            Self::UnknownTool(_)
+            | Self::InvalidArguments(_)
+            | Self::Execution { .. }
+            | Self::HostApprovalRequired
+            | Self::HostApprovalDenied => None,
         }
     }
 }
@@ -206,10 +256,13 @@ pub type Result<T> = std::result::Result<T, ToolError>;
 ///
 /// Populated by every tool that establishes read-ledger evidence for a path:
 /// `read_file` for a whole-file read, and `write_file` and `edit_file` for the
-/// post-image each leaves behind. It exists so a later trim of the conversation
-/// can tell the session read ledger to forget the path *without re-parsing the
-/// call's JSON arguments* — the agent runtime has no business knowing what
-/// shape any tool's arguments take.
+/// post-image each leaves behind. A failed `edit_file` can establish
+/// revision-only evidence before it returns its refusal, so that path travels
+/// on [`ToolError::ExecutionWithArtifact`] instead of a successful output.
+/// It exists so a later trim of the conversation can tell the session read
+/// ledger to forget the path *without re-parsing the call's JSON arguments* —
+/// the agent runtime has no business knowing what shape any tool's arguments
+/// take.
 ///
 /// The two are a pair: a tool that touches the ledger without attaching this
 /// leaves evidence a trim can never revoke, so the freshness gate keeps
@@ -423,6 +476,20 @@ fn build_base_registry() -> ToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_tool_call_can_carry_an_artifact_for_history_trim() {
+        let error = ToolError::from(tool_error_with_artifact(
+            "the edit needs a read",
+            "/workspace/file.txt",
+        ));
+
+        assert_eq!(
+            error.to_string(),
+            "tool execution failed: the edit needs a read"
+        );
+        assert_eq!(error.artifact_path(), Some("/workspace/file.txt"));
+    }
 
     #[test]
     fn registry_exposes_edit_file_and_has_no_list_dir_compatibility_alias() {

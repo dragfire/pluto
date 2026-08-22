@@ -1,8 +1,14 @@
 # Tool Affordance and Harness Findings
 
 ## Status
-Not started. Findings from one live evaluation; no code has been written for any
-item below. Ordered by value, not by effort.
+Implemented. The tool descriptions now route workspace reads through the
+ledger-aware tools; rejected edits retain revision-only evidence without
+claiming visibility; `tool_result` statuses are published in the v2 schema;
+headless runs resolve the shared model catalog and credential policy; in-process
+headless tests isolate `HOME`; and built-in agents receive batching guidance.
+The implementation is covered by focused regression tests. Validation is
+complete with the workspace, CLI/TUI, mock-headless, all-target, clippy, and
+format gates. Ordered by value, not by effort.
 
 ## Where this comes from
 
@@ -83,9 +89,12 @@ contract — a ledger, truncation rules, a metadata footer, a `force` flag — a
 tightening the fs contract further moves *more* work to `bash`, not less, and
 each tightening looks locally correct while making the aggregate worse.
 
-**Open:** whether this reproduces on a stronger model; whether the fix is in the
-tool descriptions, in the system prompt, in narrowing what `bash` is allowed to
-do, or in accepting shell reads and teaching the ledger about them.
+**Decision:** steer workspace reads through the ledger-aware tools in the
+`read_file`, `search_files`, and `bash` descriptions, and reinforce the same
+boundary in the built-in agent prompt. `bash` remains available for commands
+that are not workspace reads; shell output is not retroactively treated as
+ledger evidence. A stronger-model comparison remains useful, but is not needed
+to make the contract explicit for every model.
 
 ## 2. `edit_file` should probably capture its own revision
 
@@ -110,12 +119,13 @@ none. See the corrected rejected-alternative note in
 `AGENT_RUN_COST_CONTROLS_HANDOFF.md`; the original reasoning against this does
 not survive the evidence.
 
-**Open:** what `edit_file` may grant itself. Revision evidence, clearly — it
-scanned the bytes. Content visibility, clearly not — nothing was shown to the
-model. Those are already separate facts in `ReadRecord`, so the distinction is
-representable; the question is whether an anchor matched against bytes the model
-never saw is safe enough, given `old_text must occur exactly once` is itself a
-check against the real content.
+**Decision:** a rejected `edit_file` records revision-only evidence from the
+bytes it already scanned, while keeping `visible` false. It still refuses the
+edit, so an anchor is not silently authorized by unseen content; the model can
+retry with a known anchor or call `read_file` when it needs visibility. The
+revision evidence avoids the redundant whole-file read when the model already
+knows the intended anchor, and the failed edit carries its path so history
+trimming can revoke that evidence like any other tool artifact.
 
 ## 3. The headless event contract is undocumented and inconsistently spelled
 
@@ -129,10 +139,10 @@ run filtered on `.status == "err"`, matched nothing, and reported zero tool
 failures while a failure was occurring. A silently-empty filter reads exactly
 like success.
 
-**Fix:** document `tool_result` in the published schema, and either make the
-wire string match the variant or state in the schema that it does not. Prefer
-documenting over renaming — the strings are a persistence surface, and
-`AGENTS.md` already warns that renaming one orphans existing streams.
+**Decision:** document `tool_result` in the published schema with the emitted
+`"ok"`, `"error"`, and `"cancelled"` statuses. Keep the existing wire strings;
+they are a persistence surface, and renaming them would orphan existing
+streams.
 
 ## 4. Headless and the TUI resolve model and credentials from different config
 
@@ -146,8 +156,12 @@ A user with a working TUI gets `pluto run: model is required via --model or
 once both are configured: changing models in the picker leaves `[runtime]` stale
 and headless silently keeps using the old one.
 
-**Open:** whether `[runtime]` should fall back to `default_model` +
-`[providers.*]`, or whether the two should converge on one representation.
+**Decision:** when endpoint flags are absent, headless resolution uses the
+shared model catalog and provider configuration used by the TUI. The explicit
+headless endpoint flags remain an override for scripts, while `[runtime]`
+continues to supply budgets and the legacy endpoint fallback when no catalog
+model is selected. Missing catalog entries, endpoints, or credentials now
+produce configuration errors rather than silently selecting stale values.
 
 ## 5. Two headless tests cannot run under the sandbox, and the agent paid to find out
 
@@ -161,6 +175,11 @@ directory, **and `HOME`** — the rule exists because
 `headless_denies_missing_sandbox_and_records_the_reason` broke exactly this way
 once before. It is evidently not applied to these two.
 
+**Decision:** the in-process headless tests now serialize their temporary `HOME`
+overrides and restore the previous environment afterward. Their config and
+state are isolated per test, so they exercise the real config-loading path
+without depending on the developer's `~/.pluto`.
+
 ## 6. Batching is poor and only visible after the run is over
 
 80 tool calls across 60 model requests: **1.33 calls per request**.
@@ -171,8 +190,10 @@ batched, and raising the limit would only buy more of the same". That describes
 this run. But the ratio appears *only* in the budget-exhaustion message, so it
 is unavailable while there is still time to act on it.
 
-**Open:** whether this belongs on the status line, in a mid-run notice at a
-threshold, or in the system prompt as an instruction to batch.
+**Decision:** add concise batching guidance to the built-in agent system
+prompt: independent tool calls should be issued together, while dependent
+calls remain sequential. The event/budget surface remains unchanged; this is a
+model-behavior affordance rather than a new heuristic or status-line policy.
 
 ## Reproducing
 

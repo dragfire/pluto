@@ -304,7 +304,25 @@ fn edit_file(
     let known = Trust::from_ledger(recorded);
     match trust::verdict(&known, &found, args.expected_sha256.is_some()) {
         Verdict::Trusted => {}
-        Verdict::NeverRead => anyhow::bail!(Rejection::NeverRead.render(&target)),
+        Verdict::NeverRead => {
+            // `edit_file` has already scanned the same bytes that a whole-file
+            // read would scan before it reaches this refusal. Keep the useful
+            // part of that work — revision evidence — without claiming the
+            // model saw content that was never returned. A retry can therefore
+            // perform the normal freshness check without paying for a second
+            // whole-file read; content inspection still goes through
+            // `read_file`.
+            ledger.note_read(
+                &target,
+                found,
+                text.lines().count(),
+                ReadEvidence::RevisionOnly,
+            );
+            return Err(crate::tools::tool_error_with_artifact(
+                Rejection::NeverRead.render(&target),
+                target.as_path().display().to_string(),
+            ));
+        }
         Verdict::Stale { read } => anyhow::bail!(
             Rejection::Stale {
                 read,

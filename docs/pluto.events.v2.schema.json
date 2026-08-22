@@ -83,6 +83,20 @@
       }
     },
     {
+      "if": { "properties": { "kind": { "const": "tool_result" } }, "required": ["kind"] },
+      "then": {
+        "required": ["id", "name", "output", "status"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "name": { "type": "string", "minLength": 1 },
+          "output": { "type": "string" },
+          "status": {
+            "enum": ["ok", "error", "cancelled"]
+          }
+        }
+      }
+    },
+    {
       "if": { "properties": { "kind": { "const": "terminal" } }, "required": ["kind"] },
       "then": {
         "required": ["status"],

@@ -109,8 +109,10 @@ impl Rejection {
         let path = target.display();
         match self {
             Rejection::NeverRead => format!(
-                "{path} has not been read in this session, so its anchors cannot be trusted \
-                 (or pass expected_sha256 if you already know its digest)"
+                "{path} has not been read in this session (its content has not been shown), so its anchors cannot be trusted \
+                 (or pass expected_sha256 if you already know its digest); edit_file captured \
+                 the current revision while checking, so retry this edit if you already know \
+                 the anchor, or read the content with read_file"
             ),
             Rejection::Stale { read, found } => format!(
                 "{path} changed since this session read it (read sha256 {}, found {}), so the \

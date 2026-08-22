@@ -344,7 +344,10 @@ pub fn build_headless(options: HeadlessOptions) -> Result<RuntimeParts> {
     let spec = AgentSpec {
         name: "build".to_string(),
         provider: options.provider_id,
-        system_prompt: "You are an expert software engineer operating non-interactively. Complete the requested task in the workspace, verify your work, and use tools as needed.".to_string(),
+        system_prompt: format!(
+            "You are an expert software engineer operating non-interactively. Complete the requested task in the workspace, verify your work, and use tools as needed. {}",
+            AgentSpec::TOOL_BATCHING_GUIDANCE
+        ),
         tools: crate::agent::ToolFilter::All,
         budget: options.budget,
         max_history_bytes: None,

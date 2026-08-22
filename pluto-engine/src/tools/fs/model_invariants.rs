@@ -33,17 +33,19 @@ use proptest::prelude::*;
 
 use crate::tools::fs::tests::context;
 use crate::tools::fs::{EditFileTool, ReadFileTool, WriteFileTool};
-use crate::tools::{ExecutionContext, ExecutionGrant, Tool};
+use crate::tools::{ExecutionContext, ExecutionGrant, Tool, ToolOutput};
 
-/// What a successful call tells the session about the file. Deliberately named
-/// for what the *call* did, not for the ledger fields it sets, so the model
-/// derives the fields rather than restating them.
+/// What a call tells the session about the file. Deliberately named for what
+/// the *call* did, not for the ledger fields it sets, so the model derives the
+/// fields rather than restating them.
 #[derive(Debug, Clone)]
 enum Evidence {
     /// The complete current contents were returned to the model.
     Shown,
     /// The file was walked to EOF but only part of it was returned.
     ScannedOnly,
+    /// The tool scanned and hashed the file internally but returned no content.
+    RevisionOnly,
     /// The caller supplied the change and knows the result — as well as it knew
     /// what it started from, and no better. `pre_image` is the digest of the
     /// bytes the mutation actually read, which is not always what the session
@@ -161,7 +163,7 @@ impl Model {
             Evidence::Shown => true,
             // Nothing was delivered, so nothing is newly visible — but a scan
             // cannot un-show what was already shown, unless the bytes moved.
-            Evidence::ScannedOnly => {
+            Evidence::ScannedOnly | Evidence::RevisionOnly => {
                 self.visible && self.ledger.as_deref() == Some(digest.as_str())
             }
             // The caller wrote the change, so it knows the result exactly as
@@ -191,7 +193,18 @@ impl Model {
     }
 }
 
-/// Run a tool, mapping an ordinary rejection to `None`.
+/// The part of a tool call the runner needs for history invalidation.
+///
+/// A failed call can still have scanned a path and established revision-only
+/// evidence, so an `Option<ToolOutput>` is not enough: the artifact has to
+/// survive the error boundary even when there is no successful output.
+#[derive(Debug)]
+struct ToolRun {
+    output: Option<ToolOutput>,
+    artifact_path: Option<String>,
+}
+
+/// Run a tool, mapping an ordinary rejection to a call with no output.
 ///
 /// A worker panic is *not* an ordinary rejection: `spawn_blocking` turns it
 /// into a join failure that looks exactly like one, so discarding errors here
@@ -202,20 +215,30 @@ async fn run_tool(
     tool: &dyn Tool,
     args: serde_json::Value,
     ctx: &ExecutionContext,
-) -> Result<Option<crate::tools::ToolOutput>, TestCaseError> {
+) -> Result<ToolRun, TestCaseError> {
     match tool
         .execute(&args.to_string(), ctx, ExecutionGrant::sandboxed())
         .await
     {
-        Ok(output) => Ok(Some(output)),
+        Ok(output) => Ok(ToolRun {
+            artifact_path: output
+                .metadata
+                .as_ref()
+                .map(|metadata| metadata.artifact_path.clone()),
+            output: Some(output),
+        }),
         Err(error) => {
+            let artifact_path = error.artifact_path().map(str::to_owned);
             let message = error.to_string();
             if message.contains("worker failed") {
                 return Err(TestCaseError::fail(format!(
                     "a tool worker panicked rather than reporting: {message}"
                 )));
             }
-            Ok(None)
+            Ok(ToolRun {
+                output: None,
+                artifact_path,
+            })
         }
     }
 }
@@ -232,13 +255,13 @@ fn establish(
     model: &mut Model,
     call_id: String,
     path: &std::path::Path,
-    output: &crate::tools::ToolOutput,
+    run: &ToolRun,
     evidence: &Evidence,
 ) -> Result<(), TestCaseError> {
-    let metadata = output.metadata.as_ref().ok_or_else(|| {
+    let artifact_path = run.artifact_path.as_deref().ok_or_else(|| {
         TestCaseError::fail("a call that establishes ledger evidence must carry its artifact")
     })?;
-    ctx.record_artifact(&call_id, &metadata.artifact_path);
+    ctx.record_artifact(&call_id, artifact_path);
     model.record(call_id, path, evidence);
     Ok(())
 }
@@ -255,28 +278,30 @@ async fn step(
     match op {
         Op::ReadWhole => {
             if model.bytes.is_some() {
-                let output = run_tool(
+                let run = run_tool(
                     &ReadFileTool,
                     serde_json::json!({ "absolute_path": path, "force": true }),
                     ctx,
                 )
                 .await?;
-                if let Some(output) = output {
-                    establish(ctx, model, call_id, path, &output, &Evidence::Shown)?;
+                if run.output.is_some() {
+                    establish(ctx, model, call_id, path, &run, &Evidence::Shown)?;
                 }
             }
         }
         Op::ReadWholeUnforced => {
             if model.bytes.is_some() {
                 let suppressed = model.read_is_suppressed();
-                let output = run_tool(
+                let run = run_tool(
                     &ReadFileTool,
                     serde_json::json!({ "absolute_path": path }),
                     ctx,
                 )
                 .await?;
-                let output =
-                    output.ok_or_else(|| TestCaseError::fail("a whole-file read must succeed"))?;
+                let output = run
+                    .output
+                    .as_ref()
+                    .ok_or_else(|| TestCaseError::fail("a whole-file read must succeed"))?;
                 let body = model.bytes.clone().unwrap_or_default();
                 // The observable, not a flag: either the bytes came back or the
                 // "unchanged since this session last read it" notice did. A
@@ -298,12 +323,12 @@ async fn step(
                         output.content
                     );
                 }
-                establish(ctx, model, call_id, path, &output, &Evidence::Shown)?;
+                establish(ctx, model, call_id, path, &run, &Evidence::Shown)?;
             }
         }
         Op::ReadRangeWithRevision => {
             if model.bytes.is_some() {
-                let output = run_tool(
+                let run = run_tool(
                     &ReadFileTool,
                     serde_json::json!({
                         "absolute_path": path,
@@ -314,17 +339,19 @@ async fn step(
                     ctx,
                 )
                 .await?;
-                let output = output.ok_or_else(|| {
-                    TestCaseError::fail("a ranged read with metadata must succeed")
-                })?;
+                if run.output.is_none() {
+                    return Err(TestCaseError::fail(
+                        "a ranged read with metadata must succeed",
+                    ));
+                }
                 // Revision without visibility — and, when the digest is
                 // unchanged, without disturbing visibility either.
-                establish(ctx, model, call_id, path, &output, &Evidence::ScannedOnly)?;
+                establish(ctx, model, call_id, path, &run, &Evidence::ScannedOnly)?;
             }
         }
         Op::ReadRange => {
             if let Some(bytes) = model.bytes.clone() {
-                let output = run_tool(
+                let run = run_tool(
                     &ReadFileTool,
                     serde_json::json!({
                         "absolute_path": path, "start_line": 1, "end_line": 1
@@ -332,8 +359,9 @@ async fn step(
                     ctx,
                 )
                 .await?;
-                let output =
-                    output.ok_or_else(|| TestCaseError::fail("a ranged read must succeed"))?;
+                if run.output.is_none() {
+                    return Err(TestCaseError::fail("a ranged read must succeed"));
+                }
                 // A window normally stops as soon as it is settled and never
                 // learns what the rest of the file holds — no evidence. But a
                 // one-line window over a one-line file runs into EOF anyway,
@@ -345,13 +373,13 @@ async fn step(
                 // a region that happens to cover the file is not a promise
                 // about files it does not.
                 if bytes.lines().count() <= 1 {
-                    establish(ctx, model, call_id, path, &output, &Evidence::ScannedOnly)?;
+                    establish(ctx, model, call_id, path, &run, &Evidence::ScannedOnly)?;
                 }
             }
         }
         Op::WriteCreate(which) => {
             let content = body(*which);
-            let output = run_tool(
+            let run = run_tool(
                 &WriteFileTool,
                 serde_json::json!({
                     "absolute_path": path, "content": content, "mode": "create"
@@ -360,17 +388,18 @@ async fn step(
             )
             .await?;
             if model.bytes.is_none() {
-                let output = output
-                    .ok_or_else(|| TestCaseError::fail("create on an absent path must succeed"))?;
+                if run.output.is_none() {
+                    return Err(TestCaseError::fail("create on an absent path must succeed"));
+                }
                 model.bytes = Some(content);
-                establish(ctx, model, call_id, path, &output, &Evidence::Shown)?;
+                establish(ctx, model, call_id, path, &run, &Evidence::Shown)?;
             } else {
-                prop_assert!(output.is_none(), "create must refuse an existing path");
+                prop_assert!(run.output.is_none(), "create must refuse an existing path");
             }
         }
         Op::WriteOverwrite(which) => {
             let content = body(*which);
-            let output = run_tool(
+            let run = run_tool(
                 &WriteFileTool,
                 serde_json::json!({
                     "absolute_path": path, "content": content, "mode": "overwrite"
@@ -378,13 +407,15 @@ async fn step(
                 ctx,
             )
             .await?;
-            let output = output.ok_or_else(|| TestCaseError::fail("overwrite must succeed"))?;
+            if run.output.is_none() {
+                return Err(TestCaseError::fail("overwrite must succeed"));
+            }
             model.bytes = Some(content);
-            establish(ctx, model, call_id, path, &output, &Evidence::Shown)?;
+            establish(ctx, model, call_id, path, &run, &Evidence::Shown)?;
         }
         Op::WriteAppend(which) => {
             let content = body(*which);
-            let output = run_tool(
+            let run = run_tool(
                 &WriteFileTool,
                 serde_json::json!({
                     "absolute_path": path, "content": content, "mode": "append"
@@ -394,9 +425,11 @@ async fn step(
             .await?;
             match &model.bytes {
                 Some(existing) => {
-                    let output = output.ok_or_else(|| {
-                        TestCaseError::fail("append to an existing file must succeed")
-                    })?;
+                    if run.output.is_none() {
+                        return Err(TestCaseError::fail(
+                            "append to an existing file must succeed",
+                        ));
+                    }
                     // The digest of what the append actually landed on,
                     // captured before the model's bytes move forward.
                     let pre_image = Model::digest_of(existing);
@@ -409,16 +442,16 @@ async fn step(
                         model,
                         call_id,
                         path,
-                        &output,
+                        &run,
                         &Evidence::Authored { pre_image },
                     )?;
                 }
-                None => prop_assert!(output.is_none(), "append must refuse an absent file"),
+                None => prop_assert!(run.output.is_none(), "append must refuse an absent file"),
             }
         }
         Op::Edit { old, new } | Op::DuplicateEdit { old, new } => {
             let (old_text, new_text) = (TOKENS[*old], TOKENS[*new]);
-            let output = run_tool(
+            let run = run_tool(
                 &EditFileTool,
                 serde_json::json!({
                     "absolute_path": path,
@@ -435,7 +468,7 @@ async fn step(
             let expected = model.edit_is_allowed() && occurrences == 1 && old_text != new_text;
 
             prop_assert_eq!(
-                output.is_some(),
+                run.output.is_some(),
                 expected,
                 "edit {} -> {} disagreed with the model (trusted={}, occurrences={})",
                 old_text,
@@ -443,7 +476,27 @@ async fn step(
                 model.edit_is_allowed(),
                 occurrences
             );
-            if let Some(output) = output {
+            if run.output.is_none() && model.bytes.is_some() && model.ledger.is_none() {
+                // The rejected edit scanned and hashed the file before it
+                // learned that the session had no evidence. It leaves a
+                // revision-only record so the same call can be retried
+                // without a redundant whole-file scan. The artifact travels
+                // through this same establishment path as successful calls,
+                // so the sweep also exercises the trim contract for failures.
+                prop_assert!(
+                    run.artifact_path.is_some(),
+                    "a rejected edit that scanned bytes must carry its artifact"
+                );
+                establish(
+                    ctx,
+                    model,
+                    call_id.clone(),
+                    path,
+                    &run,
+                    &Evidence::RevisionOnly,
+                )?;
+            }
+            if run.output.is_some() {
                 let bytes = model.bytes.take().unwrap_or_default();
                 let pre_image = Model::digest_of(&bytes);
                 model.bytes = Some(bytes.replacen(old_text, new_text, 1));
@@ -454,7 +507,7 @@ async fn step(
                     model,
                     call_id,
                     path,
-                    &output,
+                    &run,
                     &Evidence::Authored { pre_image },
                 )?;
             }
