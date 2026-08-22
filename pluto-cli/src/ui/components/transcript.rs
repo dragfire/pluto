@@ -6,9 +6,11 @@
 mod header;
 mod render;
 
-pub(crate) use render::{is_promoted_call, reasoning_may_clip, render_cemented_block, render_item};
+pub(crate) use render::{
+    is_promoted_call, reasoning_may_clip, render_cemented_block, render_item_with_policy,
+};
 #[cfg(test)]
-pub(crate) use render::{render_cemented_item, render_tool};
+pub(crate) use render::{render_cemented_item, render_item, render_tool};
 
 use crate::ui::components::{RegionView, TranscriptHints, ViewContext};
 use pluto_tui::render::Region;
@@ -75,12 +77,14 @@ impl TranscriptView {
         let mut hints = TranscriptHints::default();
         let mut live_spans =
             render_running(ctx.env.screen, ctx.width, ctx.env.screen.tick, ctx.theme);
-        live_spans.extend(render_item(
+        live_spans.extend(render_item_with_policy(
             ctx.env.screen.live(),
             ctx.width,
             ctx.env.screen.tick,
+            ctx.env.screen.live_elapsed(),
             ctx.theme,
             ctx.env.screen.layout,
+            ctx.env.screen.experiments().phased_llm_live(),
         ));
         if !live_spans.is_empty()
             && let Some(cement_id) = preceding_block_id

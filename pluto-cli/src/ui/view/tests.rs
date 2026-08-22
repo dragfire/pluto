@@ -8,10 +8,11 @@ use super::{Frame, layout, render_history_tail};
 use crate::ui::command::test_registry;
 use crate::ui::components::transcript::{render_item, render_tool};
 use crate::ui::contract::Key;
+use crate::ui::experiments::{Experiment, Experiments};
 use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::{
-    ActivityDetail, CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLineConfig,
-    ToolGroupMember, UiLayout,
+    ActivityDetail, CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLine,
+    StatusLineConfig, ToolGroupMember, UiLayout,
 };
 use crossterm::style::Color;
 use unicode_width::UnicodeWidthStr;
@@ -536,6 +537,28 @@ fn statusline_hide_agent_does_not_open_with_a_gap() {
         "status must not open with a gap: {status:?}"
     );
     assert!(status.starts_with("transcript  ctx"), "status: {status:?}");
+}
+
+#[test]
+fn phase_status_segment_obeys_configuration_and_compact_width() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
+    screen.set_input("waiting");
+    assert_eq!(screen.submit_input().as_deref(), Some("waiting"));
+
+    let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
+    assert!(status.ends_with("connecting"), "status: {status:?}");
+
+    screen.statusline.set(StatusLine::Phase, false);
+    let hidden = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
+    assert!(!hidden.contains("connecting"), "status: {hidden:?}");
+
+    screen.statusline.set(StatusLine::Phase, true);
+    let compact = lines_in(&layout(&screen, 20, 20, &Theme::dark()), Region::Status).join(" ");
+    assert!(
+        !compact.contains("connecting"),
+        "compact status: {compact:?}"
+    );
 }
 
 /// Once a model is set, the status line reports it between the layout and the
@@ -1826,6 +1849,90 @@ fn golden_long_command_elides_to_a_two_row_headline() {
 // Review/update with `cargo insta review`; the committed `.snap` files are
 // the byte-level contract for glyphs, padding, wrapping, and styling.
 // -----------------------------------------------------------------------
+
+fn phased_live_screen(
+    layout_kind: UiLayout,
+    tick: usize,
+    reasoning: Option<&str>,
+    answer: Option<&str>,
+) -> Screen {
+    let mut screen = Screen::new();
+    screen.layout = layout_kind;
+    screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
+    screen.set_model("anthropic/claude-opus-5".into());
+    screen.set_input("summarize the change");
+    assert_eq!(
+        screen.submit_input().as_deref(),
+        Some("summarize the change")
+    );
+    if let Some(reasoning) = reasoning {
+        // Leave a long connection/round-trip prefix in the turn clock, then
+        // open the reasoning window shortly before the frame is captured.
+        screen.tick = tick.saturating_sub(12);
+        screen.on_reasoning_chunk(reasoning.to_string());
+        screen.tick = tick;
+    } else {
+        screen.tick = tick;
+    }
+    if let Some(answer) = answer {
+        screen.on_text_chunk(answer.to_string());
+    }
+    screen
+}
+
+/// Phased LLM live is intentionally covered at each state and at the two
+/// narrow/alternative-layout boundaries where wrapping and sparse Zen output
+/// are most likely to regress. These are new goldens; existing off-path
+/// goldens remain the byte-level compatibility contract.
+#[test]
+fn golden_phased_llm_live_states() {
+    for (name, screen, width) in [
+        (
+            "phased-connecting-80",
+            phased_live_screen(UiLayout::Transcript, 22, None, None),
+            80,
+        ),
+        (
+            "phased-connecting-slow-80",
+            phased_live_screen(UiLayout::Transcript, 63, None, None),
+            80,
+        ),
+        (
+            "phased-reasoning-80",
+            phased_live_screen(
+                UiLayout::Transcript,
+                175,
+                Some("Inspecting the workspace.\nComparing the relevant modules."),
+                None,
+            ),
+            80,
+        ),
+        (
+            "phased-streaming-80",
+            phased_live_screen(
+                UiLayout::Transcript,
+                175,
+                Some("Inspecting the workspace.\nComparing the relevant modules."),
+                Some("The implementation is ready."),
+            ),
+            80,
+        ),
+        (
+            "phased-connecting-Zen-40",
+            phased_live_screen(UiLayout::Zen, 22, None, None),
+            40,
+        ),
+        (
+            "phased-connecting-20",
+            phased_live_screen(UiLayout::Transcript, 22, None, None),
+            20,
+        ),
+    ] {
+        let frame = layout(&screen, width, 24, &Theme::dark());
+        let text: Vec<String> = frame.lines.iter().map(|line| line.plain_text()).collect();
+        insta::assert_snapshot!(name, text.join("\n"));
+    }
+}
 
 /// Slash-command palette (docs/plans/done/UI_SLASH_PALETTE_PLAN.md): bare `/` lists
 /// all commands with the first row selected, a typed filter narrows to one

@@ -267,7 +267,7 @@ impl TmuxSession {
             ""
         };
         let command = format!(
-            "cd {} && HOME={} PLUTO_TEST_API_KEY=test-key {} {}; pluto_status=$?; printf '%s\\n' \"$pluto_status\" > {}; {linger}exit $pluto_status",
+            "cd {} && HOME={} PLUTO_UI_EXPERIMENTS= PLUTO_TEST_API_KEY=test-key {} {}; pluto_status=$?; printf '%s\\n' \"$pluto_status\" > {}; {linger}exit $pluto_status",
             shell_quote_path(spec.workspace),
             shell_quote_path(home.path()),
             shell_quote_path(spec.binary),

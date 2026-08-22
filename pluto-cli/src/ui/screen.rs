@@ -9,6 +9,7 @@
 //! palette, transcript, modals, session — is here.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 use crate::ui::command::{
     AGENT_SELECT_COMMAND, ArgumentSchema, CommandId, CommandParseError, CommandPath,
@@ -29,7 +30,8 @@ use pluto_engine::history::{HistoryEntry, Message as StoredMessage, Role, ToolOu
 use pluto_engine::tools::{DiffError, DiffOutcome};
 
 use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
-use crate::ui::contract::{Key, PlanHandoffChoice, SessionLaunch, UiEffect};
+use crate::ui::contract::{Key, PlanHandoffChoice, SessionLaunch, TICK_INTERVAL, UiEffect};
+use crate::ui::experiments::Experiments;
 use crate::ui::modal::{Modal, ModalStack};
 use crate::ui::model_picker::{ModelChoice, ModelPickerState};
 use crate::ui::overlay::{OverlayAction, OverlayState};
@@ -46,9 +48,14 @@ pub enum LiveContent {
     Empty,
     Spinner {
         label: String,
+        detail: Option<SpinnerDetail>,
     },
     Markdown(String),
     Reasoning(ReasoningState),
+    /// A compact record of reasoning that was collapsed when answer tokens
+    /// arrived. Keeping it cemented avoids rendering the same thought both as
+    /// a full live window and as a receipt.
+    ThoughtReceipt(Duration),
     /// Volatile compact activity. The complete call chronology remains in the
     /// value so a receipt can be expanded without consulting the engine.
     Activity(ActivityState),
@@ -123,6 +130,15 @@ pub enum LiveContent {
     },
     /// A compact, append-only notification for a session preference change.
     SessionUpdate(String),
+}
+
+/// Provider/model context attached only to the in-flight LLM spinner. Elapsed
+/// time belongs to `Screen`: the same detail can survive a transition back to
+/// the spinner, while the clock must be derived from the current render tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpinnerDetail {
+    pub provider: String,
+    pub model: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,10 +517,11 @@ pub enum StatusLine {
     Output,
     Model,
     Approval,
+    Phase,
 }
 
 impl StatusLine {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Agent,
         Self::Layout,
         Self::Context,
@@ -512,6 +529,7 @@ impl StatusLine {
         Self::Output,
         Self::Model,
         Self::Approval,
+        Self::Phase,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -522,6 +540,7 @@ impl StatusLine {
             Self::Output => "output",
             Self::Model => "model",
             Self::Approval => "approval",
+            Self::Phase => "phase",
         }
     }
 
@@ -542,7 +561,7 @@ impl StatusLine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusLineConfig {
-    order: [StatusLine; 7],
+    order: [StatusLine; 8],
     visible: u8,
 }
 
@@ -550,7 +569,7 @@ impl Default for StatusLineConfig {
     fn default() -> Self {
         Self {
             order: StatusLine::ALL,
-            visible: (1 << StatusLine::ALL.len()) - 1,
+            visible: ((1u16 << StatusLine::ALL.len()) - 1) as u8,
         }
     }
 }
@@ -999,12 +1018,17 @@ pub struct Screen {
     modals: ModalStack,
     pending_model_switch: Option<ModelSwitchIntent>,
     pub layout: UiLayout,
+    experiments: Experiments,
     /// The workspace every tool call in this session resolves against, stamped
     /// onto each activity call so its row can drop the shared prefix.
     pub statusline: StatusLineConfig,
     statusline_draft: Option<StatusLineConfig>,
     pub context_limit: u32,
     pub tick: usize,
+    /// Turn-relative tick at which the current reasoning window opened. It is
+    /// separate from `tick` because a provider may connect and run tools for a
+    /// long time before emitting the first reasoning chunk.
+    reasoning_started_tick: Option<usize>,
     busy: BusyState,
     /// Deadline for the interactive TUI's double-Ctrl-C exit confirmation.
     /// Kept in the model because every presentation, including fullscreen
@@ -1103,10 +1127,12 @@ impl Screen {
             modals: ModalStack::default(),
             pending_model_switch: None,
             layout: UiLayout::Transcript,
+            experiments: Experiments::default(),
             statusline: StatusLineConfig::default(),
             statusline_draft: None,
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
+            reasoning_started_tick: None,
             busy: BusyState::Idle,
             exit_confirmation_deadline: None,
             palette: None,
@@ -1334,6 +1360,99 @@ impl Screen {
     /// How much of each tool call the transcript renders.
     pub fn activity_detail(&self) -> ActivityDetail {
         self.transcript.activity_detail()
+    }
+
+    /// Resolved render policy. It is copied so views never hold a borrow of
+    /// `Screen` merely to inspect an experiment gate.
+    pub fn experiments(&self) -> Experiments {
+        self.experiments
+    }
+
+    pub(crate) fn set_experiments(&mut self, experiments: Experiments) {
+        self.experiments = experiments;
+    }
+
+    /// Elapsed time in the current turn, derived from deterministic repaint
+    /// ticks rather than a wall clock. A starved tick task under-reports this
+    /// hint, which is acceptable because it is not used for billing or control.
+    pub(crate) fn elapsed_for_tick(tick: usize) -> Duration {
+        TICK_INTERVAL.saturating_mul(tick as u32)
+    }
+
+    pub fn turn_elapsed(&self) -> Duration {
+        Self::elapsed_for_tick(self.tick)
+    }
+
+    /// Elapsed time for the live item currently rendered. Connecting and
+    /// streaming use the whole turn; a reasoning window starts its own clock
+    /// when the first reasoning chunk transitions the transcript into it.
+    pub(crate) fn live_elapsed(&self) -> Duration {
+        match self.live() {
+            LiveContent::Reasoning(_) => self.reasoning_elapsed(),
+            _ => self.turn_elapsed(),
+        }
+    }
+
+    fn reasoning_elapsed(&self) -> Duration {
+        let start = self.reasoning_started_tick.unwrap_or(self.tick);
+        Self::elapsed_for_tick(self.tick.saturating_sub(start))
+    }
+
+    /// The phase word used by the optional status-line receipt. It is derived
+    /// from the same live-content transitions as the transcript renderer, so
+    /// the UI does not need an engine event or an engine state dependency.
+    pub(crate) fn llm_phase_label(&self) -> Option<&'static str> {
+        if !self.experiments.phased_llm_live() || !self.is_busy() {
+            return None;
+        }
+        match self.live() {
+            LiveContent::Spinner {
+                detail: Some(_), ..
+            } => Some("connecting"),
+            LiveContent::Reasoning(_) => Some("reasoning"),
+            LiveContent::Markdown(_) => Some("writing"),
+            LiveContent::Empty
+            | LiveContent::Spinner { detail: None, .. }
+            | LiveContent::ThoughtReceipt(_)
+            | LiveContent::Activity(_)
+            | LiveContent::ActivityReceipt(_)
+            | LiveContent::ActivityExpanded(_)
+            | LiveContent::ToolComplete { .. }
+            | LiveContent::ToolExpanded { .. }
+            | LiveContent::ReasoningExpanded(_)
+            | LiveContent::ToolGroup { .. }
+            | LiveContent::ToolGroupExpanded { .. }
+            | LiveContent::Error(_)
+            | LiveContent::ApprovalRejected { .. }
+            | LiveContent::Notice(_)
+            | LiveContent::Echo(_)
+            | LiveContent::SessionHeader { .. }
+            | LiveContent::SessionUpdate(_) => None,
+        }
+    }
+
+    fn spinner_detail(&self) -> SpinnerDetail {
+        if let Some(choice) = self
+            .model_choices
+            .iter()
+            .find(|choice| choice.id == self.model)
+        {
+            return SpinnerDetail {
+                provider: choice.provider.clone(),
+                model: choice.display_name.clone(),
+            };
+        }
+
+        let (provider, model) = self
+            .model
+            .split_once('/')
+            .map_or(("provider", self.model.as_str()), |(provider, model)| {
+                (provider, model)
+            });
+        SpinnerDetail {
+            provider: provider.to_string(),
+            model: model.to_string(),
+        }
     }
 
     /// The transcript, for readers that want the region itself rather than one
@@ -2152,9 +2271,16 @@ impl Screen {
         self.restored_steer_prefix_bytes = 0;
         self.steer_notice = None;
         self.palette = None;
+        self.tick = 0;
+        self.reasoning_started_tick = None;
+        let detail = self
+            .experiments
+            .phased_llm_live()
+            .then(|| self.spinner_detail());
         self.transcript.cement(LiveContent::Echo(input.clone()));
         self.transcript.replace_live(LiveContent::Spinner {
             label: "Thinking".to_string(),
+            detail,
         });
         self.busy = BusyState::Busy;
         Some(input)
@@ -3104,7 +3230,8 @@ mod tests {
         assert_eq!(
             screen.transcript().live(),
             &LiveContent::Spinner {
-                label: "Thinking".to_string()
+                label: "Thinking".to_string(),
+                detail: None,
             }
         );
         assert!(screen.is_busy());
@@ -3566,7 +3693,8 @@ mod tests {
         assert_eq!(
             screen.transcript().live(),
             &LiveContent::Spinner {
-                label: "Thinking".to_string()
+                label: "Thinking".to_string(),
+                detail: None,
             }
         );
     }

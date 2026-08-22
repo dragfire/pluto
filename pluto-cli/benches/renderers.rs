@@ -10,11 +10,12 @@ use pluto_cli::ui::bench::{
 use pluto_cli::ui::screen::UiLayout;
 use pluto_tui::geometry::Size;
 
-const CASES: [(Workload, &str); 23] = [
+const CASES: [(Workload, &str); 24] = [
     (Workload::Keystroke, "keystroke"),
     (Workload::BracketedPaste, "bracketed-paste"),
     (Workload::ExitConfirmation, "exit-confirmation"),
     (Workload::StreamingMarkdown, "markdown"),
+    (Workload::PhasedLlmLive, "phased-llm-live"),
     (Workload::ToolOutput, "tool"),
     (Workload::LargeToolCancellation, "large-tool-cancellation"),
     (Workload::BudgetExhausted, "budget-exhausted"),

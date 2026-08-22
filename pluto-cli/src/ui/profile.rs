@@ -10,6 +10,7 @@ use pluto_engine::agent::{AgentEvent, ApprovalCall};
 use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
+use crate::ui::experiments::{Experiment, Experiments};
 use crate::ui::screen::{ApprovalAction, Screen};
 use crate::ui::view;
 use pluto_tui::backend::{Backend, TerminalCommand};
@@ -185,6 +186,74 @@ pub fn profile_production_resize_workload(
     let reflow_work = driver.backend_mut().take_work();
     metrics.payload_bytes += reflow_work.payload_bytes;
     metrics.purge_count += reflow_work.purge_count;
+    Ok(metrics)
+}
+
+#[derive(Debug, Default)]
+pub struct PhasedLlmLiveWorkloadMetrics {
+    pub frames: usize,
+    pub max_frame_rows: usize,
+    pub payload_bytes: usize,
+    pub line_breaks: usize,
+}
+
+/// Profile the production phased-LLM busy path across its connecting,
+/// reasoning, and answer-stream transitions. The workload uses the same
+/// injected registry, view layout, frame compiler, driver, and terminal
+/// backend as production; only the synthetic agent events are scripted.
+pub fn profile_phased_llm_live_workload(
+    registry: &CommandRegistry,
+) -> Result<PhasedLlmLiveWorkloadMetrics> {
+    let size = Size::new(100, 30);
+    let content_width =
+        inline_content_width(size.width).context("phased profile width is too narrow")?;
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
+    screen.set_model("anthropic/claude-opus-5".into());
+    screen.input = "profile phased live rendering".into();
+    screen
+        .submit_input()
+        .context("phased profile prompt was not accepted")?;
+
+    let mut driver = FrameDriver::new(CountingBackend::new(size.width, size.height));
+    let mut previous = RenderFrame::default();
+    let mut metrics = PhasedLlmLiveWorkloadMetrics::default();
+    let mut render = |screen: &Screen,
+                      previous: &mut RenderFrame,
+                      metrics: &mut PhasedLlmLiveWorkloadMetrics|
+     -> Result<()> {
+        let frame = compiler.compile_layout(
+            view::layout_with_registry(
+                screen,
+                content_width,
+                size.height,
+                compiler.theme(),
+                registry,
+            ),
+            size,
+        );
+        metrics.max_frame_rows = metrics.max_frame_rows.max(frame.lines.len());
+        driver
+            .render(&frame, previous)
+            .context("production phased live render failed")?;
+        *previous = frame;
+        metrics.frames += 1;
+        Ok(())
+    };
+
+    render(&screen, &mut previous, &mut metrics)?;
+    screen.tick = 63;
+    render(&screen, &mut previous, &mut metrics)?;
+    screen.on_reasoning_chunk("Inspecting the workspace before composing the answer.".into());
+    screen.tick = 175;
+    render(&screen, &mut previous, &mut metrics)?;
+    screen.on_text_chunk("The answer is ready.".into());
+    render(&screen, &mut previous, &mut metrics)?;
+
+    let work = driver.backend_mut().take_work();
+    metrics.payload_bytes = work.payload_bytes;
+    metrics.line_breaks = work.line_breaks;
     Ok(metrics)
 }
 
@@ -633,6 +702,11 @@ pub fn run_resize_profiler() -> Result<()> {
         theme.repaint_payload_bytes,
         theme.purge_count,
     );
+    let phased = profile_phased_llm_live_workload(&registry)?;
+    println!(
+        "source-backed phased llm live: frames={} max-rows={} bytes={} line-breaks={}",
+        phased.frames, phased.max_frame_rows, phased.payload_bytes, phased.line_breaks,
+    );
     Ok(())
 }
 
@@ -641,8 +715,8 @@ mod tests {
     use super::{
         profile_approval_workload, profile_auto_approve_status_workload,
         profile_compact_activity_workload, profile_compact_read_burst_workload,
-        profile_large_cement_append_workload, profile_production_resize_workload,
-        profile_theme_switch_workload,
+        profile_large_cement_append_workload, profile_phased_llm_live_workload,
+        profile_production_resize_workload, profile_theme_switch_workload,
     };
     use crate::ui::command::test_registry;
 
@@ -688,6 +762,15 @@ mod tests {
             metrics.history_rows_replayed
         );
         assert!(metrics.payload_bytes > 0);
+    }
+
+    #[test]
+    fn phased_llm_live_profile_covers_each_busy_transition() {
+        let metrics = profile_phased_llm_live_workload(&test_registry()).unwrap();
+        assert_eq!(metrics.frames, 4);
+        assert!(metrics.max_frame_rows > 0);
+        assert!(metrics.payload_bytes > 0);
+        assert!(metrics.line_breaks > 0);
     }
 
     #[test]

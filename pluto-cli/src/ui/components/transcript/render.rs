@@ -1,13 +1,15 @@
 //! Transcript block and item rendering.
 
+use crate::ui::contract::LLM_LIVE_COMPACT_WIDTH;
 use crate::ui::screen::{
     ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow, Rail,
-    Screen, ToolGroupMember, UiLayout,
+    ReasoningState, Screen, SpinnerDetail, ToolGroupMember, UiLayout,
 };
 use crate::ui::toolview::{self, tool_view};
 use crossterm::style::Color;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::Duration;
 use pluto_engine::agent::ToolStatus;
 use pluto_tui::geometry::str_width;
 use pluto_tui::markdown::{self, Row};
@@ -21,6 +23,12 @@ use pluto_tui::theme::Theme;
 use super::header::{render_session_header, render_session_update};
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+// Five seconds is long enough that an ordinary request deserves a clearer
+// hint; twenty seconds separates a genuinely slow response from a spinner a
+// user is likely to mistake for a stalled session.
+const SLOW_RESPONSE_AFTER: Duration = Duration::from_secs(5);
+const STILL_WAITING_AFTER: Duration = Duration::from_secs(20);
 
 /// Terminal rows a reasoning block may occupy. Thinking is context, not the
 /// answer: it gets a small fixed window that scrolls rather than an unbounded
@@ -491,6 +499,122 @@ fn render_reasoning(
     rows(spans)
 }
 
+fn render_connecting(
+    detail: &SpinnerDetail,
+    elapsed: Duration,
+    width: u16,
+    theme: &Theme,
+    layout: UiLayout,
+) -> Vec<Row> {
+    let clock = format_elapsed(elapsed);
+    let compact = width < LLM_LIVE_COMPACT_WIDTH;
+    let headline = if compact {
+        format!("◇ contacting · {clock}")
+    } else if matches!(layout, UiLayout::Zen) {
+        zen_connecting_headline(detail, &clock, width)
+    } else {
+        format!(
+            "◇ contacting {} · {} · {clock}",
+            detail.provider, detail.model
+        )
+    };
+    let mut rendered = if matches!(layout, UiLayout::Zen) {
+        // Zen has a one-line grammar. Truncate the diagnostic rather than
+        // letting the provider/model pair create a second live row.
+        vec![vec![styled(
+            &truncate_plain(&headline, width as usize),
+            theme.assistant,
+        )]]
+    } else {
+        rows(themed_wrapped(&headline, width, theme.assistant))
+    };
+    // Zen intentionally keeps one quiet row: the extra diagnostic line is
+    // useful in the full transcript but breaks its sparse one-line grammar.
+    if !compact && !matches!(layout, UiLayout::Zen) {
+        let hint = if elapsed >= STILL_WAITING_AFTER {
+            "still waiting · esc cancels"
+        } else if elapsed >= SLOW_RESPONSE_AFTER {
+            "slow response · esc cancels"
+        } else {
+            "no tokens yet · esc cancels"
+        };
+        rendered.extend(rows(themed_wrapped(hint, width, theme.muted)));
+    }
+    rendered
+}
+
+/// Keep Zen's diagnostic useful at its narrow boundary: the clock answers the
+/// stuck-or-not question, so only the model name is elided when the full
+/// provider/model pair does not fit.
+fn zen_connecting_headline(detail: &SpinnerDetail, clock: &str, width: u16) -> String {
+    let prefix = format!("◇ contacting {} · ", detail.provider);
+    let suffix = format!(" · {clock}");
+    let fixed_width = str_width(&prefix) + str_width(&suffix);
+    let available_model = (width as usize).saturating_sub(fixed_width as usize);
+    if available_model == 0 {
+        return truncate_plain(&format!("◇ contacting · {clock}"), width as usize);
+    }
+    format!(
+        "{prefix}{}{suffix}",
+        truncate_plain(&detail.model, available_model)
+    )
+}
+
+fn render_phased_reasoning(
+    reasoning: &ReasoningState,
+    width: u16,
+    tick: usize,
+    elapsed: Duration,
+    theme: &Theme,
+) -> Vec<Row> {
+    let mut rendered = rows(themed_wrapped(
+        &format!("╭─ thinking · {} · ctrl+r to fold", format_elapsed(elapsed)),
+        width,
+        theme.muted,
+    ));
+    rendered.extend(render_reasoning(
+        reasoning.text(),
+        width,
+        theme,
+        Some(tick),
+        false,
+    ));
+    rendered.extend(rows(themed_wrapped(
+        &format!(
+            "⠹ reasoning · {} words · esc cancels",
+            reasoning.text().split_whitespace().count()
+        ),
+        width,
+        theme.muted,
+    )));
+    rendered
+}
+
+fn render_thought_receipt(elapsed: Duration, width: u16, theme: &Theme) -> Vec<Row> {
+    rows(themed_wrapped(
+        &format!("▸ thought for {}", format_elapsed(elapsed)),
+        width,
+        theme.muted,
+    ))
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let total_seconds = elapsed.as_secs();
+    if total_seconds >= 60 {
+        return format!("{}:{:02}", total_seconds / 60, total_seconds % 60);
+    }
+
+    // Floor the displayed tenth rather than rounding across a threshold: the
+    // hint changes at the exact second, so 4.999s must not already display as
+    // 5s (and 59.999s must not display as 60s instead of 1:00).
+    let tenths = elapsed.subsec_millis() / 100;
+    if tenths == 0 {
+        format!("{total_seconds}s")
+    } else {
+        format!("{total_seconds}.{tenths}s")
+    }
+}
+
 /// Render a reasoning block the user asked to see in full: the whole thought
 /// from its beginning, under a header that ties it back to the window above.
 fn render_expanded_reasoning(text: &str, width: u16, theme: &Theme) -> Vec<Row> {
@@ -542,12 +666,40 @@ pub(crate) fn render_item(
     theme: &Theme,
     layout: UiLayout,
 ) -> Vec<Row> {
+    render_item_with_policy(
+        item,
+        width,
+        tick,
+        Screen::elapsed_for_tick(tick),
+        theme,
+        layout,
+        false,
+    )
+}
+
+/// Render a live block with the resolved render policy and deterministic live
+/// elapsed time supplied by `Screen`. Keeping the old `render_item` wrapper
+/// preserves the compact unit-test API while production views pass the actual
+/// experiment gate and phase-relative clock.
+pub(crate) fn render_item_with_policy(
+    item: &LiveContent,
+    width: u16,
+    tick: usize,
+    elapsed: Duration,
+    theme: &Theme,
+    layout: UiLayout,
+    phased_llm_live: bool,
+) -> Vec<Row> {
     match item {
         // Session records are cement-only. Keeping them out of the live
         // renderer makes that invariant explicit.
         LiveContent::SessionHeader { .. } | LiveContent::SessionUpdate { .. } => Vec::new(),
         LiveContent::Empty => Vec::new(),
-        LiveContent::Spinner { label } => {
+        LiveContent::Spinner {
+            label: _,
+            detail: Some(detail),
+        } if phased_llm_live => render_connecting(detail, elapsed, width, theme, layout),
+        LiveContent::Spinner { label, .. } => {
             // Zen deliberately keeps the wait label still. A tick redraw of a
             // single line is conspicuous in its sparse layout, especially on
             // terminals that do not honor synchronized updates.
@@ -572,9 +724,14 @@ pub(crate) fn render_item(
                 vec![vec![styled(&line, theme.reasoning)]]
             })
             .unwrap_or_else(|| rows(themed_wrapped("· Thinking…", width, theme.assistant))),
+        LiveContent::Reasoning(reasoning) if phased_llm_live => {
+            render_phased_reasoning(reasoning, width, tick, elapsed, theme)
+        }
         LiveContent::Reasoning(reasoning) => {
             render_reasoning(reasoning.text(), width, theme, Some(tick), false)
         }
+        LiveContent::ThoughtReceipt(_) if matches!(layout, UiLayout::Zen) => Vec::new(),
+        LiveContent::ThoughtReceipt(elapsed) => render_thought_receipt(*elapsed, width, theme),
         LiveContent::Activity(activity) => render_activity_live(activity, width, tick, theme),
         LiveContent::ActivityReceipt(activity) => render_activity_receipt(activity, width, theme),
         LiveContent::ActivityExpanded(activity) => render_activity_expanded(activity, width, theme),
@@ -1337,12 +1494,19 @@ fn render_activity_failure(
 
 #[cfg(test)]
 mod tests {
-    use super::{group_headline_spans, pad, render_activity_receipt, render_item};
-    use crate::ui::screen::{ActivityCall, ActivityState, LiveContent, ReasoningState, UiLayout};
+    use super::{
+        format_elapsed, group_headline_spans, pad, render_activity_receipt, render_item,
+        render_item_with_policy,
+    };
+    use crate::ui::screen::{
+        ActivityCall, ActivityState, LiveContent, ReasoningState, SpinnerDetail, UiLayout,
+    };
     use crossterm::style::Color;
+    use std::time::Duration;
     use pluto_engine::agent::ToolStatus;
     use pluto_tui::geometry::str_width;
     use pluto_tui::render::Span;
+    use pluto_tui::text::row_text;
     use pluto_tui::theme::Theme;
 
     /// The verb gets its own accent while the count and target keep the same
@@ -1369,6 +1533,7 @@ mod tests {
     fn zen_keeps_the_thinking_label_static_across_ticks() {
         let spinner = LiveContent::Spinner {
             label: "Thinking".to_string(),
+            detail: None,
         };
         let theme = Theme::dark();
         let zen_initial = render_item(&spinner, 80, 0, &theme, UiLayout::Zen);
@@ -1378,6 +1543,160 @@ mod tests {
         let transcript_initial = render_item(&spinner, 80, 0, &theme, UiLayout::Transcript);
         let transcript_next = render_item(&spinner, 80, 1, &theme, UiLayout::Transcript);
         assert_ne!(transcript_initial, transcript_next);
+    }
+
+    #[test]
+    fn phased_llm_live_off_renders_the_shipped_spinner() {
+        let spinner = LiveContent::Spinner {
+            label: "Thinking".into(),
+            detail: None,
+        };
+        let rendered = render_item_with_policy(
+            &spinner,
+            80,
+            0,
+            Duration::from_secs(8),
+            &Theme::dark(),
+            UiLayout::Transcript,
+            false,
+        );
+        assert_eq!(row_text(&rendered[0]), "⠋ Thinking…");
+    }
+
+    #[test]
+    fn connecting_hints_switch_at_the_documented_boundaries() {
+        let detail = SpinnerDetail {
+            provider: "anthropic".into(),
+            model: "claude-opus-5".into(),
+        };
+        let render_hint = |elapsed| {
+            let rows = render_item_with_policy(
+                &LiveContent::Spinner {
+                    label: "Thinking".into(),
+                    detail: Some(detail.clone()),
+                },
+                80,
+                0,
+                elapsed,
+                &Theme::dark(),
+                UiLayout::Transcript,
+                true,
+            );
+            row_text(&rows[1])
+        };
+
+        assert_eq!(
+            render_hint(Duration::from_millis(4_999)),
+            "no tokens yet · esc cancels"
+        );
+        assert_eq!(
+            render_hint(Duration::from_secs(5)),
+            "slow response · esc cancels"
+        );
+        assert_eq!(
+            render_hint(Duration::from_millis(19_999)),
+            "slow response · esc cancels"
+        );
+        assert_eq!(
+            render_hint(Duration::from_secs(20)),
+            "still waiting · esc cancels"
+        );
+    }
+
+    #[test]
+    fn elapsed_display_does_not_cross_second_boundaries_early() {
+        assert_eq!(format_elapsed(Duration::from_millis(4_999)), "4.9s");
+        assert_eq!(format_elapsed(Duration::from_secs(5)), "5s");
+        assert_eq!(format_elapsed(Duration::from_millis(59_960)), "59.9s");
+        assert_eq!(format_elapsed(Duration::from_secs(60)), "1:00");
+    }
+
+    #[test]
+    fn compact_connecting_keeps_only_the_clock_and_no_hint() {
+        let rows = render_item_with_policy(
+            &LiveContent::Spinner {
+                label: "Thinking".into(),
+                detail: Some(SpinnerDetail {
+                    provider: "anthropic".into(),
+                    model: "claude-opus-5".into(),
+                }),
+            },
+            20,
+            0,
+            Duration::from_millis(1_800),
+            &Theme::dark(),
+            UiLayout::Transcript,
+            true,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(row_text(&rows[0]), "◇ contacting · 1.8s");
+    }
+
+    #[test]
+    fn zen_phased_connecting_stays_on_one_row() {
+        let rows = render_item_with_policy(
+            &LiveContent::Spinner {
+                label: "Thinking".into(),
+                detail: Some(SpinnerDetail {
+                    provider: "anthropic".into(),
+                    model: "claude-opus-5".into(),
+                }),
+            },
+            40,
+            0,
+            Duration::from_millis(1_800),
+            &Theme::dark(),
+            UiLayout::Zen,
+            true,
+        );
+        assert_eq!(rows.len(), 1);
+        let text = row_text(&rows[0]);
+        assert!(str_width(text.as_str()) <= 40);
+        assert!(text.ends_with("· 1.8s"), "clock was lost: {text}");
+    }
+
+    #[test]
+    fn zen_does_not_render_a_thought_receipt_it_never_showed() {
+        let rows = render_item_with_policy(
+            &LiveContent::ThoughtReceipt(Duration::from_secs(14)),
+            80,
+            0,
+            Duration::ZERO,
+            &Theme::dark(),
+            UiLayout::Zen,
+            true,
+        );
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn phased_reasoning_renders_a_three_row_window_and_footer() {
+        let reasoning = ReasoningState::new(
+            (1..=5)
+                .map(|n| format!("line{n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let rows = render_item_with_policy(
+            &LiveContent::Reasoning(reasoning),
+            40,
+            0,
+            Duration::from_secs(14),
+            &Theme::dark(),
+            UiLayout::Transcript,
+            true,
+        );
+        let text: Vec<String> = rows.iter().map(|row| row_text(row)).collect();
+        assert_eq!(
+            text,
+            vec![
+                "╭─ thinking · 14s · ctrl+r to fold",
+                "∴ line3",
+                "  line4",
+                "  line5",
+                "⠹ reasoning · 5 words · esc cancels",
+            ]
+        );
     }
 
     #[test]

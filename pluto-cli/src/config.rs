@@ -108,6 +108,12 @@ pub struct UiConfig {
     pub statusline_order: Option<Vec<String>>,
     #[serde(default = "UiConfig::default_activity_detail")]
     pub activity_detail: String,
+    /// Opt-in UI experiments, by label. Unknown names are reported at startup
+    /// and ignored; recognized names beside them still apply. This is not
+    /// written by preference persistence so experiments remain an explicit
+    /// hand-edited/runtime surface rather than a hidden picker setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiments: Option<Vec<String>>,
 }
 
 impl Default for UiConfig {
@@ -120,6 +126,7 @@ impl Default for UiConfig {
             statusline: None,
             statusline_order: None,
             activity_detail: ActivityDetail::default().label().to_string(),
+            experiments: None,
         }
     }
 }
@@ -605,6 +612,32 @@ max_context_size = 200000
             Some(&order.map(str::to_string)[..])
         );
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn experiments_survive_a_config_rewrite() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("config.toml");
+        fs::write(&path, "[ui]\nexperiments = [\"phased-llm-live\"]\n").expect("write config");
+
+        CliConfig::persist_ui_with_statusline_ordered(
+            path.to_str().expect("utf-8 temp path"),
+            None,
+            "zen",
+            "dark",
+            None,
+            None,
+            None,
+        )
+        .expect("persist preferences");
+
+        let parsed =
+            CliConfig::load(path.to_str().expect("utf-8 temp path")).expect("parse config");
+        assert_eq!(parsed.ui.layout, "zen");
+        assert_eq!(
+            parsed.ui.experiments.as_deref(),
+            Some(&["phased-llm-live".to_string()][..])
+        );
     }
 
     #[test]

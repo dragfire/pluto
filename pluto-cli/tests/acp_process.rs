@@ -59,6 +59,7 @@ type = "openai"
         .arg("--verbose")
         .current_dir(workspace.path())
         .env("HOME", home.path())
+        .env_remove("PLUTO_UI_EXPERIMENTS")
         .env("PLUTO_TEST_API_KEY", "test-key")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

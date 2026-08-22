@@ -17,6 +17,7 @@ fn main() {
         (Workload::BracketedPaste, "bracketed-paste"),
         (Workload::ExitConfirmation, "exit-confirmation"),
         (Workload::StreamingMarkdown, "markdown"),
+        (Workload::PhasedLlmLive, "phased-llm-live"),
         (Workload::ToolOutput, "tool"),
         (Workload::LargeToolCancellation, "large-tool-cancellation"),
         (Workload::BudgetExhausted, "budget-exhausted"),

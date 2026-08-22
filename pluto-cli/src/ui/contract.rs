@@ -16,6 +16,12 @@ use crate::ui::permissions_picker::GrantChoice;
 use crate::ui::screen::UiLayout;
 use crate::ui::session_picker::SessionChoice;
 
+/// Below this width, the phased live block keeps only its glyph/clock identity
+/// and the status line omits its phase word. Keeping the threshold here makes
+/// transcript and status degradation one presentation policy rather than two
+/// independently drifting guesses.
+pub(crate) const LLM_LIVE_COMPACT_WIDTH: u16 = 40;
+
 /// The exact source slice of a finalized built-in plan response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanArtifact {

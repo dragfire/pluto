@@ -1,0 +1,557 @@
+# UI Experiment Gate — Implementation Plan
+
+## Status
+Implemented 2026-08-21. Phases 1 and 2 are shipped; Phases 3–6 remain
+registered only and were intentionally not implemented from this plan.
+
+Phase 1 and Phase 2 were implemented in one working-tree change rather than
+separate review commits, so the plan's requested independent review boundary
+was not followed. The six Phase 2 snapshots are the only new snapshot files;
+no pre-existing `.snap` file was modified. The final acceptance gates passed,
+including the 1024-case repaint sweep and the mutation checks recorded in §2.6.
+
+Companion artifact (the design study this implements):
+`Pluto Interface Directions`, https://claude.ai/code/artifact/0df529ee-59a2-49fc-82b1-dccdf72f4013
+
+## Why this exists
+
+The design study recommends six changes to the interactive UI. Every one of
+them alters committed goldens, and one of them (a pinned state band above the
+composer) is a **variable-height live region** — precisely the shape
+`ui::repaint_invariants` exists to guard. Landing them directly means a large,
+unreviewable diff in which a regression in the current rendering is
+indistinguishable from an intended change to the new one.
+
+The gate makes each change independently landable, independently revertible at
+runtime, and — critically — makes the **off** path byte-identical to today by
+construction, so every existing `.snap` stays untouched and remains a live
+regression check while the experiments are developed.
+
+## Scope
+
+**In scope, fully specified:**
+- Phase 1 — the flag mechanism (`ui::experiments`), config + env resolution,
+  plumbing onto `Screen`, sweep coverage, test hermeticity.
+- Phase 2 — `phased-llm-live`, implemented end to end as the vertical slice
+  that proves the gate.
+
+**In scope, specified at lower resolution (each gets its own handoff before
+implementation):** Phases 3–6 (`terminal-blocks`, `unified-pickers`,
+`palette-groups`, `state-band`). They are listed here because Phase 1 must
+register their names and because their shape constrains the Phase 1 API. **Do
+not implement Phases 3–6 from this document.**
+
+**Explicitly out of scope:** any change to `pluto-engine`. Everything below is
+renderer- and reducer-side. In particular, `LlmPhase` is *already* derivable in
+the UI from the events it receives (see Phase 2); do not add an engine event
+for it.
+
+## Design contract
+
+Stated before editing, per `AGENTS.md` "Design-before-code" §8.
+
+- **Boundary.** An experiment flag is *render policy*. It is resolved once, at
+  bootstrap, and carried on `Screen` as inert data. Views and behaviors read it
+  through a getter; nothing below `main` reads the environment or the config
+  file. `pluto-tui` never learns the flag exists — it is a framework, and the
+  boundary check in `AGENTS.md` (`rg -n '\b(Screen|CommandRegistry|cement_live_separator)\b' pluto-tui/src`)
+  is the enforcement.
+- **Variation point.** The set of experiments. Adding one is: a variant on
+  `Experiment`, a field on `Experiments`, a getter, an arm in `from_label`, and
+  a row in the graduation table. No call site compares a string.
+- **Failure modes.** (a) An unknown name in config or env — typed error,
+  collected, surfaced as a startup notice, the *known* names beside it still
+  apply. (b) A stale flag with no exit — addressed by the mandatory graduation
+  entry, not by hoping. (c) A developer's shell leaking into a test run —
+  addressed by explicit env scrubbing in all three harnesses (see Traps).
+
+## Phase 1 — the gate
+
+### 1.1 New file: `pluto-cli/src/ui/experiments.rs`
+
+Register the module in `pluto-cli/src/ui/mod.rs`.
+
+```rust
+//! Runtime-gated UI experiments.
+//!
+//! Every flag defaults to off, so `Experiments::default()` renders exactly
+//! what shipped. That is what lets the committed goldens stay untouched while
+//! an experiment is developed against new ones beside them.
+
+/// One gated behavior. This is the *only* place a name is classified; no call
+/// site compares an experiment string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Experiment {
+    /// Distinct live renderings for connecting / reasoning / streaming.
+    PhasedLlmLive,
+    /// Budget-exhausted and faulted render as blocks, not transcript prose.
+    TerminalBlocks,
+    /// The five list surfaces share one component and one hint vocabulary.
+    UnifiedPickers,
+    /// Grouped palette root, affordance glyphs, fuzzy match, availability.
+    PaletteGroups,
+    /// Pinned state rows above the composer.
+    StateBand,
+}
+
+impl Experiment {
+    pub const ALL: [Experiment; 5] = [ /* … */ ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PhasedLlmLive => "phased-llm-live",
+            Self::TerminalBlocks => "terminal-blocks",
+            Self::UnifiedPickers => "unified-pickers",
+            Self::PaletteGroups => "palette-groups",
+            Self::StateBand => "state-band",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> { … }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown UI experiment `{name}` (from {source}); known: {known}")]
+pub struct UnknownExperiment {
+    pub name: String,
+    pub source: ExperimentSource,
+    pub known: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExperimentSource { Config, Environment }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Experiments { /* one private bool per variant */ }
+
+impl Experiments {
+    /// Resolve the active set. `env` **replaces** `configured` entirely when
+    /// present, including when it is present and empty — that is what makes
+    /// `PLUTO_UI_EXPERIMENTS=` a working "off switch" from the shell. A merge
+    /// would let config turn something on that the shell cannot turn off.
+    pub fn resolve(
+        configured: Option<&[String]>,
+        env: Option<&str>,
+    ) -> (Self, Vec<UnknownExperiment>) { … }
+
+    pub fn enabled(self, experiment: Experiment) -> bool { … }
+    pub fn phased_llm_live(self) -> bool { … }
+    // … one getter per variant
+
+    /// Test-only constructor. Production builds resolve from config/env only.
+    #[cfg(test)]
+    pub fn with(experiments: &[Experiment]) -> Self { … }
+}
+```
+
+Rules Codex must not deviate from:
+
+- `resolve` **collects** unknown names and still returns the recognised ones.
+  One bad entry must not discard the good ones beside it (`AGENTS.md` §5).
+- Parsing is on `,` **and** whitespace, entries trimmed, empty entries skipped,
+  duplicates idempotent, matching is case-sensitive against `label()`.
+- No `unwrap`/`expect` outside `#[cfg(test)]`.
+- `Experiments::with` is `#[cfg(test)]`, **not** `#[allow(dead_code)]`. If a
+  production caller ever needs it, that caller lands in the same commit that
+  removes the attribute (`AGENTS.md` "Dead code").
+
+### 1.2 Config: `pluto-cli/src/config.rs`
+
+Add to `UiConfig` (around line 87), after `activity_detail`:
+
+```rust
+/// Opt-in UI experiments, by label. Unknown names are reported at startup
+/// and ignored; the recognised names beside them still apply. Never written
+/// back by `persist_ui_*` — an experiment is edited by hand or set in the
+/// environment, deliberately not surfaced as a picker, so the set cannot
+/// accumulate into a shadow settings surface.
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub experiments: Option<Vec<String>>,
+```
+
+Add `experiments: None` to the `Default` impl.
+
+**Do not touch `persist_ui_with_statusline_ordered`.** It reads the file into a
+`toml::Value`, mutates only named keys, and writes back — so an `experiments`
+key under `[ui]` already survives a config rewrite. Add a test that pins this
+(see 1.6); it is the kind of behavior that is true today and silently stops
+being true.
+
+### 1.3 Model: `pluto-cli/src/ui/screen.rs`
+
+- Add a private field to `Screen` (near `layout`, line ~1001):
+  `experiments: Experiments,`
+- Initialize to `Experiments::default()` in `Screen::new` (line ~1109).
+- Add `pub fn experiments(&self) -> Experiments`.
+- Add `pub(crate) fn set_experiments(&mut self, experiments: Experiments)`.
+
+`Experiments` is `Copy`, so the getter returns by value and views never hold a
+borrow of `Screen` for it.
+
+### 1.4 Bootstrap: `pluto-cli/src/ui/state.rs` + `pluto-cli/src/runtime/event_loop.rs`
+
+`Screen`'s field is private and every production write goes through the
+reducer, exactly as `apply_config` documents at `state.rs:68`. Rather than add
+a sixth `apply_config_with_…` overload to the existing telescoping chain,
+**collapse the chain into one struct**:
+
+```rust
+// state.rs
+#[derive(Debug, Default, Clone)]
+pub struct ConfigDefaults<'a> {
+    pub layout: Option<UiLayout>,
+    pub statusline: Option<&'a [String]>,
+    pub statusline_order: Option<&'a [String]>,
+    pub activity_detail: Option<ActivityDetail>,
+    pub experiments: Experiments,
+}
+
+impl Reducer {
+    pub fn apply_config(&mut self, defaults: ConfigDefaults<'_>) { … }
+}
+```
+
+Delete `apply_config_with_statusline` and
+`apply_config_with_activity_detail`; update the two call sites
+(`runtime/event_loop.rs:127`, `ui/bench.rs:763`) and the tests that use them.
+This is in scope: the plan adds a fifth parameter to a chain that is already
+four deep, and leaving it would make the sixth someone else's problem.
+
+In `runtime/bootstrap.rs`, resolve once:
+
+```rust
+let (experiments, unknown) = Experiments::resolve(
+    cli_config.ui.experiments.as_deref(),
+    std::env::var("PLUTO_UI_EXPERIMENTS").ok().as_deref(),
+);
+for problem in &unknown {
+    tracing::warn!(%problem, "ignoring unknown UI experiment");
+}
+```
+
+Carry `experiments` and `unknown` to the event loop alongside the other UI
+config values it already threads. This is the **only** `env::var` read for
+experiments in the codebase; a second one is a review rejection.
+
+### 1.5 Startup notice for unknown names
+
+A `tracing::warn!` alone is not enough — the interactive TUI does not show the
+log. For each `UnknownExperiment`, cement one `LiveContent::SessionUpdate`
+notice at session start, phrased for a person:
+
+```
+! ignoring unknown UI experiment "state_band" from config.toml
+  did you mean "state-band"? known: phased-llm-live, terminal-blocks,
+  unified-pickers, palette-groups, state-band
+```
+
+Include the "did you mean" only on a case-insensitive or
+underscore/hyphen-normalised hit; otherwise list the known set alone. Do not
+guess with an edit-distance library — a new dependency for this is not worth it.
+
+### 1.6 Tests for Phase 1
+
+In `ui/experiments.rs` (`#[cfg(test)]`):
+
+1. `default_enables_nothing` — `Experiments::default()` reports false for
+   every variant in `Experiment::ALL`. Loop over `ALL`; do not write five
+   asserts, or the sixth variant will be added without one.
+2. `every_variant_round_trips_its_label` — `from_label(v.label()) == Some(v)`
+   for all of `ALL`, and labels are unique.
+3. `unknown_names_are_collected_and_the_rest_still_apply` — input
+   `["phased-llm-live", "nope", "state-band"]` yields both known flags on and
+   exactly one `UnknownExperiment` naming `nope`.
+4. `environment_replaces_config_rather_than_merging` — config
+   `["state-band"]`, env `"phased-llm-live"` ⇒ state-band **off**.
+5. `empty_environment_disables_everything` — config `["state-band"]`, env
+   `Some("")` ⇒ all off. Distinguish from env `None` ⇒ config applies. These
+   two cases are the whole reason `env` is `Option<&str>` and not `&str`.
+6. `whitespace_and_duplicates_are_tolerated` — `" a , a ,, b "` shape.
+7. `unknown_experiment_error_names_its_source` — the `Config` vs
+   `Environment` discriminant survives into the error.
+
+In `config.rs`: `experiments_survive_a_config_rewrite` — write a config
+containing `[ui] experiments = ["phased-llm-live"]`, call
+`persist_ui_with_statusline_ordered`, re-parse, assert the key is still there
+alongside the newly written `layout`.
+
+In `ui/state.rs`: `apply_config_sets_experiments_on_the_model`.
+
+### 1.7 Sweep coverage: `pluto-cli/src/ui/repaint_invariants.rs`
+
+Add `Experiments` as a sweep dimension next to `layout` and `detail`
+(line ~35):
+
+```rust
+experiments in prop_oneof![
+    Just(Experiments::default()),
+    Just(Experiments::with(&[Experiment::PhasedLlmLive])),
+],
+```
+
+then `screen.set_experiments(experiments);` beside `screen.set_activity_detail(detail)`.
+
+Each phase adds its own `Just(...)` arm as it lands. Do **not** use a
+combinatorial power set of all five flags: the sweep is already
+(steps × width × height × layout × detail), and multiplying by 32 buys
+coverage of combinations no user will run before the individual flags are
+even correct. One arm per shipped experiment, plus the default.
+
+Update the module doc comment to say experiments are a swept dimension and
+why.
+
+### 1.8 Acceptance for Phase 1
+
+All must hold with **no `.snap` file modified, added, or deleted**:
+
+```
+cargo test -p pluto-cli
+cargo test -p pluto-tui --all-features --all-targets
+cargo test -p pluto-cli --test mock_headless
+PROPTEST_CASES=1024 cargo test -p pluto-cli repaint_invariants
+cargo check -p pluto-cli --all-targets
+cargo check -p pluto-tui --all-targets
+cargo clippy -p pluto-cli -p pluto-tui --all-targets -- -D warnings
+cargo fmt --check
+rg -n '\b(Screen|CommandRegistry|cement_live_separator)\b' pluto-tui/src   # no matches
+rg -n 'PLUTO_UI_EXPERIMENTS' pluto-cli/src                                  # exactly one hit, in bootstrap.rs
+```
+
+A modified golden in Phase 1 means the gate is not inert. Investigate; do not
+`cargo insta accept`.
+
+## Phase 2 — `phased-llm-live` (the proving slice)
+
+### 2.1 The defect being fixed
+
+`AgentState::AwaitingLlm` carries `LlmPhase::{Connecting, Streaming,
+Reasoning}`. On screen all three currently reduce to one row —
+`⠋ Thinking…` from `LiveContent::Spinner { label: "Thinking" }`, set in
+`Screen::submit_input` (`screen.rs:2156`). A user cannot tell a slow network
+from a reasoning model from a stalled stream. "Is it stuck?" is the single most
+common question this UI cannot answer.
+
+### 2.2 The phase is already derivable — do not touch the engine
+
+| Phase | UI-side signal |
+|---|---|
+| `Connecting` | `Spinner` live content, no chunk received yet this turn |
+| `Reasoning` | first `AgentEvent::ReasoningChunk` ⇒ `LiveContent::Reasoning` |
+| `Streaming` | first `AgentEvent::TextChunk` ⇒ `LiveContent::Markdown` |
+
+The existing `LiveContent` transitions already encode it. Phase 2 is a
+rendering change plus one new label payload — **no new `AgentEvent`, no
+`pluto-engine` diff.**
+
+### 2.3 Elapsed time without a clock in the model
+
+The new rows show elapsed seconds. `Screen` must stay deterministic — goldens
+and the proptest sweep both render it directly — so **do not put an `Instant`
+in the live content**.
+
+`Screen::tick` (`screen.rs:2706`) already advances only while busy, and
+`TICK_INTERVAL` is 80 ms (`ui/contract.rs:227`). Therefore:
+
+- Reset `self.tick = 0` in `submit_input`, so `tick` is turn-relative.
+- Derive `elapsed = TICK_INTERVAL * tick as u32`, rendered to a floored tenth
+  below 60 seconds (`4.9s`), switching to `m:ss` at 60 s. Flooring keeps the
+  display aligned with the exact 5-second and 60-second hint boundaries.
+- Add `Screen::elapsed_for_tick` and `Screen::turn_elapsed` so the arithmetic
+  exists once. `Screen::live_elapsed` uses a reasoning-window watermark for
+  the thinking header; the receipt stores the difference when text arrives.
+
+Note in a comment that this is a tick count, not a wall clock: it under-reports
+if the tick task is starved. That is acceptable for a progress hint and is why
+it is not used for anything billable. `tokio::time::interval` defaults to burst
+catch-up, so ordinary scheduling jitter self-corrects.
+
+Resetting `tick` also restarts the spinner animation at frame 0 each turn,
+which is a cosmetic improvement and affects no golden (goldens set `tick`
+explicitly).
+
+### 2.4 Rendering
+
+Extend the spinner payload rather than adding a parallel live variant:
+
+```rust
+LiveContent::Spinner { label: String, detail: Option<SpinnerDetail> }
+```
+
+where `SpinnerDetail` carries only the provider/model pair. Elapsed time stays
+on `Screen`, because the spinner detail is restored across tool transitions
+while the clock has turn- and reasoning-window semantics. Update every
+construction site and match arm; **no catch-all `_` arm** (`AGENTS.md` "Types
+and APIs").
+
+In `components/transcript/render.rs:550`, branch on
+`screen.experiments().phased_llm_live()`:
+
+- **off** — byte-identical to today: `{marker} {label}…`. Assert this with a
+  test, not by eye.
+- **on, Connecting** — `◇ contacting anthropic · claude-opus-5 · 1.8s` and a
+  second dim row `no tokens yet · esc cancels`. Past 5 s the second row becomes
+  `slow response · esc cancels`; past 20 s, `still waiting · esc cancels`.
+  Thresholds are named consts with a comment on why those numbers.
+- **on, Reasoning** — the existing reasoning window gains a rail head
+  `╭─ thinking · 0.9s · ctrl+r to fold` and a footer
+  `⠹ reasoning · N words · esc cancels`. The count is explicitly a word count,
+  not provider token usage.
+- **on, Streaming** — the reasoning block collapses to a one-line receipt
+  `▸ thought for 14s` the moment assistant tokens arrive, and **no spinner
+  renders** — the streaming text is its own progress indicator.
+- Status-line gains a `Phase` variant, so `connecting` / `reasoning` /
+  `writing` is governed by the same `/statusline` visibility/order mechanism
+  as every other segment. Off ⇒ unchanged.
+
+Zen keeps its still marker (`·`) and its one-line discipline: one row, no
+second hint row. Its connecting line preserves the clock and elides the model
+name when necessary. Below 40 columns, the connecting block drops provider,
+model, and the hint, keeping only `◇ contacting · {clock}`; the phase status
+segment is hidden at the same boundary.
+
+### 2.5 Tests for Phase 2
+
+- **Off-path identity.** `phased_llm_live_off_renders_the_shipped_spinner` —
+  render `detail: None` with the flag off and assert the exact row string, so
+  the test drives the shipped fallback arm rather than a duplicate fixture
+  arm. The renderer has one shared spinner fallback for both detail shapes.
+- **New goldens**, flag on, following the existing naming convention:
+  `phased-connecting-80`, `phased-connecting-slow-80`, `phased-reasoning-80`,
+  `phased-streaming-80`, `phased-connecting-Zen-40`, `phased-connecting-20`.
+  Set `tick` explicitly in each so elapsed is deterministic.
+- **Transition test at the reducer, not the renderer.** Drive
+  `UiState::reduce` with `submit_input` → `ReasoningChunk` → `TextChunk` and
+  assert the live content is `Spinner` → `Reasoning` → `Markdown` and that the
+  thought receipt is present after the switch. The test also drives a long
+  connection prefix, then asserts the header and receipt use only the 960 ms
+  reasoning window. Per `AGENTS.md` "Tests written for a specific bug": drive
+  the real entry point, do not hand-build the `LiveContent` whose *use* is in
+  question.
+- **Threshold boundaries.** Assert elapsed durations exactly at 5 s and 20 s
+  and just before each boundary. The off-by-one in a `>` vs `>=` here is
+  invisible to every other test.
+- **Seed.** Add `ui::regression_seeds::phased_live_never_double_renders_the_thought`
+  — the reasoning receipt and the reasoning window must not both be on screen.
+- **Sweep.** The `PhasedLlmLive` arm from 1.7 now exercises real divergent
+  rendering. Run the 1024-case pass.
+
+### 2.6 Verify the tests can fail
+
+Required by `AGENTS.md`, and the report must show the output. Each mutation
+was applied, run, and restored on 2026-08-21:
+
+1. Mutate the shared `LiveContent::Spinner { label, .. }` fallback to render
+   `◇ {label}…`. The real off-path test failed:
+
+   ```text
+   left: "◇ Thinking…"
+   right: "⠋ Thinking…"
+   test ...phased_llm_live_off_renders_the_shipped_spinner ... FAILED
+   ```
+
+2. Flip the 5 s threshold from `>=` to `>`; the exact-boundary test failed:
+
+   ```text
+   left: "no tokens yet · esc cancels"
+   right: "slow response · esc cancels"
+   test ...connecting_hints_switch_at_the_documented_boundaries ... FAILED
+   ```
+
+3. Replace the receipt's `self.reasoning_elapsed()` with
+   `self.turn_elapsed()`; the reducer test failed its 960 ms assertion:
+
+   ```text
+   assertion failed: ... ThoughtReceipt(elapsed) ...
+       *elapsed == Duration::from_millis(960)
+   test ...phased_llm_live_transitions_from_connecting_to_receipted_reasoning ... FAILED
+   ```
+
+4. **Mutation drawn from the code:** change `REASONING_ROWS` from 3 to 2;
+   the fixed-window test failed with `line4` as the first visible row instead
+   of `line3`:
+
+   ```text
+   left: ["╭─ thinking · 14s · ctrl+r to fold", "∴ line4", "  line5", ...]
+   right: ["╭─ thinking · 14s · ctrl+r to fold", "∴ line3", "  line4", ...]
+   test ...phased_reasoning_renders_a_three_row_window_and_footer ... FAILED
+   ```
+
+These mutations exercise the corrected off path, the phase clock, a boundary
+comparison, and a row-slice bound; no regression file was produced.
+
+### 2.7 Profiling gate
+
+`AGENTS.md` requires an explicit decision. Phase 2 adds a render state and
+changes expected repaint volume on every busy tick, so it **is** affected:
+inspect `ui/profile.rs` and `ui/bench.rs`, and add a workload rendering a busy
+screen with the flag on. It must construct `Screen` through the same public
+path production uses — no test-only helpers in a profiler.
+
+### 2.8 Acceptance for Phase 2
+
+Everything from 1.8, plus: exactly the six new `.snap` files listed in 2.5,
+**and no modification to any pre-existing `.snap`**. Plus the mutation report
+from 2.6, with real command output. Profiling and benchmark workloads use the
+same production render path and now open the reasoning clock before rendering
+the active window.
+
+## Phases 3–6 — registered, not implemented
+
+Each needs its own handoff before code. Listed so Phase 1 registers the labels
+and so the API above is not designed around only one consumer.
+
+| Flag | Contract | Primary files | Notes / risk |
+|---|---|---|---|
+| `terminal-blocks` | `BudgetExhausted` and `Faulted` render as bordered blocks stating cause, what survived, and the recovering key | `components/transcript/render.rs`, `screen.rs` | Faulted must state the engine's real rule: `Faulted + Prompt → AwaitingLlm` |
+| `unified-pickers` | palette, model, agent, session, permissions share one component and one hint vocabulary | `components/picker.rs`, `filter_list.rs`, the five `*_picker.rs` | Largest golden churn; land after `palette-groups` so the vocabulary is settled |
+| `palette-groups` | grouped root, `▸`/`⚠` glyphs, subsequence match, three-way availability | `command/builtins.rs`, `components/palette.rs` | Needs a new per-command availability predicate — a **typed enum** (`Available` / `Deferred(reason)` / `Refused(reason)`), never a bool |
+| `state-band` | pinned state rows above the composer; transcript becomes pure history | `view/layout.rs`, new `components/state_band.rs` | Highest risk: variable-height live region. Sweep arm is mandatory, not optional |
+
+## Traps
+
+1. **Test hermeticity.** `AGENTS.md` records that a mock-headless test broke by
+   inheriting the developer's `$HOME`. `PLUTO_UI_EXPERIMENTS` is the same bug
+   with a new name. All three harnesses must scrub it:
+   - `pluto-cli/tests/support/mock_llm.rs:274` — add
+     `.env_remove("PLUTO_UI_EXPERIMENTS")` beside the existing `.env` calls.
+   - `pluto-cli/tests/support/mod.rs:270` — the tmux command string sets
+     `HOME=… PLUTO_TEST_API_KEY=…` inline; add `PLUTO_UI_EXPERIMENTS=` (empty,
+     which per 1.1 means "none") to that prefix.
+   - Any unit test that sets the variable must restore it; prefer passing the
+     value to `resolve` directly and not touching the process environment at
+     all. `std::env::set_var` is `unsafe` in this edition and the tests run in
+     parallel — a test that mutates the process environment is a flake.
+2. **No `env::var` below `main`.** The `rg` check in 1.8 is the guard.
+3. **Framework boundary.** Nothing about experiments enters `pluto-tui`.
+4. **`#[allow(dead_code)]` is not available to you.** Every variant registered
+   in Phase 1 has a reader — either a real one (Phase 2) or the `ALL` loop in
+   the tests. If a variant would otherwise be dead, that is a sign it should be
+   registered in its own phase instead, not silenced.
+5. **A proptest failure writes** `pluto-cli/proptest-regressions/ui/mod.txt`.
+   Commit it if it records a real defect; delete it if it came from a
+   deliberate mutation in 2.6.
+6. **Do not add a `/experiments` command.** The absence of a picker is a
+   deliberate design decision (1.2): experiments are edited by hand so they
+   cannot silently become permanent product configuration.
+
+## Review checklist
+
+What the review checked, in order. Phase 1 and Phase 2 were not submitted as
+separate changes in this implementation; that process requirement remains a
+known deviation from the original plan.
+
+1. No pre-existing `.snap` modified.
+2. `rg -n 'PLUTO_UI_EXPERIMENTS' pluto-cli/src` returns exactly one hit.
+3. `Experiment::from_label` is the only string comparison; no `==` on an
+   experiment name anywhere else.
+4. Unknown names: typed error, collected not fatal, recognised names beside
+   them still applied, and visible in the TUI rather than only in the log.
+5. `env` replaces config; `PLUTO_UI_EXPERIMENTS=` turns everything off.
+6. `Experiments` is swept by `repaint_invariants`, and the heavy pass was
+   actually run — with output.
+7. All three test harnesses scrub the variable.
+8. `apply_config` telescoping chain collapsed, both call sites updated.
+9. No catch-all `_` arm added to any `LiveContent` match.
+10. Phase 2: the off-path identity test exists, the mutation report is real and
+    includes a mutation drawn from the code rather than from §2.6's list, and
+    the profiling decision is stated rather than skipped.

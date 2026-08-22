@@ -41,6 +41,7 @@ impl Screen {
             self.transcript
                 .cement_and_replace_live(LiveContent::Spinner {
                     label: "Cancelling".to_string(),
+                    detail: None,
                 });
         }
         self.busy = BusyState::Cancelling;
@@ -112,18 +113,26 @@ impl Screen {
         }
     }
 
-    /// Surface a rejected model switch without completing an in-flight turn.
-    /// `on_notice` is for terminal turn notices and intentionally returns the
-    /// screen to idle; a model-switch acknowledgement can arrive while the
-    /// current turn is still streaming, so its notice is cemented alongside
-    /// the existing live region instead.
+    /// Append provider text to the live transcript. In phased mode, the first
+    /// text chunk closes a live reasoning window into a durable duration
+    /// receipt before Markdown starts; that ordering prevents the same thought
+    /// from rendering both as a reasoning window and as a second transcript
+    /// item.
     pub fn on_text_chunk(&mut self, chunk: String) {
+        if self.experiments.phased_llm_live() {
+            let elapsed = self.reasoning_elapsed();
+            if self.transcript.collapse_reasoning_to_receipt(elapsed) {
+                self.reasoning_started_tick = None;
+            }
+        }
         self.transcript.push_text(chunk);
         self.mark_busy();
     }
 
     pub fn on_reasoning_chunk(&mut self, chunk: String) {
-        self.transcript.push_reasoning(chunk);
+        if self.transcript.push_reasoning(chunk) {
+            self.reasoning_started_tick = Some(self.tick);
+        }
         self.mark_busy();
     }
 
@@ -159,6 +168,7 @@ impl Screen {
 
     pub fn on_prompt_turn_complete(&mut self) {
         self.transcript.end_turn();
+        self.reasoning_started_tick = None;
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }
@@ -192,6 +202,7 @@ impl Screen {
         self.transcript.end_turn();
         self.transcript
             .cement(LiveContent::Notice("Interrupted by user".to_string()));
+        self.reasoning_started_tick = None;
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }
@@ -199,6 +210,7 @@ impl Screen {
     pub fn on_error(&mut self, message: String) {
         self.transcript.settle_and_cement();
         self.transcript.replace_live(LiveContent::Error(message));
+        self.reasoning_started_tick = None;
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }
@@ -212,6 +224,7 @@ impl Screen {
         self.transcript.settle_and_cement();
         self.transcript.cement(LiveContent::Notice(message));
         self.transcript.end_turn_dispatch();
+        self.reasoning_started_tick = None;
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }

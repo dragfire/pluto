@@ -1,6 +1,6 @@
 //! Bounded replay of cemented transcript history.
 
-use crate::ui::components::transcript::{render_cemented_block, render_item};
+use crate::ui::components::transcript::{render_cemented_block, render_item_with_policy};
 use crate::ui::screen::{LiveContent, Screen};
 use pluto_tui::frame::EmissionState;
 use pluto_tui::render::{Attributes, Span};
@@ -27,7 +27,16 @@ pub fn render_history_tail(
     // block, even when no tool remains in `running`.
     let live_visible = !screen.running().is_empty()
         || screen.transcript().has_held_results()
-        || !render_item(screen.live(), width, screen.tick, theme, screen.layout).is_empty();
+        || !render_item_with_policy(
+            screen.live(),
+            width,
+            screen.tick,
+            screen.live_elapsed(),
+            theme,
+            screen.layout,
+            screen.experiments().phased_llm_live(),
+        )
+        .is_empty();
     let mut truncated_ordinal = truncated_total;
     let mut blocks = Vec::new();
     let mut rows = 0usize;

@@ -27,7 +27,8 @@ use pluto_engine::agent::{ToolBatchCall, ToolStatus};
 use super::components::transcript::is_promoted_call;
 use super::screen::{
     ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow, Rail,
-    ReasoningState, RunningTool, SettledTool, ToolGroupMember, expansion_of, paragraph_boundary,
+    ReasoningState, RunningTool, SettledTool, SpinnerDetail, ToolGroupMember, expansion_of,
+    paragraph_boundary,
 };
 use super::toolview::{GROUP_MIN, is_groupable};
 
@@ -84,6 +85,9 @@ pub struct Transcript {
     /// than read at render time: a restored session's rows belong to the
     /// workspace they were made in, which need not be the one running now.
     workspace_root: Option<std::sync::Arc<std::path::Path>>,
+    /// Detail to restore when a completed tool segment returns to the waiting
+    /// spinner. It is refreshed by `Screen` at the start of each turn.
+    spinner_detail: Option<SpinnerDetail>,
 }
 
 impl Default for Transcript {
@@ -105,6 +109,7 @@ impl Default for Transcript {
             // before any user-visible event arrives.
             activity_detail: ActivityDetail::Verbose,
             workspace_root: None,
+            spinner_detail: None,
         }
     }
 }
@@ -156,10 +161,12 @@ impl Transcript {
     /// The pair exists as one call because splitting it is the trap: writing
     /// `live` without cementing first discards whatever was streaming, which is
     /// how a partial answer vanished when an approval landed on top of it.
-    /// `replace_live` is the deliberate opposite and says so.
+    /// `replace_live` deliberately discards the previous live content, while
+    /// also refreshing the cached spinner detail when the replacement is a
+    /// spinner so later tool transitions can restore the same provider/model.
     pub(super) fn cement_and_replace_live(&mut self, content: LiveContent) {
         self.cement_live();
-        self.live = content;
+        self.replace_live(content);
     }
 
     /// Settle any open batch and cement what the live region holds, without
@@ -192,6 +199,9 @@ impl Transcript {
     /// this is deliberately not done here, because the turn-enders and the
     /// cancel path differ on exactly that question.
     pub(super) fn replace_live(&mut self, content: LiveContent) {
+        if let LiveContent::Spinner { detail, .. } = &content {
+            self.spinner_detail = detail.clone();
+        }
         self.live = content;
     }
 
@@ -518,6 +528,7 @@ impl Transcript {
         self.live = if self.running.is_empty() && self.settled.is_empty() {
             LiveContent::Spinner {
                 label: "Thinking".to_string(),
+                detail: self.spinner_detail.clone(),
             }
         } else {
             LiveContent::Empty
@@ -598,7 +609,28 @@ impl Transcript {
         }
     }
 
-    pub(super) fn push_reasoning(&mut self, chunk: String) {
+    /// Replace a live reasoning window with one durable receipt before the
+    /// first answer chunk is appended. The phase experiment uses this to keep
+    /// the thought's presence without duplicating it beside the streamed text;
+    /// the default path continues to use `push_text`'s existing cementing rule.
+    pub(super) fn collapse_reasoning_to_receipt(&mut self, elapsed: std::time::Duration) -> bool {
+        let live = std::mem::replace(&mut self.live, LiveContent::Empty);
+        match live {
+            LiveContent::Reasoning(_) => {
+                self.cement(LiveContent::ThoughtReceipt(elapsed));
+                true
+            }
+            other => {
+                self.live = other;
+                false
+            }
+        }
+    }
+
+    /// Append reasoning and report whether this call opened a new reasoning
+    /// window. `Screen` owns the window's clock; the transcript only knows the
+    /// content transition.
+    pub(super) fn push_reasoning(&mut self, chunk: String) -> bool {
         if self.activity_detail() == ActivityDetail::Compact {
             match &mut self.live {
                 LiveContent::Activity(activity) => activity.push_reasoning(&chunk),
@@ -609,15 +641,17 @@ impl Transcript {
                     self.replace_live(LiveContent::Activity(activity));
                 }
             }
-            return;
+            return false;
         }
         match &mut self.live {
             LiveContent::Reasoning(reasoning) => reasoning.push_str(&chunk),
             _ => {
                 self.cement_live();
                 self.replace_live(LiveContent::Reasoning(ReasoningState::new(chunk)));
+                return true;
             }
         }
+        false
     }
 
     /// Open a batch whenever it dispatched more than one call. Holding results
@@ -763,6 +797,7 @@ impl Transcript {
             if cancelling {
                 self.replace_live(LiveContent::Spinner {
                     label: "Cancelling".to_string(),
+                    detail: None,
                 });
             }
             return;
@@ -782,6 +817,7 @@ impl Transcript {
         if cancelling {
             self.replace_live(LiveContent::Spinner {
                 label: "Cancelling".to_string(),
+                detail: None,
             });
         }
     }

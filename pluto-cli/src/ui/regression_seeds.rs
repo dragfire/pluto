@@ -9,6 +9,7 @@ use std::io::Write;
 use std::rc::Rc;
 
 use crate::ui::command::test_registry;
+use crate::ui::experiments::{Experiment, Experiments};
 use crate::ui::frame::ScreenCompile;
 use crate::ui::screen::Screen;
 use crate::ui::test_utils::norm;
@@ -22,6 +23,49 @@ use pluto_tui::geometry::{Size, inline_content_width};
 use pluto_tui::render::{RenderFrame, RenderIntent};
 use pluto_tui::term::{TermOp, VirtualTerminal};
 use pluto_tui::theme::Theme;
+
+/// The phased stream must replace the live reasoning window with one durable
+/// receipt before answer text arrives. This seed drives the Screen event
+/// boundary and asserts the user-visible contract: one thought receipt, no raw
+/// reasoning duplicate, and the answer still present.
+#[test]
+fn phased_live_never_double_renders_the_thought() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
+    screen.set_model("anthropic/claude-opus-5".into());
+    screen.set_input("inspect the change");
+    assert_eq!(screen.submit_input().as_deref(), Some("inspect the change"));
+
+    screen.tick = 20;
+    screen.on_event(AgentEvent::ReasoningChunk(
+        "I inspected the reducer and found the duplicate thought.".into(),
+    ));
+    screen.tick = 32;
+    screen.on_event(AgentEvent::TextChunk("The answer is ready.".into()));
+
+    let frame = view::layout(&screen, 80, 24, &Theme::dark());
+    let rows = frame
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    let rendered = rows.join("\n");
+    assert_eq!(
+        rows.iter()
+            .filter(|line| line.contains("▸ thought for"))
+            .count(),
+        1,
+        "thought receipt was not rendered exactly once: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("I inspected the reducer"),
+        "raw reasoning was rendered after collapse: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("The answer is ready."),
+        "answer disappeared after reasoning collapse: {rendered:?}"
+    );
+}
 
 /// Found by rendering the approval prompt at widths no test had used: the
 /// heading, the action rows, and the hint line were all pushed unbounded,

@@ -30,6 +30,7 @@ use crate::theme::{ThemeSelection, selection_from_config, theme_file_arg};
 use crate::ui;
 use crate::ui::agent_picker::AgentChoice;
 use crate::ui::contract::SessionLaunch;
+use crate::ui::experiments::Experiments;
 use crate::ui::provider_setup::ProviderOption;
 use pluto_tui::theme::{Theme, ThemeCatalog};
 
@@ -82,6 +83,13 @@ pub async fn run() -> Result<()> {
     }
 
     let cli_config = load_cli_config(&config_path);
+    let (experiments, unknown_experiments) = Experiments::resolve(
+        cli_config.ui.experiments.as_deref(),
+        env::var("PLUTO_UI_EXPERIMENTS").ok().as_deref(),
+    );
+    for problem in &unknown_experiments {
+        tracing::warn!(%problem, "ignoring unknown UI experiment");
+    }
     let active_model = config.active_model().to_string();
     let agent_file = agent_file_arg(&args)?;
     let catalog = Arc::new(load_agent_catalog(&config, agent_file.as_deref())?);
@@ -265,6 +273,8 @@ pub async fn run() -> Result<()> {
             auto_approve,
             catalog_refresh,
             initial_prompt,
+            experiments,
+            unknown_experiments: &unknown_experiments,
         })
         .await?;
 

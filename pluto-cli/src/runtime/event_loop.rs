@@ -20,9 +20,10 @@ use crate::ui::contract::{
     Key, PromptDispatch, Reducer, SessionLaunch, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
     PlutoEvent,
 };
+use crate::ui::experiments::{Experiments, UnknownExperiment};
 use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::{ActivityDetail, UiLayout};
-use crate::ui::state::UiState;
+use crate::ui::state::{ConfigDefaults, UiState};
 use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::RenderIntent;
 use pluto_tui::theme::{Theme, ThemeCatalog};
@@ -73,6 +74,11 @@ pub(super) struct RunAppArgs<'a> {
     pub(super) catalog_refresh: Option<tokio::task::JoinHandle<()>>,
     /// A fresh-session handoff's first user prompt. Resume never supplies one.
     pub(super) initial_prompt: Option<crate::ui::contract::PlanArtifact>,
+    /// Resolved once by bootstrap and copied into the fresh screen.
+    pub(super) experiments: Experiments,
+    /// Unknown labels are shown once below the session header, in addition to
+    /// the bootstrap log warning that is useful outside the interactive TUI.
+    pub(super) unknown_experiments: &'a [UnknownExperiment],
 }
 
 enum UiMessage {
@@ -117,6 +123,8 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         auto_approve,
         catalog_refresh,
         initial_prompt,
+        experiments,
+        unknown_experiments,
     } = args;
     let runner = Arc::clone(runtime_session.runner());
     let event_rx = runtime_session.take_event_rx()?;
@@ -124,12 +132,15 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     let mut state = UiState::new(Arc::new(
         builtin_registry(&catalog, &models, &agents).map_err(|error| anyhow::anyhow!(error))?,
     ));
-    state.apply_config_with_activity_detail(
-        UiLayout::from_label(&cli_config.ui.layout),
-        cli_config.ui.statusline.as_deref(),
-        cli_config.ui.statusline_order.as_deref(),
-        Some(ActivityDetail::from_label(&cli_config.ui.activity_detail).unwrap_or_default()),
-    );
+    state.apply_config(ConfigDefaults {
+        layout: UiLayout::from_label(&cli_config.ui.layout),
+        statusline: cli_config.ui.statusline.as_deref(),
+        statusline_order: cli_config.ui.statusline_order.as_deref(),
+        activity_detail: Some(
+            ActivityDetail::from_label(&cli_config.ui.activity_detail).unwrap_or_default(),
+        ),
+        experiments,
+    });
     // Tool-call rows drop this prefix; every path in the session shares it.
     state.set_workspace_root(workspace.clone());
     state.set_agent(agent);
@@ -146,6 +157,9 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     state.set_auto_approve(auto_approve);
     state.set_context_limit(context_limit);
     state.start_session(session_id)?;
+    for problem in unknown_experiments {
+        state.note_session(&problem.notice());
+    }
     for notice in provider_state.notices() {
         state.note_session(&notice);
     }

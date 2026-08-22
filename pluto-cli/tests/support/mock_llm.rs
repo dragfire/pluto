@@ -275,6 +275,7 @@ impl Headless {
             // Hermetic: no reading of the developer's real config, and the
             // sandbox's HOME-relative denials point at this temp home.
             .env("HOME", self.home.path())
+            .env_remove("PLUTO_UI_EXPERIMENTS")
             .output()
             .expect("run pluto");
 

@@ -1,0 +1,9 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: "text.join(\"\\n\")"
+---
+❯ summarize the change
+
+◇ contacting anthropic · claude-… · 1.7s
+
+❯

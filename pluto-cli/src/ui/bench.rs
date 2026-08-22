@@ -10,9 +10,10 @@ use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::contract::{Reducer, UiEvent};
+use crate::ui::experiments::{Experiment, Experiments};
 use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::{ActivityDetail, Screen, UiLayout};
-use crate::ui::state::UiState;
+use crate::ui::state::{ConfigDefaults, UiState};
 use crate::ui::view;
 use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
@@ -71,6 +72,10 @@ pub enum Workload {
     /// Maximum pending-steer stack plus an editable draft.
     PendingSteers,
     StreamingMarkdown,
+    /// An in-flight phased LLM turn with the detail-bearing spinner replaced
+    /// by its bounded reasoning rail. This keeps the new busy render path in
+    /// the recurring renderer and allocation workloads.
+    PhasedLlmLive,
     ToolOutput,
     LargeToolCancellation,
     /// An operation stopped by its budget after a completed tool batch and a
@@ -208,6 +213,17 @@ impl RenderCase {
                         .repeat(8)
                         + "\n```rust\nfn measure() -> Result<u64, Error> {\n    let value = 42;\n    Ok(value)\n}\n```\n",
                 );
+            }
+            Workload::PhasedLlmLive => {
+                screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
+                screen.set_model("anthropic/claude-opus-5".into());
+                screen.input = "profile phased live rendering".into();
+                screen.submit_input();
+                screen.tick = 163;
+                screen.on_reasoning_chunk(
+                    "Inspecting the workspace before composing the answer.\n".repeat(12),
+                );
+                screen.tick = 175;
             }
             Workload::ToolOutput => {
                 screen.on_event(AgentEvent::ToolStarted {
@@ -760,7 +776,10 @@ fn new_bracketed_paste_cycle(
     size: Size,
 ) -> usize {
     let mut state = UiState::new(registry);
-    state.apply_config(Some(layout));
+    state.apply_config(ConfigDefaults {
+        layout: Some(layout),
+        ..ConfigDefaults::default()
+    });
     assert!(
         state
             .reduce(UiEvent::Paste(BRACKETED_PASTE_TEXT.to_owned()))
@@ -1136,6 +1155,18 @@ mod tests {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::BracketedPaste,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            registry,
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn phased_llm_live_workload_exercises_the_busy_renderer() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::PhasedLlmLive,
             UiLayout::Transcript,
             Size::new(120, 40),
             registry,

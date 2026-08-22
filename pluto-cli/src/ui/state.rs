@@ -18,6 +18,7 @@ use crate::ui::components::Behavior;
 use crate::ui::components::input::InputBehavior;
 use crate::ui::components::palette::PaletteBehavior;
 use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent, PlutoEvent};
+use crate::ui::experiments::Experiments;
 use crate::ui::header_tips::HeaderTips;
 use crate::ui::modal::Modal;
 use crate::ui::screen::{ActivityDetail, ApprovalAction, Screen, StatusLineConfig, UiLayout};
@@ -71,38 +72,20 @@ impl UiState {
         &mut self.model
     }
 
-    /// Apply persisted layout preferences onto a fresh model, falling back
-    /// to the screen defaults for unknown/blank values. The reducer equivalent
-    /// of config bootstrap: the only production path that writes the layout
-    /// outside a reducer transition.
-    pub fn apply_config(&mut self, layout: Option<UiLayout>) {
-        self.apply_config_with_statusline(layout, None, None);
-    }
-
-    pub fn apply_config_with_statusline(
-        &mut self,
-        layout: Option<UiLayout>,
-        statusline: Option<&[String]>,
-        statusline_order: Option<&[String]>,
-    ) {
-        self.apply_config_with_activity_detail(layout, statusline, statusline_order, None);
-    }
-
-    pub fn apply_config_with_activity_detail(
-        &mut self,
-        layout: Option<UiLayout>,
-        statusline: Option<&[String]>,
-        statusline_order: Option<&[String]>,
-        activity_detail: Option<ActivityDetail>,
-    ) {
-        if let Some(layout) = layout {
+    /// Bootstrap-only preferences are applied through one value object so
+    /// adding another setting does not create another telescoping overload.
+    pub fn apply_config(&mut self, defaults: ConfigDefaults<'_>) {
+        if let Some(layout) = defaults.layout {
             self.model.layout = layout;
         }
-        self.model.statusline =
-            StatusLineConfig::from_labels_with_order(statusline, statusline_order);
-        if let Some(detail) = activity_detail {
+        self.model.statusline = StatusLineConfig::from_labels_with_order(
+            defaults.statusline,
+            defaults.statusline_order,
+        );
+        if let Some(detail) = defaults.activity_detail {
             self.model.set_activity_detail(detail);
         }
+        self.model.set_experiments(defaults.experiments);
     }
 
     /// Apply the resolved context-window size to the meter. Bootstrap-time,
@@ -257,6 +240,18 @@ impl UiState {
     pub fn size(&self) -> (u16, u16) {
         self.size
     }
+}
+
+/// Preferences resolved before the interactive loop starts. Borrowed slices
+/// keep this value cheap to assemble from `CliConfig`; the copied experiment
+/// policy is the only setting the model needs after bootstrap returns.
+#[derive(Debug, Default, Clone)]
+pub struct ConfigDefaults<'a> {
+    pub layout: Option<UiLayout>,
+    pub statusline: Option<&'a [String]>,
+    pub statusline_order: Option<&'a [String]>,
+    pub activity_detail: Option<ActivityDetail>,
+    pub experiments: Experiments,
 }
 
 impl Reducer for UiState {
@@ -531,13 +526,15 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
 
 #[cfg(test)]
 mod tests {
-    use super::UiState;
+    use super::{ConfigDefaults, UiState};
     use crate::ui::command::test_registry;
     use crate::ui::contract::{
         Key, PromptDispatch, Reducer, SessionLaunch, UiCommand, UiEffect, UiEvent, PlutoEvent,
     };
+    use crate::ui::experiments::{Experiment, Experiments};
     use crate::ui::screen::{ApprovalAction, CementedItem, LiveContent, StatusLine};
     use crate::ui::view;
+    use std::time::Duration;
     use pluto_engine::agent::{
         AgentEvent, ApprovalCall, ApprovalDecision, SteerRejection, ToolStatus,
     };
@@ -547,6 +544,19 @@ mod tests {
 
     const FINAL_PLAN: &str =
         "Notes first.\n\n## Implementation Plan\n\n1. **Edit** src/lib.rs.\n\n- Verify the change.";
+
+    #[test]
+    fn apply_config_sets_experiments_on_the_model() {
+        let mut state = UiState::new(test_registry());
+        let experiments = Experiments::with(&[Experiment::PhasedLlmLive]);
+        state.apply_config(ConfigDefaults {
+            experiments,
+            ..ConfigDefaults::default()
+        });
+
+        assert!(state.screen().experiments().phased_llm_live());
+        assert!(!state.screen().experiments().state_band());
+    }
 
     fn state_with_completed_plan() -> UiState {
         let mut state = UiState::new(test_registry());
@@ -1101,6 +1111,70 @@ mod tests {
         assert!(state.screen().is_busy());
     }
 
+    #[test]
+    fn phased_llm_live_transitions_from_connecting_to_receipted_reasoning() {
+        let mut state = UiState::new(test_registry());
+        state.apply_config(ConfigDefaults {
+            experiments: Experiments::with(&[Experiment::PhasedLlmLive]),
+            ..ConfigDefaults::default()
+        });
+        state
+            .screen_mut()
+            .set_model("anthropic/claude-opus-5".to_string());
+        state.screen_mut().set_input("hello");
+
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::SubmitPrompt("hello".to_string())]
+        );
+        assert!(matches!(
+            state.screen().live(),
+            LiveContent::Spinner {
+                detail: Some(detail),
+                ..
+            } if detail.provider == "anthropic" && detail.model == "claude-opus-5"
+        ));
+
+        // The connection/tool portion of the turn is deliberately much older
+        // than the reasoning window. The visible header and the durable
+        // receipt must both measure only the latter.
+        state.screen_mut().tick = 2_250;
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
+            "Inspecting the workspace.".into(),
+        ))));
+        assert!(matches!(state.screen().live(), LiveContent::Reasoning(_)));
+        state.screen_mut().tick = 2_262;
+        let frame = view::layout(state.screen(), 80, 24, &Theme::dark());
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.plain_text().contains("thinking · 0.9s")),
+            "reasoning header: {:?}",
+            frame
+                .lines
+                .iter()
+                .map(|line| line.plain_text())
+                .collect::<Vec<_>>()
+        );
+
+        state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
+            "The answer is ready.".into(),
+        ))));
+        assert!(matches!(state.screen().live(), LiveContent::Markdown(_)));
+        assert!(state.screen().cemented().iter().any(|item| matches!(
+            &item.content,
+            LiveContent::ThoughtReceipt(elapsed) if *elapsed == Duration::from_millis(960)
+        )));
+        assert!(
+            !state
+                .screen()
+                .cemented()
+                .iter()
+                .any(|item| matches!(&item.content, LiveContent::Reasoning(_)))
+        );
+    }
+
     /// The first-run contract: a prompt typed before any provider exists is
     /// refused in the UI, so nothing reaches the engine to come back as
     /// `unknown provider`, and the text stays in the composer.
@@ -1399,7 +1473,7 @@ mod tests {
         })));
         assert!(matches!(
             &state.screen().live(),
-            LiveContent::Spinner { label } if label == "Cancelling"
+            LiveContent::Spinner { label, .. } if label == "Cancelling"
         ));
 
         let effects = state.reduce(UiEvent::Key(Key::Enter));
@@ -2117,7 +2191,7 @@ mod tests {
                 .map(StatusLine::label)
                 .collect::<Vec<_>>(),
             vec![
-                "layout", "agent", "context", "input", "output", "model", "approval",
+                "layout", "agent", "context", "input", "output", "model", "approval", "phase",
             ]
         );
         state.reduce(UiEvent::Key(Key::Char(' ')));
@@ -2129,7 +2203,7 @@ mod tests {
                 .map(StatusLine::label)
                 .collect::<Vec<_>>(),
             vec![
-                "layout", "context", "agent", "input", "output", "model", "approval",
+                "layout", "context", "agent", "input", "output", "model", "approval", "phase",
             ]
         );
         assert!(!state.screen().statusline_visible(StatusLine::Agent));

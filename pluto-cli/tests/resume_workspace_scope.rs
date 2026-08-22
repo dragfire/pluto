@@ -162,6 +162,7 @@ async fn the_session_listing_names_the_checkout_each_session_came_from() {
         .arg("--sessions")
         .current_dir(&checkouts.main)
         .env("HOME", home.path())
+        .env_remove("PLUTO_UI_EXPERIMENTS")
         .env("PLUTO_TEST_API_KEY", "test-key")
         .output()
         .expect("run pluto --sessions");

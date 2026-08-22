@@ -2,7 +2,8 @@
 //!
 //! These are the properties `regression_seeds` cannot express: each named seed
 //! there guards one failure that was already found, while this searches the
-//! (step sequence × width × height × layout) space that produced them. The
+//! (step sequence × width × height × layout × activity detail × experiment) space
+//! that produced them. The
 //! sweep was lost in "remove legacy UI pipeline" because it was written against
 //! the deleted `Renderer::with_sink`; the invariants themselves were never
 //! legacy, and three of them each corresponded to a bug that shipped afterwards
@@ -16,6 +17,7 @@
 use proptest::prelude::*;
 use unicode_width::UnicodeWidthStr;
 
+use crate::ui::experiments::{Experiment, Experiments};
 use crate::ui::screen::{ActivityDetail, Screen, UiLayout};
 use crate::ui::test_utils::{Fixture, apply, norm, step_strategy};
 use crate::ui::view;
@@ -39,6 +41,14 @@ proptest! {
             Just(ActivityDetail::Compact),
             Just(ActivityDetail::Verbose),
         ],
+        // Each shipped experiment gets one representative arm. The gate is
+        // intentionally not a power set: individual flags need coverage before
+        // combinations are useful, and all combinations multiply an already
+        // broad layout/step sweep.
+        experiments in prop_oneof![
+            Just(Experiments::default()),
+            Just(Experiments::with(&[Experiment::PhasedLlmLive])),
+        ],
     ) {
         let size = Size::new(width, height);
         let content_width =
@@ -46,6 +56,7 @@ proptest! {
         let mut screen = Screen::new();
         screen.layout = layout;
         screen.set_activity_detail(detail);
+        screen.set_experiments(experiments);
         let compiler = FrameCompiler::new(Theme::dark());
         let mut driver = FrameDriver::new(VirtualTerminal::new(width, height));
 

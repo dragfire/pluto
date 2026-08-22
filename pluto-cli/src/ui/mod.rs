@@ -15,6 +15,7 @@ pub mod bench;
 pub mod command;
 pub mod components;
 pub mod contract;
+pub mod experiments;
 pub mod filter_list;
 pub mod frame;
 mod header_tips;
