@@ -69,11 +69,12 @@ impl Tool for SearchFilesTool {
         "Searches file contents by regular expression, honouring .gitignore. \
          Returns a JSON object: `matches` holds one `path:line:text` per hit \
          (or a bare path with files_only), alongside `files_matched`, \
-         `files_searched`, `binary_files_skipped`, and `truncated`. Detected \
-         binary files contribute no partial hits. Results are never dropped from the \
-         middle: when the output fills up it truncates at the end and reports a \
-         `next_after` cursor to resume from. Prefer this over running grep \
-         through bash."
+         `files_searched`, `binary_files_skipped`, and `truncated`. A file detected \
+         as binary before output truncation contributes no hits; truncation can stop \
+         before a later binary marker is observed. Results are never dropped from \
+         the middle: when the output fills up it truncates at the end and reports \
+         a `next_after` cursor to resume from. Prefer this over running grep through \
+         bash."
     }
 
     fn schema(&self) -> serde_json::Value {
@@ -117,11 +118,13 @@ struct SearchResult {
     /// `path:line:text` per hit, or a bare `path` when `files_only` is set.
     matches: Vec<String>,
     files_matched: usize,
-    /// Regular files handed to the matcher, including files where matching
-    /// later stopped because they were detected as binary or output filled.
+    /// Regular-file candidates attempted, including open failures and files
+    /// where matching stopped because they were detected as binary or output
+    /// filled.
     files_searched: usize,
     /// Files abandoned after ripgrep detected a NUL byte. Any hits retained
-    /// from such a file are rolled back before this count is incremented.
+    /// from such a file are rolled back before this count is incremented. A
+    /// NUL beyond the output-truncation point is deliberately not observed.
     binary_files_skipped: usize,
     truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -255,9 +258,9 @@ fn search_files(
     })?)
 }
 
-/// Direct synchronous entry point for the Criterion target. This is feature
-/// gated so benchmark plumbing does not become part of the shipped tool API.
-#[cfg(feature = "bench-internals")]
+/// Direct synchronous entry point for the Criterion target. Keeping this
+/// always available ensures the ordinary `--all-targets` gate compiles the
+/// benchmark; `doc(hidden)` avoids presenting it as a supported tool API.
 #[doc(hidden)]
 pub fn benchmark_search_files(
     root: impl Into<PathBuf>,
@@ -834,15 +837,16 @@ mod tests {
     #[tokio::test]
     async fn a_late_binary_marker_rolls_back_partial_hits_and_reports_the_skip() {
         let root = TempDir::new().unwrap();
-        std::fs::write(
-            root.path().join("binary.dat"),
-            b"needle first\nstill text\n\0tail\n",
-        )
-        .unwrap();
+        // grep-searcher's line buffer is 64 KiB. Put matches in its first
+        // buffer and the NUL in a later one so this exercises rollback after
+        // `matched`, not detection before the first match callback.
+        let mut binary = "needle binary payload\n".repeat(4_000).into_bytes();
+        binary.extend_from_slice(b"\0tail\n");
+        std::fs::write(root.path().join("binary.dat"), binary).unwrap();
         std::fs::write(root.path().join("readable.txt"), "needle kept\n").unwrap();
-        let policy = ExecutionPolicy::new(Duration::from_secs(5), 4096, Vec::new())
+        let policy = ExecutionPolicy::new(Duration::from_secs(5), 256 * 1024, Vec::new())
             .unwrap()
-            .with_max_file_bytes(1024)
+            .with_max_file_bytes(512 * 1024)
             .unwrap();
         let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
 
@@ -853,6 +857,27 @@ mod tests {
         assert_eq!(hits(&output), "readable.txt:1:needle kept");
         assert_eq!(result["binary_files_skipped"], 1);
         assert_eq!(result["files_matched"], 1);
+    }
+
+    #[tokio::test]
+    async fn truncation_can_precede_a_late_binary_marker() {
+        let root = TempDir::new().unwrap();
+        let mut binary = "needle binary payload\n".repeat(4_000).into_bytes();
+        binary.extend_from_slice(b"\0tail\n");
+        std::fs::write(root.path().join("binary.dat"), binary).unwrap();
+        let policy = ExecutionPolicy::new(Duration::from_secs(5), 512, Vec::new())
+            .unwrap()
+            .with_max_file_bytes(512 * 1024)
+            .unwrap();
+        let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
+
+        let output = search(&ctx, serde_json::json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+        let result = parsed(&output);
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["binary_files_skipped"], 0);
+        assert!(hits(&output).starts_with("binary.dat:1:needle binary payload"));
     }
 
     #[cfg(unix)]

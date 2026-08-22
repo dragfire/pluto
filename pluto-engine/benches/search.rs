@@ -8,8 +8,8 @@
 //! `base`. Save and reuse a named baseline instead:
 //!
 //! ```text
-//! cargo bench -p pluto-engine --features bench-internals --bench search -- --save-baseline reference
-//! cargo bench -p pluto-engine --features bench-internals --bench search -- --baseline reference
+//! cargo bench -p pluto-engine --bench search -- --save-baseline reference
+//! cargo bench -p pluto-engine --bench search -- --baseline reference
 //! ```
 //!
 //! A meaningful before/after comparison requires this same benchmark harness

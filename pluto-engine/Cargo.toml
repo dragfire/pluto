@@ -5,9 +5,6 @@ edition = "2024"
 license.workspace = true
 rust-version.workspace = true
 
-[features]
-bench-internals = []
-
 [dependencies]
 anyhow = "1.0.102"
 async-stream = "0.3.6"
@@ -46,4 +43,3 @@ wiremock = "0.6.5"
 [[bench]]
 name = "search"
 harness = false
-required-features = ["bench-internals"]
