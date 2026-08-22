@@ -664,6 +664,80 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "alpha");
     }
 
+    /// Session 70f847b7, reduced: a 3,000-line file is read twelve times in
+    /// ranges, every read succeeds and shows content, and the edit is refused
+    /// as never read. Ranged reads stop at `end_line` and so never compute a
+    /// digest — deliberate — but the refusal used to claim the content "has not
+    /// been shown" and to prescribe another `read_file`, which for this caller
+    /// is the same ranged read and the same refusal. Assert the message names
+    /// the real cause and the route out, and that the route out works.
+    #[tokio::test]
+    async fn ranged_reads_do_not_authorize_an_edit_and_the_refusal_says_why() {
+        let (root, ctx) = context(65536, 1 << 20);
+        let path = root.path().join("screen.rs");
+        let body: String = (0..3000).map(|index| format!("line {index}\n")).collect();
+        fs::write(&path, &body).unwrap();
+        let edit = serde_json::json!({
+            "absolute_path": path,
+            "edits": [{ "old_text": "line 0\n", "new_text": "LINE 0\n" }]
+        });
+
+        for (start, end) in [(1usize, 120usize), (953, 1010), (2143, 2240)] {
+            let rendered = execute(
+                &crate::tools::fs::ReadFileTool,
+                serde_json::json!({
+                    "absolute_path": path, "start_line": start, "end_line": end
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+            assert!(
+                rendered.contains("include_metadata: true"),
+                "a ranged read gave no hint that it authorizes nothing: {rendered}"
+            );
+        }
+
+        let error = execute(&EditFileTool, edit.clone(), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("stopped before the end of the file"),
+            "the refusal does not name the cause: {error}"
+        );
+        assert!(
+            error.contains("include_metadata: true"),
+            "the refusal does not name the remedy: {error}"
+        );
+        assert!(
+            !error.contains("content has not been shown"),
+            "the refusal still claims content was withheld: {error}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+
+        // The remedy, from a clean ledger: the RevisionOnly entry the refusal
+        // above seeds would let any retry through, proving nothing about the
+        // instruction the message actually gives.
+        let (root, ctx) = context(65536, 1 << 20);
+        let path = root.path().join("screen.rs");
+        fs::write(&path, &body).unwrap();
+        let mut edit = edit;
+        edit["absolute_path"] = serde_json::json!(path);
+        execute(
+            &crate::tools::fs::ReadFileTool,
+            serde_json::json!({
+                "absolute_path": path, "start_line": 1, "end_line": 20, "include_metadata": true
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        execute(&EditFileTool, edit, &ctx).await.unwrap();
+        assert!(fs::read_to_string(&path).unwrap().starts_with("LINE 0\n"));
+    }
+
     /// The other half: read, then the file moves underneath — another process,
     /// a formatter, a rebase. The anchors describe bytes that are gone, so the
     /// edit is refused rather than applied to whatever now sits there.
