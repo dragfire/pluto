@@ -48,6 +48,7 @@ proptest! {
         experiments in prop_oneof![
             Just(Experiments::default()),
             Just(Experiments::with(&[Experiment::PhasedLlmLive])),
+            Just(Experiments::with(&[Experiment::TerminalBlocks])),
         ],
     ) {
         let size = Size::new(width, height);

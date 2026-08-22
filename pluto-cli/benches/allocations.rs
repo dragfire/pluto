@@ -21,6 +21,7 @@ fn main() {
         (Workload::ToolOutput, "tool"),
         (Workload::LargeToolCancellation, "large-tool-cancellation"),
         (Workload::BudgetExhausted, "budget-exhausted"),
+        (Workload::TerminalBlocks, "terminal-blocks"),
         (Workload::Overflow, "overflow"),
         (Workload::Resize, "resize"),
         (Workload::LargeCementAppend, "large-cement-append"),

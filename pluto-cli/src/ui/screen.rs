@@ -21,7 +21,7 @@ use crate::ui::toolview::is_truncated;
 
 #[cfg(test)]
 use crate::ui::command::test_registry;
-use pluto_engine::agent::{ApprovalCall, ApprovalDecision, ToolStatus};
+use pluto_engine::agent::{ApprovalCall, ApprovalDecision, BudgetKind, BudgetUsage, ToolStatus};
 use pluto_engine::agent::{
     MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId, SteerRejection, SteerRequest,
 };
@@ -114,6 +114,21 @@ pub enum LiveContent {
     ApprovalRejected {
         name: String,
         args: String,
+    },
+    /// A prompt turn that stopped because one budget dimension ran out.
+    ///
+    /// Structured, not pre-formatted: a block needs the dimension, the numbers,
+    /// and the recovery line as separate fields, and `LiveContent::Notice`
+    /// cannot carry them. Keeping the payload typed is also what keeps the
+    /// words out of `screen::agent` — the module that decides a turn stopped
+    /// must not own how that is said (`AGENTS.md` "Design-before-code" §9).
+    ///
+    /// Only reachable with the `terminal-blocks` experiment on; with it off,
+    /// `Screen::on_budget_exhausted` still cements the shipped `Notice`.
+    BudgetExhausted {
+        kind: BudgetKind,
+        limit: u64,
+        usage: BudgetUsage,
     },
     /// A durable turn-status remark, such as an empty provider response or an
     /// explicit interruption. Rendered in [`Theme::muted`], not as an error.
@@ -1423,6 +1438,7 @@ impl Screen {
             | LiveContent::ToolGroup { .. }
             | LiveContent::ToolGroupExpanded { .. }
             | LiveContent::Error(_)
+            | LiveContent::BudgetExhausted { .. }
             | LiveContent::ApprovalRejected { .. }
             | LiveContent::Notice(_)
             | LiveContent::Echo(_)

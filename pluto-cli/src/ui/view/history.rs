@@ -34,7 +34,7 @@ pub fn render_history_tail(
             screen.live_elapsed(),
             theme,
             screen.layout,
-            screen.experiments().phased_llm_live(),
+            screen.experiments(),
         )
         .is_empty();
     let mut truncated_ordinal = truncated_total;
@@ -61,7 +61,15 @@ pub fn render_history_tail(
             truncated_ordinal = truncated_ordinal.saturating_sub(1);
             ordinal
         });
-        let spans = render_cemented_block(item, width, screen.tick, theme, screen.layout, ordinal);
+        let spans = render_cemented_block(
+            item,
+            width,
+            screen.tick,
+            theme,
+            screen.layout,
+            ordinal,
+            screen.experiments(),
+        );
         formatted_items += 1;
         let mut block = spans
             .into_iter()
@@ -97,15 +105,23 @@ pub fn render_history_tail(
 
     blocks.reverse();
     let mut lines = initial_header.map_or_else(Vec::new, |item| {
-        render_cemented_block(item, width, screen.tick, theme, screen.layout, None)
-            .into_iter()
-            .map(|spans| RenderLine {
-                region: Region::Cement,
-                spans,
-                cement_id: Some(item.id),
-                attributes: Attributes::default(),
-            })
-            .collect()
+        render_cemented_block(
+            item,
+            width,
+            screen.tick,
+            theme,
+            screen.layout,
+            None,
+            screen.experiments(),
+        )
+        .into_iter()
+        .map(|spans| RenderLine {
+            region: Region::Cement,
+            spans,
+            cement_id: Some(item.id),
+            attributes: Attributes::default(),
+        })
+        .collect()
     });
     // The root header is rendered outside the reverse tail walk so a bounded
     // replay always retains session orientation. When it is the only cemented

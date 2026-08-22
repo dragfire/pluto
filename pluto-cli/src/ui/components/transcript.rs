@@ -42,6 +42,7 @@ impl RegionView<TranscriptHints> for TranscriptView {
                 ctx.theme,
                 ctx.env.screen.layout,
                 truncated_ordinal,
+                ctx.env.screen.experiments(),
             );
             if spans.is_empty() {
                 continue;
@@ -84,7 +85,7 @@ impl TranscriptView {
             ctx.env.screen.live_elapsed(),
             ctx.theme,
             ctx.env.screen.layout,
-            ctx.env.screen.experiments().phased_llm_live(),
+            ctx.env.screen.experiments(),
         ));
         if !live_spans.is_empty()
             && let Some(cement_id) = preceding_block_id

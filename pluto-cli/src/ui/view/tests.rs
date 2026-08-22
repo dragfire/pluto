@@ -16,7 +16,7 @@ use crate::ui::screen::{
 };
 use crossterm::style::Color;
 use unicode_width::UnicodeWidthStr;
-use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolStatus};
+use pluto_engine::agent::{AgentEvent, ApprovalCall, BudgetKind, BudgetUsage, ToolStatus};
 use pluto_engine::tools::ApprovalReason;
 use pluto_tui::render::Region;
 use pluto_tui::render::{Span, encode_line};
@@ -923,10 +923,18 @@ fn cemented_reasoning_hints_at_expansion_and_expands_from_the_start() {
         .collect::<Vec<_>>()
         .join("\n");
     let item = CementedItem::new(1, LiveContent::Reasoning(text.clone().into()));
-    let rows: Vec<String> = render_cemented_item(&item, 40, 0, &theme, UiLayout::Transcript, None)
-        .iter()
-        .map(|row| row_text(row))
-        .collect();
+    let rows: Vec<String> = render_cemented_item(
+        &item,
+        40,
+        0,
+        &theme,
+        UiLayout::Transcript,
+        None,
+        Experiments::default(),
+    )
+    .iter()
+    .map(|row| row_text(row))
+    .collect();
     assert_eq!(
         rows,
         vec![
@@ -977,7 +985,15 @@ fn reasoning_marker_animates_only_while_live() {
     let item = CementedItem::new(1, live);
     let settled: Vec<String> = (0..8)
         .map(|tick| {
-            let rows = render_cemented_item(&item, 40, tick, &theme, UiLayout::Transcript, None);
+            let rows = render_cemented_item(
+                &item,
+                40,
+                tick,
+                &theme,
+                UiLayout::Transcript,
+                None,
+                Experiments::default(),
+            );
             row_text(&rows[0])
         })
         .collect();
@@ -1931,6 +1947,284 @@ fn golden_phased_llm_live_states() {
         let frame = layout(&screen, width, 24, &Theme::dark());
         let text: Vec<String> = frame.lines.iter().map(|line| line.plain_text()).collect();
         insta::assert_snapshot!(name, text.join("\n"));
+    }
+}
+
+// -----------------------------------------------------------------------
+// terminal-blocks (Phase 3 of docs/plans/done/UI_EXPERIMENT_GATE_PLAN.md)
+// -----------------------------------------------------------------------
+
+/// The two terminal events, as the engine actually reports them.
+fn budget_exhausted_event() -> AgentEvent {
+    AgentEvent::BudgetExhausted {
+        kind: BudgetKind::ModelRequests,
+        limit: 800,
+        usage: BudgetUsage {
+            model_requests: 800,
+            active_millis: 96_000,
+            tool_calls: 1600,
+            reported_input_tokens: 412_000,
+            reported_output_tokens: 38_000,
+        },
+    }
+}
+
+fn fault_event() -> AgentEvent {
+    AgentEvent::Error("stream ended without a response".to_string())
+}
+
+/// A turn that a terminal event lands on, driven through the real reducer
+/// entry point. `AGENTS.md` forbids hand-building the `LiveContent` whose use
+/// is in question, so nothing here constructs one.
+fn terminal_event_screen(
+    layout_kind: UiLayout,
+    experiments: Experiments,
+    event: AgentEvent,
+) -> Screen {
+    let mut screen = Screen::new();
+    screen.layout = layout_kind;
+    screen.set_experiments(experiments);
+    screen.set_model("anthropic/claude-opus-5".into());
+    screen.set_input("summarize the change");
+    assert_eq!(
+        screen.submit_input().as_deref(),
+        Some("summarize the change")
+    );
+    screen.on_event(event);
+    screen
+}
+
+/// Wrapped prose compared as one string: the shipped notice is a paragraph the
+/// renderer rewraps at every width, so the row boundaries are not the contract.
+fn collapsed(rows: &[String]) -> String {
+    rows.join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn frame_text(screen: &Screen, width: u16) -> Vec<String> {
+    layout(screen, width, 24, &Theme::dark())
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect()
+}
+
+/// The production off path, driven end to end: the event reducer picks the
+/// shipped `LiveContent`, and the shipped renderer formats it. Both arms are
+/// load-bearing — mutating either the `terminal_blocks()` branch in
+/// `Screen::on_budget_exhausted` or the un-gated `Error`/`Notice` arms in
+/// `render_item_with_policy` must fail this test, not merely a golden.
+#[test]
+fn terminal_blocks_off_renders_the_shipped_notice_and_error() {
+    let budget = terminal_event_screen(
+        UiLayout::Transcript,
+        Experiments::default(),
+        budget_exhausted_event(),
+    );
+    assert!(matches!(
+        budget.cemented().last().map(|item| &item.content),
+        Some(LiveContent::Notice(_))
+    ));
+    let budget_text = collapsed(&frame_text(&budget, 80));
+    assert!(
+        budget_text.contains(
+            "Stopped: this request reached its limit of 800 model requests after 1600 tool \
+             calls (2.0 per model request). Send a follow-up message to continue."
+        ),
+        "{budget_text}"
+    );
+    assert!(!budget_text.contains("STOPPED ·"), "{budget_text}");
+
+    let faulted =
+        terminal_event_screen(UiLayout::Transcript, Experiments::default(), fault_event());
+    assert_eq!(
+        faulted.live(),
+        &LiveContent::Error("stream ended without a response".to_string())
+    );
+    let faulted_text = frame_text(&faulted, 80);
+    assert!(
+        faulted_text.contains(&"✗ stream ended without a response".to_string()),
+        "{faulted_text:?}"
+    );
+    assert!(
+        !faulted_text.iter().any(|row| row.contains("FAULTED")),
+        "{faulted_text:?}"
+    );
+}
+
+/// With the flag on the payload is structured, so `screen::agent` never
+/// formats the words and the renderer can vary them by width.
+#[test]
+fn terminal_blocks_on_cements_a_structured_budget_payload() {
+    let screen = terminal_event_screen(
+        UiLayout::Transcript,
+        Experiments::with(&[Experiment::TerminalBlocks]),
+        budget_exhausted_event(),
+    );
+    let Some(LiveContent::BudgetExhausted { kind, limit, usage }) =
+        screen.cemented().last().map(|item| &item.content)
+    else {
+        panic!(
+            "expected a structured budget block, got {:?}",
+            screen.cemented().last()
+        );
+    };
+    assert_eq!(*kind, BudgetKind::ModelRequests);
+    assert_eq!(*limit, 800);
+    assert_eq!(usage.tool_calls, 1600);
+}
+
+/// Rendering varies with the flag; routing does not. Both terminal events must
+/// leave the turn idle with the approval closed, and the budget event — which
+/// routes through the same path a normally-ending turn takes — must also drop
+/// the in-flight tool row, on both sides of the gate. A call aborted without a
+/// result would otherwise keep rendering as running under a stopped turn.
+#[test]
+fn terminal_events_clear_the_turn_identically_on_both_paths() {
+    for experiments in [
+        Experiments::default(),
+        Experiments::with(&[Experiment::TerminalBlocks]),
+    ] {
+        for event in [budget_exhausted_event(), fault_event()] {
+            let terminal = event.clone();
+            let mut screen = Screen::new();
+            screen.set_experiments(experiments);
+            screen.set_input("summarize the change");
+            assert!(screen.submit_input().is_some());
+            screen.on_event(AgentEvent::ToolStarted {
+                id: "call-1".to_string(),
+                name: "read_file".to_string(),
+                args: "{\"path\":\"src/lib.rs\"}".to_string(),
+            });
+            screen.on_event(AgentEvent::ApprovalRequested {
+                request_id: "req-1".to_string(),
+                calls: Vec::new(),
+            });
+            assert!(screen.is_busy(), "{experiments:?} {terminal:?}");
+
+            screen.on_event(terminal.clone());
+
+            assert!(!screen.is_busy(), "{experiments:?} {terminal:?}");
+            assert!(screen.approval().is_none(), "{experiments:?} {terminal:?}");
+            if matches!(terminal, AgentEvent::BudgetExhausted { .. }) {
+                assert!(screen.running().is_empty(), "{experiments:?}");
+                let rendered = frame_text(&screen, 80).join("\n");
+                assert!(
+                    !rendered.contains("read_file"),
+                    "{experiments:?} {rendered}"
+                );
+            }
+        }
+    }
+}
+
+/// The budget block is an attention register, never the failure register:
+/// nothing failed, and red sends the reader hunting for a problem that does
+/// not exist. Asserted on the styled spans, because plain text cannot see it.
+#[test]
+fn the_budget_block_never_uses_the_error_colour() {
+    let theme = Theme::dark();
+    let screen = terminal_event_screen(
+        UiLayout::Transcript,
+        Experiments::with(&[Experiment::TerminalBlocks]),
+        budget_exhausted_event(),
+    );
+    let frame = layout(&screen, 80, 24, &theme);
+    let headlines = frame
+        .lines
+        .iter()
+        .filter(|line| line.plain_text().contains("STOPPED"))
+        .count();
+    assert_eq!(headlines, 1, "{:?}", frame_text(&screen, 80));
+    for line in frame.lines.iter().filter(|line| {
+        let text = line.plain_text();
+        text.contains("STOPPED") || text.contains("send a follow-up to continue")
+    }) {
+        for span in &line.spans {
+            if let Span::Styled { style, .. } = span {
+                assert_ne!(
+                    style.foreground,
+                    Some(theme.error),
+                    "{:?}",
+                    line.plain_text()
+                );
+            }
+        }
+    }
+}
+
+/// Both blocks must still say the two things that make them actionable at the
+/// narrow boundary Phase 2 established: what stopped, and which key recovers.
+#[test]
+fn terminal_blocks_keep_cause_and_recovery_at_twenty_columns() {
+    let budget = frame_text(
+        &terminal_event_screen(
+            UiLayout::Transcript,
+            Experiments::with(&[Experiment::TerminalBlocks]),
+            budget_exhausted_event(),
+        ),
+        20,
+    );
+    assert!(
+        budget.contains(&"■ STOPPED · requests".to_string()),
+        "{budget:?}"
+    );
+    assert!(
+        budget.contains(&"  ↵ to continue".to_string()),
+        "{budget:?}"
+    );
+
+    let faulted = frame_text(
+        &terminal_event_screen(
+            UiLayout::Transcript,
+            Experiments::with(&[Experiment::TerminalBlocks]),
+            fault_event(),
+        ),
+        20,
+    );
+    assert!(faulted.contains(&"✗ FAULTED".to_string()), "{faulted:?}");
+    assert!(
+        faulted.contains(&"  ↵ send to resume".to_string()),
+        "{faulted:?}"
+    );
+    assert!(
+        faulted.iter().all(|row| row.chars().count() <= 20),
+        "{faulted:?}"
+    );
+}
+
+/// `terminal-blocks` is covered at the full width, at the narrow boundary, and
+/// in Zen, where the one-line grammar truncates the cause but must never drop
+/// the recovery row. These are new goldens; the shipped `budget-exhausted-40`
+/// remains the byte-level off-path contract.
+#[test]
+fn golden_terminal_blocks() {
+    let on = Experiments::with(&[Experiment::TerminalBlocks]);
+    for (name, screen, width) in [
+        (
+            "terminal-block-budget-80",
+            terminal_event_screen(UiLayout::Transcript, on, budget_exhausted_event()),
+            80u16,
+        ),
+        (
+            "terminal-block-budget-20",
+            terminal_event_screen(UiLayout::Transcript, on, budget_exhausted_event()),
+            20,
+        ),
+        (
+            "terminal-block-faulted-80",
+            terminal_event_screen(UiLayout::Transcript, on, fault_event()),
+            80,
+        ),
+        (
+            "terminal-block-faulted-Zen-40",
+            terminal_event_screen(UiLayout::Zen, on, fault_event()),
+            40,
+        ),
+    ] {
+        insta::assert_snapshot!(name, frame_text(&screen, width).join("\n"));
     }
 }
 

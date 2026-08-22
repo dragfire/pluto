@@ -2,7 +2,7 @@
 //! `#[cfg(test)]`, so it never ships.
 
 use proptest::prelude::*;
-use pluto_engine::agent::{AgentEvent, ToolStatus};
+use pluto_engine::agent::{AgentEvent, BudgetKind, BudgetUsage, ToolStatus};
 
 use crate::ui::screen::Screen;
 
@@ -36,6 +36,11 @@ pub enum Step {
     PromptTurnComplete,
     Usage(u32, u32),
     Error(String),
+    /// A terminal budget stop. Distinct from `Error`: it clears the turn the
+    /// way a normal completion does, and under `terminal-blocks` it cements a
+    /// multi-row block — the shape the append-only and watermark properties
+    /// exist to guard.
+    BudgetExhausted,
     Tick,
     /// Expand the most recent truncated tool output.
     Expand,
@@ -85,6 +90,7 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
             .prop_map(|(input, output)| Step::Usage(input, output))
             .boxed(),
         Just(Step::Error("boom".to_string())).boxed(),
+        Just(Step::BudgetExhausted).boxed(),
         Just(Step::Tick).boxed(),
         Just(Step::Expand).boxed(),
         Just(Step::PaletteUp).boxed(),
@@ -228,6 +234,20 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
             output_tokens: *output_tokens,
         }),
         Step::Error(message) => screen.on_event(AgentEvent::Error(message.clone())),
+        Step::BudgetExhausted => {
+            screen.on_event(AgentEvent::BudgetExhausted {
+                kind: BudgetKind::ModelRequests,
+                limit: 800,
+                usage: BudgetUsage {
+                    model_requests: 800,
+                    active_millis: 96_000,
+                    tool_calls: 1600,
+                    reported_input_tokens: 412_000,
+                    reported_output_tokens: 38_000,
+                },
+            });
+            fixture.end_turn();
+        }
         Step::Tick => screen.tick(),
         Step::Expand => {
             screen.expand_latest();

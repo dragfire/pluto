@@ -1,0 +1,14 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: "frame_text(&screen, width).join(\"\\n\")"
+---
+❯ summarize the change
+
+■ STOPPED · request budget
+  reached 800 model requests after 1600 tool calls (2.0 per request)
+  work so far is saved · ↵ send a follow-up to continue
+
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ❯                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build]  transcript  ctx 0/200k  in 0  out 0  model anthropic/claude-opus-5

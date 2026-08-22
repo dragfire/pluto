@@ -1,6 +1,7 @@
 //! Transcript block and item rendering.
 
-use crate::ui::contract::LLM_LIVE_COMPACT_WIDTH;
+use crate::ui::contract::{LLM_LIVE_COMPACT_WIDTH, format_whole_seconds};
+use crate::ui::experiments::Experiments;
 use crate::ui::screen::{
     ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow, Rail,
     ReasoningState, Screen, SpinnerDetail, ToolGroupMember, UiLayout,
@@ -10,7 +11,7 @@ use crossterm::style::Color;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Duration;
-use pluto_engine::agent::ToolStatus;
+use pluto_engine::agent::{BudgetKind, BudgetUsage, ToolStatus};
 use pluto_tui::geometry::str_width;
 use pluto_tui::markdown::{self, Row};
 use pluto_tui::render::Span;
@@ -113,12 +114,29 @@ pub(crate) fn render_cemented_block(
     theme: &Theme,
     layout: UiLayout,
     truncated_ordinal: Option<usize>,
+    experiments: Experiments,
 ) -> Vec<Row> {
     let Some(rail) = item.rail else {
-        return render_cemented_item(item, width, tick, theme, layout, truncated_ordinal);
+        return render_cemented_item(
+            item,
+            width,
+            tick,
+            theme,
+            layout,
+            truncated_ordinal,
+            experiments,
+        );
     };
     let inner = width.saturating_sub(RAIL_WIDTH).max(1);
-    let rows = render_cemented_item(item, inner, tick, theme, layout, truncated_ordinal);
+    let rows = render_cemented_item(
+        item,
+        inner,
+        tick,
+        theme,
+        layout,
+        truncated_ordinal,
+        experiments,
+    );
     if rows.is_empty() {
         return rows;
     }
@@ -152,6 +170,7 @@ pub(crate) fn render_cemented_item(
     theme: &Theme,
     layout: UiLayout,
     truncated_ordinal: Option<usize>,
+    experiments: Experiments,
 ) -> Vec<Row> {
     match &item.content {
         LiveContent::SessionHeader {
@@ -183,7 +202,19 @@ pub(crate) fn render_cemented_item(
         // The zen headline is volatile status. Settled reasoning stays hidden
         // unless the user explicitly expands it.
         LiveContent::Reasoning(_) => Vec::new(),
-        _ => render_item(&item.content, width, tick, theme, layout),
+        // Every remaining kind renders identically live and cemented, and the
+        // live renderer is the exhaustive match — including the terminal
+        // blocks, which are cemented on arrival but must still see the
+        // experiment policy.
+        _ => render_item_with_policy(
+            &item.content,
+            width,
+            tick,
+            Screen::elapsed_for_tick(tick),
+            theme,
+            layout,
+            experiments,
+        ),
     }
 }
 
@@ -598,6 +629,162 @@ fn render_thought_receipt(elapsed: Duration, width: u16, theme: &Theme) -> Vec<R
     ))
 }
 
+/// Columns a terminal block indents its body under the headline.
+const TERMINAL_BLOCK_INDENT: u16 = 2;
+
+/// Rows below the headline of a terminal block, hanging-indented so the block
+/// reads as one unit rather than as a headline followed by loose prose.
+fn terminal_block_body(text: &str, width: u16, color: Color) -> Vec<Row> {
+    let inner = width.saturating_sub(TERMINAL_BLOCK_INDENT).max(1);
+    // The prefix is derived from the same constant the wrap width subtracts.
+    // A literal `"  "` beside a constant is two places to change: halving the
+    // constant alone left rows two columns wider than they were wrapped for,
+    // which is the wrap-pending final column the sweep exists to catch.
+    let indent = " ".repeat(TERMINAL_BLOCK_INDENT as usize);
+    wrap_text(text, inner)
+        .into_iter()
+        .map(|line| vec![styled(&format!("{indent}{line}"), color)])
+        .collect()
+}
+
+/// The headline of a terminal block. Zen keeps its one-line grammar for the
+/// cause — it truncates rather than wrapping — but never drops the recovery
+/// row beneath it: a terminal event the user must act on is the one place
+/// where sparseness would cost them the next step.
+fn terminal_block_headline(text: &str, width: u16, color: Color, layout: UiLayout) -> Vec<Row> {
+    if matches!(layout, UiLayout::Zen) {
+        return vec![vec![styled(&truncate_plain(text, width as usize), color)]];
+    }
+    rows(themed_wrapped(text, width, color))
+}
+
+/// A prompt turn that stopped on a budget, rendered as a block stating the
+/// dimension, what was spent, and how to continue.
+///
+/// Deliberately not [`Theme::error`]: nothing failed. `theme.prompt` is the
+/// amber accent in every bundled palette and is the closest thing this palette
+/// has to an attention register — a dedicated `warning` slot would be the
+/// right fix, but it is a `pluto-tui` public-palette change and every bundled
+/// theme asset would have to move with it.
+fn render_budget_block(
+    kind: BudgetKind,
+    limit: u64,
+    usage: &BudgetUsage,
+    width: u16,
+    theme: &Theme,
+    layout: UiLayout,
+) -> Vec<Row> {
+    let compact = width < LLM_LIVE_COMPACT_WIDTH;
+    let dimension = if compact {
+        budget_dimension_compact(kind)
+    } else {
+        budget_dimension(kind)
+    };
+    let mut rendered = terminal_block_headline(
+        &format!("■ STOPPED · {dimension}"),
+        width,
+        theme.prompt,
+        layout,
+    );
+    // The numbers are the actionable half, and they are also the first thing a
+    // narrow terminal turns into three wrapped rows of digits. Zen drops them
+    // for its one-line grammar; a compact width drops them for legibility.
+    if !compact && !matches!(layout, UiLayout::Zen) {
+        rendered.extend(terminal_block_body(
+            &budget_detail(kind, limit, usage),
+            width,
+            theme.muted,
+        ));
+    }
+    let recovery = if compact {
+        "↵ to continue"
+    } else {
+        "work so far is saved · ↵ send a follow-up to continue"
+    };
+    rendered.extend(terminal_block_body(recovery, width, theme.muted));
+    rendered
+}
+
+/// Which budget ran out, in the words a reader recognises from configuration.
+fn budget_dimension(kind: BudgetKind) -> &'static str {
+    match kind {
+        BudgetKind::ModelRequests => "request budget",
+        BudgetKind::ActiveTime => "time budget",
+        BudgetKind::TotalTokens => "token budget",
+    }
+}
+
+/// The same dimension where "budget" no longer fits beside it. `■ STOPPED ·
+/// requests` is exactly 20 columns, the narrowest width the sweep renders.
+fn budget_dimension_compact(kind: BudgetKind) -> &'static str {
+    match kind {
+        BudgetKind::ModelRequests => "requests",
+        BudgetKind::ActiveTime => "time",
+        BudgetKind::TotalTokens => "tokens",
+    }
+}
+
+/// What was spent against the limit. For model requests the calls-per-request
+/// ratio is the actionable part: a turn that batched well and still ran out
+/// needs a larger limit, while one that spent a request per call serialized
+/// work that could have been batched, and raising the limit buys more of the
+/// same.
+fn budget_detail(kind: BudgetKind, limit: u64, usage: &BudgetUsage) -> String {
+    match kind {
+        BudgetKind::ModelRequests => format!(
+            "reached {limit} model requests after {} tool calls ({:.1} per request)",
+            usage.tool_calls,
+            usage.calls_per_model_request()
+        ),
+        BudgetKind::ActiveTime => format!(
+            "reached {} of active time after {} model requests and {} tool calls",
+            format_whole_seconds(limit),
+            usage.model_requests,
+            usage.tool_calls
+        ),
+        BudgetKind::TotalTokens => format!(
+            "reached {limit} tokens after {} model requests ({} in, {} out)",
+            usage.model_requests, usage.reported_input_tokens, usage.reported_output_tokens
+        ),
+    }
+}
+
+/// A faulted turn, rendered as a block that names the recovery affordance.
+///
+/// The engine's rule is `Faulted + Prompt -> AwaitingLlm` (see the
+/// `AgentState::Faulted` doc in `pluto-engine`), so the session is recoverable
+/// and the saved history is still there. `✗ {message}` alone stated the cause
+/// and left the user unable to tell a recoverable fault from a dead session.
+fn render_fault_block(message: &str, width: u16, theme: &Theme, layout: UiLayout) -> Vec<Row> {
+    let compact = width < LLM_LIVE_COMPACT_WIDTH;
+    let mut rendered = if compact {
+        let mut headline = rows(themed_wrapped("✗ FAULTED", width, theme.error));
+        headline.extend(terminal_block_body(message, width, theme.muted));
+        headline
+    } else {
+        terminal_block_headline(
+            &format!("✗ FAULTED · {message}"),
+            width,
+            theme.error,
+            layout,
+        )
+    };
+    if !compact && !matches!(layout, UiLayout::Zen) {
+        rendered.extend(terminal_block_body(
+            "partial output above is saved",
+            width,
+            theme.muted,
+        ));
+    }
+    let recovery = if compact {
+        "↵ send to resume"
+    } else {
+        "↵ send a follow-up to resume from saved history · esc dismiss"
+    };
+    rendered.extend(terminal_block_body(recovery, width, theme.muted));
+    rendered
+}
+
 fn format_elapsed(elapsed: Duration) -> String {
     let total_seconds = elapsed.as_secs();
     if total_seconds >= 60 {
@@ -658,7 +845,10 @@ fn body_width(width: u16) -> u16 {
     width.saturating_sub(2).max(1)
 }
 
-/// Renders live or simple (non-collapsible) content.
+/// Renders live or simple (non-collapsible) content with no experiment
+/// enabled. Production renders through `render_item_with_policy`; this wrapper
+/// keeps the compact unit-test API.
+#[cfg(test)]
 pub(crate) fn render_item(
     item: &LiveContent,
     width: u16,
@@ -673,7 +863,7 @@ pub(crate) fn render_item(
         Screen::elapsed_for_tick(tick),
         theme,
         layout,
-        false,
+        Experiments::default(),
     )
 }
 
@@ -688,8 +878,9 @@ pub(crate) fn render_item_with_policy(
     elapsed: Duration,
     theme: &Theme,
     layout: UiLayout,
-    phased_llm_live: bool,
+    experiments: Experiments,
 ) -> Vec<Row> {
+    let phased_llm_live = experiments.phased_llm_live();
     match item {
         // Session records are cement-only. Keeping them out of the live
         // renderer makes that invariant explicit.
@@ -748,8 +939,14 @@ pub(crate) fn render_item_with_policy(
         LiveContent::ToolGroupExpanded { .. } => {
             unreachable!("expanded groups render via render_expanded_group")
         }
+        LiveContent::Error(message) if experiments.terminal_blocks() => {
+            render_fault_block(message, width, theme, layout)
+        }
         LiveContent::Error(message) => {
             rows(themed_wrapped(&format!("✗ {message}"), width, theme.error))
+        }
+        LiveContent::BudgetExhausted { kind, limit, usage } => {
+            render_budget_block(*kind, *limit, usage, width, theme, layout)
         }
         LiveContent::ApprovalRejected { name, args } => {
             let command = serde_json::from_str::<serde_json::Value>(args)
@@ -1498,6 +1695,7 @@ mod tests {
         format_elapsed, group_headline_spans, pad, render_activity_receipt, render_item,
         render_item_with_policy,
     };
+    use crate::ui::experiments::{Experiment, Experiments};
     use crate::ui::screen::{
         ActivityCall, ActivityState, LiveContent, ReasoningState, SpinnerDetail, UiLayout,
     };
@@ -1558,7 +1756,7 @@ mod tests {
             Duration::from_secs(8),
             &Theme::dark(),
             UiLayout::Transcript,
-            false,
+            Experiments::default(),
         );
         assert_eq!(row_text(&rendered[0]), "⠋ Thinking…");
     }
@@ -1580,7 +1778,7 @@ mod tests {
                 elapsed,
                 &Theme::dark(),
                 UiLayout::Transcript,
-                true,
+                Experiments::with(&[Experiment::PhasedLlmLive]),
             );
             row_text(&rows[1])
         };
@@ -1626,7 +1824,7 @@ mod tests {
             Duration::from_millis(1_800),
             &Theme::dark(),
             UiLayout::Transcript,
-            true,
+            Experiments::with(&[Experiment::PhasedLlmLive]),
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(row_text(&rows[0]), "◇ contacting · 1.8s");
@@ -1647,7 +1845,7 @@ mod tests {
             Duration::from_millis(1_800),
             &Theme::dark(),
             UiLayout::Zen,
-            true,
+            Experiments::with(&[Experiment::PhasedLlmLive]),
         );
         assert_eq!(rows.len(), 1);
         let text = row_text(&rows[0]);
@@ -1664,7 +1862,7 @@ mod tests {
             Duration::ZERO,
             &Theme::dark(),
             UiLayout::Zen,
-            true,
+            Experiments::with(&[Experiment::PhasedLlmLive]),
         );
         assert!(rows.is_empty());
     }
@@ -1684,7 +1882,7 @@ mod tests {
             Duration::from_secs(14),
             &Theme::dark(),
             UiLayout::Transcript,
-            true,
+            Experiments::with(&[Experiment::PhasedLlmLive]),
         );
         let text: Vec<String> = rows.iter().map(|row| row_text(row)).collect();
         assert_eq!(

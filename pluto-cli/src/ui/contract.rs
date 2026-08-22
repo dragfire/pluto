@@ -231,3 +231,21 @@ pub type Effects = Vec<UiEffect>;
 
 /// A rate-limit small: how long to debounce a timer-driven intent.
 pub const TICK_INTERVAL: Duration = Duration::from_millis(80);
+
+/// A budget duration in whole units, shared by the terminal-event wording on
+/// both sides of the `terminal-blocks` gate.
+///
+/// It lives beside [`LLM_LIVE_COMPACT_WIDTH`] for the same reason that constant
+/// does: the off-path notice and the on-path block must read a limit the same
+/// way, and two private copies would drift. Whole units only — a budget is
+/// configured in round numbers and read at a glance; "4h" is what the user set,
+/// and "4h 0m 0s" just costs them a second.
+pub(crate) fn format_whole_seconds(seconds: u64) -> String {
+    match (seconds / 3_600, (seconds % 3_600) / 60, seconds % 60) {
+        (0, 0, secs) => format!("{secs}s"),
+        (0, mins, 0) => format!("{mins}m"),
+        (0, mins, secs) => format!("{mins}m {secs}s"),
+        (hours, 0, 0) => format!("{hours}h"),
+        (hours, mins, _) => format!("{hours}h {mins}m"),
+    }
+}

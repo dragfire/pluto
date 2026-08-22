@@ -1,0 +1,11 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: "frame_text(&screen, width).join(\"\\n\")"
+---
+❯ summarize the change
+
+✗ FAULTED · stream ended without a resp…
+  ↵ send a follow-up to resume from 
+  saved history · esc dismiss
+
+❯

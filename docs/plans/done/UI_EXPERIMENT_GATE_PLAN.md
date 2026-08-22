@@ -1,8 +1,13 @@
 # UI Experiment Gate — Implementation Plan
 
 ## Status
-Implemented 2026-08-21. Phases 1 and 2 are shipped; Phases 3–6 remain
+Implemented 2026-08-21. Phases 1, 2 and 3 are shipped; Phases 4–6 remain
 registered only and were intentionally not implemented from this plan.
+
+Phase 3 (`terminal-blocks`) shipped 2026-08-21 from its own handoff, not from
+the low-resolution row in the table below. It added four snapshots and modified
+no pre-existing one. Cancelled-turn rendering was explicitly out of its scope
+and remains follow-up work.
 
 Phase 1 and Phase 2 were implemented in one working-tree change rather than
 separate review commits, so the plan's requested independent review boundary
@@ -495,6 +500,24 @@ from 2.6, with real command output. Profiling and benchmark workloads use the
 same production render path and now open the reasoning clock before rendering
 the active window.
 
+## Carry-forward notes for Phase 3+
+
+These constraints came out of the Phase 2 review and apply to the next
+experiment implementation:
+
+- `StatusLineConfig::visible` is currently a `u8`, with exactly eight segment
+  variants. Adding a ninth segment would truncate its visibility bit silently;
+  widen or replace the representation before `terminal-blocks` or `state-band`
+  adds another status segment.
+- A customized `[ui] statusline` is persisted as an explicit list. Older lists
+  do not contain `phase`, so the phase word remains hidden when the experiment
+  is enabled until the user reaches `/statusline`. Any new segment needs an
+  explicit migration/default decision so this does not look like a rendering
+  bug.
+- `ui::repaint_invariants` has one `prop_oneof` arm per shipped experiment.
+  Add the arm in the same change that adds the experiment's rendering; do not
+  defer sweep coverage to a later change.
+
 ## Phases 3–6 — registered, not implemented
 
 Each needs its own handoff before code. Listed so Phase 1 registers the labels
@@ -502,7 +525,7 @@ and so the API above is not designed around only one consumer.
 
 | Flag | Contract | Primary files | Notes / risk |
 |---|---|---|---|
-| `terminal-blocks` | `BudgetExhausted` and `Faulted` render as bordered blocks stating cause, what survived, and the recovering key | `components/transcript/render.rs`, `screen.rs` | Faulted must state the engine's real rule: `Faulted + Prompt → AwaitingLlm` |
+| `terminal-blocks` | **Shipped.** `BudgetExhausted` and `Faulted` render as blocks stating cause, what survived, and the recovering key | `components/transcript/render.rs`, `screen.rs` | Faulted states the engine's real rule: `Faulted + Prompt → AwaitingLlm`. `PromptTurnCancelled` was left out of scope |
 | `unified-pickers` | palette, model, agent, session, permissions share one component and one hint vocabulary | `components/picker.rs`, `filter_list.rs`, the five `*_picker.rs` | Largest golden churn; land after `palette-groups` so the vocabulary is settled |
 | `palette-groups` | grouped root, `▸`/`⚠` glyphs, subsequence match, three-way availability | `command/builtins.rs`, `components/palette.rs` | Needs a new per-command availability predicate — a **typed enum** (`Available` / `Deferred(reason)` / `Refused(reason)`), never a bool |
 | `state-band` | pinned state rows above the composer; transcript becomes pure history | `view/layout.rs`, new `components/state_band.rs` | Highest risk: variable-height live region. Sweep arm is mandatory, not optional |

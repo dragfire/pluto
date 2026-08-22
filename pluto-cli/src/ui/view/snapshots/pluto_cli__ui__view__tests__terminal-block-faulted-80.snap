@@ -1,0 +1,13 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: "frame_text(&screen, width).join(\"\\n\")"
+---
+❯ summarize the change
+
+✗ FAULTED · stream ended without a response
+  partial output above is saved
+  ↵ send a follow-up to resume from saved history · esc dismiss
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ❯                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build]  transcript  ctx 0/200k  in 0  out 0  model anthropic/claude-opus-5

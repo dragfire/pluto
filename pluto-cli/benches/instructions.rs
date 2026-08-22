@@ -29,6 +29,15 @@ fn phased_llm_live_case() -> RenderCase {
     )
 }
 
+fn terminal_blocks_case() -> RenderCase {
+    RenderCase::new(
+        Workload::TerminalBlocks,
+        UiLayout::Transcript,
+        Size::new(120, 40),
+        registry(),
+    )
+}
+
 fn keystroke_case() -> RenderCase {
     RenderCase::new(
         Workload::Keystroke,
@@ -50,6 +59,7 @@ fn bracketed_paste_case() -> RenderCase {
 #[library_benchmark]
 #[bench::markdown(markdown_case())]
 #[bench::phased_llm_live(phased_llm_live_case())]
+#[bench::terminal_blocks(terminal_blocks_case())]
 #[bench::keystroke(keystroke_case())]
 #[bench::bracketed_paste(bracketed_paste_case())]
 fn new(case: RenderCase) -> usize {

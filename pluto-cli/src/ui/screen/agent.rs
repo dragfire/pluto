@@ -7,6 +7,7 @@ use pluto_engine::agent::{
     AgentEvent, BudgetKind, BudgetUsage, BudgetWarning, ToolBatchCall, ToolStatus,
 };
 
+use crate::ui::contract::format_whole_seconds;
 use crate::ui::plan::{PlanExtractError, extract_plan_artifact};
 
 use super::{ActivityDetail, ActivityState, BusyState, LiveContent, Screen};
@@ -221,8 +222,15 @@ impl Screen {
     /// aborted without ever reporting a result would otherwise keep rendering
     /// as running under a turn that is over.
     pub fn on_notice(&mut self, message: String) {
+        self.cement_terminal(LiveContent::Notice(message));
+    }
+
+    /// The one path every terminal turn-status event takes. Extracted so a
+    /// variant that renders differently cannot also clear differently: what a
+    /// turn ending normally clears is a routing decision, not a rendering one.
+    fn cement_terminal(&mut self, content: LiveContent) {
         self.transcript.settle_and_cement();
-        self.transcript.cement(LiveContent::Notice(message));
+        self.transcript.cement(content);
         self.transcript.end_turn_dispatch();
         self.reasoning_started_tick = None;
         self.busy = BusyState::Idle;
@@ -238,7 +246,19 @@ impl Screen {
     /// a stopped prompt turn is the failure mode this shares with every other
     /// terminal event.
     pub fn on_budget_exhausted(&mut self, kind: BudgetKind, limit: u64, usage: &BudgetUsage) {
-        self.on_notice(budget_exhausted_message(kind, limit, usage));
+        // The experiment changes the rendering, never the routing: both arms
+        // go through `cement_terminal`, so an aborted tool call cannot keep
+        // rendering as running under a stopped turn on either path.
+        let content = if self.experiments.terminal_blocks() {
+            LiveContent::BudgetExhausted {
+                kind,
+                limit,
+                usage: *usage,
+            }
+        } else {
+            LiveContent::Notice(budget_exhausted_message(kind, limit, usage))
+        };
+        self.cement_terminal(content);
     }
 
     /// Nonterminal, so it deliberately does *not* go through `on_notice`: the
@@ -273,7 +293,7 @@ fn budget_exhausted_message(kind: BudgetKind, limit: u64, usage: &BudgetUsage) -
         ),
         BudgetKind::ActiveTime => format!(
             "reached its active-time limit of {} after {} model requests and {} tool calls",
-            format_seconds(limit),
+            format_whole_seconds(limit),
             usage.model_requests,
             usage.tool_calls
         ),
@@ -283,16 +303,4 @@ fn budget_exhausted_message(kind: BudgetKind, limit: u64, usage: &BudgetUsage) -
         ),
     };
     format!("Stopped: this request {detail}. Send a follow-up message to continue.")
-}
-
-/// Whole units only. A budget is configured in round numbers and read at a
-/// glance; "4h" is what the user set, and "4h 0m 0s" just costs them a second.
-fn format_seconds(seconds: u64) -> String {
-    match (seconds / 3_600, (seconds % 3_600) / 60, seconds % 60) {
-        (0, 0, secs) => format!("{secs}s"),
-        (0, mins, 0) => format!("{mins}m"),
-        (0, mins, secs) => format!("{mins}m {secs}s"),
-        (hours, 0, 0) => format!("{hours}h"),
-        (hours, mins, _) => format!("{hours}h {mins}m"),
-    }
 }

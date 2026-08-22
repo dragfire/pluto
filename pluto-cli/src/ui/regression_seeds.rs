@@ -1730,3 +1730,62 @@ fn compact_heading_does_not_churn_across_a_reasoning_burst() {
     assert!(later.contains("Inspecting the workspace."));
     assert!(!later.contains("Now I will verify"));
 }
+
+/// A budget stop must not leave a tool row rendering as running.
+///
+/// `terminal-blocks` changes what a budget stop *looks* like, and the obvious
+/// way to write that — a second handler that cements the block directly — skips
+/// `end_turn_dispatch`. The turn is over, the composer is editable, and a call
+/// that was aborted without ever reporting a result keeps spinning above it.
+/// Both paths therefore go through one `cement_terminal`; this seed asserts the
+/// consequence on the rendered frame, where the user would actually see it,
+/// rather than on the transcript state the handler happens to touch.
+#[test]
+fn a_budget_stop_never_leaves_a_tool_row_running() {
+    for experiments in [
+        Experiments::default(),
+        Experiments::with(&[Experiment::TerminalBlocks]),
+    ] {
+        let mut screen = Screen::new();
+        screen.set_experiments(experiments);
+        screen.set_activity_detail(crate::ui::screen::ActivityDetail::Verbose);
+        screen.set_input("inspect the change");
+        assert!(screen.submit_input().is_some());
+        screen.on_event(AgentEvent::ToolStarted {
+            id: "call-1".into(),
+            name: "bash".into(),
+            args: "cargo test".into(),
+        });
+        let running = view::layout(&screen, 80, 24, &Theme::dark())
+            .lines
+            .iter()
+            .any(|line| line.plain_text().contains("cargo test"));
+        assert!(
+            running,
+            "{experiments:?}: the in-flight call never rendered"
+        );
+
+        screen.on_event(AgentEvent::BudgetExhausted {
+            kind: pluto_engine::agent::BudgetKind::ModelRequests,
+            limit: 800,
+            usage: pluto_engine::agent::BudgetUsage {
+                model_requests: 800,
+                active_millis: 96_000,
+                tool_calls: 1600,
+                reported_input_tokens: 412_000,
+                reported_output_tokens: 38_000,
+            },
+        });
+
+        let rows: Vec<String> = view::layout(&screen, 80, 24, &Theme::dark())
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect();
+        assert!(
+            !rows.iter().any(|row| row.contains("cargo test")),
+            "{experiments:?}: an aborted call still renders under a stopped turn: {rows:#?}"
+        );
+        assert!(!screen.is_busy(), "{experiments:?}: the turn is still busy");
+    }
+}
