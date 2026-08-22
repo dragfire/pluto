@@ -208,7 +208,20 @@ impl Screen {
         self.modals.close_approval();
     }
 
+    /// A fault ends the turn. Under `terminal-blocks` it is *cemented* rather
+    /// than left live: the block tells the user to send a follow-up to resume,
+    /// and the next submission replaces the live region — so a live fault block
+    /// deletes itself the moment the user does the one thing it asks for. The
+    /// budget block beside it already cements, and two terminal events that
+    /// disagree about whether they survive their own recovery is the
+    /// inconsistency this pair exists to remove.
+    ///
+    /// The off path keeps the live `Error` exactly as it shipped.
     pub fn on_error(&mut self, message: String) {
+        if self.experiments.terminal_blocks() {
+            self.cement_terminal(LiveContent::Error(message));
+            return;
+        }
         self.transcript.settle_and_cement();
         self.transcript.replace_live(LiveContent::Error(message));
         self.reasoning_started_tick = None;

@@ -6,6 +6,6 @@ expression: "frame_text(&screen, width).join(\"\\n\")"
 
 ✗ FAULTED · stream ended without a resp…
   ↵ send a follow-up to resume from 
-  saved history · esc dismiss
+  saved history
 
 ❯

@@ -2054,6 +2054,73 @@ fn terminal_blocks_off_renders_the_shipped_notice_and_error() {
     );
 }
 
+/// The fault block promises "send a follow-up to resume from saved history".
+/// It has to still be there afterwards. A live `LiveContent::Error` is replaced
+/// by the next submission, so the block deleted itself the instant the user did
+/// what it asked — the recovery text was true and the screen was not. Drives
+/// two real submissions rather than inspecting the live slot, because the
+/// deletion only happens on the second one.
+#[test]
+fn fault_block_survives_the_follow_up_it_advertises() {
+    let mut screen = terminal_event_screen(
+        UiLayout::Transcript,
+        Experiments::with(&[Experiment::TerminalBlocks]),
+        fault_event(),
+    );
+    assert!(
+        frame_text(&screen, 80)
+            .iter()
+            .any(|row| row.contains("FAULTED")),
+        "the fault block never rendered"
+    );
+
+    screen.set_input("continue");
+    assert_eq!(screen.submit_input().as_deref(), Some("continue"));
+
+    let rows = frame_text(&screen, 80);
+    assert!(
+        rows.iter().any(|row| row.contains("FAULTED")),
+        "the fault block vanished on the follow-up it advertises: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("esc dismiss")),
+        "esc is inert while idle; the block must not advertise it: {rows:?}"
+    );
+}
+
+/// Resize replay renders cemented history through a different entry point than
+/// the live tail. The fault block is the case that discriminates: its payload
+/// is the same `LiveContent::Error` on both sides of the gate, so only the
+/// policy reaching the replay renderer decides whether the replayed row is the
+/// block or the shipped one-liner. A replay that lost the policy would change
+/// the row count on resize, against append-only scrollback.
+///
+/// The budget block cannot stand in for this — `LiveContent::BudgetExhausted`
+/// only exists when the flag is on, so it renders the same however the replay
+/// path is parameterized, and a test written against it passes with the policy
+/// deliberately discarded.
+#[test]
+fn replayed_history_renders_the_fault_block_with_the_live_policy() {
+    let screen = terminal_event_screen(
+        UiLayout::Transcript,
+        Experiments::with(&[Experiment::TerminalBlocks]),
+        fault_event(),
+    );
+    let (lines, _, _) =
+        crate::ui::view::history::render_history_tail(&screen, 80, &Theme::dark(), None);
+    let replayed: Vec<String> = lines.iter().map(|line| line.plain_text()).collect();
+    assert!(
+        replayed.iter().any(|row| row.contains("FAULTED")),
+        "resize replay dropped the render policy: {replayed:?}"
+    );
+    assert!(
+        replayed
+            .iter()
+            .any(|row| row.contains("send a follow-up to resume")),
+        "replay lost the recovery row: {replayed:?}"
+    );
+}
+
 /// With the flag on the payload is structured, so `screen::agent` never
 /// formats the words and the renderer can vary them by width.
 #[test]

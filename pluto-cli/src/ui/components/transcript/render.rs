@@ -779,7 +779,7 @@ fn render_fault_block(message: &str, width: u16, theme: &Theme, layout: UiLayout
     let recovery = if compact {
         "↵ send to resume"
     } else {
-        "↵ send a follow-up to resume from saved history · esc dismiss"
+        "↵ send a follow-up to resume from saved history"
     };
     rendered.extend(terminal_block_body(recovery, width, theme.muted));
     rendered

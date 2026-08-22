@@ -6,7 +6,8 @@ expression: "frame_text(&screen, width).join(\"\\n\")"
 
 ✗ FAULTED · stream ended without a response
   partial output above is saved
-  ↵ send a follow-up to resume from saved history · esc dismiss
+  ↵ send a follow-up to resume from saved history
+
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯                                                                            │
 ╰──────────────────────────────────────────────────────────────────────────────╯
