@@ -1,0 +1,27 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: "text.join(\"\\n\")"
+---
+────────────────────────────────────────────────────────────────────────────────
+SESSION
+▸ resume       resume a past session  ▸
+  diff         show this session's workspace changes
+  quit         exit pluto
+  clear        clear the transcript
+CONFIGURE
+  provider     manage providers  ▸
+  theme        choose a theme  ▸
+  agent        choose an agent  ▸
+  layout       choose a layout  ▸
+  statusline   show or hide status-line segments  ▸
+  activity     choose activity detail  ▸
+  compact      choose conversation compaction  ▸
+  expand       expand tool output
+SAFETY
+  yolo         auto-approve host tool execution  ⚠
+  permissions  review and revoke saved approvals  ▸
+↑↓ move  →/Enter open  ← back  Tab complete  Esc close
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ❯ /                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build]  transcript  ctx 0/200k  in 0  out 0

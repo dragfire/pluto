@@ -47,6 +47,15 @@ fn keystroke_case() -> RenderCase {
     )
 }
 
+fn palette_groups_case() -> RenderCase {
+    RenderCase::new(
+        Workload::PaletteGroups,
+        UiLayout::Transcript,
+        Size::new(120, 40),
+        registry(),
+    )
+}
+
 fn bracketed_paste_case() -> RenderCase {
     RenderCase::new(
         Workload::BracketedPaste,
@@ -61,6 +70,7 @@ fn bracketed_paste_case() -> RenderCase {
 #[bench::phased_llm_live(phased_llm_live_case())]
 #[bench::terminal_blocks(terminal_blocks_case())]
 #[bench::keystroke(keystroke_case())]
+#[bench::palette_groups(palette_groups_case())]
 #[bench::bracketed_paste(bracketed_paste_case())]
 fn new(case: RenderCase) -> usize {
     black_box(new_end_to_end(black_box(case)))

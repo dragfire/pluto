@@ -2,12 +2,15 @@
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::ui::command::{ArgumentSchema, CommandRegistry, CompletionItem};
+use crate::ui::command::{
+    ArgumentSchema, AvailabilityReason, CommandAvailability, CommandRegistry, CompletionItem,
+    PaletteAffordance, PaletteGroup, PaletteRisk,
+};
 use crate::ui::components::{Behavior, RegionView, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
 use crate::ui::screen::Screen;
-use pluto_tui::render::{Attributes, Region, RenderLine};
-use pluto_tui::text::{split_at_width, styled, truncate_plain};
+use pluto_tui::render::{Attributes, Region, RenderLine, Span};
+use pluto_tui::text::{split_at_width, styled, styled_bold, truncate_plain};
 use pluto_tui::theme::Theme;
 
 #[derive(Debug)]
@@ -84,6 +87,9 @@ fn render_palette(
         ));
         return lines;
     }
+    if screen.experiments().palette_groups() && palette.argument_command.is_none() {
+        return render_grouped_palette(screen, registry, &palette, max_width, theme);
+    }
     let candidates = screen.palette_candidates_with_registry(registry);
     let mut lines = Vec::new();
     if let Some(error) = screen.command_error() {
@@ -122,6 +128,244 @@ fn render_palette(
     }
     lines.push(palette_footer(max_width, theme));
     lines
+}
+
+fn render_grouped_palette(
+    screen: &Screen,
+    registry: &CommandRegistry,
+    palette: &crate::ui::screen::PaletteState,
+    width: usize,
+    theme: &Theme,
+) -> Vec<RenderLine> {
+    let candidates = screen.palette_candidates_with_registry(registry);
+    let mut lines = Vec::new();
+    if let Some(error) = screen.command_error() {
+        lines.push(palette_message(
+            &format!("  error: {error}"),
+            width,
+            theme.error,
+        ));
+    }
+    if candidates.is_empty() {
+        return render_grouped_no_match(screen, registry, palette, width, theme, lines);
+    }
+
+    let name_width = candidates
+        .iter()
+        .map(|item| UnicodeWidthStr::width(item_name(registry, item).as_str()))
+        .max()
+        .unwrap_or(0);
+    let prefix = screen.palette_prefix();
+    // Candidate indices belong to the reducer's ranked list. Rows are emitted
+    // in the fixed section order separately, so inserting headers never shifts
+    // the index that Enter dispatches. The comparison uses the original
+    // candidate index rather than the row's position for exactly that reason.
+    for group in PaletteGroup::ALL {
+        let mut group_rows = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| registry.palette_group(item) == Some(group))
+            .peekable();
+        if group_rows.peek().is_none() {
+            continue;
+        }
+        lines.push(palette_section_header(group, width, theme));
+        for (index, item) in group_rows {
+            let matches = registry
+                .palette_match_indices(item, prefix)
+                .unwrap_or_default();
+            let availability = screen.palette_item_availability(registry, item);
+            lines.push(grouped_palette_row(GroupedPaletteRow {
+                selected: index == palette.selected,
+                registry,
+                item,
+                matched_indices: &matches,
+                name_width,
+                width,
+                theme,
+                availability,
+            }));
+        }
+    }
+    lines.push(palette_footer(width, theme));
+    lines
+}
+
+fn render_grouped_no_match(
+    screen: &Screen,
+    registry: &CommandRegistry,
+    palette: &crate::ui::screen::PaletteState,
+    width: usize,
+    theme: &Theme,
+    mut lines: Vec<RenderLine>,
+) -> Vec<RenderLine> {
+    lines.push(palette_message("  no matching command", width, theme.muted));
+    if palette.path.is_root() && palette.argument_command.is_none() {
+        lines.push(palette_message(
+            &format!("  ↵ sends {:?} to the model as text", screen.input_chars()),
+            width,
+            theme.muted,
+        ));
+        let near_misses = registry
+            .palette_near_misses(&palette.path, screen.palette_prefix(), 3)
+            .into_iter()
+            .map(|item| item_name(registry, &item))
+            .collect::<Vec<_>>();
+        if !near_misses.is_empty() {
+            lines.push(palette_message(
+                &format!("  near misses: {}", near_misses.join(" · ")),
+                width,
+                theme.muted,
+            ));
+        }
+    }
+    lines.push(palette_footer(width, theme));
+    lines
+}
+
+fn palette_message(text: &str, width: usize, color: crossterm::style::Color) -> RenderLine {
+    RenderLine {
+        region: Region::Palette,
+        spans: vec![styled(&truncate_plain(text, width), color)],
+        cement_id: None,
+        attributes: Attributes::default(),
+    }
+}
+
+fn palette_section_header(group: PaletteGroup, width: usize, theme: &Theme) -> RenderLine {
+    let label = match group {
+        PaletteGroup::Session => "SESSION",
+        PaletteGroup::Configure => "CONFIGURE",
+        PaletteGroup::Safety => "SAFETY",
+    };
+    palette_message(label, width, theme.muted)
+}
+
+struct GroupedPaletteRow<'a> {
+    selected: bool,
+    registry: &'a CommandRegistry,
+    item: &'a CompletionItem,
+    matched_indices: &'a [usize],
+    name_width: usize,
+    width: usize,
+    theme: &'a Theme,
+    availability: CommandAvailability,
+}
+
+fn grouped_palette_row(row: GroupedPaletteRow<'_>) -> RenderLine {
+    let GroupedPaletteRow {
+        selected,
+        registry,
+        item,
+        matched_indices,
+        name_width,
+        width,
+        theme,
+        availability,
+    } = row;
+    let marker = if selected { "▸ " } else { "  " };
+    let item_name = item_name(registry, item);
+    let name = format!("{}{:<name_width$}", marker, item_name);
+    let name_segment = format!("{name}  ");
+    let name_segment_width = UnicodeWidthStr::width(name_segment.as_str());
+    let (summary, summary_color) = match availability {
+        CommandAvailability::Available => (item_summary(registry, item), theme.muted),
+        CommandAvailability::Deferred(reason) => {
+            (availability_reason(reason).to_string(), theme.prompt)
+        }
+        CommandAvailability::Refused(reason) => {
+            (availability_reason(reason).to_string(), theme.error)
+        }
+    };
+    let mut decorations = String::new();
+    match availability {
+        CommandAvailability::Available => {}
+        CommandAvailability::Deferred(_) => decorations.push_str("  ⏸"),
+        CommandAvailability::Refused(_) => decorations.push_str("  ✕"),
+    }
+    if !matches!(availability, CommandAvailability::Refused(_))
+        && matches!(
+            registry.palette_affordance(item),
+            Some(PaletteAffordance::Open)
+        )
+    {
+        decorations.push_str("  ▸");
+    }
+    if matches!(
+        registry.palette_risk(item),
+        Some(PaletteRisk::ChangesHostExecutionPolicy)
+    ) {
+        decorations.push_str("  ⚠");
+    }
+    let plain = format!("{name_segment}{summary}{decorations}");
+    let truncated = truncate_plain(&plain, width);
+    let spans = if UnicodeWidthStr::width(truncated.as_str()) <= name_segment_width {
+        palette_name_spans(&truncated, matched_indices, &item_name, theme)
+    } else {
+        let (name_part, summary_part) = split_at_width(&truncated, name_segment_width);
+        let mut spans = palette_name_spans(&name_part, matched_indices, &item_name, theme);
+        if !summary_part.is_empty() {
+            spans.push(styled(&summary_part, summary_color));
+        }
+        spans
+    };
+    RenderLine {
+        region: Region::Palette,
+        spans,
+        cement_id: None,
+        attributes: if selected {
+            Attributes {
+                reverse: true,
+                ..Default::default()
+            }
+        } else {
+            Attributes::default()
+        },
+    }
+}
+
+fn palette_name_spans(
+    text: &str,
+    matched_indices: &[usize],
+    name: &str,
+    theme: &Theme,
+) -> Vec<Span> {
+    let marker_chars = 2;
+    let name_char_count = name.chars().count();
+    let mut spans = Vec::new();
+    let mut run = String::new();
+    let mut run_bold = false;
+    for (index, character) in text.chars().enumerate() {
+        let is_name = index >= marker_chars && index < marker_chars + name_char_count;
+        let name_index = index.saturating_sub(marker_chars);
+        let bold = is_name && matched_indices.contains(&name_index);
+        if !run.is_empty() && bold != run_bold {
+            spans.push(if run_bold {
+                styled_bold(&run, theme.foreground)
+            } else {
+                styled(&run, theme.foreground)
+            });
+            run.clear();
+        }
+        run.push(character);
+        run_bold = bold;
+    }
+    if !run.is_empty() {
+        spans.push(if run_bold {
+            styled_bold(&run, theme.foreground)
+        } else {
+            styled(&run, theme.foreground)
+        });
+    }
+    spans
+}
+
+fn availability_reason(reason: AvailabilityReason) -> &'static str {
+    match reason {
+        AvailabilityReason::AgentSwitchWaitsForTurn => "queued until this turn ends",
+        AvailabilityReason::TurnInProgress => "unavailable while a turn is running",
+        AvailabilityReason::CancellationInProgress => "unavailable while cancellation finishes",
+    }
 }
 
 /// Visually separates the command chooser from the durable transcript without

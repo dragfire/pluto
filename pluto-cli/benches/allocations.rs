@@ -14,6 +14,7 @@ fn main() {
     let registry = benchmark_registry();
     for (workload, name) in [
         (Workload::Keystroke, "keystroke"),
+        (Workload::PaletteGroups, "palette-groups"),
         (Workload::BracketedPaste, "bracketed-paste"),
         (Workload::ExitConfirmation, "exit-confirmation"),
         (Workload::StreamingMarkdown, "markdown"),

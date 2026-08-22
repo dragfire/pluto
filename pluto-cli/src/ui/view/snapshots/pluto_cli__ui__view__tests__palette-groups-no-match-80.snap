@@ -1,0 +1,13 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: "text.join(\"\\n\")"
+---
+────────────────────────────────────────────────────────────────────────────────
+  no matching command
+  ↵ sends "/retry" to the model as text
+  near misses: resume · clear · diff
+↑↓ move  →/Enter open  ← back  Tab complete  Esc close
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ❯ /retry                                                                     │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build]  transcript  ctx 0/200k  in 0  out 0

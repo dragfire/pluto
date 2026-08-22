@@ -1,13 +1,19 @@
 # UI Experiment Gate — Implementation Plan
 
 ## Status
-Implemented 2026-08-21. Phases 1, 2 and 3 are shipped; Phases 4–6 remain
+Implemented 2026-08-22. Phases 1, 2, 3 and 4 are shipped; Phases 5–6 remain
 registered only and were intentionally not implemented from this plan.
 
 Phase 3 (`terminal-blocks`) shipped 2026-08-21 from its own handoff, not from
 the low-resolution row in the table below. It added four snapshots and modified
 no pre-existing one. Cancelled-turn rendering was explicitly out of its scope
 and remains follow-up work.
+
+Phase 4 (`palette-groups`) deliberately shipped before the table's original
+Phase 4 (`unified-pickers`) on 2026-08-22. The grouped palette establishes the
+shared hint vocabulary and availability language that the five picker surfaces
+must consume; implementing the listed order would have built that component
+twice. `unified-pickers` is now Phase 5 and remains the next experiment.
 
 Phase 1 and Phase 2 were implemented in one working-tree change rather than
 separate review commits, so the plan's requested independent review boundary
@@ -41,10 +47,11 @@ regression check while the experiments are developed.
   that proves the gate.
 
 **In scope, specified at lower resolution (each gets its own handoff before
-implementation):** Phases 3–6 (`terminal-blocks`, `unified-pickers`,
-`palette-groups`, `state-band`). They are listed here because Phase 1 must
-register their names and because their shape constrains the Phase 1 API. **Do
-not implement Phases 3–6 from this document.**
+implementation):** Phases 3–6 (`terminal-blocks`, `palette-groups`,
+`unified-pickers`, `state-band`). Phases 3 and 4 have shipped from their own
+handoffs; Phases 5 and 6 remain here because Phase 1 registered their names and
+their shape constrains the Phase 1 API. **Do not implement Phases 5–6 from this
+document.**
 
 **Explicitly out of scope:** any change to `pluto-engine`. Everything below is
 renderer- and reducer-side. In particular, `LlmPhase` is *already* derivable in
@@ -518,17 +525,153 @@ experiment implementation:
   Add the arm in the same change that adds the experiment's rendering; do not
   defer sweep coverage to a later change.
 
-## Phases 3–6 — registered, not implemented
+## Phases 3–6 — status and remaining designs
 
-Each needs its own handoff before code. Listed so Phase 1 registers the labels
-and so the API above is not designed around only one consumer.
+Each unshipped phase needs its own handoff before code. Listed so Phase 1
+registers their labels and so the API above is not designed around only one
+consumer.
 
 | Flag | Contract | Primary files | Notes / risk |
 |---|---|---|---|
 | `terminal-blocks` | **Shipped.** `BudgetExhausted` and `Faulted` render as blocks stating cause, what survived, and the recovering key | `components/transcript/render.rs`, `screen.rs` | Faulted states the engine's real rule: `Faulted + Prompt → AwaitingLlm`. `PromptTurnCancelled` was left out of scope |
-| `unified-pickers` | palette, model, agent, session, permissions share one component and one hint vocabulary | `components/picker.rs`, `filter_list.rs`, the five `*_picker.rs` | Largest golden churn; land after `palette-groups` so the vocabulary is settled |
-| `palette-groups` | grouped root, `▸`/`⚠` glyphs, subsequence match, three-way availability | `command/builtins.rs`, `components/palette.rs` | Needs a new per-command availability predicate — a **typed enum** (`Available` / `Deferred(reason)` / `Refused(reason)`), never a bool |
+| `palette-groups` | **Shipped.** Grouped root, `▸`/`⚠` glyphs, subsequence match, three-way availability | `command/builtins.rs`, `components/palette.rs` | Availability is a typed enum (`Available` / `Deferred(reason)` / `Refused(reason)`), never a bool |
+| `unified-pickers` | palette, model, agent, session, permissions share one component and one hint vocabulary | `components/picker.rs`, `filter_list.rs`, the five `*_picker.rs` | Phase 5; land after `palette-groups` so the vocabulary is settled |
 | `state-band` | pinned state rows above the composer; transcript becomes pure history | `view/layout.rs`, new `components/state_band.rs` | Highest risk: variable-height live region. Sweep arm is mandatory, not optional |
+
+## Phase 7 — graduation and retirement (the final phase)
+
+**Status: not started.** This is the last phase and it is not optional: without
+it the gate becomes the thing it was built to prevent. Every phase above adds a
+flag; nothing above ever removes one.
+
+### 7.1 The gap this closes
+
+The Design contract in this document asserts a graduation mechanism twice —
+"a row in the graduation table", and "(b) A stale flag with no exit — addressed
+by the mandatory graduation entry, not by hoping". Neither exists. `grep -in
+"graduat|retire|sunset" pluto-cli/src/ui/experiments.rs` returns nothing. Four
+phases and three reviews passed without noticing, because the review checklist
+inherited the same blind spot. Treat that as evidence for how quietly a flag
+becomes permanent configuration, not as an argument that it does not matter.
+
+### 7.2 An experiment has three exits, not one
+
+"It worked" does not imply "make it the default". Classify each flag before
+retiring it:
+
+| Outcome | When | Result |
+|---|---|---|
+| **Default** | Strictly better; nobody would choose the old behavior | Off path deleted, flag deleted |
+| **Setting** | A real preference — screen height, working style | Becomes a durable `[ui]` key with a `/`-command; flag deleted |
+| **Deleted** | Did not earn its complexity | Everything deleted, new goldens included |
+
+`state-band` is the likeliest **Setting**: a pinned band versus the inline rail
+is a tradeoff against terminal height, not a right answer. Decide that *before*
+implementing it — if it is a Setting, build it as a `/layout` variant behind
+the flag and graduate the flag away immediately rather than letting muscle
+memory form around an experiment name.
+
+### 7.3 The retirement graveyard — the part that is not mechanical
+
+When a flag is deleted, `Experiment::from_label` returns `None` for its label,
+so a user who opted in early is greeted by:
+
+```
+! ignoring unknown UI experiment "phased-llm-live" from config.toml
+  known: unified-pickers, state-band
+```
+
+They are scolded for having been an early adopter and told to remove something
+that is now simply how Pluto works. Retirement must therefore be a *third*
+classification outcome, not the absence of one:
+
+```rust
+/// A label that named a shipped experiment. Accepted and ignored: the behavior
+/// it asked for is now unconditional, or moved to a durable setting. A config
+/// that opted in early must not start reporting itself as a typo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetiredAs {
+    /// The behavior is now unconditional.
+    Default,
+    /// The behavior moved to a durable setting, named here.
+    Setting(&'static str),
+    /// The experiment was removed; the old behavior is what remains.
+    Withdrawn,
+}
+
+const RETIRED: &[(&str, RetiredAs)] = &[/* ("phased-llm-live", RetiredAs::Default) */];
+```
+
+Requirements:
+
+- `Experiments::resolve` classifies a label into one of **three** outcomes —
+  recognised, retired, unknown — and only the third is an `UnknownExperiment`.
+  A retired label turns nothing on and is not an error.
+- Its notice says what happened and what to do: "`phased-llm-live` is the
+  default now — you can remove it from `[ui] experiments`", or for
+  `Setting(name)`, names the setting that replaced it.
+- Retired labels live in the array about a year, then go. Put the removal date
+  in a comment beside each entry; a graveyard with no exit is the same bug one
+  level up.
+- Unknown-name behavior is unchanged.
+
+### 7.4 The mechanical half
+
+Per graduating flag, in one commit:
+
+1. Delete the `if experiments.x()` branch at every gated site; keep the winner.
+2. Delete the off-path identity tests (`*_off_renders_the_shipped_*`) — they
+   now assert behavior that no longer exists.
+3. Delete the superseded goldens (e.g. `budget-exhausted-40`) and rename the
+   experiment's goldens to plain names — `terminal-block-budget-80` →
+   `budget-stop-80`. It is no longer "the experimental one".
+4. Remove the variant from `Experiment`, the field and getter from
+   `Experiments`, and the flag's arm from the `prop_oneof` in
+   `repaint_invariants` — the default arm now covers it.
+5. Add the label to `RETIRED` with its outcome and removal date.
+6. Update this document's Status block.
+
+The compiler drives most of 1–4, because `Experiment` is matched exhaustively
+everywhere. That is the payoff for the "classify once, match exhaustively" rule
+in the Design contract.
+
+### 7.5 Graduation criteria, written now
+
+Written before there is a reason to fudge them. These belong as doc comments on
+each `Experiment` variant, so the criterion sits beside the flag rather than in
+a document someone has to remember to open:
+
+- **`phased-llm-live`** → Default, once it has been the daily driver through a
+  full session with a reasoning-heavy model *and* a genuinely slow provider.
+  Delete if the reasoning window proves to be noise under `/activity compact`.
+- **`terminal-blocks`** → Default, once a real budget stop and a real fault have
+  each been seen in a live session. Both blocks are today only ever seen in
+  tests, which is not the same as knowing they read correctly in anger.
+- **`palette-groups`** → Default, once `unified-pickers` has consumed its hint
+  vocabulary. That consumption *is* the evidence the vocabulary settled.
+- **`unified-pickers`** → Default, once all five surfaces are on it and no
+  surface needed an escape hatch.
+- **`state-band`** → classify Setting vs Default before implementation, per 7.2.
+
+### 7.6 Tests
+
+- `a_retired_label_is_not_an_error` — resolves clean, no `UnknownExperiment`.
+- `a_retired_label_turns_nothing_on` — it must not enable a same-named
+  successor or anything else.
+- `a_retired_label_explains_itself` — the notice names the outcome, and for
+  `Setting(name)` names the setting.
+- `an_unknown_label_is_still_an_error` — the graveyard must not swallow typos.
+- Loop over `RETIRED` the way `default_enables_nothing` loops over
+  `Experiment::ALL`; do not write per-entry asserts, or the next entry will be
+  added without one.
+- Verify these can fail, per `AGENTS.md`, and draw one mutation from the code.
+
+### 7.7 Acceptance
+
+The standard gate from §1.8. The graveyard change alone must move **no**
+snapshot at all. A graduation commit *will* move snapshots, deliberately —
+that is the one place in this plan where changing a golden is correct, and the
+commit message must say which goldens died and why.
 
 ## Traps
 

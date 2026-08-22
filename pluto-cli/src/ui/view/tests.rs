@@ -4,7 +4,7 @@
 //! module path is unchanged (`ui::view::tests`), so the committed snapshot
 //! names under `ui/snapshots/` are unaffected.
 
-use super::{Frame, layout, render_history_tail};
+use super::{Frame, layout, layout_with_registry, render_history_tail};
 use crate::ui::command::test_registry;
 use crate::ui::components::transcript::{render_item, render_tool};
 use crate::ui::contract::Key;
@@ -2362,6 +2362,84 @@ fn golden_palette() {
         let frame = layout(&screen, 80, 40, &Theme::dark());
         let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
         insta::assert_snapshot!(format!("palette-no-match-{ui_layout:?}"), text.join("\n"));
+    }
+}
+
+fn palette_groups_screen(input: &str, busy: bool) -> Screen {
+    let registry = test_registry();
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
+    if busy {
+        screen.set_input_with_registry("work in progress", &registry);
+        assert_eq!(screen.submit_input().as_deref(), Some("work in progress"));
+    }
+    screen.set_input_with_registry(input, &registry);
+    screen
+}
+
+/// The production flag-off path is the shipped matcher and row renderer, not
+/// a fixture-specific branch. A fuzzy mutation of `completion` must make the
+/// first assertion fail; a mutation of the old row formatter must make the
+/// second fail.
+#[test]
+fn palette_groups_off_path_keeps_prefix_matching_and_shipped_rows() {
+    let registry = test_registry();
+    let mut screen = Screen::new();
+    screen.set_input_with_registry("/tm", &registry);
+    assert!(
+        screen
+            .palette_candidates_with_registry(&registry)
+            .is_empty()
+    );
+
+    screen.set_input_with_registry("/theme", &registry);
+    let rows = layout_with_registry(&screen, 80, 24, &Theme::dark(), &registry)
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::Palette)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        rows.iter().any(|row| row == "▸ theme  choose a theme"),
+        "{rows:?}"
+    );
+    assert!(!rows.iter().any(|row| row == "CONFIGURE"), "{rows:?}");
+}
+
+#[test]
+fn palette_groups_highlights_the_subsequence_match() {
+    let screen = palette_groups_screen("/t", false);
+    let frame = layout(&screen, 80, 24, &Theme::dark());
+    let theme_row = frame
+        .lines
+        .iter()
+        .find(|line| line.plain_text().contains("theme"))
+        .expect("fuzzy palette rendered the theme row");
+    assert!(theme_row.spans.iter().any(|span| matches!(
+        span,
+        Span::Styled { text, style }
+            if text == "t" && style.attributes.bold
+    )));
+}
+
+/// These are intentionally new snapshots. The twelve shipped palette goldens
+/// remain the byte-level off-path contract.
+#[test]
+fn golden_palette_groups() {
+    for (name, input, busy, width) in [
+        ("palette-groups-80", "/", false, 80u16),
+        ("palette-groups-20", "/", false, 20),
+        ("palette-groups-busy-80", "/", true, 80),
+        ("palette-groups-no-match-80", "/retry", false, 80),
+        ("palette-groups-fuzzy-80", "/t", false, 80),
+    ] {
+        let screen = palette_groups_screen(input, busy);
+        let text = layout(&screen, width, 40, &Theme::dark())
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>();
+        insta::assert_snapshot!(name, text.join("\n"));
     }
 }
 

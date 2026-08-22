@@ -16,8 +16,8 @@ use crate::ui::command::{
     CommandDescriptor, CommandId, CommandOrigin, CommandPath, CommandRegistry,
     CommandRegistryBuilder, DIFF_COMMAND, EXPAND_COMMAND, EnumSchema, EnumValue, GroupDescriptor,
     GroupId, LAYOUT_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND,
-    PROVIDER_ADD_COMMAND, QUIT_COMMAND, RESUME_COMMAND, RegistryError, STATUSLINE_COMMAND,
-    THEME_SELECT_COMMAND, YOLO_COMMAND,
+    PROVIDER_ADD_COMMAND, PaletteAffordance, PaletteGroup, PaletteRisk, QUIT_COMMAND,
+    RESUME_COMMAND, RegistryError, STATUSLINE_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
 
 /// Theme entries, dark group first.
@@ -104,6 +104,11 @@ pub fn builtin_registry(
             CommandOrigin::BuiltIn,
         )
     };
+    let grouped =
+        |descriptor: CommandDescriptor, group: PaletteGroup| descriptor.with_palette_group(group);
+    let configure = |descriptor| grouped(descriptor, PaletteGroup::Configure);
+    let session = |descriptor| grouped(descriptor, PaletteGroup::Session);
+    let safety = |descriptor| grouped(descriptor, PaletteGroup::Safety);
     let mut builder = CommandRegistryBuilder::new();
 
     // Catalog-backed commands are registered only when their catalog has
@@ -112,58 +117,76 @@ pub fn builtin_registry(
     // than an unconfigured install.
     let themes = theme_values(catalog);
     if !themes.is_empty() {
-        builder.register_command(command(
-            THEME_SELECT_COMMAND,
-            &["theme"],
-            "choose a theme",
-            ArgumentSchema::Enum(EnumSchema::new(themes)),
-        )?);
+        builder.register_command(grouped(
+            command(
+                THEME_SELECT_COMMAND,
+                &["theme"],
+                "choose a theme",
+                ArgumentSchema::Enum(EnumSchema::new(themes)),
+            )?,
+            PaletteGroup::Configure,
+        ));
     }
     let models = model_values(models);
     if !models.is_empty() {
-        builder.register_command(command(
-            MODEL_SELECT_COMMAND,
-            &["model"],
-            "choose a model for this session",
-            ArgumentSchema::Enum(EnumSchema::new(models.clone())),
-        )?);
+        builder.register_command(grouped(
+            command(
+                MODEL_SELECT_COMMAND,
+                &["model"],
+                "choose a model for this session",
+                ArgumentSchema::Enum(EnumSchema::new(models.clone())),
+            )?,
+            PaletteGroup::Configure,
+        ));
         // Saving is a separate command rather than a flag on the first: the
         // argument schema holds exactly one enum value, and widening it to
         // carry trailing flags would change parsing for every command to give
         // one of them an option. Two paths cost one registration and keep the
         // difference visible in the palette.
-        builder.register_command(command(
-            MODEL_SAVE_COMMAND,
-            &["model", "save"],
-            "choose a model and write it to config.toml",
-            ArgumentSchema::Enum(EnumSchema::new(models)),
-        )?);
+        builder.register_command(grouped(
+            command(
+                MODEL_SAVE_COMMAND,
+                &["model", "save"],
+                "choose a model and write it to config.toml",
+                ArgumentSchema::Enum(EnumSchema::new(models)),
+            )?,
+            PaletteGroup::Configure,
+        ));
     }
     let agents = agent_values(agents);
     if !agents.is_empty() {
-        builder.register_command(command(
-            AGENT_SELECT_COMMAND,
-            &["agent"],
-            "choose an agent",
-            ArgumentSchema::Enum(EnumSchema::new(agents)),
-        )?);
+        builder.register_command(grouped(
+            command(
+                AGENT_SELECT_COMMAND,
+                &["agent"],
+                "choose an agent",
+                ArgumentSchema::Enum(EnumSchema::new(agents)),
+            )?,
+            PaletteGroup::Configure,
+        ));
     }
 
-    builder.register_group(GroupDescriptor::new(
-        GroupId::new("pluto.provider")?,
-        CommandPath::new(["provider"])?,
-        "manage providers",
-        CommandOrigin::BuiltIn,
-    )?);
+    builder.register_group(
+        GroupDescriptor::new(
+            GroupId::new("pluto.provider")?,
+            CommandPath::new(["provider"])?,
+            "manage providers",
+            CommandOrigin::BuiltIn,
+        )?
+        .with_palette_group(PaletteGroup::Configure),
+    );
 
     for descriptor in [
-        command(
-            PROVIDER_ADD_COMMAND,
-            &["provider", "add"],
-            "add a provider and store its credential",
-            ArgumentSchema::None,
-        )?,
-        command(
+        configure(
+            command(
+                PROVIDER_ADD_COMMAND,
+                &["provider", "add"],
+                "add a provider and store its credential",
+                ArgumentSchema::None,
+            )?
+            .with_palette_affordance(PaletteAffordance::Open),
+        ),
+        configure(command(
             LAYOUT_COMMAND,
             &["layout"],
             "choose a layout",
@@ -171,20 +194,26 @@ pub fn builtin_registry(
                 ("zen", "distraction-free mode"),
                 ("transcript", "full terminal chrome"),
             ])),
-        )?,
-        command(
-            STATUSLINE_COMMAND,
-            &["statusline"],
-            "show or hide status-line segments",
-            ArgumentSchema::None,
-        )?,
-        command(
-            YOLO_COMMAND,
-            &["yolo"],
-            "auto-approve host tool execution",
-            ArgumentSchema::None,
-        )?,
-        command(
+        )?),
+        configure(
+            command(
+                STATUSLINE_COMMAND,
+                &["statusline"],
+                "show or hide status-line segments",
+                ArgumentSchema::None,
+            )?
+            .with_palette_affordance(PaletteAffordance::Open),
+        ),
+        safety(
+            command(
+                YOLO_COMMAND,
+                &["yolo"],
+                "auto-approve host tool execution",
+                ArgumentSchema::None,
+            )?
+            .with_palette_risk(PaletteRisk::ChangesHostExecutionPolicy),
+        ),
+        configure(command(
             ACTIVITY_COMMAND,
             &["activity"],
             "choose activity detail",
@@ -192,8 +221,8 @@ pub fn builtin_registry(
                 ("compact", "progressive activity receipts"),
                 ("verbose", "full reasoning and tool calls"),
             ])),
-        )?,
-        command(
+        )?),
+        configure(command(
             COMPACT_COMMAND,
             &["compact"],
             "choose conversation compaction",
@@ -201,38 +230,49 @@ pub fn builtin_registry(
                 ("auto", "compact against the model-aware budget"),
                 ("off", "send complete durable history"),
             ])),
-        )?,
-        command(
+        )?),
+        configure(command(
             EXPAND_COMMAND,
             &["expand"],
             "expand tool output",
             ArgumentSchema::optional_unsigned(1, None),
-        )?,
-        command(
-            RESUME_COMMAND,
-            &["resume"],
-            "resume a past session",
-            ArgumentSchema::None,
-        )?,
-        command(
+        )?),
+        session(
+            command(
+                RESUME_COMMAND,
+                &["resume"],
+                "resume a past session",
+                ArgumentSchema::None,
+            )?
+            .with_palette_affordance(PaletteAffordance::Open),
+        ),
+        session(command(
             DIFF_COMMAND,
             &["diff"],
             "show this session's workspace changes",
             ArgumentSchema::OptionalText,
-        )?,
-        command(
-            PERMISSIONS_COMMAND,
-            &["permissions"],
-            "review and revoke saved approvals",
+        )?),
+        safety(
+            command(
+                PERMISSIONS_COMMAND,
+                &["permissions"],
+                "review and revoke saved approvals",
+                ArgumentSchema::None,
+            )?
+            .with_palette_affordance(PaletteAffordance::Open),
+        ),
+        session(command(
+            QUIT_COMMAND,
+            &["quit"],
+            "exit pluto",
             ArgumentSchema::None,
-        )?,
-        command(QUIT_COMMAND, &["quit"], "exit pluto", ArgumentSchema::None)?,
-        command(
+        )?),
+        session(command(
             CLEAR_COMMAND,
             &["clear"],
             "clear the transcript",
             ArgumentSchema::None,
-        )?,
+        )?),
     ] {
         builder.register_command(descriptor);
     }

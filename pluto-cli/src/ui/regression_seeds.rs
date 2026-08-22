@@ -9,9 +9,11 @@ use std::io::Write;
 use std::rc::Rc;
 
 use crate::ui::command::test_registry;
+use crate::ui::contract::{Key, Reducer, UiEffect, UiEvent};
 use crate::ui::experiments::{Experiment, Experiments};
 use crate::ui::frame::ScreenCompile;
 use crate::ui::screen::Screen;
+use crate::ui::state::UiState;
 use crate::ui::test_utils::norm;
 use crate::ui::view;
 use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
@@ -23,6 +25,59 @@ use pluto_tui::geometry::{Size, inline_content_width};
 use pluto_tui::render::{RenderFrame, RenderIntent};
 use pluto_tui::term::{TermOp, VirtualTerminal};
 use pluto_tui::theme::Theme;
+
+/// The grouped palette adds headers only at render time. This seed drives the
+/// reducer across the last session row and the first configure row, then
+/// enters `/yolo`; a renderer-index implementation dispatches the row above
+/// it instead of the selected candidate.
+#[test]
+fn palette_group_headers_do_not_shift_reducer_selection() {
+    let mut state = UiState::new(test_registry());
+    state
+        .screen_mut()
+        .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
+    state.screen_mut().set_input("/");
+    for _ in 0..12 {
+        state.reduce(UiEvent::Key(Key::Down));
+    }
+
+    assert_eq!(
+        state.reduce(UiEvent::Key(Key::Enter)),
+        vec![UiEffect::SetAutoApprove(true)]
+    );
+}
+
+/// The busy palette may explain why `/resume` is refused, but that row cannot
+/// open a second stage. Its availability marker must not be followed by the
+/// affordance used by commands that can open one.
+#[test]
+fn refused_palette_rows_do_not_advertise_a_second_stage() {
+    let registry = test_registry();
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
+    screen.set_input_with_registry("work in progress", &registry);
+    assert_eq!(screen.submit_input().as_deref(), Some("work in progress"));
+    screen.set_input_with_registry("/", &registry);
+
+    let rows = view::layout_with_registry(&screen, 80, 24, &Theme::dark(), &registry)
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    let resume = rows
+        .iter()
+        .find(|row| row.contains("resume"))
+        .expect("busy palette renders the refused resume row");
+    assert!(resume.contains("unavailable while a turn is running  ✕"));
+    assert!(
+        !resume.contains("▸"),
+        "refused row advertised an affordance: {resume:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.starts_with("▸ diff")),
+        "busy palette did not select the first available row: {rows:?}"
+    );
+}
 
 /// The phased stream must replace the live reasoning window with one durable
 /// receipt before answer text arrives. This seed drives the Screen event

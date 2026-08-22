@@ -527,7 +527,10 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
 #[cfg(test)]
 mod tests {
     use super::{ConfigDefaults, UiState};
-    use crate::ui::command::test_registry;
+    use crate::ui::command::{
+        AGENT_SELECT_COMMAND, CompletionItem, DIFF_COMMAND, LAYOUT_COMMAND, THEME_SELECT_COMMAND,
+        test_registry,
+    };
     use crate::ui::contract::{
         Key, PromptDispatch, Reducer, SessionLaunch, UiCommand, UiEffect, UiEvent, PlutoEvent,
     };
@@ -2127,6 +2130,150 @@ mod tests {
         let effects = leaf_state.reduce(UiEvent::Key(Key::Enter));
         assert_eq!(effects.len(), 2);
         assert_eq!(leaf_state.screen().input_chars(), "");
+    }
+
+    /// Headers are presentation-only. Four selectable session entries and
+    /// eight configure entries precede `/yolo`, so this fixed key sequence
+    /// crosses the inserted headers and must dispatch the selected command,
+    /// not the row above it.
+    #[test]
+    fn palette_groups_selection_crosses_a_header_and_dispatches_the_selected_command() {
+        let mut state = UiState::new(test_registry());
+        state
+            .screen_mut()
+            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
+        state.screen_mut().set_input("/");
+        for _ in 0..12 {
+            state.reduce(UiEvent::Key(Key::Down));
+        }
+
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::SetAutoApprove(true)]
+        );
+    }
+
+    /// Match quality chooses the initial row, but the candidate list remains
+    /// in display order. This drives the actual key path so a rank-ordered
+    /// list cannot make Down appear to move upward across the section header.
+    #[test]
+    fn palette_groups_filtered_navigation_follows_display_order() {
+        let mut state = UiState::new(test_registry());
+        state
+            .screen_mut()
+            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
+        state.screen_mut().set_input("/t");
+
+        let selected = |state: &UiState| state.screen().palette().expect("palette open").selected;
+        assert_eq!(selected(&state), 1);
+        assert!(matches!(
+            state.screen().palette_candidates().get(selected(&state)),
+            Some(CompletionItem::Command(id)) if id.as_str() == THEME_SELECT_COMMAND
+        ));
+
+        state.reduce(UiEvent::Key(Key::Down));
+        assert_eq!(selected(&state), 2);
+        assert!(matches!(
+            state.screen().palette_candidates().get(selected(&state)),
+            Some(CompletionItem::Command(id)) if id.as_str() == AGENT_SELECT_COMMAND
+        ));
+
+        state.reduce(UiEvent::Key(Key::Down));
+        assert_eq!(selected(&state), 3);
+        assert!(matches!(
+            state.screen().palette_candidates().get(selected(&state)),
+            Some(CompletionItem::Command(id)) if id.as_str() == LAYOUT_COMMAND
+        ));
+    }
+
+    #[test]
+    fn palette_groups_busy_starts_on_the_first_available_command() {
+        let mut state = UiState::new(test_registry());
+        state
+            .screen_mut()
+            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
+        state.screen_mut().set_input("run");
+        assert_eq!(state.screen_mut().submit_input().as_deref(), Some("run"));
+        state.screen_mut().set_input("/");
+
+        assert!(matches!(
+            state.screen().palette_selected_item(state.registry()),
+            Some(CompletionItem::Command(id)) if id.as_str() == DIFF_COMMAND
+        ));
+    }
+
+    /// The grouped renderer inserts section rows, but the reducer still wraps
+    /// over the candidate list at both ends. Drive both crossings into Enter
+    /// so a highlight-only test cannot miss an off-by-one dispatch.
+    #[test]
+    fn palette_groups_selection_wraps_at_both_ends_without_dispatching_a_header() {
+        let mut state = UiState::new(test_registry());
+        state
+            .screen_mut()
+            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
+        state.screen_mut().set_input("/");
+        state.reduce(UiEvent::Key(Key::Up));
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::OpenPermissionsPicker]
+        );
+
+        let mut group_state = UiState::new(test_registry());
+        group_state
+            .screen_mut()
+            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
+        group_state.screen_mut().set_input("/");
+        group_state.reduce(UiEvent::Key(Key::Up));
+        group_state.reduce(UiEvent::Key(Key::Down));
+        assert_eq!(
+            group_state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::OpenResumePicker]
+        );
+    }
+
+    #[test]
+    fn palette_groups_refuses_turn_destructive_commands_but_queues_agent_switches() {
+        let mut state = UiState::new(test_registry());
+        state
+            .screen_mut()
+            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
+        state.screen_mut().set_input("run");
+        assert_eq!(state.screen_mut().submit_input().as_deref(), Some("run"));
+
+        state.screen_mut().set_input("/clear");
+        assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
+        assert_eq!(state.screen().input_chars(), "/clear");
+
+        state.screen_mut().set_input("/agent plan");
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::RequestAgentSwitch {
+                name: "plan".to_string(),
+                persist: true,
+            }]
+        );
+    }
+
+    /// A no-match Enter is a prompt submission only under the gated palette.
+    /// This drives the reducer entry point rather than calling `submit_input`
+    /// with the value whose treatment is under test.
+    #[test]
+    fn palette_groups_no_match_sends_the_slash_text_as_a_prompt() {
+        let mut state = UiState::new(test_registry());
+        state
+            .screen_mut()
+            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
+        for character in "/retry".chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
+        }
+
+        assert!(state.screen().palette_candidates().is_empty());
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Enter)),
+            vec![UiEffect::SubmitPrompt("/retry".to_string())]
+        );
+        assert!(state.screen().is_busy());
+        assert_eq!(state.screen().input_chars(), "");
     }
 
     #[test]

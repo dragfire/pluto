@@ -56,6 +56,10 @@ pub fn benchmark_registry() -> Arc<CommandRegistry> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workload {
     Keystroke,
+    /// A fuzzy root-palette query through the same registry and view path used
+    /// by production. This keeps grouped traversal and match allocations in
+    /// the recurring renderer workloads while the experiment is being tested.
+    PaletteGroups,
     /// One multiline bracketed-paste event through the production reducer and
     /// frame path. This is intentionally one event: the terminal adapter no
     /// longer turns each pasted character into a separate repaint.
@@ -176,6 +180,10 @@ impl RenderCase {
                 screen.on_text_chunk("A stable live answer above the input.".repeat(4));
                 screen.input = "hello worl".to_string();
                 screen.input.push('d');
+            }
+            Workload::PaletteGroups => {
+                screen.set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
+                screen.set_input_with_registry("/t", &registry);
             }
             Workload::BracketedPaste => {
                 screen.input = BRACKETED_PASTE_TEXT.to_string();
@@ -1194,6 +1202,18 @@ mod tests {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::BracketedPaste,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            registry,
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn palette_groups_workload_exercises_the_gated_root_path() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::PaletteGroups,
             UiLayout::Transcript,
             Size::new(120, 40),
             registry,

@@ -21,6 +21,12 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
         return Vec::new();
     }
     if let Some(item) = screen.palette_selected_item(registry) {
+        if matches!(
+            screen.palette_item_availability(registry, &item),
+            crate::ui::command::CommandAvailability::Refused(_)
+        ) {
+            return Vec::new();
+        }
         match item {
             CompletionItem::Group(_) => {
                 screen.palette_enter_with_registry(registry);
@@ -52,6 +58,16 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
                 );
             }
         }
+    }
+
+    // Under the experiment, a slash that has no candidate is explicitly plain
+    // prompt text. The palette says this is what Enter will do; keeping the
+    // transition here, at the real reducer entry point, makes that promise
+    // true instead of leaving the user with a command-parse error.
+    if screen.palette_root_no_match(registry) {
+        return screen
+            .submit_input()
+            .map_or_else(Vec::new, |input| vec![UiEffect::SubmitPrompt(input)]);
     }
 
     if !screen.input.starts_with('/') {

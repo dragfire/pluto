@@ -12,9 +12,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use crate::ui::command::{
-    AGENT_SELECT_COMMAND, ArgumentSchema, CommandId, CommandParseError, CommandPath,
-    CommandRegistry, CompletionItem, MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND,
-    STATUSLINE_COMMAND,
+    AGENT_SELECT_COMMAND, ArgumentSchema, AvailabilityReason, CLEAR_COMMAND, CommandAvailability,
+    CommandDescriptor, CommandId, CommandParseError, CommandPath, CommandRegistry, CompletionItem,
+    MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, RESUME_COMMAND, STATUSLINE_COMMAND,
 };
 use crate::ui::components::transcript::reasoning_may_clip;
 use crate::ui::toolview::is_truncated;
@@ -1974,12 +1974,70 @@ impl Screen {
         }
         let prefix = self.palette_prefix();
         palette.argument_command.as_ref().map_or_else(
-            || registry.completion(&palette.path, prefix),
+            || {
+                if self.experiments.palette_groups() {
+                    registry.palette_completion(&palette.path, prefix)
+                } else {
+                    registry.completion(&palette.path, prefix)
+                }
+            },
             |command| registry.argument_values(command, prefix),
         )
     }
 
-    fn palette_prefix(&self) -> &str {
+    /// Classify the selected command without importing palette wording into
+    /// the state model. The engine's agent-switch queue is the reason `/agent`
+    /// is deferred rather than refused while a turn is running; commands that
+    /// would discard or replace turn state wait until the turn is over.
+    pub(crate) fn command_availability(&self, command: &CommandDescriptor) -> CommandAvailability {
+        if self.is_cancelling() {
+            return CommandAvailability::Refused(AvailabilityReason::CancellationInProgress);
+        }
+        if !self.is_busy() {
+            return CommandAvailability::Available;
+        }
+        match command.id().as_str() {
+            AGENT_SELECT_COMMAND => {
+                CommandAvailability::Deferred(AvailabilityReason::AgentSwitchWaitsForTurn)
+            }
+            CLEAR_COMMAND | PROVIDER_ADD_COMMAND | RESUME_COMMAND => {
+                CommandAvailability::Refused(AvailabilityReason::TurnInProgress)
+            }
+            _ => CommandAvailability::Available,
+        }
+    }
+
+    pub(crate) fn palette_item_availability(
+        &self,
+        registry: &CommandRegistry,
+        item: &CompletionItem,
+    ) -> CommandAvailability {
+        match item {
+            CompletionItem::Command(command) => registry
+                .command(command)
+                .map_or(CommandAvailability::Available, |descriptor| {
+                    self.command_availability(descriptor)
+                }),
+            CompletionItem::ArgumentValue { command, .. } => registry
+                .command(command)
+                .map_or(CommandAvailability::Available, |descriptor| {
+                    self.command_availability(descriptor)
+                }),
+            CompletionItem::Group(_) => CommandAvailability::Available,
+        }
+    }
+
+    pub(crate) fn palette_root_no_match(&self, registry: &CommandRegistry) -> bool {
+        self.experiments.palette_groups()
+            && self
+                .palette
+                .as_ref()
+                .is_some_and(|palette| palette.path.is_root() && palette.argument_command.is_none())
+            && self.palette_visible()
+            && self.palette_candidates_with_registry(registry).is_empty()
+    }
+
+    pub(crate) fn palette_prefix(&self) -> &str {
         let text = self.input.strip_prefix('/').unwrap_or_default();
         let path_len = self
             .palette
@@ -2236,7 +2294,18 @@ impl Screen {
             .palette
             .as_ref()
             .map_or(0, |palette| palette.index_hint);
-        if let Some(palette) = self.palette.as_mut()
+        let should_open = self.palette.is_none();
+        if should_open {
+            self.palette = Some(PaletteState {
+                path: desired_path.clone(),
+                selected: 0,
+                selected_key: None,
+                index_hint: 0,
+                argument_command: argument_command.clone(),
+                dismissed: false,
+                statusline_editor: false,
+            });
+        } else if let Some(palette) = self.palette.as_mut()
             && palette.path != desired_path
         {
             palette.path = desired_path.clone();
@@ -2248,24 +2317,16 @@ impl Screen {
             palette.argument_command = argument_command.clone();
             palette.dismissed = false;
         }
-        let count = self.palette_candidates_with_registry(registry).len();
-        let should_open = self.palette.is_none();
-        if should_open {
-            self.palette = Some(PaletteState {
-                path: desired_path,
-                selected: 0,
-                selected_key: None,
-                index_hint: 0,
-                argument_command,
-                dismissed: false,
-                statusline_editor: false,
-            });
-            return;
-        }
         let candidates = self.palette_candidates_with_registry(registry);
         let selected = old_selected
             .and_then(|key| candidates.iter().position(|candidate| candidate == &key))
-            .unwrap_or_else(|| old_hint.min(count.saturating_sub(1)));
+            .unwrap_or_else(|| {
+                if self.experiments.palette_groups() {
+                    self.palette_initial_selection(registry, &candidates)
+                } else {
+                    old_hint.min(candidates.len().saturating_sub(1))
+                }
+            });
         let selected_key = candidates.get(selected).cloned();
         let Some(palette) = self.palette.as_mut() else {
             return;
@@ -2273,6 +2334,38 @@ impl Screen {
         palette.selected = selected;
         palette.index_hint = selected;
         palette.selected_key = selected_key;
+    }
+
+    fn palette_initial_selection(
+        &self,
+        registry: &CommandRegistry,
+        candidates: &[CompletionItem],
+    ) -> usize {
+        if candidates.is_empty() {
+            return 0;
+        }
+        let preferred = self
+            .palette
+            .as_ref()
+            .filter(|palette| palette.argument_command.is_none())
+            .and_then(|palette| registry.palette_best_match(&palette.path, self.palette_prefix()))
+            .and_then(|best| candidates.iter().position(|candidate| candidate == &best))
+            .unwrap_or(0);
+        if matches!(
+            self.palette_item_availability(registry, &candidates[preferred]),
+            CommandAvailability::Available
+        ) {
+            return preferred;
+        }
+        candidates
+            .iter()
+            .position(|candidate| {
+                matches!(
+                    self.palette_item_availability(registry, candidate),
+                    CommandAvailability::Available
+                )
+            })
+            .unwrap_or(preferred)
     }
 
     pub fn submit_input(&mut self) -> Option<String> {

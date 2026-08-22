@@ -49,6 +49,7 @@ proptest! {
             Just(Experiments::default()),
             Just(Experiments::with(&[Experiment::PhasedLlmLive])),
             Just(Experiments::with(&[Experiment::TerminalBlocks])),
+            Just(Experiments::with(&[Experiment::PaletteGroups])),
         ],
     ) {
         let size = Size::new(width, height);

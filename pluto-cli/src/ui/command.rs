@@ -151,6 +151,66 @@ impl CommandPath {
     }
 }
 
+/// The stable display sections of the root palette.
+///
+/// This is deliberately separate from [`GroupId`]. Registry groups describe
+/// slash-command paths such as `/provider`; these values describe where a
+/// top-level entry belongs when it is shown to a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaletteGroup {
+    Session,
+    Configure,
+    Safety,
+}
+
+impl PaletteGroup {
+    /// The order is part of the palette vocabulary. New commands join one of
+    /// these sections; adding one does not move the sections around.
+    pub const ALL: [Self; 3] = [Self::Session, Self::Configure, Self::Safety];
+
+    pub const fn order(self) -> usize {
+        match self {
+            Self::Session => 0,
+            Self::Configure => 1,
+            Self::Safety => 2,
+        }
+    }
+}
+
+/// What Enter does with a palette command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteAffordance {
+    Execute,
+    Open,
+}
+
+/// A command that changes host-execution policy is called out in the palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteRisk {
+    None,
+    ChangesHostExecutionPolicy,
+}
+
+/// Why a command is not immediately available in the current turn.
+///
+/// These are domain reasons, not display strings. The palette view owns the
+/// wording so availability classification cannot accidentally depend on its
+/// current visual vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvailabilityReason {
+    AgentSwitchWaitsForTurn,
+    TurnInProgress,
+    CancellationInProgress,
+}
+
+/// The three states a palette command can have while the screen changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandAvailability {
+    Available,
+    Deferred(AvailabilityReason),
+    Refused(AvailabilityReason),
+}
+
 /// One selectable value of an enum argument, with the text the palette shows
 /// for it and any aliases that also resolve to it.
 ///
@@ -277,6 +337,9 @@ pub struct CommandDescriptor {
     summary: Arc<str>,
     schema: ArgumentSchema,
     origin: CommandOrigin,
+    palette_group: PaletteGroup,
+    palette_affordance: PaletteAffordance,
+    palette_risk: PaletteRisk,
 }
 
 impl CommandDescriptor {
@@ -296,7 +359,25 @@ impl CommandDescriptor {
             summary: Arc::from(summary.as_ref()),
             schema,
             origin,
+            palette_group: PaletteGroup::Configure,
+            palette_affordance: PaletteAffordance::Execute,
+            palette_risk: PaletteRisk::None,
         })
+    }
+
+    pub fn with_palette_group(mut self, group: PaletteGroup) -> Self {
+        self.palette_group = group;
+        self
+    }
+
+    pub fn with_palette_affordance(mut self, affordance: PaletteAffordance) -> Self {
+        self.palette_affordance = affordance;
+        self
+    }
+
+    pub fn with_palette_risk(mut self, risk: PaletteRisk) -> Self {
+        self.palette_risk = risk;
+        self
     }
 
     pub fn id(&self) -> &CommandId {
@@ -314,6 +395,19 @@ impl CommandDescriptor {
     pub fn origin(&self) -> &CommandOrigin {
         &self.origin
     }
+    pub fn palette_group(&self) -> PaletteGroup {
+        self.palette_group
+    }
+    pub fn palette_affordance(&self) -> PaletteAffordance {
+        if matches!(&self.schema, ArgumentSchema::Enum(_)) {
+            PaletteAffordance::Open
+        } else {
+            self.palette_affordance
+        }
+    }
+    pub fn palette_risk(&self) -> PaletteRisk {
+        self.palette_risk
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +416,7 @@ pub struct GroupDescriptor {
     path: CommandPath,
     summary: Arc<str>,
     origin: CommandOrigin,
+    palette_group: PaletteGroup,
 }
 
 impl GroupDescriptor {
@@ -339,7 +434,13 @@ impl GroupDescriptor {
             path,
             summary: Arc::from(summary.as_ref()),
             origin,
+            palette_group: PaletteGroup::Configure,
         })
+    }
+
+    pub fn with_palette_group(mut self, group: PaletteGroup) -> Self {
+        self.palette_group = group;
+        self
     }
 
     pub fn id(&self) -> &GroupId {
@@ -353,6 +454,9 @@ impl GroupDescriptor {
     }
     pub fn origin(&self) -> &CommandOrigin {
         &self.origin
+    }
+    pub fn palette_group(&self) -> PaletteGroup {
+        self.palette_group
     }
 }
 
@@ -574,6 +678,115 @@ impl CommandRegistry {
         items
     }
 
+    /// Palette-only command discovery in stable display order. The shipped
+    /// completion contract is intentionally left in [`Self::completion`]; this
+    /// matcher is opt-in at the screen boundary so Tab completion and every
+    /// flag-off palette keep their existing prefix behavior.
+    pub fn palette_completion(&self, path: &CommandPath, prefix: &str) -> Vec<CompletionItem> {
+        let mut matches = self.palette_matches(path, prefix);
+        matches.sort_by_key(|candidate| (candidate.group.order(), candidate.source_order));
+        matches
+            .into_iter()
+            .map(|candidate| candidate.item)
+            .collect()
+    }
+
+    /// Return the best match without changing the display order of the
+    /// candidate list. Match quality chooses the initial selection; navigation
+    /// then advances through the rows in the order the renderer shows them.
+    pub fn palette_best_match(&self, path: &CommandPath, prefix: &str) -> Option<CompletionItem> {
+        let mut matches = self.palette_matches(path, prefix);
+        matches.sort_by_key(|candidate| {
+            palette_rank(candidate.group, &candidate.indices, candidate.source_order)
+        });
+        matches.into_iter().next().map(|candidate| candidate.item)
+    }
+
+    /// Return the character positions the palette matcher highlights for one
+    /// candidate. Keeping this beside [`Self::palette_completion`] ensures the
+    /// row renderer and the reducer use the same subsequence definition.
+    pub fn palette_match_indices(&self, item: &CompletionItem, prefix: &str) -> Option<Vec<usize>> {
+        palette_match_indices_for(self.palette_item_name(item)?, prefix)
+    }
+
+    /// Suggest a few close root/child names when a fuzzy query has no result.
+    /// This is deliberately a small local edit-distance calculation: the
+    /// no-match path is infrequent, and a dependency for spelling suggestions
+    /// would cost more than the feature is worth.
+    pub fn palette_near_misses(
+        &self,
+        path: &CommandPath,
+        prefix: &str,
+        limit: usize,
+    ) -> Vec<CompletionItem> {
+        let mut ranked = Vec::new();
+        let mut source_order = 0usize;
+        for group in &self.groups {
+            if is_immediate_child(group.path(), path)
+                && let Some(segment) = group.path().segment(path.segment_count())
+            {
+                ranked.push((
+                    edit_distance(segment, prefix),
+                    group.palette_group().order(),
+                    source_order,
+                    CompletionItem::Group(group.id().clone()),
+                ));
+            }
+            source_order += 1;
+        }
+        for command in &self.commands {
+            if is_immediate_child(command.path(), path)
+                && let Some(segment) = command.path().segment(path.segment_count())
+            {
+                ranked.push((
+                    edit_distance(segment, prefix),
+                    command.palette_group().order(),
+                    source_order,
+                    CompletionItem::Command(command.id().clone()),
+                ));
+            }
+            source_order += 1;
+        }
+        ranked.sort_by_key(|(distance, group, source, _)| (*distance, *group, *source));
+        ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, _, item)| item)
+            .collect()
+    }
+
+    pub fn palette_group(&self, item: &CompletionItem) -> Option<PaletteGroup> {
+        match item {
+            CompletionItem::Group(id) => self.group(id).map(GroupDescriptor::palette_group),
+            CompletionItem::Command(id) => self.command(id).map(CommandDescriptor::palette_group),
+            CompletionItem::ArgumentValue { command, .. } => {
+                self.command(command).map(CommandDescriptor::palette_group)
+            }
+        }
+    }
+
+    pub fn palette_affordance(&self, item: &CompletionItem) -> Option<PaletteAffordance> {
+        match item {
+            CompletionItem::Group(_) => Some(PaletteAffordance::Open),
+            CompletionItem::Command(id) => {
+                self.command(id).map(CommandDescriptor::palette_affordance)
+            }
+            CompletionItem::ArgumentValue { command, .. } => self
+                .command(command)
+                .map(CommandDescriptor::palette_affordance),
+        }
+    }
+
+    pub fn palette_risk(&self, item: &CompletionItem) -> Option<PaletteRisk> {
+        match item {
+            CompletionItem::Group(_) => Some(PaletteRisk::None),
+            CompletionItem::Command(id) => self.command(id).map(CommandDescriptor::palette_risk),
+            CompletionItem::ArgumentValue { command, .. } => {
+                self.command(command).map(CommandDescriptor::palette_risk)
+            }
+        }
+    }
+
     pub fn argument_values(&self, command: &CommandId, prefix: &str) -> Vec<CompletionItem> {
         let Some(descriptor) = self.command(command) else {
             return Vec::new();
@@ -591,6 +804,121 @@ impl CommandRegistry {
             })
             .collect()
     }
+
+    fn palette_item_name<'a>(&'a self, item: &'a CompletionItem) -> Option<&'a str> {
+        match item {
+            CompletionItem::Group(id) => self
+                .group(id)
+                .and_then(|descriptor| descriptor.path().last_segment()),
+            CompletionItem::Command(id) => self
+                .command(id)
+                .and_then(|descriptor| descriptor.path().last_segment()),
+            CompletionItem::ArgumentValue { value, .. } => Some(value.as_ref()),
+        }
+    }
+
+    fn palette_matches(&self, path: &CommandPath, prefix: &str) -> Vec<PaletteMatch> {
+        let mut matches = Vec::new();
+        let mut source_order = 0usize;
+
+        for group in &self.groups {
+            if is_immediate_child(group.path(), path)
+                && let Some(segment) = group.path().segment(path.segment_count())
+                && let Some(indices) = palette_match_indices_for(segment, prefix)
+            {
+                matches.push(PaletteMatch {
+                    group: group.palette_group(),
+                    indices,
+                    source_order,
+                    item: CompletionItem::Group(group.id().clone()),
+                });
+            }
+            source_order += 1;
+        }
+        for command in &self.commands {
+            if is_immediate_child(command.path(), path)
+                && let Some(segment) = command.path().segment(path.segment_count())
+                && let Some(indices) = palette_match_indices_for(segment, prefix)
+            {
+                matches.push(PaletteMatch {
+                    group: command.palette_group(),
+                    indices,
+                    source_order,
+                    item: CompletionItem::Command(command.id().clone()),
+                });
+            }
+            source_order += 1;
+        }
+        matches
+    }
+}
+
+fn is_immediate_child(path: &CommandPath, parent: &CommandPath) -> bool {
+    path.segment_count() == parent.segment_count() + 1 && path.starts_with_path(parent)
+}
+
+struct PaletteMatch {
+    group: PaletteGroup,
+    indices: Vec<usize>,
+    source_order: usize,
+    item: CompletionItem,
+}
+
+fn palette_rank(
+    group: PaletteGroup,
+    indices: &[usize],
+    source_order: usize,
+) -> (usize, usize, usize, usize, usize) {
+    let prefix_rank = usize::from(
+        !indices
+            .iter()
+            .enumerate()
+            .all(|(index, matched)| index == *matched),
+    );
+    let gaps = indices
+        .windows(2)
+        .map(|pair| pair[1].saturating_sub(pair[0] + 1))
+        .sum();
+    let span = indices
+        .last()
+        .zip(indices.first())
+        .map_or(0, |(last, first)| last.saturating_sub(*first));
+    (prefix_rank, gaps, span, group.order(), source_order)
+}
+
+fn palette_match_indices_for(candidate: &str, prefix: &str) -> Option<Vec<usize>> {
+    if prefix.is_empty() {
+        return Some(Vec::new());
+    }
+    let query = prefix.chars().collect::<Vec<_>>();
+    let mut query_index = 0usize;
+    let mut matches = Vec::with_capacity(query.len());
+    for (candidate_index, candidate_character) in candidate.chars().enumerate() {
+        if candidate_character.eq_ignore_ascii_case(&query[query_index]) {
+            matches.push(candidate_index);
+            query_index += 1;
+            if query_index == query.len() {
+                return Some(matches);
+            }
+        }
+    }
+    None
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let right = right.chars().collect::<Vec<_>>();
+    let mut previous = (0..=right.len()).collect::<Vec<_>>();
+    for (left_index, left_character) in left.chars().enumerate() {
+        let mut current = vec![left_index + 1; right.len() + 1];
+        for (right_index, right_character) in right.iter().enumerate() {
+            let substitution = usize::from(!left_character.eq_ignore_ascii_case(right_character));
+            current[right_index + 1] = (previous[right_index + 1] + 1)
+                .min(current[right_index] + 1)
+                .min(previous[right_index] + substitution);
+        }
+        previous = current;
+    }
+    previous[right.len()]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -820,6 +1148,26 @@ mod tests {
                 CompletionItem::Group(GroupId::new("pluto.test.group.internal").unwrap()),
                 CompletionItem::Command(CommandId::new("pluto.test.command.deep").unwrap()),
             ]
+        );
+    }
+
+    #[test]
+    fn palette_completion_uses_display_order_and_best_match_prefers_prefix() {
+        let registry = test_registry();
+
+        assert_eq!(
+            registry.palette_completion(&CommandPath::root(), "d"),
+            vec![
+                CompletionItem::Command(CommandId::new(DIFF_COMMAND).unwrap()),
+                CompletionItem::Group(GroupId::new("pluto.provider").unwrap()),
+                CompletionItem::Command(CommandId::new(EXPAND_COMMAND).unwrap()),
+            ]
+        );
+        assert_eq!(
+            registry.palette_best_match(&CommandPath::root(), "d"),
+            Some(CompletionItem::Command(
+                CommandId::new(DIFF_COMMAND).unwrap()
+            ))
         );
     }
 
