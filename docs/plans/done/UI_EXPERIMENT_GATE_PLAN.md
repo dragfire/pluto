@@ -536,7 +536,7 @@ consumer.
 | `terminal-blocks` | **Shipped.** `BudgetExhausted` and `Faulted` render as blocks stating cause, what survived, and the recovering key | `components/transcript/render.rs`, `screen.rs` | Faulted states the engine's real rule: `Faulted + Prompt → AwaitingLlm`. `PromptTurnCancelled` was left out of scope |
 | `palette-groups` | **Shipped.** Grouped root, `▸`/`⚠` glyphs, subsequence match, three-way availability | `command/builtins.rs`, `components/palette.rs` | Availability is a typed enum (`Available` / `Deferred(reason)` / `Refused(reason)`), never a bool |
 | `unified-pickers` | palette, model, agent, session, permissions share one component and one hint vocabulary | `components/picker.rs`, `filter_list.rs`, the five `*_picker.rs` | Phase 5; land after `palette-groups` so the vocabulary is settled |
-| `state-band` | pinned state rows above the composer; transcript becomes pure history | `view/layout.rs`, new `components/state_band.rs` | Highest risk: variable-height live region. Sweep arm is mandatory, not optional |
+| `state-band` | pinned state rows above the composer; transcript becomes pure history | `view/layout.rs`, new `components/state_band.rs` | Highest risk: variable-height live region. Sweep arm is mandatory, not optional. **Classified Default** (§7.5): it replaces the inline rail rather than coexisting, so it must answer for narrow/short terminals itself |
 
 ## Phase 7 — graduation and retirement (the final phase)
 
@@ -565,11 +565,23 @@ retiring it:
 | **Setting** | A real preference — screen height, working style | Becomes a durable `[ui]` key with a `/`-command; flag deleted |
 | **Deleted** | Did not earn its complexity | Everything deleted, new goldens included |
 
-`state-band` is the likeliest **Setting**: a pinned band versus the inline rail
-is a tradeoff against terminal height, not a right answer. Decide that *before*
-implementing it — if it is a Setting, build it as a `/layout` variant behind
-the flag and graduate the flag away immediately rather than letting muscle
-memory form around an experiment name.
+`state-band` was the obvious candidate for **Setting** — a pinned band versus
+the inline rail is a tradeoff against terminal height. It was nevertheless
+**decided as Default on 2026-08-22**, before implementation, which is the point
+at which such a call is cheap. The consequence is deliberate and constrains
+Phase 6: there is no fallback layout to keep the band honest, so the band must
+answer for narrow and short terminals itself rather than deferring to the rail.
+
+The cost being accepted, from the design study: the band occupies 3–9 live-tail
+rows against the inline rail's 1–3, and degrades rather than holding at 20
+columns. On a 24-row terminal a long approval band plus a composer is most of
+the screen. Phase 6 owns that problem; "the user can switch back" is not
+available as an answer.
+
+The general rule this decision applied still stands for future flags: classify
+before implementing. A flag classified as Setting should be built as a durable
+`/`-command variant behind the experiment and have its flag retired the day it
+lands, rather than letting muscle memory form around an experiment name.
 
 ### 7.3 The retirement graveyard — the part that is not mechanical
 
@@ -651,7 +663,12 @@ a document someone has to remember to open:
   vocabulary. That consumption *is* the evidence the vocabulary settled.
 - **`unified-pickers`** → Default, once all five surfaces are on it and no
   surface needed an escape hatch.
-- **`state-band`** → classify Setting vs Default before implementation, per 7.2.
+- **`state-band`** → **Default. Decided 2026-08-22, before implementation.**
+  It is not a preference: the pinned band replaces the inline rail rather than
+  sitting beside it, so Phase 6 deletes the rail's live rendering at graduation
+  instead of keeping both behind a switch. Graduates once it has held a long
+  tool-heavy turn on a short terminal without the composer being pushed off
+  screen. The cost this accepts is stated in 7.2.
 
 ### 7.6 Tests
 
