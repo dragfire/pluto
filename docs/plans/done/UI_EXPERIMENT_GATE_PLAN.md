@@ -1,8 +1,16 @@
 # UI Experiment Gate — Implementation Plan
 
 ## Status
-Implemented 2026-08-22. Phases 1, 2, 3 and 4 are shipped; Phases 5–6 remain
-registered only and were intentionally not implemented from this plan.
+Implemented 2026-08-22. Phases 1–5 are shipped. Phase 6 (`state-band`) is the
+last experiment and has a handoff but no code; Phase 7 (graduation and
+retirement) has not started and is what removes the flags all of these add.
+
+Per-phase handoffs carry the detail this document deliberately does not:
+`docs/plans/done/UNIFIED_PICKERS_HANDOFF.md` (shipped) and
+`docs/plans/STATE_BAND_HANDOFF.md` (not started). The Phase 2, 3 and 4 handoffs were written
+outside the repository and are gone; their commits (`2587dc2`, `f2f2309`,
+`0ac4b77`) and this document are what survive of them. Write later handoffs
+here, not in a scratch directory.
 
 Phase 3 (`terminal-blocks`) shipped 2026-08-21 from its own handoff, not from
 the low-resolution row in the table below. It added four snapshots and modified
@@ -13,7 +21,25 @@ Phase 4 (`palette-groups`) deliberately shipped before the table's original
 Phase 4 (`unified-pickers`) on 2026-08-22. The grouped palette establishes the
 shared hint vocabulary and availability language that the five picker surfaces
 must consume; implementing the listed order would have built that component
-twice. `unified-pickers` is now Phase 5 and remains the next experiment.
+twice. `unified-pickers` became Phase 5.
+
+Phase 5 (`unified-pickers`) shipped 2026-08-22 and is the one phase where a
+pre-existing snapshot legitimately moved. Its `OpenPicker` sweep step was
+initially gated behind the experiment; ungating it — the experiment selects the
+renderer, not whether the overlay exists — immediately failed the sweep on the
+**legacy** path, with every flag false. Picker titles were emitted as unbounded
+styled spans and bypassed row truncation, so `/model`, `/permissions` and
+`/agent` wrote past the terminal's wrap-pending column at narrow widths. That
+defect predates this plan. The fix moved
+`pluto_cli__ui__view__tests__agent-picker-20.snap`, three named seeds in
+`ui::regression_seeds` record it, and the generated proptest seed is committed.
+
+Standing gap across Phases 3, 4 and 5: none shipped the mutation report
+§2.6 requires, and it was raised in review each time. Every mutation
+verifying those phases was run by the reviewer instead. The requirement is not
+bookkeeping — it exists to catch what a reviewer does not think to try, and on
+Phase 3 an author-drawn mutation found a hardcoded indent that no test was
+looking for.
 
 Phase 1 and Phase 2 were implemented in one working-tree change rather than
 separate review commits, so the plan's requested independent review boundary
@@ -535,8 +561,8 @@ consumer.
 |---|---|---|---|
 | `terminal-blocks` | **Shipped.** `BudgetExhausted` and `Faulted` render as blocks stating cause, what survived, and the recovering key | `components/transcript/render.rs`, `screen.rs` | Faulted states the engine's real rule: `Faulted + Prompt → AwaitingLlm`. `PromptTurnCancelled` was left out of scope |
 | `palette-groups` | **Shipped.** Grouped root, `▸`/`⚠` glyphs, subsequence match, three-way availability | `command/builtins.rs`, `components/palette.rs` | Availability is a typed enum (`Available` / `Deferred(reason)` / `Refused(reason)`), never a bool |
-| `unified-pickers` | palette, model, agent, session, permissions share one component and one hint vocabulary | `components/picker.rs`, `filter_list.rs`, the five `*_picker.rs` | Phase 5; land after `palette-groups` so the vocabulary is settled |
-| `state-band` | pinned state rows above the composer; transcript becomes pure history | `view/layout.rs`, new `components/state_band.rs` | Highest risk: variable-height live region. Sweep arm is mandatory, not optional. **Classified Default** (§7.5): it replaces the inline rail rather than coexisting, so it must answer for narrow/short terminals itself |
+| `unified-pickers` | **Shipped.** palette, model, agent, session, permissions share one component and one hint vocabulary | `components/picker.rs`, `filter_list.rs`, the five `*_picker.rs` | `›` owns selection, trailing `▸` keeps "opens a second stage". `provider_setup`, `plan_handoff` and the status-line editor stay out: different input grammars and failure semantics |
+| `state-band` | **Next.** pinned state rows above the composer; transcript becomes pure history — see `docs/plans/STATE_BAND_HANDOFF.md` | `view/layout.rs`, new `components/state_band.rs` | Highest risk: variable-height live region. Sweep arm is mandatory, not optional. **Classified Default** (§7.5): it replaces the inline rail rather than coexisting, so it must answer for narrow/short terminals itself |
 
 ## Phase 7 — graduation and retirement (the final phase)
 
