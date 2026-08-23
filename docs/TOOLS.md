@@ -73,7 +73,15 @@ has not been read whole, or that has changed since it was read, is refused
 before any hunk is resolved — an anchor is a claim about bytes on disk, and
 neither case supports the claim. A `read_file`, a `write_file`, or a preceding
 `edit_file` all satisfy it, as does passing an `expected_sha256` that matches,
-which is the route for a caller working from ranged reads. The check and the
+which is the route for a caller working from ranged reads.
+
+A read that stops before the end of the file establishes nothing, and this is
+the usual reason an edit is refused after the content was plainly on screen.
+Both a ranged read and one cut off by the output budget stop early, so neither
+computes the whole-file digest the gate checks; repeating either does not help.
+Set `include_metadata: true` on a read of a file you intend to edit — it walks
+to the end and records the revision without resending the file — or pass
+`expected_sha256`. Reads that stop early say so in their output. The check and the
 post-write refresh both happen under the path's mutation lock, so concurrent
 edits to one file are judged against each other rather than against a digest a
 sibling has already superseded.
