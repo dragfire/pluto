@@ -1200,12 +1200,41 @@ impl AgentRunner {
                 // One clock reading for the whole batch, so two calls in one
                 // response cannot land on opposite sides of a rule's expiry.
                 let now = SystemTime::now();
-                let requirements = calls.iter().try_for_each(|call| {
-                    if let Some(reason) = self
+                // A call whose arguments will not parse cannot be classified
+                // for approval — but that is not a turn-ending fault, and it
+                // must not become one just because the error surfaced here
+                // rather than at dispatch a few states later.
+                //
+                // Skipping it is safe *because* the dispatch loop fails closed:
+                // a call with no `approval_reasons` entry is granted
+                // `ExecutionGrant::sandboxed()`, and `execute_call` parses the
+                // same arguments again and fails before anything runs. The
+                // model then receives `ToolFailed` carrying the parse error and
+                // can reissue the call, which is the whole recovery this
+                // restores. Routing it through the existing path rather than
+                // reporting the failure here keeps one description of what a
+                // failed call looks like.
+                //
+                // Per call, not per batch: one unusable entry must not discard
+                // the usable ones beside it.
+                for call in calls {
+                    let requirement = match self
                         .tools
-                        .execution_requirement(call, &self.execution_context)?
-                        .approval_reason()
+                        .execution_requirement(call, &self.execution_context)
                     {
+                        Ok(requirement) => requirement,
+                        Err(error) => {
+                            tracing::warn!(
+                                call_id = %call.id.as_str(),
+                                tool = %call.name,
+                                %error,
+                                "tool call could not be classified for approval; \
+                                 dispatching sandboxed so the failure reaches the model"
+                            );
+                            continue;
+                        }
+                    };
+                    if let Some(reason) = requirement.approval_reason() {
                         let key = self.tools.grant_key(call);
                         approval_reasons.insert(
                             call.id.clone(),
@@ -1219,11 +1248,6 @@ impl AgentRunner {
                             ),
                         );
                     }
-                    Ok::<_, crate::tools::ToolError>(())
-                });
-                if let Err(error) = requirements {
-                    input = AgentInput::LlmFailed(AgentError::from(error));
-                    approval_reasons.clear();
                 }
             }
 

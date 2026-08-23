@@ -59,6 +59,24 @@ impl Turn {
 
     /// Add a tool call. Chainable, so a turn can request several at once —
     /// which is worth testing, since a real model batches them.
+    /// Script a call whose arguments are a raw JSON string rather than a
+    /// `Value`. `serde_json::Value` silently collapses duplicate keys, so a
+    /// malformed object — the shape a confused model actually emits — cannot be
+    /// expressed any other way.
+    pub fn calling_raw(
+        mut self,
+        name: impl Into<String>,
+        id: impl Into<String>,
+        args: impl Into<String>,
+    ) -> Self {
+        self.tool_calls.push(ScriptedCall {
+            id: id.into(),
+            name: name.into(),
+            args: args.into(),
+        });
+        self
+    }
+
     pub fn calling(
         mut self,
         name: impl Into<String>,

@@ -101,6 +101,49 @@ fn a_failing_tool_is_reported_and_the_session_recovers() {
     );
 }
 
+/// A model that emits a malformed tool call — here duplicate JSON keys, which
+/// `serde` rejects — must be told so and allowed to correct itself. The
+/// argument error surfaces during approval classification, one step before
+/// dispatch, and that site propagated it into `AgentState::Faulted`: a
+/// recoverable mistake ended the turn. The dispatch path a few lines later
+/// always handled the identical `ToolError` as `ToolFailed`.
+#[test]
+fn a_malformed_tool_call_is_reported_to_the_model_rather_than_faulting_the_turn() {
+    let mock = MockLlm::serving(&[
+        Turn::text("Listing.").calling_raw(
+            "bash",
+            "b1",
+            r#"{"command":"echo one","command":"echo two"}"#,
+        ),
+        Turn::text("I sent duplicate arguments; retrying."),
+    ]);
+    let run = Headless::new(&mock).run("list the directory twice");
+
+    let result = run.tool_result("bash").unwrap_or_else(|| {
+        panic!(
+            "the malformed call never produced a result:\n{}",
+            run.summary()
+        )
+    });
+    assert_eq!(result.status, "error", "{}", run.summary());
+    assert!(
+        result.output.contains("duplicate field"),
+        "the model was not told what was wrong with its arguments:\n{}",
+        run.summary()
+    );
+    assert!(
+        run.assistant_text().contains("retrying"),
+        "the model never got a second request to correct itself:\n{}",
+        run.summary()
+    );
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "a malformed tool call ended the turn instead of being reported:\n{}",
+        run.summary()
+    );
+}
+
 /// A model that never stops calling tools must be stopped by the budget, not by
 /// running forever.
 #[test]
