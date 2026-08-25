@@ -2259,6 +2259,10 @@ fn state_band_names_compact_reasoning_instead_of_generic_working() {
             .any(|line| line.contains("Inspecting the active stream")),
         "the state band exposed the compact reasoning body: {rows:#?}"
     );
+    assert!(
+        !rows.iter().any(|line| line.contains("Working…")),
+        "the activity rail duplicated the state band's thinking status: {rows:#?}"
+    );
 }
 
 /// The state band's activity glyph is the only continuously moving part of a

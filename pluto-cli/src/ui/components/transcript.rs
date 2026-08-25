@@ -134,7 +134,6 @@ impl TranscriptView {
         let has_activity_live = !live_spans.is_empty();
         let mut activity_detail = match ctx.env.screen.live() {
             crate::ui::screen::LiveContent::ToolCallPreparation(_)
-            | crate::ui::screen::LiveContent::Activity(_)
             | crate::ui::screen::LiveContent::Markdown(_)
             | crate::ui::screen::LiveContent::Error(_)
             | crate::ui::screen::LiveContent::BudgetExhausted { .. }
@@ -145,6 +144,29 @@ impl TranscriptView {
             | crate::ui::screen::LiveContent::ActivityReceipt(_)
             | crate::ui::screen::LiveContent::ActivityExpanded(_)
             | crate::ui::screen::LiveContent::ReasoningExpanded(_) => {
+                render_item_with_policy_for_activity_rail(
+                    ctx.env.screen.live(),
+                    ctx.width,
+                    ctx.env.screen.tick,
+                    liveness,
+                    ctx.theme,
+                    ctx.env.screen.layout,
+                    ctx.env.screen.experiments(),
+                )
+            }
+            // The state band already reports this model phase. A generic
+            // `Working…` rail row adds no activity detail and makes the two
+            // surfaces announce the same fact with different words. Keep a
+            // pinned reasoning headline when one exists, but hide the
+            // incomplete/empty fallback here.
+            crate::ui::screen::LiveContent::Activity(activity)
+                if activity.calls.is_empty()
+                    && activity.preparing.is_none()
+                    && activity.heading.is_none() =>
+            {
+                Vec::new()
+            }
+            crate::ui::screen::LiveContent::Activity(_) => {
                 render_item_with_policy_for_activity_rail(
                     ctx.env.screen.live(),
                     ctx.width,
