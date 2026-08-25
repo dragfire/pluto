@@ -3,5 +3,5 @@ source: pluto-cli/src/ui/view/tests.rs
 expression: text
 ---
 ❯ inspect the state-band boundary
-◇ contacting claude-opus-5 · 1.4s
+◆ contacting claude-opus-5 · 1.4s
 ❯

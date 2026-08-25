@@ -2448,7 +2448,7 @@ fn state_band_narrow_connecting_keeps_the_clock_and_region_order() {
     );
     let band = lines_in(&frame, Region::StateBand).join("\n");
     assert!(
-        band.contains("◇ contacting · 1.4s"),
+        band.contains("contacting · 1.4s"),
         "narrow state line dropped its elapsed clock: {band:?}"
     );
     assert!(

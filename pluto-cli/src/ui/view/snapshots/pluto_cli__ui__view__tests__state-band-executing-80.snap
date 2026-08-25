@@ -3,7 +3,7 @@ source: pluto-cli/src/ui/view/tests.rs
 expression: text
 ---
 ❯ inspect the state-band boundary
-◇ 5 of 5 running
+◆ 5 of 5 running
 esc aborts · completed results are kept
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯ draft while the batch finishes                                             │

@@ -15,6 +15,12 @@ use pluto_tui::markdown::Row;
 use pluto_tui::render::Region;
 use pluto_tui::text::{styled, truncate_plain, wrap_styled};
 
+/// A quiet, single-cell pulse for work the user can still interrupt. Keeping
+/// every frame one column wide lets narrow state bands reuse their existing
+/// fitting policy without a layout jump.
+const ACTIVITY_MARKER_FRAMES: [&str; 4] = ["◇", "◈", "◆", "◈"];
+const ACTIVITY_MARKER_HOLD_TICKS: usize = 3;
+
 /// The volatile state strip selected by the `state-band` experiment.
 #[derive(Debug)]
 pub struct StateBandView;
@@ -223,7 +229,8 @@ fn ordinary_rows(
     color: crossterm::style::Color,
     max_rows: usize,
 ) -> Vec<Row> {
-    let headline = vec![styled(&fit_headline(ctx, headlines), color)];
+    let headline = animate_activity_marker(ctx.env.screen.tick, &fit_headline(ctx, headlines));
+    let headline = vec![styled(&headline, color)];
     if max_rows == 1 || matches!(ctx.env.screen.layout, UiLayout::Zen) {
         return vec![headline];
     }
@@ -234,6 +241,14 @@ fn ordinary_rows(
             ctx.theme.muted,
         )],
     ]
+}
+
+fn animate_activity_marker(tick: usize, headline: &str) -> String {
+    let Some(suffix) = headline.strip_prefix('◇') else {
+        return headline.to_string();
+    };
+    let frame = (tick / ACTIVITY_MARKER_HOLD_TICKS) % ACTIVITY_MARKER_FRAMES.len();
+    format!("{}{suffix}", ACTIVITY_MARKER_FRAMES[frame])
 }
 
 /// Drop optional state subjects as a whole before truncating. A clipped model
@@ -368,5 +383,35 @@ fn format_elapsed(elapsed: Duration) -> String {
         format!("{seconds}s")
     } else {
         format!("{seconds}.{tenths}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ACTIVITY_MARKER_FRAMES, animate_activity_marker};
+    use pluto_tui::geometry::str_width;
+
+    #[test]
+    fn activity_marker_pulses_in_place() {
+        let frames = [0, 3, 6, 9]
+            .into_iter()
+            .map(|tick| animate_activity_marker(tick, "◇ Thinking · 20s"))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            frames,
+            vec![
+                "◇ Thinking · 20s",
+                "◈ Thinking · 20s",
+                "◆ Thinking · 20s",
+                "◈ Thinking · 20s",
+            ]
+        );
+        assert!(
+            ACTIVITY_MARKER_FRAMES
+                .iter()
+                .all(|marker| str_width(marker) == 1),
+            "a pulse frame would shift narrow state-band layout"
+        );
     }
 }
