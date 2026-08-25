@@ -165,6 +165,18 @@ impl ToolCallAssembler {
         entry.name.push_str(&name);
     }
 
+    /// The name assembled so far for one provider-local call position.
+    ///
+    /// The caller uses this only to report that the provider is still sending
+    /// a call. It is intentionally separate from `assemble`: a non-empty name
+    /// does not make the call valid or executable.
+    pub fn name(&self, index: u32) -> Option<&str> {
+        self.calls
+            .get(&index)
+            .map(|call| call.name.as_str())
+            .filter(|name| !name.is_empty())
+    }
+
     pub fn push_args(&mut self, index: u32, args: String) {
         let entry = self.calls.entry(index).or_default();
         entry.args.push_str(&args);

@@ -504,6 +504,7 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
         // first added.
         event @ (AgentEvent::TextChunk(_)
         | AgentEvent::ReasoningChunk(_)
+        | AgentEvent::ToolCallPreparing { .. }
         | AgentEvent::ApprovalRequested { .. }
         | AgentEvent::ToolBatch { .. }
         | AgentEvent::ToolStarted { .. }

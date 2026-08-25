@@ -89,6 +89,14 @@ pub enum StreamEvent {
     // A chunk of Reasoning (CoT) text
     ReasoningChunk(String),
 
+    /// A non-executable tool call while the provider is still assembling it.
+    ///
+    /// `name` is the complete name seen so far and can therefore be partial.
+    /// Arguments deliberately do not cross this boundary: they can be large,
+    /// secret-bearing, and are not valid until the completed [`ToolCalls`]
+    /// event arrives. Consumers may use this only as a liveness signal.
+    ToolCallDraft(ToolCallDraft),
+
     ToolCalls(Vec<ToolCall>),
 
     // Terminal event: stream is complete
@@ -154,6 +162,19 @@ pub struct ToolCall {
     pub id: ToolCallId,
     pub name: String,
     pub args: String,
+}
+
+/// The provider-neutral, safe-to-display portion of an incrementally decoded
+/// tool call.
+///
+/// This is deliberately not a [`ToolCall`]: a draft has no execution meaning,
+/// may have only a partial name, and never carries arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallDraft {
+    /// Provider-local position in the current response's tool-call list.
+    pub index: u32,
+    /// The tool name accumulated so far. May be partial.
+    pub name: String,
 }
 
 pub type TokenStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;

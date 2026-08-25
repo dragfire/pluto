@@ -12,7 +12,7 @@ use crate::ui::command::test_registry;
 use crate::ui::contract::{Key, Reducer, UiEffect, UiEvent};
 use crate::ui::experiments::{Experiment, Experiments};
 use crate::ui::frame::ScreenCompile;
-use crate::ui::screen::Screen;
+use crate::ui::screen::{ActivityDetail, Screen};
 use crate::ui::state::UiState;
 use crate::ui::test_utils::norm;
 use crate::ui::view;
@@ -38,6 +38,59 @@ fn assert_frame_fits_terminal(screen: &Screen, terminal_width: u16) {
             "picker line reached the final terminal column: {text:?}"
         );
     }
+}
+
+/// Manual repro: a generated file arrives as hidden tool-call arguments. The
+/// status must appear before the call has complete arguments or is allowed to
+/// execute, and the real execution row must replace it afterwards.
+#[test]
+fn file_tool_draft_is_visible_before_tool_execution() {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Compact);
+    screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
+    screen.set_input("build the browser shell");
+    assert_eq!(
+        screen.submit_input().as_deref(),
+        Some("build the browser shell")
+    );
+
+    screen.on_event(AgentEvent::ToolCallPreparing {
+        name: "write_file".into(),
+    });
+    let preparing = view::layout(&screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        preparing.contains("Preparing file change…"),
+        "streaming file arguments were invisible: {preparing:?}"
+    );
+    assert!(
+        !preparing.contains("Writing src/app.html"),
+        "the UI claimed execution before ToolStarted: {preparing:?}"
+    );
+
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "write-browser-shell".into(),
+        name: "write_file".into(),
+        args: r#"{"absolute_path":"src/app.html","content":"<main/>"}"#.into(),
+    });
+    let writing = view::layout(&screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        writing.contains("Writing src/app.html"),
+        "real tool execution did not replace preparation: {writing:?}"
+    );
+    assert!(
+        !writing.contains("Preparing file change"),
+        "preparation leaked past ToolStarted: {writing:?}"
+    );
 }
 
 /// The grouped palette adds headers only at render time. This seed drives the

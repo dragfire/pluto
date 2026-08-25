@@ -50,6 +50,10 @@ pub enum LiveContent {
         label: String,
         detail: Option<SpinnerDetail>,
     },
+    /// A provider has named a file-mutation tool but has not yet completed its
+    /// arguments, so it cannot be approved or executed. Volatile only: this
+    /// must never become transcript history.
+    ToolCallPreparation(ToolCallPreparation),
     Markdown(String),
     Reasoning(ReasoningState),
     /// A compact record of reasoning that was collapsed when answer tokens
@@ -170,10 +174,24 @@ pub struct ActivityCall {
     pub(crate) workspace_root: Option<std::sync::Arc<std::path::Path>>,
 }
 
+/// A safe-to-render phase before a tool call has complete arguments or may be
+/// dispatched. This is intentionally closed: adding another pre-execution
+/// status must choose its own rendering and lifecycle rather than reusing the
+/// file-mutation wording by accident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCallPreparation {
+    FileMutation,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityState {
     pub(crate) reasoning: ReasoningState,
     pub(crate) calls: Vec<ActivityCall>,
+    /// A safe, bounded status for a file tool whose arguments are still
+    /// streaming. It is cleared before the real call enters `calls` and is
+    /// deliberately excluded from `has_content`, so it can never cement as a
+    /// fictional tool result.
+    pub(crate) preparing: Option<ToolCallPreparation>,
     /// The first complete reasoning sentence is stable for the whole segment.
     /// The reasoning state remains mutable because verbose expansion shows its
     /// latest sentence, but the compact rail must not churn while tools run.
@@ -185,6 +203,7 @@ impl ActivityState {
         Self {
             reasoning: ReasoningState::new(String::new()),
             calls: Vec::new(),
+            preparing: None,
             heading: None,
         }
     }
@@ -196,6 +215,7 @@ impl ActivityState {
         Self {
             reasoning: ReasoningState::new(String::new()),
             calls: Vec::new(),
+            preparing: None,
             heading,
         }
     }
@@ -1424,8 +1444,10 @@ impl Screen {
             LiveContent::Spinner {
                 detail: Some(_), ..
             } => Some("connecting"),
+            LiveContent::ToolCallPreparation(_) => Some("preparing"),
             LiveContent::Reasoning(_) => Some("reasoning"),
             LiveContent::Markdown(_) => Some("writing"),
+            LiveContent::Activity(activity) if activity.preparing.is_some() => Some("preparing"),
             LiveContent::Empty
             | LiveContent::Spinner { detail: None, .. }
             | LiveContent::ThoughtReceipt(_)

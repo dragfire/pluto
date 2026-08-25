@@ -317,6 +317,11 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                         recorder.record(EventData::AssistantDelta { content })?;
                     }
                     AgentEvent::ReasoningChunk(_) => {}
+                    // This is a volatile UI liveness receipt while the model
+                    // assembles hidden tool arguments. Recording it would add
+                    // a non-executable pseudo-call to the stable JSONL schema;
+                    // the real call remains `ToolStarted` below.
+                    AgentEvent::ToolCallPreparing { .. } => {}
                     AgentEvent::ApprovalRequested { request_id, calls } => {
                         // Headless mode has no authenticated human interaction
                         // channel. Fail closed and return tool errors to the

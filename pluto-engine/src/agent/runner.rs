@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::discriminant;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
 use tokio::sync::mpsc;
@@ -45,6 +45,11 @@ use crate::tools::{
 /// Deliberately a floor only: a large explicit budget is the author's decision,
 /// and `MAX_DERIVED_HISTORY_BYTES` already caps the budgets this crate derives.
 const MIN_HISTORY_BYTES: usize = 4 * 1024;
+
+/// File-producing tool calls can stream thousands of argument fragments. A
+/// heartbeat keeps the frontend's volatile preparation state fresh without
+/// turning each hidden JSON fragment into a terminal repaint.
+const TOOL_CALL_DRAFT_HEARTBEAT: Duration = Duration::from_secs(1);
 
 /// Decide whether a call that needs host approval already has it.
 ///
@@ -2042,6 +2047,7 @@ impl AgentRunner {
                 let mut assistant_text = String::new();
                 let mut reasoning_text = String::new();
                 let mut calls = Vec::new();
+                let mut tool_call_drafts: HashMap<u32, (String, Instant)> = HashMap::new();
                 let mut phase = LlmPhase::Connecting;
                 let mut stream = tokio::select! {
                     biased;
@@ -2141,6 +2147,23 @@ impl AgentRunner {
                                     }
                                     reasoning_text.push_str(&chunk);
                                     this.emit(AgentEvent::ReasoningChunk(chunk)).await?;
+                                }
+                                StreamEvent::ToolCallDraft(draft) => {
+                                    let now = Instant::now();
+                                    let should_emit = tool_call_drafts
+                                        .get(&draft.index)
+                                        .is_none_or(|(previous_name, emitted_at)| {
+                                            previous_name != &draft.name
+                                                || now.saturating_duration_since(*emitted_at)
+                                                    >= TOOL_CALL_DRAFT_HEARTBEAT
+                                        });
+                                    if should_emit {
+                                        this.emit(AgentEvent::ToolCallPreparing {
+                                            name: draft.name.clone(),
+                                        })
+                                        .await?;
+                                        tool_call_drafts.insert(draft.index, (draft.name, now));
+                                    }
                                 }
                                 StreamEvent::ToolCalls(mut stream_calls) => calls.append(&mut stream_calls),
                                 StreamEvent::Done { stop_reason, usage } => {

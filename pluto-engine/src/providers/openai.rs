@@ -6,7 +6,7 @@ use crate::{
     history::{Message, Role},
     providers::{
         LlmProvider, LlmRequestOptions, ProviderError, Result, SseStreamParser, StopReason,
-        StreamEvent, TokenStream, TokenUsage, ToolCall,
+        StreamEvent, TokenStream, TokenUsage, ToolCall, ToolCallDraft,
         openai_types::{ChunkDelta, StreamChunk},
         utils::{ThinkSplitter, ToolCallAssembler, stream_sse},
     },
@@ -168,6 +168,7 @@ impl SseStreamParser for OpenAiParser {
         // 1. Process tool calls first
         if let Some(tc_deltas) = &choice.delta.tool_calls {
             for tc_delta in tc_deltas {
+                let mut changed = false;
                 if let Some(id) = &tc_delta.id {
                     self.tc_assembler.push_id(tc_delta.index, id.clone());
                 }
@@ -176,12 +177,25 @@ impl SseStreamParser for OpenAiParser {
                     if let Some(name) = &func.name {
                         self.tc_assembler
                             .push_name(tc_delta.index, name.to_string());
+                        changed = true;
                     }
 
                     if let Some(args) = &func.arguments {
                         self.tc_assembler
                             .push_args(tc_delta.index, args.to_string());
+                        changed = true;
                     }
+                }
+
+                // Arguments frequently contain an entire generated file.
+                // Surface only the assembled name as a provider-neutral
+                // liveness signal; raw arguments must remain private until a
+                // complete `ToolCalls` event reaches the execution boundary.
+                if changed && let Some(name) = self.tc_assembler.name(tc_delta.index) {
+                    events.push(StreamEvent::ToolCallDraft(ToolCallDraft {
+                        index: tc_delta.index,
+                        name: name.to_string(),
+                    }));
                 }
             }
         }
@@ -527,7 +541,7 @@ mod tests {
         encode_messages, models_url, rejection,
     };
     use crate::config::{ReasoningEffort, ReasoningStyle};
-    use crate::providers::LlmRequestOptions;
+    use crate::providers::{LlmRequestOptions, ToolCallDraft};
 
     fn message(role: Role, content: &str, reasoning: Option<&str>) -> Message {
         Message {
@@ -619,6 +633,50 @@ mod tests {
             data: data.to_string(),
             ..Default::default()
         }
+    }
+
+    /// A generated file arrives as tool arguments, not user-visible text. The
+    /// parser must surface only the incremental name until the completed call
+    /// is assembled; exposing the content here would leak a large, possibly
+    /// sensitive payload into a volatile status channel.
+    #[test]
+    fn file_tool_drafts_surface_name_liveness_without_arguments() {
+        let mut parser = OpenAiParser::new();
+
+        let first = parser
+            .parse_event(event(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"write_"}}]}}]}"#,
+            ))
+            .unwrap();
+        assert!(matches!(
+            first.as_slice(),
+            [StreamEvent::ToolCallDraft(ToolCallDraft { index: 0, name })]
+                if name == "write_"
+        ));
+
+        let second = parser
+            .parse_event(event(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"{\"absolute_path\":\"src/app.html\",\"content\":\"<main>generated file</main>\"}"}}]}}]}"#,
+            ))
+            .unwrap();
+        assert!(matches!(
+            second.as_slice(),
+            [StreamEvent::ToolCallDraft(ToolCallDraft { index: 0, name })]
+                if name == "write_file"
+        ));
+
+        let completed = parser
+            .parse_event(event(
+                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ))
+            .unwrap();
+        assert!(matches!(
+            completed.as_slice(),
+            [StreamEvent::ToolCalls(calls)]
+                if calls.len() == 1
+                    && calls[0].name == "write_file"
+                    && calls[0].args.contains("generated file")
+        ));
     }
 
     /// The usage chunk arrives AFTER the one carrying `finish_reason`, in a

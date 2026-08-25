@@ -198,6 +198,17 @@ impl CallClass {
     }
 }
 
+/// Whether a partial provider call can be a large, generated file payload.
+///
+/// This keeps the wire-name classification next to the rest of the closed tool
+/// vocabulary, while the caller chooses its own typed UI state and wording.
+pub(crate) fn is_file_mutation_tool(name: &str) -> bool {
+    matches!(
+        KnownTool::parse(name),
+        Some(KnownTool::EditFile | KnownTool::WriteFile)
+    )
+}
+
 /// Whether this tool's result is a mutation report — a file was changed, and
 /// the diff of that change *is* the result.
 ///

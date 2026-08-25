@@ -9,8 +9,9 @@ use pluto_engine::agent::{
 
 use crate::ui::contract::format_whole_seconds;
 use crate::ui::plan::{PlanExtractError, extract_plan_artifact};
+use crate::ui::toolview;
 
-use super::{ActivityDetail, ActivityState, BusyState, LiveContent, Screen};
+use super::{ActivityDetail, ActivityState, BusyState, LiveContent, Screen, ToolCallPreparation};
 
 impl Screen {
     /// Immediate cancel: preserve whatever the turn already produced, record
@@ -65,7 +66,9 @@ impl Screen {
         match event {
             AgentEvent::TextChunk(chunk) => self.on_text_chunk(chunk),
             AgentEvent::ReasoningChunk(chunk) => self.on_reasoning_chunk(chunk),
+            AgentEvent::ToolCallPreparing { name } => self.on_tool_call_preparing(name),
             AgentEvent::ApprovalRequested { request_id, calls } => {
+                self.transcript.clear_tool_call_preparation();
                 if self.transcript.activity_detail() == ActivityDetail::Verbose {
                     self.transcript.cement_and_replace_live(LiveContent::Empty);
                 } else if !matches!(self.transcript.live(), LiveContent::Activity(_)) {
@@ -133,6 +136,20 @@ impl Screen {
     pub fn on_reasoning_chunk(&mut self, chunk: String) {
         if self.transcript.push_reasoning(chunk) {
             self.reasoning_started_tick = Some(self.tick);
+        }
+        self.mark_busy();
+    }
+
+    /// Render a bounded status while a known file-mutation tool's arguments
+    /// stream. The provider event contains no arguments, so this cannot expose
+    /// an incomplete path or fabricate an executable tool call.
+    pub fn on_tool_call_preparing(&mut self, name: String) {
+        if matches!(self.busy, BusyState::Cancelling) || !self.experiments.phased_llm_live() {
+            return;
+        }
+        if toolview::is_file_mutation_tool(&name) {
+            self.transcript
+                .on_tool_call_preparing(ToolCallPreparation::FileMutation);
         }
         self.mark_busy();
     }

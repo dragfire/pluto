@@ -4,7 +4,7 @@ use crate::ui::contract::{LLM_LIVE_COMPACT_WIDTH, format_whole_seconds};
 use crate::ui::experiments::Experiments;
 use crate::ui::screen::{
     ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow, Rail,
-    ReasoningState, Screen, SpinnerDetail, ToolGroupMember, UiLayout,
+    ReasoningState, Screen, SpinnerDetail, ToolCallPreparation, ToolGroupMember, UiLayout,
 };
 use crate::ui::toolview::{self, tool_view};
 use crossterm::style::Color;
@@ -905,6 +905,9 @@ pub(crate) fn render_item_with_policy(
                 theme.assistant,
             ))
         }
+        LiveContent::ToolCallPreparation(class) => {
+            render_tool_call_preparation(*class, width, tick, theme, layout)
+        }
         // Markdown arrives as semantic rows of styled spans, themed and wrapped
         // in one pass (`ui::markdown`) — not as opaque pre-styled ANSI.
         LiveContent::Markdown(source) => markdown::render(source, width, theme),
@@ -1336,6 +1339,31 @@ fn activity_row(
     }
 }
 
+fn tool_call_preparation_label(preparation: ToolCallPreparation) -> &'static str {
+    match preparation {
+        ToolCallPreparation::FileMutation => "Preparing file change",
+    }
+}
+
+fn render_tool_call_preparation(
+    preparation: ToolCallPreparation,
+    width: u16,
+    tick: usize,
+    theme: &Theme,
+    layout: UiLayout,
+) -> Vec<Row> {
+    let marker = if matches!(layout, UiLayout::Zen) {
+        "·"
+    } else {
+        SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]
+    };
+    rows(themed_wrapped(
+        &format!("{marker} {}…", tool_call_preparation_label(preparation)),
+        width,
+        theme.assistant,
+    ))
+}
+
 /// The volatile row shown while no tool is in flight.
 ///
 /// `ActivityState` keeps two headlines and they answer different questions:
@@ -1366,6 +1394,18 @@ fn render_activity_rail(
     settled: bool,
 ) -> Vec<Row> {
     if activity.calls.is_empty() {
+        if let Some(preparation) = activity.preparing {
+            let label = tool_call_preparation_label(preparation);
+            let marker = if settled {
+                "·"
+            } else {
+                SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]
+            };
+            return vec![vec![styled(
+                &truncate_middle(&format!("{marker} {label}…"), width as usize),
+                theme.assistant,
+            )]];
+        }
         // The heading is pinned and no call row exists yet, so this row is the
         // only thing on screen between the first complete reasoning sentence
         // and the first dispatched tool — a window that spans the rest of the
@@ -1910,6 +1950,7 @@ mod tests {
         let activity = ActivityState {
             reasoning: ReasoningState::new(String::new()),
             calls: vec![call],
+            preparing: None,
             heading: None,
         };
         let rows = render_item(
@@ -1935,6 +1976,7 @@ mod tests {
                 status: Some(ToolStatus::Ok),
                 workspace_root: None,
             }],
+            preparing: None,
             heading: Some("Inspecting the directory.".into()),
         };
         let lines = render_activity_receipt(&activity, 80, &Theme::dark())
@@ -1974,6 +2016,7 @@ mod tests {
                     workspace_root: None,
                 },
             ],
+            preparing: None,
             heading: Some("I’ll inspect the layout.".into()),
         };
         let rendered = render_item(
@@ -2000,6 +2043,7 @@ mod tests {
         let activity = ActivityState {
             reasoning: ReasoningState::new("Inspecting the workspace. ".into()),
             calls: Vec::new(),
+            preparing: None,
             heading: Some("Inspecting the workspace.".into()),
         };
         let rendered = render_item(
@@ -2034,6 +2078,7 @@ mod tests {
         let with_heading = ActivityState {
             reasoning: ReasoningState::new("Inspecting the workspace. ".into()),
             calls: Vec::new(),
+            preparing: None,
             heading: Some("Inspecting the workspace.".into()),
         };
         let resting = row_text(&with_heading, 0);
@@ -2046,6 +2091,7 @@ mod tests {
         let without_heading = ActivityState {
             reasoning: ReasoningState::new(String::new()),
             calls: Vec::new(),
+            preparing: None,
             heading: None,
         };
         assert_ne!(row_text(&without_heading, 0), row_text(&without_heading, 1));
@@ -2058,6 +2104,7 @@ mod tests {
         let activity = ActivityState {
             reasoning: ReasoningState::new("Inspecting the workspace. ".into()),
             calls: Vec::new(),
+            preparing: None,
             heading: Some("Inspecting the workspace.".into()),
         };
         let rendered = render_activity_receipt(&activity, 120, &Theme::dark());
@@ -2070,6 +2117,7 @@ mod tests {
         let mut activity = ActivityState {
             reasoning: ReasoningState::new("Inspecting the workspace. Next".into()),
             calls: Vec::new(),
+            preparing: None,
             heading: Some("Inspecting the workspace.".into()),
         };
         let initial = render_item(
@@ -2116,6 +2164,7 @@ mod tests {
                     workspace_root: None,
                 },
             ],
+            preparing: None,
             heading: None,
         };
         let rendered = render_item(
@@ -2148,6 +2197,7 @@ mod tests {
                 status: Some(ToolStatus::Ok),
                 workspace_root: None,
             }],
+            preparing: None,
             heading: None,
         };
         let rendered = render_item(
@@ -2186,6 +2236,7 @@ mod tests {
                 status: Some(ToolStatus::Ok),
                 workspace_root: None,
             }],
+            preparing: None,
             heading: Some("Fixing the statusline gap.".into()),
         };
         let now_row = |activity: &ActivityState| -> String {
@@ -2239,6 +2290,7 @@ mod tests {
                 status: Some(status),
                 workspace_root: None,
             }],
+            preparing: None,
             heading: None,
         }
     }
@@ -2292,6 +2344,7 @@ mod tests {
                 status: Some(ToolStatus::Err),
                 workspace_root: None,
             }],
+            preparing: None,
             heading: Some("Committing the fix.".into()),
         };
         let rendered = render_activity_receipt(&activity, 100, &theme);
@@ -2331,6 +2384,7 @@ mod tests {
                 status: Some(ToolStatus::Ok),
                 workspace_root: None,
             }],
+            preparing: None,
             heading: None,
         };
         let rendered = render_item(
@@ -2411,6 +2465,7 @@ mod tests {
                     status: Some(status),
                     workspace_root: Some(std::path::PathBuf::from("/w").into()),
                 }],
+                preparing: None,
                 heading: None,
             };
             let rendered = render_activity_receipt(&activity, 120, &theme);
@@ -2456,6 +2511,7 @@ mod tests {
                 status: Some(ToolStatus::Ok),
                 workspace_root: None,
             }],
+            preparing: None,
             heading: None,
         };
         for width in [20u16, 40, 80] {
@@ -2493,6 +2549,7 @@ mod tests {
                     workspace_root: None,
                 },
             ],
+            preparing: None,
             heading: Some("The branch is named feat/ux_tool_call_reasoning_activity.".into()),
         };
         let rendered = render_item(
@@ -2527,6 +2584,7 @@ mod tests {
                 status: Some(ToolStatus::Ok),
                 workspace_root: None,
             }],
+            preparing: None,
             heading: None,
         };
         let rendered = render_item(
@@ -2557,6 +2615,7 @@ mod tests {
         let activity = ActivityState {
             reasoning: ReasoningState::new(String::new()),
             calls,
+            preparing: None,
             heading: Some("Fixing the statusline gap.".into()),
         };
         let lines = render_activity_receipt(&activity, 120, &Theme::dark())
@@ -2592,6 +2651,7 @@ mod tests {
         let activity = ActivityState {
             reasoning: ReasoningState::new(String::new()),
             calls,
+            preparing: None,
             heading: Some("Inspecting the files.".into()),
         };
         let lines = render_activity_receipt(&activity, 120, &Theme::dark())
@@ -2632,6 +2692,7 @@ mod tests {
         let activity = ActivityState {
             reasoning: ReasoningState::new(String::new()),
             calls,
+            preparing: None,
             heading: Some("Reviewing the remote changes.".into()),
         };
         let lines = render_activity_receipt(&activity, 120, &Theme::dark())
@@ -2684,6 +2745,7 @@ mod tests {
         let activity = ActivityState {
             reasoning: ReasoningState::new(String::new()),
             calls,
+            preparing: None,
             heading: Some("Fixing the statusline gap.".into()),
         };
         let lines = render_activity_receipt(&activity, 120, &Theme::dark())
@@ -2726,6 +2788,7 @@ mod tests {
                 status: Some(ToolStatus::Ok),
                 workspace_root: None,
             }],
+            preparing: None,
             heading: None,
         }
     }
@@ -2751,6 +2814,7 @@ mod tests {
                 status: Some(ToolStatus::Ok),
                 workspace_root: None,
             }],
+            preparing: None,
             heading: None,
         };
         /// Ink and weight per span, which together are what "styled alike"
@@ -2884,6 +2948,7 @@ mod tests {
                 status: Some(ToolStatus::Ok),
                 workspace_root: None,
             }],
+            preparing: None,
             heading: Some("Committing the fix.".into()),
         };
         let lines = render_activity_receipt(&activity, 40, &Theme::dark())

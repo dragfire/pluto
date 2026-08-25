@@ -27,8 +27,8 @@ use pluto_engine::agent::{ToolBatchCall, ToolStatus};
 use super::components::transcript::is_promoted_call;
 use super::screen::{
     ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow, Rail,
-    ReasoningState, RunningTool, SettledTool, SpinnerDetail, ToolGroupMember, expansion_of,
-    paragraph_boundary,
+    ReasoningState, RunningTool, SettledTool, SpinnerDetail, ToolCallPreparation, ToolGroupMember,
+    expansion_of, paragraph_boundary,
 };
 use super::toolview::{GROUP_MIN, is_groupable};
 
@@ -228,7 +228,20 @@ impl Transcript {
             LiveContent::Activity(activity) if activity.has_content() => {
                 self.cement(LiveContent::ActivityReceipt(activity));
             }
-            content if !matches!(content, LiveContent::Empty | LiveContent::Spinner { .. }) => {
+            content
+                if !matches!(
+                    content,
+                    LiveContent::Empty
+                        | LiveContent::Spinner { .. }
+                        | LiveContent::ToolCallPreparation(_)
+                        // A compact activity that contains only a volatile
+                        // preparation receipt has no durable transcript
+                        // content. The preceding arm cements real activity;
+                        // this arm must drop the empty remainder rather than
+                        // turn it into a fictional receipt on cancellation.
+                        | LiveContent::Activity(_)
+                ) =>
+            {
                 self.cement(content);
             }
             _ => {}
@@ -668,6 +681,7 @@ impl Transcript {
                 self.replace_live(LiveContent::Activity(ActivityState::new()));
             }
             if let LiveContent::Activity(activity) = &mut self.live {
+                activity.preparing = None;
                 activity.calls.push(ActivityCall {
                     id: id.clone(),
                     name: name.clone(),
@@ -690,6 +704,41 @@ impl Transcript {
             args,
             seq,
         });
+    }
+
+    /// Show that a file-mutation call is still being assembled by the
+    /// provider, without treating it as a dispatched tool. A partial call has
+    /// no id, arguments, approval, or execution right yet.
+    pub(super) fn on_tool_call_preparing(&mut self, preparation: ToolCallPreparation) {
+        if self.activity_detail() == ActivityDetail::Compact {
+            match &mut self.live {
+                LiveContent::Activity(activity) => activity.preparing = Some(preparation),
+                _ => {
+                    self.cement_live();
+                    let mut activity = ActivityState::new();
+                    activity.preparing = Some(preparation);
+                    self.replace_live(LiveContent::Activity(activity));
+                }
+            }
+            return;
+        }
+
+        // A verbose reasoning window must remain durable, but the preparation
+        // itself must vanish once the real call starts or the turn ends.
+        self.cement_and_replace_live(LiveContent::ToolCallPreparation(preparation));
+    }
+
+    /// Drop the pre-execution receipt when another state owns the next action.
+    /// In particular, an approval modal must not leave "Preparing" behind:
+    /// the model has finished its arguments and the wait is now for a person.
+    pub(super) fn clear_tool_call_preparation(&mut self) {
+        if let LiveContent::Activity(activity) = &mut self.live {
+            activity.preparing = None;
+            return;
+        }
+        if matches!(self.live, LiveContent::ToolCallPreparation(_)) {
+            self.replace_live(LiveContent::Empty);
+        }
     }
 
     /// Resolve a dispatch by its engine id, retaining its original name and

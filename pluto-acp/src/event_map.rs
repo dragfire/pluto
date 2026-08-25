@@ -88,6 +88,12 @@ impl EventForwarder {
                 ))
                 .await
             }
+            // A draft has no stable call id, complete arguments, approval, or
+            // execution meaning. ACP's tool lifecycle cannot represent it
+            // without inventing a tool call that never ran, so this remains a
+            // TUI-only liveness receipt until `ToolStarted` announces the real
+            // call.
+            AgentEvent::ToolCallPreparing { .. } => Ok(()),
             AgentEvent::ApprovalRequested { request_id, calls } => {
                 for call in calls {
                     if self.announced_tools.insert(call.id.clone()) {

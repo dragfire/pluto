@@ -93,6 +93,18 @@ impl StateBandView {
         }
 
         match screen.live() {
+            LiveContent::ToolCallPreparation(_) if screen.is_busy() => retain_actionable_rows(
+                render_item_with_policy(
+                    screen.live(),
+                    ctx.width,
+                    screen.tick,
+                    screen.live_elapsed(),
+                    ctx.theme,
+                    screen.layout,
+                    screen.experiments(),
+                ),
+                max_rows,
+            ),
             LiveContent::Spinner { detail, .. } if screen.is_busy() => {
                 let detail = detail.clone().unwrap_or_else(|| screen.spinner_detail());
                 let elapsed = format_elapsed(screen.turn_elapsed());
@@ -109,6 +121,20 @@ impl StateBandView {
                     ],
                     connecting_affordance(screen.turn_elapsed()),
                     ctx.theme.status,
+                    max_rows,
+                )
+            }
+            LiveContent::Activity(activity) if screen.is_busy() && activity.preparing.is_some() => {
+                retain_actionable_rows(
+                    render_item_with_policy(
+                        screen.live(),
+                        ctx.width,
+                        screen.tick,
+                        screen.live_elapsed(),
+                        ctx.theme,
+                        screen.layout,
+                        screen.experiments(),
+                    ),
                     max_rows,
                 )
             }
@@ -149,6 +175,7 @@ impl StateBandView {
                 max_rows,
             ),
             LiveContent::Empty
+            | LiveContent::ToolCallPreparation(_)
             | LiveContent::Spinner { .. }
             | LiveContent::Markdown(_)
             | LiveContent::Reasoning(_)

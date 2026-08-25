@@ -19,7 +19,7 @@ use pluto_engine::agent::{
 use pluto_engine::history::{History, Message, Role};
 use pluto_engine::providers::{
     LlmProvider, LlmRequestOptions, ProviderError, StreamEvent, TokenStream, TokenUsage, ToolCall,
-    ToolCallId,
+    ToolCallDraft, ToolCallId,
 };
 use pluto_engine::registry::Named;
 use pluto_engine::tools::{
@@ -1910,6 +1910,107 @@ tools = "maybe"
                 _ => None,
             })
             .collect()
+    }
+
+    /// Regression: a large generated file used to be invisible until its
+    /// complete tool-call JSON reached the runner. Drive the production runner
+    /// boundary rather than asserting the parser's struct directly: the UI
+    /// only receives this liveness event if the runner forwards it ahead of
+    /// the real `ToolStarted` lifecycle.
+    #[tokio::test]
+    async fn file_tool_draft_is_forwarded_before_execution_starts() {
+        let (_runner, events) = run_scripted_turn(
+            vec![
+                vec![
+                    StreamEvent::ToolCallDraft(ToolCallDraft {
+                        index: 0,
+                        name: "write_file".into(),
+                    }),
+                    StreamEvent::ToolCalls(vec![ToolCall {
+                        id: "write-draft".into(),
+                        name: "write_file".into(),
+                        args: r#"{"absolute_path":"src/app.html","content":"<main/>"}"#.into(),
+                    }]),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::ToolCalls,
+                        usage: None,
+                    },
+                ],
+                vec![
+                    StreamEvent::TextChunk("done".into()),
+                    StreamEvent::Done {
+                        stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                        usage: None,
+                    },
+                ],
+            ],
+            Arc::new(MockTool::success("write_file", "written")),
+            "file-tool-draft",
+        )
+        .await;
+
+        let preparing = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    AgentEvent::ToolCallPreparing { name } if name == "write_file"
+                )
+            })
+            .unwrap_or_else(|| panic!("missing file preparation event: {events:?}"));
+        let started = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    AgentEvent::ToolStarted { id, name, .. }
+                        if id == "write-draft" && name == "write_file"
+                )
+            })
+            .unwrap_or_else(|| panic!("missing tool start: {events:?}"));
+
+        assert!(
+            preparing < started,
+            "preparation must precede real execution: {events:?}"
+        );
+    }
+
+    /// A draft is liveness only. If the provider ends without a completed
+    /// `ToolCalls` event, it must not reach either approval or execution.
+    #[tokio::test]
+    async fn incomplete_file_tool_draft_never_starts_a_tool() {
+        let (_runner, events) = run_scripted_turn(
+            vec![vec![
+                StreamEvent::ToolCallDraft(ToolCallDraft {
+                    index: 0,
+                    name: "write_file".into(),
+                }),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                    usage: None,
+                },
+            ]],
+            Arc::new(MockTool::success("write_file", "must not run")),
+            "incomplete-file-tool-draft",
+        )
+        .await;
+
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::ToolCallPreparing { name } if name == "write_file"
+            )),
+            "draft was not forwarded: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                AgentEvent::ToolStarted { .. }
+                    | AgentEvent::ToolResult { .. }
+                    | AgentEvent::ApprovalRequested { .. }
+            )),
+            "an incomplete draft was treated as a tool call: {events:?}"
+        );
     }
 
     /// Regression: a turn that dispatched tools and then closed on reasoning
