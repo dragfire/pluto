@@ -125,7 +125,7 @@ fn layout_impl(
 
 /// Compose the experiment's state band without changing the shipped branch
 /// above. Its stable boundary is the same `Screen` state the old live tail
-/// used; the variation is only which region renders that state.
+/// used; the variation is only which region renders model/provider status.
 fn compose_state_band_tail(
     ctx: &mut ViewContext,
     screen: &Screen,
@@ -135,11 +135,14 @@ fn compose_state_band_tail(
     registry: &CommandRegistry,
     hints: crate::ui::components::TranscriptHints,
 ) {
-    // Keep modal precedence singular. An approval becomes the band rather than
-    // a second view beside it; an ordinary overlay remains the front surface
-    // and temporarily covers the band just as it covers other live chrome.
+    // Keep modal precedence singular. Approval remains the existing dedicated
+    // action surface; an ordinary overlay remains the front surface and
+    // temporarily covers the band just as it covers other live chrome.
     let (front_is_overlay, approval_is_front) = match screen.active_modal() {
-        Some(Modal::Approval(_)) => (false, true),
+        Some(Modal::Approval(_)) => {
+            ApprovalView.render(ctx);
+            (true, true)
+        }
         Some(Modal::Overlay(overlay)) => {
             render_overlay(overlay, ctx);
             (true, false)
@@ -172,39 +175,97 @@ fn compose_state_band_tail(
     // wrapping input or statusline segments cannot let state chrome push the
     // composer below the viewport.
     let mut tail_without_spacer = ViewContext::new(ViewEnv { screen, registry }, width, theme);
-    render_input_tail(&mut tail_without_spacer);
+    if approval_is_front {
+        ExitConfirmationView.render(&mut tail_without_spacer);
+    } else {
+        render_input_tail(&mut tail_without_spacer);
+    }
     let occupied_live = ctx
         .lines
         .iter()
         .filter(|line| line.region != Region::Cement)
         .count()
         .saturating_add(tail_without_spacer.lines.len());
-    // A one-row state signal is non-negotiable when a turn is active. At an
-    // impossibly short height it may be clipped with the composer, but hiding
-    // the fact that Pluto is blocked or working is worse — and, critically,
-    // this row is excluded from the model-content cement threshold below.
-    // At ordinary heights the saturating subtraction is exact, so the band
-    // still shrinks before it can displace the composer.
-    let band_budget = (term_height.max(1) as usize)
-        .saturating_sub(occupied_live)
-        .max(1);
-    let band_rendered =
-        !front_is_overlay && !palette_visible && StateBandView::render_limited(ctx, band_budget);
+    // The band is useful status chrome, but it may not displace either the
+    // composer or the model's live content. With no remaining row budget it
+    // yields for this frame; the next repaint can restore it as soon as the
+    // transcript contracts.
+    let band_budget = (term_height.max(1) as usize).saturating_sub(occupied_live);
+    let band_rendered = band_budget > 0
+        && !front_is_overlay
+        && !palette_visible
+        && StateBandView::render_limited(ctx, band_budget);
 
     if band_rendered {
+        trim_activity_live_to_fit(
+            ctx,
+            term_height,
+            tail_without_spacer.lines.len(),
+            hints.live_activity,
+        );
         append_tail(ctx, tail_without_spacer);
         return;
     }
 
-    // No state exists, so preserve the normal composer boundary. The band
-    // never consumes this spacer; that makes its height accounting a monotonic
-    // subtraction.
+    // No model/provider state exists, or a dedicated surface is in front, so
+    // preserve the normal live-tail boundary. The band never consumes this
+    // spacer; that makes its height accounting a monotonic subtraction.
     let mut tail = ViewContext::new(ViewEnv { screen, registry }, width, theme);
-    if input_spacer {
-        tail.push_plain(Region::InputChrome, "", None);
+    if approval_is_front {
+        ExitConfirmationView.render(&mut tail);
+    } else {
+        if input_spacer {
+            tail.push_plain(Region::InputChrome, "", None);
+        }
+        render_input_tail(&mut tail);
     }
-    render_input_tail(&mut tail);
+    trim_activity_live_to_fit(ctx, term_height, tail.lines.len(), hints.live_activity);
     append_tail(ctx, tail);
+}
+
+/// Keep the composer visible when the activity rail is taller than the live
+/// viewport. The rail is volatile detail, so its middle rows may be clipped;
+/// the heading and closing gutter survive whenever there is room for two rows.
+/// Model Markdown is deliberately excluded: its overflow still follows the
+/// existing paragraph-safe cement transition instead of being discarded by
+/// layout chrome.
+fn trim_activity_live_to_fit(
+    ctx: &mut ViewContext,
+    term_height: u16,
+    tail_rows: usize,
+    activity_live: bool,
+) {
+    if !activity_live {
+        return;
+    }
+    let live_rows = ctx
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::Live)
+        .count();
+    let non_live_rows = ctx
+        .lines
+        .iter()
+        .filter(|line| line.region != Region::Cement && line.region != Region::Live)
+        .count();
+    let max_live_rows =
+        (term_height.max(1) as usize).saturating_sub(non_live_rows.saturating_add(tail_rows));
+    if live_rows <= max_live_rows {
+        return;
+    }
+
+    let keep_last = usize::from(max_live_rows >= 2);
+    let keep_first = max_live_rows.saturating_sub(keep_last);
+    let last_live = live_rows.saturating_sub(1);
+    let mut seen_live = 0usize;
+    ctx.lines.retain(|line| {
+        if line.region != Region::Live {
+            return true;
+        }
+        let keep = seen_live < keep_first || (keep_last == 1 && seen_live == last_live);
+        seen_live += 1;
+        keep
+    });
 }
 
 fn render_overlay(overlay: &OverlayState, ctx: &mut ViewContext) {

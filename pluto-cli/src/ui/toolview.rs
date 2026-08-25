@@ -218,6 +218,7 @@ pub(crate) fn is_file_mutation_tool(name: &str) -> bool {
 /// live there. The known-tool classification gives the band useful verbs
 /// without accepting any of that payload. Unknown names degrade to the same
 /// neutral description rather than echoing an untrusted provider string.
+#[cfg(test)]
 pub(crate) fn running_activity_summary(name: &str, count: usize) -> String {
     let plural = count != 1;
     let Some(tool) = KnownTool::parse(name) else {

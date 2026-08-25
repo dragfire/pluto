@@ -902,6 +902,74 @@ pub(crate) fn render_item_with_policy(
     layout: UiLayout,
     experiments: Experiments,
 ) -> Vec<Row> {
+    render_item_with_policy_mode(
+        item,
+        width,
+        tick,
+        theme,
+        LiveRenderOptions::new(liveness, layout, experiments, true),
+    )
+}
+
+/// Render live detail for the activity rail while the state band owns the
+/// model/provider wait. Tool rows and receipts remain unchanged; only the
+/// rail's fallback "waiting for model" row is suppressed so the same provider
+/// wait is not announced twice.
+pub(crate) fn render_item_with_policy_for_activity_rail(
+    item: &LiveContent,
+    width: u16,
+    tick: usize,
+    liveness: LiveRenderLiveness,
+    theme: &Theme,
+    layout: UiLayout,
+    experiments: Experiments,
+) -> Vec<Row> {
+    render_item_with_policy_mode(
+        item,
+        width,
+        tick,
+        theme,
+        LiveRenderOptions::new(liveness, layout, experiments, false),
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LiveRenderOptions {
+    liveness: LiveRenderLiveness,
+    layout: UiLayout,
+    experiments: Experiments,
+    show_model_wait: bool,
+}
+
+impl LiveRenderOptions {
+    fn new(
+        liveness: LiveRenderLiveness,
+        layout: UiLayout,
+        experiments: Experiments,
+        show_model_wait: bool,
+    ) -> Self {
+        Self {
+            liveness,
+            layout,
+            experiments,
+            show_model_wait,
+        }
+    }
+}
+
+fn render_item_with_policy_mode(
+    item: &LiveContent,
+    width: u16,
+    tick: usize,
+    theme: &Theme,
+    options: LiveRenderOptions,
+) -> Vec<Row> {
+    let LiveRenderOptions {
+        liveness,
+        layout,
+        experiments,
+        show_model_wait,
+    } = options;
     let phased_llm_live = experiments.phased_llm_live();
     match item {
         // Session records are cement-only. Keeping them out of the live
@@ -909,7 +977,8 @@ pub(crate) fn render_item_with_policy(
         LiveContent::SessionHeader { .. } | LiveContent::SessionUpdate { .. } => Vec::new(),
         LiveContent::Empty => Vec::new(),
         LiveContent::Spinner { label, .. }
-            if label != "Cancelling"
+            if show_model_wait
+                && label != "Cancelling"
                 && model_is_quiet(liveness.model_update_age, liveness.phase_elapsed) =>
         {
             rows(themed_wrapped(
@@ -945,9 +1014,15 @@ pub(crate) fn render_item_with_policy(
                 theme.assistant,
             ))
         }
-        LiveContent::ToolCallPreparation(class) => {
-            render_tool_call_preparation(*class, width, tick, liveness, theme, layout)
-        }
+        LiveContent::ToolCallPreparation(class) => render_tool_call_preparation(
+            *class,
+            width,
+            tick,
+            liveness,
+            theme,
+            layout,
+            show_model_wait,
+        ),
         // Markdown arrives as semantic rows of styled spans, themed and wrapped
         // in one pass (`ui::markdown`) — not as opaque pre-styled ANSI.
         LiveContent::Markdown(source) => markdown::render(source, width, theme),
@@ -973,6 +1048,7 @@ pub(crate) fn render_item_with_policy(
             liveness.phase_elapsed,
             liveness.model_update_age,
             theme,
+            show_model_wait,
         ),
         LiveContent::ActivityReceipt(activity) => render_activity_receipt(activity, width, theme),
         LiveContent::ActivityExpanded(activity) => render_activity_expanded(activity, width, theme),
@@ -1164,6 +1240,7 @@ fn render_activity_live(
     elapsed: Duration,
     model_update_age: Option<Duration>,
     theme: &Theme,
+    show_model_wait: bool,
 ) -> Vec<Row> {
     render_activity_rail(
         activity,
@@ -1171,7 +1248,7 @@ fn render_activity_live(
         tick,
         theme,
         false,
-        Some(model_update_age.unwrap_or(elapsed)),
+        show_model_wait.then_some(model_update_age.unwrap_or(elapsed)),
     )
 }
 
@@ -1449,11 +1526,13 @@ fn render_tool_call_preparation(
     liveness: LiveRenderLiveness,
     theme: &Theme,
     layout: UiLayout,
+    show_model_wait: bool,
 ) -> Vec<Row> {
     let label = tool_call_preparation_label(preparation);
     let age = model_wait_age(liveness.model_update_age, liveness.phase_elapsed);
-    let (marker, text, color) = if model_is_quiet(liveness.model_update_age, liveness.phase_elapsed)
-    {
+    let quiet =
+        show_model_wait && model_is_quiet(liveness.model_update_age, liveness.phase_elapsed);
+    let (marker, text, color) = if quiet {
         (
             "·",
             format!("{label} · {}", model_wait_label(age)),
@@ -1615,7 +1694,10 @@ fn render_activity_rail(
             theme,
         ));
     }
-    if !settled && activity.calls.iter().all(|call| call.status.is_some()) {
+    if model_update_age.is_some()
+        && !settled
+        && activity.calls.iter().all(|call| call.status.is_some())
+    {
         let (marker, label, color) = if let Some(wait_label) = quiet_wait_label.as_deref() {
             ("·", wait_label.to_owned(), theme.muted)
         } else {

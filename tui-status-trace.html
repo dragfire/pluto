@@ -635,16 +635,16 @@
       <span class="brand-kicker">Trace / compare / iterate</span>
       <span class="brand-name">Pluto status and activity-rail render</span>
     </div>
-    <div class="header-note">A source-grounded reconstruction of the final TUI states behind fresh reasoning, named tool activity, and a provider wait that is visible instead of endlessly animated.</div>
-    <span class="source-pill">live-status trace</span>
+    <div class="header-note">Historical reconstruction of the pre-ownership-split TUI states behind fresh reasoning, named tool activity, and a provider wait that is visible instead of endlessly animated.</div>
+    <span class="source-pill">historical trace</span>
   </header>
 
   <main>
     <section class="hero">
       <div>
-        <p class="eyebrow">Final TUI states</p>
+        <p class="eyebrow">Historical TUI states</p>
         <h1>A status should name the work, not make the user reverse-engineer it.</h1>
-        <p>The page reconstructs the branch’s terminal output, including width fallbacks, precedence, and the compact activity rail. Select any state below to inspect the shipped render and its UX rationale.</p>
+        <p>The page records the branch’s earlier terminal output, including width fallbacks, precedence, and the compact activity rail. Select any state below to inspect the historical render and its UX rationale; the current ownership contract lives in <code>tui-fsm-ux-review.html</code>.</p>
       </div>
       <aside class="hero-summary">
         <strong>Short version</strong>
@@ -744,7 +744,7 @@
     <section class="implementation panel" aria-labelledby="implementation-title">
       <div class="section-heading">
         <div>
-          <p class="eyebrow">Implemented contract</p>
+        <p class="eyebrow">Historical implementation contract</p>
           <h2 id="implementation-title">Keep presentation safe and provider-neutral</h2>
         </div>
       </div>
@@ -769,7 +769,7 @@
       </div>
     </section>
 
-    <p class="footnote">Trace sources: <span class="source-code">pluto-cli/src/ui/components/state_band.rs</span>, <span class="source-code">pluto-cli/src/ui/components/transcript/render.rs</span>, <span class="source-code">pluto-engine/src/agent/runner.rs</span>, and the current state-band snapshots under <span class="source-code">pluto-cli/src/ui/view/snapshots/</span>. This standalone artifact mirrors the implemented behavior.</p>
+    <p class="footnote">Trace sources: <span class="source-code">pluto-cli/src/ui/components/state_band.rs</span>, <span class="source-code">pluto-cli/src/ui/components/transcript/render.rs</span>, <span class="source-code">pluto-engine/src/agent/runner.rs</span>, and the state-band snapshots under <span class="source-code">pluto-cli/src/ui/view/snapshots/</span>. This standalone artifact records the pre-ownership-split behavior; see <span class="source-code">tui-fsm-ux-review.html</span> for the current contract.</p>
   </main>
 
   <script>

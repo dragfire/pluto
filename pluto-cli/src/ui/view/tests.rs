@@ -2325,6 +2325,7 @@ fn state_band_busy_screen(layout_kind: UiLayout, experiments: Experiments) -> Sc
 fn state_band_executing_screen(layout_kind: UiLayout) -> Screen {
     let mut screen =
         state_band_busy_screen(layout_kind, Experiments::with(&[Experiment::StateBand]));
+    screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_input("draft while the batch finishes");
     let calls = (0..5)
         .map(|index| ToolBatchCall {
@@ -2352,7 +2353,7 @@ fn state_band_reasoning_screen(layout_kind: UiLayout, quiet: bool) -> Screen {
     screen.set_activity_detail(ActivityDetail::Compact);
     screen.tick = 20_000;
     screen.on_event(AgentEvent::ReasoningChunk(
-        "Checking the browser global scope before the next smoke test.".into(),
+        "Checking the browser global scope before the next smoke test. ".into(),
     ));
     if quiet {
         screen.tick = 20_225;
@@ -2381,7 +2382,7 @@ fn state_band_approval_screen(layout_kind: UiLayout) -> Screen {
     screen
 }
 
-fn assert_state_band_fits_with_composer(screen: &Screen, case: &str) {
+fn assert_live_tail_fits_with_composer(screen: &Screen, case: &str, expects_band: bool) {
     for height in [10u16, 24] {
         let frame = layout(screen, 80, height, &Theme::dark());
         assert!(
@@ -2394,12 +2395,13 @@ fn assert_state_band_fits_with_composer(screen: &Screen, case: &str) {
                 .map(|line| line.plain_text())
                 .collect::<Vec<_>>()
         );
-        assert!(
+        assert_eq!(
             frame
                 .lines
                 .iter()
                 .any(|line| line.region == Region::StateBand),
-            "{case} at {height} rows lost the state signal"
+            expects_band,
+            "{case} at {height} rows had the wrong state-band ownership"
         );
         assert!(
             frame
@@ -2475,8 +2477,9 @@ fn state_band_narrow_connecting_keeps_the_clock_and_region_order() {
 }
 
 /// Approval wins the shared modal precedence even when a slash palette draft
-/// remains underneath it. The state-band compositor must use that one decision
-/// rather than independently treating the hidden palette as the front view.
+/// remains underneath it. The dedicated approval surface must use that one
+/// decision rather than independently treating the hidden palette as the front
+/// view or rendering a competing state-band summary.
 #[test]
 fn state_band_approval_outranks_a_palette_draft() {
     let mut screen = state_band_busy_screen(
@@ -2505,37 +2508,34 @@ fn state_band_approval_outranks_a_palette_draft() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        lines_in(&frame, Region::StateBand)
+        lines_in(&frame, Region::Palette)
             .iter()
-            .any(|line| line.contains("HELD")),
-        "approval band disappeared behind the palette: {text}"
+            .any(|line| line.contains("Run this command?")),
+        "approval surface disappeared behind the draft palette: {text}"
     );
     assert!(
-        lines_in(&frame, Region::Palette).is_empty(),
-        "hidden palette rendered above approval: {text}"
+        lines_in(&frame, Region::StateBand).is_empty(),
+        "approval rendered a competing state-band summary: {text}"
     );
     assert!(
-        frame
+        !frame
             .lines
             .iter()
             .any(|line| line.region == Region::InputContent),
-        "approval band lost its composer: {text}"
+        "approval surface unexpectedly exposed the composer: {text}"
     );
 }
 
 /// At ordinary terminal sizes a state band must shrink before it displaces the
-/// composer. Approval, a full executing batch, and a terminal block exercise
-/// the three variable-height forms; all retain an actionable state row and no
-/// volatile band row may ever become a scrollback record.
+/// composer. A full executing batch exercises the variable-height live rail;
+/// approval and terminal outcomes retain their dedicated surfaces instead of
+/// borrowing state-band rows.
 #[test]
 fn state_band_bounds_every_variable_height_state_above_the_composer() {
-    assert_state_band_fits_with_composer(
-        &state_band_approval_screen(UiLayout::Transcript),
-        "approval",
-    );
-    assert_state_band_fits_with_composer(
+    assert_live_tail_fits_with_composer(
         &state_band_executing_screen(UiLayout::Transcript),
         "executing batch",
+        false,
     );
 
     let mut fault = terminal_event_screen(
@@ -2544,7 +2544,13 @@ fn state_band_bounds_every_variable_height_state_above_the_composer() {
         fault_event(),
     );
     fault.set_input("resume from the saved history");
-    assert_state_band_fits_with_composer(&fault, "fault block");
+    let terminal = layout(&fault, 80, 24, &Theme::dark());
+    assert!(lines_in(&terminal, Region::StateBand).is_empty());
+    assert!(
+        lines_in(&terminal, Region::Cement)
+            .iter()
+            .any(|line| line.contains("FAULTED"))
+    );
 }
 
 /// `phased-llm-live` has two independent render sites: the inline transcript
@@ -2589,8 +2595,8 @@ fn state_band_phase_has_one_owner_in_transcript_and_status() {
     );
 }
 
-/// `terminal-blocks` moves only its current terminal record into the volatile
-/// band. Once a follow-up begins, the record returns to durable history.
+/// `terminal-blocks` keeps its structured outcome in durable history. The
+/// state-band experiment must not duplicate that dedicated terminal surface.
 #[test]
 fn state_band_moves_current_terminal_block_without_duplication() {
     let mut fault = terminal_event_screen(
@@ -2613,19 +2619,15 @@ fn state_band_moves_current_terminal_block_without_duplication() {
             .map(|line| (line.region, line.plain_text()))
             .collect::<Vec<_>>()
     );
+    assert!(lines_in(&in_band, Region::StateBand).is_empty());
     assert!(
-        lines_in(&in_band, Region::StateBand)
+        lines_in(&in_band, Region::Cement)
             .iter()
-            .any(|line| line.contains("FAULTED")),
-    );
-    assert!(
-        !lines_in(&in_band, Region::Cement)
-            .iter()
-            .any(|line| line.contains("FAULTED")),
+            .any(|line| line.contains("FAULTED"))
     );
 
-    // The durable terminal record reappears after the recovery it advertises;
-    // only its *current* presentation moves into the band.
+    // The durable terminal record remains visible while the follow-up is
+    // composed; it is not moved into or duplicated by the band.
     fault.set_input("continue after the fault");
     assert_eq!(
         fault.submit_input().as_deref(),
@@ -2658,7 +2660,8 @@ fn state_band_moves_current_terminal_block_without_duplication() {
 /// fixture through real tool transitions: two settled tool rows precede a
 /// Markdown value with a safe first paragraph and an unfinished suffix. The
 /// latter is essential — `cement_live_prefix` must have content it *could*
-/// promote for the band-on/off equality below to be falsifiable.
+/// promote for the band-on/off equality below to be falsifiable. The state band
+/// must keep that model content out of its own overflow accounting.
 #[test]
 fn state_band_chrome_never_cements_streaming_markdown_early() {
     let mut base = state_band_busy_screen(UiLayout::Transcript, Experiments::default());
@@ -2731,8 +2734,17 @@ fn state_band_chrome_never_cements_streaming_markdown_early() {
             .collect::<Vec<_>>()
     );
     assert!(
-        on_layout.live_height > usize::from(term_height),
-        "band-on case did not create the pressure this seed guards: {:?}",
+        on_layout.live_height <= usize::from(term_height),
+        "band-on chrome displaced the live viewport: {:?}",
+        on_layout
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !on_layout.cement_live,
+        "band-on chrome scheduled an unsafe Markdown cement: {:?}",
         on_layout
             .lines
             .iter()

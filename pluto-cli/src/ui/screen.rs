@@ -1591,37 +1591,6 @@ impl Screen {
         self.transcript.running()
     }
 
-    /// The newest terminal event moves into the state band while both relevant
-    /// experiments are active. It remains cemented in the model so a follow-up
-    /// can reveal it in durable transcript history; the view simply avoids
-    /// rendering the same block twice in that one terminal state.
-    pub(crate) fn state_band_terminal_item(&self) -> Option<&CementedItem> {
-        if !self.experiments.state_band() || !self.experiments.terminal_blocks() {
-            return None;
-        }
-        // The band shows how the *last* turn ended, so it must yield the moment
-        // another turn exists to report on. Without this the newest cemented
-        // fault kept the band while new work ran, and because the transcript
-        // suppresses whatever the band adopts, the live state was visible
-        // nowhere at all.
-        if self.is_busy() || self.is_cancelling() {
-            return None;
-        }
-        self.cemented().last().filter(|item| {
-            matches!(
-                item.content,
-                LiveContent::Error(_) | LiveContent::BudgetExhausted { .. }
-            )
-        })
-    }
-
-    /// Whether a cemented item is currently represented by the volatile state
-    /// band instead of transcript history.
-    pub(crate) fn renders_cemented_item_in_state_band(&self, item: &CementedItem) -> bool {
-        self.state_band_terminal_item()
-            .is_some_and(|terminal| terminal.id == item.id)
-    }
-
     /// Record the workspace every subsequent tool call resolves against.
     /// Stamped onto each call rather than read at render time: a restored
     /// session's rows belong to the workspace they were made in, which need

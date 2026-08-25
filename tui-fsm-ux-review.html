@@ -404,29 +404,29 @@
       <small>Review / experiments only</small>
       <strong>Pluto UI experiment review</strong>
     </div>
-    <div class="header-note">Scope is the enabled runtime combination, not a proposal to reshape default UI.</div>
-    <span class="scope-pill">flag-scoped · no product changes</span>
+    <div class="header-note">Current experiment coverage plus the intended ownership split between global status and activity detail.</div>
+    <span class="scope-pill">target contract · implemented</span>
   </header>
 
   <main>
     <section>
       <p class="eyebrow">Scope locked to this command</p>
-      <h1>Review the five enabled experiments now, then a bounded rail-retirement candidate—not the rest of the TUI.</h1>
-      <p class="lede">The current-state map reviews only what the five selected flags render or own. The rail-retirement study below then removes only <code>state-band</code> and uses the existing activity-detail preference as the reasoning-visibility control. The engine FSM is mapped for coverage, but an event outside those boundaries receives no UX proposal.</p>
+      <h1>Keep one global progress/status band, and keep detailed reasoning and tools in the compact activity rail.</h1>
+      <p class="lede">The current-state map reviews only what the five selected flags render or own. The intended design below keeps <code>state-band</code> as a concise global progress indicator with elapsed time, while the existing compact activity rail owns reasoning headlines and tool receipts. Approval input and terminal outcomes remain dedicated surfaces. The engine FSM is mapped for coverage, but an event outside those boundaries receives no UX proposal.</p>
       <pre class="command">PLUTO_UI_EXPERIMENTS=phased-llm-live,terminal-blocks,unified-pickers,palette-groups,state-band \
   cargo run -p pluto-cli --bin pluto --</pre>
 
       <div class="verdict">
         <article class="panel">
-          <p class="eyebrow">Source-grounded conclusion</p>
-          <h2>With <code>state-band</code> enabled, the pasted rail is not the intended live path.</h2>
-          <p><code>TranscriptView</code> renders live transcript content only when it is streamed Markdown. Status, tools, approvals, phase, cancellation, and the current terminal block are rendered by <code>StateBandView</code> above the composer. An <code>Activity</code> containing reasoning is summarized there; when tools exist, tool state wins.</p>
-          <p>If the pasted rail appears under this exact command, treat it as a flag-selection or path-escape diagnostic. Do not redesign the legacy rail until that is reproduced and located.</p>
+          <p class="eyebrow">Intended design decision</p>
+          <h2><code>StateBandView</code> is global status chrome, not a second activity rail.</h2>
+          <p>The band reports model/provider status and elapsed time: contacting, thinking, writing, waiting, or stopping. It does not describe tool execution. The compact activity rail keeps the pinned reasoning headline and owns every tool receipt, spinner, count, and tool elapsed time. Streamed Markdown remains the transcript surface.</p>
+          <p>This is the implemented ownership contract. Tool activity now stays in the existing activity rail; the band reports model/provider status only and yields while a call is active.</p>
         </article>
         <aside class="panel warning">
           <p class="eyebrow">Boundary</p>
-          <h2>Do not turn a rail study into a rewrite plan.</h2>
-          <p>The prospective rail section changes only the <code>state-band</code> selection and compact/verbose reasoning presentation. Composer behavior, normal transcript history, wire events, engine states, and non-selected overlays remain out of scope.</p>
+          <h2>Keep the band narrow and the ownership boundary explicit.</h2>
+          <p>The target changes only view ownership: one global status subject in the band, detailed compact activity in the rail, and dedicated approval/terminal surfaces. Composer behavior, normal transcript history, wire events, engine states, and non-selected overlays remain out of scope.</p>
         </aside>
       </div>
 
@@ -442,8 +442,8 @@
       <div class="section-head">
         <div>
           <p class="eyebrow">Owned surfaces</p>
-          <h2 id="flags-title">What the current all-five flag set is allowed to influence</h2>
-          <p>The review boundary is each flag’s current renderer and the combination rules between them. The rail candidate later removes only <code>state-band</code>.</p>
+          <h2 id="flags-title">What the all-five flag set is intended to influence</h2>
+          <p>The review boundary is each flag’s current renderer plus the intended ownership split between global status, activity detail, and dedicated surfaces. The target keeps <code>state-band</code> and changes only what it owns.</p>
         </div>
         <span class="source">Source: <code>ui/experiments.rs</code> and experiment handoffs</span>
       </div>
@@ -474,9 +474,9 @@
         </article>
         <article class="panel flag-card">
           <span class="flag">state-band</span>
-          <h3>Volatile state above composer</h3>
-          <p>Replaces inline live state chrome. It is bounded, non-cementing, and must keep streamed Markdown in the transcript.</p>
-          <span class="no-touch">Does not change durable history or create a second FSM.</span>
+          <h3>Global progress and status</h3>
+          <p>Shows one concise model/provider subject with elapsed time: phase, quiet wait, or stopping. It is bounded, non-cementing, and must keep streamed Markdown in the transcript.</p>
+          <span class="no-touch">Does not render reasoning bodies, tool receipts, approval choices, or terminal blocks.</span>
         </article>
       </div>
     </section>
@@ -485,117 +485,102 @@
       <div class="section-head">
         <div>
           <p class="eyebrow">Combined run-time behavior</p>
-          <h2 id="precedence-title">The state band has one winning subject per repaint</h2>
-          <p>This is the relevant answer to the rail’s mixed hierarchy. It is a precedence rule inside the enabled experiment, not a new global UX framework.</p>
+          <h2 id="precedence-title">The state band has one global subject per repaint</h2>
+          <p>The band summarizes model/provider progress; it does not compete with the activity rail for tool liveness. While a tool call is active, the rail is the sole progress surface for that call and the band yields.</p>
         </div>
       </div>
       <article class="panel band-order">
         <ol>
-          <li><strong>Approval</strong><br>Human decision owns focus.</li>
-          <li><strong>Terminal block</strong><br>Only idle fault / budget outcome.</li>
-          <li><strong>Cancelling</strong><br>Requested, not yet confirmed.</li>
-          <li><strong>Tools</strong><br>External work and factual count.</li>
-          <li><strong>LLM phase</strong><br>Connecting, reasoning, or writing.</li>
-          <li><strong>Quiet wait</strong><br>No recent model update.</li>
+          <li><strong>Approval</strong><br>Dedicated modal owns focus; no competing band detail.</li>
+          <li><strong>Terminal outcome</strong><br>Structured block owns fault / budget output.</li>
+          <li><strong>Stopping</strong><br>Band says cancellation is still pending.</li>
+          <li><strong>Tool activity</strong><br>Activity rail owns name, spinner, count, receipts, and elapsed time; no duplicate band row.</li>
+          <li><strong>LLM phase</strong><br>Band says contacting, thinking, or writing.</li>
+          <li><strong>Quiet wait</strong><br>Band says waiting with elapsed time.</li>
         </ol>
-        <p class="note">This follows <code>StateBandView::rows</code>. Tool rows outrank reasoning; phase detail is not duplicated in the status segment while the band is active.</p>
+        <p class="note">This is the intended ownership rule. The band never copies raw reasoning or tool activity; while the rail has an active call, it owns the single animated work marker and elapsed clock.</p>
       </article>
     </section>
 
     <section aria-labelledby="rail-title">
       <div class="section-head">
         <div>
-          <p class="eyebrow">The pasted case, correctly scoped</p>
-          <h2 id="rail-title">Legacy rail comparator → selected state-band output</h2>
-          <p>The left frame is useful evidence of the confusion, but it is not the on-path baseline for this enabled flag set. The right frame is the shape this review should evaluate.</p>
+          <p class="eyebrow">The intended split, correctly scoped</p>
+          <h2 id="rail-title">Global status band → compact activity detail</h2>
+          <p>The band answers “is the model contacting, thinking, waiting, writing, or stopping—and for how long?”; the rail answers “which reasoning and tool steps make up that work?” Tool execution is never repeated in the band.</p>
         </div>
       </div>
       <div class="compare">
         <article class="panel render-card">
-          <div class="render-label"><b>Legacy inline rail / off-path comparator</b><span class="danger">mixed subjects</span></div>
-          <pre class="terminal"><span class="violet">╭─ Yes it does. · 3 tools</span>
-<span class="green">│ ✓ Ran $ sed -i '' … rc9-test.js && node rc9-test.js 2>&1</span>
-<span class="green">│ ✓ Ran $ sed -i '' … rc9-test.js && node rc9-test.js 2>&1</span>
-<span class="green">│ ✓ Ran $ node -e …</span>
-<span class="amber">│ ⠇ Unless the img elements' src attribute was never set…</span>
-<span class="dim">╰─</span></pre>
+          <div class="render-label"><b>Global state band / no tool call</b><span class="in">model status only</span></div>
+          <pre class="terminal"><span class="blue">◇ waiting for model · no model update for 18s</span>
+<span class="dim">esc cancels</span></pre>
         </article>
         <article class="panel render-card">
-          <div class="render-label"><b>All five flags / state-band path</b><span class="in">one current dependency</span></div>
-          <pre class="terminal"><span class="blue">◇ waiting for model · no update for 18s · 41s total</span>
-<span class="dim">esc cancels</span>
-
+          <div class="render-label"><b>Compact activity rail / tool call active</b><span class="in">sole tool liveness</span></div>
+          <pre class="terminal"><span class="violet">╭─ Fixing the statusline gap · 3 tools</span>
 <span class="green">✓ Ran $ sed -i '' … rc9-test.js && node rc9-test.js 2>&1</span>
 <span class="green">✓ Ran $ sed -i '' … rc9-test.js && node rc9-test.js 2>&1</span>
 <span class="green">✓ Ran $ node -e …</span>
-
-<span class="dim">❯ draft remains below the band</span></pre>
+<span class="amber">⠇ Running $ cargo test …</span>
+<span class="dim">╰─</span></pre>
         </article>
       </div>
     </section>
 
-    <section aria-labelledby="rail-removal-title">
+    <section aria-labelledby="ownership-title">
       <div class="section-head">
         <div>
-          <p class="eyebrow">Candidate: retire state-band</p>
-          <h2 id="rail-removal-title">What the rail should look like with the other four experiments still on</h2>
-          <p>Removing only <code>state-band</code> returns the inline live rail. The existing <code>ActivityDetail</code> preference is the natural visibility control: keep its two values, but make compact mean status-only rather than “latest reasoning sentence in the rail.”</p>
+          <p class="eyebrow">Intended ownership split</p>
+          <h2 id="ownership-title">Keep <code>state-band</code>; narrow it to global progress and status</h2>
+          <p>All five experiments remain enabled. The band carries one concise model/provider subject and elapsed time only when no active tool call owns liveness; <code>ActivityDetail</code> controls the existing compact/verbose activity detail. Tool calls stay exclusively in the rail.</p>
         </div>
       </div>
-      <pre class="command">PLUTO_UI_EXPERIMENTS=phased-llm-live,terminal-blocks,unified-pickers,palette-groups \
+      <pre class="command">PLUTO_UI_EXPERIMENTS=phased-llm-live,terminal-blocks,unified-pickers,palette-groups,state-band \
   cargo run -p pluto-cli --bin pluto --</pre>
       <div class="rail-options" style="margin-top:14px">
         <article class="panel rail-option">
-          <div class="render-label"><b>Removal today</b><span class="danger">do not ship as-is</span></div>
-          <pre class="terminal"><span class="violet">╭─ Yes it does. · 3 tools</span>
-<span class="green">│ ✓ Ran $ sed -i … rc9-test.js</span>
-<span class="green">│ ✓ Ran $ sed -i … rc9-test.js</span>
-<span class="green">│ ✓ Ran $ node -e …</span>
-<span class="amber">│ ⠇ Unless the img elements' src…</span>
-<span class="dim">╰─</span>
+          <div class="render-label"><b>Global state band</b><span class="in">model/provider only</span></div>
+          <pre class="terminal"><span class="blue">◇ thinking · 8s</span>
+<span class="dim">esc cancels</span>
 
-<span class="dim">compact currently still uses the</span>
-<span class="dim">latest reasoning sentence here.</span></pre>
+<span class="dim">while a tool call is active:</span>
+<span class="dim">band yields; the rail owns liveness</span></pre>
         </article>
         <article class="panel rail-option recommended">
-          <div class="render-label"><b>Compact rail / recommended default</b><span class="in">status only</span></div>
-          <pre class="terminal"><span class="blue">╭─ 3 tools finished</span>
+          <div class="render-label"><b>Compact activity rail</b><span class="in">reasoning + receipts</span></div>
+          <pre class="terminal"><span class="violet">╭─ Fixing the statusline gap · 3 tools</span>
 <span class="green">│ ✓ Ran $ sed -i … rc9-test.js</span>
 <span class="green">│ ✓ Ran $ sed -i … rc9-test.js</span>
 <span class="green">│ ✓ Ran $ node -e …</span>
-<span class="blue">│ ⠋ Thinking</span>
+<span class="amber">│ ⠇ Running $ cargo test …</span>
 <span class="dim">╰─</span>
-
-<span class="dim">after 15s: · Waiting for model</span>
-<span class="dim">              · no update 18s</span>
-
-<span class="dim">[build] ctx 41k/200k  model opus  </span><span class="blue">[Esc] stop</span></pre>
+<span class="dim">full chronology remains behind expansion</span></pre>
         </article>
         <article class="panel rail-option">
-          <div class="render-label"><b>No tools yet</b><span class="violet">one fresh-model spinner</span></div>
-          <pre class="terminal"><span class="violet">⠋ Thinking</span>
+          <div class="render-label"><b>No tools yet</b><span class="violet">phase + optional detail</span></div>
+          <pre class="terminal"><span class="blue">◇ Thinking · 8s</span>
 
-<span class="dim">[build] ctx 41k/200k  model opus  </span><span class="blue">[Esc] stop</span>
+<span class="violet">╭─ I will inspect the workspace first</span>
+<span class="dim">╰─ reasoning headline; body stays private</span>
 
 <span class="dim">provider becomes quiet:</span>
-<span class="dim">· Waiting for model · no update 18s</span>
+<span class="blue">◇ Waiting for model · 26s</span>
 
 <span class="green">answer tokens arrive:</span>
-<span class="green">The browser wrapper stores the payload…</span>
-
-<span class="dim">No spinner while text itself is progressing.</span></pre>
+<span class="green">The browser wrapper stores the payload…</span></pre>
         </article>
       </div>
       <div class="mode-grid">
         <article class="panel mode-card recommended">
           <p class="eyebrow">Recommended preference mapping</p>
-          <h3><code>/activity compact</code> = phase/status only</h3>
-          <p>Use <code>⠋ Thinking</code> while a reasoning chunk is fresh; use <code>Waiting for model · no update 18s</code> once it is quiet. When a tool is active, its row owns the single spinner; when answer text streams, text is the progress signal. A tool rail header always names tools, never a thought.</p>
+          <h3><code>/activity compact</code> = bounded activity detail</h3>
+          <p>Keep the pinned reasoning headline and compact tool receipts in the rail. The band independently shows model/provider phase and elapsed time only when no tool call is active. When a tool is active, the rail owns the safe name, spinner, count, receipts, and elapsed time; the band yields.</p>
         </article>
         <article class="panel mode-card">
           <p class="eyebrow">Explicit detail, never automatic</p>
           <h3><code>/activity verbose</code> = opt-in reasoning expansion</h3>
-          <p>Keep raw reasoning behind a deliberate expansion or detail view, not a live rail block. The visible live indicator stays the same compact state; verbose changes what the user can inspect, not what suddenly competes with tool progress.</p>
+          <p>Keep raw reasoning and full tool output behind a deliberate expansion or detail view. The global band and compact rail keep the same ownership; verbose changes what the user can inspect, not which surface announces progress.</p>
         </article>
       </div>
       <article class="panel status-affordance">
@@ -611,26 +596,26 @@
     <section aria-labelledby="directions-title">
       <div class="section-head">
         <div>
-          <p class="eyebrow">Rail policy after retirement</p>
-          <h2 id="directions-title">The compact rail needs one primary subject</h2>
-          <p>These are design rules for the four-flag rail candidate, not changes to default UI until state-band retirement is approved.</p>
+          <p class="eyebrow">Rail policy in the hybrid design</p>
+          <h2 id="directions-title">The compact rail owns detail, not global status</h2>
+          <p>These rules apply with all five experiments enabled. The state band remains the one-line progress/status surface; the activity rail remains the detailed, expandable record of reasoning and tools.</p>
         </div>
       </div>
       <div class="directions">
         <article class="panel direction recommended">
           <span class="tag">A / recommended</span>
           <h3>Tools own a tool rail</h3>
-          <p>A rail with calls uses a factual heading and tool rows. Reasoning becomes phase status only in compact mode: <code>Thinking</code>, then <code>Waiting for model</code> after the freshness threshold.</p>
+          <p>A rail with calls uses a factual heading, spinner, compact tool rows, and elapsed time. This is the sole liveness surface for tool execution; the state band yields until the next model/provider phase begins.</p>
         </article>
         <article class="panel direction">
           <span class="tag">B / phase-first</span>
           <h3>No tools yet: compact thinking row</h3>
-          <p>Before any tool dispatch, compact mode may render a single <code>◇ Thinking</code> row. The one global <code>[Esc] stop</code> hint belongs in the status-line tail, not in this state indicator.</p>
+          <p>Before any tool dispatch, the band renders the single global <code>◇ Thinking · 8s</code> row. Compact activity may retain one pinned reasoning headline, but it does not become a second spinner or status line.</p>
         </article>
         <article class="panel direction">
           <span class="tag">C / verbose</span>
           <h3>Text never opens itself</h3>
-          <p>Verbose mode can make full reasoning inspectable after an explicit user action, but the live rail still shows only the single <code>Thinking</code> status. No raw provider sentence auto-opens as chrome.</p>
+          <p>Verbose mode can make full reasoning inspectable after an explicit user action, but neither live surface auto-opens raw provider text. The band stays concise; the rail stays receipt-shaped until expanded.</p>
         </article>
       </div>
     </section>
@@ -640,21 +625,21 @@
         <div>
           <p class="eyebrow">Complete FSM coverage</p>
           <h2 id="states-title">All five <code>AgentState</code> variants and all three LLM phases</h2>
-          <p>“In scope” means one of the selected flags owns its rendering. “Boundary only” means it is classified so the experiment does not accidentally absorb it.</p>
+          <p>The owner column records the intended surface. “In scope” means the selected flags own the relevant rendering; “Dedicated surface” or “Boundary only” means the hybrid design deliberately keeps it out of generic status and activity chrome.</p>
         </div>
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>FSM state / phase</th><th>Selected-flag owner</th><th>On-path rendering contract</th><th>Review ruling</th></tr></thead>
+          <thead><tr><th>FSM state / phase</th><th>Intended owner</th><th>Rendering contract</th><th>Review ruling</th></tr></thead>
           <tbody>
             <tr><td><code>Idle</code></td><td><code>state-band</code></td><td>The band is absent. Existing composer and durable history remain as they are.</td><td class="boundary">Boundary only — no idle redesign.</td></tr>
-            <tr><td><code>AwaitingLlm · Connecting</code></td><td><code>phased-llm-live</code> + <code>state-band</code></td><td>Band says contacting with age and a cancel affordance; phase status is not duplicated elsewhere.</td><td class="in">In scope.</td></tr>
-            <tr><td><code>AwaitingLlm · Reasoning</code></td><td><code>phased-llm-live</code> + <code>state-band</code></td><td>Band reports fresh thinking or quiet model age. It does not copy reasoning chunks into tool chrome.</td><td class="in">In scope.</td></tr>
-            <tr><td><code>AwaitingLlm · Streaming</code></td><td><code>phased-llm-live</code> + <code>state-band</code></td><td>Streamed Markdown stays live in the transcript; the band can say writing, but does not compete with answer text.</td><td class="in">In scope.</td></tr>
-            <tr><td><code>AwaitingApproval</code></td><td><code>state-band</code></td><td>Approval rows win precedence, keep focus in the existing modal path, and omit raw arguments from chrome.</td><td class="in">In scope.</td></tr>
-            <tr><td><code>ExecutingTools</code></td><td><code>state-band</code></td><td>Tool count and safe name own the live state. Finished tool output remains historical; a reasoning fragment cannot become the headline.</td><td class="in">In scope.</td></tr>
-            <tr><td><code>Faulted</code></td><td><code>terminal-blocks</code> + <code>state-band</code></td><td>When idle, the current durable fault block is shown in the band without duplicate transcript rendering; the next prompt returns it to history.</td><td class="in">In scope.</td></tr>
-            <tr><td><code>BusyState::Cancelling</code> (not an AgentState)</td><td><code>state-band</code></td><td>Shows requested cancellation while the composer remains locked. <code>PromptTurnCancelled</code> still owns confirmation.</td><td class="in">In scope only while cancelling.</td></tr>
+            <tr><td><code>AwaitingLlm · Connecting</code></td><td><code>phased-llm-live</code> + <code>state-band</code></td><td>Band says contacting with elapsed time and one global cancel affordance; no detailed activity rail is invented before activity exists.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>AwaitingLlm · Reasoning</code></td><td><code>phased-llm-live</code> + <code>state-band</code> + activity rail</td><td>Band reports thinking or quiet wait with elapsed time; compact activity may retain one pinned reasoning headline without copying the body into status chrome.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>AwaitingLlm · Streaming</code></td><td><code>phased-llm-live</code> + <code>state-band</code></td><td>Streamed Markdown stays live in the transcript; the band says writing and does not compete with answer text.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>AwaitingApproval</code></td><td>Existing approval surface</td><td>The approval modal/action surface owns focus and choices. The generic band and activity rail do not duplicate decision controls or raw arguments.</td><td class="boundary">Dedicated surface.</td></tr>
+            <tr><td><code>ExecutingTools</code></td><td>Activity rail</td><td>The rail owns safe tool name, spinner, count, receipts, and elapsed time. The state band yields and must not duplicate tool progress.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>Faulted</code></td><td><code>terminal-blocks</code></td><td>The structured fault block owns cause, preservation, and recovery. It is not duplicated in the global band or ordinary activity rail.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>BusyState::Cancelling</code> (not an AgentState)</td><td><code>state-band</code> + activity rail</td><td>Band says stopping while the composer remains locked; activity receipts remain visible. <code>PromptTurnCancelled</code> confirms completion.</td><td class="in">In scope only while cancelling.</td></tr>
           </tbody>
         </table>
       </div>
@@ -665,24 +650,24 @@
         <div>
           <p class="eyebrow">Complete event coverage</p>
           <h2 id="events-title">All 21 <code>AgentEvent</code> variants, without scope creep</h2>
-          <p>This table preserves the original exhaustive review requirement while refusing to manufacture a UI change for events that the five selected flags do not own.</p>
+          <p>This table preserves the original exhaustive review requirement while assigning each event to the intended global-status, activity-detail, or dedicated surface without widening the UI contract.</p>
         </div>
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>AgentEvent</th><th>Selected flag owner</th><th>On-path behavior being reviewed</th><th>Scope result</th></tr></thead>
+          <thead><tr><th>AgentEvent</th><th>Intended owner</th><th>Behavior being reviewed</th><th>Scope result</th></tr></thead>
           <tbody>
-            <tr><td><code>TextChunk</code></td><td><code>phased-llm-live</code>, <code>state-band</code></td><td>Transitions to streaming; Markdown remains the live transcript surface and the band reports writing.</td><td class="in">In scope.</td></tr>
-            <tr><td><code>ReasoningChunk</code></td><td><code>phased-llm-live</code>, <code>state-band</code></td><td>Updates reasoning freshness; the band summarizes phase instead of rendering raw text into a tool rail.</td><td class="in">In scope.</td></tr>
-            <tr><td><code>ApprovalRequested</code></td><td><code>state-band</code></td><td>Approval precedence wins the band and existing modal/input precedence remains the decision owner.</td><td class="in">In scope.</td></tr>
-            <tr><td><code>ToolBatch</code></td><td><code>state-band</code></td><td>Creates factual live tool count; no model sentence is used as its heading.</td><td class="in">In scope.</td></tr>
-            <tr><td><code>ToolStarted</code></td><td><code>state-band</code></td><td>Shows safe running-tool vocabulary and count in the band.</td><td class="in">In scope.</td></tr>
-            <tr><td><code>ToolResult</code></td><td><code>state-band</code></td><td>Settles tool history. After the final result, the band identifies the renewed model wait.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>TextChunk</code></td><td><code>phased-llm-live</code>, <code>state-band</code></td><td>Transitions to streaming; Markdown remains the live transcript surface and the band reports writing with elapsed time.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>ReasoningChunk</code></td><td><code>phased-llm-live</code>, <code>state-band</code>, activity rail</td><td>Updates phase freshness; the band summarizes it while compact activity retains only its stable headline, not raw reasoning in status chrome.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>ApprovalRequested</code></td><td>Existing approval surface</td><td>Approval input precedence remains the decision owner; the generic band and activity rail do not duplicate the modal.</td><td class="boundary">Dedicated surface.</td></tr>
+            <tr><td><code>ToolBatch</code></td><td>Activity rail</td><td>Opens the tool activity segment; the rail owns the factual count and dispatch order. The state band does not receive a duplicate tool subject.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>ToolStarted</code></td><td>Activity rail</td><td>Shows the safe running receipt, spinner, and elapsed time without raw arguments. The state band yields.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>ToolResult</code></td><td>Activity rail; state band after settlement</td><td>The rail settles and preserves the receipt; only after the final result may the band identify the renewed model wait.</td><td class="in">In scope.</td></tr>
             <tr><td><code>StreamUsage</code></td><td>None</td><td>Existing accounting only; no phase, rail, or picker design call.</td><td class="out">Out of scope.</td></tr>
-            <tr><td><code>BudgetExhausted</code></td><td><code>terminal-blocks</code>, <code>state-band</code></td><td>Renders the amber structured terminal outcome and places the current block in the band while idle.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>BudgetExhausted</code></td><td><code>terminal-blocks</code></td><td>Renders the amber structured terminal outcome as a dedicated block; the global progress band does not duplicate it.</td><td class="in">In scope.</td></tr>
             <tr><td><code>BudgetWarning</code></td><td>None</td><td>Existing nonterminal notice remains a separate concern from terminal blocks.</td><td class="out">Out of scope.</td></tr>
-            <tr><td><code>PromptTurnComplete</code></td><td><code>state-band</code></td><td>Clears volatile band chrome. It does not create a new completion block.</td><td class="boundary">Boundary only — no completion UX proposal.</td></tr>
-            <tr><td><code>PromptTurnCancelled</code></td><td><code>state-band</code> transition only</td><td>Confirms cancellation and clears live state. Terminal cancellation copy remains outside <code>terminal-blocks</code>.</td><td class="boundary">Do not redesign terminal cancellation.</td></tr>
+            <tr><td><code>PromptTurnComplete</code></td><td><code>state-band</code> + activity rail</td><td>Clears global status and settles the activity segment. It does not create a new completion block.</td><td class="boundary">Boundary only — no completion UX proposal.</td></tr>
+            <tr><td><code>PromptTurnCancelled</code></td><td><code>state-band</code> + activity rail transition</td><td>Confirms cancellation, clears global status, and preserves the visible partial activity record. Terminal cancellation copy remains outside <code>terminal-blocks</code>.</td><td class="boundary">Do not redesign terminal cancellation.</td></tr>
             <tr><td><code>SteerQueued</code></td><td>None</td><td>No screen change in the current mapper; no selected experiment introduces a new queue surface.</td><td class="out">Out of scope.</td></tr>
             <tr><td><code>SteerApplied</code></td><td>None</td><td>Existing steering behavior only.</td><td class="out">Out of scope.</td></tr>
             <tr><td><code>SteerRejected</code></td><td>None</td><td>Existing rejected-steer recovery only.</td><td class="out">Out of scope.</td></tr>
@@ -691,7 +676,7 @@
             <tr><td><code>AgentSwitchAccepted</code></td><td><code>unified-pickers</code></td><td>Agent picker keeps its existing action semantics under the shared renderer.</td><td class="in">In scope.</td></tr>
             <tr><td><code>AgentSwitchQueued</code></td><td><code>unified-pickers</code> boundary</td><td>Existing deferred switch state is retained; do not turn it into state-band activity.</td><td class="boundary">Picker boundary only.</td></tr>
             <tr><td><code>AgentSwitchRejected</code></td><td><code>unified-pickers</code></td><td>Existing rejection is presented through the picker’s shared chrome vocabulary only.</td><td class="in">In scope.</td></tr>
-            <tr><td><code>Error</code></td><td><code>terminal-blocks</code>, <code>state-band</code></td><td>Renders structured fault cause, preserved work, and recovery; active-band placement suppresses duplicate history.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>Error</code></td><td><code>terminal-blocks</code></td><td>Renders structured fault cause, preserved work, and recovery as a dedicated block; ordinary status and activity surfaces do not duplicate it.</td><td class="in">In scope.</td></tr>
             <tr><td><code>Notice</code></td><td>None</td><td>Existing cemented notice path remains unchanged.</td><td class="out">Out of scope.</td></tr>
           </tbody>
         </table>
@@ -748,26 +733,26 @@
       </div>
       <div class="guardrails">
         <article class="panel guardrail">
-          <h3>Legacy inline rail and off path</h3>
-          <p>Keep byte-identical behavior when <code>state-band</code> / <code>phased-llm-live</code> are off. The pasted rail is evidence for diagnosing a path escape, not authorization to alter legacy rendering.</p>
+          <h3>State band is not an activity rail</h3>
+          <p>Keep the band to one global progress/status subject with elapsed time. Do not copy reasoning bodies, individual tool receipts, or expandable activity detail into it.</p>
+        </article>
+        <article class="panel guardrail">
+          <h3>Activity rail remains the detail surface</h3>
+          <p>Compact activity keeps its deterministic reasoning headline and tool receipts; verbose remains explicit expansion. Do not make the rail a second global status line.</p>
+        </article>
+        <article class="panel guardrail">
+          <h3>Approval and terminal exceptions</h3>
+          <p>Approval input keeps its dedicated modal/action surface. <code>terminal-blocks</code> owns budget exhaustion and faults as structured outcomes; neither is ordinary activity-rail content.</p>
         </article>
         <article class="panel guardrail">
           <h3>Composer, durable history, and engine protocol</h3>
-          <p>Do not change composer behavior, transcript cementing policy, <code>AgentState</code>, <code>LlmPhase</code>, or <code>AgentEvent</code> wire behavior. The band is a view, not a state machine.</p>
-        </article>
-        <article class="panel guardrail">
-          <h3>Terminal outcomes outside the flag</h3>
-          <p>Do not change normal completion, notices, or cancelled-turn terminal UX. <code>terminal-blocks</code> owns only budget exhaustion and faults.</p>
-        </article>
-        <article class="panel guardrail">
-          <h3>Non-picker overlays</h3>
-          <p>Keep <code>provider_setup</code>, <code>plan_handoff</code>, and the status-line editor separate: their input grammars and failure semantics are not searchable picker behavior.</p>
+          <p>Do not change composer behavior, transcript cementing policy, <code>AgentState</code>, <code>LlmPhase</code>, or <code>AgentEvent</code> wire behavior. Both surfaces are views, not a second FSM.</p>
         </article>
       </div>
     </section>
 
     <footer>
-      Sources reviewed: <code>pluto-cli/src/ui/experiments.rs</code>, <code>components/state_band.rs</code>, <code>components/transcript.rs</code>, <code>components/transcript/render.rs</code>, <code>screen/agent.rs</code>, <code>screen.rs</code>, <code>docs/plans/done/STATE_BAND_HANDOFF.md</code>, <code>UNIFIED_PICKERS_HANDOFF.md</code>, and <code>UI_EXPERIMENT_GATE_PLAN.md</code>. This file is the only changed artifact.
+      Sources reviewed: <code>pluto-cli/src/ui/experiments.rs</code>, <code>components/state_band.rs</code>, <code>components/transcript.rs</code>, <code>components/transcript/render.rs</code>, <code>screen/agent.rs</code>, <code>screen.rs</code>, <code>docs/plans/done/STATE_BAND_HANDOFF.md</code>, <code>UNIFIED_PICKERS_HANDOFF.md</code>, and <code>UI_EXPERIMENT_GATE_PLAN.md</code>. The implementation keeps the state band to model/provider status, routes tool detail through the activity rail, and leaves approvals and terminal outcomes on dedicated surfaces.
     </footer>
   </main>
 </body>

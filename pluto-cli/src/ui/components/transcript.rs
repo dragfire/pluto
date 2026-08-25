@@ -8,7 +8,7 @@ mod render;
 
 pub(crate) use render::{
     LiveRenderLiveness, is_promoted_call, reasoning_may_clip, render_cemented_block,
-    render_item_with_policy,
+    render_item_with_policy, render_item_with_policy_for_activity_rail,
 };
 #[cfg(test)]
 pub(crate) use render::{render_cemented_item, render_item, render_tool};
@@ -32,9 +32,6 @@ impl RegionView<TranscriptHints> for TranscriptView {
         let mut truncated_seen = 0usize;
         let mut preceding_block_id = None;
         for item in ctx.env.screen.cemented() {
-            if ctx.env.screen.renders_cemented_item_in_state_band(item) {
-                continue;
-            }
             let truncated_ordinal = item.content.is_expandable_tool().then(|| {
                 truncated_seen += 1;
                 truncated_seen
@@ -116,32 +113,69 @@ impl TranscriptView {
         hints
     }
 
-    /// The state band replaces status, phase, and tool chrome — not the model's
-    /// streamed answer. Markdown remains `Region::Live` so the existing safe
-    /// paragraph-boundary cement policy still applies to model content. The
-    /// compositor excludes only `Region::StateBand` when deciding whether
-    /// chrome itself caused an overflow.
+    /// The state band replaces model/provider status chrome, not detailed live
+    /// activity. Markdown remains `Region::Live` so the existing safe
+    /// paragraph-boundary cement policy still applies to model content. Tool
+    /// preparation and activity are also `Region::Live`: the state band yields
+    /// while they are active, and the compact rail remains the sole owner of
+    /// their receipts and liveness.
     fn render_state_band_live(
         ctx: &mut ViewContext,
         preceding_block_id: Option<u64>,
         emit_history_separator: bool,
     ) -> TranscriptHints {
         let mut hints = TranscriptHints::default();
-        let live_spans = match ctx.env.screen.live() {
-            crate::ui::screen::LiveContent::Markdown(_) => render_item_with_policy(
-                ctx.env.screen.live(),
-                ctx.width,
-                ctx.env.screen.tick,
-                LiveRenderLiveness::new(
-                    ctx.env.screen.live_elapsed(),
-                    ctx.env.screen.model_update_age(),
-                ),
-                ctx.theme,
-                ctx.env.screen.layout,
-                ctx.env.screen.experiments(),
-            ),
-            _ => Vec::new(),
+        let liveness = LiveRenderLiveness::new(
+            ctx.env.screen.live_elapsed(),
+            ctx.env.screen.model_update_age(),
+        );
+        let mut live_spans =
+            render_running(ctx.env.screen, ctx.width, ctx.env.screen.tick, ctx.theme);
+        let has_activity_live = !live_spans.is_empty();
+        let mut activity_detail = match ctx.env.screen.live() {
+            crate::ui::screen::LiveContent::ToolCallPreparation(_)
+            | crate::ui::screen::LiveContent::Activity(_)
+            | crate::ui::screen::LiveContent::Markdown(_)
+            | crate::ui::screen::LiveContent::Error(_)
+            | crate::ui::screen::LiveContent::BudgetExhausted { .. }
+            | crate::ui::screen::LiveContent::ApprovalRejected { .. }
+            | crate::ui::screen::LiveContent::Notice(_)
+            | crate::ui::screen::LiveContent::Echo(_)
+            | crate::ui::screen::LiveContent::ThoughtReceipt(_)
+            | crate::ui::screen::LiveContent::ActivityReceipt(_)
+            | crate::ui::screen::LiveContent::ActivityExpanded(_)
+            | crate::ui::screen::LiveContent::ReasoningExpanded(_) => {
+                render_item_with_policy_for_activity_rail(
+                    ctx.env.screen.live(),
+                    ctx.width,
+                    ctx.env.screen.tick,
+                    liveness,
+                    ctx.theme,
+                    ctx.env.screen.layout,
+                    ctx.env.screen.experiments(),
+                )
+            }
+            crate::ui::screen::LiveContent::Empty
+            | crate::ui::screen::LiveContent::Spinner { .. }
+            | crate::ui::screen::LiveContent::Reasoning(_)
+            | crate::ui::screen::LiveContent::ToolComplete { .. }
+            | crate::ui::screen::LiveContent::ToolExpanded { .. }
+            | crate::ui::screen::LiveContent::ToolGroup { .. }
+            | crate::ui::screen::LiveContent::ToolGroupExpanded { .. }
+            | crate::ui::screen::LiveContent::SessionHeader { .. }
+            | crate::ui::screen::LiveContent::SessionUpdate(_) => Vec::new(),
         };
+        let has_activity_detail = !activity_detail.is_empty();
+        live_spans.append(&mut activity_detail);
+        let is_activity_live = has_activity_live
+            || matches!(
+                ctx.env.screen.live(),
+                crate::ui::screen::LiveContent::ToolCallPreparation(_)
+                    | crate::ui::screen::LiveContent::Activity(_)
+                    | crate::ui::screen::LiveContent::ActivityReceipt(_)
+                    | crate::ui::screen::LiveContent::ActivityExpanded(_)
+            );
+        hints.live_activity = is_activity_live && (has_activity_live || has_activity_detail);
         if !live_spans.is_empty()
             && let Some(cement_id) = preceding_block_id
         {

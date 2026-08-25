@@ -276,6 +276,7 @@ impl RenderCase {
             }
             Workload::StateBand => {
                 screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
+                screen.set_activity_detail(ActivityDetail::Compact);
                 screen.set_model("anthropic/claude-opus-5".into());
                 screen.input = "profile state-band rendering".into();
                 screen.submit_input();

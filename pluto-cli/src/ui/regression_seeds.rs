@@ -127,8 +127,9 @@ fn file_call_preparation_does_not_change_the_shipped_live_ui() {
     );
 }
 
-/// When the optional state band is enabled, it must carry the same pre-tool
-/// phase as the rail instead of replacing it with a generic model wait.
+/// When the optional state band is enabled, the activity rail owns the same
+/// pre-tool phase that it owns without the band. The band must yield rather
+/// than duplicate tool preparation.
 #[test]
 fn state_band_keeps_file_call_preparation_visible() {
     let mut screen = Screen::new();
@@ -146,7 +147,8 @@ fn state_band_keeps_file_call_preparation_visible() {
         name: "write_file".into(),
     });
 
-    let state_band = view::layout(&screen, 80, 24, &Theme::dark())
+    let frame = view::layout(&screen, 80, 24, &Theme::dark());
+    let state_band = frame
         .lines
         .iter()
         .filter(|line| line.region == Region::StateBand)
@@ -154,8 +156,16 @@ fn state_band_keeps_file_call_preparation_visible() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        state_band.contains("Preparing file change…"),
-        "state band hid the preparation phase: {state_band:?}"
+        state_band.is_empty(),
+        "state band duplicated tool preparation: {state_band:?}"
+    );
+    assert!(
+        frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::Live)
+            .any(|line| line.plain_text().contains("Preparing file change…")),
+        "activity rail hid the preparation phase: {frame:?}"
     );
 }
 
@@ -2469,10 +2479,9 @@ fn compact_activity_rail_names_a_quiet_model_wait_without_a_spinner() {
     }
 }
 
-/// The state band previously reduced one active edit_file call to
-/// "1 of 1 running". That is an internal accounting fact, not an explanation
-/// of the user-visible work. Drive the dispatched call through the screen and
-/// require the band to name its safe activity while omitting the raw payload.
+/// Tool activity belongs exclusively to the activity rail. Drive the dispatched
+/// call through the screen and require the rail to name its safe activity while
+/// the state band stays empty and raw payload remains absent from all chrome.
 #[test]
 fn state_band_names_safe_tool_activity_instead_of_count_only_progress() {
     let mut screen = Screen::new();
@@ -2494,24 +2503,32 @@ fn state_band_names_safe_tool_activity_instead_of_count_only_progress() {
         .map(|line| line.plain_text())
         .collect::<Vec<_>>();
     assert!(
-        state_band
-            .iter()
-            .any(|line| line.contains("editing a file · 1 tool active")),
-        "single tool activity was not named: {state_band:#?}"
+        state_band.is_empty(),
+        "single tool activity was duplicated in state chrome: {state_band:#?}"
     );
     assert!(
-        !state_band
+        frame
+            .lines
             .iter()
-            .any(|line| line.contains("1 of 1 running") || line.contains("1/1")),
-        "count-only tool status survived: {state_band:#?}"
+            .filter(|line| line.region == pluto_tui::render::Region::Live)
+            .any(|line| line.plain_text().contains("Editing")),
+        "single tool activity was not named in the rail: {frame:#?}"
     );
     assert!(
-        !state_band.iter().any(|line| {
-            line.contains("API_KEY=must-not-render")
-                || line.contains("old_text")
-                || line.contains("/workspace/tests/shim.rs")
+        !frame.lines.iter().any(|line| {
+            let text = line.plain_text();
+            text.contains("1 of 1 running") || text.contains("1/1")
         }),
-        "raw tool payload leaked into state chrome: {state_band:#?}"
+        "count-only tool status survived: {frame:#?}"
+    );
+    assert!(
+        !frame.lines.iter().any(|line| {
+            let text = line.plain_text();
+            text.contains("API_KEY=must-not-render")
+                || text.contains("old_text")
+                || text.contains("/workspace/tests/shim.rs")
+        }),
+        "raw tool payload leaked into live chrome: {frame:#?}"
     );
 
     for terminal_width in 20..=80 {
@@ -2520,8 +2537,8 @@ fn state_band_names_safe_tool_activity_instead_of_count_only_progress() {
 }
 
 /// A held verbose batch owns both unresolved calls and already-completed
-/// results. The state band must expose that progress as active/completed work,
-/// not as an opaque fraction that looks like a worker count.
+/// results. The activity rail exposes its safe grouped progress; the state band
+/// must yield instead of restating the batch as a second progress surface.
 #[test]
 fn state_band_reports_active_and_completed_tool_work_without_fraction_only_copy() {
     let mut screen = Screen::new();
@@ -2561,16 +2578,16 @@ fn state_band_reports_active_and_completed_tool_work_without_fraction_only_copy(
         .map(|line| line.plain_text())
         .collect::<Vec<_>>();
     assert!(
-        state_band
-            .iter()
-            .any(|line| { line.contains("reading 3 files · 3 tools active · 2 complete") }),
-        "batch progress did not name active and completed work: {state_band:#?}"
+        state_band.is_empty(),
+        "batch progress was duplicated in state chrome: {state_band:#?}"
     );
     assert!(
-        !state_band
+        frame
+            .lines
             .iter()
-            .any(|line| line.contains("3 of 5 running") || line.contains("3/5")),
-        "batch regressed to a fraction-only status: {state_band:#?}"
+            .filter(|line| line.region == pluto_tui::render::Region::Live)
+            .any(|line| line.plain_text().contains("Reading 5 files")),
+        "batch progress did not reach the activity rail: {frame:#?}"
     );
 }
 
@@ -2616,10 +2633,22 @@ fn state_band_calls_the_post_tool_gap_thinking() {
             .any(|line| line.contains("working") || line.contains("awaiting next step")),
         "post-tool activity retained an ambiguous fallback: {state_band:#?}"
     );
+    let live = view::layout(&screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::Live)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        !live
+            .iter()
+            .any(|line| line.contains("Waiting for the model")),
+        "activity rail duplicated the band's model wait: {live:#?}"
+    );
 }
 
-/// Approval is a visible decision state. The one-call heading must use the
-/// singular verb while the existing plural branch remains unchanged.
+/// Approval is a dedicated decision surface. The one-call heading must use the
+/// singular form while the generic state band remains absent.
 #[test]
 fn state_band_singular_approval_uses_a_singular_verb() {
     let mut screen = Screen::new();
@@ -2634,22 +2663,33 @@ fn state_band_singular_approval_uses_a_singular_verb() {
         }],
     });
 
-    let state_band = view::layout(&screen, 80, 24, &Theme::dark())
+    let frame = view::layout(&screen, 80, 24, &Theme::dark());
+    let state_band = frame
         .lines
         .iter()
         .filter(|line| line.region == pluto_tui::render::Region::StateBand)
         .map(|line| line.plain_text())
         .collect::<Vec<_>>();
     assert!(
-        state_band
+        state_band.is_empty(),
+        "approval rendered a generic state-band row: {state_band:#?}"
+    );
+    let approval = frame
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::Palette)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        approval
             .iter()
-            .any(|line| line.contains("◆ HELD · 1 call needs approval")),
-        "singular approval heading was not grammatical: {state_band:#?}"
+            .any(|line| line.contains("Run this command?")),
+        "singular approval heading was not grammatical: {approval:#?}"
     );
     assert!(
-        !state_band
+        !approval
             .iter()
             .any(|line| line.contains("1 call need approval")),
-        "singular approval retained the plural verb: {state_band:#?}"
+        "dedicated approval surface retained the plural form: {approval:#?}"
     );
 }

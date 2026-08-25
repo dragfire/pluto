@@ -3,8 +3,14 @@ source: pluto-cli/src/ui/view/tests.rs
 expression: text
 ---
 ❯ inspect the state-band boundary
-◆ reading 5 files · 5 tools active
-esc aborts · completed results are kept
+
+╭─ Working… · 5 tools
+│ ⠇ Reading src/module_0.rs
+│ ⠇ Reading src/module_1.rs
+│ ⠇ Reading src/module_2.rs
+│ ⠇ Reading src/module_3.rs
+│ ⠇ Reading src/module_4.rs
+╰─
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯ draft while the batch finishes                                             │
 ╰──────────────────────────────────────────────────────────────────────────────╯

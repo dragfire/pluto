@@ -273,10 +273,10 @@ pub struct StateBandWorkloadMetrics {
 }
 
 /// Profile the persistent state band's recurring repaint path. The scripted
-/// events cover its owned states in the same production frame pipeline: a
+/// events cover its owned surfaces in the same production frame pipeline: a
 /// connecting request, fresh reasoning, a quiet model wait, an executing
-/// batch, a held approval, and the terminal fault block that combines with
-/// `terminal-blocks`.
+/// compact activity rail, a dedicated approval surface, and the terminal
+/// fault block that combines with `terminal-blocks`.
 pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBandWorkloadMetrics> {
     let size = Size::new(100, 30);
     let content_width =
@@ -287,6 +287,7 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
         Experiment::StateBand,
         Experiment::TerminalBlocks,
     ]));
+    screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_model("anthropic/claude-opus-5".into());
     screen.input = "profile state-band rendering".into();
     screen

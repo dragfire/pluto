@@ -3,6 +3,8 @@ source: pluto-cli/src/ui/view/tests.rs
 expression: text
 ---
 ❯ inspect the state-band boundary
+
+∴ Checking the browser global scope before the next smoke test.
 ◈ Still thinking · 26:58
 esc cancels
 ╭──────────────────────────────────────────────────────────────────────────────╮
