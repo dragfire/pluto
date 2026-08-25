@@ -186,17 +186,24 @@ fn compose_state_band_tail(
         .filter(|line| line.region != Region::Cement)
         .count()
         .saturating_add(tail_without_spacer.lines.len());
+    let band_gap_rows = usize::from(hints.live_activity);
     // The band is useful status chrome, but it may not displace either the
     // composer or the model's live content. With no remaining row budget it
     // yields for this frame; the next repaint can restore it as soon as the
     // transcript contracts.
-    let band_budget = (term_height.max(1) as usize).saturating_sub(occupied_live);
+    let band_budget =
+        (term_height.max(1) as usize).saturating_sub(occupied_live.saturating_add(band_gap_rows));
+    let mut band = ViewContext::new(ViewEnv { screen, registry }, width, theme);
     let band_rendered = band_budget > 0
         && !front_is_overlay
         && !palette_visible
-        && StateBandView::render_limited(ctx, band_budget);
+        && StateBandView::render_limited(&mut band, band_budget);
 
     if band_rendered {
+        if band_gap_rows > 0 {
+            ctx.push_plain(Region::StateBand, "", None);
+        }
+        ctx.lines.extend(band.lines);
         trim_activity_live_to_fit(
             ctx,
             term_height,

@@ -67,7 +67,7 @@ fn a_file_call_is_visible_while_its_arguments_are_still_streaming() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        preparing.contains("Preparing file change…"),
+        preparing.contains("Drafting file change…"),
         "streaming file arguments were invisible: {preparing:?}"
     );
     assert!(
@@ -91,7 +91,7 @@ fn a_file_call_is_visible_while_its_arguments_are_still_streaming() {
         "real tool execution did not replace preparation: {writing:?}"
     );
     assert!(
-        !writing.contains("Preparing file change"),
+        !writing.contains("Drafting file change"),
         "preparation leaked past ToolStarted: {writing:?}"
     );
 }
@@ -122,7 +122,7 @@ fn file_call_preparation_does_not_change_the_shipped_live_ui() {
         "unexpected UI change: {rendered:?}"
     );
     assert!(
-        !rendered.contains("Preparing file change"),
+        !rendered.contains("Drafting file change"),
         "an experiment-only receipt leaked into shipped UI: {rendered:?}"
     );
 }
@@ -164,7 +164,7 @@ fn state_band_keeps_file_call_preparation_visible() {
             .lines
             .iter()
             .filter(|line| line.region == Region::Live)
-            .any(|line| line.plain_text().contains("Preparing file change…")),
+            .any(|line| line.plain_text().contains("Drafting file change…")),
         "activity rail hid the preparation phase: {frame:?}"
     );
 }
@@ -196,7 +196,7 @@ fn cancelling_file_argument_assembly_clears_the_preparation_receipt() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        !rendered.contains("Preparing file change"),
+        !rendered.contains("Drafting file change"),
         "cancelled preparation remained live: {rendered:?}"
     );
     assert!(

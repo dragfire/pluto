@@ -1546,7 +1546,7 @@ fn render_tool_call_preparation(
                 SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]
             },
             format!("{label}…"),
-            theme.assistant,
+            theme.muted,
         )
     };
     rows(themed_wrapped(&format!("{marker} {text}"), width, color))
@@ -1554,7 +1554,7 @@ fn render_tool_call_preparation(
 
 fn tool_call_preparation_label(preparation: ToolCallPreparation) -> &'static str {
     match preparation {
-        ToolCallPreparation::FileMutation => "Preparing file change",
+        ToolCallPreparation::FileMutation => "Drafting file change",
     }
 }
 
@@ -1591,7 +1591,7 @@ fn render_activity_rail(
                 (
                     SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
                     format!("{label}…"),
-                    theme.assistant,
+                    theme.muted,
                 )
             };
             return vec![vec![styled(
