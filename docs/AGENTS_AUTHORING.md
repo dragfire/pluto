@@ -22,6 +22,7 @@ max_history_bytes = 200000        # optional; omit to size from the model window
 [budget]                          # optional; every field defaults on its own
 max_model_requests = 400
 max_active_secs = 3600
+max_model_silence_secs = 120     # reset by every provider event
 max_total_tokens = 2000000        # optional; omit for no token cap
 +++
 
@@ -64,6 +65,7 @@ leaves the others alone.
 |---|---|---|
 | `max_model_requests` | 800 | Provider requests, regardless of how many tool calls each returns. Batching well is therefore rewarded. |
 | `max_active_secs` | 14400 (4h) | Wall time spent *working*. Time waiting for you to answer an approval prompt is excluded. |
+| `max_model_silence_secs` | 120 | Longest wait before the first provider event or between later events. It resets after every event, so it detects a hung request without capping a healthy long stream. |
 | `max_total_tokens` | none | Opt-in, and best-effort: not every provider reports usage, and one that does not gets a warning rather than a false guarantee. |
 
 Zero is rejected at parse time — a budget of zero would mean the agent may not
@@ -71,7 +73,9 @@ do anything.
 
 Running out is not a failure. The agent persists whatever it produced, explains
 which limit it hit, and returns to idle; sending a follow-up message continues
-from there under a completely fresh budget. Nothing resumes on its own.
+from there under a completely fresh budget. Nothing resumes on its own. The
+silence watchdog is different: it reports a provider fault, because a request
+that produces no event has not reached a normal budget boundary.
 
 ## Where agents come from
 

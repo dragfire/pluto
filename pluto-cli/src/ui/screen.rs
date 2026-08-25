@@ -43,6 +43,12 @@ use crate::ui::transcript::Transcript;
 
 mod agent;
 
+/// After this much silence, a rendered activity state must describe the lack
+/// of a model update rather than keep animating as though work were observable.
+/// This is presentation-only; the engine's independently configurable watchdog
+/// decides when an actually stalled request becomes an error.
+pub(crate) const MODEL_UPDATE_QUIET_AFTER: Duration = Duration::from_secs(15);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveContent {
     Empty,
@@ -227,8 +233,15 @@ impl ActivityState {
         }
     }
 
+    /// Whether the compact record has received provider reasoning. Renderers
+    /// use this phase fact without copying the reasoning body into status
+    /// chrome, where it would defeat compact activity's disclosure policy.
+    pub(crate) fn has_reasoning(&self) -> bool {
+        !self.reasoning.text().trim().is_empty()
+    }
+
     pub(in crate::ui) fn has_content(&self) -> bool {
-        !self.reasoning.text().trim().is_empty() || !self.calls.is_empty()
+        self.has_reasoning() || !self.calls.is_empty()
     }
 }
 
@@ -1064,6 +1077,11 @@ pub struct Screen {
     /// separate from `tick` because a provider may connect and run tools for a
     /// long time before emitting the first reasoning chunk.
     reasoning_started_tick: Option<usize>,
+    /// Turn-relative tick when the most recent nonempty provider stream chunk
+    /// arrived. A completed tool must not refresh this: after tool work
+    /// settles, the state band needs to distinguish a fresh model update from
+    /// a quiet wait for the model's next event.
+    model_updated_tick: Option<usize>,
     busy: BusyState,
     /// Deadline for the interactive TUI's double-Ctrl-C exit confirmation.
     /// Kept in the model because every presentation, including fullscreen
@@ -1168,6 +1186,7 @@ impl Screen {
             context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
             reasoning_started_tick: None,
+            model_updated_tick: None,
             busy: BusyState::Idle,
             exit_confirmation_deadline: None,
             palette: None,
@@ -1424,8 +1443,19 @@ impl Screen {
     pub(crate) fn live_elapsed(&self) -> Duration {
         match self.live() {
             LiveContent::Reasoning(_) => self.reasoning_elapsed(),
+            LiveContent::Activity(activity) if activity.has_reasoning() => self.reasoning_elapsed(),
             _ => self.turn_elapsed(),
         }
+    }
+
+    /// Time since the latest provider stream update in the active turn.
+    ///
+    /// The timestamp belongs to `Screen`, where provider events arrive. Views
+    /// use it to describe freshness but never infer provider activity from a
+    /// repaint or from a tool result.
+    pub(crate) fn model_update_age(&self) -> Option<Duration> {
+        self.model_updated_tick
+            .map(|updated| Self::elapsed_for_tick(self.tick.saturating_sub(updated)))
     }
 
     fn reasoning_elapsed(&self) -> Duration {
@@ -1552,6 +1582,11 @@ impl Screen {
         self.transcript.live_tool_rows()
     }
 
+    /// Number of tool calls represented by the live tool presentation.
+    pub(crate) fn live_tool_count(&self) -> usize {
+        self.transcript.live_tool_count()
+    }
+
     pub(crate) fn running(&self) -> &[RunningTool] {
         self.transcript.running()
     }
@@ -1562,6 +1597,14 @@ impl Screen {
     /// rendering the same block twice in that one terminal state.
     pub(crate) fn state_band_terminal_item(&self) -> Option<&CementedItem> {
         if !self.experiments.state_band() || !self.experiments.terminal_blocks() {
+            return None;
+        }
+        // The band shows how the *last* turn ended, so it must yield the moment
+        // another turn exists to report on. Without this the newest cemented
+        // fault kept the band while new work ran, and because the transcript
+        // suppresses whatever the band adopts, the live state was visible
+        // nowhere at all.
+        if self.is_busy() || self.is_cancelling() {
             return None;
         }
         self.cemented().last().filter(|item| {
@@ -2051,7 +2094,16 @@ impl Screen {
     }
 
     fn command_id_availability(&self, command_id: &str) -> CommandAvailability {
-        if self.is_cancelling() {
+        // Only the commands that would tear the turn out from under an
+        // in-flight cancellation are refused while it finishes. Refusing
+        // everything made `/quit`, `/theme`, and `/help` silently no-op —
+        // `submit` drops a refused item — which reads as a frozen UI rather
+        // than as a deliberate guard.
+        let turn_destructive = matches!(
+            command_id,
+            CLEAR_COMMAND | PROVIDER_ADD_COMMAND | RESUME_COMMAND
+        );
+        if self.is_cancelling() && turn_destructive {
             return CommandAvailability::Refused(AvailabilityReason::CancellationInProgress);
         }
         if !self.is_busy() {
@@ -2443,6 +2495,7 @@ impl Screen {
         self.palette = None;
         self.tick = 0;
         self.reasoning_started_tick = None;
+        self.model_updated_tick = None;
         let detail = self
             .experiments
             .phased_llm_live()

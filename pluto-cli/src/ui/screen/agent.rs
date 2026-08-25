@@ -123,6 +123,7 @@ impl Screen {
     /// from rendering both as a reasoning window and as a second transcript
     /// item.
     pub fn on_text_chunk(&mut self, chunk: String) {
+        let has_text = !chunk.trim().is_empty();
         if self.experiments.phased_llm_live() {
             let elapsed = self.reasoning_elapsed();
             if self.transcript.collapse_reasoning_to_receipt(elapsed) {
@@ -130,23 +131,33 @@ impl Screen {
             }
         }
         self.transcript.push_text(chunk);
+        if has_text {
+            self.reasoning_started_tick = None;
+            self.model_updated_tick = Some(self.tick);
+        }
         self.mark_busy();
     }
 
     pub fn on_reasoning_chunk(&mut self, chunk: String) {
-        if self.transcript.push_reasoning(chunk) {
+        let has_reasoning = !chunk.trim().is_empty();
+        let opened_reasoning = self.transcript.push_reasoning(chunk);
+        if opened_reasoning || (has_reasoning && self.reasoning_started_tick.is_none()) {
             self.reasoning_started_tick = Some(self.tick);
+        }
+        if has_reasoning {
+            self.model_updated_tick = Some(self.tick);
         }
         self.mark_busy();
     }
 
-    /// Render a bounded status while a known file-mutation tool's arguments
-    /// stream. The provider event contains no arguments, so this cannot expose
-    /// an incomplete path or fabricate an executable tool call.
+    /// Record hidden tool-argument traffic as a provider update, and only
+    /// render the safe file-mutation wording while the phased-live experiment
+    /// is enabled. A partial call never reaches the execution bookkeeping.
     pub fn on_tool_call_preparing(&mut self, name: String) {
         if matches!(self.busy, BusyState::Cancelling) || !self.experiments.phased_llm_live() {
             return;
         }
+        self.model_updated_tick = Some(self.tick);
         if toolview::is_file_mutation_tool(&name) {
             self.transcript
                 .on_tool_call_preparing(ToolCallPreparation::FileMutation);
@@ -187,6 +198,7 @@ impl Screen {
     pub fn on_prompt_turn_complete(&mut self) {
         self.transcript.end_turn();
         self.reasoning_started_tick = None;
+        self.model_updated_tick = None;
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }
@@ -221,6 +233,7 @@ impl Screen {
         self.transcript
             .cement(LiveContent::Notice("Interrupted by user".to_string()));
         self.reasoning_started_tick = None;
+        self.model_updated_tick = None;
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }
@@ -242,6 +255,7 @@ impl Screen {
         self.transcript.settle_and_cement();
         self.transcript.replace_live(LiveContent::Error(message));
         self.reasoning_started_tick = None;
+        self.model_updated_tick = None;
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }
@@ -263,6 +277,7 @@ impl Screen {
         self.transcript.cement(content);
         self.transcript.end_turn_dispatch();
         self.reasoning_started_tick = None;
+        self.model_updated_tick = None;
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }

@@ -11,7 +11,7 @@ use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::experiments::{Experiment, Experiments};
-use crate::ui::screen::{ApprovalAction, Screen};
+use crate::ui::screen::{ActivityDetail, ApprovalAction, Screen};
 use crate::ui::view;
 use pluto_tui::backend::{Backend, TerminalCommand};
 use pluto_tui::driver::{FrameDriver, live_count};
@@ -198,9 +198,10 @@ pub struct PhasedLlmLiveWorkloadMetrics {
 }
 
 /// Profile the production phased-LLM busy path across its connecting,
-/// reasoning, and answer-stream transitions. The workload uses the same
-/// injected registry, view layout, frame compiler, driver, and terminal
-/// backend as production; only the synthetic agent events are scripted.
+/// reasoning, file-tool preparation, and answer-stream transitions. The
+/// workload uses the same injected registry, view layout, frame compiler,
+/// driver, and terminal backend as production; only the synthetic agent events
+/// are scripted.
 pub fn profile_phased_llm_live_workload(
     registry: &CommandRegistry,
 ) -> Result<PhasedLlmLiveWorkloadMetrics> {
@@ -210,6 +211,7 @@ pub fn profile_phased_llm_live_workload(
     let compiler = FrameCompiler::new(Theme::dark());
     let mut screen = Screen::new();
     screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
+    screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_model("anthropic/claude-opus-5".into());
     screen.input = "profile phased live rendering".into();
     screen
@@ -248,6 +250,11 @@ pub fn profile_phased_llm_live_workload(
     screen.on_reasoning_chunk("Inspecting the workspace before composing the answer.".into());
     screen.tick = 175;
     render(&screen, &mut previous, &mut metrics)?;
+    screen.on_event(AgentEvent::ToolCallPreparing {
+        name: "write_file".into(),
+    });
+    screen.tick = 187;
+    render(&screen, &mut previous, &mut metrics)?;
     screen.on_text_chunk("The answer is ready.".into());
     render(&screen, &mut previous, &mut metrics)?;
 
@@ -267,8 +274,9 @@ pub struct StateBandWorkloadMetrics {
 
 /// Profile the persistent state band's recurring repaint path. The scripted
 /// events cover its owned states in the same production frame pipeline: a
-/// connecting request, an executing batch, a held approval, and the terminal
-/// fault block that combines with `terminal-blocks`.
+/// connecting request, fresh reasoning, a quiet model wait, an executing
+/// batch, a held approval, and the terminal fault block that combines with
+/// `terminal-blocks`.
 pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBandWorkloadMetrics> {
     let size = Size::new(100, 30);
     let content_width =
@@ -313,6 +321,15 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
 
     render(&screen, &mut previous, &mut metrics)?;
     screen.tick = 63;
+    render(&screen, &mut previous, &mut metrics)?;
+
+    screen.on_event(AgentEvent::ReasoningChunk(
+        "Checking the state-band timing before the next tool batch.".into(),
+    ));
+    render(&screen, &mut previous, &mut metrics)?;
+    // Exercise the same quiet-model branch that the live state band reaches
+    // when a provider stops sending reasoning without ending the turn.
+    screen.tick += 225;
     render(&screen, &mut previous, &mut metrics)?;
 
     let calls = (0..5)
@@ -648,7 +665,8 @@ pub struct CompactActivityWorkloadMetrics {
     pub max_frame_rows: usize,
 }
 
-/// Profile the compact activity path while a mixed tool sequence is running.
+/// Profile the compact activity path while a mixed tool sequence is running,
+/// including the static provider-wait row after the final tool result.
 ///
 /// The workload deliberately uses the ordinary event reducer and renderer
 /// entry points. Its row cap is the behavior being protected: adding more
@@ -754,6 +772,11 @@ fn profile_compact_activity_workload_with_mode(
         });
         render(&mut screen, &mut previous, &mut metrics)?;
     }
+    // The quiet state is an independent hot render path: all activity rows are
+    // settled, so the rail must stop cycling the spinner and format the
+    // model-update age plus its recovery affordance.
+    screen.tick += 225;
+    render(&mut screen, &mut previous, &mut metrics)?;
     screen.on_event(AgentEvent::PromptTurnComplete {
         response: String::new(),
     });
@@ -873,7 +896,7 @@ mod tests {
     #[test]
     fn phased_llm_live_profile_covers_each_busy_transition() {
         let metrics = profile_phased_llm_live_workload(&test_registry()).unwrap();
-        assert_eq!(metrics.frames, 4);
+        assert_eq!(metrics.frames, 5);
         assert!(metrics.max_frame_rows > 0);
         assert!(metrics.payload_bytes > 0);
         assert!(metrics.line_breaks > 0);
@@ -882,7 +905,7 @@ mod tests {
     #[test]
     fn state_band_profile_covers_its_owned_state_transitions() {
         let metrics = profile_state_band_workload(&test_registry()).unwrap();
-        assert_eq!(metrics.frames, 5);
+        assert_eq!(metrics.frames, 7);
         assert!(metrics.max_frame_rows > 0);
         assert!(metrics.payload_bytes > 0);
         assert!(metrics.line_breaks > 0);
@@ -907,7 +930,7 @@ mod tests {
     #[test]
     fn compact_activity_profile_keeps_live_frame_bounded() {
         let metrics = profile_compact_activity_workload(&test_registry(), 18).unwrap();
-        assert_eq!(metrics.frames, 38);
+        assert_eq!(metrics.frames, 39);
         assert!(metrics.max_frame_rows > 0);
         assert!(metrics.payload_bytes > 0);
         assert!(metrics.line_breaks > 0);
@@ -916,7 +939,7 @@ mod tests {
     #[test]
     fn compact_read_burst_profile_keeps_the_live_path_bounded() {
         let metrics = profile_compact_read_burst_workload(&test_registry(), 64).unwrap();
-        assert_eq!(metrics.frames, 130);
+        assert_eq!(metrics.frames, 131);
         assert!(metrics.max_frame_rows > 0);
         assert!(metrics.payload_bytes > 0);
         assert!(metrics.line_breaks > 0);

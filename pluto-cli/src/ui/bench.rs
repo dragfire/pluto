@@ -80,11 +80,24 @@ pub enum Workload {
     /// by its bounded reasoning rail. This keeps the new busy render path in
     /// the recurring renderer and allocation workloads.
     PhasedLlmLive,
+    /// A large file tool call while its arguments are still streaming from the
+    /// model. This is a distinct pre-execution phase from `ToolOutput` and
+    /// from a running `write_file` row.
+    FileToolPreparation,
     /// A full executing batch rendered through the persistent `state-band`
     /// branch, including a draft composer beneath it. This is separate from
     /// `ToolBatch`: the band owns the live tool state and has different height
     /// accounting on every busy repaint.
     StateBand,
+    /// A compact reasoning stream that has gone quiet without ending its turn.
+    /// This separately measures the state band's provider-update age wording,
+    /// which has different allocation and width-fallback behavior from the
+    /// tool-heavy `StateBand` workload.
+    StateBandQuietModel,
+    /// A compact activity rail after every tool has settled and the model has
+    /// gone quiet. Unlike `CompactActivity`, this isolates the static
+    /// liveness-recovery row from the rail's normal animated tool rows.
+    CompactActivityQuietModel,
     ToolOutput,
     LargeToolCancellation,
     /// An operation stopped by its budget after a completed tool batch and a
@@ -249,6 +262,18 @@ impl RenderCase {
                 );
                 screen.tick = 175;
             }
+            Workload::FileToolPreparation => {
+                screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
+                screen.set_activity_detail(ActivityDetail::Compact);
+                screen.set_model("anthropic/claude-opus-5".into());
+                screen.input = "profile a generated browser shell".into();
+                screen.submit_input();
+                screen.tick = 163;
+                screen.on_event(AgentEvent::ToolCallPreparing {
+                    name: "write_file".into(),
+                });
+                screen.tick = 175;
+            }
             Workload::StateBand => {
                 screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
                 screen.set_model("anthropic/claude-opus-5".into());
@@ -271,6 +296,41 @@ impl RenderCase {
                 }
                 screen.input = "draft while the batch runs".into();
                 screen.tick = 175;
+            }
+            Workload::StateBandQuietModel => {
+                screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
+                screen.set_activity_detail(ActivityDetail::Compact);
+                screen.set_model("anthropic/claude-opus-5".into());
+                screen.input = "profile a quiet model wait".into();
+                screen.submit_input();
+                screen.tick = 20_000;
+                screen.on_event(AgentEvent::ReasoningChunk(
+                    "Checking the next browser implementation step.".into(),
+                ));
+                screen.tick = 20_225;
+            }
+            Workload::CompactActivityQuietModel => {
+                screen.set_activity_detail(ActivityDetail::Compact);
+                screen.input = "profile a quiet compact activity rail".into();
+                screen.submit_input();
+                screen.tick = 20_000;
+                screen.on_event(AgentEvent::ReasoningChunk(
+                    "Checking the next browser implementation step.".into(),
+                ));
+                screen.tick = 20_100;
+                screen.on_event(AgentEvent::ToolStarted {
+                    id: "bench-quiet-activity".into(),
+                    name: "bash".into(),
+                    args: r#"{"command":"node .smoketest/rc9-test.js"}"#.into(),
+                });
+                screen.tick = 20_150;
+                screen.on_event(AgentEvent::ToolResult {
+                    id: "bench-quiet-activity".into(),
+                    name: "bash".into(),
+                    output: "ok".into(),
+                    status: ToolStatus::Ok,
+                });
+                screen.tick = 20_225;
             }
             Workload::ToolOutput => {
                 screen.on_event(AgentEvent::ToolStarted {
@@ -1297,10 +1357,46 @@ mod tests {
     }
 
     #[test]
+    fn file_tool_preparation_workload_exercises_the_pre_execution_renderer() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::FileToolPreparation,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            registry,
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
     fn state_band_workload_exercises_the_persistent_busy_renderer() {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::StateBand,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            registry,
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn state_band_quiet_model_workload_exercises_the_freshness_renderer() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::StateBandQuietModel,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            registry,
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn compact_activity_quiet_model_workload_exercises_the_static_wait_rail() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::CompactActivityQuietModel,
             UiLayout::Transcript,
             Size::new(120, 40),
             registry,

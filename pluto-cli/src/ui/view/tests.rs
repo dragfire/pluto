@@ -2343,6 +2343,23 @@ fn state_band_executing_screen(layout_kind: UiLayout) -> Screen {
     screen
 }
 
+/// A late reasoning update must be distinguishable from the age of the turn
+/// that contains it. The quiet variant advances only the repaint clock, so it
+/// exercises the band transition without injecting another provider event.
+fn state_band_reasoning_screen(layout_kind: UiLayout, quiet: bool) -> Screen {
+    let mut screen =
+        state_band_busy_screen(layout_kind, Experiments::with(&[Experiment::StateBand]));
+    screen.set_activity_detail(ActivityDetail::Compact);
+    screen.tick = 20_000;
+    screen.on_event(AgentEvent::ReasoningChunk(
+        "Checking the browser global scope before the next smoke test.".into(),
+    ));
+    if quiet {
+        screen.tick = 20_225;
+    }
+    screen
+}
+
 fn state_band_approval_screen(layout_kind: UiLayout) -> Screen {
     let mut screen =
         state_band_busy_screen(layout_kind, Experiments::with(&[Experiment::StateBand]));
@@ -2740,9 +2757,9 @@ fn state_band_chrome_never_cements_streaming_markdown_early() {
     );
 }
 
-/// The six study fixtures cover connecting, tool execution, held approval,
-/// constrained approval, Zen, and narrow width without moving any shipped
-/// snapshots.
+/// The state-band fixtures cover connecting, fresh and quiet model updates,
+/// tool execution, held approval, constrained approval, Zen, and narrow width
+/// without moving any shipped snapshots.
 #[test]
 fn golden_state_band() {
     let connecting = || {
@@ -2756,6 +2773,18 @@ fn golden_state_band() {
         (
             "state-band-executing-80",
             state_band_executing_screen(UiLayout::Transcript),
+            80,
+            24,
+        ),
+        (
+            "state-band-reasoning-fresh-80",
+            state_band_reasoning_screen(UiLayout::Transcript, false),
+            80,
+            24,
+        ),
+        (
+            "state-band-model-wait-80",
+            state_band_reasoning_screen(UiLayout::Transcript, true),
             80,
             24,
         ),

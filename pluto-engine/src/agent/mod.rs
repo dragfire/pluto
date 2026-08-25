@@ -24,7 +24,7 @@ mod spec;
 
 pub use budget::{
     BudgetKind, BudgetUsage, BudgetWarning, DEFAULT_MAX_ACTIVE_SECS, DEFAULT_MAX_MODEL_REQUESTS,
-    PromptTurnBudget,
+    DEFAULT_MAX_MODEL_SILENCE_SECS, PromptTurnBudget,
 };
 pub use catalog::{
     AgentCatalog, AgentCatalogBuilder, AgentCatalogError, AgentDefinition, AgentSource,

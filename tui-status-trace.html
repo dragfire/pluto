@@ -1,0 +1,1467 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pluto TUI Wait-State Trace</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --page: #0d1016;
+      --page-glow: #151b28;
+      --surface: #141923;
+      --surface-raised: #1b2230;
+      --terminal: #0a0e15;
+      --terminal-raised: #101722;
+      --line: #2c3647;
+      --line-soft: #222b3a;
+      --ink: #edf2fb;
+      --muted: #99a5b8;
+      --faint: #667389;
+      --blue: #7aa2f7;
+      --cyan: #73daca;
+      --purple: #bb9af7;
+      --amber: #e0af68;
+      --red: #f7768e;
+      --green: #9ece6a;
+      --shadow: 0 18px 50px rgb(0 0 0 / .32);
+      --radius: 12px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html { min-width: 320px; }
+    body {
+      min-height: 100vh;
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(900px 480px at 14% -10%, #22304c 0%, transparent 66%),
+        radial-gradient(740px 410px at 100% 14%, #272040 0%, transparent 63%),
+        var(--page);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+
+    button, input { font: inherit; }
+    button {
+      color: var(--ink);
+      background: var(--surface-raised);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    button:hover { border-color: color-mix(in srgb, var(--blue) 62%, var(--line)); }
+    button:focus-visible, input:focus-visible {
+      outline: 2px solid var(--purple);
+      outline-offset: 2px;
+    }
+
+    .app-header {
+      position: sticky;
+      z-index: 10;
+      top: 0;
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      min-height: 64px;
+      padding: 12px clamp(16px, 3vw, 38px);
+      border-bottom: 1px solid rgb(255 255 255 / .07);
+      background: rgb(13 16 22 / .84);
+      backdrop-filter: blur(18px);
+    }
+    .brand { min-width: max-content; }
+    .brand-kicker {
+      display: block;
+      margin-bottom: 1px;
+      color: var(--blue);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10px;
+      font-weight: 750;
+      letter-spacing: .13em;
+      text-transform: uppercase;
+    }
+    .brand-name {
+      display: block;
+      font-size: 16px;
+      font-weight: 760;
+      letter-spacing: -.02em;
+    }
+    .header-note {
+      max-width: 680px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .source-pill {
+      margin-left: auto;
+      padding: 5px 9px;
+      color: var(--cyan);
+      border: 1px solid color-mix(in srgb, var(--cyan) 35%, var(--line));
+      border-radius: 999px;
+      background: rgb(115 218 202 / .07);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      white-space: nowrap;
+    }
+
+    main {
+      width: min(1480px, 100%);
+      margin: 0 auto;
+      padding: 28px clamp(16px, 3vw, 38px) 52px;
+    }
+
+    .hero {
+      display: grid;
+      grid-template-columns: minmax(0, 1.3fr) minmax(300px, .7fr);
+      gap: 20px;
+      align-items: end;
+      margin-bottom: 24px;
+    }
+    h1 {
+      max-width: 850px;
+      margin: 0;
+      font-size: clamp(28px, 3.5vw, 48px);
+      line-height: 1.03;
+      letter-spacing: -.045em;
+    }
+    .hero p {
+      max-width: 790px;
+      margin: 13px 0 0;
+      color: var(--muted);
+      font-size: 15px;
+    }
+    .hero-summary {
+      padding: 14px 16px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: linear-gradient(135deg, rgb(122 162 247 / .12), rgb(187 154 247 / .06));
+      box-shadow: var(--shadow);
+    }
+    .hero-summary strong { color: var(--ink); }
+    .hero-summary p { margin: 4px 0 0; font-size: 13px; }
+
+    .panel {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: linear-gradient(150deg, rgb(26 33 47 / .95), rgb(18 23 33 / .98));
+      box-shadow: var(--shadow);
+    }
+    .section-heading {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 12px;
+    }
+    .eyebrow {
+      margin: 0 0 5px;
+      color: var(--blue);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: .1em;
+      text-transform: uppercase;
+    }
+    h2 {
+      margin: 0;
+      font-size: 18px;
+      letter-spacing: -.02em;
+    }
+    .section-summary {
+      margin: 0;
+      color: var(--muted);
+      font-size: 12px;
+      text-align: right;
+    }
+
+    .trace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.18fr) minmax(315px, .82fr);
+      gap: 18px;
+      margin-bottom: 26px;
+      padding: 18px;
+    }
+    .trace-list {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .trace-item {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-height: 38px;
+      padding: 8px 10px;
+      border: 1px solid var(--line-soft);
+      border-radius: 8px;
+      color: var(--muted);
+      background: rgb(7 11 17 / .24);
+      font-size: 12px;
+    }
+    .trace-item b {
+      display: grid;
+      width: 18px;
+      height: 18px;
+      place-items: center;
+      color: var(--ink);
+      border-radius: 50%;
+      background: var(--surface-raised);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10px;
+    }
+    .trace-item.tool { border-color: color-mix(in srgb, var(--cyan) 34%, var(--line-soft)); }
+    .trace-item.reason { border-color: color-mix(in srgb, var(--purple) 34%, var(--line-soft)); }
+    .trace-item.warning { border-color: color-mix(in srgb, var(--amber) 34%, var(--line-soft)); }
+    .trace-item.fallback { border-style: dashed; }
+    .trace-note {
+      padding: 14px 15px;
+      border-left: 3px solid var(--cyan);
+      border-radius: 0 8px 8px 0;
+      background: rgb(115 218 202 / .06);
+    }
+    .trace-note h3 { margin: 0 0 7px; font-size: 13px; }
+    .trace-note p { margin: 0; color: var(--muted); font-size: 12px; }
+    .trace-note code, .callout code, .source-code {
+      color: #c9d6f3;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: .94em;
+    }
+
+    .cases-section { margin-bottom: 28px; }
+    .case-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .case {
+      position: relative;
+      width: 100%;
+      min-height: 137px;
+      padding: 11px;
+      overflow: hidden;
+      text-align: left;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: linear-gradient(160deg, rgb(28 35 49 / .9), rgb(16 21 30 / .98));
+    }
+    .case::after {
+      position: absolute;
+      right: 0;
+      bottom: 0;
+      width: 52px;
+      height: 52px;
+      content: "";
+      opacity: .4;
+      background: radial-gradient(circle at bottom right, var(--case-color), transparent 72%);
+      pointer-events: none;
+    }
+    .case[aria-pressed="true"] {
+      border-color: var(--blue);
+      box-shadow: 0 0 0 1px rgb(122 162 247 / .25), 0 10px 26px rgb(0 0 0 / .22);
+      transform: translateY(-1px);
+    }
+    .case.good { --case-color: var(--green); }
+    .case.mixed { --case-color: var(--amber); }
+    .case.bad { --case-color: var(--red); }
+    .case .case-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .case .index {
+      color: var(--faint);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10px;
+    }
+    .verdict {
+      padding: 2px 6px;
+      border: 1px solid currentColor;
+      border-radius: 999px;
+      font-size: 9px;
+      font-weight: 800;
+      letter-spacing: .07em;
+      text-transform: uppercase;
+    }
+    .good .verdict { color: var(--green); background: rgb(158 206 106 / .07); }
+    .mixed .verdict { color: var(--amber); background: rgb(224 175 104 / .07); }
+    .bad .verdict { color: var(--red); background: rgb(247 118 142 / .07); }
+    .case strong {
+      display: block;
+      margin-top: 8px;
+      font-size: 12px;
+      line-height: 1.2;
+    }
+    .case .sample {
+      display: block;
+      margin-top: 7px;
+      overflow: hidden;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10px;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .case .source {
+      display: block;
+      margin-top: 5px;
+      color: var(--faint);
+      font-size: 10px;
+    }
+
+    .comparison {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(280px, .39fr);
+      gap: 18px;
+      margin-bottom: 26px;
+    }
+    .workbench { padding: 18px; }
+    .workbench-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+    .selected-title {
+      margin: 2px 0 0;
+      font-size: 20px;
+      letter-spacing: -.025em;
+    }
+    .selected-source {
+      display: block;
+      margin-top: 4px;
+      color: var(--faint);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .control {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-height: 31px;
+      padding: 4px 8px;
+      color: var(--muted);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: rgb(7 11 17 / .26);
+      font-size: 11px;
+      white-space: nowrap;
+    }
+    .control output {
+      min-width: 22px;
+      color: var(--ink);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      text-align: right;
+    }
+    input[type="range"] {
+      width: 96px;
+      accent-color: var(--blue);
+    }
+    .toggle {
+      min-height: 31px;
+      padding: 5px 9px;
+      color: var(--muted);
+      font-size: 11px;
+    }
+    .toggle.active {
+      color: var(--ink);
+      border-color: var(--purple);
+      background: rgb(187 154 247 / .13);
+    }
+    .render-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 14px;
+    }
+    .render-card {
+      min-width: 0;
+      padding: 10px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: rgb(7 11 17 / .35);
+    }
+    .render-card.proposal { border-color: color-mix(in srgb, var(--blue) 42%, var(--line)); }
+    .render-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: .07em;
+      text-transform: uppercase;
+    }
+    .render-label .tag {
+      padding: 2px 6px;
+      color: var(--faint);
+      border: 1px solid var(--line-soft);
+      border-radius: 999px;
+      font-size: 9px;
+      letter-spacing: .04em;
+    }
+    .proposal .render-label .tag {
+      color: var(--blue);
+      border-color: rgb(122 162 247 / .38);
+    }
+
+    .tui-wrap {
+      min-height: 370px;
+      overflow: auto;
+      padding: 10px;
+      border: 1px solid #263248;
+      border-radius: 8px;
+      background:
+        linear-gradient(180deg, rgb(20 29 43 / .35), transparent 30%),
+        var(--terminal);
+    }
+    .tui {
+      --columns: 80;
+      width: min(100%, calc(var(--columns) * .655ch + 20px));
+      min-width: 205px;
+      margin: 0 auto;
+      color: #d7dfef;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.55;
+      letter-spacing: 0;
+    }
+    .tui-line {
+      min-height: 17px;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+    }
+    .tui-line.prompt { color: var(--ink); }
+    .tui-line.prompt .arrow { color: var(--blue); }
+    .tui-line.answer { color: #c8d2e8; }
+    .tui-line.answer .accent { color: var(--cyan); }
+    .tui-line.status { color: var(--blue); font-weight: 650; }
+    .tui-line.reason { color: var(--purple); font-weight: 650; }
+    .tui-line.tool { color: var(--cyan); font-weight: 650; }
+    .tui-line.warning { color: var(--amber); font-weight: 650; }
+    .tui-line.error { color: var(--red); font-weight: 650; }
+    .tui-line.muted { color: #8f9bb0; }
+    .tui-line.detail { color: #aeb8c8; }
+    .tui-line.choice { color: #cdd6e7; }
+    .tui-line.choice.selected { color: var(--purple); font-weight: 650; }
+    .state-separator {
+      height: 1px;
+      margin: 6px 0 5px;
+      background: linear-gradient(90deg, transparent, #2c3850 10%, #2c3850 90%, transparent);
+    }
+    .state-caption {
+      margin-bottom: 3px;
+      color: #61708a;
+      font-size: 9px;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+    }
+    .composer {
+      margin-top: 7px;
+      padding: 4px 7px;
+      color: #dce5f6;
+      border: 1px solid #62718a;
+      border-radius: 3px;
+      background: rgb(19 28 41 / .66);
+      white-space: pre-wrap;
+    }
+    .composer .arrow { color: var(--blue); }
+    .cursor {
+      display: inline-block;
+      width: 6px;
+      height: 12px;
+      margin-left: 2px;
+      vertical-align: -2px;
+      background: var(--blue);
+      animation: blink 1.15s steps(2, start) infinite;
+    }
+    .tui-footer {
+      margin-top: 5px;
+      color: #7e8ba1;
+      font-size: 9px;
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+    @keyframes blink { 50% { opacity: 0; } }
+
+    .analysis-panel {
+      padding: 18px;
+    }
+    .analysis-panel .analysis-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .analysis-panel h2 { font-size: 17px; }
+    .verdict-large {
+      padding: 3px 8px;
+      border: 1px solid currentColor;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 800;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+    }
+    .analysis-panel.good .verdict-large { color: var(--green); background: rgb(158 206 106 / .08); }
+    .analysis-panel.mixed .verdict-large { color: var(--amber); background: rgb(224 175 104 / .08); }
+    .analysis-panel.bad .verdict-large { color: var(--red); background: rgb(247 118 142 / .08); }
+    .analysis-title {
+      margin: 0 0 8px;
+      font-size: 15px;
+      line-height: 1.3;
+    }
+    .analysis-copy {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .callout {
+      margin-top: 14px;
+      padding: 11px 12px;
+      border: 1px solid var(--line-soft);
+      border-radius: 8px;
+      background: rgb(7 11 17 / .3);
+    }
+    .callout h3 {
+      margin: 0 0 5px;
+      color: var(--ink);
+      font-size: 11px;
+      letter-spacing: .05em;
+      text-transform: uppercase;
+    }
+    .callout p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .callout.good { border-left: 3px solid var(--green); }
+    .callout.mixed { border-left: 3px solid var(--amber); }
+    .callout.bad { border-left: 3px solid var(--red); }
+    .callout.info { border-left: 3px solid var(--blue); }
+
+    .findings {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 26px;
+    }
+    .finding {
+      padding: 15px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: linear-gradient(155deg, rgb(27 34 48 / .95), rgb(17 23 32 / .98));
+    }
+    .finding .finding-number {
+      display: block;
+      color: var(--faint);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10px;
+    }
+    .finding h3 { margin: 7px 0 6px; font-size: 14px; }
+    .finding p { margin: 0; color: var(--muted); font-size: 12px; }
+    .finding.good { border-top: 2px solid var(--green); }
+    .finding.mixed { border-top: 2px solid var(--amber); }
+    .finding.bad { border-top: 2px solid var(--red); }
+
+    .implementation {
+      padding: 18px;
+    }
+    .implementation-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 14px;
+    }
+    .implementation .box {
+      padding: 13px;
+      border: 1px solid var(--line-soft);
+      border-radius: 9px;
+      background: rgb(7 11 17 / .28);
+    }
+    .implementation h3 { margin: 0 0 8px; font-size: 13px; }
+    .implementation ul {
+      margin: 0;
+      padding-left: 18px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .implementation li + li { margin-top: 6px; }
+    .implementation .safe {
+      color: var(--cyan);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .footnote {
+      margin: 18px 2px 0;
+      color: var(--faint);
+      font-size: 11px;
+    }
+
+    @media (max-width: 1160px) {
+      .case-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    }
+    @media (max-width: 940px) {
+      .hero, .trace, .comparison { grid-template-columns: 1fr; }
+      .section-summary { text-align: left; }
+      .header-note { display: none; }
+      .source-pill { margin-left: auto; }
+      .analysis-panel { min-height: auto; }
+    }
+    @media (max-width: 720px) {
+      .app-header { gap: 10px; min-height: 56px; }
+      .source-pill { display: none; }
+      main { padding-top: 20px; }
+      .trace-list, .render-grid, .implementation-grid { grid-template-columns: 1fr; }
+      .case-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .workbench-header { display: block; }
+      .controls { justify-content: flex-start; margin-top: 12px; }
+      .tui-wrap { min-height: 315px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-kicker">Trace / compare / iterate</span>
+      <span class="brand-name">Pluto status and activity-rail render</span>
+    </div>
+    <div class="header-note">A source-grounded reconstruction of the final TUI states behind fresh reasoning, named tool activity, and a provider wait that is visible instead of endlessly animated.</div>
+    <span class="source-pill">live-status trace</span>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div>
+        <p class="eyebrow">Final TUI states</p>
+        <h1>A status should name the work, not make the user reverse-engineer it.</h1>
+        <p>The page reconstructs the branch’s terminal output, including width fallbacks, precedence, and the compact activity rail. Select any state below to inspect the shipped render and its UX rationale.</p>
+      </div>
+      <aside class="hero-summary">
+        <strong>Short version</strong>
+        <p>The old “◇ 1 of 1 running” meant one unresolved tool call, not one worker thread or reasoning chunk. After a tool settles, “Waiting for the model” now becomes a static, cancellable state instead of a spinner that implies progress.</p>
+      </aside>
+    </section>
+
+    <section class="trace panel" aria-labelledby="trace-title">
+      <div>
+        <p class="eyebrow">Renderer precedence</p>
+        <h2 id="trace-title">The first matching state owns the band</h2>
+        <div class="trace-list" aria-label="State-band branch order">
+          <div class="trace-item warning"><b>1</b> approval: human decision blocks all work</div>
+          <div class="trace-item"><b>2</b> terminal result: fault or budget recovery</div>
+          <div class="trace-item warning"><b>3</b> cancelling: work is stopping</div>
+          <div class="trace-item tool"><b>4</b> tools: active and held calls</div>
+          <div class="trace-item"><b>5</b> contacting: no provider chunks yet</div>
+          <div class="trace-item reason"><b>6</b> reasoning: fresh update or quiet model wait</div>
+          <div class="trace-item"><b>7</b> writing: streamed markdown stays live</div>
+          <div class="trace-item fallback"><b>8</b> post-transition wait: no model update yet</div>
+        </div>
+      </div>
+      <aside class="trace-note">
+        <h3>Why the two messages can collide</h3>
+        <p>A compact reasoning chunk is stored in <code>LiveContent::Activity</code>. The branch records its arrival tick, so the band can distinguish <code>◇ thinking now</code> from a quiet wait. If a tool is also live, the earlier tool branch intentionally wins.</p>
+      </aside>
+    </section>
+
+    <section class="cases-section" aria-labelledby="cases-title">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">All visible outcomes</p>
+          <h2 id="cases-title">Select a real final state</h2>
+        </div>
+        <p class="section-summary">Green: keep the interaction pattern. Amber: preserve the behavior, refine the words. Red: state is technically true but not useful.</p>
+      </div>
+      <div id="caseGrid" class="case-grid" role="group" aria-label="State-band scenarios"></div>
+    </section>
+
+    <section class="comparison">
+      <div class="workbench panel">
+        <div class="workbench-header">
+          <div>
+            <p class="eyebrow">Rebuilt final render</p>
+            <h2 id="selectedTitle" class="selected-title">Fresh reasoning update</h2>
+            <span id="selectedSource" class="selected-source"></span>
+          </div>
+          <div class="controls">
+            <label class="control" for="width">
+              content columns
+              <input id="width" type="range" min="20" max="96" value="80" step="1">
+              <output id="widthOutput" for="width">80</output>
+            </label>
+            <button id="transcriptToggle" class="toggle active" type="button" aria-pressed="true">Transcript</button>
+            <button id="zenToggle" class="toggle" type="button" aria-pressed="false">Zen</button>
+          </div>
+        </div>
+        <div class="render-grid">
+          <article class="render-card">
+            <div class="render-label">
+              <span>Current branch</span>
+              <span class="tag">source copy</span>
+            </div>
+            <div id="currentRender" class="tui-wrap"></div>
+          </article>
+          <article class="render-card proposal">
+            <div class="render-label">
+              <span>UX rationale</span>
+              <span class="tag">current behavior</span>
+            </div>
+            <div id="proposalRender" class="tui-wrap"></div>
+          </article>
+        </div>
+      </div>
+
+      <aside id="analysisPanel" class="analysis-panel panel" aria-live="polite"></aside>
+    </section>
+
+    <section class="findings" aria-labelledby="findings-title">
+      <article class="finding good">
+        <span class="finding-number">01 / keep</span>
+        <h3>Phase + affordance is working</h3>
+        <p>Connecting, reasoning, writing, cancelling, faults, and budget stops explain both the state and the next meaningful key. Compact reasoning also keeps the raw chain-of-thought out of the volatile chrome.</p>
+      </article>
+      <article class="finding mixed">
+        <span class="finding-number">02 / refine</span>
+        <h3>Tool precedence is reasonable</h3>
+        <p>When a tool is live, it is the most actionable thing to show. Keep that precedence, but label the action itself. A count may remain as supporting progress, not as the entire status.</p>
+      </article>
+      <article class="finding mixed">
+        <span class="finding-number">03 / fixed</span>
+        <h3>Quiet time is no longer presented as active thought</h3>
+        <p>The fallback now says “waiting for model” and names the quiet interval. A completed tool cannot refresh the model-update clock, and 120 seconds without a provider event becomes a recoverable fault rather than an infinite busy state.</p>
+      </article>
+    </section>
+
+    <section class="implementation panel" aria-labelledby="implementation-title">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">Implemented contract</p>
+          <h2 id="implementation-title">Keep presentation safe and provider-neutral</h2>
+        </div>
+      </div>
+      <div class="implementation-grid">
+        <div class="box">
+          <h3>Stable domain input</h3>
+          <ul>
+            <li>Keep the existing precedence and record the last nonempty provider stream update beside the current busy phase.</li>
+            <li>For tool work, provide an argument-free <span class="safe">SafeActivitySummary</span>: a classified verb/type plus active and completed counts.</li>
+            <li>Use the summary in the state band and let the detailed transcript continue to own expansion.</li>
+            <li>At the runner boundary, use a provider-neutral silence watchdog that resets on every provider event and faults a request that never starts or stops producing events.</li>
+          </ul>
+        </div>
+        <div class="box">
+          <h3>Things the state band must not receive</h3>
+          <ul>
+            <li>Raw tool arguments, command lines, paths, replacement text, credentials, or provider-specific payloads.</li>
+            <li>Reasoning text. The existing compact-activity fix correctly exposes only the phase fact.</li>
+            <li>Reasoning about a phase the screen does not own. A quiet interval is presented as waiting for the model, never as continuous thought.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <p class="footnote">Trace sources: <span class="source-code">pluto-cli/src/ui/components/state_band.rs</span>, <span class="source-code">pluto-cli/src/ui/components/transcript/render.rs</span>, <span class="source-code">pluto-engine/src/agent/runner.rs</span>, and the current state-band snapshots under <span class="source-code">pluto-cli/src/ui/view/snapshots/</span>. This standalone artifact mirrors the implemented behavior.</p>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var scenarios = [
+        {
+          id: "contacting",
+          index: "01",
+          title: "Contacting the provider",
+          source: "LiveContent::Spinner → state_band.rs:97",
+          branch: "Spinner / no chunks yet",
+          verdict: "good",
+          verdictLabel: "keep",
+          sample: "◇ contacting …",
+          prompt: "inspect the state-band boundary",
+          elapsed: "1.4s",
+          current: {
+            headlines: [
+              "◇ contacting anthropic · claude-opus-5 · 1.4s",
+              "◇ contacting claude-opus-5 · 1.4s",
+              "◇ contacting · 1.4s",
+              "◇ 1.4s"
+            ],
+            hint: "no tokens yet · esc cancels",
+            tone: "status"
+          },
+          proposal: { same: true },
+          analysis: {
+            title: "Good: phase, provider context, and recovery are all visible.",
+            copy: "Before the first token there is no false claim of progress. At 5 seconds the affordance becomes “slow response”; at 20 seconds it becomes “still waiting”.",
+            calloutTitle: "Width trade-off is deliberate",
+            callout: "The renderer drops provider and model as whole subjects before clipping them. The diamond and elapsed time survive on narrow terminals, which is more honest than a half-visible model id.",
+            calloutTone: "good"
+          }
+        },
+        {
+          id: "slow-contacting",
+          index: "02",
+          title: "Slow provider response",
+          source: "connecting_affordance() → state_band.rs:312",
+          branch: "Spinner / 5–15 seconds",
+          verdict: "good",
+          verdictLabel: "keep",
+          sample: "slow response · esc cancels",
+          prompt: "summarize the change",
+          elapsed: "9.7s",
+          current: {
+            headlines: [
+              "◇ contacting anthropic · claude-opus-5 · 9.7s",
+              "◇ contacting claude-opus-5 · 9.7s",
+              "◇ contacting · 9.7s",
+              "◇ 9.7s"
+            ],
+            hint: "still waiting · esc cancels",
+            tone: "status"
+          },
+          proposal: { same: true },
+          analysis: {
+            title: "Good: elapsed time changes the interpretation of the wait.",
+            copy: "“Still waiting” does not pretend the provider is making progress, but tells the user the delay has been recognized and Escape remains available. At 15 seconds this deliberately becomes the explicit quiet-model state below.",
+            calloutTitle: "Keep the escalation thresholds",
+            callout: "This is a useful shape: state, duration, then a current action. It is materially clearer than a generic spinner.",
+            calloutTone: "good"
+          }
+        },
+        {
+          id: "compact-rail-wait",
+          index: "03",
+          title: "Settled tool, quiet model — fixed",
+          source: "render_activity_rail() → transcript/render.rs",
+          branch: "Compact activity / every known call settled / ≥ 15 seconds quiet",
+          verdict: "good",
+          verdictLabel: "fixed",
+          sample: "· no model update for 18s · esc cancels",
+          prompt: "build a browser OS resembling macOS 9",
+          elapsed: "26:58",
+          current: {
+            kind: "rail",
+            rows: [
+              { text: "╭─ Waiting for model · 1 tool", className: "muted" },
+              { text: "│ ✓ Ran $ mkdir -p .smoketest", className: "tool" },
+              { text: "│ · no model update for 18s · esc cancels", className: "muted" },
+              { text: "╰─", className: "muted" }
+            ]
+          },
+          proposal: { same: true },
+          analysis: {
+            title: "Fixed: the rail now names a provider wait once tool work has settled.",
+            copy: "This is the exact gap behind a completed mkdir followed by “Waiting for the model…”. The receipt remains visible, but the final row stops animating after 15 seconds and gives Escape a clear role.",
+            calloutTitle: "Static means no observed progress",
+            callout: "A still spinner looks like an application failure when no tool is running. After 120 seconds without a provider event, the runner persists partial output and emits a provider fault instead of leaving this state indefinitely.",
+            calloutTone: "good"
+          }
+        },
+        {
+          id: "reasoning",
+          index: "04",
+          title: "Fresh reasoning update — fixed",
+          source: "model_update_age() + LiveContent::Activity → state_band.rs",
+          branch: "Compact activity / new provider reasoning chunk",
+          verdict: "good",
+          verdictLabel: "fixed",
+          sample: "◇ thinking now · last update just now · 26:40 total",
+          prompt: "build a browser OS resembling macOS 9",
+          elapsed: "26:40",
+          current: {
+            headlines: [
+              "◇ thinking now · last update just now · 26:40 total",
+              "◇ thinking now · 26:40 total",
+              "◇ thinking now",
+              "◇ thinking"
+            ],
+            hint: "esc cancels",
+            tone: "reason",
+            retrospective: "The old label rendered the entire turn age as reasoning time, making a new chunk look like 26 minutes of continuous thought."
+          },
+          proposal: { same: true },
+          analysis: {
+            title: "Fixed: a recent provider update is not confused with turn age.",
+            copy: "This answers “is it emitting reasoning chunks?” precisely: a compact activity records a non-empty provider update, and the band says it arrived just now while preserving the total turn context.",
+            calloutTitle: "Two clocks, distinct meanings",
+            callout: "The raw reasoning text remains hidden in compact activity. The state band receives an update age and total turn age, not the provider’s chain-of-thought.",
+            calloutTone: "good"
+          }
+        },
+        {
+          id: "writing",
+          index: "05",
+          title: "Writing the answer",
+          source: "LiveContent::Markdown → state_band.rs:125",
+          branch: "Markdown / streamed answer",
+          verdict: "good",
+          verdictLabel: "keep",
+          sample: "◇ writing · 37.3s",
+          prompt: "explain the fix",
+          elapsed: "37.3s",
+          answer: "The wrapper places the message under data, so the shim needs to read event.data before checking t.",
+          current: {
+            headlines: ["◇ writing · 37.3s", "◇ 37.3s"],
+            hint: "esc cancels",
+            tone: "status"
+          },
+          proposal: { same: true },
+          analysis: {
+            title: "Good: the transcript and state band have separate jobs.",
+            copy: "Markdown stays visible in the live transcript while the band identifies that it is still streaming. The user can read the answer and still interrupt the turn.",
+            calloutTitle: "No duplicate transcript",
+            callout: "The state band replaces transient phase chrome, not model text. This preserves normal paragraph cementing and avoids showing the answer twice.",
+            calloutTone: "good"
+          }
+        },
+        {
+          id: "one-tool",
+          index: "06",
+          title: "One tool: named activity",
+          source: "running_activity_summary() + live_tool_count() → state_band.rs",
+          branch: "One unresolved tool call",
+          verdict: "good",
+          verdictLabel: "fixed",
+          sample: "◇ editing a file · 1 tool active",
+          prompt: "fix the worker_threads test shim",
+          elapsed: "37.3s",
+          answer: "Found it — worker_threads' onmessage hands the harness a MessageEvent-like wrapper, so items land as {data:{t:'hello'}} and .t lookups miss. One-line fix in the test shim:",
+          current: {
+            headlines: [
+              "◇ editing a file · 1 tool active",
+              "◇ 1 tool active",
+              "◇ 1 active",
+              "◇ tools"
+            ],
+            hint: "esc aborts · completed results are kept",
+            tone: "tool"
+          },
+          proposal: { same: true },
+          analysis: {
+            title: "Fixed: the band now names the tool work before counting it.",
+            copy: "One unresolved edit_file call now renders as an editing action plus an explicit tool count. It cannot be mistaken for a worker-thread or reasoning-chunk count.",
+            calloutTitle: "Deliberate redaction",
+            callout: "The state band receives no tool arguments, commands, paths, replacement text, output, or provider-specific tool name. The detailed transcript remains the place to inspect that material.",
+            calloutTone: "good"
+          }
+        },
+        {
+          id: "tool-batch",
+          index: "07",
+          title: "Concurrent tool batch",
+          source: "LiveToolRow::Group / StateBand workload",
+          branch: "3 active, 2 settled in one batch",
+          verdict: "good",
+          verdictLabel: "fixed",
+          sample: "◇ reading 5 files · 5 tools active",
+          prompt: "read the test surface and update the shim",
+          elapsed: "37.3s",
+          current: {
+            headlines: [
+              "◇ reading 5 files · 5 tools active",
+              "◇ 5 tools active",
+              "◇ 5 active",
+              "◇ tools"
+            ],
+            hint: "esc aborts · completed results are kept",
+            tone: "tool"
+          },
+          proposal: { same: true },
+          analysis: {
+            title: "Fixed: repeated work is named and its progress remains visible.",
+            copy: "A five-read batch renders as “reading 5 files · 5 tools active”. If two calls have settled while three remain, it renders “reading 3 files · 3 tools active · 2 complete”.",
+            calloutTitle: "No fraction-only state",
+            callout: "The renderer keeps actual call counts, including held batch results, but turns them into active/completed language instead of worker-like arithmetic.",
+            calloutTone: "good"
+          }
+        },
+        {
+          id: "tool-wins",
+          index: "08",
+          title: "Tool masks concurrent reasoning",
+          source: "tool branch precedes reasoning branch",
+          branch: "Reasoning exists, then one tool starts",
+          verdict: "good",
+          verdictLabel: "keep",
+          sample: "◇ editing a file · 1 tool active",
+          prompt: "apply the test-shim fix",
+          elapsed: "37.3s",
+          current: {
+            headlines: [
+              "◇ editing a file · 1 tool active",
+              "◇ 1 tool active",
+              "◇ 1 active",
+              "◇ tools"
+            ],
+            hint: "esc aborts · completed results are kept",
+            tone: "tool"
+          },
+          proposal: { same: true },
+          analysis: {
+            title: "Good: tool precedence now reads as a clear handoff.",
+            copy: "A tool is the active external effect a user can interrupt, so it still outranks a hidden reasoning stream. The named action makes that priority intelligible.",
+            calloutTitle: "One phase at a time",
+            callout: "The renderer does not combine reasoning and tool work into one headline. That would imply a concurrency relationship the UI does not model.",
+            calloutTone: "good"
+          }
+        },
+        {
+          id: "cancelling",
+          index: "09",
+          title: "Cancellation in progress",
+          source: "screen.is_cancelling() → state_band.rs:62",
+          branch: "Cancellation requested",
+          verdict: "good",
+          verdictLabel: "keep",
+          sample: "◇ cancelling",
+          prompt: "stop the active work",
+          elapsed: "37.3s",
+          current: {
+            headlines: ["◇ cancelling", "◇ stopping", "◇ stop"],
+            hint: "waiting for active work to stop",
+            tone: "warning"
+          },
+          proposal: { same: true },
+          analysis: {
+            title: "Good: it does not claim cancellation has already completed.",
+            copy: "The first line names the transition; the narrower fallbacks say “stopping” rather than reverting to generic work. The terminal remains busy until cancellation is confirmed.",
+            calloutTitle: "Keep the recovery grammar",
+            callout: "Escape is no longer offered because the cancellation is already in flight. The state correctly switches from an action affordance to a wait explanation.",
+            calloutTone: "good"
+          }
+        },
+        {
+          id: "approval",
+          index: "10",
+          title: "Held approval — singular",
+          source: "approval_rows() → state_band.rs:239",
+          branch: "One tool awaiting a human decision",
+          verdict: "good",
+          verdictLabel: "fixed",
+          sample: "◆ HELD · 1 call needs approval",
+          prompt: "run the test suite",
+          elapsed: "37.3s",
+          current: {
+            kind: "approval",
+            tone: "reason",
+            heading: "◆ HELD · 1 call needs approval",
+            call: "  1. bash · the model asked to bypass the sandbox"
+          },
+          proposal: { same: true },
+          analysis: {
+            title: "Fixed: approval now agrees with its singular count.",
+            copy: "Approval retains its strong hierarchy, scoped choices, and visible draft below it. One call now “needs” approval; plural calls still “need” it.",
+            calloutTitle: "Kept separate from tool status",
+            callout: "This grammar correction is independent of the tool-label policy, so it stays small and does not affect approval payload redaction.",
+            calloutTone: "good"
+          }
+        },
+        {
+          id: "fault",
+          index: "11",
+          title: "Recoverable terminal fault",
+          source: "render_fault_block() → transcript/render.rs:758",
+          branch: "Terminal block / idle after error",
+          verdict: "good",
+          verdictLabel: "keep",
+          sample: "✗ FAULTED · stream ended…",
+          prompt: "summarize the change",
+          elapsed: "37.3s",
+          current: {
+            kind: "fault",
+            tone: "error",
+            headline: "✗ FAULTED · stream ended without a response",
+            detail: "  partial output above is saved",
+            hint: "  ↵ send a follow-up to resume from saved history"
+          },
+          proposal: { same: true },
+          analysis: {
+            title: "Good: it states recoverability rather than only failure.",
+            copy: "The fault block says what happened, confirms that partial output survives, and explains how to resume. That turns a terminal event into a clear next step.",
+            calloutTitle: "Useful final state",
+            callout: "This is why terminal outcomes correctly outrank every busy phase: the user must not have to infer whether the session is dead or recoverable.",
+            calloutTone: "good"
+          }
+        },
+        {
+          id: "generic",
+          index: "12",
+          title: "Quiet model wait — fixed",
+          source: "model_wait_headlines() → state_band.rs",
+          branch: "Busy after prior tool work, no new provider update",
+          verdict: "good",
+          verdictLabel: "fixed",
+          sample: "◇ waiting for model · no update for 18s · 26:58 total",
+          prompt: "build a browser OS resembling macOS 9",
+          elapsed: "26:58",
+          current: {
+            headlines: [
+              "◇ waiting for model · no update for 18s · 26:58 total",
+              "◇ waiting for model · no update for 18s",
+              "◇ waiting for model · 26:58 total",
+              "◇ waiting for model",
+              "◇ waiting"
+            ],
+            hint: "esc cancels",
+            tone: "status"
+          },
+          proposal: { same: true },
+          analysis: {
+            title: "Fixed: a silent gap now says what is actually missing.",
+            copy: "This state follows completed tool work when the screen is still busy but no new provider content has arrived. It names the quiet interval and total turn age instead of promising an unspecified next step.",
+            calloutTitle: "Tool work is not a model update",
+            callout: "A tool result leaves the model-update clock unchanged. If the provider sends a new reasoning chunk, the band immediately returns to “thinking now.”",
+            calloutTone: "good"
+          }
+        },
+        {
+          id: "budget",
+          index: "13",
+          title: "Budget stop",
+          source: "render_budget_block() → transcript/render.rs:669",
+          branch: "Terminal block / request budget",
+          verdict: "good",
+          verdictLabel: "keep",
+          sample: "■ STOPPED · request budget",
+          prompt: "summarize the change",
+          elapsed: "37.3s",
+          current: {
+            kind: "budget",
+            tone: "warning",
+            headline: "■ STOPPED · request budget",
+            detail: "  reached 800 model requests after 1600 tool calls (2.0 per request)",
+            hint: "  work so far is saved · ↵ send a follow-up to continue"
+          },
+          proposal: { same: true },
+          analysis: {
+            title: "Good: it describes the constraint without calling it a failure.",
+            copy: "The block shows which budget stopped the turn, enough data to understand the stop, and that work is preserved. The semantic distinction from a fault is worth keeping.",
+            calloutTitle: "Action remains local",
+            callout: "The user can continue in place. That is much better than burying the budget event in transcript history or displaying a generic idle state.",
+            calloutTone: "good"
+          }
+        }
+      ];
+
+      var selectedId = "one-tool";
+      var columns = 80;
+      var layout = "transcript";
+
+      var caseGrid = document.getElementById("caseGrid");
+      var selectedTitle = document.getElementById("selectedTitle");
+      var selectedSource = document.getElementById("selectedSource");
+      var currentRender = document.getElementById("currentRender");
+      var proposalRender = document.getElementById("proposalRender");
+      var analysisPanel = document.getElementById("analysisPanel");
+      var widthInput = document.getElementById("width");
+      var widthOutput = document.getElementById("widthOutput");
+      var transcriptToggle = document.getElementById("transcriptToggle");
+      var zenToggle = document.getElementById("zenToggle");
+
+      function byId(id) {
+        return scenarios.find(function (scenario) { return scenario.id === id; });
+      }
+
+      function displayWidth(value) {
+        return Array.from(value).reduce(function (total, character) {
+          return total + (character === "\t" ? 4 : 1);
+        }, 0);
+      }
+
+      function truncate(value, max) {
+        if (max <= 0) return "";
+        var result = "";
+        Array.from(value).some(function (character) {
+          if (displayWidth(result + character) > max) return true;
+          result += character;
+          return false;
+        });
+        return result;
+      }
+
+      function fit(headlines, width) {
+        var match = headlines.find(function (headline) {
+          return displayWidth(headline) <= width;
+        });
+        return match || truncate(headlines[headlines.length - 1] || "◇", width);
+      }
+
+      function wrapText(value, width) {
+        if (!value) return [];
+        var words = value.split(/\s+/);
+        var lines = [];
+        var line = "";
+        words.forEach(function (word) {
+          var candidate = line ? line + " " + word : word;
+          if (displayWidth(candidate) <= width || !line) {
+            line = candidate;
+            return;
+          }
+          lines.push(line);
+          line = word;
+        });
+        if (line) lines.push(line);
+        return lines;
+      }
+
+      function scenarioData(scenario, variant) {
+        if (variant === "proposal" && scenario.proposal.same) return scenario.current;
+        return variant === "proposal" ? scenario.proposal : scenario.current;
+      }
+
+      function appendLine(parent, text, className) {
+        var line = document.createElement("div");
+        line.className = "tui-line " + (className || "");
+        line.textContent = text;
+        parent.appendChild(line);
+      }
+
+      function appendPrompt(parent, scenario, contentColumns, isZen) {
+        var promptPrefix = "❯ ";
+        var promptLines = wrapText(scenario.prompt, Math.max(10, contentColumns - displayWidth(promptPrefix)));
+        promptLines.forEach(function (line, index) {
+          var row = document.createElement("div");
+          row.className = "tui-line prompt";
+          if (index === 0) {
+            var arrow = document.createElement("span");
+            arrow.className = "arrow";
+            arrow.textContent = promptPrefix;
+            row.appendChild(arrow);
+          } else {
+            row.textContent = "  ";
+          }
+          row.appendChild(document.createTextNode(line));
+          parent.appendChild(row);
+        });
+        if (isZen) return;
+      }
+
+      function appendAnswer(parent, answer, contentColumns) {
+        if (!answer) return;
+        appendLine(parent, "", "");
+        wrapText(answer, Math.max(14, contentColumns)).forEach(function (line) {
+          appendLine(parent, line, "answer");
+        });
+      }
+
+      function appendState(parent, data, contentColumns, isZen) {
+        if (data.kind === "rail") {
+          data.rows.forEach(function (row) {
+            appendLine(parent, truncate(row.text, contentColumns), row.className || "");
+          });
+          return;
+        }
+
+        if (data.kind === "approval") {
+          appendLine(parent, truncate(data.heading, contentColumns), "reason");
+          if (!isZen) {
+            wrapText(data.call, Math.max(12, contentColumns)).forEach(function (line) {
+              appendLine(parent, line, "detail");
+            });
+            appendLine(parent, "› 1. Approve once", "choice selected");
+            appendLine(parent, "  2. Approve for this session", "choice");
+            appendLine(parent, "  3. Approve for this project (8h)", "choice");
+            appendLine(parent, "  4. Reject", "choice");
+            appendLine(parent, "  5. Reject with feedback", "choice");
+            appendLine(parent, truncate("↑/↓ select · 1–5 choose · ↵ confirm", contentColumns), "muted");
+          }
+          return;
+        }
+
+        if (data.kind === "fault" || data.kind === "budget") {
+          appendLine(parent, truncate(data.headline, contentColumns), data.tone);
+          if (!isZen) {
+            wrapText(data.detail.trim(), Math.max(12, contentColumns - 2)).forEach(function (line) {
+              appendLine(parent, "  " + line, "muted");
+            });
+          }
+          wrapText(data.hint.trim(), Math.max(12, contentColumns - 2)).forEach(function (line) {
+            appendLine(parent, "  " + line, "muted");
+          });
+          return;
+        }
+
+        appendLine(parent, fit(data.headlines, contentColumns), data.tone || "status");
+        if (!isZen && data.hint) {
+          appendLine(parent, truncate(data.hint, contentColumns), "muted");
+        }
+        if (data.extra && !isZen) {
+          appendLine(parent, truncate(data.extra, contentColumns), "detail");
+        }
+      }
+
+      function appendComposer(parent, scenario, contentColumns, isZen) {
+        if (isZen) {
+          var zenComposer = document.createElement("div");
+          zenComposer.className = "tui-line prompt";
+          zenComposer.textContent = "❯";
+          parent.appendChild(zenComposer);
+          return;
+        }
+        var composer = document.createElement("div");
+        composer.className = "composer";
+        var arrow = document.createElement("span");
+        arrow.className = "arrow";
+        arrow.textContent = "❯ ";
+        composer.appendChild(arrow);
+        composer.appendChild(document.createTextNode(scenario.id === "one-tool" ? "draft while the test shim runs" : ""));
+        var cursor = document.createElement("span");
+        cursor.className = "cursor";
+        cursor.setAttribute("aria-hidden", "true");
+        composer.appendChild(cursor);
+        parent.appendChild(composer);
+
+        var footer = document.createElement("div");
+        footer.className = "tui-footer";
+        footer.textContent = truncate("[build]  transcript  ctx 0/200k  in 0  out 0  model anthropic/claude-opus-5", contentColumns);
+        parent.appendChild(footer);
+      }
+
+      function renderTerminal(target, scenario, variant) {
+        target.replaceChildren();
+        var data = scenarioData(scenario, variant);
+        var tui = document.createElement("div");
+        tui.className = "tui";
+        tui.style.setProperty("--columns", columns);
+        var contentColumns = Math.max(12, columns - 2);
+        var isZen = layout === "zen";
+        appendPrompt(tui, scenario, contentColumns, isZen);
+        appendAnswer(tui, scenario.answer, contentColumns);
+        appendState(tui, data, contentColumns, isZen);
+        appendComposer(tui, scenario, contentColumns, isZen);
+
+        target.appendChild(tui);
+      }
+
+      function renderAnalysis(scenario) {
+        var analysis = scenario.analysis;
+        analysisPanel.className = "analysis-panel panel " + scenario.verdict;
+        analysisPanel.replaceChildren();
+
+        var header = document.createElement("div");
+        header.className = "analysis-header";
+        var heading = document.createElement("h2");
+        heading.textContent = "UX read";
+        var badge = document.createElement("span");
+        badge.className = "verdict-large";
+        badge.textContent = scenario.verdictLabel;
+        header.appendChild(heading);
+        header.appendChild(badge);
+
+        var title = document.createElement("h3");
+        title.className = "analysis-title";
+        title.textContent = analysis.title;
+
+        var copy = document.createElement("p");
+        copy.className = "analysis-copy";
+        copy.textContent = analysis.copy;
+
+        var callout = document.createElement("div");
+        callout.className = "callout " + analysis.calloutTone;
+        var calloutHeading = document.createElement("h3");
+        calloutHeading.textContent = analysis.calloutTitle;
+        var calloutCopy = document.createElement("p");
+        calloutCopy.textContent = analysis.callout;
+        callout.appendChild(calloutHeading);
+        callout.appendChild(calloutCopy);
+
+        var evidence = document.createElement("div");
+        evidence.className = "callout info";
+        var evidenceHeading = document.createElement("h3");
+        evidenceHeading.textContent = "Renderer fact";
+        var evidenceCopy = document.createElement("p");
+        evidenceCopy.textContent = scenario.branch + ". " + scenario.source;
+        evidence.appendChild(evidenceHeading);
+        evidence.appendChild(evidenceCopy);
+
+        analysisPanel.appendChild(header);
+        analysisPanel.appendChild(title);
+        analysisPanel.appendChild(copy);
+        analysisPanel.appendChild(callout);
+        analysisPanel.appendChild(evidence);
+      }
+
+      function renderCases() {
+        caseGrid.replaceChildren();
+        scenarios.forEach(function (scenario) {
+          var button = document.createElement("button");
+          button.type = "button";
+          button.className = "case " + scenario.verdict;
+          button.setAttribute("aria-pressed", String(scenario.id === selectedId));
+          button.dataset.id = scenario.id;
+
+          var top = document.createElement("span");
+          top.className = "case-top";
+          var index = document.createElement("span");
+          index.className = "index";
+          index.textContent = scenario.index;
+          var verdict = document.createElement("span");
+          verdict.className = "verdict";
+          verdict.textContent = scenario.verdictLabel;
+          top.appendChild(index);
+          top.appendChild(verdict);
+
+          var title = document.createElement("strong");
+          title.textContent = scenario.title;
+          var sample = document.createElement("span");
+          sample.className = "sample";
+          sample.textContent = scenario.sample;
+          var source = document.createElement("span");
+          source.className = "source";
+          source.textContent = scenario.branch;
+
+          button.appendChild(top);
+          button.appendChild(title);
+          button.appendChild(sample);
+          button.appendChild(source);
+          button.addEventListener("click", function () {
+            selectedId = scenario.id;
+            render();
+          });
+          caseGrid.appendChild(button);
+        });
+      }
+
+      function render() {
+        var scenario = byId(selectedId);
+        selectedTitle.textContent = scenario.title;
+        selectedSource.textContent = scenario.source;
+        widthOutput.value = columns;
+        widthOutput.textContent = columns;
+        transcriptToggle.classList.toggle("active", layout === "transcript");
+        transcriptToggle.setAttribute("aria-pressed", String(layout === "transcript"));
+        zenToggle.classList.toggle("active", layout === "zen");
+        zenToggle.setAttribute("aria-pressed", String(layout === "zen"));
+        renderCases();
+        renderTerminal(currentRender, scenario, "current");
+        renderTerminal(proposalRender, scenario, "proposal");
+        renderAnalysis(scenario);
+      }
+
+      widthInput.addEventListener("input", function () {
+        columns = Number(widthInput.value);
+        render();
+      });
+      transcriptToggle.addEventListener("click", function () {
+        layout = "transcript";
+        render();
+      });
+      zenToggle.addEventListener("click", function () {
+        layout = "zen";
+        render();
+      });
+
+      render();
+    }());
+  </script>
+</body>
+</html>

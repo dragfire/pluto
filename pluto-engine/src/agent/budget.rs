@@ -40,6 +40,16 @@ pub const DEFAULT_MAX_MODEL_REQUESTS: NonZeroUsize = NonZeroUsize::new(800).unwr
 /// Default active wall-clock seconds per prompt turn (4 hours).
 pub const DEFAULT_MAX_ACTIVE_SECS: NonZeroU64 = NonZeroU64::new(14_400).unwrap();
 
+/// Longest acceptable quiet period for one provider request (2 minutes).
+///
+/// This is deliberately independent of the four-hour prompt-turn budget. A
+/// model can legitimately need a long turn with many tool round trips, but an
+/// accepted request that emits no provider event for minutes gives the person
+/// at the terminal no way to distinguish a slow model from a dead transport.
+/// The runner applies this limit before the first event and between every two
+/// events, so a healthy stream can run longer than this value.
+pub const DEFAULT_MAX_MODEL_SILENCE_SECS: NonZeroU64 = NonZeroU64::new(120).unwrap();
+
 /// Which budget dimension ran out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -152,6 +162,14 @@ pub struct PromptTurnBudget {
     pub max_model_requests: NonZeroUsize,
     #[serde(default = "default_max_active_secs")]
     pub max_active_secs: NonZeroU64,
+    /// Maximum silence before the first model event and between later events.
+    ///
+    /// It is a liveness watchdog, not a cap on the total duration of a model
+    /// response: every provider event starts a fresh interval. Keeping it on
+    /// the per-agent budget lets a deliberately slow model opt into a longer
+    /// wait without making every provider request in the process unbounded.
+    #[serde(default = "default_max_model_silence_secs")]
+    pub max_model_silence_secs: NonZeroU64,
     /// Opt-in. Provider usage reporting is not universal, so a defaulted token
     /// cap would silently be unenforceable against some providers while looking
     /// like a guarantee.
@@ -167,11 +185,16 @@ fn default_max_active_secs() -> NonZeroU64 {
     DEFAULT_MAX_ACTIVE_SECS
 }
 
+fn default_max_model_silence_secs() -> NonZeroU64 {
+    DEFAULT_MAX_MODEL_SILENCE_SECS
+}
+
 impl Default for PromptTurnBudget {
     fn default() -> Self {
         Self {
             max_model_requests: default_max_model_requests(),
             max_active_secs: default_max_active_secs(),
+            max_model_silence_secs: default_max_model_silence_secs(),
             max_total_tokens: None,
         }
     }
@@ -180,6 +203,11 @@ impl Default for PromptTurnBudget {
 impl PromptTurnBudget {
     pub fn max_active_duration(&self) -> Duration {
         Duration::from_secs(self.max_active_secs.get())
+    }
+
+    /// The per-request interval after which a provider is considered silent.
+    pub fn max_model_silence_duration(&self) -> Duration {
+        Duration::from_secs(self.max_model_silence_secs.get())
     }
 
     /// The configured limit for `kind`, as the number reported in the
@@ -373,6 +401,10 @@ mod tests {
         assert_eq!(parsed.budget, PromptTurnBudget::default());
         assert_eq!(parsed.budget.max_model_requests, DEFAULT_MAX_MODEL_REQUESTS);
         assert_eq!(parsed.budget.max_active_secs, DEFAULT_MAX_ACTIVE_SECS);
+        assert_eq!(
+            parsed.budget.max_model_silence_secs,
+            DEFAULT_MAX_MODEL_SILENCE_SECS
+        );
         assert!(parsed.budget.max_total_tokens.is_none());
     }
 
@@ -385,6 +417,10 @@ mod tests {
             toml::from_str("[budget]\nmax_model_requests = 12\n").expect("partial table is valid");
         assert_eq!(parsed.budget.max_model_requests.get(), 12);
         assert_eq!(parsed.budget.max_active_secs, DEFAULT_MAX_ACTIVE_SECS);
+        assert_eq!(
+            parsed.budget.max_model_silence_secs,
+            DEFAULT_MAX_MODEL_SILENCE_SECS
+        );
         assert!(parsed.budget.max_total_tokens.is_none());
     }
 
@@ -406,8 +442,24 @@ mod tests {
     }
 
     #[test]
+    fn the_model_silence_watchdog_is_configurable_per_agent() {
+        let parsed: Wrapper =
+            toml::from_str("[budget]\nmax_model_silence_secs = 45\n").expect("limit is valid");
+        assert_eq!(parsed.budget.max_model_silence_secs.get(), 45);
+        assert_eq!(
+            parsed.budget.max_model_silence_duration(),
+            Duration::from_secs(45)
+        );
+    }
+
+    #[test]
     fn every_zero_limit_is_rejected() {
-        for field in ["max_model_requests", "max_active_secs", "max_total_tokens"] {
+        for field in [
+            "max_model_requests",
+            "max_active_secs",
+            "max_model_silence_secs",
+            "max_total_tokens",
+        ] {
             let toml = format!("[budget]\n{field} = 0\n");
             let error = toml::from_str::<Wrapper>(&toml)
                 .expect_err("zero must not deserialize into a NonZero limit");
@@ -423,12 +475,14 @@ mod tests {
         let budget = PromptTurnBudget {
             max_model_requests: NonZeroUsize::new(7).unwrap(),
             max_active_secs: NonZeroU64::new(60).unwrap(),
+            max_model_silence_secs: NonZeroU64::new(20).unwrap(),
             max_total_tokens: NonZeroU64::new(500),
         };
         assert_eq!(budget.limit_for(BudgetKind::ModelRequests), 7);
         assert_eq!(budget.limit_for(BudgetKind::ActiveTime), 60);
         assert_eq!(budget.limit_for(BudgetKind::TotalTokens), 500);
         assert_eq!(budget.max_active_duration(), Duration::from_secs(60));
+        assert_eq!(budget.max_model_silence_duration(), Duration::from_secs(20));
     }
 
     /// A budget large enough to overflow the monotonic clock is unreachable,

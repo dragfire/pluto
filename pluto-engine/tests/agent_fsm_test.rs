@@ -96,6 +96,39 @@ impl LlmProvider for MockProvider {
     }
 }
 
+/// A provider whose request future never resolves. This differs from
+/// `MockProvider::blocking`, which returns a stream and then stops producing
+/// events; both waits are independently capable of leaving a turn in
+/// `AwaitingLlm(Connecting)` forever.
+#[derive(Debug)]
+struct StalledStartProvider {
+    name: &'static str,
+}
+
+impl StalledStartProvider {
+    fn new(name: &'static str) -> Self {
+        Self { name }
+    }
+}
+
+impl Named for StalledStartProvider {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+#[async_trait]
+impl LlmProvider for StalledStartProvider {
+    async fn stream(
+        &self,
+        _history: &[Message],
+        _tools: &[serde_json::Value],
+        _options: LlmRequestOptions,
+    ) -> std::result::Result<TokenStream, ProviderError> {
+        std::future::pending::<std::result::Result<TokenStream, ProviderError>>().await
+    }
+}
+
 /// A provider that scripts a distinct event sequence per request, so a test can
 /// drive a turn that makes more than one call — which is what it takes to reach
 /// context assembly a second time, and therefore to reach trimming.
@@ -4262,6 +4295,119 @@ tools = "maybe"
                 max_active_secs: std::num::NonZeroU64::new(secs).expect("nonzero"),
                 ..PromptTurnBudget::default()
             }
+        }
+
+        fn silence_budget(secs: u64) -> PromptTurnBudget {
+            PromptTurnBudget {
+                max_model_silence_secs: std::num::NonZeroU64::new(secs).expect("nonzero"),
+                ..PromptTurnBudget::default()
+            }
+        }
+
+        /// A request can stall before it creates an SSE stream at all. Drive
+        /// the actor loop instead of calling `stream` directly: the contract is
+        /// that the stored state becomes faulted and the frontend receives one
+        /// actionable error rather than an endless Connecting spinner.
+        #[tokio::test]
+        async fn a_model_that_never_starts_responding_faults_the_prompt_turn() {
+            let (runner, input_tx, mut event_rx, handle, _store) = build_budgeted_runner(
+                "stalled-start",
+                Arc::new(StalledStartProvider::new("stalled-start")),
+                vec![],
+                ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+                silence_budget(1),
+            )
+            .await;
+
+            input_tx
+                .send(AgentInput::Prompt("go".to_string()))
+                .await
+                .unwrap();
+
+            let error = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match event_rx.recv().await.expect("actor event") {
+                        AgentEvent::Error(message) => break message,
+                        AgentEvent::PromptTurnComplete { .. }
+                        | AgentEvent::BudgetExhausted { .. } => {
+                            panic!("a stalled request must report a provider error")
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("the model-start watchdog must end the wait");
+
+            assert!(
+                error.contains("stalled-start") && error.contains("start responding within 1"),
+                "timeout must name both the provider and the recovery-relevant phase: {error}"
+            );
+            assert!(matches!(
+                runner.state("budgeted").await.unwrap(),
+                AgentState::Faulted(_)
+            ));
+
+            input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
+            handle.await.unwrap().unwrap();
+        }
+
+        /// Once output begins, the same liveness limit restarts for every
+        /// provider event. A partial answer remains durable, while the user
+        /// still gets a fault instead of a spinner that can outlive the
+        /// transport indefinitely.
+        #[tokio::test]
+        async fn a_silent_model_stream_faults_and_preserves_partial_output() {
+            let (runner, input_tx, mut event_rx, handle, _store) = build_budgeted_runner(
+                "blocking",
+                Arc::new(MockProvider::blocking(
+                    "blocking",
+                    vec![StreamEvent::TextChunk("partial answer".to_string())],
+                )),
+                vec![],
+                ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+                silence_budget(1),
+            )
+            .await;
+
+            input_tx
+                .send(AgentInput::Prompt("go".to_string()))
+                .await
+                .unwrap();
+
+            let error = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match event_rx.recv().await.expect("actor event") {
+                        AgentEvent::Error(message) => break message,
+                        AgentEvent::PromptTurnComplete { .. }
+                        | AgentEvent::BudgetExhausted { .. } => {
+                            panic!("a silent stream must report a provider error")
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("the stream watchdog must end the wait");
+
+            assert!(
+                error.contains("blocking") && error.contains("continue responding within 1"),
+                "timeout must distinguish a stalled stream from a stalled start: {error}"
+            );
+            assert!(matches!(
+                runner.state("budgeted").await.unwrap(),
+                AgentState::Faulted(_)
+            ));
+            let history = runner.history("budgeted").await.unwrap();
+            assert!(
+                history
+                    .iter()
+                    .any(|message| message.content.contains("partial answer")),
+                "the partial answer must survive the timeout: {history:?}"
+            );
+
+            input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
+            handle.await.unwrap().unwrap();
         }
 
         /// The deadline must preempt a stream that is still arriving, and the

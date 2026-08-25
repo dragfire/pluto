@@ -911,4 +911,13 @@ impl Transcript {
         }
         rows
     }
+
+    /// Number of dispatched calls the live tool presentation still owns.
+    ///
+    /// This is deliberately a call count rather than live_tool_rows().len():
+    /// a grouped row can represent several calls, and state summaries need
+    /// progress over the actual work rather than over its collapsed rows.
+    pub(crate) fn live_tool_count(&self) -> usize {
+        self.running.len() + self.settled.len()
+    }
 }

@@ -253,6 +253,17 @@ impl TmuxSession {
 
 impl TmuxSession {
     pub fn start(home: IsolatedHome, spec: LaunchSpec<'_>) -> Result<Self, String> {
+        Self::start_with_ui_experiments(home, spec, "")
+    }
+
+    /// Start an isolated session with an explicit UI experiment set. The normal
+    /// constructor clears the inherited environment so tests stay independent
+    /// of a developer's shell; gated repaint cases opt in here instead.
+    pub fn start_with_ui_experiments(
+        home: IsolatedHome,
+        spec: LaunchSpec<'_>,
+        ui_experiments: &str,
+    ) -> Result<Self, String> {
         let launch_id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
         let status_path = home.path().join(format!("pluto-exit-status-{launch_id}"));
         let args = spec
@@ -267,9 +278,10 @@ impl TmuxSession {
             ""
         };
         let command = format!(
-            "cd {} && HOME={} PLUTO_UI_EXPERIMENTS= PLUTO_TEST_API_KEY=test-key {} {}; pluto_status=$?; printf '%s\\n' \"$pluto_status\" > {}; {linger}exit $pluto_status",
+            "cd {} && HOME={} PLUTO_UI_EXPERIMENTS={} PLUTO_TEST_API_KEY=test-key {} {}; pluto_status=$?; printf '%s\\n' \"$pluto_status\" > {}; {linger}exit $pluto_status",
             shell_quote_path(spec.workspace),
             shell_quote_path(home.path()),
+            shell_quote(ui_experiments),
             shell_quote_path(spec.binary),
             args,
             shell_quote_path(&status_path),

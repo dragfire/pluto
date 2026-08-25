@@ -22,8 +22,8 @@ use pluto_engine::tools::ApprovalReason;
 use pluto_tui::backend::CrosstermBackend;
 use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::FrameCompiler;
-use pluto_tui::geometry::{Size, inline_content_width};
-use pluto_tui::render::{RenderFrame, RenderIntent};
+use pluto_tui::geometry::{Position, Size, inline_content_width};
+use pluto_tui::render::{Region, RenderFrame, RenderIntent};
 use pluto_tui::term::{TermOp, VirtualTerminal};
 use pluto_tui::theme::Theme;
 
@@ -40,11 +40,14 @@ fn assert_frame_fits_terminal(screen: &Screen, terminal_width: u16) {
     }
 }
 
-/// Manual repro: a generated file arrives as hidden tool-call arguments. The
-/// status must appear before the call has complete arguments or is allowed to
-/// execute, and the real execution row must replace it afterwards.
+/// Manual repro: a large `write_file` call streams its file body as hidden
+/// tool arguments. Before that body finished, the transcript retained the
+/// preceding model state and looked hung; only the terminal `Wrote` receipt
+/// appeared. The provider/runner integration test proves the event crosses
+/// that boundary; this seed drives the production screen event entrypoint and
+/// guards the visible `Preparing → Writing` transition.
 #[test]
-fn file_tool_draft_is_visible_before_tool_execution() {
+fn a_file_call_is_visible_while_its_arguments_are_still_streaming() {
     let mut screen = Screen::new();
     screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
@@ -93,6 +96,106 @@ fn file_tool_draft_is_visible_before_tool_execution() {
     );
 }
 
+/// The file-call receipt belongs to the `phased-llm-live` experiment. Keep the
+/// shipped UI byte-for-byte unchanged when that experiment is not enabled.
+#[test]
+fn file_call_preparation_does_not_change_the_shipped_live_ui() {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Compact);
+    screen.set_input("build the browser shell");
+    assert_eq!(
+        screen.submit_input().as_deref(),
+        Some("build the browser shell")
+    );
+
+    screen.on_event(AgentEvent::ToolCallPreparing {
+        name: "write_file".into(),
+    });
+    let rendered = view::layout(&screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Thinking…"),
+        "unexpected UI change: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("Preparing file change"),
+        "an experiment-only receipt leaked into shipped UI: {rendered:?}"
+    );
+}
+
+/// When the optional state band is enabled, it must carry the same pre-tool
+/// phase as the rail instead of replacing it with a generic model wait.
+#[test]
+fn state_band_keeps_file_call_preparation_visible() {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Compact);
+    screen.set_experiments(Experiments::with(&[
+        Experiment::PhasedLlmLive,
+        Experiment::StateBand,
+    ]));
+    screen.set_input("build the browser shell");
+    assert_eq!(
+        screen.submit_input().as_deref(),
+        Some("build the browser shell")
+    );
+    screen.on_event(AgentEvent::ToolCallPreparing {
+        name: "write_file".into(),
+    });
+
+    let state_band = view::layout(&screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::StateBand)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        state_band.contains("Preparing file change…"),
+        "state band hid the preparation phase: {state_band:?}"
+    );
+}
+
+/// The pre-execution receipt is volatile. Escape must replace it immediately
+/// and cancellation confirmation must not resurrect it from compact activity
+/// state after the actor becomes idle.
+#[test]
+fn cancelling_file_argument_assembly_clears_the_preparation_receipt() {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Compact);
+    screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
+    screen.set_input("build the browser shell");
+    assert_eq!(
+        screen.submit_input().as_deref(),
+        Some("build the browser shell")
+    );
+    screen.on_event(AgentEvent::ToolCallPreparing {
+        name: "write_file".into(),
+    });
+
+    screen.begin_cancel();
+    screen.on_event(AgentEvent::PromptTurnCancelled);
+
+    let rendered = view::layout(&screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !rendered.contains("Preparing file change"),
+        "cancelled preparation remained live: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("Interrupted"),
+        "missing cancel receipt: {rendered:?}"
+    );
+    assert!(!screen.is_busy());
+}
+
 /// The grouped palette adds headers only at render time. This seed drives the
 /// reducer across the last session row and the first configure row, then
 /// enters `/yolo`; a renderer-index implementation dispatches the row above
@@ -111,6 +214,66 @@ fn palette_group_headers_do_not_shift_reducer_selection() {
     assert_eq!(
         state.reduce(UiEvent::Key(Key::Enter)),
         vec![UiEffect::SetAutoApprove(true)]
+    );
+}
+
+/// The combined picker chrome makes the root slash palette taller than a
+/// 24-row terminal. Its next filtered frame fits, but the predecessor was
+/// clipped, so a relative rewind cannot describe its physical placement. Route
+/// that transition through the absolute driver path; the tmux seed below proves
+/// the native-scrollback consequence on a real terminal.
+#[test]
+fn filtering_an_overflowing_palette_uses_an_absolute_repaint() {
+    fn render(
+        state: &mut UiState,
+        compiler: &FrameCompiler,
+        driver: &mut FrameDriver<VirtualTerminal>,
+        previous: &mut RenderFrame,
+        size: Size,
+    ) {
+        let layout = state.render_frame(compiler.theme(), size.width, size.height);
+        let frame = compiler.compile_layout(layout, size);
+        driver.render(&frame, previous).unwrap();
+        *previous = frame;
+    }
+
+    let size = Size::new(120, 24);
+    let registry = test_registry();
+    let mut state = UiState::new(registry);
+    state.screen_mut().set_experiments(Experiments::with(&[
+        Experiment::UnifiedPickers,
+        Experiment::PaletteGroups,
+    ]));
+    state.start_session("palette-filter").unwrap();
+
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = FrameDriver::with_viewport(
+        VirtualTerminal::new(size.width, size.height),
+        size,
+        Position::new(0, 0),
+        Some(10_000),
+    );
+    let mut previous = RenderFrame::default();
+
+    render(&mut state, &compiler, &mut driver, &mut previous, size);
+    state.reduce(UiEvent::Key(Key::Char('/')));
+    render(&mut state, &compiler, &mut driver, &mut previous, size);
+    driver.backend_mut().start_recording();
+    state.reduce(UiEvent::Key(Key::Char('m')));
+    render(&mut state, &compiler, &mut driver, &mut previous, size);
+
+    let operations = driver.backend_mut().drain_last();
+    assert!(
+        operations
+            .iter()
+            .any(|operation| matches!(operation, TermOp::MoveTo { .. })),
+        "the clipped-to-fitting transition did not use absolute coordinates: {operations:?}"
+    );
+    assert!(
+        !operations
+            .iter()
+            .any(|operation| matches!(operation, TermOp::MoveUp(_))),
+        "the clipped predecessor was rewound relatively: {operations:?}"
     );
 }
 
@@ -2027,4 +2190,466 @@ fn a_budget_stop_never_leaves_a_tool_row_running() {
         );
         assert!(!screen.is_busy(), "{experiments:?}: the turn is still busy");
     }
+}
+
+/// Compact activity retains provider reasoning as an activity record. The
+/// state-band initially treated that record as an unknown busy state, so a
+/// model that was actively sending reasoning appeared to be silently stuck at
+/// `working`. Drive the provider event through the screen and assert the
+/// volatile band reports a fresh update without exposing the reasoning text.
+#[test]
+fn state_band_names_compact_reasoning_instead_of_generic_working() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
+    screen.set_model("anthropic/claude-opus-5".into());
+    screen.set_input("inspect the active stream");
+    assert!(screen.submit_input().is_some());
+    screen.tick = 18;
+
+    let connecting = view::layout(&screen, 80, 24, &Theme::dark());
+    assert!(
+        connecting
+            .lines
+            .iter()
+            .filter(|line| line.region == pluto_tui::render::Region::StateBand)
+            .any(|line| line.plain_text().contains("contacting")),
+        "a turn with no chunks must remain in the connecting phase"
+    );
+
+    screen.on_event(AgentEvent::ReasoningChunk(
+        "Inspecting the active stream before replying.".into(),
+    ));
+
+    let frame = view::layout(&screen, 80, 24, &Theme::dark());
+    let rows = frame
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    let state_band = frame
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::StateBand)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        state_band
+            .iter()
+            .any(|line| line.contains("Thinking · 1.4s")),
+        "compact reasoning was not named concisely: {rows:#?}"
+    );
+    assert!(
+        !state_band.iter().any(|line| line.contains("working")),
+        "compact reasoning fell through to the generic busy label: {rows:#?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|line| line.contains("Inspecting the active stream")),
+        "the state band exposed the compact reasoning body: {rows:#?}"
+    );
+}
+
+/// The state band's activity glyph is the only continuously moving part of a
+/// quiet status line. It must pulse through fixed-width diamond frames without
+/// changing the status copy or leaking into the non-experimental UI.
+#[test]
+fn state_band_activity_diamond_pulses_without_changing_status_copy() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
+    screen.set_activity_detail(ActivityDetail::Compact);
+    screen.set_input("inspect the active stream");
+    assert!(screen.submit_input().is_some());
+    screen.on_event(AgentEvent::ReasoningChunk(
+        "Inspecting the active stream before replying.".into(),
+    ));
+
+    let mut markers = Vec::new();
+    for tick in [0, 3, 6, 9] {
+        screen.tick = tick;
+        let state_band = view::layout(&screen, 80, 24, &Theme::dark())
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::StateBand)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>();
+        let headline = state_band
+            .first()
+            .expect("a busy state band has a headline");
+        markers.push(headline.chars().next().expect("headline has a marker"));
+        assert!(
+            headline.contains("Thinking ·"),
+            "the pulse changed status copy: {state_band:#?}"
+        );
+    }
+
+    assert_eq!(markers, ['◇', '◈', '◆', '◈']);
+}
+
+/// A long-running turn can receive a fresh reasoning chunk after its earlier
+/// work. Rendering the turn age as reasoning time made that update look like
+/// the model had been continuously thinking for 27 minutes. Once the provider
+/// stops updating, it must change to the less assertive `Still thinking`
+/// status rather than treating the whole turn age as active thinking. This
+/// drives the provider event and repaint clock through the same screen boundary
+/// as production rather than constructing a live state by hand.
+#[test]
+fn state_band_separates_fresh_reasoning_from_a_quiet_model_wait() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
+    screen.set_input("continue the browser OS build");
+    assert!(screen.submit_input().is_some());
+
+    // The turn is already old, but this incoming chunk is new.
+    screen.tick = 20_000;
+    screen.on_event(AgentEvent::ReasoningChunk(
+        "Checking the browser global scope before the next smoke test.".into(),
+    ));
+    let fresh = view::layout(&screen, 80, 24, &Theme::dark());
+    let fresh_band = fresh
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::StateBand)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        fresh_band
+            .iter()
+            .any(|line| line.contains("Thinking · 26:40")),
+        "a new reasoning chunk inherited the whole-turn age: {fresh_band:#?}"
+    );
+
+    // Tool activity is not a model update. Once the tool has settled, 18
+    // seconds without another provider chunk crosses the 15-second quiet
+    // threshold. The status must stop claiming the model is actively thinking.
+    screen.tick = 20_100;
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "smoke-test".into(),
+        name: "bash".into(),
+        args: r#"{"command":"node .smoketest/rc9-test.js"}"#.into(),
+    });
+    screen.tick = 20_150;
+    screen.on_event(AgentEvent::ToolResult {
+        id: "smoke-test".into(),
+        name: "bash".into(),
+        output: "ok".into(),
+        status: ToolStatus::Ok,
+    });
+    screen.tick = 20_225;
+    let quiet = view::layout(&screen, 80, 24, &Theme::dark());
+    let quiet_band = quiet
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::StateBand)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        quiet_band
+            .iter()
+            .any(|line| line.contains("Still thinking · 26:58")),
+        "a quiet model wait was not distinguished from fresh reasoning: {quiet_band:#?}"
+    );
+    assert!(
+        !quiet_band.iter().any(|line| line.contains("Thinking ·")),
+        "quiet reasoning retained the fresh activity claim: {quiet_band:#?}"
+    );
+
+    for terminal_width in 20..=80 {
+        assert_frame_fits_terminal(&screen, terminal_width);
+    }
+}
+
+/// A provider can stall before it emits the first chunk, which used to leave
+/// the state band saying `contacting` forever. Drive the submitted prompt and
+/// repaint clock through the real screen boundary: after the quiet threshold,
+/// the user needs an understated long-wait signal and the cancellation
+/// affordance, not a connectivity spinner that suggests work is progressing.
+#[test]
+fn state_band_turn_that_never_starts_says_still_thinking() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
+    screen.set_input("continue the browser OS build");
+    assert!(screen.submit_input().is_some());
+
+    // Repaint ticks are 80ms; this is 18 seconds without a provider event.
+    screen.tick = 225;
+    let state_band = view::layout(&screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::StateBand)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        state_band
+            .iter()
+            .any(|line| line.contains("Still thinking · 18s")),
+        "a request with no first event retained the connecting spinner: {state_band:#?}"
+    );
+    assert!(
+        !state_band.iter().any(|line| line.contains("contacting")),
+        "the initial quiet wait still claimed a connection was in progress: {state_band:#?}"
+    );
+
+    for terminal_width in 20..=80 {
+        assert_frame_fits_terminal(&screen, terminal_width);
+    }
+}
+
+/// Reported from a real compact transcript: the model had completed its tool,
+/// then the UI kept repainting `⠏ Waiting for the model…` for minutes. The
+/// activity rail is a different render path from the state band, so this seed
+/// drives the same reducer lifecycle and asserts the rail itself stops
+/// animating and tells the person how to recover.
+#[test]
+fn compact_activity_rail_names_a_quiet_model_wait_without_a_spinner() {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
+    screen.set_input("continue the browser OS build");
+    assert!(screen.submit_input().is_some());
+
+    screen.tick = 20_000;
+    screen.on_event(AgentEvent::ReasoningChunk(
+        "Checking the browser global scope before the next smoke test.".into(),
+    ));
+    screen.tick = 20_100;
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "smoke-test".into(),
+        name: "bash".into(),
+        args: r#"{"command":"node .smoketest/rc9-test.js"}"#.into(),
+    });
+    screen.tick = 20_150;
+    screen.on_event(AgentEvent::ToolResult {
+        id: "smoke-test".into(),
+        name: "bash".into(),
+        output: "ok".into(),
+        status: ToolStatus::Ok,
+    });
+    screen.tick = 20_225;
+
+    let frame = view::layout(&screen, 80, 24, &Theme::dark());
+    let transcript = frame
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::Live)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        transcript
+            .iter()
+            .any(|line| line.contains("╭─ Waiting for model · 1 tool")),
+        "quiet wait retained the generic activity heading: {transcript:#?}"
+    );
+    assert!(
+        transcript
+            .iter()
+            .any(|line| line.contains("│ · no model update for 18s · esc cancels")),
+        "quiet wait did not expose its age and cancellation: {transcript:#?}"
+    );
+    assert!(
+        !transcript.iter().any(|line| {
+            line.contains("Waiting for the model…")
+                || line.contains('⠋')
+                || line.contains('⠙')
+                || line.contains('⠹')
+                || line.contains('⠸')
+                || line.contains('⠼')
+                || line.contains('⠴')
+                || line.contains('⠦')
+                || line.contains('⠧')
+                || line.contains('⠇')
+                || line.contains('⠏')
+        }),
+        "quiet wait still implied activity with a spinner: {transcript:#?}"
+    );
+
+    for terminal_width in 20..=80 {
+        assert_frame_fits_terminal(&screen, terminal_width);
+    }
+}
+
+/// The state band previously reduced one active edit_file call to
+/// "1 of 1 running". That is an internal accounting fact, not an explanation
+/// of the user-visible work. Drive the dispatched call through the screen and
+/// require the band to name its safe activity while omitting the raw payload.
+#[test]
+fn state_band_names_safe_tool_activity_instead_of_count_only_progress() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
+    screen.set_input("fix the test shim");
+    assert!(screen.submit_input().is_some());
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "edit-shim".into(),
+        name: "edit_file".into(),
+        args: r#"{"absolute_path":"/workspace/tests/shim.rs","old_text":"API_KEY=must-not-render","new_text":"updated shim"}"#.into(),
+    });
+
+    let frame = view::layout(&screen, 80, 24, &Theme::dark());
+    let state_band = frame
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::StateBand)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        state_band
+            .iter()
+            .any(|line| line.contains("editing a file · 1 tool active")),
+        "single tool activity was not named: {state_band:#?}"
+    );
+    assert!(
+        !state_band
+            .iter()
+            .any(|line| line.contains("1 of 1 running") || line.contains("1/1")),
+        "count-only tool status survived: {state_band:#?}"
+    );
+    assert!(
+        !state_band.iter().any(|line| {
+            line.contains("API_KEY=must-not-render")
+                || line.contains("old_text")
+                || line.contains("/workspace/tests/shim.rs")
+        }),
+        "raw tool payload leaked into state chrome: {state_band:#?}"
+    );
+
+    for terminal_width in 20..=80 {
+        assert_frame_fits_terminal(&screen, terminal_width);
+    }
+}
+
+/// A held verbose batch owns both unresolved calls and already-completed
+/// results. The state band must expose that progress as active/completed work,
+/// not as an opaque fraction that looks like a worker count.
+#[test]
+fn state_band_reports_active_and_completed_tool_work_without_fraction_only_copy() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Verbose);
+    screen.set_input("inspect the affected files");
+    assert!(screen.submit_input().is_some());
+
+    let calls = (0..5)
+        .map(|index| ToolBatchCall {
+            id: format!("read-{index}"),
+            name: "read_file".into(),
+        })
+        .collect::<Vec<_>>();
+    screen.on_event(AgentEvent::ToolBatch { calls });
+    for index in 0..5 {
+        screen.on_event(AgentEvent::ToolStarted {
+            id: format!("read-{index}"),
+            name: "read_file".into(),
+            args: format!(r#"{{"absolute_path":"/workspace/src/module_{index}.rs"}}"#),
+        });
+    }
+    for index in 0..2 {
+        screen.on_event(AgentEvent::ToolResult {
+            id: format!("read-{index}"),
+            name: "read_file".into(),
+            output: "ok".into(),
+            status: ToolStatus::Ok,
+        });
+    }
+
+    let frame = view::layout(&screen, 80, 24, &Theme::dark());
+    let state_band = frame
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::StateBand)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        state_band
+            .iter()
+            .any(|line| { line.contains("reading 3 files · 3 tools active · 2 complete") }),
+        "batch progress did not name active and completed work: {state_band:#?}"
+    );
+    assert!(
+        !state_band
+            .iter()
+            .any(|line| line.contains("3 of 5 running") || line.contains("3/5")),
+        "batch regressed to a fraction-only status: {state_band:#?}"
+    );
+}
+
+/// A compact activity remains live after a completed read while the agent
+/// waits for the model's next event. It used to produce the vague "working"
+/// fallback, then an equally technical model-wait label. Drive that real
+/// lifecycle rather than constructing a live enum by hand.
+#[test]
+fn state_band_calls_the_post_tool_gap_thinking() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
+    screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
+    screen.set_input("inspect the change");
+    assert!(screen.submit_input().is_some());
+    screen.tick = 18;
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "read".into(),
+        name: "read_file".into(),
+        args: r#"{"absolute_path":"/workspace/src/status.rs"}"#.into(),
+    });
+    screen.on_event(AgentEvent::ToolResult {
+        id: "read".into(),
+        name: "read_file".into(),
+        output: "ok".into(),
+        status: ToolStatus::Ok,
+    });
+
+    let state_band = view::layout(&screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::StateBand)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        state_band
+            .iter()
+            .any(|line| line.contains("Thinking · 1.4s")),
+        "post-tool activity did not name the active turn: {state_band:#?}"
+    );
+    assert!(
+        !state_band
+            .iter()
+            .any(|line| line.contains("working") || line.contains("awaiting next step")),
+        "post-tool activity retained an ambiguous fallback: {state_band:#?}"
+    );
+}
+
+/// Approval is a visible decision state. The one-call heading must use the
+/// singular verb while the existing plural branch remains unchanged.
+#[test]
+fn state_band_singular_approval_uses_a_singular_verb() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
+    screen.on_event(AgentEvent::ApprovalRequested {
+        request_id: "singular-approval".into(),
+        calls: vec![ApprovalCall {
+            id: "call-1".into(),
+            name: "bash".into(),
+            args: r#"{"command":"cargo test -p pluto-cli"}"#.into(),
+            reason: ApprovalReason::ExplicitHostRequest,
+        }],
+    });
+
+    let state_band = view::layout(&screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::StateBand)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        state_band
+            .iter()
+            .any(|line| line.contains("◆ HELD · 1 call needs approval")),
+        "singular approval heading was not grammatical: {state_band:#?}"
+    );
+    assert!(
+        !state_band
+            .iter()
+            .any(|line| line.contains("1 call need approval")),
+        "singular approval retained the plural verb: {state_band:#?}"
+    );
 }

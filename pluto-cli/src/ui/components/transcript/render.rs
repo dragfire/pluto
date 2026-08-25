@@ -3,8 +3,9 @@
 use crate::ui::contract::{LLM_LIVE_COMPACT_WIDTH, format_whole_seconds};
 use crate::ui::experiments::Experiments;
 use crate::ui::screen::{
-    ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow, Rail,
-    ReasoningState, Screen, SpinnerDetail, ToolCallPreparation, ToolGroupMember, UiLayout,
+    ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow,
+    MODEL_UPDATE_QUIET_AFTER, Rail, ReasoningState, Screen, SpinnerDetail, ToolCallPreparation,
+    ToolGroupMember, UiLayout,
 };
 use crate::ui::toolview::{self, tool_view};
 use crossterm::style::Color;
@@ -20,6 +21,27 @@ use pluto_tui::text::{
     truncate_middle_spans, truncate_plain, wrap_styled, wrap_text,
 };
 use pluto_tui::theme::Theme;
+
+/// The model-facing clocks required by volatile transcript rendering.
+///
+/// A repaint tick is intentionally not part of this value: it controls visual
+/// animation, while these two durations describe provider liveness. Keeping
+/// them together prevents a caller from updating a phase age without deciding
+/// whether the provider-update age changed too.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LiveRenderLiveness {
+    phase_elapsed: Duration,
+    model_update_age: Option<Duration>,
+}
+
+impl LiveRenderLiveness {
+    pub(crate) fn new(phase_elapsed: Duration, model_update_age: Option<Duration>) -> Self {
+        Self {
+            phase_elapsed,
+            model_update_age,
+        }
+    }
+}
 
 use super::header::{render_session_header, render_session_update};
 
@@ -210,7 +232,7 @@ pub(crate) fn render_cemented_item(
             &item.content,
             width,
             tick,
-            Screen::elapsed_for_tick(tick),
+            LiveRenderLiveness::new(Screen::elapsed_for_tick(tick), None),
             theme,
             layout,
             experiments,
@@ -860,7 +882,7 @@ pub(crate) fn render_item(
         item,
         width,
         tick,
-        Screen::elapsed_for_tick(tick),
+        LiveRenderLiveness::new(Screen::elapsed_for_tick(tick), Some(Duration::ZERO)),
         theme,
         layout,
         Experiments::default(),
@@ -875,7 +897,7 @@ pub(crate) fn render_item_with_policy(
     item: &LiveContent,
     width: u16,
     tick: usize,
-    elapsed: Duration,
+    liveness: LiveRenderLiveness,
     theme: &Theme,
     layout: UiLayout,
     experiments: Experiments,
@@ -886,10 +908,28 @@ pub(crate) fn render_item_with_policy(
         // renderer makes that invariant explicit.
         LiveContent::SessionHeader { .. } | LiveContent::SessionUpdate { .. } => Vec::new(),
         LiveContent::Empty => Vec::new(),
+        LiveContent::Spinner { label, .. }
+            if label != "Cancelling"
+                && model_is_quiet(liveness.model_update_age, liveness.phase_elapsed) =>
+        {
+            rows(themed_wrapped(
+                &format!(
+                    "· Waiting for model · {}",
+                    model_wait_label(model_wait_age(
+                        liveness.model_update_age,
+                        liveness.phase_elapsed
+                    ))
+                ),
+                width,
+                theme.muted,
+            ))
+        }
         LiveContent::Spinner {
             label: _,
             detail: Some(detail),
-        } if phased_llm_live => render_connecting(detail, elapsed, width, theme, layout),
+        } if phased_llm_live => {
+            render_connecting(detail, liveness.phase_elapsed, width, theme, layout)
+        }
         LiveContent::Spinner { label, .. } => {
             // Zen deliberately keeps the wait label still. A tick redraw of a
             // single line is conspicuous in its sparse layout, especially on
@@ -906,7 +946,7 @@ pub(crate) fn render_item_with_policy(
             ))
         }
         LiveContent::ToolCallPreparation(class) => {
-            render_tool_call_preparation(*class, width, tick, theme, layout)
+            render_tool_call_preparation(*class, width, tick, liveness, theme, layout)
         }
         // Markdown arrives as semantic rows of styled spans, themed and wrapped
         // in one pass (`ui::markdown`) — not as opaque pre-styled ANSI.
@@ -919,14 +959,21 @@ pub(crate) fn render_item_with_policy(
             })
             .unwrap_or_else(|| rows(themed_wrapped("· Thinking…", width, theme.assistant))),
         LiveContent::Reasoning(reasoning) if phased_llm_live => {
-            render_phased_reasoning(reasoning, width, tick, elapsed, theme)
+            render_phased_reasoning(reasoning, width, tick, liveness.phase_elapsed, theme)
         }
         LiveContent::Reasoning(reasoning) => {
             render_reasoning(reasoning.text(), width, theme, Some(tick), false)
         }
         LiveContent::ThoughtReceipt(_) if matches!(layout, UiLayout::Zen) => Vec::new(),
         LiveContent::ThoughtReceipt(elapsed) => render_thought_receipt(*elapsed, width, theme),
-        LiveContent::Activity(activity) => render_activity_live(activity, width, tick, theme),
+        LiveContent::Activity(activity) => render_activity_live(
+            activity,
+            width,
+            tick,
+            liveness.phase_elapsed,
+            liveness.model_update_age,
+            theme,
+        ),
         LiveContent::ActivityReceipt(activity) => render_activity_receipt(activity, width, theme),
         LiveContent::ActivityExpanded(activity) => render_activity_expanded(activity, width, theme),
         // Expanded on request, so it renders in both layouts — same override
@@ -1099,20 +1146,33 @@ fn activity_phase_label(call: &ActivityCall, settled: bool) -> ActivityLabel {
     ActivityLabel::joined(verb, activity_separator(&class), target)
 }
 
-fn activity_progress_heading(activity: &ActivityState) -> String {
-    activity
-        .heading
-        .clone()
-        .unwrap_or_else(|| "Working…".to_string())
+fn activity_progress_heading(activity: &ActivityState, waiting_for_model: bool) -> String {
+    if waiting_for_model {
+        "Waiting for model".to_string()
+    } else {
+        activity
+            .heading
+            .clone()
+            .unwrap_or_else(|| "Working…".to_string())
+    }
 }
 
 fn render_activity_live(
     activity: &ActivityState,
     width: u16,
     tick: usize,
+    elapsed: Duration,
+    model_update_age: Option<Duration>,
     theme: &Theme,
 ) -> Vec<Row> {
-    render_activity_rail(activity, width, tick, theme, false)
+    render_activity_rail(
+        activity,
+        width,
+        tick,
+        theme,
+        false,
+        Some(model_update_age.unwrap_or(elapsed)),
+    )
 }
 
 struct FoldedActivityRow<'a> {
@@ -1339,31 +1399,6 @@ fn activity_row(
     }
 }
 
-fn tool_call_preparation_label(preparation: ToolCallPreparation) -> &'static str {
-    match preparation {
-        ToolCallPreparation::FileMutation => "Preparing file change",
-    }
-}
-
-fn render_tool_call_preparation(
-    preparation: ToolCallPreparation,
-    width: u16,
-    tick: usize,
-    theme: &Theme,
-    layout: UiLayout,
-) -> Vec<Row> {
-    let marker = if matches!(layout, UiLayout::Zen) {
-        "·"
-    } else {
-        SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]
-    };
-    rows(themed_wrapped(
-        &format!("{marker} {}…", tool_call_preparation_label(preparation)),
-        width,
-        theme.assistant,
-    ))
-}
-
 /// The volatile row shown while no tool is in flight.
 ///
 /// `ActivityState` keeps two headlines and they answer different questions:
@@ -1372,17 +1407,75 @@ fn render_tool_call_preparation(
 /// the *latest*. The header takes the pin and this row takes the latest, which
 /// is the stable-header/volatile-now split the rail was designed around.
 ///
-/// It also makes the row informative rather than merely animated. The spinner
-/// turns on `tick`, so it moves at the same rate whether reasoning tokens are
-/// streaming or the request has stalled; the sentence only changes when the
-/// provider actually emits something. When there is no sentence to show, the
-/// label states the one thing that is true in every branch of this state —
-/// that the turn is waiting on the model — rather than asserting "thinking",
-/// which is precisely what cannot be established here.
+/// It also makes a *fresh* row informative rather than merely animated. The
+/// caller switches to a static, elapsed wait once the provider has been quiet;
+/// before that threshold, a spinner is acceptable because another event may be
+/// imminent. When there is no sentence to show, the label states the one thing
+/// that is true in every fresh branch — that the turn is waiting on the model
+/// — rather than asserting "thinking", which cannot be established here.
 fn activity_now_label(activity: &ActivityState) -> String {
     match activity.reasoning.headline() {
         Some(latest) if Some(latest) != activity.heading.as_deref() => latest.to_owned(),
         _ => "Waiting for the model…".to_owned(),
+    }
+}
+
+fn model_wait_label(wait_age: Duration) -> String {
+    format!(
+        "no model update for {} · esc cancels",
+        format_elapsed(wait_age)
+    )
+}
+
+/// The only time source a transcript renderer may use to characterize model
+/// liveness. A missing provider update means the request has not produced a
+/// text or reasoning chunk yet, so the phase elapsed time is the honest
+/// fallback; terminal repaint ticks and completed tools never reset it.
+fn model_wait_age(model_update_age: Option<Duration>, elapsed: Duration) -> Duration {
+    model_update_age.unwrap_or(elapsed)
+}
+
+fn model_is_quiet(model_update_age: Option<Duration>, elapsed: Duration) -> bool {
+    model_wait_age(model_update_age, elapsed) >= MODEL_UPDATE_QUIET_AFTER
+}
+
+/// Render a file-mutation request while the provider is still streaming its
+/// hidden arguments. This is deliberately distinct from a running tool row:
+/// no file has been written and no approval or execution has happened yet.
+fn render_tool_call_preparation(
+    preparation: ToolCallPreparation,
+    width: u16,
+    tick: usize,
+    liveness: LiveRenderLiveness,
+    theme: &Theme,
+    layout: UiLayout,
+) -> Vec<Row> {
+    let label = tool_call_preparation_label(preparation);
+    let age = model_wait_age(liveness.model_update_age, liveness.phase_elapsed);
+    let (marker, text, color) = if model_is_quiet(liveness.model_update_age, liveness.phase_elapsed)
+    {
+        (
+            "·",
+            format!("{label} · {}", model_wait_label(age)),
+            theme.muted,
+        )
+    } else {
+        (
+            if matches!(layout, UiLayout::Zen) {
+                "·"
+            } else {
+                SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]
+            },
+            format!("{label}…"),
+            theme.assistant,
+        )
+    };
+    rows(themed_wrapped(&format!("{marker} {text}"), width, color))
+}
+
+fn tool_call_preparation_label(preparation: ToolCallPreparation) -> &'static str {
+    match preparation {
+        ToolCallPreparation::FileMutation => "Preparing file change",
     }
 }
 
@@ -1392,18 +1485,39 @@ fn render_activity_rail(
     tick: usize,
     theme: &Theme,
     settled: bool,
+    model_update_age: Option<Duration>,
 ) -> Vec<Row> {
+    // A tool may run for a long time without a provider update, which is
+    // expected: its own animated row is the liveness signal. The quiet model
+    // state applies only once every known tool call has settled and the next
+    // observable thing must be a model event.
+    let quiet_wait_label = (!settled && activity.calls.iter().all(|call| call.status.is_some()))
+        .then(|| {
+            model_update_age
+                .filter(|age| *age >= MODEL_UPDATE_QUIET_AFTER)
+                .map(model_wait_label)
+        })
+        .flatten();
+    let waiting_for_model = quiet_wait_label.is_some();
+
     if activity.calls.is_empty() {
+        // A named file tool may be sending a large, hidden content argument.
+        // Keep this phase in the rail beside any preceding reasoning without
+        // calling it "Writing" before the real `ToolStarted` event.
         if let Some(preparation) = activity.preparing {
             let label = tool_call_preparation_label(preparation);
-            let marker = if settled {
-                "·"
+            let (marker, text, color) = if let Some(wait_label) = quiet_wait_label.as_deref() {
+                ("·", format!("{label} · {wait_label}"), theme.muted)
             } else {
-                SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]
+                (
+                    SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
+                    format!("{label}…"),
+                    theme.assistant,
+                )
             };
             return vec![vec![styled(
-                &truncate_middle(&format!("{marker} {label}…"), width as usize),
-                theme.assistant,
+                &truncate_middle(&format!("{marker} {text}"), width as usize),
+                color,
             )]];
         }
         // The heading is pinned and no call row exists yet, so this row is the
@@ -1412,6 +1526,15 @@ fn render_activity_rail(
         // thought plus the provider's tail. A static marker there renders an
         // identical frame every tick and reads as a hung UI, so the marker is
         // the liveness signal. Settled receipts keep the resting shape.
+        if let Some(wait_label) = quiet_wait_label.as_deref() {
+            return vec![vec![styled(
+                &truncate_middle(
+                    &format!("· Waiting for model · {wait_label}"),
+                    width as usize,
+                ),
+                theme.muted,
+            )]];
+        }
         let marker = match (settled, activity.heading.is_some()) {
             (true, true) => REASONING_FRAMES[0],
             (true, false) => "·",
@@ -1427,7 +1550,7 @@ fn render_activity_rail(
         };
         return vec![vec![styled(
             &truncate_middle(
-                &format!("{marker} {}", activity_progress_heading(activity)),
+                &format!("{marker} {}", activity_progress_heading(activity, false)),
                 width as usize,
             ),
             color,
@@ -1455,7 +1578,7 @@ fn render_activity_rail(
             &truncate_middle(
                 &format!(
                     "∴ {} · {}",
-                    activity_progress_heading(activity),
+                    activity_progress_heading(activity, false),
                     tool_count_label(activity.calls.len())
                 ),
                 width as usize,
@@ -1471,7 +1594,7 @@ fn render_activity_rail(
         .sum::<usize>();
     let heading = format!(
         "╭─ {} · {}",
-        activity_progress_heading(activity),
+        activity_progress_heading(activity, waiting_for_model),
         tool_count_label(activity.calls.len())
     );
     let mut rendered = vec![vec![styled(
@@ -1493,11 +1616,19 @@ fn render_activity_rail(
         ));
     }
     if !settled && activity.calls.iter().all(|call| call.status.is_some()) {
-        let frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
+        let (marker, label, color) = if let Some(wait_label) = quiet_wait_label.as_deref() {
+            ("·", wait_label.to_owned(), theme.muted)
+        } else {
+            (
+                SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
+                activity_now_label(activity),
+                theme.assistant,
+            )
+        };
         rendered.push(railed_activity_row(
-            &format!("{frame} {}", activity_now_label(activity)),
+            &format!("{marker} {label}"),
             width,
-            theme.assistant,
+            color,
         ));
     }
     rendered.push(vec![styled(
@@ -1560,7 +1691,7 @@ fn render_activity_receipt(activity: &ActivityState, width: u16, theme: &Theme) 
     let mut rendered = if lone_call && promoted.len() == 1 {
         Vec::new()
     } else {
-        render_activity_rail(activity, width, 0, theme, true)
+        render_activity_rail(activity, width, 0, theme, true, None)
     };
     // In segment order, below the receipt they belong to.
     for call in promoted {
@@ -1732,8 +1863,8 @@ fn render_activity_failure(
 #[cfg(test)]
 mod tests {
     use super::{
-        format_elapsed, group_headline_spans, pad, render_activity_receipt, render_item,
-        render_item_with_policy,
+        LiveRenderLiveness, format_elapsed, group_headline_spans, pad, render_activity_receipt,
+        render_item, render_item_with_policy,
     };
     use crate::ui::experiments::{Experiment, Experiments};
     use crate::ui::screen::{
@@ -1793,12 +1924,38 @@ mod tests {
             &spinner,
             80,
             0,
-            Duration::from_secs(8),
+            LiveRenderLiveness::new(Duration::from_secs(8), Some(Duration::ZERO)),
             &Theme::dark(),
             UiLayout::Transcript,
             Experiments::default(),
         );
         assert_eq!(row_text(&rendered[0]), "⠋ Thinking…");
+    }
+
+    #[test]
+    fn a_quiet_initial_model_wait_is_static_and_actionable() {
+        let spinner = LiveContent::Spinner {
+            label: "Thinking".into(),
+            detail: None,
+        };
+        let render = |tick| {
+            render_item_with_policy(
+                &spinner,
+                120,
+                tick,
+                LiveRenderLiveness::new(Duration::from_secs(18), None),
+                &Theme::dark(),
+                UiLayout::Transcript,
+                Experiments::default(),
+            )
+        };
+        let first = render(0);
+        let later = render(7);
+        assert_eq!(first, later, "a quiet initial wait must not animate");
+        assert_eq!(
+            row_text(&first[0]),
+            "· Waiting for model · no model update for 18s · esc cancels"
+        );
     }
 
     #[test]
@@ -1815,7 +1972,7 @@ mod tests {
                 },
                 80,
                 0,
-                elapsed,
+                LiveRenderLiveness::new(elapsed, Some(Duration::ZERO)),
                 &Theme::dark(),
                 UiLayout::Transcript,
                 Experiments::with(&[Experiment::PhasedLlmLive]),
@@ -1861,7 +2018,7 @@ mod tests {
             },
             20,
             0,
-            Duration::from_millis(1_800),
+            LiveRenderLiveness::new(Duration::from_millis(1_800), Some(Duration::ZERO)),
             &Theme::dark(),
             UiLayout::Transcript,
             Experiments::with(&[Experiment::PhasedLlmLive]),
@@ -1882,7 +2039,7 @@ mod tests {
             },
             40,
             0,
-            Duration::from_millis(1_800),
+            LiveRenderLiveness::new(Duration::from_millis(1_800), Some(Duration::ZERO)),
             &Theme::dark(),
             UiLayout::Zen,
             Experiments::with(&[Experiment::PhasedLlmLive]),
@@ -1899,7 +2056,7 @@ mod tests {
             &LiveContent::ThoughtReceipt(Duration::from_secs(14)),
             80,
             0,
-            Duration::ZERO,
+            LiveRenderLiveness::new(Duration::ZERO, Some(Duration::ZERO)),
             &Theme::dark(),
             UiLayout::Zen,
             Experiments::with(&[Experiment::PhasedLlmLive]),
@@ -1919,7 +2076,7 @@ mod tests {
             &LiveContent::Reasoning(reasoning),
             40,
             0,
-            Duration::from_secs(14),
+            LiveRenderLiveness::new(Duration::from_secs(14), Some(Duration::ZERO)),
             &Theme::dark(),
             UiLayout::Transcript,
             Experiments::with(&[Experiment::PhasedLlmLive]),
@@ -2221,9 +2378,75 @@ mod tests {
         );
     }
 
-    /// The spinner turns on `tick` whether or not the provider is emitting, so
-    /// the row carries the latest reasoning sentence to distinguish streaming
-    /// from stalled. The pinned heading above it must not move with it.
+    /// The model can legitimately pause briefly after tools complete, but an
+    /// old provider update must not keep an animated glyph on screen and imply
+    /// observable progress. Drive the production policy entry point because
+    /// the age comes from `Screen`, not from the activity record itself.
+    #[test]
+    fn compact_activity_rail_makes_a_quiet_model_wait_static_and_actionable() {
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls: vec![ActivityCall {
+                id: "read".into(),
+                name: "read_file".into(),
+                args: r#"{"absolute_path":"src/ui/view.rs"}"#.into(),
+                output: "contents".into(),
+                status: Some(ToolStatus::Ok),
+                workspace_root: None,
+            }],
+            preparing: None,
+            heading: None,
+        };
+        let render = |tick| {
+            render_item_with_policy(
+                &LiveContent::Activity(activity.clone()),
+                120,
+                tick,
+                LiveRenderLiveness::new(
+                    Duration::from_secs(26 * 60 + 58),
+                    Some(Duration::from_secs(18)),
+                ),
+                &Theme::dark(),
+                UiLayout::Transcript,
+                Experiments::default(),
+            )
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+
+        let first = render(0);
+        let later = render(7);
+        assert_eq!(first, later, "a quiet model wait must not animate");
+        assert_eq!(
+            first,
+            "╭─ Waiting for model · 1 tool\n│ ✓ Read src/ui/view.rs\n│ · no model update for 18s · esc cancels\n╰─"
+        );
+
+        let fresh = render_item_with_policy(
+            &LiveContent::Activity(activity),
+            120,
+            0,
+            LiveRenderLiveness::new(
+                Duration::from_secs(26 * 60 + 58),
+                Some(Duration::from_millis(14_999)),
+            ),
+            &Theme::dark(),
+            UiLayout::Transcript,
+            Experiments::default(),
+        )
+        .iter()
+        .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert!(fresh.contains("⠋ Waiting for the model…"));
+        assert!(!fresh.contains("no model update"));
+    }
+
+    /// While model updates are fresh, the volatile row can carry the latest
+    /// reasoning sentence; once quiet, the rail takes the static wait branch
+    /// tested above. The pinned heading itself must not move with either.
     #[test]
     fn the_now_row_follows_the_latest_reasoning_sentence() {
         let mut activity = ActivityState {

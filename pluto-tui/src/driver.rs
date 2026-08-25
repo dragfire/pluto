@@ -123,12 +123,21 @@ impl<B: Backend> FrameDriver<B> {
         // The absolute path clips instead — which is what the geometry already
         // intends (`layout_from_anchor` -> `skip(clipped)`).
         let overflowing = next_live.len() > frame.viewport.height as usize;
+        // An overflowing predecessor was clipped by `render_explicit`, so its
+        // logical row count is larger than the rows that physically remain on
+        // screen. `render_full` rewinds from that logical count; using it for
+        // the next short frame can therefore start below the clipped block and
+        // scroll volatile rows into native history. Stay absolute for this one
+        // transition, then resume the cheaper relative path once both frames
+        // fit.
+        let previous_overflowed = prev_live.len() > prev.viewport.height as usize;
         let surgical = plan.append.is_empty()
             && prev_live.len() == next_live.len()
             && !overflowing
+            && !previous_overflowed
             && prev.cursor.is_some()
             && frame.cursor.is_some();
-        let relative = plan.append.is_empty() && !overflowing;
+        let relative = plan.append.is_empty() && !overflowing && !previous_overflowed;
 
         if surgical {
             self.transaction(|this| this.render_surgical(frame, prev, prev_live, next_live))?;

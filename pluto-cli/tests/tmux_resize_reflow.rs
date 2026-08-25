@@ -125,6 +125,79 @@ fn start_playback(workspace: &Path, binary: &Path, fixture: &Path) -> TmuxSessio
     .expect("start isolated tmux server")
 }
 
+/// A palette is live chrome, even when its unfiltered form exceeds the pane.
+/// The short filtered frame must replace that clipped predecessor in place;
+/// allowing the normal relative repaint to follow it scrolls the root menu into
+/// tmux history. A virtual terminal cannot establish this contract because the
+/// observed failure is the emulator's native-scrollback behavior.
+#[test]
+fn filtering_an_overflowing_palette_does_not_append_root_rows_to_tmux_history() {
+    if !require_tmux("tmux overflowing-palette regression") {
+        return;
+    }
+
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = package
+        .parent()
+        .expect("pluto-cli package has a workspace parent");
+    let binary = Path::new(env!("CARGO_BIN_EXE_pluto"));
+    let server = TmuxSession::start_with_ui_experiments(
+        IsolatedHome::mock_playback(),
+        LaunchSpec {
+            binary,
+            args: vec!["--mock".into()],
+            workspace,
+            width: 120,
+            height: 24,
+            linger_after_exit: false,
+        },
+        "unified-pickers,palette-groups",
+    )
+    .expect("start isolated overflowing-palette server");
+
+    let started = server.capture_until(Duration::from_secs(15), |capture| capture.contains("│ ❯"));
+    assert!(
+        started.contains("│ ❯"),
+        "Pluto never rendered its editable composer:\n{started}"
+    );
+
+    server.send_text("/").expect("open the root palette");
+    let root = server.capture_until(Duration::from_secs(10), |capture| {
+        capture.contains("  diff         show this session's workspace changes")
+            && capture.contains("│ ❯ /")
+    });
+    assert!(
+        root.contains("  diff         show this session's workspace changes"),
+        "the root palette never reached the overflowing form:\n{root}"
+    );
+
+    server.send_text("m").expect("filter the palette to /m");
+    let filtered = server.capture_until(Duration::from_secs(10), |capture| {
+        capture.contains("Command palette /m") && capture.contains("│ ❯ /m")
+    });
+    assert!(
+        filtered.contains("Command palette /m"),
+        "the first filtered palette did not render:\n{filtered}"
+    );
+
+    server.send_text("o").expect("filter the palette to /mo");
+    let capture = server.capture_until(Duration::from_secs(10), |capture| {
+        capture.contains("Command palette /mo") && capture.contains("│ ❯ /mo")
+    });
+    assert!(
+        capture.contains("Command palette /mo"),
+        "the final filtered palette did not render:\n{capture}"
+    );
+    assert!(
+        !capture.contains("  diff         show this session's workspace changes"),
+        "the root palette leaked into native scrollback:\n{capture}"
+    );
+    assert!(
+        !capture.contains("  provider     manage providers"),
+        "another root-only palette row leaked into native scrollback:\n{capture}"
+    );
+}
+
 /// The SGR foreground sequence tmux reports for a theme role, e.g.
 /// `38;2;149;127;184`. Read from the shipped asset rather than written as a
 /// literal, so correcting a palette does not silently invalidate this test.

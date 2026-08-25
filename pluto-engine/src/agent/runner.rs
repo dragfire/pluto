@@ -23,7 +23,8 @@ use crate::config::{CompactionMode, ReasoningEffort};
 use crate::context::{ContextAssembler, ResolvedHistoryBudget, system_message};
 use crate::history::{History, InterruptionCause, Message, Role, ToolOutcome};
 use crate::providers::{
-    LlmProviderRegistry, LlmRequestOptions, StopReason, StreamEvent, ToolCall, ToolCallId,
+    LlmProviderRegistry, LlmRequestOptions, ProviderError, ProviderTimeoutPhase, StopReason,
+    StreamEvent, ToolCall, ToolCallId,
 };
 use crate::store::{HistoryStore as _, WorkspaceKey};
 use crate::tools::{
@@ -1483,10 +1484,19 @@ impl AgentRunner {
                     | AgentInput::ToolFailed { .. },
                 ) if starting_llm => {
                     let token = CancellationToken::new();
+                    let model_silence_timeout = tracker
+                        .as_ref()
+                        .map(|tracker| tracker.budget().max_model_silence_duration())
+                        .ok_or_else(|| {
+                            AgentError::Failure(
+                                "model request started without a prompt-turn budget".to_string(),
+                            )
+                        })?;
                     llm_handle = Some(AbortOnDropHandle::new(self.spawn_llm_task(
                         session_id,
                         self.input_tx(),
                         token.clone(),
+                        model_silence_timeout,
                     )));
                     llm_cancel = Some(token);
                 }
@@ -1973,6 +1983,7 @@ impl AgentRunner {
         session_id: &str,
         input_tx: mpsc::Sender<AgentInput>,
         cancel_token: tokio_util::sync::CancellationToken,
+        model_silence_timeout: Duration,
     ) -> tokio::task::JoinHandle<Result<()>> {
         let this = Arc::clone(self);
         let session_id = session_id.to_string();
@@ -2055,8 +2066,18 @@ impl AgentRunner {
                         input_tx.send(AgentInput::LlmCancelled).await?;
                         return Ok::<(), AgentError>(());
                     }
-                    stream = provider.stream(&history, &schemas, this.request_options()) => {
-                        stream.map_err(|error| this.provider_error(error))?
+                    result = tokio::time::timeout(
+                        model_silence_timeout,
+                        provider.stream(&history, &schemas, this.request_options()),
+                    ) => {
+                        match result {
+                            Ok(stream) => stream.map_err(|error| this.provider_error(error))?,
+                            Err(_) => return Err(this.provider_error(ProviderError::TimedOut {
+                                provider: provider.name().to_string(),
+                                phase: ProviderTimeoutPhase::InitialResponse,
+                                timeout: model_silence_timeout,
+                            })),
+                        }
                     },
                 };
 
@@ -2075,7 +2096,25 @@ impl AgentRunner {
                             input_tx.send(AgentInput::LlmCancelled).await?;
                             return Ok::<(), AgentError>(());
                         }
-                        event = stream.next() => {
+                        next = tokio::time::timeout(model_silence_timeout, stream.next()) => {
+                            let event = match next {
+                                Ok(event) => event,
+                                Err(_) => {
+                                    save_assistant_turn(
+                                        this.history_store.as_ref(),
+                                        &session_id,
+                                        assistant_text,
+                                        reasoning_text,
+                                        Vec::new(),
+                                    )
+                                    .await?;
+                                    return Err(this.provider_error(ProviderError::TimedOut {
+                                        provider: provider.name().to_string(),
+                                        phase: ProviderTimeoutPhase::StreamInactivity,
+                                        timeout: model_silence_timeout,
+                                    }));
+                                }
+                            };
                             let Some(event) = event else {
                                 if let Err(error) = this.validate_model_tool_calls(&calls) {
                                     save_assistant_turn(
@@ -2232,7 +2271,9 @@ impl AgentRunner {
     }
 
     fn provider_error(&self, error: crate::providers::ProviderError) -> AgentError {
-        if self.compaction_mode() == CompactionMode::Off {
+        if self.compaction_mode() == CompactionMode::Off
+            && !matches!(&error, ProviderError::TimedOut { .. })
+        {
             AgentError::Failure(format!(
                 "{error}. Complete durable history was retained; use `/compact auto` if the request exceeds the model context window"
             ))

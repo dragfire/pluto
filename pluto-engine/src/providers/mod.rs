@@ -11,6 +11,7 @@ pub mod utils;
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::{fmt, time::Duration};
 
 use async_trait::async_trait;
 use futures::Stream;
@@ -28,6 +29,23 @@ use std::collections::BTreeMap;
 /// Provider implementations may have very different HTTP and streaming
 /// details, but callers need to distinguish credentials, transport, protocol,
 /// rate-limit, and unsupported-model failures without parsing display text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderTimeoutPhase {
+    /// The request was accepted locally but the provider produced no stream.
+    InitialResponse,
+    /// A stream had begun, then stopped yielding provider events.
+    StreamInactivity,
+}
+
+impl fmt::Display for ProviderTimeoutPhase {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InitialResponse => formatter.write_str("start responding"),
+            Self::StreamInactivity => formatter.write_str("continue responding"),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ProviderError {
     #[error("provider {provider:?} needs credential {credential}")]
@@ -43,6 +61,19 @@ pub enum ProviderError {
     },
     #[error("transport failure from provider {provider:?}: {message}")]
     TransportMessage { provider: String, message: String },
+    /// The provider is reachable enough for a request to be attempted, but it
+    /// did not produce a stream or a later event within the configured
+    /// liveness interval. This is separate from `Transport`: a proxy can keep
+    /// a TCP connection open forever without producing a transport error.
+    #[error(
+        "provider {provider:?} did not {phase} within {} seconds",
+        timeout.as_secs()
+    )]
+    TimedOut {
+        provider: String,
+        phase: ProviderTimeoutPhase,
+        timeout: Duration,
+    },
     #[error("provider {provider:?} rejected the request with HTTP {status}: {body}")]
     Http {
         provider: String,

@@ -1,6 +1,8 @@
 //! Bounded replay of cemented transcript history.
 
-use crate::ui::components::transcript::{render_cemented_block, render_item_with_policy};
+use crate::ui::components::transcript::{
+    LiveRenderLiveness, render_cemented_block, render_item_with_policy,
+};
 use crate::ui::screen::{LiveContent, Screen};
 use pluto_tui::frame::EmissionState;
 use pluto_tui::render::{Attributes, Span};
@@ -35,7 +37,7 @@ pub fn render_history_tail(
                 screen.live(),
                 width,
                 screen.tick,
-                screen.live_elapsed(),
+                LiveRenderLiveness::new(screen.live_elapsed(), screen.model_update_age()),
                 theme,
                 screen.layout,
                 screen.experiments(),

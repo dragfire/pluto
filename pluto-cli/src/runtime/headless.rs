@@ -54,6 +54,7 @@ struct RunArgs {
     // model-request ceiling must not silently reset the others to their defaults.
     max_model_requests: Option<NonZeroUsize>,
     max_active_secs: Option<NonZeroU64>,
+    max_model_silence_secs: Option<NonZeroU64>,
     max_total_tokens: Option<NonZeroU64>,
     command_timeout_secs: Option<u64>,
     max_output_bytes: Option<usize>,
@@ -538,6 +539,10 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
             "--max-active-secs" => {
                 parsed.max_active_secs = Some(value.parse().context("invalid --max-active-secs")?)
             }
+            "--max-model-silence-secs" => {
+                parsed.max_model_silence_secs =
+                    Some(value.parse().context("invalid --max-model-silence-secs")?)
+            }
             "--max-total-tokens" => {
                 parsed.max_total_tokens = Some(value.parse().context("invalid --max-total-tokens")?)
             }
@@ -573,6 +578,9 @@ fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Resul
             max_active_secs: args
                 .max_active_secs
                 .unwrap_or(config.budget.max_active_secs),
+            max_model_silence_secs: args
+                .max_model_silence_secs
+                .unwrap_or(config.budget.max_model_silence_secs),
             // `or` rather than `unwrap_or`: an absent flag must leave a
             // configured cap alone, and there is no flag spelling that means
             // "remove the cap".
@@ -838,9 +846,10 @@ mod tests {
             model: Some("cli-model".to_string()),
             base_url: Some("https://cli.example/v1".to_string()),
             api_key_env: Some("CLI_KEY".to_string()),
-            // Only one budget dimension is overridden, to prove the other two
+            // Two budget dimensions are overridden, to prove the remaining ones
             // fall through to configuration rather than being reset.
             max_model_requests: NonZeroUsize::new(7),
+            max_model_silence_secs: NonZeroU64::new(30),
             ..RunArgs::default()
         };
         let runtime = resolve_runtime(
@@ -853,6 +862,7 @@ mod tests {
                 budget: PromptTurnBudget {
                     max_model_requests: NonZeroUsize::new(40).unwrap(),
                     max_active_secs: NonZeroU64::new(900).unwrap(),
+                    max_model_silence_secs: NonZeroU64::new(75).unwrap(),
                     max_total_tokens: NonZeroU64::new(5_000),
                 },
                 command_timeout_secs: 60,
@@ -866,6 +876,7 @@ mod tests {
         assert_eq!(runtime.api_key_env, "CLI_KEY");
         assert_eq!(runtime.budget.max_model_requests.get(), 7);
         assert_eq!(runtime.budget.max_active_secs.get(), 900);
+        assert_eq!(runtime.budget.max_model_silence_secs.get(), 30);
         assert_eq!(
             runtime.budget.max_total_tokens.map(NonZeroU64::get),
             Some(5_000)
@@ -893,6 +904,10 @@ mod tests {
         assert!(
             parse_args(&["--max-model-requests".to_string(), "0".to_string()]).is_err(),
             "zero model requests must not parse"
+        );
+        assert!(
+            parse_args(&["--max-model-silence-secs".to_string(), "0".to_string()]).is_err(),
+            "zero model silence must not parse"
         );
     }
 

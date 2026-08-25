@@ -29,9 +29,36 @@ fn phased_llm_live_case() -> RenderCase {
     )
 }
 
+fn file_tool_preparation_case() -> RenderCase {
+    RenderCase::new(
+        Workload::FileToolPreparation,
+        UiLayout::Transcript,
+        Size::new(120, 40),
+        registry(),
+    )
+}
+
 fn state_band_case() -> RenderCase {
     RenderCase::new(
         Workload::StateBand,
+        UiLayout::Transcript,
+        Size::new(120, 40),
+        registry(),
+    )
+}
+
+fn state_band_quiet_model_case() -> RenderCase {
+    RenderCase::new(
+        Workload::StateBandQuietModel,
+        UiLayout::Transcript,
+        Size::new(120, 40),
+        registry(),
+    )
+}
+
+fn compact_activity_quiet_model_case() -> RenderCase {
+    RenderCase::new(
+        Workload::CompactActivityQuietModel,
         UiLayout::Transcript,
         Size::new(120, 40),
         registry(),
@@ -86,7 +113,10 @@ fn bracketed_paste_case() -> RenderCase {
 #[library_benchmark]
 #[bench::markdown(markdown_case())]
 #[bench::phased_llm_live(phased_llm_live_case())]
+#[bench::file_tool_preparation(file_tool_preparation_case())]
 #[bench::state_band(state_band_case())]
+#[bench::state_band_quiet_model(state_band_quiet_model_case())]
+#[bench::compact_activity_quiet_model(compact_activity_quiet_model_case())]
 #[bench::terminal_blocks(terminal_blocks_case())]
 #[bench::keystroke(keystroke_case())]
 #[bench::palette_groups(palette_groups_case())]

@@ -1,0 +1,774 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pluto experiment UI review</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --page: #0a0d12;
+      --surface: #101722;
+      --surface-raised: #172131;
+      --line: #2a384d;
+      --line-soft: #202b3a;
+      --ink: #edf3fc;
+      --muted: #a3b0c2;
+      --dim: #708097;
+      --blue: #7aa2f7;
+      --cyan: #73daca;
+      --green: #9ece6a;
+      --amber: #e0af68;
+      --red: #f7768e;
+      --violet: #bb9af7;
+      --radius: 14px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      min-width: 320px;
+      min-height: 100vh;
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(850px 480px at 0 -12%, #1c3150 0%, transparent 66%),
+        radial-gradient(740px 430px at 100% 0%, #292044 0%, transparent 63%),
+        var(--page);
+      font-size: 14px;
+      line-height: 1.48;
+    }
+
+    code, pre, .terminal, .flag, .eyebrow {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    code {
+      padding: .08em .28em;
+      border: 1px solid var(--line-soft);
+      border-radius: 4px;
+      color: #dce9fb;
+      background: #0b111a;
+      white-space: nowrap;
+    }
+
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      min-height: 62px;
+      padding: 11px clamp(16px, 4vw, 56px);
+      border-bottom: 1px solid rgb(255 255 255 / .08);
+      background: rgb(10 13 18 / .88);
+      backdrop-filter: blur(16px);
+    }
+
+    .brand { min-width: max-content; }
+    .brand small {
+      display: block;
+      color: var(--blue);
+      font-size: 10px;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+    }
+    .brand strong { font-size: 16px; letter-spacing: -.02em; }
+    .header-note { color: var(--muted); font-size: 12px; }
+    .scope-pill {
+      margin-left: auto;
+      padding: 5px 8px;
+      border: 1px solid rgb(115 218 202 / .44);
+      border-radius: 999px;
+      color: var(--cyan);
+      background: rgb(115 218 202 / .08);
+      font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
+      white-space: nowrap;
+    }
+
+    main {
+      width: min(1220px, calc(100% - 32px));
+      margin: 0 auto;
+      padding: 44px 0 66px;
+    }
+
+    section { margin-top: 26px; }
+    h1, h2, h3, p { margin-top: 0; }
+    h1 {
+      max-width: 850px;
+      margin-bottom: 14px;
+      font-size: clamp(31px, 4.2vw, 55px);
+      line-height: 1.03;
+      letter-spacing: -.055em;
+    }
+    h2 {
+      margin-bottom: 7px;
+      font-size: 22px;
+      line-height: 1.13;
+      letter-spacing: -.028em;
+    }
+    h3 { margin-bottom: 6px; font-size: 15px; }
+    p { color: var(--muted); }
+    .eyebrow {
+      margin-bottom: 7px;
+      color: var(--blue);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: .1em;
+      text-transform: uppercase;
+    }
+    .lede { max-width: 840px; font-size: 17px; line-height: 1.55; }
+
+    .panel {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: linear-gradient(155deg, rgb(23 33 49 / .91), rgb(15 22 33 / .92));
+      box-shadow: 0 16px 45px rgb(0 0 0 / .19);
+    }
+
+    .command {
+      overflow-x: auto;
+      margin: 24px 0 0;
+      padding: 14px 16px;
+      border: 1px solid rgb(122 162 247 / .37);
+      border-radius: 10px;
+      color: #dce9fb;
+      background: #090f18;
+      font-size: 12px;
+      line-height: 1.65;
+    }
+
+    .verdict {
+      display: grid;
+      grid-template-columns: minmax(0, 1.45fr) minmax(290px, .95fr);
+      gap: 18px;
+      margin-top: 25px;
+    }
+    .verdict > * { padding: 20px; }
+    .verdict strong { color: var(--cyan); }
+    .verdict .warning {
+      border-color: rgb(224 175 104 / .52);
+      background: linear-gradient(155deg, rgb(80 58 30 / .29), rgb(22 25 31 / .91));
+    }
+    .warning h2 { color: #f0c77f; }
+    .warning p:last-child { margin-bottom: 0; }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 18px;
+    }
+    .metric { padding: 14px; }
+    .metric b {
+      display: block;
+      color: var(--cyan);
+      font-size: 24px;
+      letter-spacing: -.04em;
+    }
+    .metric span { color: var(--muted); font-size: 12px; }
+
+    .section-head {
+      display: flex;
+      align-items: end;
+      justify-content: space-between;
+      gap: 20px;
+      margin-bottom: 12px;
+    }
+    .section-head p:last-child { max-width: 790px; margin-bottom: 0; }
+    .source { color: var(--dim); font-size: 12px; text-align: right; }
+
+    .flags {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .flag-card { min-height: 230px; padding: 16px; }
+    .flag {
+      display: inline-block;
+      margin-bottom: 12px;
+      color: var(--cyan);
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .flag-card p { margin-bottom: 0; font-size: 13px; }
+    .flag-card .no-touch {
+      display: block;
+      margin-top: 12px;
+      color: var(--dim);
+      font-size: 11px;
+    }
+
+    .band-order { padding: 18px; }
+    .band-order ol {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 7px;
+      padding: 0;
+      margin: 14px 0 9px;
+      list-style: none;
+      counter-reset: band;
+    }
+    .band-order li {
+      position: relative;
+      min-height: 78px;
+      padding: 25px 10px 10px;
+      border: 1px solid var(--line-soft);
+      border-radius: 9px;
+      color: var(--muted);
+      background: rgb(8 13 20 / .48);
+      font-size: 12px;
+    }
+    .band-order li::before {
+      position: absolute;
+      top: 7px;
+      left: 10px;
+      color: var(--blue);
+      content: counter(band, decimal-leading-zero);
+      counter-increment: band;
+      font: 10px ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .band-order li:first-child { border-color: rgb(187 154 247 / .48); }
+    .band-order li:nth-child(2) { border-color: rgb(224 175 104 / .45); }
+    .band-order li:nth-child(4) { border-color: rgb(115 218 202 / .4); }
+    .band-order .note { margin-bottom: 0; font-size: 12px; }
+
+    .compare {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 14px;
+    }
+    .rail-options {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .rail-option { overflow: hidden; }
+    .rail-option.recommended { border-color: rgb(115 218 202 / .58); }
+    .rail-option .terminal { min-height: 242px; }
+    .mode-grid {
+      display: grid;
+      grid-template-columns: 1.1fr .9fr;
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .mode-card { padding: 16px; }
+    .mode-card h3 { margin-bottom: 7px; }
+    .mode-card p:last-child { margin-bottom: 0; }
+    .mode-card.recommended { border-color: rgb(115 218 202 / .55); }
+    .status-affordance {
+      display: grid;
+      grid-template-columns: minmax(0, 1.25fr) minmax(270px, .75fr);
+      gap: 16px;
+      align-items: center;
+      margin-top: 10px;
+      padding: 16px;
+    }
+    .status-affordance p:last-child { margin-bottom: 0; }
+    .status-demo {
+      padding: 11px 13px;
+      border: 1px solid var(--line-soft);
+      border-radius: 9px;
+      color: var(--muted);
+      background: #090f18;
+      font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+      white-space: nowrap;
+    }
+    .key-chip {
+      display: inline-block;
+      padding: 1px 5px;
+      border: 1px solid rgb(122 162 247 / .65);
+      border-radius: 4px;
+      color: #dce9fb;
+      background: rgb(122 162 247 / .14);
+    }
+    .render-card { overflow: hidden; }
+    .render-label {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 13px;
+      border-bottom: 1px solid var(--line);
+      background: rgb(5 9 14 / .32);
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .render-label b { color: var(--ink); }
+    .terminal {
+      min-height: 208px;
+      padding: 16px;
+      color: #d7e2f1;
+      background: #080d14;
+      font-size: 12px;
+      line-height: 1.65;
+      white-space: pre-wrap;
+    }
+    .green { color: var(--green); }
+    .amber { color: var(--amber); }
+    .violet { color: var(--violet); }
+    .blue { color: var(--blue); }
+    .dim { color: var(--dim); }
+    .danger { color: var(--red); }
+
+    .directions {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .direction { padding: 17px; }
+    .direction.recommended { border-color: rgb(115 218 202 / .55); }
+    .direction .tag {
+      display: block;
+      margin-bottom: 9px;
+      color: var(--cyan);
+      font: 10px ui-monospace, SFMono-Regular, Menlo, monospace;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+    }
+    .direction p { margin-bottom: 0; font-size: 13px; }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: rgb(15 22 33 / .78);
+    }
+    table { width: 100%; border-collapse: collapse; min-width: 810px; }
+    th, td {
+      padding: 11px 13px;
+      border-bottom: 1px solid var(--line-soft);
+      vertical-align: top;
+      text-align: left;
+    }
+    th {
+      color: var(--muted);
+      background: rgb(7 12 18 / .55);
+      font-size: 11px;
+      font-weight: 650;
+      letter-spacing: .06em;
+      text-transform: uppercase;
+    }
+    tr:last-child td { border-bottom: 0; }
+    td { color: var(--muted); font-size: 13px; }
+    td:first-child { width: 20%; color: var(--ink); }
+    td:nth-child(2) { width: 23%; }
+    .in { color: var(--cyan); font-weight: 650; }
+    .out { color: var(--dim); }
+    .boundary { color: var(--amber); }
+
+    .picker-grid {
+      display: grid;
+      grid-template-columns: 1.2fr .9fr .9fr;
+      gap: 10px;
+    }
+    .picker-grid article { padding: 17px; }
+    .picker-grid ul { padding-left: 18px; margin: 10px 0 0; color: var(--muted); }
+    .picker-grid li + li { margin-top: 4px; }
+
+    .guardrails {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .guardrail { padding: 16px; }
+    .guardrail h3 { color: var(--amber); }
+    .guardrail p { margin-bottom: 0; }
+
+    footer {
+      margin-top: 34px;
+      color: var(--dim);
+      font-size: 12px;
+    }
+
+    @media (max-width: 940px) {
+      .flags { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .band-order ol { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 690px) {
+      header { align-items: flex-start; }
+      .header-note, .scope-pill { display: none; }
+      main { width: min(100% - 22px, 1220px); padding-top: 27px; }
+      .verdict, .compare, .rail-options, .mode-grid, .status-affordance, .directions, .picker-grid, .guardrails { grid-template-columns: 1fr; }
+      .flags { grid-template-columns: 1fr; }
+      .band-order ol { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .section-head { display: block; }
+      .source { margin-top: 8px; text-align: left; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <small>Review / experiments only</small>
+      <strong>Pluto UI experiment review</strong>
+    </div>
+    <div class="header-note">Scope is the enabled runtime combination, not a proposal to reshape default UI.</div>
+    <span class="scope-pill">flag-scoped · no product changes</span>
+  </header>
+
+  <main>
+    <section>
+      <p class="eyebrow">Scope locked to this command</p>
+      <h1>Review the five enabled experiments now, then a bounded rail-retirement candidate—not the rest of the TUI.</h1>
+      <p class="lede">The current-state map reviews only what the five selected flags render or own. The rail-retirement study below then removes only <code>state-band</code> and uses the existing activity-detail preference as the reasoning-visibility control. The engine FSM is mapped for coverage, but an event outside those boundaries receives no UX proposal.</p>
+      <pre class="command">PLUTO_UI_EXPERIMENTS=phased-llm-live,terminal-blocks,unified-pickers,palette-groups,state-band \
+  cargo run -p pluto-cli --bin pluto --</pre>
+
+      <div class="verdict">
+        <article class="panel">
+          <p class="eyebrow">Source-grounded conclusion</p>
+          <h2>With <code>state-band</code> enabled, the pasted rail is not the intended live path.</h2>
+          <p><code>TranscriptView</code> renders live transcript content only when it is streamed Markdown. Status, tools, approvals, phase, cancellation, and the current terminal block are rendered by <code>StateBandView</code> above the composer. An <code>Activity</code> containing reasoning is summarized there; when tools exist, tool state wins.</p>
+          <p>If the pasted rail appears under this exact command, treat it as a flag-selection or path-escape diagnostic. Do not redesign the legacy rail until that is reproduced and located.</p>
+        </article>
+        <aside class="panel warning">
+          <p class="eyebrow">Boundary</p>
+          <h2>Do not turn a rail study into a rewrite plan.</h2>
+          <p>The prospective rail section changes only the <code>state-band</code> selection and compact/verbose reasoning presentation. Composer behavior, normal transcript history, wire events, engine states, and non-selected overlays remain out of scope.</p>
+        </aside>
+      </div>
+
+      <div class="metrics" aria-label="Coverage">
+        <article class="panel metric"><b>5 / 5</b><span><code>AgentState</code> variants classified</span></article>
+        <article class="panel metric"><b>3 / 3</b><span><code>LlmPhase</code> markers classified</span></article>
+        <article class="panel metric"><b>21 / 21</b><span><code>AgentEvent</code> variants classified</span></article>
+        <article class="panel metric"><b>5 / 5</b><span>enabled experiment contracts included</span></article>
+      </div>
+    </section>
+
+    <section aria-labelledby="flags-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Owned surfaces</p>
+          <h2 id="flags-title">What the current all-five flag set is allowed to influence</h2>
+          <p>The review boundary is each flag’s current renderer and the combination rules between them. The rail candidate later removes only <code>state-band</code>.</p>
+        </div>
+        <span class="source">Source: <code>ui/experiments.rs</code> and experiment handoffs</span>
+      </div>
+      <div class="flags">
+        <article class="panel flag-card">
+          <span class="flag">phased-llm-live</span>
+          <h3>LLM phase presentation</h3>
+          <p>Connecting, reasoning, and streaming use truthful phase copy and elapsed age. With the band active, phase has one owner.</p>
+          <span class="no-touch">Does not change engine events or the normal answer renderer.</span>
+        </article>
+        <article class="panel flag-card">
+          <span class="flag">terminal-blocks</span>
+          <h3>Two terminal outcomes</h3>
+          <p><code>BudgetExhausted</code> and <code>Faulted</code> render as durable cause / preservation / recovery blocks.</p>
+          <span class="no-touch"><code>PromptTurnCancelled</code> is explicitly outside this flag.</span>
+        </article>
+        <article class="panel flag-card">
+          <span class="flag">unified-pickers</span>
+          <h3>Five shared chooser views</h3>
+          <p>Palette, model, agent, session, and permissions share chrome and hint vocabulary while retaining their own actions and state.</p>
+          <span class="no-touch">Not provider setup, plan handoff, or status-line editor.</span>
+        </article>
+        <article class="panel flag-card">
+          <span class="flag">palette-groups</span>
+          <h3>Root command palette</h3>
+          <p>Groups root commands, supports subsequence match, and uses typed availability plus the risk marker.</p>
+          <span class="no-touch">Does not redefine the non-palette pickers’ semantics.</span>
+        </article>
+        <article class="panel flag-card">
+          <span class="flag">state-band</span>
+          <h3>Volatile state above composer</h3>
+          <p>Replaces inline live state chrome. It is bounded, non-cementing, and must keep streamed Markdown in the transcript.</p>
+          <span class="no-touch">Does not change durable history or create a second FSM.</span>
+        </article>
+      </div>
+    </section>
+
+    <section aria-labelledby="precedence-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Combined run-time behavior</p>
+          <h2 id="precedence-title">The state band has one winning subject per repaint</h2>
+          <p>This is the relevant answer to the rail’s mixed hierarchy. It is a precedence rule inside the enabled experiment, not a new global UX framework.</p>
+        </div>
+      </div>
+      <article class="panel band-order">
+        <ol>
+          <li><strong>Approval</strong><br>Human decision owns focus.</li>
+          <li><strong>Terminal block</strong><br>Only idle fault / budget outcome.</li>
+          <li><strong>Cancelling</strong><br>Requested, not yet confirmed.</li>
+          <li><strong>Tools</strong><br>External work and factual count.</li>
+          <li><strong>LLM phase</strong><br>Connecting, reasoning, or writing.</li>
+          <li><strong>Quiet wait</strong><br>No recent model update.</li>
+        </ol>
+        <p class="note">This follows <code>StateBandView::rows</code>. Tool rows outrank reasoning; phase detail is not duplicated in the status segment while the band is active.</p>
+      </article>
+    </section>
+
+    <section aria-labelledby="rail-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">The pasted case, correctly scoped</p>
+          <h2 id="rail-title">Legacy rail comparator → selected state-band output</h2>
+          <p>The left frame is useful evidence of the confusion, but it is not the on-path baseline for this enabled flag set. The right frame is the shape this review should evaluate.</p>
+        </div>
+      </div>
+      <div class="compare">
+        <article class="panel render-card">
+          <div class="render-label"><b>Legacy inline rail / off-path comparator</b><span class="danger">mixed subjects</span></div>
+          <pre class="terminal"><span class="violet">╭─ Yes it does. · 3 tools</span>
+<span class="green">│ ✓ Ran $ sed -i '' … rc9-test.js && node rc9-test.js 2>&1</span>
+<span class="green">│ ✓ Ran $ sed -i '' … rc9-test.js && node rc9-test.js 2>&1</span>
+<span class="green">│ ✓ Ran $ node -e …</span>
+<span class="amber">│ ⠇ Unless the img elements' src attribute was never set…</span>
+<span class="dim">╰─</span></pre>
+        </article>
+        <article class="panel render-card">
+          <div class="render-label"><b>All five flags / state-band path</b><span class="in">one current dependency</span></div>
+          <pre class="terminal"><span class="blue">◇ waiting for model · no update for 18s · 41s total</span>
+<span class="dim">esc cancels</span>
+
+<span class="green">✓ Ran $ sed -i '' … rc9-test.js && node rc9-test.js 2>&1</span>
+<span class="green">✓ Ran $ sed -i '' … rc9-test.js && node rc9-test.js 2>&1</span>
+<span class="green">✓ Ran $ node -e …</span>
+
+<span class="dim">❯ draft remains below the band</span></pre>
+        </article>
+      </div>
+    </section>
+
+    <section aria-labelledby="rail-removal-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Candidate: retire state-band</p>
+          <h2 id="rail-removal-title">What the rail should look like with the other four experiments still on</h2>
+          <p>Removing only <code>state-band</code> returns the inline live rail. The existing <code>ActivityDetail</code> preference is the natural visibility control: keep its two values, but make compact mean status-only rather than “latest reasoning sentence in the rail.”</p>
+        </div>
+      </div>
+      <pre class="command">PLUTO_UI_EXPERIMENTS=phased-llm-live,terminal-blocks,unified-pickers,palette-groups \
+  cargo run -p pluto-cli --bin pluto --</pre>
+      <div class="rail-options" style="margin-top:14px">
+        <article class="panel rail-option">
+          <div class="render-label"><b>Removal today</b><span class="danger">do not ship as-is</span></div>
+          <pre class="terminal"><span class="violet">╭─ Yes it does. · 3 tools</span>
+<span class="green">│ ✓ Ran $ sed -i … rc9-test.js</span>
+<span class="green">│ ✓ Ran $ sed -i … rc9-test.js</span>
+<span class="green">│ ✓ Ran $ node -e …</span>
+<span class="amber">│ ⠇ Unless the img elements' src…</span>
+<span class="dim">╰─</span>
+
+<span class="dim">compact currently still uses the</span>
+<span class="dim">latest reasoning sentence here.</span></pre>
+        </article>
+        <article class="panel rail-option recommended">
+          <div class="render-label"><b>Compact rail / recommended default</b><span class="in">status only</span></div>
+          <pre class="terminal"><span class="blue">╭─ 3 tools finished</span>
+<span class="green">│ ✓ Ran $ sed -i … rc9-test.js</span>
+<span class="green">│ ✓ Ran $ sed -i … rc9-test.js</span>
+<span class="green">│ ✓ Ran $ node -e …</span>
+<span class="blue">│ ⠋ Thinking</span>
+<span class="dim">╰─</span>
+
+<span class="dim">after 15s: · Waiting for model</span>
+<span class="dim">              · no update 18s</span>
+
+<span class="dim">[build] ctx 41k/200k  model opus  </span><span class="blue">[Esc] stop</span></pre>
+        </article>
+        <article class="panel rail-option">
+          <div class="render-label"><b>No tools yet</b><span class="violet">one fresh-model spinner</span></div>
+          <pre class="terminal"><span class="violet">⠋ Thinking</span>
+
+<span class="dim">[build] ctx 41k/200k  model opus  </span><span class="blue">[Esc] stop</span>
+
+<span class="dim">provider becomes quiet:</span>
+<span class="dim">· Waiting for model · no update 18s</span>
+
+<span class="green">answer tokens arrive:</span>
+<span class="green">The browser wrapper stores the payload…</span>
+
+<span class="dim">No spinner while text itself is progressing.</span></pre>
+        </article>
+      </div>
+      <div class="mode-grid">
+        <article class="panel mode-card recommended">
+          <p class="eyebrow">Recommended preference mapping</p>
+          <h3><code>/activity compact</code> = phase/status only</h3>
+          <p>Use <code>⠋ Thinking</code> while a reasoning chunk is fresh; use <code>Waiting for model · no update 18s</code> once it is quiet. When a tool is active, its row owns the single spinner; when answer text streams, text is the progress signal. A tool rail header always names tools, never a thought.</p>
+        </article>
+        <article class="panel mode-card">
+          <p class="eyebrow">Explicit detail, never automatic</p>
+          <h3><code>/activity verbose</code> = opt-in reasoning expansion</h3>
+          <p>Keep raw reasoning behind a deliberate expansion or detail view, not a live rail block. The visible live indicator stays the same compact state; verbose changes what the user can inspect, not what suddenly competes with tool progress.</p>
+        </article>
+      </div>
+      <article class="panel status-affordance">
+        <div>
+          <p class="eyebrow">One global active-turn affordance</p>
+          <h3>Move cancellation out of the rail and into the status-line tail.</h3>
+          <p>Show it once while a turn is active: <code>[Esc] stop</code>. “Stop” is shorter and more truthful than “cancels”: Escape requests whole-turn cancellation, which can still be pending. Suppress the chip for approval and other overlays because their own legends own Escape; replace it with a passive <code>Stopping…</code> state after Escape has been pressed. If the status line is hidden (for example Zen), place the same single hint beside the composer—not inside every rail state.</p>
+        </div>
+        <div class="status-demo">[build]  ctx 41k/200k  model opus&nbsp;&nbsp;<span class="key-chip">Esc</span> stop</div>
+      </article>
+    </section>
+
+    <section aria-labelledby="directions-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Rail policy after retirement</p>
+          <h2 id="directions-title">The compact rail needs one primary subject</h2>
+          <p>These are design rules for the four-flag rail candidate, not changes to default UI until state-band retirement is approved.</p>
+        </div>
+      </div>
+      <div class="directions">
+        <article class="panel direction recommended">
+          <span class="tag">A / recommended</span>
+          <h3>Tools own a tool rail</h3>
+          <p>A rail with calls uses a factual heading and tool rows. Reasoning becomes phase status only in compact mode: <code>Thinking</code>, then <code>Waiting for model</code> after the freshness threshold.</p>
+        </article>
+        <article class="panel direction">
+          <span class="tag">B / phase-first</span>
+          <h3>No tools yet: compact thinking row</h3>
+          <p>Before any tool dispatch, compact mode may render a single <code>◇ Thinking</code> row. The one global <code>[Esc] stop</code> hint belongs in the status-line tail, not in this state indicator.</p>
+        </article>
+        <article class="panel direction">
+          <span class="tag">C / verbose</span>
+          <h3>Text never opens itself</h3>
+          <p>Verbose mode can make full reasoning inspectable after an explicit user action, but the live rail still shows only the single <code>Thinking</code> status. No raw provider sentence auto-opens as chrome.</p>
+        </article>
+      </div>
+    </section>
+
+    <section aria-labelledby="states-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Complete FSM coverage</p>
+          <h2 id="states-title">All five <code>AgentState</code> variants and all three LLM phases</h2>
+          <p>“In scope” means one of the selected flags owns its rendering. “Boundary only” means it is classified so the experiment does not accidentally absorb it.</p>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>FSM state / phase</th><th>Selected-flag owner</th><th>On-path rendering contract</th><th>Review ruling</th></tr></thead>
+          <tbody>
+            <tr><td><code>Idle</code></td><td><code>state-band</code></td><td>The band is absent. Existing composer and durable history remain as they are.</td><td class="boundary">Boundary only — no idle redesign.</td></tr>
+            <tr><td><code>AwaitingLlm · Connecting</code></td><td><code>phased-llm-live</code> + <code>state-band</code></td><td>Band says contacting with age and a cancel affordance; phase status is not duplicated elsewhere.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>AwaitingLlm · Reasoning</code></td><td><code>phased-llm-live</code> + <code>state-band</code></td><td>Band reports fresh thinking or quiet model age. It does not copy reasoning chunks into tool chrome.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>AwaitingLlm · Streaming</code></td><td><code>phased-llm-live</code> + <code>state-band</code></td><td>Streamed Markdown stays live in the transcript; the band can say writing, but does not compete with answer text.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>AwaitingApproval</code></td><td><code>state-band</code></td><td>Approval rows win precedence, keep focus in the existing modal path, and omit raw arguments from chrome.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>ExecutingTools</code></td><td><code>state-band</code></td><td>Tool count and safe name own the live state. Finished tool output remains historical; a reasoning fragment cannot become the headline.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>Faulted</code></td><td><code>terminal-blocks</code> + <code>state-band</code></td><td>When idle, the current durable fault block is shown in the band without duplicate transcript rendering; the next prompt returns it to history.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>BusyState::Cancelling</code> (not an AgentState)</td><td><code>state-band</code></td><td>Shows requested cancellation while the composer remains locked. <code>PromptTurnCancelled</code> still owns confirmation.</td><td class="in">In scope only while cancelling.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section aria-labelledby="events-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Complete event coverage</p>
+          <h2 id="events-title">All 21 <code>AgentEvent</code> variants, without scope creep</h2>
+          <p>This table preserves the original exhaustive review requirement while refusing to manufacture a UI change for events that the five selected flags do not own.</p>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>AgentEvent</th><th>Selected flag owner</th><th>On-path behavior being reviewed</th><th>Scope result</th></tr></thead>
+          <tbody>
+            <tr><td><code>TextChunk</code></td><td><code>phased-llm-live</code>, <code>state-band</code></td><td>Transitions to streaming; Markdown remains the live transcript surface and the band reports writing.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>ReasoningChunk</code></td><td><code>phased-llm-live</code>, <code>state-band</code></td><td>Updates reasoning freshness; the band summarizes phase instead of rendering raw text into a tool rail.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>ApprovalRequested</code></td><td><code>state-band</code></td><td>Approval precedence wins the band and existing modal/input precedence remains the decision owner.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>ToolBatch</code></td><td><code>state-band</code></td><td>Creates factual live tool count; no model sentence is used as its heading.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>ToolStarted</code></td><td><code>state-band</code></td><td>Shows safe running-tool vocabulary and count in the band.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>ToolResult</code></td><td><code>state-band</code></td><td>Settles tool history. After the final result, the band identifies the renewed model wait.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>StreamUsage</code></td><td>None</td><td>Existing accounting only; no phase, rail, or picker design call.</td><td class="out">Out of scope.</td></tr>
+            <tr><td><code>BudgetExhausted</code></td><td><code>terminal-blocks</code>, <code>state-band</code></td><td>Renders the amber structured terminal outcome and places the current block in the band while idle.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>BudgetWarning</code></td><td>None</td><td>Existing nonterminal notice remains a separate concern from terminal blocks.</td><td class="out">Out of scope.</td></tr>
+            <tr><td><code>PromptTurnComplete</code></td><td><code>state-band</code></td><td>Clears volatile band chrome. It does not create a new completion block.</td><td class="boundary">Boundary only — no completion UX proposal.</td></tr>
+            <tr><td><code>PromptTurnCancelled</code></td><td><code>state-band</code> transition only</td><td>Confirms cancellation and clears live state. Terminal cancellation copy remains outside <code>terminal-blocks</code>.</td><td class="boundary">Do not redesign terminal cancellation.</td></tr>
+            <tr><td><code>SteerQueued</code></td><td>None</td><td>No screen change in the current mapper; no selected experiment introduces a new queue surface.</td><td class="out">Out of scope.</td></tr>
+            <tr><td><code>SteerApplied</code></td><td>None</td><td>Existing steering behavior only.</td><td class="out">Out of scope.</td></tr>
+            <tr><td><code>SteerRejected</code></td><td>None</td><td>Existing rejected-steer recovery only.</td><td class="out">Out of scope.</td></tr>
+            <tr><td><code>ModelSwitchAccepted</code></td><td><code>unified-pickers</code></td><td>Model picker keeps its existing action semantics; shared chrome and hint vocabulary are the review surface.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>ModelSwitchRejected</code></td><td><code>unified-pickers</code></td><td>Picker keeps its rejection semantics; this review concerns consistent view chrome, not engine acceptance policy.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>AgentSwitchAccepted</code></td><td><code>unified-pickers</code></td><td>Agent picker keeps its existing action semantics under the shared renderer.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>AgentSwitchQueued</code></td><td><code>unified-pickers</code> boundary</td><td>Existing deferred switch state is retained; do not turn it into state-band activity.</td><td class="boundary">Picker boundary only.</td></tr>
+            <tr><td><code>AgentSwitchRejected</code></td><td><code>unified-pickers</code></td><td>Existing rejection is presented through the picker’s shared chrome vocabulary only.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>Error</code></td><td><code>terminal-blocks</code>, <code>state-band</code></td><td>Renders structured fault cause, preserved work, and recovery; active-band placement suppresses duplicate history.</td><td class="in">In scope.</td></tr>
+            <tr><td><code>Notice</code></td><td>None</td><td>Existing cemented notice path remains unchanged.</td><td class="out">Out of scope.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section aria-labelledby="picker-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Picker and palette flags</p>
+          <h2 id="picker-title">The non-FSM portion of the selected experiment set</h2>
+          <p>These flags have no separate <code>AgentEvent</code> for every visual change, so they need their own explicit review boundary.</p>
+        </div>
+      </div>
+      <div class="picker-grid">
+        <article class="panel">
+          <p class="eyebrow">unified-pickers</p>
+          <h3>Shared chrome; independent behavior</h3>
+          <ul>
+            <li>Applies to palette, model, agent, session, and permissions.</li>
+            <li><code>›</code> is the leading selection marker.</li>
+            <li>Title, search hint, legend grammar, selected-row tint, remainder, and footer are shared.</li>
+            <li>Each surface retains its own state, row content, and Enter action.</li>
+          </ul>
+        </article>
+        <article class="panel">
+          <p class="eyebrow">palette-groups</p>
+          <h3>Root palette vocabulary</h3>
+          <ul>
+            <li>Grouped root commands and subsequence matching.</li>
+            <li>Trailing <code>▸</code> exclusively means “opens a second stage.”</li>
+            <li><code>⏸</code> / <code>✕</code> retain typed deferred / refused reasons; <code>⚠</code> remains the risk marker.</li>
+          </ul>
+        </article>
+        <article class="panel">
+          <p class="eyebrow">Combination rule</p>
+          <h3>No glyph has two jobs</h3>
+          <ul>
+            <li>Leading <code>›</code> = current selection.</li>
+            <li>Trailing <code>▸</code> = a nested palette stage.</li>
+            <li>Enter’s verb remains specific: select, resume, revoke, etc.</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <section aria-labelledby="guardrails-title">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Explicit exclusions</p>
+          <h2 id="guardrails-title">What this review must not change</h2>
+          <p>These constraints make the experiment review safe to act on without widening it into a default-TUI rewrite.</p>
+        </div>
+      </div>
+      <div class="guardrails">
+        <article class="panel guardrail">
+          <h3>Legacy inline rail and off path</h3>
+          <p>Keep byte-identical behavior when <code>state-band</code> / <code>phased-llm-live</code> are off. The pasted rail is evidence for diagnosing a path escape, not authorization to alter legacy rendering.</p>
+        </article>
+        <article class="panel guardrail">
+          <h3>Composer, durable history, and engine protocol</h3>
+          <p>Do not change composer behavior, transcript cementing policy, <code>AgentState</code>, <code>LlmPhase</code>, or <code>AgentEvent</code> wire behavior. The band is a view, not a state machine.</p>
+        </article>
+        <article class="panel guardrail">
+          <h3>Terminal outcomes outside the flag</h3>
+          <p>Do not change normal completion, notices, or cancelled-turn terminal UX. <code>terminal-blocks</code> owns only budget exhaustion and faults.</p>
+        </article>
+        <article class="panel guardrail">
+          <h3>Non-picker overlays</h3>
+          <p>Keep <code>provider_setup</code>, <code>plan_handoff</code>, and the status-line editor separate: their input grammars and failure semantics are not searchable picker behavior.</p>
+        </article>
+      </div>
+    </section>
+
+    <footer>
+      Sources reviewed: <code>pluto-cli/src/ui/experiments.rs</code>, <code>components/state_band.rs</code>, <code>components/transcript.rs</code>, <code>components/transcript/render.rs</code>, <code>screen/agent.rs</code>, <code>screen.rs</code>, <code>docs/plans/done/STATE_BAND_HANDOFF.md</code>, <code>UNIFIED_PICKERS_HANDOFF.md</code>, and <code>UI_EXPERIMENT_GATE_PLAN.md</code>. This file is the only changed artifact.
+    </footer>
+  </main>
+</body>
+</html>

@@ -43,6 +43,12 @@ Two deviations from the plan as written, both deliberate:
   clock at all. See `prompt_turn_budget` in `pluto-engine/tests/agent_fsm_test.rs`.
   The tracker's own deadline arithmetic is covered deterministically by unit
   tests in `agent::budget`, which need no runtime clock.
+
+A later liveness fix added `max_model_silence_secs` to the current budget
+configuration. It is not a fourth exhaustion outcome: it faults a provider
+request that has not started, or has stopped, producing events. The three-limit
+diagram below remains the historical scope of this completed redesign; see
+`docs/AGENTS_AUTHORING.md` for the current configuration contract.
 ## Summary
 
 Replace the ambiguous `max_turns` fuse with a typed, per-prompt-turn budget. The

@@ -19,7 +19,13 @@ fn main() {
         (Workload::ExitConfirmation, "exit-confirmation"),
         (Workload::StreamingMarkdown, "markdown"),
         (Workload::PhasedLlmLive, "phased-llm-live"),
+        (Workload::FileToolPreparation, "file-tool-preparation"),
         (Workload::StateBand, "state-band"),
+        (Workload::StateBandQuietModel, "state-band-quiet-model"),
+        (
+            Workload::CompactActivityQuietModel,
+            "compact-activity-quiet-model",
+        ),
         (Workload::ToolOutput, "tool"),
         (Workload::LargeToolCancellation, "large-tool-cancellation"),
         (Workload::BudgetExhausted, "budget-exhausted"),

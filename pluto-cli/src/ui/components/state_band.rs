@@ -7,9 +7,12 @@
 
 use std::time::Duration;
 
-use crate::ui::components::transcript::render_item_with_policy;
+use crate::ui::components::transcript::{LiveRenderLiveness, render_item_with_policy};
 use crate::ui::components::{RegionView, ViewContext};
-use crate::ui::screen::{ApprovalAction, ApprovalState, LiveContent, LiveToolRow, UiLayout};
+use crate::ui::screen::{
+    ApprovalAction, ApprovalState, LiveContent, MODEL_UPDATE_QUIET_AFTER, RunningTool, UiLayout,
+};
+use crate::ui::toolview;
 use pluto_tui::geometry::str_width;
 use pluto_tui::markdown::Row;
 use pluto_tui::render::Region;
@@ -57,7 +60,7 @@ impl StateBandView {
                 &terminal.content,
                 ctx.width,
                 screen.tick,
-                screen.live_elapsed(),
+                LiveRenderLiveness::new(screen.live_elapsed(), screen.model_update_age()),
                 ctx.theme,
                 screen.layout,
                 screen.experiments(),
@@ -68,43 +71,32 @@ impl StateBandView {
         if screen.is_cancelling() {
             return ordinary_rows(
                 ctx,
-                &["◇ cancelling".to_string(), "◇ working".to_string()],
+                &[
+                    "◇ cancelling".to_string(),
+                    "◇ stopping".to_string(),
+                    "◇ stop".to_string(),
+                ],
                 "waiting for active work to stop",
                 ctx.theme.status,
                 max_rows,
             );
         }
 
-        let tool_rows = screen.live_tool_rows();
-        let total_tools = tool_rows
-            .iter()
-            .map(|row| match row {
-                LiveToolRow::Individual { .. } => 1,
-                LiveToolRow::Group { count, .. } => *count,
-            })
-            .sum::<usize>();
+        let total_tools = screen.live_tool_count();
         if total_tools > 0 {
-            let running = screen.running().len();
-            return ordinary_rows(
-                ctx,
-                &[
-                    format!("◇ {running} of {total_tools} running"),
-                    format!("◇ {running}/{total_tools} running"),
-                    format!("◇ {running}/{total_tools}"),
-                ],
-                "esc aborts · completed results are kept",
-                ctx.theme.tool_call,
-                max_rows,
-            );
+            return tool_rows(ctx, screen.running(), total_tools, max_rows);
         }
 
         match screen.live() {
+            // The rail owns the compact form, but when the optional state band
+            // is present it must not collapse a named, still-streaming file
+            // request back to a generic model wait.
             LiveContent::ToolCallPreparation(_) if screen.is_busy() => retain_actionable_rows(
                 render_item_with_policy(
                     screen.live(),
                     ctx.width,
                     screen.tick,
-                    screen.live_elapsed(),
+                    LiveRenderLiveness::new(screen.live_elapsed(), screen.model_update_age()),
                     ctx.theme,
                     screen.layout,
                     screen.experiments(),
@@ -112,6 +104,10 @@ impl StateBandView {
                 max_rows,
             ),
             LiveContent::Spinner { detail, .. } if screen.is_busy() => {
+                let update_age = screen.model_update_age().unwrap_or(screen.turn_elapsed());
+                if update_age >= MODEL_UPDATE_QUIET_AFTER {
+                    return awaiting_rows(ctx, Some(update_age), screen.turn_elapsed(), max_rows);
+                }
                 let detail = detail.clone().unwrap_or_else(|| screen.spinner_detail());
                 let elapsed = format_elapsed(screen.turn_elapsed());
                 ordinary_rows(
@@ -130,13 +126,19 @@ impl StateBandView {
                     max_rows,
                 )
             }
+            LiveContent::Reasoning(_) if screen.is_busy() => reasoning_rows(
+                ctx,
+                screen.model_update_age(),
+                screen.turn_elapsed(),
+                max_rows,
+            ),
             LiveContent::Activity(activity) if screen.is_busy() && activity.preparing.is_some() => {
                 retain_actionable_rows(
                     render_item_with_policy(
                         screen.live(),
                         ctx.width,
                         screen.tick,
-                        screen.live_elapsed(),
+                        LiveRenderLiveness::new(screen.live_elapsed(), screen.model_update_age()),
                         ctx.theme,
                         screen.layout,
                         screen.experiments(),
@@ -144,17 +146,15 @@ impl StateBandView {
                     max_rows,
                 )
             }
-            LiveContent::Reasoning(_) if screen.is_busy() => {
-                let elapsed = format_elapsed(screen.live_elapsed());
-                ordinary_rows(
+            // Compact activity retains provider reasoning behind its stable
+            // headline. Tool state already won above, so a no-tool activity
+            // with reasoning is the same live phase as `LiveContent::Reasoning`.
+            // Show that phase without exposing the compact reasoning body.
+            LiveContent::Activity(activity) if screen.is_busy() && activity.has_reasoning() => {
+                reasoning_rows(
                     ctx,
-                    &[
-                        format!("◇ reasoning · {elapsed}"),
-                        format!("◇ thinking · {elapsed}"),
-                        format!("◇ {elapsed}"),
-                    ],
-                    "esc cancels",
-                    ctx.theme.status,
+                    screen.model_update_age(),
+                    screen.turn_elapsed(),
                     max_rows,
                 )
             }
@@ -173,7 +173,7 @@ impl StateBandView {
                     screen.live(),
                     ctx.width,
                     screen.tick,
-                    screen.live_elapsed(),
+                    LiveRenderLiveness::new(screen.live_elapsed(), screen.model_update_age()),
                     ctx.theme,
                     screen.layout,
                     screen.experiments(),
@@ -181,8 +181,8 @@ impl StateBandView {
                 max_rows,
             ),
             LiveContent::Empty
-            | LiveContent::ToolCallPreparation(_)
             | LiveContent::Spinner { .. }
+            | LiveContent::ToolCallPreparation(_)
             | LiveContent::Markdown(_)
             | LiveContent::Reasoning(_)
             | LiveContent::ThoughtReceipt(_)
@@ -200,12 +200,10 @@ impl StateBandView {
             | LiveContent::SessionHeader { .. }
             | LiveContent::SessionUpdate(_) => {
                 if screen.is_busy() {
-                    let elapsed = format_elapsed(screen.turn_elapsed());
-                    ordinary_rows(
+                    awaiting_rows(
                         ctx,
-                        &[format!("◇ working · {elapsed}"), format!("◇ {elapsed}")],
-                        "esc cancels",
-                        ctx.theme.status,
+                        screen.model_update_age(),
+                        screen.turn_elapsed(),
                         max_rows,
                     )
                 } else {
@@ -214,6 +212,132 @@ impl StateBandView {
             }
         }
     }
+}
+
+/// Tool rows win over model reasoning because they name the external work a
+/// user can interrupt. Their subject comes from toolview's argument-free
+/// vocabulary; the state band must never turn raw tool payloads into chrome.
+fn tool_rows(
+    ctx: &ViewContext,
+    running_tools: &[RunningTool],
+    total_tools: usize,
+    max_rows: usize,
+) -> Vec<Row> {
+    let running = running_tools.len();
+    let completed = total_tools.saturating_sub(running);
+    let headlines = match running_tools.first() {
+        None => {
+            let result = if total_tools == 1 {
+                "tool result"
+            } else {
+                "tool results"
+            };
+            vec![
+                format!("◇ finalizing {total_tools} {result}"),
+                "◇ finalizing results".to_string(),
+                "◇ finalizing".to_string(),
+                "◇ tools".to_string(),
+            ]
+        }
+        Some(first) if running_tools.iter().all(|tool| tool.name == first.name) => {
+            tool_progress_headlines(
+                &toolview::running_activity_summary(&first.name, running),
+                running,
+                completed,
+            )
+        }
+        Some(_) => {
+            let active = tool_count_label(running);
+            if completed == 0 {
+                vec![
+                    format!("◇ {active} active"),
+                    format!("◇ {running} active"),
+                    "◇ tools active".to_string(),
+                    "◇ tools".to_string(),
+                ]
+            } else {
+                vec![
+                    format!("◇ {active} active · {completed} complete"),
+                    format!("◇ {running} active · {completed} done"),
+                    format!("◇ {running} active"),
+                    "◇ tools".to_string(),
+                ]
+            }
+        }
+    };
+    ordinary_rows(
+        ctx,
+        &headlines,
+        "esc aborts · completed results are kept",
+        ctx.theme.tool_call,
+        max_rows,
+    )
+}
+
+fn tool_progress_headlines(activity: &str, running: usize, completed: usize) -> Vec<String> {
+    let active = tool_count_label(running);
+    if completed == 0 {
+        return vec![
+            format!("◇ {activity} · {active} active"),
+            format!("◇ {active} active"),
+            format!("◇ {running} active"),
+            "◇ tools".to_string(),
+        ];
+    }
+    vec![
+        format!("◇ {activity} · {active} active · {completed} complete"),
+        format!("◇ {active} active · {completed} complete"),
+        format!("◇ {running} active · {completed} done"),
+        format!("◇ {running} active"),
+        "◇ tools".to_string(),
+    ]
+}
+
+fn tool_count_label(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "tool" } else { "tools" })
+}
+
+/// Freshness changes the activity wording, not the information density. The
+/// user gets one elapsed clock; the provider's last-update age stays diagnostic
+/// state instead of becoming an extra sentence in the status band.
+fn reasoning_rows(
+    ctx: &ViewContext,
+    update_age: Option<Duration>,
+    turn_elapsed: Duration,
+    max_rows: usize,
+) -> Vec<Row> {
+    let quiet = update_age.unwrap_or(turn_elapsed) >= MODEL_UPDATE_QUIET_AFTER;
+    let headlines = thinking_headlines(turn_elapsed, quiet);
+    ordinary_rows(ctx, &headlines, "esc cancels", ctx.theme.status, max_rows)
+}
+
+/// A busy turn outside the modeled spinner/reasoning/text/tool states still
+/// receives the same concise model status. The event age selects `Still
+/// thinking` after quiet time without exposing a diagnostic timestamp.
+fn awaiting_rows(
+    ctx: &ViewContext,
+    update_age: Option<Duration>,
+    turn_elapsed: Duration,
+    max_rows: usize,
+) -> Vec<Row> {
+    let quiet = update_age.unwrap_or(turn_elapsed) >= MODEL_UPDATE_QUIET_AFTER;
+    ordinary_rows(
+        ctx,
+        &thinking_headlines(turn_elapsed, quiet),
+        "esc cancels",
+        ctx.theme.status,
+        max_rows,
+    )
+}
+
+fn thinking_headlines(turn_elapsed: Duration, quiet: bool) -> Vec<String> {
+    let phase = if quiet { "Still thinking" } else { "Thinking" };
+    let elapsed = format_elapsed(turn_elapsed);
+    vec![
+        format!("◇ {phase} · {elapsed}"),
+        format!("◇ {phase}"),
+        "◇".to_string(),
+    ]
 }
 
 impl RegionView for StateBandView {
@@ -269,9 +393,10 @@ fn fit_headline(ctx: &ViewContext, headlines: &[String]) -> String {
 fn approval_rows(approval: &ApprovalState, ctx: &ViewContext, max_rows: usize) -> Vec<Row> {
     let count = approval.calls().len();
     let noun = if count == 1 { "call" } else { "calls" };
+    let verb = if count == 1 { "needs" } else { "need" };
     let heading = vec![styled(
         &truncate_plain(
-            &format!("◆ HELD · {count} {noun} need approval"),
+            &format!("◆ HELD · {count} {noun} {verb} approval"),
             ctx.width as usize,
         ),
         // Violet is the blocked-on-a-human signal. Other state-band headlines

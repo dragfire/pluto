@@ -1,0 +1,11 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: text
+---
+❯ inspect the state-band boundary
+◈ Still thinking · 26:58
+esc cancels
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ❯                                                                            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+[build]  transcript  ctx 0/200k  in 0  out 0  model anthropic/claude-opus-5

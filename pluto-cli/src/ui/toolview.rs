@@ -209,6 +209,78 @@ pub(crate) fn is_file_mutation_tool(name: &str) -> bool {
     )
 }
 
+/// A bounded, argument-free description of work that is still in flight.
+///
+/// This is intentionally narrower than call_label and the compact rail. The
+/// persistent state band is refreshed frequently and must not copy raw
+/// arguments into volatile terminal frames: commands, search patterns, file
+/// paths, replacement text, provider builtin names, and credentials can all
+/// live there. The known-tool classification gives the band useful verbs
+/// without accepting any of that payload. Unknown names degrade to the same
+/// neutral description rather than echoing an untrusted provider string.
+pub(crate) fn running_activity_summary(name: &str, count: usize) -> String {
+    let plural = count != 1;
+    let Some(tool) = KnownTool::parse(name) else {
+        return if plural {
+            format!("using {count} tools")
+        } else {
+            "using a tool".to_string()
+        };
+    };
+
+    match tool {
+        KnownTool::ReadFile => {
+            if plural {
+                format!("reading {count} files")
+            } else {
+                "reading a file".to_string()
+            }
+        }
+        KnownTool::SearchFiles => {
+            if plural {
+                format!("running {count} searches")
+            } else {
+                "searching project files".to_string()
+            }
+        }
+        KnownTool::ListDirectory => {
+            if plural {
+                format!("listing {count} directories")
+            } else {
+                "listing a directory".to_string()
+            }
+        }
+        KnownTool::EditFile => {
+            if plural {
+                format!("editing {count} files")
+            } else {
+                "editing a file".to_string()
+            }
+        }
+        KnownTool::WriteFile => {
+            if plural {
+                format!("writing {count} files")
+            } else {
+                "writing a file".to_string()
+            }
+        }
+        KnownTool::Bash => {
+            if plural {
+                format!("running {count} commands")
+            } else {
+                "running a command".to_string()
+            }
+        }
+        KnownTool::Diff => {
+            if plural {
+                format!("checking {count} changes")
+            } else {
+                "checking changes".to_string()
+            }
+        }
+    }
+}
+
 /// Whether this tool's result is a mutation report — a file was changed, and
 /// the diff of that change *is* the result.
 ///
@@ -1445,6 +1517,38 @@ mod tests {
             // And the name round-trips back to the same variant, so the
             // `serialize_all` spelling matches what `parse` accepts.
             assert_eq!(KnownTool::parse(name), Some(tool));
+        }
+    }
+
+    /// The volatile tool label must use only its classified name and count.
+    /// This test covers every known vocabulary branch plus the opaque fallback,
+    /// so a new known tool cannot silently inherit misleading generic wording.
+    #[test]
+    fn running_activity_summaries_are_semantic_and_argument_free() {
+        let expected = [
+            ("read_file", 1, "reading a file"),
+            ("read_file", 3, "reading 3 files"),
+            ("search_files", 1, "searching project files"),
+            ("search_files", 2, "running 2 searches"),
+            ("list_directory", 1, "listing a directory"),
+            ("list_directory", 2, "listing 2 directories"),
+            ("edit_file", 1, "editing a file"),
+            ("edit_file", 2, "editing 2 files"),
+            ("write_file", 1, "writing a file"),
+            ("write_file", 2, "writing 2 files"),
+            ("bash", 1, "running a command"),
+            ("bash", 2, "running 2 commands"),
+            ("diff", 1, "checking changes"),
+            ("diff", 2, "checking 2 changes"),
+            ("mcp_secret_command", 1, "using a tool"),
+            ("mcp_secret_command", 2, "using 2 tools"),
+        ];
+        for (name, count, summary) in expected {
+            assert_eq!(
+                running_activity_summary(name, count),
+                summary,
+                "{name} x {count}"
+            );
         }
     }
 

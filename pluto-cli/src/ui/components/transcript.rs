@@ -7,7 +7,8 @@ mod header;
 mod render;
 
 pub(crate) use render::{
-    is_promoted_call, reasoning_may_clip, render_cemented_block, render_item_with_policy,
+    LiveRenderLiveness, is_promoted_call, reasoning_may_clip, render_cemented_block,
+    render_item_with_policy,
 };
 #[cfg(test)]
 pub(crate) use render::{render_cemented_item, render_item, render_tool};
@@ -93,7 +94,10 @@ impl TranscriptView {
             ctx.env.screen.live(),
             ctx.width,
             ctx.env.screen.tick,
-            ctx.env.screen.live_elapsed(),
+            LiveRenderLiveness::new(
+                ctx.env.screen.live_elapsed(),
+                ctx.env.screen.model_update_age(),
+            ),
             ctx.theme,
             ctx.env.screen.layout,
             ctx.env.screen.experiments(),
@@ -128,7 +132,10 @@ impl TranscriptView {
                 ctx.env.screen.live(),
                 ctx.width,
                 ctx.env.screen.tick,
-                ctx.env.screen.live_elapsed(),
+                LiveRenderLiveness::new(
+                    ctx.env.screen.live_elapsed(),
+                    ctx.env.screen.model_update_age(),
+                ),
                 ctx.theme,
                 ctx.env.screen.layout,
                 ctx.env.screen.experiments(),
