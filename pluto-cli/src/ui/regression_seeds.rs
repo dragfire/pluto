@@ -2249,6 +2249,15 @@ fn state_band_names_compact_reasoning_instead_of_generic_working() {
             .any(|line| line.contains("Thinking · 1.4s")),
         "compact reasoning was not named concisely: {rows:#?}"
     );
+    assert_eq!(
+        state_band.len(),
+        1,
+        "the state band should be a single status row: {state_band:#?}"
+    );
+    assert!(
+        !state_band.iter().any(|line| line.contains("esc cancels")),
+        "the state band repeated a cancellation hint: {state_band:#?}"
+    );
     assert!(
         !state_band.iter().any(|line| line.contains("working")),
         "compact reasoning fell through to the generic busy label: {rows:#?}"

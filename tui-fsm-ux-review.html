@@ -513,8 +513,7 @@
       <div class="compare">
         <article class="panel render-card">
           <div class="render-label"><b>Global state band / no tool call</b><span class="in">model status only</span></div>
-          <pre class="terminal"><span class="blue">◇ waiting for model · no model update for 18s</span>
-<span class="dim">esc cancels</span></pre>
+          <pre class="terminal"><span class="blue">◇ waiting for model · no model update for 18s</span></pre>
         </article>
         <article class="panel render-card">
           <div class="render-label"><b>Compact activity rail / tool call active</b><span class="in">sole tool liveness</span></div>
@@ -542,7 +541,6 @@
         <article class="panel rail-option">
           <div class="render-label"><b>Global state band</b><span class="in">model/provider only</span></div>
           <pre class="terminal"><span class="blue">◇ thinking · 8s</span>
-<span class="dim">esc cancels</span>
 
 <span class="dim">while a tool call is active:</span>
 <span class="dim">band yields; the rail owns liveness</span></pre>
@@ -585,11 +583,11 @@
       </div>
       <article class="panel status-affordance">
         <div>
-          <p class="eyebrow">One global active-turn affordance</p>
-          <h3>Move cancellation out of the rail and into the status-line tail.</h3>
-          <p>Show it once while a turn is active: <code>[Esc] stop</code>. “Stop” is shorter and more truthful than “cancels”: Escape requests whole-turn cancellation, which can still be pending. Suppress the chip for approval and other overlays because their own legends own Escape; replace it with a passive <code>Stopping…</code> state after Escape has been pressed. If the status line is hidden (for example Zen), place the same single hint beside the composer—not inside every rail state.</p>
+          <p class="eyebrow">Cancellation stays passive</p>
+          <h3>Do not repeat an Escape hint in every busy status row.</h3>
+          <p>Escape remains the whole-turn cancellation key, but the state band does not append “esc cancels” to its status. After Escape is pressed, the band changes to a passive <code>Stopping…</code> state while cancellation is pending. Approval and other overlays retain their own focused legends.</p>
         </div>
-        <div class="status-demo">[build]  ctx 41k/200k  model opus&nbsp;&nbsp;<span class="key-chip">Esc</span> stop</div>
+        <div class="status-demo"><span class="blue">◇ Thinking · 17.5s</span></div>
       </article>
     </section>
 

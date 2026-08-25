@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use crate::ui::components::{RegionView, ViewContext};
-use crate::ui::screen::{LiveContent, MODEL_UPDATE_QUIET_AFTER, UiLayout};
+use crate::ui::screen::{LiveContent, MODEL_UPDATE_QUIET_AFTER};
 use pluto_tui::geometry::str_width;
 use pluto_tui::markdown::Row;
 use pluto_tui::render::Region;
@@ -34,7 +34,7 @@ impl StateBandView {
             return false;
         }
 
-        let rows = Self::rows(ctx, max_rows);
+        let rows = Self::rows(ctx);
         let rendered = !rows.is_empty();
         for row in rows {
             // A state-band row is always volatile chrome. In particular it may
@@ -44,7 +44,7 @@ impl StateBandView {
         rendered
     }
 
-    fn rows(ctx: &ViewContext, max_rows: usize) -> Vec<Row> {
+    fn rows(ctx: &ViewContext) -> Vec<Row> {
         let screen = ctx.env.screen;
 
         if screen.is_cancelling() {
@@ -55,9 +55,7 @@ impl StateBandView {
                     "◇ stopping".to_string(),
                     "◇ stop".to_string(),
                 ],
-                "waiting for active work to stop",
                 ctx.theme.status,
-                max_rows,
             );
         }
 
@@ -75,7 +73,7 @@ impl StateBandView {
             LiveContent::Spinner { detail, .. } if screen.is_busy() => {
                 let update_age = screen.model_update_age().unwrap_or(screen.turn_elapsed());
                 if update_age >= MODEL_UPDATE_QUIET_AFTER {
-                    return awaiting_rows(ctx, Some(update_age), screen.turn_elapsed(), max_rows);
+                    return awaiting_rows(ctx, Some(update_age), screen.turn_elapsed());
                 }
                 let detail = detail.clone().unwrap_or_else(|| screen.spinner_detail());
                 let elapsed = format_elapsed(screen.turn_elapsed());
@@ -90,17 +88,12 @@ impl StateBandView {
                         format!("◇ contacting · {elapsed}"),
                         format!("◇ {elapsed}"),
                     ],
-                    connecting_affordance(screen.turn_elapsed()),
                     ctx.theme.status,
-                    max_rows,
                 )
             }
-            LiveContent::Reasoning(_) if screen.is_busy() => reasoning_rows(
-                ctx,
-                screen.model_update_age(),
-                screen.turn_elapsed(),
-                max_rows,
-            ),
+            LiveContent::Reasoning(_) if screen.is_busy() => {
+                reasoning_rows(ctx, screen.model_update_age(), screen.turn_elapsed())
+            }
             LiveContent::Activity(activity) if screen.is_busy() && activity.preparing.is_some() => {
                 Vec::new()
             }
@@ -108,32 +101,20 @@ impl StateBandView {
             // headline. The rail shows the detail; the band reports only the
             // model phase and elapsed time.
             LiveContent::Activity(activity) if screen.is_busy() && activity.has_reasoning() => {
-                reasoning_rows(
-                    ctx,
-                    screen.model_update_age(),
-                    screen.turn_elapsed(),
-                    max_rows,
-                )
+                reasoning_rows(ctx, screen.model_update_age(), screen.turn_elapsed())
             }
             // A compact rail may keep settled receipts live while the provider
             // resumes. The band may report that renewed model wait, but it does
             // not repeat the receipts themselves.
             LiveContent::Activity(activity) if screen.is_busy() && !activity.calls.is_empty() => {
-                awaiting_rows(
-                    ctx,
-                    screen.model_update_age(),
-                    screen.turn_elapsed(),
-                    max_rows,
-                )
+                awaiting_rows(ctx, screen.model_update_age(), screen.turn_elapsed())
             }
             LiveContent::Markdown(_) if screen.is_busy() => {
                 let elapsed = format_elapsed(screen.turn_elapsed());
                 ordinary_rows(
                     ctx,
                     &[format!("◇ writing · {elapsed}"), format!("◇ {elapsed}")],
-                    "esc cancels",
                     ctx.theme.status,
-                    max_rows,
                 )
             }
             // Errors, rejection feedback, and terminal blocks render through
@@ -161,12 +142,7 @@ impl StateBandView {
             | LiveContent::SessionHeader { .. }
             | LiveContent::SessionUpdate(_) => {
                 if screen.is_busy() {
-                    awaiting_rows(
-                        ctx,
-                        screen.model_update_age(),
-                        screen.turn_elapsed(),
-                        max_rows,
-                    )
+                    awaiting_rows(ctx, screen.model_update_age(), screen.turn_elapsed())
                 } else {
                     Vec::new()
                 }
@@ -182,11 +158,10 @@ fn reasoning_rows(
     ctx: &ViewContext,
     update_age: Option<Duration>,
     turn_elapsed: Duration,
-    max_rows: usize,
 ) -> Vec<Row> {
     let quiet = update_age.unwrap_or(turn_elapsed) >= MODEL_UPDATE_QUIET_AFTER;
     let headlines = thinking_headlines(turn_elapsed, quiet);
-    ordinary_rows(ctx, &headlines, "esc cancels", ctx.theme.status, max_rows)
+    ordinary_rows(ctx, &headlines, ctx.theme.status)
 }
 
 /// A busy turn outside the modeled spinner/reasoning/text/tool states still
@@ -196,15 +171,12 @@ fn awaiting_rows(
     ctx: &ViewContext,
     update_age: Option<Duration>,
     turn_elapsed: Duration,
-    max_rows: usize,
 ) -> Vec<Row> {
     let quiet = update_age.unwrap_or(turn_elapsed) >= MODEL_UPDATE_QUIET_AFTER;
     ordinary_rows(
         ctx,
         &thinking_headlines(turn_elapsed, quiet),
-        "esc cancels",
         ctx.theme.status,
-        max_rows,
     )
 }
 
@@ -227,22 +199,11 @@ impl RegionView for StateBandView {
 fn ordinary_rows(
     ctx: &ViewContext,
     headlines: &[String],
-    affordance: &str,
     color: crossterm::style::Color,
-    max_rows: usize,
 ) -> Vec<Row> {
     let headline = animate_activity_marker(ctx.env.screen.tick, &fit_headline(ctx, headlines));
     let headline = vec![styled(&headline, color)];
-    if max_rows == 1 || matches!(ctx.env.screen.layout, UiLayout::Zen) {
-        return vec![headline];
-    }
-    vec![
-        headline,
-        vec![styled(
-            &truncate_plain(affordance, ctx.width as usize),
-            ctx.theme.muted,
-        )],
-    ]
+    vec![headline]
 }
 
 fn animate_activity_marker(tick: usize, headline: &str) -> String {
@@ -266,16 +227,6 @@ fn fit_headline(ctx: &ViewContext, headlines: &[String]) -> String {
             let fallback = headlines.last().map_or("◇", String::as_str);
             truncate_plain(fallback, width as usize)
         })
-}
-
-fn connecting_affordance(elapsed: Duration) -> &'static str {
-    if elapsed >= Duration::from_secs(20) {
-        "still waiting · esc cancels"
-    } else if elapsed >= Duration::from_secs(5) {
-        "slow response · esc cancels"
-    } else {
-        "no tokens yet · esc cancels"
-    }
 }
 
 fn format_elapsed(elapsed: Duration) -> String {
