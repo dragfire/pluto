@@ -127,11 +127,9 @@ impl<B: Backend> FrameDriver<B> {
         let leaves_full_viewport =
             prev_live.len() >= viewport_rows && next_live.len() < viewport_rows;
         if leaves_full_viewport {
-            let palette_transition = prev_live
-                .iter()
-                .chain(next_live)
-                .any(|line| line.region == Region::Palette);
-            if palette_transition {
+            let closes_palette = prev_live.iter().any(|line| line.region == Region::Palette)
+                && next_live.iter().all(|line| line.region != Region::Palette);
+            if closes_palette {
                 let history = frame
                     .lines
                     .iter()

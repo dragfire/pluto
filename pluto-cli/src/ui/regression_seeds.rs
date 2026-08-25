@@ -74,7 +74,15 @@ fn palette_open_close_restores_transcript_after_full_height_surface() {
 
     let size = Size::new(80, 24);
     let compiler = FrameCompiler::new(Theme::dark());
-    let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+    // The real renderer starts at the shell's current cursor. A full-height
+    // palette consumes that main-buffer anchor, so closing it must not leave
+    // the restored transcript stranded below the old shell floor.
+    let mut driver = FrameDriver::with_viewport(
+        VirtualTerminal::new(size.width, size.height),
+        size,
+        Position::new(0, 2),
+        Some(10_000),
+    );
     let mut previous = RenderFrame::default();
     let baseline = view::layout(&screen, size.width - 1, size.height, compiler.theme());
     let baseline = compiler.compile_layout(baseline, size);
