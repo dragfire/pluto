@@ -40,6 +40,69 @@ fn assert_frame_fits_terminal(screen: &Screen, terminal_width: u16) {
     }
 }
 
+/// A full-height command palette can push the existing transcript into native
+/// scrollback. Closing it must rebuild the canonical history before restoring
+/// the shorter state-band tail, or the transcript reappears below a blank
+/// band and looks like the palette left a gap behind.
+#[test]
+fn palette_open_close_restores_transcript_after_full_height_surface() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[
+        Experiment::PhasedLlmLive,
+        Experiment::UnifiedPickers,
+        Experiment::PaletteGroups,
+        Experiment::StateBand,
+    ]));
+    screen.set_activity_detail(ActivityDetail::Compact);
+    screen.set_input("build breakout");
+    assert!(screen.submit_input().is_some());
+    screen.tick = 18;
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "edit-breakout".into(),
+        name: "edit_file".into(),
+        args: r#"{"absolute_path":"breakout.html"}"#.into(),
+    });
+    screen.on_event(AgentEvent::ToolResult {
+        id: "edit-breakout".into(),
+        name: "edit_file".into(),
+        output: "ok".into(),
+        status: ToolStatus::Ok,
+    });
+    screen.on_event(AgentEvent::ReasoningChunk(
+        "Now I will add the debug controller. ".into(),
+    ));
+
+    let size = Size::new(80, 24);
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+    let mut previous = RenderFrame::default();
+    let baseline = view::layout(&screen, size.width - 1, size.height, compiler.theme());
+    let baseline = compiler.compile_layout(baseline, size);
+    driver.render(&baseline, &previous).unwrap();
+    previous = baseline;
+
+    screen.set_input("/");
+    let open = view::layout(&screen, size.width - 1, size.height, &Theme::dark());
+    let open = compiler.compile_layout(open, size);
+    driver.render(&open, &previous).unwrap();
+    previous = open;
+    screen.palette_dismiss();
+    let closed = view::layout(&screen, size.width - 1, size.height, &Theme::dark());
+    let closed = compiler.compile_layout(closed, size);
+    driver.render(&closed, &previous).unwrap();
+    let visible = driver.backend().visible_lines();
+    assert!(
+        visible[0].contains("build breakout"),
+        "closing the palette left the transcript below a blank band: {visible:?}"
+    );
+    assert!(
+        visible
+            .iter()
+            .any(|line| line.contains("Edited  breakout.html")),
+        "closing the palette lost the tool receipt: {visible:?}"
+    );
+}
+
 /// Manual repro: a large `write_file` call streams its file body as hidden
 /// tool arguments. Before that body finished, the transcript retained the
 /// preceding model state and looked hung; only the terminal `Wrote` receipt

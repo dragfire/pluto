@@ -116,6 +116,37 @@ impl<B: Backend> FrameDriver<B> {
 
         let prev_live = live_lines(prev);
         let next_live = live_lines(frame);
+        // A live surface that filled the viewport can move existing cement into
+        // native scrollback even when it was not technically overflowing. A
+        // palette is the common case: closing it must restore the transcript
+        // from the canonical frame rather than trying to rewind a shorter
+        // relative tail over rows that are no longer on screen. Reflow only on
+        // the way back to a shorter tail: opening the surface may legitimately
+        // append cement to native scrollback, but must not purge that history.
+        let viewport_rows = frame.viewport.height.max(1) as usize;
+        let leaves_full_viewport =
+            prev_live.len() >= viewport_rows && next_live.len() < viewport_rows;
+        if leaves_full_viewport {
+            let palette_transition = prev_live
+                .iter()
+                .chain(next_live)
+                .any(|line| line.region == Region::Palette);
+            if palette_transition {
+                let history = frame
+                    .lines
+                    .iter()
+                    .filter(|line| line.region == Region::Cement)
+                    .collect::<Vec<_>>();
+                if !history.is_empty() {
+                    let result = self.render_visible_reflow(frame, &history);
+                    if result.is_ok() {
+                        self.emission = complete_emission_state(frame);
+                        self.pending_resize = false;
+                    }
+                    return result;
+                }
+            }
+        }
         // Both relative paths emit live rows separated by `NewLine`, outside any
         // scroll region. A live block taller than the viewport therefore scrolls
         // its own head into native scrollback, where the next frame's rewind can
@@ -183,6 +214,59 @@ impl<B: Backend> FrameDriver<B> {
             self.pending_resize = false;
         }
         result
+    }
+
+    /// Restore the visible canonical transcript after a full-height volatile
+    /// surface closes, without clearing or appending native scrollback. The
+    /// surface may already have pushed cement rows into scrollback; direct
+    /// writes to the visible rows rebuild the screen while preserving that
+    /// append-only history.
+    fn render_visible_reflow(
+        &mut self,
+        frame: &RenderFrame,
+        history: &[&RenderLine],
+    ) -> Result<(), B::Error> {
+        let live = live_lines(frame);
+        let old_area = self.viewport.area();
+        let clipped =
+            self.viewport
+                .layout_with_cement_rows(frame.viewport, live.len(), history.len());
+        let area = self.viewport.area();
+        let floor = self.viewport.shell_floor().min(area.y);
+        let history_top = floor.max(area.y.saturating_sub(history.len() as u16));
+        let visible_history = history.iter().skip(
+            history
+                .len()
+                .saturating_sub(area.y.saturating_sub(history_top) as usize),
+        );
+        let clear_top = old_area.y.min(area.y).min(history_top);
+        let clear_bottom = frame.viewport.height.max(1);
+
+        self.transaction(|this| {
+            for row in clear_top..clear_bottom {
+                this.backend
+                    .command(TerminalCommand::MoveTo { column: 0, row })?;
+                this.backend
+                    .command(TerminalCommand::Clear(ClearMode::CurrentLine))?;
+            }
+
+            for (offset, line) in visible_history.enumerate() {
+                this.backend.command(TerminalCommand::MoveTo {
+                    column: 0,
+                    row: history_top.saturating_add(offset as u16),
+                })?;
+                this.backend.write(line)?;
+            }
+
+            for (offset, line) in live.iter().skip(clipped).enumerate() {
+                this.backend.command(TerminalCommand::MoveTo {
+                    column: 0,
+                    row: area.y.saturating_add(offset as u16),
+                })?;
+                this.backend.write(line)?;
+            }
+            this.park_absolute(frame, live.len(), clipped)
+        })
     }
 
     fn render_explicit(
@@ -655,6 +739,59 @@ mod tests {
         );
         assert_eq!(writes.len(), 1, "surgical update rewrote unchanged rows");
         assert_eq!(writes[0].spans[0].text(), "after");
+    }
+
+    /// A full-height volatile surface can move the existing transcript into
+    /// native scrollback. Returning to a shorter live tail must restore the
+    /// canonical cement rows, or the old transcript is replaced by a blank
+    /// band above the composer.
+    #[test]
+    fn full_viewport_live_transition_restores_cemented_history() {
+        fn cement(text: &str, id: u64) -> RenderLine {
+            RenderLine {
+                cement_id: Some(id),
+                ..RenderLine::new(Region::Cement, text)
+            }
+        }
+
+        let size = Size::new(40, 6);
+        let baseline = RenderFrame {
+            lines: vec![
+                cement("prompt", 1),
+                cement("receipt", 2),
+                RenderLine::new(Region::Live, "reasoning"),
+                RenderLine::new(Region::Live, "state"),
+                RenderLine::new(Region::Live, "composer"),
+            ],
+            cursor: None,
+            viewport: size,
+        };
+        let full = RenderFrame {
+            lines: vec![
+                cement("prompt", 1),
+                cement("receipt", 2),
+                RenderLine::new(Region::Palette, "palette-1"),
+                RenderLine::new(Region::Palette, "palette-2"),
+                RenderLine::new(Region::Palette, "palette-3"),
+                RenderLine::new(Region::Palette, "palette-4"),
+                RenderLine::new(Region::Palette, "palette-5"),
+                RenderLine::new(Region::Palette, "palette-6"),
+            ],
+            cursor: None,
+            viewport: size,
+        };
+        let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+        driver.render(&baseline, &RenderFrame::default()).unwrap();
+        driver.render(&full, &baseline).unwrap();
+        let scrollback = driver.backend().scrollback_lines();
+        driver.render(&baseline, &full).unwrap();
+
+        let visible = driver.backend().visible_lines();
+        assert_eq!(driver.backend().scrollback_lines(), scrollback);
+        assert_eq!(visible[0].trim(), "prompt");
+        assert_eq!(visible[1].trim(), "receipt");
+        assert_eq!(visible[2].trim(), "reasoning");
+        assert_eq!(visible[4].trim(), "composer");
     }
 
     /// Resize emits new cement IDs once but never replays cement that was

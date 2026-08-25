@@ -122,6 +122,24 @@ impl InlineViewport {
         self.layout_from_anchor(size, live_rows)
     }
 
+    /// Recompute placement from the canonical cement count without treating
+    /// those rows as a new append. Used when a full-height volatile surface
+    /// has displaced the visible transcript but native scrollback must remain
+    /// untouched.
+    pub(crate) fn layout_with_cement_rows(
+        &mut self,
+        size: Size,
+        live_rows: usize,
+        cement_rows: usize,
+    ) -> usize {
+        self.cement_rows = cement_rows;
+        self.layout_from_anchor(size, live_rows)
+    }
+
+    pub(crate) fn shell_floor(&self) -> u16 {
+        self.shell_floor
+    }
+
     /// Reclaim rows vacated when a live region (notably a command palette)
     /// closes at the same time new cement is appended. The normal cumulative
     /// anchor reserves the whole old live height; after the new cement fills

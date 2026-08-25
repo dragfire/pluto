@@ -605,6 +605,77 @@ pub fn profile_approval_workload(
     Ok(metrics)
 }
 
+/// Profile the full-height command-palette open/close transition. The small
+/// viewport is deliberate: it drives the same canonical visible reflow used
+/// when a palette has displaced the transcript into native scrollback.
+pub fn profile_palette_reflow_workload(
+    registry: &CommandRegistry,
+) -> Result<ApprovalWorkloadMetrics> {
+    let size = Size::new(100, 12);
+    let content_width =
+        inline_content_width(size.width).context("palette profile width is too narrow")?;
+    let mut screen = Screen::new();
+    screen.start_session("profile-palette-session", "profile palette reflow");
+    for index in 0..4 {
+        screen.input = format!("profile palette history {index}");
+        screen.submit_input();
+        screen.cement_live();
+    }
+
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = FrameDriver::new(CountingBackend::new(size.width, size.height));
+    let initial = compiler.compile_layout(
+        view::layout_with_registry(
+            &screen,
+            content_width,
+            size.height,
+            compiler.theme(),
+            registry,
+        ),
+        size,
+    );
+    driver
+        .render(&initial, &RenderFrame::default())
+        .context("production palette initial render failed")?;
+
+    screen.input = "/".into();
+    let open = compiler.compile_layout(
+        view::layout_with_registry(
+            &screen,
+            content_width,
+            size.height,
+            compiler.theme(),
+            registry,
+        ),
+        size,
+    );
+    driver
+        .render(&open, &initial)
+        .context("production palette open render failed")?;
+
+    screen.palette_dismiss();
+    let closed = compiler.compile_layout(
+        view::layout_with_registry(
+            &screen,
+            content_width,
+            size.height,
+            compiler.theme(),
+            registry,
+        ),
+        size,
+    );
+    driver
+        .render(&closed, &open)
+        .context("production palette close render failed")?;
+
+    let work = driver.backend_mut().take_work();
+    Ok(ApprovalWorkloadMetrics {
+        frames: 3,
+        payload_bytes: work.payload_bytes,
+        line_breaks: work.line_breaks,
+    })
+}
+
 /// Profile the persistent status-line indicator used while automatic host
 /// approval is active. The screen and renderer are the production path; input
 /// token changes provide the ordinary status-line redraw shape across frames.
@@ -836,6 +907,11 @@ pub fn run_resize_profiler() -> Result<()> {
         state_band.payload_bytes,
         state_band.line_breaks,
     );
+    let palette = profile_palette_reflow_workload(&registry)?;
+    println!(
+        "source-backed palette reflow: frames={} bytes={} line-breaks={}",
+        palette.frames, palette.payload_bytes, palette.line_breaks,
+    );
     Ok(())
 }
 
@@ -844,9 +920,9 @@ mod tests {
     use super::{
         profile_approval_workload, profile_auto_approve_status_workload,
         profile_compact_activity_workload, profile_compact_read_burst_workload,
-        profile_large_cement_append_workload, profile_phased_llm_live_workload,
-        profile_production_resize_workload, profile_state_band_workload,
-        profile_theme_switch_workload,
+        profile_large_cement_append_workload, profile_palette_reflow_workload,
+        profile_phased_llm_live_workload, profile_production_resize_workload,
+        profile_state_band_workload, profile_theme_switch_workload,
     };
     use crate::ui::command::test_registry;
 
@@ -916,6 +992,14 @@ mod tests {
     fn approval_profile_records_navigation_repaints() {
         let metrics = profile_approval_workload(&test_registry(), 4).unwrap();
         assert_eq!(metrics.frames, 5);
+        assert!(metrics.payload_bytes > 0);
+        assert!(metrics.line_breaks > 0);
+    }
+
+    #[test]
+    fn palette_profile_covers_full_height_open_and_close() {
+        let metrics = profile_palette_reflow_workload(&test_registry()).unwrap();
+        assert_eq!(metrics.frames, 3);
         assert!(metrics.payload_bytes > 0);
         assert!(metrics.line_breaks > 0);
     }
