@@ -546,7 +546,6 @@ fn statusline_hide_agent_does_not_open_with_a_gap() {
 #[test]
 fn phase_status_segment_obeys_configuration_and_compact_width() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
     screen.set_input("waiting");
     assert_eq!(screen.submit_input().as_deref(), Some("waiting"));
 
@@ -895,7 +894,8 @@ fn notice_renders_muted_in_both_layouts() {
 }
 
 /// Long reasoning occupies a fixed 3-row window holding the newest text,
-/// with the `∴` marker still in the gutter of the first shown row.
+/// with the `∴` marker still in the gutter of the first shown row, framed by
+/// the live window's own heading and footer.
 #[test]
 fn long_reasoning_scrolls_in_a_three_row_window() {
     let theme = Theme::dark();
@@ -911,7 +911,8 @@ fn long_reasoning_scrolls_in_a_three_row_window() {
         UiLayout::Transcript,
     );
     let text: Vec<String> = rows.iter().map(|row| row_text(row)).collect();
-    assert_eq!(text, vec!["∴ line6", "  line7", "  line8"]);
+    assert_eq!(&text[1..4], ["∴ line6", "  line7", "  line8"]);
+    assert!(text[0].starts_with("╭─ thinking"), "{text:?}");
 }
 
 /// Once thinking is done the block is cemented: the marker settles on `∴`
@@ -927,18 +928,10 @@ fn cemented_reasoning_hints_at_expansion_and_expands_from_the_start() {
         .collect::<Vec<_>>()
         .join("\n");
     let item = CementedItem::new(1, LiveContent::Reasoning(text.clone().into()));
-    let rows: Vec<String> = render_cemented_item(
-        &item,
-        40,
-        0,
-        &theme,
-        UiLayout::Transcript,
-        None,
-        Experiments::default(),
-    )
-    .iter()
-    .map(|row| row_text(row))
-    .collect();
+    let rows: Vec<String> = render_cemented_item(&item, 40, 0, &theme, UiLayout::Transcript, None)
+        .iter()
+        .map(|row| row_text(row))
+        .collect();
     assert_eq!(
         rows,
         vec![
@@ -975,10 +968,12 @@ fn reasoning_marker_animates_only_while_live() {
 
     let theme = Theme::dark();
     let live = LiveContent::Reasoning("thinking".into());
+    // The animated glyph is in the gutter of the first text row, under the
+    // live window's static heading.
     let markers: Vec<String> = (0..8)
         .map(|tick| {
             let rows = render_item(&live, 40, tick, &theme, UiLayout::Transcript);
-            row_text(&rows[0]).chars().next().unwrap().to_string()
+            row_text(&rows[1]).chars().next().unwrap().to_string()
         })
         .collect();
     assert!(
@@ -989,15 +984,7 @@ fn reasoning_marker_animates_only_while_live() {
     let item = CementedItem::new(1, live);
     let settled: Vec<String> = (0..8)
         .map(|tick| {
-            let rows = render_cemented_item(
-                &item,
-                40,
-                tick,
-                &theme,
-                UiLayout::Transcript,
-                None,
-                Experiments::default(),
-            );
+            let rows = render_cemented_item(&item, 40, tick, &theme, UiLayout::Transcript, None);
             row_text(&rows[0])
         })
         .collect();
@@ -1879,7 +1866,6 @@ fn phased_live_screen(
 ) -> Screen {
     let mut screen = Screen::new();
     screen.layout = layout_kind;
-    screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
     screen.set_model("anthropic/claude-opus-5".into());
     screen.set_input("summarize the change");
     assert_eq!(
@@ -1901,12 +1887,11 @@ fn phased_live_screen(
     screen
 }
 
-/// Phased LLM live is intentionally covered at each state and at the two
+/// The live turn phases are intentionally covered at each state and at the two
 /// narrow/alternative-layout boundaries where wrapping and sparse Zen output
-/// are most likely to regress. These are new goldens; existing off-path
-/// goldens remain the byte-level compatibility contract.
+/// are most likely to regress.
 #[test]
-fn golden_phased_llm_live_states() {
+fn golden_live_turn_phases() {
     for (name, screen, width) in [
         (
             "phased-connecting-80",
@@ -1981,14 +1966,9 @@ fn fault_event() -> AgentEvent {
 /// A turn that a terminal event lands on, driven through the real reducer
 /// entry point. `AGENTS.md` forbids hand-building the `LiveContent` whose use
 /// is in question, so nothing here constructs one.
-fn terminal_event_screen(
-    layout_kind: UiLayout,
-    experiments: Experiments,
-    event: AgentEvent,
-) -> Screen {
+fn terminal_event_screen(layout_kind: UiLayout, event: AgentEvent) -> Screen {
     let mut screen = Screen::new();
     screen.layout = layout_kind;
-    screen.set_experiments(experiments);
     screen.set_model("anthropic/claude-opus-5".into());
     screen.set_input("summarize the change");
     assert_eq!(
@@ -2015,8 +1995,7 @@ fn frame_text(screen: &Screen, width: u16) -> Vec<String> {
 /// deletion only happens on the second one.
 #[test]
 fn fault_block_survives_the_follow_up_it_advertises() {
-    let mut screen =
-        terminal_event_screen(UiLayout::Transcript, Experiments::default(), fault_event());
+    let mut screen = terminal_event_screen(UiLayout::Transcript, fault_event());
     assert!(
         frame_text(&screen, 80)
             .iter()
@@ -2045,7 +2024,7 @@ fn fault_block_survives_the_follow_up_it_advertises() {
 /// would change the row count on resize, against append-only scrollback.
 #[test]
 fn replayed_history_renders_the_fault_block_with_the_live_policy() {
-    let screen = terminal_event_screen(UiLayout::Transcript, Experiments::default(), fault_event());
+    let screen = terminal_event_screen(UiLayout::Transcript, fault_event());
     let (lines, _, _) =
         crate::ui::view::history::render_history_tail(&screen, 80, &Theme::dark(), None);
     let replayed: Vec<String> = lines.iter().map(|line| line.plain_text()).collect();
@@ -2065,11 +2044,7 @@ fn replayed_history_renders_the_fault_block_with_the_live_policy() {
 /// the renderer can vary them by width.
 #[test]
 fn budget_stop_cements_a_structured_payload() {
-    let screen = terminal_event_screen(
-        UiLayout::Transcript,
-        Experiments::default(),
-        budget_exhausted_event(),
-    );
+    let screen = terminal_event_screen(UiLayout::Transcript, budget_exhausted_event());
     let Some(LiveContent::BudgetExhausted { kind, limit, usage }) =
         screen.cemented().last().map(|item| &item.content)
     else {
@@ -2130,11 +2105,7 @@ fn terminal_events_clear_the_turn_identically_on_both_paths() {
 #[test]
 fn the_budget_block_never_uses_the_error_colour() {
     let theme = Theme::dark();
-    let screen = terminal_event_screen(
-        UiLayout::Transcript,
-        Experiments::default(),
-        budget_exhausted_event(),
-    );
+    let screen = terminal_event_screen(UiLayout::Transcript, budget_exhausted_event());
     let frame = layout(&screen, 80, 24, &theme);
     let headlines = frame
         .lines
@@ -2164,11 +2135,7 @@ fn the_budget_block_never_uses_the_error_colour() {
 #[test]
 fn terminal_blocks_keep_cause_and_recovery_at_twenty_columns() {
     let budget = frame_text(
-        &terminal_event_screen(
-            UiLayout::Transcript,
-            Experiments::default(),
-            budget_exhausted_event(),
-        ),
+        &terminal_event_screen(UiLayout::Transcript, budget_exhausted_event()),
         20,
     );
     assert!(
@@ -2181,7 +2148,7 @@ fn terminal_blocks_keep_cause_and_recovery_at_twenty_columns() {
     );
 
     let faulted = frame_text(
-        &terminal_event_screen(UiLayout::Transcript, Experiments::default(), fault_event()),
+        &terminal_event_screen(UiLayout::Transcript, fault_event()),
         20,
     );
     assert!(faulted.contains(&"✗ FAULTED".to_string()), "{faulted:?}");
@@ -2200,26 +2167,25 @@ fn terminal_blocks_keep_cause_and_recovery_at_twenty_columns() {
 /// must never drop the recovery row.
 #[test]
 fn golden_turn_outcome_blocks() {
-    let on = Experiments::default();
     for (name, screen, width) in [
         (
             "budget-block-80",
-            terminal_event_screen(UiLayout::Transcript, on, budget_exhausted_event()),
+            terminal_event_screen(UiLayout::Transcript, budget_exhausted_event()),
             80u16,
         ),
         (
             "budget-block-20",
-            terminal_event_screen(UiLayout::Transcript, on, budget_exhausted_event()),
+            terminal_event_screen(UiLayout::Transcript, budget_exhausted_event()),
             20,
         ),
         (
             "fault-block-80",
-            terminal_event_screen(UiLayout::Transcript, on, fault_event()),
+            terminal_event_screen(UiLayout::Transcript, fault_event()),
             80,
         ),
         (
             "fault-block-Zen-40",
-            terminal_event_screen(UiLayout::Zen, on, fault_event()),
+            terminal_event_screen(UiLayout::Zen, fault_event()),
             40,
         ),
     ] {
@@ -2350,20 +2316,20 @@ fn assert_live_tail_fits_with_composer(screen: &Screen, case: &str, expects_band
     }
 }
 
-/// The default branch is a real behavior boundary: it must keep using the
-/// shipped inline spinner. This fails if the layout gate is accidentally made
-/// unconditional, unlike a test that constructs `LiveContent::Spinner` and
-/// only verifies a renderer round-trip.
+/// The default branch is a real behavior boundary: busy state must stay in the
+/// live region rather than the band. This fails if the layout gate is
+/// accidentally made unconditional, unlike a test that constructs
+/// `LiveContent::Spinner` and only verifies a renderer round-trip.
 #[test]
-fn state_band_off_keeps_the_shipped_inline_spinner() {
+fn state_band_off_keeps_busy_state_in_the_live_region() {
     let screen = state_band_busy_screen(UiLayout::Transcript, Experiments::default());
     let frame = layout(&screen, 80, 24, &Theme::dark());
     assert!(lines_in(&frame, Region::StateBand).is_empty());
     assert!(
         lines_in(&frame, Region::Live)
             .iter()
-            .any(|line| line.contains("Thinking")),
-        "off-path spinner disappeared: {:?}",
+            .any(|line| line.contains("contacting")),
+        "off-path busy state disappeared: {:?}",
         frame
             .lines
             .iter()
@@ -2467,11 +2433,8 @@ fn state_band_bounds_every_variable_height_state_above_the_composer() {
         false,
     );
 
-    let mut fault = terminal_event_screen(
-        UiLayout::Transcript,
-        Experiments::with(&[Experiment::StateBand]),
-        fault_event(),
-    );
+    let mut fault = terminal_event_screen(UiLayout::Transcript, fault_event());
+    fault.set_experiments(Experiments::with(&[Experiment::StateBand]));
     fault.set_input("resume from the saved history");
     let terminal = layout(&fault, 80, 24, &Theme::dark());
     assert!(lines_in(&terminal, Region::StateBand).is_empty());
@@ -2482,7 +2445,7 @@ fn state_band_bounds_every_variable_height_state_above_the_composer() {
     );
 }
 
-/// `phased-llm-live` has two independent render sites: the inline transcript
+/// The live turn phase has two independent render sites: the inline transcript
 /// and the status segment. The state band owns the phase at both sites. Do not
 /// count a shared word here: the band intentionally says `contacting` while
 /// the status segment says `connecting`.
@@ -2490,7 +2453,7 @@ fn state_band_bounds_every_variable_height_state_above_the_composer() {
 fn state_band_phase_has_one_owner_in_transcript_and_status() {
     let phased = state_band_busy_screen(
         UiLayout::Transcript,
-        Experiments::with(&[Experiment::StateBand, Experiment::PhasedLlmLive]),
+        Experiments::with(&[Experiment::StateBand]),
     );
     assert_eq!(phased.llm_phase_label(), Some("connecting"));
     assert!(phased.statusline_visible(StatusLine::Phase));
@@ -2528,11 +2491,8 @@ fn state_band_phase_has_one_owner_in_transcript_and_status() {
 /// state-band experiment must not duplicate that dedicated terminal surface.
 #[test]
 fn state_band_moves_current_terminal_block_without_duplication() {
-    let mut fault = terminal_event_screen(
-        UiLayout::Transcript,
-        Experiments::with(&[Experiment::StateBand]),
-        fault_event(),
-    );
+    let mut fault = terminal_event_screen(UiLayout::Transcript, fault_event());
+    fault.set_experiments(Experiments::with(&[Experiment::StateBand]));
     let in_band = layout(&fault, 80, 24, &Theme::dark());
     assert_eq!(
         in_band

@@ -126,7 +126,7 @@ impl Screen {
         // A whitespace-only chunk starts no Markdown (`Transcript::push_text`
         // drops it), so collapsing on it would cement a receipt and end the
         // reasoning window with no answer text behind it.
-        if has_text && self.experiments.phased_llm_live() {
+        if has_text {
             let elapsed = self.reasoning_elapsed();
             if self.transcript.collapse_reasoning_to_receipt(elapsed) {
                 self.reasoning_started_tick = None;
@@ -165,9 +165,6 @@ impl Screen {
         // Only the rendered wording is gated.
         self.model_updated_tick = Some(self.tick);
         self.mark_busy();
-        if !self.experiments.phased_llm_live() {
-            return;
-        }
         if toolview::is_file_mutation_tool(&name) {
             self.transcript
                 .on_tool_call_preparing(ToolCallPreparation::FileMutation);

@@ -43,7 +43,6 @@ impl RegionView<TranscriptHints> for TranscriptView {
                 ctx.theme,
                 ctx.env.screen.layout,
                 truncated_ordinal,
-                ctx.env.screen.experiments(),
             );
             if spans.is_empty() {
                 continue;
@@ -97,7 +96,6 @@ impl TranscriptView {
             ),
             ctx.theme,
             ctx.env.screen.layout,
-            ctx.env.screen.experiments(),
         ));
         if !live_spans.is_empty()
             && let Some(cement_id) = preceding_block_id
@@ -151,7 +149,6 @@ impl TranscriptView {
                     liveness,
                     ctx.theme,
                     ctx.env.screen.layout,
-                    ctx.env.screen.experiments(),
                 )
             }
             // The state band already reports this model phase. A generic
@@ -174,7 +171,6 @@ impl TranscriptView {
                     liveness,
                     ctx.theme,
                     ctx.env.screen.layout,
-                    ctx.env.screen.experiments(),
                 )
             }
             crate::ui::screen::LiveContent::Empty

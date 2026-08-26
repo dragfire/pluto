@@ -4,7 +4,8 @@ expression: "text.join(\"\\n\")"
 ---
 ❯ work in progress
 
-⠋ Thinking…
+◇ contacting provider ·  · 0s
+no tokens yet · esc cancels
 ────────────────────────────────────────────────────────────────────────────────
 Command palette (type to search)
 ↑↓ navigate • →/Enter open • ← back • Tab complete • Esc cancel
@@ -30,4 +31,4 @@ SAFETY
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯ /                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────╯
-[build]  transcript  ctx 0/200k  in 0  out 0
+[build]  transcript  ctx 0/200k  in 0  out 0  connecting

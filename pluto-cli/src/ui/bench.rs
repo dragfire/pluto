@@ -76,10 +76,10 @@ pub enum Workload {
     /// Maximum pending-steer stack plus an editable draft.
     PendingSteers,
     StreamingMarkdown,
-    /// An in-flight phased LLM turn with the detail-bearing spinner replaced
-    /// by its bounded reasoning rail. This keeps the new busy render path in
-    /// the recurring renderer and allocation workloads.
-    PhasedLlmLive,
+    /// An in-flight turn walking its busy phases: the detail-bearing
+    /// connecting spinner, then the bounded reasoning window. This keeps the
+    /// busy render path in the recurring renderer and allocation workloads.
+    BusyPhases,
     /// A large file tool call while its arguments are still streaming from the
     /// model. This is a distinct pre-execution phase from `ToolOutput` and
     /// from a running `write_file` row.
@@ -241,8 +241,7 @@ impl RenderCase {
                         + "\n```rust\nfn measure() -> Result<u64, Error> {\n    let value = 42;\n    Ok(value)\n}\n```\n",
                 );
             }
-            Workload::PhasedLlmLive => {
-                screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
+            Workload::BusyPhases => {
                 screen.set_model("anthropic/claude-opus-5".into());
                 screen.input = "profile phased live rendering".into();
                 screen.submit_input();
@@ -253,7 +252,6 @@ impl RenderCase {
                 screen.tick = 175;
             }
             Workload::FileToolPreparation => {
-                screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
                 screen.set_activity_detail(ActivityDetail::Compact);
                 screen.set_model("anthropic/claude-opus-5".into());
                 screen.input = "profile a generated browser shell".into();
@@ -1285,10 +1283,10 @@ mod tests {
     }
 
     #[test]
-    fn phased_llm_live_workload_exercises_the_busy_renderer() {
+    fn busy_phases_workload_exercises_the_busy_renderer() {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
-            Workload::PhasedLlmLive,
+            Workload::BusyPhases,
             UiLayout::Transcript,
             Size::new(120, 40),
             registry,

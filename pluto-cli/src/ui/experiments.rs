@@ -10,8 +10,6 @@ use std::fmt;
 /// call sites consume the typed variant rather than comparing strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Experiment {
-    /// Distinct live renderings for connecting, reasoning, and streaming.
-    PhasedLlmLive,
     /// Pinned state rows above the composer.
     StateBand,
 }
@@ -19,11 +17,10 @@ pub enum Experiment {
 impl Experiment {
     /// Every registered experiment, in the order used for exhaustive tests and
     /// the human-readable known-name list.
-    pub const ALL: [Self; 2] = [Self::PhasedLlmLive, Self::StateBand];
+    pub const ALL: [Self; 1] = [Self::StateBand];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::PhasedLlmLive => "phased-llm-live",
             Self::StateBand => "state-band",
         }
     }
@@ -33,7 +30,6 @@ impl Experiment {
     /// label came from.
     pub fn from_label(label: &str) -> Option<Self> {
         match label {
-            "phased-llm-live" => Some(Self::PhasedLlmLive),
             "state-band" => Some(Self::StateBand),
             _ => None,
         }
@@ -65,6 +61,8 @@ const RETIRED: &[(&str, RetiredAs)] = &[
     ("palette-groups", RetiredAs::Default),
     // retired 2026-08-26; remove after 2027-08-26
     ("terminal-blocks", RetiredAs::Default),
+    // retired 2026-08-26; remove after 2027-08-26
+    ("phased-llm-live", RetiredAs::Default),
 ];
 
 /// A configured label that named a shipped experiment. Turns nothing on, and
@@ -198,7 +196,6 @@ impl fmt::Display for ExperimentSource {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Experiments {
-    phased_llm_live: bool,
     state_band: bool,
 }
 
@@ -260,7 +257,6 @@ impl Experiments {
         }
         match Experiment::from_label(label) {
             Some(experiment) => match experiment {
-                Experiment::PhasedLlmLive => experiments.phased_llm_live = true,
                 Experiment::StateBand => experiments.state_band = true,
             },
             None => unknown.push(ExperimentNotice::Unknown(UnknownExperiment::new(
@@ -271,13 +267,8 @@ impl Experiments {
 
     pub fn enabled(self, experiment: Experiment) -> bool {
         match experiment {
-            Experiment::PhasedLlmLive => self.phased_llm_live,
             Experiment::StateBand => self.state_band,
         }
-    }
-
-    pub fn phased_llm_live(self) -> bool {
-        self.phased_llm_live
     }
 
     pub fn state_band(self) -> bool {
@@ -291,7 +282,6 @@ impl Experiments {
         let mut resolved = Self::default();
         for experiment in experiments {
             match experiment {
-                Experiment::PhasedLlmLive => resolved.phased_llm_live = true,
                 Experiment::StateBand => resolved.state_band = true,
             }
         }
@@ -367,13 +357,8 @@ mod tests {
 
     #[test]
     fn unknown_names_are_collected_and_the_rest_still_apply() {
-        let configured = [
-            "phased-llm-live".to_string(),
-            "nope".to_string(),
-            "state-band".to_string(),
-        ];
+        let configured = ["nope".to_string(), "state-band".to_string()];
         let (experiments, unknown) = Experiments::resolve(Some(&configured), None);
-        assert!(experiments.phased_llm_live());
         assert!(experiments.state_band());
         assert_eq!(unknown.len(), 1);
         let problem = unknown[0].as_unknown().expect("an unrecognised label");
@@ -383,9 +368,7 @@ mod tests {
     #[test]
     fn environment_replaces_config_rather_than_merging() {
         let configured = ["state-band".to_string()];
-        let (experiments, unknown) =
-            Experiments::resolve(Some(&configured), Some("phased-llm-live"));
-        assert!(experiments.phased_llm_live());
+        let (experiments, unknown) = Experiments::resolve(Some(&configured), Some(""));
         assert!(!experiments.state_band());
         assert!(unknown.is_empty());
     }
@@ -405,9 +388,8 @@ mod tests {
 
     #[test]
     fn whitespace_and_duplicates_are_tolerated() {
-        let configured = [" phased-llm-live , phased-llm-live ,, state-band ".to_string()];
+        let configured = [" state-band , state-band ,, state-band ".to_string()];
         let (experiments, unknown) = Experiments::resolve(Some(&configured), None);
-        assert!(experiments.phased_llm_live());
         assert!(experiments.state_band());
         assert!(unknown.is_empty());
     }

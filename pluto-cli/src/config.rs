@@ -618,7 +618,7 @@ max_context_size = 200000
     fn experiments_survive_a_config_rewrite() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("config.toml");
-        fs::write(&path, "[ui]\nexperiments = [\"phased-llm-live\"]\n").expect("write config");
+        fs::write(&path, "[ui]\nexperiments = [\"state-band\"]\n").expect("write config");
 
         CliConfig::persist_ui_with_statusline_ordered(
             path.to_str().expect("utf-8 temp path"),
@@ -636,7 +636,7 @@ max_context_size = 200000
         assert_eq!(parsed.ui.layout, "zen");
         assert_eq!(
             parsed.ui.experiments.as_deref(),
-            Some(&["phased-llm-live".to_string()][..])
+            Some(&["state-band".to_string()][..])
         );
     }
 

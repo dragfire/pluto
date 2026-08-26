@@ -1,7 +1,6 @@
 //! Transcript block and item rendering.
 
 use crate::ui::contract::{LLM_LIVE_COMPACT_WIDTH, format_whole_seconds};
-use crate::ui::experiments::Experiments;
 use crate::ui::screen::{
     ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow,
     MODEL_UPDATE_QUIET_AFTER, Rail, ReasoningState, Screen, SpinnerDetail, ToolCallPreparation,
@@ -136,29 +135,12 @@ pub(crate) fn render_cemented_block(
     theme: &Theme,
     layout: UiLayout,
     truncated_ordinal: Option<usize>,
-    experiments: Experiments,
 ) -> Vec<Row> {
     let Some(rail) = item.rail else {
-        return render_cemented_item(
-            item,
-            width,
-            tick,
-            theme,
-            layout,
-            truncated_ordinal,
-            experiments,
-        );
+        return render_cemented_item(item, width, tick, theme, layout, truncated_ordinal);
     };
     let inner = width.saturating_sub(RAIL_WIDTH).max(1);
-    let rows = render_cemented_item(
-        item,
-        inner,
-        tick,
-        theme,
-        layout,
-        truncated_ordinal,
-        experiments,
-    );
+    let rows = render_cemented_item(item, inner, tick, theme, layout, truncated_ordinal);
     if rows.is_empty() {
         return rows;
     }
@@ -192,7 +174,6 @@ pub(crate) fn render_cemented_item(
     theme: &Theme,
     layout: UiLayout,
     truncated_ordinal: Option<usize>,
-    experiments: Experiments,
 ) -> Vec<Row> {
     match &item.content {
         LiveContent::SessionHeader {
@@ -235,7 +216,6 @@ pub(crate) fn render_cemented_item(
             LiveRenderLiveness::new(Screen::elapsed_for_tick(tick), None),
             theme,
             layout,
-            experiments,
         ),
     }
 }
@@ -885,7 +865,6 @@ pub(crate) fn render_item(
         LiveRenderLiveness::new(Screen::elapsed_for_tick(tick), Some(Duration::ZERO)),
         theme,
         layout,
-        Experiments::default(),
     )
 }
 
@@ -900,14 +879,13 @@ pub(crate) fn render_item_with_policy(
     liveness: LiveRenderLiveness,
     theme: &Theme,
     layout: UiLayout,
-    experiments: Experiments,
 ) -> Vec<Row> {
     render_item_with_policy_mode(
         item,
         width,
         tick,
         theme,
-        LiveRenderOptions::new(liveness, layout, experiments, true),
+        LiveRenderOptions::new(liveness, layout, true),
     )
 }
 
@@ -922,14 +900,13 @@ pub(crate) fn render_item_with_policy_for_activity_rail(
     liveness: LiveRenderLiveness,
     theme: &Theme,
     layout: UiLayout,
-    experiments: Experiments,
 ) -> Vec<Row> {
     render_item_with_policy_mode(
         item,
         width,
         tick,
         theme,
-        LiveRenderOptions::new(liveness, layout, experiments, false),
+        LiveRenderOptions::new(liveness, layout, false),
     )
 }
 
@@ -937,21 +914,14 @@ pub(crate) fn render_item_with_policy_for_activity_rail(
 struct LiveRenderOptions {
     liveness: LiveRenderLiveness,
     layout: UiLayout,
-    experiments: Experiments,
     show_model_wait: bool,
 }
 
 impl LiveRenderOptions {
-    fn new(
-        liveness: LiveRenderLiveness,
-        layout: UiLayout,
-        experiments: Experiments,
-        show_model_wait: bool,
-    ) -> Self {
+    fn new(liveness: LiveRenderLiveness, layout: UiLayout, show_model_wait: bool) -> Self {
         Self {
             liveness,
             layout,
-            experiments,
             show_model_wait,
         }
     }
@@ -967,10 +937,8 @@ fn render_item_with_policy_mode(
     let LiveRenderOptions {
         liveness,
         layout,
-        experiments,
         show_model_wait,
     } = options;
-    let phased_llm_live = experiments.phased_llm_live();
     match item {
         // Session records are cement-only. Keeping them out of the live
         // renderer makes that invariant explicit.
@@ -996,9 +964,7 @@ fn render_item_with_policy_mode(
         LiveContent::Spinner {
             label: _,
             detail: Some(detail),
-        } if phased_llm_live => {
-            render_connecting(detail, liveness.phase_elapsed, width, theme, layout)
-        }
+        } => render_connecting(detail, liveness.phase_elapsed, width, theme, layout),
         LiveContent::Spinner { label, .. } => {
             // Zen deliberately keeps the wait label still. A tick redraw of a
             // single line is conspicuous in its sparse layout, especially on
@@ -1033,11 +999,8 @@ fn render_item_with_policy_mode(
                 vec![vec![styled(&line, theme.reasoning)]]
             })
             .unwrap_or_else(|| rows(themed_wrapped("· Thinking…", width, theme.assistant))),
-        LiveContent::Reasoning(reasoning) if phased_llm_live => {
-            render_phased_reasoning(reasoning, width, tick, liveness.phase_elapsed, theme)
-        }
         LiveContent::Reasoning(reasoning) => {
-            render_reasoning(reasoning.text(), width, theme, Some(tick), false)
+            render_phased_reasoning(reasoning, width, tick, liveness.phase_elapsed, theme)
         }
         LiveContent::ThoughtReceipt(_) if matches!(layout, UiLayout::Zen) => Vec::new(),
         LiveContent::ThoughtReceipt(elapsed) => render_thought_receipt(*elapsed, width, theme),
@@ -1943,7 +1906,6 @@ mod tests {
         LiveRenderLiveness, format_elapsed, group_headline_spans, pad, render_activity_receipt,
         render_item, render_item_with_policy,
     };
-    use crate::ui::experiments::{Experiment, Experiments};
     use crate::ui::screen::{
         ActivityCall, ActivityState, LiveContent, ReasoningState, SpinnerDetail, UiLayout,
     };
@@ -1992,7 +1954,7 @@ mod tests {
     }
 
     #[test]
-    fn phased_llm_live_off_renders_the_shipped_spinner() {
+    fn a_spinner_without_provider_detail_renders_the_plain_row() {
         let spinner = LiveContent::Spinner {
             label: "Thinking".into(),
             detail: None,
@@ -2004,7 +1966,6 @@ mod tests {
             LiveRenderLiveness::new(Duration::from_secs(8), Some(Duration::ZERO)),
             &Theme::dark(),
             UiLayout::Transcript,
-            Experiments::default(),
         );
         assert_eq!(row_text(&rendered[0]), "⠋ Thinking…");
     }
@@ -2023,7 +1984,6 @@ mod tests {
                 LiveRenderLiveness::new(Duration::from_secs(18), None),
                 &Theme::dark(),
                 UiLayout::Transcript,
-                Experiments::default(),
             )
         };
         let first = render(0);
@@ -2052,7 +2012,6 @@ mod tests {
                 LiveRenderLiveness::new(elapsed, Some(Duration::ZERO)),
                 &Theme::dark(),
                 UiLayout::Transcript,
-                Experiments::with(&[Experiment::PhasedLlmLive]),
             );
             row_text(&rows[1])
         };
@@ -2098,7 +2057,6 @@ mod tests {
             LiveRenderLiveness::new(Duration::from_millis(1_800), Some(Duration::ZERO)),
             &Theme::dark(),
             UiLayout::Transcript,
-            Experiments::with(&[Experiment::PhasedLlmLive]),
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(row_text(&rows[0]), "◇ contacting · 1.8s");
@@ -2119,7 +2077,6 @@ mod tests {
             LiveRenderLiveness::new(Duration::from_millis(1_800), Some(Duration::ZERO)),
             &Theme::dark(),
             UiLayout::Zen,
-            Experiments::with(&[Experiment::PhasedLlmLive]),
         );
         assert_eq!(rows.len(), 1);
         let text = row_text(&rows[0]);
@@ -2136,7 +2093,6 @@ mod tests {
             LiveRenderLiveness::new(Duration::ZERO, Some(Duration::ZERO)),
             &Theme::dark(),
             UiLayout::Zen,
-            Experiments::with(&[Experiment::PhasedLlmLive]),
         );
         assert!(rows.is_empty());
     }
@@ -2156,7 +2112,6 @@ mod tests {
             LiveRenderLiveness::new(Duration::from_secs(14), Some(Duration::ZERO)),
             &Theme::dark(),
             UiLayout::Transcript,
-            Experiments::with(&[Experiment::PhasedLlmLive]),
         );
         let text: Vec<String> = rows.iter().map(|row| row_text(row)).collect();
         assert_eq!(
@@ -2485,7 +2440,6 @@ mod tests {
                 ),
                 &Theme::dark(),
                 UiLayout::Transcript,
-                Experiments::default(),
             )
             .iter()
             .map(|row| row.iter().map(|span| span.text()).collect::<String>())
@@ -2511,7 +2465,6 @@ mod tests {
             ),
             &Theme::dark(),
             UiLayout::Transcript,
-            Experiments::default(),
         )
         .iter()
         .map(|row| row.iter().map(|span| span.text()).collect::<String>())

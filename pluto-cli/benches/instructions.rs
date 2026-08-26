@@ -20,9 +20,9 @@ fn markdown_case() -> RenderCase {
     )
 }
 
-fn phased_llm_live_case() -> RenderCase {
+fn busy_phases_case() -> RenderCase {
     RenderCase::new(
-        Workload::PhasedLlmLive,
+        Workload::BusyPhases,
         UiLayout::Transcript,
         Size::new(120, 40),
         registry(),
@@ -94,7 +94,7 @@ fn bracketed_paste_case() -> RenderCase {
 
 #[library_benchmark]
 #[bench::markdown(markdown_case())]
-#[bench::phased_llm_live(phased_llm_live_case())]
+#[bench::busy_phases(busy_phases_case())]
 #[bench::file_tool_preparation(file_tool_preparation_case())]
 #[bench::state_band(state_band_case())]
 #[bench::state_band_quiet_model(state_band_quiet_model_case())]

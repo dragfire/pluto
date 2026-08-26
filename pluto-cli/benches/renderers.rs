@@ -16,7 +16,7 @@ const CASES: [(Workload, &str); 29] = [
     (Workload::BracketedPaste, "bracketed-paste"),
     (Workload::ExitConfirmation, "exit-confirmation"),
     (Workload::StreamingMarkdown, "markdown"),
-    (Workload::PhasedLlmLive, "phased-llm-live"),
+    (Workload::BusyPhases, "busy-phases"),
     (Workload::FileToolPreparation, "file-tool-preparation"),
     (Workload::StateBand, "state-band"),
     (Workload::StateBandQuietModel, "state-band-quiet-model"),

@@ -47,10 +47,7 @@ fn assert_frame_fits_terminal(screen: &Screen, terminal_width: u16) {
 #[test]
 fn palette_open_close_restores_transcript_after_full_height_surface() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[
-        Experiment::PhasedLlmLive,
-        Experiment::StateBand,
-    ]));
+    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_input("build breakout");
     assert!(screen.submit_input().is_some());
@@ -119,7 +116,6 @@ fn palette_open_close_restores_transcript_after_full_height_surface() {
 fn a_file_call_is_visible_while_its_arguments_are_still_streaming() {
     let mut screen = Screen::new();
     screen.set_activity_detail(ActivityDetail::Compact);
-    screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
     screen.set_input("build the browser shell");
     assert_eq!(
         screen.submit_input().as_deref(),
@@ -165,37 +161,6 @@ fn a_file_call_is_visible_while_its_arguments_are_still_streaming() {
     );
 }
 
-/// The file-call receipt belongs to the `phased-llm-live` experiment. Keep the
-/// shipped UI byte-for-byte unchanged when that experiment is not enabled.
-#[test]
-fn file_call_preparation_does_not_change_the_shipped_live_ui() {
-    let mut screen = Screen::new();
-    screen.set_activity_detail(ActivityDetail::Compact);
-    screen.set_input("build the browser shell");
-    assert_eq!(
-        screen.submit_input().as_deref(),
-        Some("build the browser shell")
-    );
-
-    screen.on_event(AgentEvent::ToolCallPreparing {
-        name: "write_file".into(),
-    });
-    let rendered = view::layout(&screen, 80, 24, &Theme::dark())
-        .lines
-        .iter()
-        .map(|line| line.plain_text())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        rendered.contains("Thinking…"),
-        "unexpected UI change: {rendered:?}"
-    );
-    assert!(
-        !rendered.contains("Drafting file change"),
-        "an experiment-only receipt leaked into shipped UI: {rendered:?}"
-    );
-}
-
 /// When the optional state band is enabled, the activity rail owns the same
 /// pre-tool phase that it owns without the band. The band must yield rather
 /// than duplicate tool preparation.
@@ -203,10 +168,7 @@ fn file_call_preparation_does_not_change_the_shipped_live_ui() {
 fn state_band_keeps_file_call_preparation_visible() {
     let mut screen = Screen::new();
     screen.set_activity_detail(ActivityDetail::Compact);
-    screen.set_experiments(Experiments::with(&[
-        Experiment::PhasedLlmLive,
-        Experiment::StateBand,
-    ]));
+    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.set_input("build the browser shell");
     assert_eq!(
         screen.submit_input().as_deref(),
@@ -245,7 +207,6 @@ fn state_band_keeps_file_call_preparation_visible() {
 fn cancelling_file_argument_assembly_clears_the_preparation_receipt() {
     let mut screen = Screen::new();
     screen.set_activity_detail(ActivityDetail::Compact);
-    screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
     screen.set_input("build the browser shell");
     assert_eq!(
         screen.submit_input().as_deref(),
@@ -500,7 +461,6 @@ fn legacy_permissions_picker_title_never_reaches_the_wrap_pending_column() {
 #[test]
 fn phased_live_never_double_renders_the_thought() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
     screen.set_model("anthropic/claude-opus-5".into());
     screen.set_input("inspect the change");
     assert_eq!(screen.submit_input().as_deref(), Some("inspect the change"));
@@ -664,9 +624,12 @@ fn cancellation_preserves_streamed_body_and_marks_the_turn_interrupted() {
         .map(|line| line.plain_text())
         .collect::<Vec<_>>()
         .join("\n");
+    // The answer chunk closed the reasoning window into its receipt before the
+    // cancellation, so the thought is present as that receipt rather than as
+    // the streamed text.
     assert!(
-        rendered.contains("I inspected the reducer."),
-        "interrupted reasoning disappeared: {rendered:?}"
+        rendered.contains("thought for"),
+        "the interrupted turn lost its thought receipt: {rendered:?}"
     );
     assert!(
         rendered.contains("The partial answer remains visible."),
@@ -1241,7 +1204,7 @@ fn repeated_width_changes_while_thinking_leave_one_footer() {
         let visible = driver.backend().visible_lines();
         let thinking_rows = visible
             .iter()
-            .filter(|row| row.contains("Thinking"))
+            .filter(|row| row.contains("contacting"))
             .count();
         let input_rows: Vec<_> = visible
             .iter()
@@ -2477,7 +2440,6 @@ fn state_band_counts_streaming_tool_arguments_as_model_activity() {
 #[test]
 fn a_blank_text_chunk_does_not_close_the_reasoning_window() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
     screen.set_input("build the browser shell");
     assert!(screen.submit_input().is_some());
 

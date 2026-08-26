@@ -1465,7 +1465,7 @@ impl Screen {
     /// from the same live-content transitions as the transcript renderer, so
     /// the UI does not need an engine event or an engine state dependency.
     pub(crate) fn llm_phase_label(&self) -> Option<&'static str> {
-        if !self.experiments.phased_llm_live() || !self.is_busy() {
+        if !self.is_busy() {
             return None;
         }
         match self.live() {
@@ -2437,10 +2437,7 @@ impl Screen {
         self.tick = 0;
         self.reasoning_started_tick = None;
         self.model_updated_tick = None;
-        let detail = self
-            .experiments
-            .phased_llm_live()
-            .then(|| self.spinner_detail());
+        let detail = Some(self.spinner_detail());
         self.transcript.cement(LiveContent::Echo(input.clone()));
         self.transcript.replace_live(LiveContent::Spinner {
             label: "Thinking".to_string(),
@@ -3371,10 +3368,11 @@ mod tests {
 
         screen.on_text_chunk("A real answer starts here.".to_string());
         assert_eq!(screen.transcript().cemented().len(), 1);
-        assert_eq!(
+        // The first chunk carrying text closes the window into a receipt.
+        assert!(matches!(
             screen.transcript().cemented()[0].content,
-            LiveContent::Reasoning("reasoning".into())
-        );
+            LiveContent::ThoughtReceipt(_)
+        ));
         assert_eq!(
             screen.transcript().live(),
             &LiveContent::Markdown("A real answer starts here.".to_string())
@@ -3395,7 +3393,7 @@ mod tests {
             screen.transcript().live(),
             &LiveContent::Spinner {
                 label: "Thinking".to_string(),
-                detail: None,
+                detail: Some(screen.spinner_detail()),
             }
         );
         assert!(screen.is_busy());

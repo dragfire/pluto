@@ -552,14 +552,13 @@ mod tests {
     #[test]
     fn apply_config_sets_experiments_on_the_model() {
         let mut state = UiState::new(test_registry());
-        let experiments = Experiments::with(&[Experiment::PhasedLlmLive]);
+        let experiments = Experiments::with(&[Experiment::StateBand]);
         state.apply_config(ConfigDefaults {
             experiments,
             ..ConfigDefaults::default()
         });
 
-        assert!(state.screen().experiments().phased_llm_live());
-        assert!(!state.screen().experiments().state_band());
+        assert!(state.screen().experiments().state_band());
     }
 
     fn state_with_completed_plan() -> UiState {
@@ -1116,10 +1115,10 @@ mod tests {
     }
 
     #[test]
-    fn phased_llm_live_transitions_from_connecting_to_receipted_reasoning() {
+    fn a_turn_transitions_from_connecting_to_receipted_reasoning() {
         let mut state = UiState::new(test_registry());
         state.apply_config(ConfigDefaults {
-            experiments: Experiments::with(&[Experiment::PhasedLlmLive]),
+            experiments: Experiments::default(),
             ..ConfigDefaults::default()
         });
         state

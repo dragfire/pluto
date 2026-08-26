@@ -4,8 +4,8 @@
 Implemented 2026-08-22. Phases 1–6 are shipped. Phase 7 (graduation and
 retirement) is **in progress**: the retirement graveyard (§7.3) landed on
 2026-08-26 together with the first graduations: `unified-pickers`,
-`palette-groups` and `terminal-blocks` → Default. `phased-llm-live` and
-`state-band` are still flagged.
+`palette-groups`, `terminal-blocks` and `phased-llm-live` → Default.
+`state-band` is the last flag.
 
 `terminal-blocks` graduated without the live budget stop and live fault §7.5
 asked for. The evidence that replaced it: its off path was not merely older

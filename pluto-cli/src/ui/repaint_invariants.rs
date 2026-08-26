@@ -47,7 +47,6 @@ proptest! {
         // broad layout/step sweep.
         experiments in prop_oneof![
             Just(Experiments::default()),
-            Just(Experiments::with(&[Experiment::PhasedLlmLive])),
             Just(Experiments::with(&[Experiment::StateBand])),
         ],
     ) {
