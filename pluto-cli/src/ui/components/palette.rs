@@ -87,10 +87,7 @@ fn render_unified_palette(ctx: &mut ViewContext) {
             width,
             ctx.theme.muted,
         ));
-        if screen.experiments().palette_groups()
-            && palette.path.is_root()
-            && palette.argument_command.is_none()
-        {
+        if palette.path.is_root() && palette.argument_command.is_none() {
             ctx.push_line(palette_message(
                 &format!("  ↵ sends {:?} to the model as text", screen.input_chars()),
                 width,
@@ -119,7 +116,7 @@ fn render_unified_palette(ctx: &mut ViewContext) {
         .max()
         .unwrap_or(0);
     let prefix = screen.palette_prefix();
-    if screen.experiments().palette_groups() && palette.argument_command.is_none() {
+    if palette.argument_command.is_none() {
         // Candidate indices belong to the reducer's ranked list. The group
         // headings below are renderer-only, so inserting them cannot change
         // the index Enter dispatches.

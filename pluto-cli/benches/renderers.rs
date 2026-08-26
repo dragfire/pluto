@@ -12,7 +12,7 @@ use pluto_tui::geometry::Size;
 
 const CASES: [(Workload, &str); 30] = [
     (Workload::Keystroke, "keystroke"),
-    (Workload::PaletteGroups, "palette-groups"),
+    (Workload::PaletteSearch, "palette-search"),
     (Workload::BracketedPaste, "bracketed-paste"),
     (Workload::ExitConfirmation, "exit-confirmation"),
     (Workload::StreamingMarkdown, "markdown"),

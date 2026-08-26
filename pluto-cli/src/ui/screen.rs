@@ -850,8 +850,6 @@ pub struct PaletteState {
     pub selected: usize,
     /// Stable row identity retained across filtering and refreshes.
     pub selected_key: Option<CompletionItem>,
-    /// Previous index used when the selected key disappears.
-    pub index_hint: usize,
     /// Command whose enum values are currently being completed.
     pub argument_command: Option<CommandId>,
     /// True when Esc explicitly hid the palette for the current input.
@@ -2007,7 +2005,6 @@ impl Screen {
             path: CommandPath::root(),
             selected: 0,
             selected_key: None,
-            index_hint: 0,
             argument_command: None,
             dismissed: false,
             statusline_editor: true,
@@ -2035,13 +2032,7 @@ impl Screen {
         }
         let prefix = self.palette_prefix();
         palette.argument_command.as_ref().map_or_else(
-            || {
-                if self.experiments.palette_groups() {
-                    registry.palette_completion(&palette.path, prefix)
-                } else {
-                    registry.completion(&palette.path, prefix)
-                }
-            },
+            || registry.palette_completion(&palette.path, prefix),
             |command| registry.argument_values(command, prefix),
         )
     }
@@ -2110,11 +2101,9 @@ impl Screen {
     }
 
     pub(crate) fn palette_root_no_match(&self, registry: &CommandRegistry) -> bool {
-        self.experiments.palette_groups()
-            && self
-                .palette
-                .as_ref()
-                .is_some_and(|palette| palette.path.is_root() && palette.argument_command.is_none())
+        self.palette
+            .as_ref()
+            .is_some_and(|palette| palette.path.is_root() && palette.argument_command.is_none())
             && self.palette_visible()
             && self.palette_candidates_with_registry(registry).is_empty()
     }
@@ -2175,7 +2164,6 @@ impl Screen {
         let Some(palette) = self.palette.as_mut() else {
             return;
         };
-        palette.index_hint = selected;
         palette.selected = selected;
         palette.selected_key = selected_key;
     }
@@ -2222,7 +2210,6 @@ impl Screen {
                     path: descriptor.path().clone(),
                     selected: 0,
                     selected_key: None,
-                    index_hint: 0,
                     argument_command: None,
                     dismissed: false,
                     statusline_editor: false,
@@ -2237,7 +2224,6 @@ impl Screen {
                         path: CommandPath::root(),
                         selected: 0,
                         selected_key: None,
-                        index_hint: 0,
                         argument_command: None,
                         dismissed: false,
                         statusline_editor: true,
@@ -2265,7 +2251,6 @@ impl Screen {
                         path: descriptor.path().clone(),
                         selected: 0,
                         selected_key: None,
-                        index_hint: 0,
                         argument_command: Some(command),
                         dismissed: false,
                         statusline_editor: false,
@@ -2299,7 +2284,6 @@ impl Screen {
         palette.path = parent;
         palette.argument_command = None;
         palette.selected = 0;
-        palette.index_hint = 0;
         palette.selected_key = None;
         palette.dismissed = false;
         self.input = if palette.path.is_root() {
@@ -2372,17 +2356,12 @@ impl Screen {
             .palette
             .as_ref()
             .and_then(|palette| palette.selected_key.clone());
-        let old_hint = self
-            .palette
-            .as_ref()
-            .map_or(0, |palette| palette.index_hint);
         let should_open = self.palette.is_none();
         if should_open {
             self.palette = Some(PaletteState {
                 path: desired_path.clone(),
                 selected: 0,
                 selected_key: None,
-                index_hint: 0,
                 argument_command: argument_command.clone(),
                 dismissed: false,
                 statusline_editor: false,
@@ -2402,19 +2381,12 @@ impl Screen {
         let candidates = self.palette_candidates_with_registry(registry);
         let selected = old_selected
             .and_then(|key| candidates.iter().position(|candidate| candidate == &key))
-            .unwrap_or_else(|| {
-                if self.experiments.palette_groups() {
-                    self.palette_initial_selection(registry, &candidates)
-                } else {
-                    old_hint.min(candidates.len().saturating_sub(1))
-                }
-            });
+            .unwrap_or_else(|| self.palette_initial_selection(registry, &candidates));
         let selected_key = candidates.get(selected).cloned();
         let Some(palette) = self.palette.as_mut() else {
             return;
         };
         palette.selected = selected;
-        palette.index_hint = selected;
         palette.selected_key = selected_key;
     }
 
@@ -3897,6 +3869,11 @@ mod tests {
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 14);
+        // Drill in by name: the grouped root selects the first *available*
+        // row, which is not the group this test is about.
+        for character in "provider".chars() {
+            screen.push_char_with_registry(character, &registry);
+        }
         assert!(screen.palette_enter_with_registry(&registry));
         assert_eq!(screen.input_chars(), "/provider ");
         assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 1);

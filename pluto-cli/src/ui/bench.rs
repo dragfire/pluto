@@ -58,8 +58,8 @@ pub enum Workload {
     Keystroke,
     /// A fuzzy root-palette query through the same registry and view path used
     /// by production. This keeps grouped traversal and match allocations in
-    /// the recurring renderer workloads while the experiment is being tested.
-    PaletteGroups,
+    /// the recurring renderer workloads.
+    PaletteSearch,
     /// One multiline bracketed-paste event through the production reducer and
     /// frame path. This is intentionally one event: the terminal adapter no
     /// longer turns each pasted character into a separate repaint.
@@ -201,8 +201,7 @@ impl RenderCase {
                 screen.input = "hello worl".to_string();
                 screen.input.push('d');
             }
-            Workload::PaletteGroups => {
-                screen.set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
+            Workload::PaletteSearch => {
                 screen.set_input_with_registry("/t", &registry);
             }
             Workload::BracketedPaste => {
@@ -1301,10 +1300,10 @@ mod tests {
     }
 
     #[test]
-    fn palette_groups_workload_exercises_the_gated_root_path() {
+    fn palette_search_workload_exercises_the_grouped_root_path() {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
-            Workload::PaletteGroups,
+            Workload::PaletteSearch,
             UiLayout::Transcript,
             Size::new(120, 40),
             registry,

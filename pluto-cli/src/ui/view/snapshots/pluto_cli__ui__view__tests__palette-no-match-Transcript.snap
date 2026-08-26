@@ -6,6 +6,7 @@ expression: "text.join(\"\\n\")"
 Command palette /expand
 ↑↓ navigate • →/Enter open • ← back • Tab complete • Esc cancel
 
+CONFIGURE
 › expand  expand tool output
 ────────────────────────────────────────────────────────────────────────────────
 ╭──────────────────────────────────────────────────────────────────────────────╮

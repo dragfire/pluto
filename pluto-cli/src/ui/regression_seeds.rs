@@ -49,7 +49,6 @@ fn palette_open_close_restores_transcript_after_full_height_surface() {
     let mut screen = Screen::new();
     screen.set_experiments(Experiments::with(&[
         Experiment::PhasedLlmLive,
-        Experiment::PaletteGroups,
         Experiment::StateBand,
     ]));
     screen.set_activity_detail(ActivityDetail::Compact);
@@ -283,9 +282,6 @@ fn cancelling_file_argument_assembly_clears_the_preparation_receipt() {
 #[test]
 fn palette_group_headers_do_not_shift_reducer_selection() {
     let mut state = UiState::new(test_registry());
-    state
-        .screen_mut()
-        .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
     state.screen_mut().set_input("/");
     for _ in 0..12 {
         state.reduce(UiEvent::Key(Key::Down));
@@ -320,9 +316,6 @@ fn filtering_an_overflowing_palette_uses_an_absolute_repaint() {
     let size = Size::new(120, 24);
     let registry = test_registry();
     let mut state = UiState::new(registry);
-    state
-        .screen_mut()
-        .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
     state.start_session("palette-filter").unwrap();
 
     let compiler = FrameCompiler::new(Theme::dark());
@@ -363,7 +356,6 @@ fn filtering_an_overflowing_palette_uses_an_absolute_repaint() {
 fn refused_palette_rows_do_not_advertise_a_second_stage() {
     let registry = test_registry();
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
     screen.set_input_with_registry("work in progress", &registry);
     assert_eq!(screen.submit_input().as_deref(), Some("work in progress"));
     screen.set_input_with_registry("/", &registry);
@@ -396,7 +388,6 @@ fn refused_palette_rows_do_not_advertise_a_second_stage() {
 fn unified_palette_keeps_selection_and_second_stage_glyphs_distinct() {
     let registry = test_registry();
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
     screen.set_input_with_registry("/resume", &registry);
 
     let rows = view::layout_with_registry(&screen, 80, 24, &Theme::dark(), &registry)

@@ -6,20 +6,23 @@ expression: "text.join(\"\\n\")"
 [38;2;127;180;202mCommand palette [39m[38;2;131;130;121m(type to search)[39m
 ↑↓ navigate • →/Enter open • ← back • Tab complete • Esc cancel
 
-[7m[38;2;220;215;186m› provider     [39m[38;2;131;130;121mmanage providers  ▸[39m[0m
+[38;2;131;130;121mSESSION[39m
+[7m[38;2;220;215;186m› resume       [39m[38;2;131;130;121mresume a past session  ▸[39m[0m
+[38;2;220;215;186m  diff         [39m[38;2;131;130;121mshow this session's workspace changes[39m
+[38;2;220;215;186m  quit         [39m[38;2;131;130;121mexit pluto[39m
+[38;2;220;215;186m  clear        [39m[38;2;131;130;121mclear the transcript[39m
+[38;2;131;130;121mCONFIGURE[39m
+[38;2;220;215;186m  provider     [39m[38;2;131;130;121mmanage providers  ▸[39m
 [38;2;220;215;186m  theme        [39m[38;2;131;130;121mchoose a theme  ▸[39m
 [38;2;220;215;186m  agent        [39m[38;2;131;130;121mchoose an agent  ▸[39m
 [38;2;220;215;186m  layout       [39m[38;2;131;130;121mchoose a layout  ▸[39m
 [38;2;220;215;186m  statusline   [39m[38;2;131;130;121mshow or hide status-line segments  ▸[39m
-[38;2;220;215;186m  yolo         [39m[38;2;131;130;121mauto-approve host tool execution  ⚠[39m
 [38;2;220;215;186m  activity     [39m[38;2;131;130;121mchoose activity detail  ▸[39m
 [38;2;220;215;186m  compact      [39m[38;2;131;130;121mchoose conversation compaction  ▸[39m
 [38;2;220;215;186m  expand       [39m[38;2;131;130;121mexpand tool output[39m
-[38;2;220;215;186m  resume       [39m[38;2;131;130;121mresume a past session  ▸[39m
-[38;2;220;215;186m  diff         [39m[38;2;131;130;121mshow this session's workspace changes[39m
+[38;2;131;130;121mSAFETY[39m
+[38;2;220;215;186m  yolo         [39m[38;2;131;130;121mauto-approve host tool execution  ⚠[39m
 [38;2;220;215;186m  permissions  [39m[38;2;131;130;121mreview and revoke saved approvals  ▸[39m
-[38;2;220;215;186m  quit         [39m[38;2;131;130;121mexit pluto[39m
-[38;2;220;215;186m  clear        [39m[38;2;131;130;121mclear the transcript[39m
 ────────────────────────────────────────────────────────────────────────────────
 [38;2;131;130;121m╭──────────────────────────────────────────────────────────────────────────────╮[39m
 [38;2;131;130;121m│ [39m[38;2;255;160;102m[1m❯[0m[38;2;255;160;102m /[39m[38;2;131;130;121m                                                                          │[39m

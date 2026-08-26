@@ -2191,6 +2191,14 @@ mod tests {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("/");
         assert!(state.screen().palette().is_some());
+        // The grouped root opens on the first *available* row, which is a
+        // leaf. Right opens groups only, so it must be inert here — drill in
+        // by name instead.
+        assert!(state.reduce(UiEvent::Key(Key::Right)).is_empty());
+        assert_eq!(state.screen().input_chars(), "/");
+        for character in "provider".chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
+        }
         assert!(state.reduce(UiEvent::Key(Key::Right)).is_empty());
         assert_eq!(state.screen().input_chars(), "/provider ");
         assert!(state.reduce(UiEvent::Key(Key::Left)).is_empty());
@@ -2238,7 +2246,7 @@ mod tests {
     #[test]
     fn palette_enter_executes_leaf_but_group_enter_only_drills_down() {
         let mut state = UiState::new(test_registry());
-        state.screen_mut().set_input("/");
+        state.screen_mut().set_input("/provider");
         assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
         assert_eq!(state.screen().input_chars(), "/provider ");
         let mut leaf_state = UiState::new(test_registry());
@@ -2253,11 +2261,8 @@ mod tests {
     /// crosses the inserted headers and must dispatch the selected command,
     /// not the row above it.
     #[test]
-    fn palette_groups_selection_crosses_a_header_and_dispatches_the_selected_command() {
+    fn palette_root_selection_crosses_a_header_and_dispatches_the_selected_command() {
         let mut state = UiState::new(test_registry());
-        state
-            .screen_mut()
-            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
         state.screen_mut().set_input("/");
         for _ in 0..12 {
             state.reduce(UiEvent::Key(Key::Down));
@@ -2273,11 +2278,8 @@ mod tests {
     /// in display order. This drives the actual key path so a rank-ordered
     /// list cannot make Down appear to move upward across the section header.
     #[test]
-    fn palette_groups_filtered_navigation_follows_display_order() {
+    fn palette_root_filtered_navigation_follows_display_order() {
         let mut state = UiState::new(test_registry());
-        state
-            .screen_mut()
-            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
         state.screen_mut().set_input("/t");
 
         let selected = |state: &UiState| state.screen().palette().expect("palette open").selected;
@@ -2303,11 +2305,8 @@ mod tests {
     }
 
     #[test]
-    fn palette_groups_busy_starts_on_the_first_available_command() {
+    fn palette_root_busy_starts_on_the_first_available_command() {
         let mut state = UiState::new(test_registry());
-        state
-            .screen_mut()
-            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
         state.screen_mut().set_input("run");
         assert_eq!(state.screen_mut().submit_input().as_deref(), Some("run"));
         state.screen_mut().set_input("/");
@@ -2322,11 +2321,8 @@ mod tests {
     /// over the candidate list at both ends. Drive both crossings into Enter
     /// so a highlight-only test cannot miss an off-by-one dispatch.
     #[test]
-    fn palette_groups_selection_wraps_at_both_ends_without_dispatching_a_header() {
+    fn palette_root_selection_wraps_at_both_ends_without_dispatching_a_header() {
         let mut state = UiState::new(test_registry());
-        state
-            .screen_mut()
-            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
         state.screen_mut().set_input("/");
         state.reduce(UiEvent::Key(Key::Up));
         assert_eq!(
@@ -2335,9 +2331,6 @@ mod tests {
         );
 
         let mut group_state = UiState::new(test_registry());
-        group_state
-            .screen_mut()
-            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
         group_state.screen_mut().set_input("/");
         group_state.reduce(UiEvent::Key(Key::Up));
         group_state.reduce(UiEvent::Key(Key::Down));
@@ -2348,11 +2341,8 @@ mod tests {
     }
 
     #[test]
-    fn palette_groups_refuses_turn_destructive_commands_but_queues_agent_switches() {
+    fn palette_root_refuses_turn_destructive_commands_but_queues_agent_switches() {
         let mut state = UiState::new(test_registry());
-        state
-            .screen_mut()
-            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
         state.screen_mut().set_input("run");
         assert_eq!(state.screen_mut().submit_input().as_deref(), Some("run"));
 
@@ -2374,11 +2364,8 @@ mod tests {
     /// This drives the reducer entry point rather than calling `submit_input`
     /// with the value whose treatment is under test.
     #[test]
-    fn palette_groups_no_match_sends_the_slash_text_as_a_prompt() {
+    fn palette_root_no_match_sends_the_slash_text_as_a_prompt() {
         let mut state = UiState::new(test_registry());
-        state
-            .screen_mut()
-            .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
         for character in "/retry".chars() {
             state.reduce(UiEvent::Key(Key::Char(character)));
         }
@@ -2422,18 +2409,13 @@ mod tests {
     #[test]
     fn selecting_statusline_from_the_root_palette_leaves_the_editor_open() {
         let mut state = UiState::new(test_registry());
-        // Four downs: the provider submenu and the other root entries precede
-        // `/statusline` in registry order.
-        for key in [
-            Key::Char('/'),
-            Key::Down,
-            Key::Down,
-            Key::Down,
-            Key::Down,
-            Key::Enter,
-        ] {
-            state.reduce(UiEvent::Key(key));
+        // Typed rather than counted in Downs: the grouped root's row order is
+        // the section vocabulary's to change, and a test that counts keystrokes
+        // to reach a command breaks on every regrouping without a real defect.
+        for character in "/statusline".chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
         }
+        state.reduce(UiEvent::Key(Key::Enter));
         assert!(state.screen().statusline_editor());
         assert_eq!(state.screen().input_chars(), "/statusline ");
     }

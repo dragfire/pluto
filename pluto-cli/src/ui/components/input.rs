@@ -237,10 +237,13 @@ mod tests {
     fn command_errors_are_preserved_dismissed_and_cleared_by_editing() {
         let registry = test_registry();
         let mut state = UiState::new(registry);
-        for key in [Key::Char('/'), Key::Char('n'), Key::Char('o'), Key::Enter] {
-            state.reduce(UiEvent::Key(key));
+        // An unmatched slash query is sent to the model, so it is no longer a
+        // command error. A *matched* command with a bad argument still is.
+        for character in "/theme nosuchtheme".chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
         }
-        assert_eq!(state.screen().input_chars(), "/no");
+        state.reduce(UiEvent::Key(Key::Enter));
+        assert_eq!(state.screen().input_chars(), "/theme nosuchtheme");
         assert!(state.screen().command_error().is_some());
         state.reduce(UiEvent::Key(Key::Esc));
         assert!(

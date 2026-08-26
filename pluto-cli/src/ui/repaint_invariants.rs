@@ -49,7 +49,6 @@ proptest! {
             Just(Experiments::default()),
             Just(Experiments::with(&[Experiment::PhasedLlmLive])),
             Just(Experiments::with(&[Experiment::TerminalBlocks])),
-            Just(Experiments::with(&[Experiment::PaletteGroups])),
             Just(Experiments::with(&[Experiment::StateBand])),
         ],
     ) {

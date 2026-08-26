@@ -3,9 +3,9 @@
 ## Status
 Implemented 2026-08-22. Phases 1–6 are shipped. Phase 7 (graduation and
 retirement) is **in progress**: the retirement graveyard (§7.3) landed on
-2026-08-26 together with the first graduation, `unified-pickers` → Default.
-`phased-llm-live`, `terminal-blocks`, `palette-groups` and `state-band` are
-still flagged.
+2026-08-26 together with the first graduations, `unified-pickers` and
+`palette-groups` → Default. `phased-llm-live`, `terminal-blocks` and
+`state-band` are still flagged.
 
 The graveyard did not land on its own as §7.7 assumed: with nothing yet
 retired, `RETIRED` would have been an empty table and `RetiredAs` dead code
