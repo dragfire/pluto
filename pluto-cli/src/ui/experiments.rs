@@ -12,8 +12,6 @@ use std::fmt;
 pub enum Experiment {
     /// Distinct live renderings for connecting, reasoning, and streaming.
     PhasedLlmLive,
-    /// Budget-exhausted and faulted render as blocks, not transcript prose.
-    TerminalBlocks,
     /// Pinned state rows above the composer.
     StateBand,
 }
@@ -21,12 +19,11 @@ pub enum Experiment {
 impl Experiment {
     /// Every registered experiment, in the order used for exhaustive tests and
     /// the human-readable known-name list.
-    pub const ALL: [Self; 3] = [Self::PhasedLlmLive, Self::TerminalBlocks, Self::StateBand];
+    pub const ALL: [Self; 2] = [Self::PhasedLlmLive, Self::StateBand];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::PhasedLlmLive => "phased-llm-live",
-            Self::TerminalBlocks => "terminal-blocks",
             Self::StateBand => "state-band",
         }
     }
@@ -37,7 +34,6 @@ impl Experiment {
     pub fn from_label(label: &str) -> Option<Self> {
         match label {
             "phased-llm-live" => Some(Self::PhasedLlmLive),
-            "terminal-blocks" => Some(Self::TerminalBlocks),
             "state-band" => Some(Self::StateBand),
             _ => None,
         }
@@ -67,6 +63,8 @@ const RETIRED: &[(&str, RetiredAs)] = &[
     ("unified-pickers", RetiredAs::Default),
     // retired 2026-08-26; remove after 2027-08-26
     ("palette-groups", RetiredAs::Default),
+    // retired 2026-08-26; remove after 2027-08-26
+    ("terminal-blocks", RetiredAs::Default),
 ];
 
 /// A configured label that named a shipped experiment. Turns nothing on, and
@@ -201,7 +199,6 @@ impl fmt::Display for ExperimentSource {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Experiments {
     phased_llm_live: bool,
-    terminal_blocks: bool,
     state_band: bool,
 }
 
@@ -264,7 +261,6 @@ impl Experiments {
         match Experiment::from_label(label) {
             Some(experiment) => match experiment {
                 Experiment::PhasedLlmLive => experiments.phased_llm_live = true,
-                Experiment::TerminalBlocks => experiments.terminal_blocks = true,
                 Experiment::StateBand => experiments.state_band = true,
             },
             None => unknown.push(ExperimentNotice::Unknown(UnknownExperiment::new(
@@ -276,17 +272,12 @@ impl Experiments {
     pub fn enabled(self, experiment: Experiment) -> bool {
         match experiment {
             Experiment::PhasedLlmLive => self.phased_llm_live,
-            Experiment::TerminalBlocks => self.terminal_blocks,
             Experiment::StateBand => self.state_band,
         }
     }
 
     pub fn phased_llm_live(self) -> bool {
         self.phased_llm_live
-    }
-
-    pub fn terminal_blocks(self) -> bool {
-        self.terminal_blocks
     }
 
     pub fn state_band(self) -> bool {
@@ -301,7 +292,6 @@ impl Experiments {
         for experiment in experiments {
             match experiment {
                 Experiment::PhasedLlmLive => resolved.phased_llm_live = true,
-                Experiment::TerminalBlocks => resolved.terminal_blocks = true,
                 Experiment::StateBand => resolved.state_band = true,
             }
         }

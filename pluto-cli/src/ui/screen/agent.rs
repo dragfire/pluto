@@ -7,7 +7,6 @@ use pluto_engine::agent::{
     AgentEvent, BudgetKind, BudgetUsage, BudgetWarning, ToolBatchCall, ToolStatus,
 };
 
-use crate::ui::contract::format_whole_seconds;
 use crate::ui::plan::{PlanExtractError, extract_plan_artifact};
 use crate::ui::toolview;
 
@@ -248,26 +247,15 @@ impl Screen {
         self.modals.close_approval();
     }
 
-    /// A fault ends the turn. Under `terminal-blocks` it is *cemented* rather
-    /// than left live: the block tells the user to send a follow-up to resume,
-    /// and the next submission replaces the live region — so a live fault block
-    /// deletes itself the moment the user does the one thing it asks for. The
-    /// budget block beside it already cements, and two terminal events that
-    /// disagree about whether they survive their own recovery is the
-    /// inconsistency this pair exists to remove.
-    ///
-    /// The off path keeps the live `Error` exactly as it shipped.
+    /// A fault ends the turn, and is *cemented* rather than left live: the
+    /// block tells the user to send a follow-up to resume, and the next
+    /// submission replaces the live region — so a live fault block deletes
+    /// itself the moment the user does the one thing it asks for. The budget
+    /// block beside it cements too; two terminal events that disagree about
+    /// whether they survive their own recovery is the inconsistency this pair
+    /// exists to remove.
     pub fn on_error(&mut self, message: String) {
-        if self.experiments.terminal_blocks() {
-            self.cement_terminal(LiveContent::Error(message));
-            return;
-        }
-        self.transcript.settle_and_cement();
-        self.transcript.replace_live(LiveContent::Error(message));
-        self.reasoning_started_tick = None;
-        self.model_updated_tick = None;
-        self.busy = BusyState::Idle;
-        self.modals.close_approval();
+        self.cement_terminal(LiveContent::Error(message));
     }
 
     /// A notice ends the turn, so it clears the same in-flight state
@@ -301,19 +289,14 @@ impl Screen {
     /// a stopped prompt turn is the failure mode this shares with every other
     /// terminal event.
     pub fn on_budget_exhausted(&mut self, kind: BudgetKind, limit: u64, usage: &BudgetUsage) {
-        // The experiment changes the rendering, never the routing: both arms
-        // go through `cement_terminal`, so an aborted tool call cannot keep
-        // rendering as running under a stopped turn on either path.
-        let content = if self.experiments.terminal_blocks() {
-            LiveContent::BudgetExhausted {
-                kind,
-                limit,
-                usage: *usage,
-            }
-        } else {
-            LiveContent::Notice(budget_exhausted_message(kind, limit, usage))
-        };
-        self.cement_terminal(content);
+        // Routed through `cement_terminal` like every other terminal event, so
+        // an aborted tool call cannot keep rendering as running under a
+        // stopped turn.
+        self.cement_terminal(LiveContent::BudgetExhausted {
+            kind,
+            limit,
+            usage: *usage,
+        });
     }
 
     /// Nonterminal, so it deliberately does *not* go through `on_notice`: the
@@ -329,33 +312,4 @@ impl Screen {
         self.input_tokens = self.input_tokens.saturating_add(input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(output_tokens);
     }
-}
-
-/// What the user is told when a prompt turn runs out of budget.
-///
-/// Every dimension reports the limit that was hit *and* what was spent, because
-/// the two together are what make the message actionable. For model requests the
-/// calls-per-model-request ratio is the actionable part: a run that batched well
-/// and still ran out needs a larger limit, while one that spent a model request
-/// per call ran out because it serialized independent work, and raising the
-/// limit would only buy more of the same.
-fn budget_exhausted_message(kind: BudgetKind, limit: u64, usage: &BudgetUsage) -> String {
-    let detail = match kind {
-        BudgetKind::ModelRequests => format!(
-            "reached its limit of {limit} model requests after {} tool calls ({:.1} per model request)",
-            usage.tool_calls,
-            usage.calls_per_model_request()
-        ),
-        BudgetKind::ActiveTime => format!(
-            "reached its active-time limit of {} after {} model requests and {} tool calls",
-            format_whole_seconds(limit),
-            usage.model_requests,
-            usage.tool_calls
-        ),
-        BudgetKind::TotalTokens => format!(
-            "reached its limit of {limit} tokens after {} model requests ({} in, {} out)",
-            usage.model_requests, usage.reported_input_tokens, usage.reported_output_tokens
-        ),
-    };
-    format!("Stopped: this request {detail}. Send a follow-up message to continue.")
 }

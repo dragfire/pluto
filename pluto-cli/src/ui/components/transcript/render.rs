@@ -1065,12 +1065,7 @@ fn render_item_with_policy_mode(
         LiveContent::ToolGroupExpanded { .. } => {
             unreachable!("expanded groups render via render_expanded_group")
         }
-        LiveContent::Error(message) if experiments.terminal_blocks() => {
-            render_fault_block(message, width, theme, layout)
-        }
-        LiveContent::Error(message) => {
-            rows(themed_wrapped(&format!("✗ {message}"), width, theme.error))
-        }
+        LiveContent::Error(message) => render_fault_block(message, width, theme, layout),
         LiveContent::BudgetExhausted { kind, limit, usage } => {
             render_budget_block(*kind, *limit, usage, width, theme, layout)
         }

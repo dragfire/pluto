@@ -939,15 +939,15 @@ async fn budget_exhaustion_restores_the_composer_and_permits_another_prompt() {
     session.send_enter().unwrap();
 
     let stopped = session.capture_until(TIMEOUT, |pane| {
-        pane.contains("Stopped:") && pane.contains("│ ❯")
+        pane.contains("STOPPED ·") && pane.contains("│ ❯")
     });
     assert!(
         stopped.contains("exhaust the budget"),
         "the prompt left the transcript:\n{stopped}"
     );
     assert!(
-        stopped.contains("Send a follow-up message to continue"),
-        "the notice does not say how to continue:\n{stopped}"
+        stopped.contains("send a follow-up to continue"),
+        "the block does not say how to continue:\n{stopped}"
     );
     assert!(
         stopped.contains("│ ❯") && !stopped.contains("Thinking"),

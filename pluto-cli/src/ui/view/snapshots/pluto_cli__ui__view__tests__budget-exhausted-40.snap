@@ -1,5 +1,5 @@
 ---
-source: pluto-cli/src/ui/view.rs
+source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
 ◉ >_ ◉  PLUTO
@@ -15,10 +15,11 @@ Tip: tip
 
 I started the rewrite and
 
-Stopped: this request reached its limit 
-of 800 model requests after 1600 tool 
-calls (2.0 per model request). Send a 
-follow-up message to continue.
+■ STOPPED · request budget
+  reached 800 model requests after 1600 
+  tool calls (2.0 per request)
+  work so far is saved · ↵ send a 
+  follow-up to continue
 
 ╭──────────────────────────────────────╮
 │ ❯                                    │

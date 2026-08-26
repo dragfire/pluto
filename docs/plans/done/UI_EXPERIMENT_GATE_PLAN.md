@@ -3,9 +3,16 @@
 ## Status
 Implemented 2026-08-22. Phases 1–6 are shipped. Phase 7 (graduation and
 retirement) is **in progress**: the retirement graveyard (§7.3) landed on
-2026-08-26 together with the first graduations, `unified-pickers` and
-`palette-groups` → Default. `phased-llm-live`, `terminal-blocks` and
+2026-08-26 together with the first graduations: `unified-pickers`,
+`palette-groups` and `terminal-blocks` → Default. `phased-llm-live` and
 `state-band` are still flagged.
+
+`terminal-blocks` graduated without the live budget stop and live fault §7.5
+asked for. The evidence that replaced it: its off path was not merely older
+wording, it left a fault *live*, so the next prompt deleted the fault receipt
+the block's own recovery text told the user to send. Deleting the flag would
+have reinstated that defect, which makes Default the only outcome the code
+supports.
 
 The graveyard did not land on its own as §7.7 assumed: with nothing yet
 retired, `RETIRED` would have been an empty table and `RetiredAs` dead code

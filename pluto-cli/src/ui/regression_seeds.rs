@@ -933,12 +933,12 @@ fn budget_exhaustion_ends_the_turn_without_losing_the_transcript() {
         "partial work disappeared: {rendered:?}"
     );
     assert!(
-        rendered.contains("active-time limit of 4h"),
-        "the notice must name the dimension and limit: {rendered:?}"
+        rendered.contains("reached 4h of active time"),
+        "the block must name the dimension and limit: {rendered:?}"
     );
     assert!(
-        rendered.contains("Send a follow-up message to continue"),
-        "the notice must say how to continue: {rendered:?}"
+        rendered.contains("send a follow-up to continue"),
+        "the block must say how to continue: {rendered:?}"
     );
     assert!(
         rendered.contains("│ ❯"),
@@ -2202,21 +2202,17 @@ fn compact_heading_does_not_churn_across_a_reasoning_burst() {
 
 /// A budget stop must not leave a tool row rendering as running.
 ///
-/// `terminal-blocks` changes what a budget stop *looks* like, and the obvious
-/// way to write that — a second handler that cements the block directly — skips
-/// `end_turn_dispatch`. The turn is over, the composer is editable, and a call
-/// that was aborted without ever reporting a result keeps spinning above it.
-/// Both paths therefore go through one `cement_terminal`; this seed asserts the
-/// consequence on the rendered frame, where the user would actually see it,
-/// rather than on the transcript state the handler happens to touch.
+/// The obvious way to render a stop as a block — a handler that cements it
+/// directly — skips `end_turn_dispatch`. The turn is over, the composer is
+/// editable, and a call that was aborted without ever reporting a result keeps
+/// spinning above it. Every terminal event therefore goes through one
+/// `cement_terminal`; this seed asserts the consequence on the rendered frame,
+/// where the user would actually see it, rather than on the transcript state
+/// the handler happens to touch.
 #[test]
 fn a_budget_stop_never_leaves_a_tool_row_running() {
-    for experiments in [
-        Experiments::default(),
-        Experiments::with(&[Experiment::TerminalBlocks]),
-    ] {
+    {
         let mut screen = Screen::new();
-        screen.set_experiments(experiments);
         screen.set_activity_detail(crate::ui::screen::ActivityDetail::Verbose);
         screen.set_input("inspect the change");
         assert!(screen.submit_input().is_some());
@@ -2229,10 +2225,7 @@ fn a_budget_stop_never_leaves_a_tool_row_running() {
             .lines
             .iter()
             .any(|line| line.plain_text().contains("cargo test"));
-        assert!(
-            running,
-            "{experiments:?}: the in-flight call never rendered"
-        );
+        assert!(running, "the in-flight call never rendered");
 
         screen.on_event(AgentEvent::BudgetExhausted {
             kind: pluto_engine::agent::BudgetKind::ModelRequests,
@@ -2253,9 +2246,9 @@ fn a_budget_stop_never_leaves_a_tool_row_running() {
             .collect();
         assert!(
             !rows.iter().any(|row| row.contains("cargo test")),
-            "{experiments:?}: an aborted call still renders under a stopped turn: {rows:#?}"
+            "an aborted call still renders under a stopped turn: {rows:#?}"
         );
-        assert!(!screen.is_busy(), "{experiments:?}: the turn is still busy");
+        assert!(!screen.is_busy(), "the turn is still busy");
     }
 }
 

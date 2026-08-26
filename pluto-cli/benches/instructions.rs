@@ -65,15 +65,6 @@ fn compact_activity_quiet_model_case() -> RenderCase {
     )
 }
 
-fn terminal_blocks_case() -> RenderCase {
-    RenderCase::new(
-        Workload::TerminalBlocks,
-        UiLayout::Transcript,
-        Size::new(120, 40),
-        registry(),
-    )
-}
-
 fn keystroke_case() -> RenderCase {
     RenderCase::new(
         Workload::Keystroke,
@@ -108,7 +99,6 @@ fn bracketed_paste_case() -> RenderCase {
 #[bench::state_band(state_band_case())]
 #[bench::state_band_quiet_model(state_band_quiet_model_case())]
 #[bench::compact_activity_quiet_model(compact_activity_quiet_model_case())]
-#[bench::terminal_blocks(terminal_blocks_case())]
 #[bench::keystroke(keystroke_case())]
 #[bench::palette_search(palette_search_case())]
 #[bench::bracketed_paste(bracketed_paste_case())]

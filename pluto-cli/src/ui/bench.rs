@@ -102,16 +102,10 @@ pub enum Workload {
     LargeToolCancellation,
     /// An operation stopped by its budget after a completed tool batch and a
     /// partial answer. A distinct terminal shape from `LargeToolCancellation`:
-    /// it cements a multi-line notice *below* retained streamed content and
-    /// clears running tools in the same frame, so the repaint spans the live
-    /// region rather than replacing it.
+    /// it cements a bordered multi-row block *below* retained streamed content
+    /// and clears running tools in the same frame, so the repaint spans the
+    /// live region rather than replacing it.
     BudgetExhausted,
-    /// The same budget stop with `terminal-blocks` on. A distinct render
-    /// state, not a variant of the notice: the turn ends in a bordered
-    /// multi-row block instead of a wrapped paragraph, so the repaint volume
-    /// at turn end differs and the recurring renderer workloads must cover
-    /// both sides of the gate rather than only the shipped one.
-    TerminalBlocks,
     Overflow,
     Resize,
     /// Repeated `PromptTurnComplete` cycles with tall answers through the ordinary
@@ -374,39 +368,6 @@ impl RenderCase {
                 screen.on_event(AgentEvent::PromptTurnCancelled);
             }
             Workload::BudgetExhausted => {
-                screen.input = "audit every call site".to_string();
-                screen.submit_input();
-                screen.on_event(AgentEvent::ToolStarted {
-                    id: "search".into(),
-                    name: "search_files".into(),
-                    args: r#"{"pattern":"max_turns"}"#.into(),
-                });
-                screen.on_event(AgentEvent::ToolResult {
-                    id: "search".into(),
-                    name: "search_files".into(),
-                    output: (0..400)
-                        .map(|line| format!("pluto-engine/src/agent/runner.rs:{line}: match"))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    status: ToolStatus::Ok,
-                });
-                screen.on_text_chunk(
-                    "I have found the call sites and started rewriting them, but ".to_string(),
-                );
-                screen.on_event(AgentEvent::BudgetExhausted {
-                    kind: BudgetKind::ModelRequests,
-                    limit: 800,
-                    usage: BudgetUsage {
-                        model_requests: 800,
-                        active_millis: 3_600_000,
-                        tool_calls: 1_240,
-                        reported_input_tokens: 4_000_000,
-                        reported_output_tokens: 900_000,
-                    },
-                });
-            }
-            Workload::TerminalBlocks => {
-                screen.set_experiments(Experiments::with(&[Experiment::TerminalBlocks]));
                 screen.input = "audit every call site".to_string();
                 screen.submit_input();
                 screen.on_event(AgentEvent::ToolStarted {
@@ -1312,10 +1273,10 @@ mod tests {
     }
 
     #[test]
-    fn terminal_blocks_workload_exercises_the_gated_turn_end() {
+    fn budget_block_workload_exercises_the_turn_end() {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
-            Workload::TerminalBlocks,
+            Workload::BudgetExhausted,
             UiLayout::Transcript,
             Size::new(120, 40),
             registry,

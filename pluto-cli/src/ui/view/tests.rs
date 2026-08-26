@@ -1956,7 +1956,7 @@ fn golden_phased_llm_live_states() {
 }
 
 // -----------------------------------------------------------------------
-// terminal-blocks (Phase 3 of docs/plans/done/UI_EXPERIMENT_GATE_PLAN.md)
+// Terminal turn-outcome blocks (budget stop, fault)
 // -----------------------------------------------------------------------
 
 /// The two terminal events, as the engine actually reports them.
@@ -1999,64 +1999,12 @@ fn terminal_event_screen(
     screen
 }
 
-/// Wrapped prose compared as one string: the shipped notice is a paragraph the
-/// renderer rewraps at every width, so the row boundaries are not the contract.
-fn collapsed(rows: &[String]) -> String {
-    rows.join(" ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn frame_text(screen: &Screen, width: u16) -> Vec<String> {
     layout(screen, width, 24, &Theme::dark())
         .lines
         .iter()
         .map(|line| line.plain_text())
         .collect()
-}
-
-/// The production off path, driven end to end: the event reducer picks the
-/// shipped `LiveContent`, and the shipped renderer formats it. Both arms are
-/// load-bearing — mutating either the `terminal_blocks()` branch in
-/// `Screen::on_budget_exhausted` or the un-gated `Error`/`Notice` arms in
-/// `render_item_with_policy` must fail this test, not merely a golden.
-#[test]
-fn terminal_blocks_off_renders_the_shipped_notice_and_error() {
-    let budget = terminal_event_screen(
-        UiLayout::Transcript,
-        Experiments::default(),
-        budget_exhausted_event(),
-    );
-    assert!(matches!(
-        budget.cemented().last().map(|item| &item.content),
-        Some(LiveContent::Notice(_))
-    ));
-    let budget_text = collapsed(&frame_text(&budget, 80));
-    assert!(
-        budget_text.contains(
-            "Stopped: this request reached its limit of 800 model requests after 1600 tool \
-             calls (2.0 per model request). Send a follow-up message to continue."
-        ),
-        "{budget_text}"
-    );
-    assert!(!budget_text.contains("STOPPED ·"), "{budget_text}");
-
-    let faulted =
-        terminal_event_screen(UiLayout::Transcript, Experiments::default(), fault_event());
-    assert_eq!(
-        faulted.live(),
-        &LiveContent::Error("stream ended without a response".to_string())
-    );
-    let faulted_text = frame_text(&faulted, 80);
-    assert!(
-        faulted_text.contains(&"✗ stream ended without a response".to_string()),
-        "{faulted_text:?}"
-    );
-    assert!(
-        !faulted_text.iter().any(|row| row.contains("FAULTED")),
-        "{faulted_text:?}"
-    );
 }
 
 /// The fault block promises "send a follow-up to resume from saved history".
@@ -2067,11 +2015,8 @@ fn terminal_blocks_off_renders_the_shipped_notice_and_error() {
 /// deletion only happens on the second one.
 #[test]
 fn fault_block_survives_the_follow_up_it_advertises() {
-    let mut screen = terminal_event_screen(
-        UiLayout::Transcript,
-        Experiments::with(&[Experiment::TerminalBlocks]),
-        fault_event(),
-    );
+    let mut screen =
+        terminal_event_screen(UiLayout::Transcript, Experiments::default(), fault_event());
     assert!(
         frame_text(&screen, 80)
             .iter()
@@ -2094,23 +2039,13 @@ fn fault_block_survives_the_follow_up_it_advertises() {
 }
 
 /// Resize replay renders cemented history through a different entry point than
-/// the live tail. The fault block is the case that discriminates: its payload
-/// is the same `LiveContent::Error` on both sides of the gate, so only the
-/// policy reaching the replay renderer decides whether the replayed row is the
-/// block or the shipped one-liner. A replay that lost the policy would change
-/// the row count on resize, against append-only scrollback.
-///
-/// The budget block cannot stand in for this — `LiveContent::BudgetExhausted`
-/// only exists when the flag is on, so it renders the same however the replay
-/// path is parameterized, and a test written against it passes with the policy
-/// deliberately discarded.
+/// the live tail. The fault block is the case that discriminates: only the
+/// render policy reaching the replay renderer decides whether the replayed row
+/// carries the block's cause and recovery rows. A replay that lost the policy
+/// would change the row count on resize, against append-only scrollback.
 #[test]
 fn replayed_history_renders_the_fault_block_with_the_live_policy() {
-    let screen = terminal_event_screen(
-        UiLayout::Transcript,
-        Experiments::with(&[Experiment::TerminalBlocks]),
-        fault_event(),
-    );
+    let screen = terminal_event_screen(UiLayout::Transcript, Experiments::default(), fault_event());
     let (lines, _, _) =
         crate::ui::view::history::render_history_tail(&screen, 80, &Theme::dark(), None);
     let replayed: Vec<String> = lines.iter().map(|line| line.plain_text()).collect();
@@ -2126,13 +2061,13 @@ fn replayed_history_renders_the_fault_block_with_the_live_policy() {
     );
 }
 
-/// With the flag on the payload is structured, so `screen::agent` never
-/// formats the words and the renderer can vary them by width.
+/// The payload is structured, so `screen::agent` never formats the words and
+/// the renderer can vary them by width.
 #[test]
-fn terminal_blocks_on_cements_a_structured_budget_payload() {
+fn budget_stop_cements_a_structured_payload() {
     let screen = terminal_event_screen(
         UiLayout::Transcript,
-        Experiments::with(&[Experiment::TerminalBlocks]),
+        Experiments::default(),
         budget_exhausted_event(),
     );
     let Some(LiveContent::BudgetExhausted { kind, limit, usage }) =
@@ -2155,10 +2090,7 @@ fn terminal_blocks_on_cements_a_structured_budget_payload() {
 /// result would otherwise keep rendering as running under a stopped turn.
 #[test]
 fn terminal_events_clear_the_turn_identically_on_both_paths() {
-    for experiments in [
-        Experiments::default(),
-        Experiments::with(&[Experiment::TerminalBlocks]),
-    ] {
+    for experiments in [Experiments::default(), Experiments::default()] {
         for event in [budget_exhausted_event(), fault_event()] {
             let terminal = event.clone();
             let mut screen = Screen::new();
@@ -2200,7 +2132,7 @@ fn the_budget_block_never_uses_the_error_colour() {
     let theme = Theme::dark();
     let screen = terminal_event_screen(
         UiLayout::Transcript,
-        Experiments::with(&[Experiment::TerminalBlocks]),
+        Experiments::default(),
         budget_exhausted_event(),
     );
     let frame = layout(&screen, 80, 24, &theme);
@@ -2234,7 +2166,7 @@ fn terminal_blocks_keep_cause_and_recovery_at_twenty_columns() {
     let budget = frame_text(
         &terminal_event_screen(
             UiLayout::Transcript,
-            Experiments::with(&[Experiment::TerminalBlocks]),
+            Experiments::default(),
             budget_exhausted_event(),
         ),
         20,
@@ -2249,11 +2181,7 @@ fn terminal_blocks_keep_cause_and_recovery_at_twenty_columns() {
     );
 
     let faulted = frame_text(
-        &terminal_event_screen(
-            UiLayout::Transcript,
-            Experiments::with(&[Experiment::TerminalBlocks]),
-            fault_event(),
-        ),
+        &terminal_event_screen(UiLayout::Transcript, Experiments::default(), fault_event()),
         20,
     );
     assert!(faulted.contains(&"✗ FAULTED".to_string()), "{faulted:?}");
@@ -2267,31 +2195,30 @@ fn terminal_blocks_keep_cause_and_recovery_at_twenty_columns() {
     );
 }
 
-/// `terminal-blocks` is covered at the full width, at the narrow boundary, and
-/// in Zen, where the one-line grammar truncates the cause but must never drop
-/// the recovery row. These are new goldens; the shipped `budget-exhausted-40`
-/// remains the byte-level off-path contract.
+/// The turn-outcome blocks are covered at the full width, at the narrow
+/// boundary, and in Zen, where the one-line grammar truncates the cause but
+/// must never drop the recovery row.
 #[test]
-fn golden_terminal_blocks() {
-    let on = Experiments::with(&[Experiment::TerminalBlocks]);
+fn golden_turn_outcome_blocks() {
+    let on = Experiments::default();
     for (name, screen, width) in [
         (
-            "terminal-block-budget-80",
+            "budget-block-80",
             terminal_event_screen(UiLayout::Transcript, on, budget_exhausted_event()),
             80u16,
         ),
         (
-            "terminal-block-budget-20",
+            "budget-block-20",
             terminal_event_screen(UiLayout::Transcript, on, budget_exhausted_event()),
             20,
         ),
         (
-            "terminal-block-faulted-80",
+            "fault-block-80",
             terminal_event_screen(UiLayout::Transcript, on, fault_event()),
             80,
         ),
         (
-            "terminal-block-faulted-Zen-40",
+            "fault-block-Zen-40",
             terminal_event_screen(UiLayout::Zen, on, fault_event()),
             40,
         ),
@@ -2542,7 +2469,7 @@ fn state_band_bounds_every_variable_height_state_above_the_composer() {
 
     let mut fault = terminal_event_screen(
         UiLayout::Transcript,
-        Experiments::with(&[Experiment::StateBand, Experiment::TerminalBlocks]),
+        Experiments::with(&[Experiment::StateBand]),
         fault_event(),
     );
     fault.set_input("resume from the saved history");
@@ -2603,7 +2530,7 @@ fn state_band_phase_has_one_owner_in_transcript_and_status() {
 fn state_band_moves_current_terminal_block_without_duplication() {
     let mut fault = terminal_event_screen(
         UiLayout::Transcript,
-        Experiments::with(&[Experiment::StateBand, Experiment::TerminalBlocks]),
+        Experiments::with(&[Experiment::StateBand]),
         fault_event(),
     );
     let in_band = layout(&fault, 80, 24, &Theme::dark());
