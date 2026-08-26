@@ -124,6 +124,28 @@ pub enum Region {
     Status,
 }
 
+impl Region {
+    /// Whether this region is a volatile overlay: transient chrome that can
+    /// fill the viewport and push cemented transcript rows into native
+    /// scrollback. Closing one must restore the visible history absolutely,
+    /// because there is no longer a relative tail on screen to rewind over.
+    ///
+    /// Matched exhaustively on purpose: a new region has to answer this
+    /// question here rather than silently inherit `false` and get the relative
+    /// repaint path that this classification exists to avoid.
+    pub fn is_volatile_overlay(self) -> bool {
+        match self {
+            Self::Palette => true,
+            // The state band is volatile but bounded — it renders immediately
+            // above the composer and cannot displace the transcript.
+            Self::StateBand => false,
+            Self::Cement | Self::Live | Self::InputChrome | Self::InputContent | Self::Status => {
+                false
+            }
+        }
+    }
+}
+
 /// A fully laid-out terminal line: a region tag plus a run of spans. The line
 /// may carry its own attributes (e.g. reverse-video for a selected palette
 /// row), which the encoder wraps around the whole line.

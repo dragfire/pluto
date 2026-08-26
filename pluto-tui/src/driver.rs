@@ -117,19 +117,25 @@ impl<B: Backend> FrameDriver<B> {
         let prev_live = live_lines(prev);
         let next_live = live_lines(frame);
         // A live surface that filled the viewport can move existing cement into
-        // native scrollback even when it was not technically overflowing. A
-        // palette is the common case: closing it must restore the transcript
-        // from the canonical frame rather than trying to rewind a shorter
-        // relative tail over rows that are no longer on screen. Reflow only on
-        // the way back to a shorter tail: opening the surface may legitimately
-        // append cement to native scrollback, but must not purge that history.
+        // native scrollback even when it was not technically overflowing.
+        // Closing such an overlay must restore the transcript from the
+        // canonical frame rather than trying to rewind a shorter relative tail
+        // over rows that are no longer on screen. Which regions behave that way
+        // is `Region::is_volatile_overlay`'s decision, not the driver's.
+        // Reflow only on the way back to a shorter tail: opening the surface
+        // may legitimately append cement to native scrollback, but must not
+        // purge that history.
         let viewport_rows = frame.viewport.height.max(1) as usize;
         let leaves_full_viewport =
             prev_live.len() >= viewport_rows && next_live.len() < viewport_rows;
         if leaves_full_viewport {
-            let closes_palette = prev_live.iter().any(|line| line.region == Region::Palette)
-                && next_live.iter().all(|line| line.region != Region::Palette);
-            if closes_palette {
+            let closes_overlay = prev_live
+                .iter()
+                .any(|line| line.region.is_volatile_overlay())
+                && next_live
+                    .iter()
+                    .all(|line| !line.region.is_volatile_overlay());
+            if closes_overlay {
                 let history = frame
                     .lines
                     .iter()
@@ -215,7 +221,7 @@ impl<B: Backend> FrameDriver<B> {
     }
 
     /// Restore the visible canonical transcript after a full-height volatile
-    /// surface closes, without clearing or appending native scrollback. The
+    /// overlay closes, without clearing or appending native scrollback. The
     /// surface may already have pushed cement rows into scrollback; direct
     /// writes to the visible rows rebuild the screen while preserving that
     /// append-only history.
