@@ -126,7 +126,7 @@ fn render_unified_palette(ctx: &mut ViewContext) {
             let mut group_rows = candidates
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| registry.palette_group(item) == Some(group))
+                .filter(|(_, item)| section_group(registry, item) == group)
                 .peekable();
             if group_rows.peek().is_none() {
                 continue;
@@ -169,6 +169,17 @@ fn render_unified_palette(ctx: &mut ViewContext) {
     }
 
     render_unified_footer(ctx);
+}
+
+/// Every candidate must land in exactly one section. A candidate the registry
+/// cannot resolve still holds its index in the reducer's ranked list, so
+/// dropping it here would leave Enter acting on a row nobody can see; it is
+/// shown under the first section instead. Deliberately not logged: this runs
+/// on every palette frame.
+fn section_group(registry: &CommandRegistry, item: &CompletionItem) -> PaletteGroup {
+    registry
+        .palette_group(item)
+        .unwrap_or(PaletteGroup::Session)
 }
 
 fn render_palette(
@@ -300,7 +311,7 @@ fn render_grouped_palette(
         let mut group_rows = candidates
             .iter()
             .enumerate()
-            .filter(|(_, item)| registry.palette_group(item) == Some(group))
+            .filter(|(_, item)| section_group(registry, item) == group)
             .peekable();
         if group_rows.peek().is_none() {
             continue;

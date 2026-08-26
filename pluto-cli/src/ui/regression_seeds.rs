@@ -2455,6 +2455,76 @@ fn state_band_separates_fresh_reasoning_from_a_quiet_model_wait() {
     }
 }
 
+/// Hidden tool-argument traffic is a provider update, but the tick that
+/// records it used to sit behind the phased-live experiment. With only the
+/// state band enabled, a provider streaming a long tool call went quiet in the
+/// UI and crossed the 15-second threshold mid-stream. Drive the real event
+/// entrypoint with the band's own repaint clock.
+#[test]
+fn state_band_counts_streaming_tool_arguments_as_model_activity() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
+    screen.set_input("write the browser shell");
+    assert!(screen.submit_input().is_some());
+
+    screen.tick = 100;
+    screen.on_event(AgentEvent::ReasoningChunk("Drafting the file.".into()));
+
+    // Repaint ticks are 80ms. The arguments keep arriving, so each preparing
+    // event must refresh the activity clock the same way a chunk does.
+    for tick in [200, 300, 400] {
+        screen.tick = tick;
+        screen.on_event(AgentEvent::ToolCallPreparing {
+            name: "write_file".into(),
+        });
+    }
+    screen.tick = 410;
+    let band = view::layout(&screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::StateBand)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        !band.iter().any(|line| line.contains("Still thinking")),
+        "streaming tool arguments were treated as a quiet wait: {band:#?}"
+    );
+}
+
+/// `Transcript::push_text` drops a whitespace-only chunk, so no Markdown
+/// starts behind it. Collapsing the reasoning window on such a chunk cemented
+/// a `thought for` receipt with no answer after it, and the next real
+/// reasoning chunk opened a second window.
+#[test]
+fn a_blank_text_chunk_does_not_close_the_reasoning_window() {
+    let mut screen = Screen::new();
+    screen.set_experiments(Experiments::with(&[Experiment::PhasedLlmLive]));
+    screen.set_input("build the browser shell");
+    assert!(screen.submit_input().is_some());
+
+    screen.tick = 100;
+    screen.on_event(AgentEvent::ReasoningChunk(
+        "Checking the browser global scope.".into(),
+    ));
+    screen.tick = 112;
+    screen.on_event(AgentEvent::TextChunk("\n".into()));
+
+    let rendered = view::layout(&screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !rendered.contains("thought for"),
+        "a blank chunk cemented a thought receipt: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("Checking the browser global scope."),
+        "the live reasoning window was lost: {rendered:?}"
+    );
+}
+
 /// A provider can stall before it emits the first chunk, which used to leave
 /// the state band saying `contacting` forever. Drive the submitted prompt and
 /// repaint clock through the real screen boundary: after the quiet threshold,

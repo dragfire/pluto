@@ -124,7 +124,10 @@ impl Screen {
     /// item.
     pub fn on_text_chunk(&mut self, chunk: String) {
         let has_text = !chunk.trim().is_empty();
-        if self.experiments.phased_llm_live() {
+        // A whitespace-only chunk starts no Markdown (`Transcript::push_text`
+        // drops it), so collapsing on it would cement a receipt and end the
+        // reasoning window with no answer text behind it.
+        if has_text && self.experiments.phased_llm_live() {
             let elapsed = self.reasoning_elapsed();
             if self.transcript.collapse_reasoning_to_receipt(elapsed) {
                 self.reasoning_started_tick = None;
@@ -154,15 +157,22 @@ impl Screen {
     /// render the safe file-mutation wording while the phased-live experiment
     /// is enabled. A partial call never reaches the execution bookkeeping.
     pub fn on_tool_call_preparing(&mut self, name: String) {
-        if matches!(self.busy, BusyState::Cancelling) || !self.experiments.phased_llm_live() {
+        if matches!(self.busy, BusyState::Cancelling) {
             return;
         }
+        // Hidden argument traffic is provider activity regardless of which
+        // experiments are on: without this tick the state band declares
+        // "Still thinking" mid-stream while a long tool call is arriving.
+        // Only the rendered wording is gated.
         self.model_updated_tick = Some(self.tick);
+        self.mark_busy();
+        if !self.experiments.phased_llm_live() {
+            return;
+        }
         if toolview::is_file_mutation_tool(&name) {
             self.transcript
                 .on_tool_call_preparing(ToolCallPreparation::FileMutation);
         }
-        self.mark_busy();
     }
 
     /// Open a batch whenever it dispatched more than one call. Holding results
