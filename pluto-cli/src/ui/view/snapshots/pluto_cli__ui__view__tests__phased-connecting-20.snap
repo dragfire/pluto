@@ -4,8 +4,7 @@ expression: "text.join(\"\\n\")"
 ---
 ❯ summarize the 
   change
-
-◇ contacting · 1.7s
+◈ contacting · 1.7s
 ╭──────────────────╮
 │ ❯                │
 ╰──────────────────╯

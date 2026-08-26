@@ -1,24 +1,30 @@
 # UI Experiment Gate — Implementation Plan
 
 ## Status
-Implemented 2026-08-22. Phases 1–6 are shipped. Phase 7 (graduation and
-retirement) is **in progress**: the retirement graveyard (§7.3) landed on
-2026-08-26 together with the first graduations: `unified-pickers`,
-`palette-groups`, `terminal-blocks` and `phased-llm-live` → Default.
-`state-band` is the last flag.
+Implemented 2026-08-22. **Complete as of 2026-08-26**: phases 1–6 shipped, and
+phase 7 graduated all five flags to Default — `unified-pickers`,
+`palette-groups`, `terminal-blocks`, `phased-llm-live`, `state-band` — then
+deleted the gate itself. `Experiment` and `Experiments` are gone; what remains
+in `pluto-cli/src/ui/experiments.rs` is the retirement graveyard, which accepts
+the five retired labels and explains them, and still reports unrecognised
+names. A future experiment re-adds the typed registry there.
 
-`terminal-blocks` graduated without the live budget stop and live fault §7.5
-asked for. The evidence that replaced it: its off path was not merely older
-wording, it left a fault *live*, so the next prompt deleted the fault receipt
-the block's own recovery text told the user to send. Deleting the flag would
-have reinstated that defect, which makes Default the only outcome the code
-supports.
+Two deviations from this document, both deliberate:
 
-The graveyard did not land on its own as §7.7 assumed: with nothing yet
-retired, `RETIRED` would have been an empty table and `RetiredAs` dead code
-that `AGENTS.md` forbids, and the "moves no snapshots" check would have had
-nothing to assert. It ships with the first graduation instead; the deliberate
-snapshot movement in that commit belongs to the graduation half.
+- The graveyard (§7.3) did not land on its own as §7.7 assumed. With nothing
+  yet retired, `RETIRED` would have been an empty table and `RetiredAs` dead
+  code that `AGENTS.md` forbids, and the "moves no snapshots" check would have
+  had nothing to assert. It shipped with the first graduation instead.
+
+- `terminal-blocks` graduated without the live budget stop and live fault
+  §7.5 asked for. Its off path did not merely word a fault differently: it left
+  the fault *live*, so the next prompt deleted the receipt whose own text told
+  the user to send that prompt. Withdrawing the flag would have reinstated that
+  defect, which makes Default the only outcome the code supports.
+
+The `state-band` graduation also deleted the `phase` status-line segment. The
+band owns the phase word, so the segment could never render again; an old
+`[ui] statusline` naming it is dropped the way any unknown segment already was.
 
 Per-phase handoffs carry the detail this document deliberately does not:
 `docs/plans/done/UNIFIED_PICKERS_HANDOFF.md` (shipped) and

@@ -1,40 +1,13 @@
-//! Runtime-gated UI experiments.
+//! Classification of the `[ui] experiments` configuration key.
 //!
-//! Every flag defaults to off, so [`Experiments::default`] renders exactly
-//! what shipped. The bootstrap resolves labels once and the rest of the UI
-//! consumes this typed policy without reading configuration or the environment.
+//! No experiment is currently gated: every flag this gate carried graduated
+//! (see `docs/plans/done/UI_EXPERIMENT_GATE_PLAN.md` §7). What remains is the
+//! retirement graveyard, so a config that opted into one of them is told the
+//! behavior is now unconditional rather than being scolded for a typo, and
+//! unrecognised names are still reported. A future experiment re-adds the
+//! typed registry here; nothing else in the UI reads configuration.
 
 use std::fmt;
-
-/// One gated behavior. This is the only place a configured name is classified;
-/// call sites consume the typed variant rather than comparing strings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Experiment {
-    /// Pinned state rows above the composer.
-    StateBand,
-}
-
-impl Experiment {
-    /// Every registered experiment, in the order used for exhaustive tests and
-    /// the human-readable known-name list.
-    pub const ALL: [Self; 1] = [Self::StateBand];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::StateBand => "state-band",
-        }
-    }
-
-    /// Classify one exact label. Source-specific errors are assigned by
-    /// [`Experiments::resolve`], which is the boundary that knows where the
-    /// label came from.
-    pub fn from_label(label: &str) -> Option<Self> {
-        match label {
-            "state-band" => Some(Self::StateBand),
-            _ => None,
-        }
-    }
-}
 
 /// What became of a label that used to name an active experiment.
 ///
@@ -63,6 +36,8 @@ const RETIRED: &[(&str, RetiredAs)] = &[
     ("terminal-blocks", RetiredAs::Default),
     // retired 2026-08-26; remove after 2027-08-26
     ("phased-llm-live", RetiredAs::Default),
+    // retired 2026-08-26; remove after 2027-08-26
+    ("state-band", RetiredAs::Default),
 ];
 
 /// A configured label that named a shipped experiment. Turns nothing on, and
@@ -130,15 +105,14 @@ impl ExperimentNotice {
 pub struct UnknownExperiment {
     pub name: String,
     pub source: ExperimentSource,
-    pub known: String,
 }
 
 impl fmt::Display for UnknownExperiment {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "unknown UI experiment `{}` (from {}); known: {}",
-            self.name, self.source, self.known
+            "unknown UI experiment `{}` (from {})",
+            self.name, self.source
         )
     }
 }
@@ -150,32 +124,18 @@ impl UnknownExperiment {
         Self {
             name: name.to_string(),
             source,
-            known: known_labels(),
         }
     }
 
     /// A session-visible explanation for a configured name that was ignored.
-    /// Suggestions are deliberately limited to spelling/casing normalization;
-    /// guessing by edit distance would make a typo look like an endorsed flag.
+    /// There is nothing to suggest while no experiment is gated: a retired
+    /// label answers for itself, and anything else is a name Pluto has never
+    /// known.
     pub fn notice(&self) -> String {
-        let suggestion = Experiment::ALL
-            .into_iter()
-            .find(|experiment| {
-                experiment.label().eq_ignore_ascii_case(self.name.as_str())
-                    || normalized_label(experiment.label()) == normalized_label(&self.name)
-            })
-            .map(Experiment::label);
-
-        match suggestion {
-            Some(suggestion) => format!(
-                "! ignoring unknown UI experiment \"{}\" from {}\n  did you mean \"{}\"? known: {}",
-                self.name, self.source, suggestion, self.known
-            ),
-            None => format!(
-                "! ignoring unknown UI experiment \"{}\" from {}\n  known: {}",
-                self.name, self.source, self.known
-            ),
-        }
+        format!(
+            "! ignoring unknown UI experiment \"{}\" from {}\n  no UI experiments are available in this build",
+            self.name, self.source
+        )
     }
 }
 
@@ -194,98 +154,40 @@ impl fmt::Display for ExperimentSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Experiments {
-    state_band: bool,
+/// Classify the configured `[ui] experiments` labels. An environment value
+/// replaces configuration entirely, including an explicitly empty value, so the
+/// shell can always clear the key for one launch.
+///
+/// Every label falls into exactly one of three outcomes — active, retired,
+/// unrecognised — and there are no active ones today, so this reports what was
+/// ignored and why.
+pub fn classify(configured: Option<&[String]>, env: Option<&str>) -> Vec<ExperimentNotice> {
+    let mut notices = Vec::new();
+    match env {
+        Some(value) => {
+            for label in split_labels(value) {
+                notices.push(classify_label(label, ExperimentSource::Environment));
+            }
+        }
+        None => {
+            for value in configured.into_iter().flatten() {
+                for label in split_labels(value) {
+                    notices.push(classify_label(label, ExperimentSource::Config));
+                }
+            }
+        }
+    }
+    notices
 }
 
-impl Experiments {
-    /// Resolve the active set. An environment value replaces configuration
-    /// entirely, including an explicitly empty value, so the shell can always
-    /// turn experiments off for one launch.
-    pub fn resolve(
-        configured: Option<&[String]>,
-        env: Option<&str>,
-    ) -> (Self, Vec<ExperimentNotice>) {
-        let mut experiments = Self::default();
-        let mut unknown = Vec::new();
-
-        match env {
-            Some(value) => {
-                for label in split_labels(value) {
-                    Self::apply_label(
-                        &mut experiments,
-                        &mut unknown,
-                        label,
-                        ExperimentSource::Environment,
-                    );
-                }
-            }
-            None => {
-                for value in configured.into_iter().flatten() {
-                    for label in split_labels(value) {
-                        Self::apply_label(
-                            &mut experiments,
-                            &mut unknown,
-                            label,
-                            ExperimentSource::Config,
-                        );
-                    }
-                }
-            }
-        }
-
-        (experiments, unknown)
-    }
-
-    /// Classify one label into exactly one of three outcomes: it names an
-    /// active experiment, it names a retired one, or it is unrecognised. Only
-    /// the third is a problem.
-    fn apply_label(
-        experiments: &mut Self,
-        unknown: &mut Vec<ExperimentNotice>,
-        label: &str,
-        source: ExperimentSource,
-    ) {
-        if let Some(outcome) = retired_outcome(label) {
-            unknown.push(ExperimentNotice::Retired(RetiredExperiment {
-                name: label.to_string(),
-                source,
-                outcome,
-            }));
-            return;
-        }
-        match Experiment::from_label(label) {
-            Some(experiment) => match experiment {
-                Experiment::StateBand => experiments.state_band = true,
-            },
-            None => unknown.push(ExperimentNotice::Unknown(UnknownExperiment::new(
-                label, source,
-            ))),
-        }
-    }
-
-    pub fn enabled(self, experiment: Experiment) -> bool {
-        match experiment {
-            Experiment::StateBand => self.state_band,
-        }
-    }
-
-    pub fn state_band(self) -> bool {
-        self.state_band
-    }
-
-    /// Internal fixture construction keeps user selection on the config/env
-    /// boundary while allowing profilers, sweeps, and rendering tests to opt
-    /// in directly to a resolved policy.
-    pub(crate) fn with(experiments: &[Experiment]) -> Self {
-        let mut resolved = Self::default();
-        for experiment in experiments {
-            match experiment {
-                Experiment::StateBand => resolved.state_band = true,
-            }
-        }
-        resolved
+fn classify_label(label: &str, source: ExperimentSource) -> ExperimentNotice {
+    match retired_outcome(label) {
+        Some(outcome) => ExperimentNotice::Retired(RetiredExperiment {
+            name: label.to_string(),
+            source,
+            outcome,
+        }),
+        None => ExperimentNotice::Unknown(UnknownExperiment::new(label, source)),
     }
 }
 
@@ -305,106 +207,55 @@ fn split_labels(value: &str) -> impl Iterator<Item = &str> {
         .filter(|label| !label.is_empty())
 }
 
-fn known_labels() -> String {
-    Experiment::ALL
-        .into_iter()
-        .map(Experiment::label)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn normalized_label(label: &str) -> String {
-    label
-        .chars()
-        .map(|character| {
-            if character == '_' {
-                '-'
-            } else {
-                character.to_ascii_lowercase()
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Experiment, ExperimentSource, Experiments, RETIRED, RetiredAs};
+    use super::{ExperimentNotice, ExperimentSource, RETIRED, RetiredAs, classify};
 
     #[test]
-    fn default_enables_nothing() {
-        let experiments = Experiments::default();
-        for experiment in Experiment::ALL {
-            assert!(
-                !experiments.enabled(experiment),
-                "{} is unexpectedly on",
-                experiment.label()
-            );
-        }
+    fn nothing_configured_reports_nothing() {
+        assert!(classify(None, None).is_empty());
+        assert!(classify(Some(&[]), None).is_empty());
     }
 
     #[test]
-    fn every_variant_round_trips_its_label() {
-        let labels = Experiment::ALL
-            .into_iter()
-            .map(|experiment| experiment.label())
-            .collect::<Vec<_>>();
-        let unique = labels.iter().collect::<std::collections::HashSet<_>>();
-        assert_eq!(labels.len(), unique.len());
-        for experiment in Experiment::ALL {
-            assert_eq!(Experiment::from_label(experiment.label()), Some(experiment));
-        }
-    }
-
-    #[test]
-    fn unknown_names_are_collected_and_the_rest_still_apply() {
+    fn an_unrecognised_name_is_reported_and_a_retired_one_is_not() {
         let configured = ["nope".to_string(), "state-band".to_string()];
-        let (experiments, unknown) = Experiments::resolve(Some(&configured), None);
-        assert!(experiments.state_band());
-        assert_eq!(unknown.len(), 1);
-        let problem = unknown[0].as_unknown().expect("an unrecognised label");
+        let notices = classify(Some(&configured), None);
+        assert_eq!(notices.len(), 2);
+        let problem = notices[0].as_unknown().expect("an unrecognised label");
         assert_eq!(problem.name, "nope");
+        assert!(notices[1].as_unknown().is_none());
     }
 
     #[test]
     fn environment_replaces_config_rather_than_merging() {
-        let configured = ["state-band".to_string()];
-        let (experiments, unknown) = Experiments::resolve(Some(&configured), Some(""));
-        assert!(!experiments.state_band());
-        assert!(unknown.is_empty());
-    }
-
-    #[test]
-    fn empty_environment_disables_everything() {
-        let configured = ["state-band".to_string()];
-        let (from_empty, _) = Experiments::resolve(Some(&configured), Some(""));
-        let (from_config, _) = Experiments::resolve(Some(&configured), None);
-        assert!(
-            Experiment::ALL
-                .into_iter()
-                .all(|experiment| !from_empty.enabled(experiment))
-        );
-        assert!(from_config.state_band());
-    }
-
-    #[test]
-    fn whitespace_and_duplicates_are_tolerated() {
-        let configured = [" state-band , state-band ,, state-band ".to_string()];
-        let (experiments, unknown) = Experiments::resolve(Some(&configured), None);
-        assert!(experiments.state_band());
-        assert!(unknown.is_empty());
-    }
-
-    #[test]
-    fn unknown_experiment_error_names_its_source() {
         let configured = ["nope".to_string()];
-        let (_, config_unknown) = Experiments::resolve(Some(&configured), None);
-        let (_, environment_unknown) = Experiments::resolve(None, Some("nope"));
+        assert!(classify(Some(&configured), Some("")).is_empty());
+        assert_eq!(classify(Some(&configured), None).len(), 1);
+    }
+
+    #[test]
+    fn whitespace_and_separators_are_tolerated() {
+        let configured = [" state-band , state-band ,, nope ".to_string()];
+        let notices = classify(Some(&configured), None);
+        assert_eq!(notices.len(), 3);
         assert_eq!(
-            config_unknown[0].as_unknown().map(|problem| problem.source),
+            notices.iter().filter(|n| n.as_unknown().is_some()).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_unknown_name_reports_where_it_came_from() {
+        let configured = ["nope".to_string()];
+        assert_eq!(
+            classify(Some(&configured), None)[0]
+                .as_unknown()
+                .map(|problem| problem.source),
             Some(ExperimentSource::Config)
         );
         assert_eq!(
-            environment_unknown[0]
+            classify(None, Some("nope"))[0]
                 .as_unknown()
                 .map(|problem| problem.source),
             Some(ExperimentSource::Environment)
@@ -414,20 +265,15 @@ mod tests {
     /// Loops the table rather than asserting per entry: a per-entry assert is
     /// the one the next graduation forgets to add.
     #[test]
-    fn a_retired_label_is_not_an_error_and_turns_nothing_on() {
+    fn a_retired_label_is_not_an_error() {
         for (label, _) in RETIRED {
             let configured = [label.to_string()];
-            let (experiments, notices) = Experiments::resolve(Some(&configured), None);
-            assert_eq!(
-                experiments,
-                Experiments::default(),
-                "{label} enabled something"
-            );
+            let notices = classify(Some(&configured), None);
+            assert_eq!(notices.len(), 1, "{label} produced no notice");
             assert!(
-                notices.iter().all(|notice| notice.as_unknown().is_none()),
+                notices[0].as_unknown().is_none(),
                 "{label} was reported as unknown"
             );
-            assert_eq!(notices.len(), 1, "{label} produced no notice");
         }
     }
 
@@ -435,8 +281,7 @@ mod tests {
     fn a_retired_label_explains_its_outcome() {
         for (label, outcome) in RETIRED {
             let configured = [label.to_string()];
-            let (_, notices) = Experiments::resolve(Some(&configured), None);
-            let notice = notices[0].notice();
+            let notice = classify(Some(&configured), None)[0].notice();
             assert!(notice.contains(label), "{label}: {notice}");
             match outcome {
                 RetiredAs::Default => assert!(notice.contains("default now"), "{label}: {notice}"),
@@ -452,17 +297,28 @@ mod tests {
     /// that merely resembles a retired one.
     #[test]
     fn an_unknown_label_is_still_an_error() {
-        let configured = ["nope".to_string(), "unified_pickers".to_string()];
-        let (_, notices) = Experiments::resolve(Some(&configured), None);
+        let configured = ["nope".to_string(), "state_band".to_string()];
+        let notices = classify(Some(&configured), None);
         assert_eq!(notices.len(), 2);
         assert!(notices.iter().all(|notice| notice.as_unknown().is_some()));
     }
 
     #[test]
-    fn unknown_notices_suggest_normalized_labels_only() {
-        let configured = ["STATE_BAND".to_string(), "nope".to_string()];
-        let (_, unknown) = Experiments::resolve(Some(&configured), None);
-        assert!(unknown[0].notice().contains("did you mean \"state-band\"?"));
-        assert!(!unknown[1].notice().contains("did you mean"));
+    fn a_retired_notice_names_where_to_remove_it() {
+        let configured = ["state-band".to_string()];
+        assert!(
+            classify(Some(&configured), None)[0]
+                .notice()
+                .contains("config.toml")
+        );
+        assert!(
+            classify(None, Some("state-band"))[0]
+                .notice()
+                .contains("PLUTO_UI_EXPERIMENTS")
+        );
+    }
+
+    fn _notice_is_object_safe(notice: &ExperimentNotice) -> String {
+        notice.notice()
     }
 }

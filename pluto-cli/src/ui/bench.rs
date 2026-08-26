@@ -10,7 +10,6 @@ use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::contract::{Reducer, UiEvent};
-use crate::ui::experiments::{Experiment, Experiments};
 use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::{ActivityDetail, Screen, UiLayout};
 use crate::ui::state::{ConfigDefaults, UiState};
@@ -263,7 +262,6 @@ impl RenderCase {
                 screen.tick = 175;
             }
             Workload::StateBand => {
-                screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
                 screen.set_activity_detail(ActivityDetail::Compact);
                 screen.set_model("anthropic/claude-opus-5".into());
                 screen.input = "profile state-band rendering".into();
@@ -287,7 +285,6 @@ impl RenderCase {
                 screen.tick = 175;
             }
             Workload::StateBandQuietModel => {
-                screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
                 screen.set_activity_detail(ActivityDetail::Compact);
                 screen.set_model("anthropic/claude-opus-5".into());
                 screen.input = "profile a quiet model wait".into();

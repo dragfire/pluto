@@ -2,7 +2,6 @@
 //! Stateless view; no behavior.
 
 use crate::ui::components::{RegionView, ViewContext};
-use crate::ui::contract::LLM_LIVE_COMPACT_WIDTH;
 use crate::ui::screen::StatusLine;
 use pluto_tui::render::{Region, Span};
 use pluto_tui::text::{styled, wrap_styled};
@@ -31,12 +30,6 @@ impl RegionView for StatusView {
             .filter(|status| {
                 (screen.layout.shows_status() || *status == StatusLine::Approval)
                     && screen.statusline_visible(*status)
-                    && !(*status == StatusLine::Phase && ctx.width < LLM_LIVE_COMPACT_WIDTH)
-                    // The state band owns phase wording when both experiments
-                    // are enabled. Leaving this status segment on would render
-                    // `connecting` once in the band and once below the
-                    // composer, which is not additional information.
-                    && !(*status == StatusLine::Phase && screen.experiments().state_band())
             })
             .flat_map(|status| status.parts(screen, theme))
             .collect::<Vec<_>>();
@@ -114,10 +107,6 @@ impl StatusLine {
                 styled(&format!("{GAP}model "), theme.muted),
                 styled(&screen.model, theme.assistant),
             ],
-            Self::Phase => screen
-                .llm_phase_label()
-                .map(|phase| vec![styled(&format!("{GAP}{phase}"), theme.status)])
-                .unwrap_or_default(),
             Self::Approval if !screen.auto_approve => Vec::new(),
             Self::Approval => vec![
                 styled("  approvals ", theme.muted),

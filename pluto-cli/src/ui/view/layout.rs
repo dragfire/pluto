@@ -70,38 +70,7 @@ fn layout_impl(
         TranscriptView::render_live_only(&mut ctx)
     };
 
-    if screen.experiments().state_band() {
-        compose_state_band_tail(&mut ctx, screen, width, term_height, theme, registry, hints);
-    } else {
-        // One precedence, shared with `UiState::reduce_key`: the front modal owns
-        // the live tail and suppresses the composer below it. Deciding here with a
-        // second if-chain is what let the renderer and the key router disagree.
-        match screen.active_modal() {
-            Some(Modal::Approval(_)) => ApprovalView.render(&mut ctx),
-            Some(Modal::Overlay(overlay)) => render_overlay(overlay, &mut ctx),
-            None => PaletteView.render(&mut ctx),
-        }
-        let compact_session_update = matches!(
-            screen.cemented().last().map(|item| &item.content),
-            Some(LiveContent::SessionUpdate(_))
-        );
-        let palette_visible = screen.palette().is_some_and(|palette| !palette.dismissed);
-        let approval_visible = screen.approval().is_some();
-        let overlay_visible = screen.overlay().is_some();
-        if !approval_visible {
-            if needs_input_spacer(
-                screen.layout.shows_input_chrome(),
-                hints.cement_live_separator,
-                compact_session_update,
-                palette_visible || overlay_visible,
-            ) {
-                ctx.push_plain(Region::InputChrome, "", None);
-            }
-            render_input_tail(&mut ctx);
-        } else {
-            ExitConfirmationView.render(&mut ctx);
-        }
-    }
+    compose_live_tail(&mut ctx, screen, width, term_height, theme, registry, hints);
 
     let overlay_visible = screen.overlay().is_some();
 
@@ -123,10 +92,11 @@ fn layout_impl(
     FrameBuilder::new().cement_live(cement_live).finish(ctx)
 }
 
-/// Compose the experiment's state band without changing the shipped branch
-/// above. Its stable boundary is the same `Screen` state the old live tail
-/// used; the variation is only which region renders model/provider status.
-fn compose_state_band_tail(
+/// Compose the live tail: the front modal or palette, then the pinned state
+/// band, then the composer and status line. The band is budgeted against the
+/// composer rather than estimated, so state chrome can never push the composer
+/// off screen.
+fn compose_live_tail(
     ctx: &mut ViewContext,
     screen: &Screen,
     width: u16,

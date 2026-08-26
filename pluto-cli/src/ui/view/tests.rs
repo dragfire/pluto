@@ -8,11 +8,10 @@ use super::{Frame, layout, render_history_tail};
 use crate::ui::command::test_registry;
 use crate::ui::components::transcript::{render_item, render_tool};
 use crate::ui::contract::Key;
-use crate::ui::experiments::{Experiment, Experiments};
 use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::{
-    ActivityDetail, CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLine,
-    StatusLineConfig, ToolGroupMember, UiLayout,
+    ActivityDetail, CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLineConfig,
+    ToolGroupMember, UiLayout,
 };
 use crossterm::style::Color;
 use unicode_width::UnicodeWidthStr;
@@ -544,30 +543,6 @@ fn statusline_hide_agent_does_not_open_with_a_gap() {
 }
 
 #[test]
-fn phase_status_segment_obeys_configuration_and_compact_width() {
-    let mut screen = Screen::new();
-    screen.set_input("waiting");
-    assert_eq!(screen.submit_input().as_deref(), Some("waiting"));
-
-    let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
-    assert!(status.ends_with("connecting"), "status: {status:?}");
-
-    screen.statusline.set(StatusLine::Phase, false);
-    let hidden = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
-    assert!(!hidden.contains("connecting"), "status: {hidden:?}");
-
-    screen.statusline.set(StatusLine::Phase, true);
-    let compact = lines_in(&layout(&screen, 20, 20, &Theme::dark()), Region::Status).join(" ");
-    assert!(
-        !compact.contains("connecting"),
-        "compact status: {compact:?}"
-    );
-}
-
-/// Once a model is set, the status line reports it between the layout and the
-/// context meter; an unset model stays quiet so model-less screens are
-/// byte-identical to before the feature existed.
-#[test]
 fn status_line_reports_the_active_model_when_set() {
     let mut screen = Screen::new();
     screen.set_model("opencode/deepseek-v4-flash-free".into());
@@ -816,23 +791,36 @@ fn zen_reasoning_headline_truncates_by_display_width_without_wrapping() {
     assert!(UnicodeWidthStr::width(row_text(&rows[0]).as_str()) <= 12);
 }
 
+/// The Zen headline advances only at sentence boundaries, and the same
+/// reasoning renders in full under Transcript. The live row itself belongs to
+/// the state band now, so this drives the reducer for the reasoning state and
+/// renders that state directly rather than reading it off the frame.
 #[test]
-fn zen_headline_updates_only_at_boundaries_and_layout_switch_restores_full_reasoning() {
+fn zen_headline_updates_only_at_boundaries_and_transcript_shows_full_reasoning() {
+    let theme = Theme::dark();
     let mut screen = Screen::new();
-    screen.layout = UiLayout::Zen;
     screen.on_reasoning_chunk("First sentence. Second".to_string());
 
-    let zen = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Live);
-    assert_eq!(zen, vec!["∴ First sentence."]);
-    assert!(!zen.join(" ").contains("Second"));
+    let headline = |screen: &Screen| {
+        render_item(screen.live(), 80, 0, &theme, UiLayout::Zen)
+            .iter()
+            .map(|row| row_text(row))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(headline(&screen), vec!["∴ First sentence."]);
 
     screen.on_reasoning_chunk(" sentence! ".to_string());
-    let updated = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Live);
-    assert_eq!(updated, vec!["∴ Second sentence!"]);
+    assert_eq!(headline(&screen), vec!["∴ Second sentence!"]);
 
-    screen.layout = UiLayout::Transcript;
-    let transcript = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Live).join(" ");
-    assert!(transcript.contains("First sentence. Second sentence!"));
+    let transcript = render_item(screen.live(), 80, 0, &theme, UiLayout::Transcript)
+        .iter()
+        .map(|row| row_text(row))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        transcript.contains("First sentence. Second sentence!"),
+        "{transcript:?}"
+    );
 }
 
 #[test]
@@ -1381,8 +1369,7 @@ fn a_multi_call_turn_is_drawn_inside_one_rail() {
     let mut single = Screen::new();
     dispatch(&mut single, &["read_file"]);
     let rows = lines_in(&layout(&single, 60, 40, &Theme::dark()), Region::Cement);
-    // The trailing blank row is the separator the live region owns.
-    assert_eq!(rows, vec!["✓ Read  src/f0.rs", "  body", ""]);
+    assert_eq!(rows, vec!["✓ Read  src/f0.rs", "  body"]);
 
     // Three calls to different tools cannot collapse, so the turn cements
     // three blocks and the rail ties them together.
@@ -1399,7 +1386,6 @@ fn a_multi_call_turn_is_drawn_inside_one_rail() {
             "│   body",
             "╰ ✓ Bash  cat src/f2.rs",
             "    body",
-            "",
         ]
     );
 }
@@ -2065,11 +2051,10 @@ fn budget_stop_cements_a_structured_payload() {
 /// result would otherwise keep rendering as running under a stopped turn.
 #[test]
 fn terminal_events_clear_the_turn_identically_on_both_paths() {
-    for experiments in [Experiments::default(), Experiments::default()] {
+    {
         for event in [budget_exhausted_event(), fault_event()] {
             let terminal = event.clone();
             let mut screen = Screen::new();
-            screen.set_experiments(experiments);
             screen.set_input("summarize the change");
             assert!(screen.submit_input().is_some());
             screen.on_event(AgentEvent::ToolStarted {
@@ -2081,19 +2066,16 @@ fn terminal_events_clear_the_turn_identically_on_both_paths() {
                 request_id: "req-1".to_string(),
                 calls: Vec::new(),
             });
-            assert!(screen.is_busy(), "{experiments:?} {terminal:?}");
+            assert!(screen.is_busy(), "{terminal:?}");
 
             screen.on_event(terminal.clone());
 
-            assert!(!screen.is_busy(), "{experiments:?} {terminal:?}");
-            assert!(screen.approval().is_none(), "{experiments:?} {terminal:?}");
+            assert!(!screen.is_busy(), "{terminal:?}");
+            assert!(screen.approval().is_none(), "{terminal:?}");
             if matches!(terminal, AgentEvent::BudgetExhausted { .. }) {
-                assert!(screen.running().is_empty(), "{experiments:?}");
+                assert!(screen.running().is_empty());
                 let rendered = frame_text(&screen, 80).join("\n");
-                assert!(
-                    !rendered.contains("read_file"),
-                    "{experiments:?} {rendered}"
-                );
+                assert!(!rendered.contains("read_file"), "{rendered}");
             }
         }
     }
@@ -2201,10 +2183,9 @@ fn golden_turn_outcome_blocks() {
 /// band is rendering-only; setup deliberately does not construct a live state
 /// by hand because doing so would not prove the experiment branch is selected
 /// after a real prompt.
-fn state_band_busy_screen(layout_kind: UiLayout, experiments: Experiments) -> Screen {
+fn state_band_busy_screen(layout_kind: UiLayout) -> Screen {
     let mut screen = Screen::new();
     screen.layout = layout_kind;
-    screen.set_experiments(experiments);
     screen.set_model("anthropic/claude-opus-5".into());
     screen.set_input("inspect the state-band boundary");
     assert_eq!(
@@ -2218,8 +2199,7 @@ fn state_band_busy_screen(layout_kind: UiLayout, experiments: Experiments) -> Sc
 }
 
 fn state_band_executing_screen(layout_kind: UiLayout) -> Screen {
-    let mut screen =
-        state_band_busy_screen(layout_kind, Experiments::with(&[Experiment::StateBand]));
+    let mut screen = state_band_busy_screen(layout_kind);
     screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_input("draft while the batch finishes");
     let calls = (0..5)
@@ -2243,8 +2223,7 @@ fn state_band_executing_screen(layout_kind: UiLayout) -> Screen {
 /// that contains it. The quiet variant advances only the repaint clock, so it
 /// exercises the band transition without injecting another provider event.
 fn state_band_reasoning_screen(layout_kind: UiLayout, quiet: bool) -> Screen {
-    let mut screen =
-        state_band_busy_screen(layout_kind, Experiments::with(&[Experiment::StateBand]));
+    let mut screen = state_band_busy_screen(layout_kind);
     screen.set_activity_detail(ActivityDetail::Compact);
     screen.tick = 20_000;
     screen.on_event(AgentEvent::ReasoningChunk(
@@ -2257,8 +2236,7 @@ fn state_band_reasoning_screen(layout_kind: UiLayout, quiet: bool) -> Screen {
 }
 
 fn state_band_approval_screen(layout_kind: UiLayout) -> Screen {
-    let mut screen =
-        state_band_busy_screen(layout_kind, Experiments::with(&[Experiment::StateBand]));
+    let mut screen = state_band_busy_screen(layout_kind);
     screen.on_event(AgentEvent::ApprovalRequested {
         request_id: "state-band-approval".to_string(),
         calls: (0..3)
@@ -2316,38 +2294,13 @@ fn assert_live_tail_fits_with_composer(screen: &Screen, case: &str, expects_band
     }
 }
 
-/// The default branch is a real behavior boundary: busy state must stay in the
-/// live region rather than the band. This fails if the layout gate is
-/// accidentally made unconditional, unlike a test that constructs
-/// `LiveContent::Spinner` and only verifies a renderer round-trip.
-#[test]
-fn state_band_off_keeps_busy_state_in_the_live_region() {
-    let screen = state_band_busy_screen(UiLayout::Transcript, Experiments::default());
-    let frame = layout(&screen, 80, 24, &Theme::dark());
-    assert!(lines_in(&frame, Region::StateBand).is_empty());
-    assert!(
-        lines_in(&frame, Region::Live)
-            .iter()
-            .any(|line| line.contains("contacting")),
-        "off-path busy state disappeared: {:?}",
-        frame
-            .lines
-            .iter()
-            .map(|line| line.plain_text())
-            .collect::<Vec<_>>()
-    );
-}
-
 /// At narrow widths the band drops the provider/model subjects whole instead
 /// of showing a misleading partial identity. The state glyph and elapsed
 /// clock are the last state-line facts to disappear, and the honest region tag
 /// still sorts between transcript content and input chrome.
 #[test]
 fn state_band_narrow_connecting_keeps_the_clock_and_region_order() {
-    let screen = state_band_busy_screen(
-        UiLayout::Transcript,
-        Experiments::with(&[Experiment::StateBand]),
-    );
+    let screen = state_band_busy_screen(UiLayout::Transcript);
     let frame = layout(&screen, 20, 24, &Theme::dark());
     let regions = frame
         .lines
@@ -2377,10 +2330,7 @@ fn state_band_narrow_connecting_keeps_the_clock_and_region_order() {
 /// view or rendering a competing state-band summary.
 #[test]
 fn state_band_approval_outranks_a_palette_draft() {
-    let mut screen = state_band_busy_screen(
-        UiLayout::Transcript,
-        Experiments::with(&[Experiment::StateBand]),
-    );
+    let mut screen = state_band_busy_screen(UiLayout::Transcript);
     screen.set_input("/");
     assert!(
         screen.palette().is_some(),
@@ -2434,7 +2384,6 @@ fn state_band_bounds_every_variable_height_state_above_the_composer() {
     );
 
     let mut fault = terminal_event_screen(UiLayout::Transcript, fault_event());
-    fault.set_experiments(Experiments::with(&[Experiment::StateBand]));
     fault.set_input("resume from the saved history");
     let terminal = layout(&fault, 80, 24, &Theme::dark());
     assert!(lines_in(&terminal, Region::StateBand).is_empty());
@@ -2445,18 +2394,13 @@ fn state_band_bounds_every_variable_height_state_above_the_composer() {
     );
 }
 
-/// The live turn phase has two independent render sites: the inline transcript
-/// and the status segment. The state band owns the phase at both sites. Do not
-/// count a shared word here: the band intentionally says `contacting` while
-/// the status segment says `connecting`.
+/// The band is the single owner of the live turn phase: the inline transcript
+/// must not repeat it, and the status line no longer carries a phase segment at
+/// all. Two surfaces announcing the same fact in different words is what this
+/// guards against.
 #[test]
-fn state_band_phase_has_one_owner_in_transcript_and_status() {
-    let phased = state_band_busy_screen(
-        UiLayout::Transcript,
-        Experiments::with(&[Experiment::StateBand]),
-    );
-    assert_eq!(phased.llm_phase_label(), Some("connecting"));
-    assert!(phased.statusline_visible(StatusLine::Phase));
+fn the_state_band_is_the_only_owner_of_the_turn_phase() {
+    let phased = state_band_busy_screen(UiLayout::Transcript);
     assert!(phased.layout.shows_status());
 
     let phased_frame = layout(&phased, 80, 24, &Theme::dark());
@@ -2492,7 +2436,6 @@ fn state_band_phase_has_one_owner_in_transcript_and_status() {
 #[test]
 fn state_band_moves_current_terminal_block_without_duplication() {
     let mut fault = terminal_event_screen(UiLayout::Transcript, fault_event());
-    fault.set_experiments(Experiments::with(&[Experiment::StateBand]));
     let in_band = layout(&fault, 80, 24, &Theme::dark());
     assert_eq!(
         in_band
@@ -2553,7 +2496,7 @@ fn state_band_moves_current_terminal_block_without_duplication() {
 /// must keep that model content out of its own overflow accounting.
 #[test]
 fn state_band_chrome_never_cements_streaming_markdown_early() {
-    let mut base = state_band_busy_screen(UiLayout::Transcript, Experiments::default());
+    let mut base = state_band_busy_screen(UiLayout::Transcript);
     base.on_text_chunk("settled history used to establish the separator".to_string());
     base.on_event(AgentEvent::PromptTurnComplete {
         response: String::new(),
@@ -2608,7 +2551,6 @@ fn state_band_chrome_never_cements_streaming_markdown_early() {
 
     let mut off = base.clone();
     let mut on = base;
-    on.set_experiments(Experiments::with(&[Experiment::StateBand]));
     let off_height = layout(&off, 80, u16::MAX, &Theme::dark()).live_height;
     let term_height = u16::try_from(off_height).expect("fixture live height fits a terminal");
     let off_layout = layout(&off, 80, term_height, &Theme::dark());
@@ -2663,12 +2605,7 @@ fn state_band_chrome_never_cements_streaming_markdown_early() {
 /// without moving any shipped snapshots.
 #[test]
 fn golden_state_band() {
-    let connecting = || {
-        state_band_busy_screen(
-            UiLayout::Transcript,
-            Experiments::with(&[Experiment::StateBand]),
-        )
-    };
+    let connecting = || state_band_busy_screen(UiLayout::Transcript);
     for (name, screen, width, height) in [
         ("state-band-connecting-80", connecting(), 80u16, 24u16),
         (
@@ -2703,7 +2640,7 @@ fn golden_state_band() {
         ),
         (
             "state-band-Zen-40",
-            state_band_busy_screen(UiLayout::Zen, Experiments::with(&[Experiment::StateBand])),
+            state_band_busy_screen(UiLayout::Zen),
             40,
             24,
         ),

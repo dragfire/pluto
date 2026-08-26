@@ -58,11 +58,7 @@ impl RegionView<TranscriptHints> for TranscriptView {
             preceding_block_id = Some(item.id);
         }
 
-        if ctx.env.screen.experiments().state_band() {
-            Self::render_state_band_live(ctx, preceding_block_id, true)
-        } else {
-            Self::render_live(ctx, preceding_block_id, true)
-        }
+        Self::render_live(ctx, preceding_block_id, true)
     }
 }
 
@@ -70,45 +66,8 @@ impl TranscriptView {
     /// Render only volatile transcript content. Resize previews use this path
     /// so their cost and model access are independent of transcript length.
     pub(crate) fn render_live_only(ctx: &mut ViewContext) -> TranscriptHints {
-        if ctx.env.screen.experiments().state_band() {
-            let preceding = ctx.env.screen.cemented().last().map(|item| item.id);
-            return Self::render_state_band_live(ctx, preceding, false);
-        }
         let preceding = ctx.env.screen.cemented().last().map(|item| item.id);
         Self::render_live(ctx, preceding, false)
-    }
-
-    fn render_live(
-        ctx: &mut ViewContext,
-        preceding_block_id: Option<u64>,
-        emit_history_separator: bool,
-    ) -> TranscriptHints {
-        let mut hints = TranscriptHints::default();
-        let mut live_spans =
-            render_running(ctx.env.screen, ctx.width, ctx.env.screen.tick, ctx.theme);
-        live_spans.extend(render_item_with_policy(
-            ctx.env.screen.live(),
-            ctx.width,
-            ctx.env.screen.tick,
-            LiveRenderLiveness::new(
-                ctx.env.screen.live_elapsed(),
-                ctx.env.screen.model_update_age(),
-            ),
-            ctx.theme,
-            ctx.env.screen.layout,
-        ));
-        if !live_spans.is_empty()
-            && let Some(cement_id) = preceding_block_id
-        {
-            if emit_history_separator {
-                ctx.push_plain(Region::Cement, "", Some(cement_id));
-            }
-            hints.cement_live_separator = true;
-        }
-        for row in live_spans {
-            ctx.push(Region::Live, row, None);
-        }
-        hints
     }
 
     /// The state band replaces model/provider status chrome, not detailed live
@@ -117,7 +76,7 @@ impl TranscriptView {
     /// preparation and activity are also `Region::Live`: the state band yields
     /// while they are active, and the compact rail remains the sole owner of
     /// their receipts and liveness.
-    fn render_state_band_live(
+    fn render_live(
         ctx: &mut ViewContext,
         preceding_block_id: Option<u64>,
         emit_history_separator: bool,

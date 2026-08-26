@@ -3,11 +3,8 @@ source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
 ❯ summarize the change
-
-◇ contacting anthropic · claude-opus-5 · 1.7s
-no tokens yet · esc cancels
+◈ contacting anthropic · claude-opus-5 · 1.7s
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯                                                                            │
 ╰──────────────────────────────────────────────────────────────────────────────╯
-[build]  transcript  ctx 0/200k  in 0  out 0  model anthropic/claude-opus-5  
-connecting
+[build]  transcript  ctx 0/200k  in 0  out 0  model anthropic/claude-opus-5

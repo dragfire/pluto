@@ -31,7 +31,6 @@ use pluto_engine::tools::{DiffError, DiffOutcome};
 
 use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, PlanHandoffChoice, SessionLaunch, TICK_INTERVAL, UiEffect};
-use crate::ui::experiments::Experiments;
 use crate::ui::modal::{Modal, ModalStack};
 use crate::ui::model_picker::{ModelChoice, ModelPickerState};
 use crate::ui::overlay::{OverlayAction, OverlayState};
@@ -565,11 +564,10 @@ pub enum StatusLine {
     Output,
     Model,
     Approval,
-    Phase,
 }
 
 impl StatusLine {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Agent,
         Self::Layout,
         Self::Context,
@@ -577,7 +575,6 @@ impl StatusLine {
         Self::Output,
         Self::Model,
         Self::Approval,
-        Self::Phase,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -588,7 +585,6 @@ impl StatusLine {
             Self::Output => "output",
             Self::Model => "model",
             Self::Approval => "approval",
-            Self::Phase => "phase",
         }
     }
 
@@ -609,7 +605,7 @@ impl StatusLine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusLineConfig {
-    order: [StatusLine; 8],
+    order: [StatusLine; 7],
     visible: u8,
 }
 
@@ -1064,7 +1060,6 @@ pub struct Screen {
     modals: ModalStack,
     pending_model_switch: Option<ModelSwitchIntent>,
     pub layout: UiLayout,
-    experiments: Experiments,
     /// The workspace every tool call in this session resolves against, stamped
     /// onto each activity call so its row can drop the shared prefix.
     pub statusline: StatusLineConfig,
@@ -1178,7 +1173,6 @@ impl Screen {
             modals: ModalStack::default(),
             pending_model_switch: None,
             layout: UiLayout::Transcript,
-            experiments: Experiments::default(),
             statusline: StatusLineConfig::default(),
             statusline_draft: None,
             context_limit: DEFAULT_CONTEXT_LIMIT,
@@ -1416,14 +1410,6 @@ impl Screen {
 
     /// Resolved render policy. It is copied so views never hold a borrow of
     /// `Screen` merely to inspect an experiment gate.
-    pub fn experiments(&self) -> Experiments {
-        self.experiments
-    }
-
-    pub(crate) fn set_experiments(&mut self, experiments: Experiments) {
-        self.experiments = experiments;
-    }
-
     /// Elapsed time in the current turn, derived from deterministic repaint
     /// ticks rather than a wall clock. A starved tick task under-reports this
     /// hint, which is acceptable because it is not used for billing or control.
@@ -1459,42 +1445,6 @@ impl Screen {
     fn reasoning_elapsed(&self) -> Duration {
         let start = self.reasoning_started_tick.unwrap_or(self.tick);
         Self::elapsed_for_tick(self.tick.saturating_sub(start))
-    }
-
-    /// The phase word used by the optional status-line receipt. It is derived
-    /// from the same live-content transitions as the transcript renderer, so
-    /// the UI does not need an engine event or an engine state dependency.
-    pub(crate) fn llm_phase_label(&self) -> Option<&'static str> {
-        if !self.is_busy() {
-            return None;
-        }
-        match self.live() {
-            LiveContent::Spinner {
-                detail: Some(_), ..
-            } => Some("connecting"),
-            LiveContent::ToolCallPreparation(_) => Some("preparing"),
-            LiveContent::Reasoning(_) => Some("reasoning"),
-            LiveContent::Markdown(_) => Some("writing"),
-            LiveContent::Activity(activity) if activity.preparing.is_some() => Some("preparing"),
-            LiveContent::Empty
-            | LiveContent::Spinner { detail: None, .. }
-            | LiveContent::ThoughtReceipt(_)
-            | LiveContent::Activity(_)
-            | LiveContent::ActivityReceipt(_)
-            | LiveContent::ActivityExpanded(_)
-            | LiveContent::ToolComplete { .. }
-            | LiveContent::ToolExpanded { .. }
-            | LiveContent::ReasoningExpanded(_)
-            | LiveContent::ToolGroup { .. }
-            | LiveContent::ToolGroupExpanded { .. }
-            | LiveContent::Error(_)
-            | LiveContent::BudgetExhausted { .. }
-            | LiveContent::ApprovalRejected { .. }
-            | LiveContent::Notice(_)
-            | LiveContent::Echo(_)
-            | LiveContent::SessionHeader { .. }
-            | LiveContent::SessionUpdate(_) => None,
-        }
     }
 
     /// The provider/model pair for a newly-started turn. The state band needs

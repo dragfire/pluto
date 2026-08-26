@@ -10,7 +10,6 @@ use std::rc::Rc;
 
 use crate::ui::command::test_registry;
 use crate::ui::contract::{Key, Reducer, UiEffect, UiEvent};
-use crate::ui::experiments::{Experiment, Experiments};
 use crate::ui::frame::ScreenCompile;
 use crate::ui::screen::{ActivityDetail, Screen};
 use crate::ui::state::UiState;
@@ -47,7 +46,6 @@ fn assert_frame_fits_terminal(screen: &Screen, terminal_width: u16) {
 #[test]
 fn palette_open_close_restores_transcript_after_full_height_surface() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_input("build breakout");
     assert!(screen.submit_input().is_some());
@@ -168,7 +166,6 @@ fn a_file_call_is_visible_while_its_arguments_are_still_streaming() {
 fn state_band_keeps_file_call_preparation_visible() {
     let mut screen = Screen::new();
     screen.set_activity_detail(ActivityDetail::Compact);
-    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.set_input("build the browser shell");
     assert_eq!(
         screen.submit_input().as_deref(),
@@ -379,9 +376,7 @@ fn unified_palette_keeps_selection_and_second_stage_glyphs_distinct() {
 fn picker_chrome_never_reaches_the_wrap_pending_column() {
     use pluto_engine::config::ModelDescriptor;
 
-    let experiments = Experiments::default();
     let mut permissions = Screen::new();
-    permissions.set_experiments(experiments);
     permissions.open_permissions_picker(vec![crate::ui::permissions_picker::GrantChoice::new(
         "grant-1",
         "bash",
@@ -393,7 +388,6 @@ fn picker_chrome_never_reaches_the_wrap_pending_column() {
     assert_frame_fits_terminal(&permissions, 10);
 
     let mut model = Screen::new();
-    model.set_experiments(experiments);
     let models = std::collections::BTreeMap::from([(
         "narrow/model".to_string(),
         ModelDescriptor {
@@ -1090,10 +1084,17 @@ fn durable_model_change_stays_adjacent_to_the_composer() {
         .position(|row| row.starts_with('╭'))
         .map(|offset| update + 1 + offset)
         .expect("composer top border should remain visible");
+    // The state band is one row of chrome directly above the composer, so the
+    // record is adjacent to the band rather than to the composer itself. What
+    // this guards is that nothing *blank* separates them.
     assert_eq!(
         input,
-        update + 1,
+        update + 2,
         "a compact durable update must not leave a blank band: {visible:?}"
+    );
+    assert!(
+        !visible[update + 1].trim().is_empty(),
+        "a blank row separated the record from the composer: {visible:?}"
     );
 }
 
@@ -1202,9 +1203,12 @@ fn repeated_width_changes_while_thinking_leave_one_footer() {
         );
 
         let visible = driver.backend().visible_lines();
+        // The state band is the one live status row while a turn is in flight.
+        // Counted by its marker glyphs rather than its wording, which varies
+        // with width and phase.
         let thinking_rows = visible
             .iter()
-            .filter(|row| row.contains("contacting"))
+            .filter(|row| row.starts_with('◇') || row.starts_with('◈') || row.starts_with('◆'))
             .count();
         let input_rows: Vec<_> = visible
             .iter()
@@ -1709,7 +1713,8 @@ fn compact_long_shell_command_stays_one_rail_row() {
             .iter()
             .filter(|line| line.starts_with("│ ✓") || line.starts_with("│ ⠋"))
             .count(),
-        2
+        1,
+        "the long command did not collapse to one rail row: {lines:#?}"
     );
 }
 
@@ -2223,7 +2228,6 @@ fn a_budget_stop_never_leaves_a_tool_row_running() {
 #[test]
 fn state_band_names_compact_reasoning_instead_of_generic_working() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     screen.set_model("anthropic/claude-opus-5".into());
     screen.set_input("inspect the active stream");
@@ -2293,7 +2297,6 @@ fn state_band_names_compact_reasoning_instead_of_generic_working() {
 #[test]
 fn state_band_activity_diamond_pulses_without_changing_status_copy() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_input("inspect the active stream");
     assert!(screen.submit_input().is_some());
@@ -2333,7 +2336,6 @@ fn state_band_activity_diamond_pulses_without_changing_status_copy() {
 #[test]
 fn state_band_separates_fresh_reasoning_from_a_quiet_model_wait() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     screen.set_input("continue the browser OS build");
     assert!(screen.submit_input().is_some());
@@ -2405,7 +2407,6 @@ fn state_band_separates_fresh_reasoning_from_a_quiet_model_wait() {
 #[test]
 fn state_band_counts_streaming_tool_arguments_as_model_activity() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.set_input("write the browser shell");
     assert!(screen.submit_input().is_some());
 
@@ -2461,8 +2462,11 @@ fn a_blank_text_chunk_does_not_close_the_reasoning_window() {
         "a blank chunk cemented a thought receipt: {rendered:?}"
     );
     assert!(
-        rendered.contains("Checking the browser global scope."),
-        "the live reasoning window was lost: {rendered:?}"
+        matches!(
+            screen.transcript().live(),
+            crate::ui::screen::LiveContent::Reasoning(_)
+        ),
+        "the live reasoning window was closed: {rendered:?}"
     );
 }
 
@@ -2474,7 +2478,6 @@ fn a_blank_text_chunk_does_not_close_the_reasoning_window() {
 #[test]
 fn state_band_turn_that_never_starts_says_still_thinking() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.set_input("continue the browser OS build");
     assert!(screen.submit_input().is_some());
 
@@ -2504,9 +2507,10 @@ fn state_band_turn_that_never_starts_says_still_thinking() {
 
 /// Reported from a real compact transcript: the model had completed its tool,
 /// then the UI kept repainting `⠏ Waiting for the model…` for minutes. The
-/// activity rail is a different render path from the state band, so this seed
-/// drives the same reducer lifecycle and asserts the rail itself stops
-/// animating and tells the person how to recover.
+/// rail and the band are different render paths, and the band owns the wait,
+/// so this seed drives the same reducer lifecycle and asserts both halves: the
+/// rail stops animating, and the band is the surface that names the wait and
+/// how to recover.
 #[test]
 fn compact_activity_rail_names_a_quiet_model_wait_without_a_spinner() {
     let mut screen = Screen::new();
@@ -2540,17 +2544,19 @@ fn compact_activity_rail_names_a_quiet_model_wait_without_a_spinner() {
         .filter(|line| line.region == pluto_tui::render::Region::Live)
         .map(|line| line.plain_text())
         .collect::<Vec<_>>();
+    let band = frame
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::StateBand)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
     assert!(
-        transcript
-            .iter()
-            .any(|line| line.contains("╭─ Waiting for model · 1 tool")),
-        "quiet wait retained the generic activity heading: {transcript:#?}"
+        band.iter().any(|line| line.contains("Still thinking")),
+        "the band did not name the quiet wait: {band:#?}"
     );
     assert!(
-        transcript
-            .iter()
-            .any(|line| line.contains("│ · no model update for 18s · esc cancels")),
-        "quiet wait did not expose its age and cancellation: {transcript:#?}"
+        band.iter().any(|line| line.contains("26:58")),
+        "the quiet wait did not expose its age: {band:#?}"
     );
     assert!(
         !transcript.iter().any(|line| {
@@ -2580,7 +2586,6 @@ fn compact_activity_rail_names_a_quiet_model_wait_without_a_spinner() {
 #[test]
 fn state_band_names_safe_tool_activity_instead_of_count_only_progress() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     screen.set_input("fix the test shim");
     assert!(screen.submit_input().is_some());
@@ -2637,7 +2642,6 @@ fn state_band_names_safe_tool_activity_instead_of_count_only_progress() {
 #[test]
 fn state_band_reports_active_and_completed_tool_work_without_fraction_only_copy() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.set_activity_detail(crate::ui::screen::ActivityDetail::Verbose);
     screen.set_input("inspect the affected files");
     assert!(screen.submit_input().is_some());
@@ -2693,7 +2697,6 @@ fn state_band_reports_active_and_completed_tool_work_without_fraction_only_copy(
 #[test]
 fn state_band_calls_the_post_tool_gap_thinking() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     screen.set_input("inspect the change");
     assert!(screen.submit_input().is_some());
@@ -2747,7 +2750,6 @@ fn state_band_calls_the_post_tool_gap_thinking() {
 #[test]
 fn state_band_singular_approval_uses_a_singular_verb() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.on_event(AgentEvent::ApprovalRequested {
         request_id: "singular-approval".into(),
         calls: vec![ApprovalCall {

@@ -10,7 +10,6 @@ use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall};
 use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
-use crate::ui::experiments::{Experiment, Experiments};
 use crate::ui::screen::{ActivityDetail, ApprovalAction, Screen};
 use crate::ui::view;
 use pluto_tui::backend::{Backend, TerminalCommand};
@@ -282,7 +281,6 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
         inline_content_width(size.width).context("state-band profile width is too narrow")?;
     let compiler = FrameCompiler::new(Theme::dark());
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::StateBand]));
     screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_model("anthropic/claude-opus-5".into());
     screen.input = "profile state-band rendering".into();

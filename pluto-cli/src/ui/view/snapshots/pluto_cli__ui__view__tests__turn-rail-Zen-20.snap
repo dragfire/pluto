@@ -1,5 +1,5 @@
 ---
-source: pluto-cli/src/ui/view.rs
+source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
 ╭─ 3 calls
@@ -13,7 +13,5 @@ expression: "text.join(\"\\n\")"
 ╰ ✓ Bash  cargo test
     … +6 lines · 
   ctrl+o to expand
-
-· Thinking…
-
+◇ contacting  · 0s
 ❯

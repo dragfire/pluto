@@ -20,7 +20,7 @@ use crate::ui::contract::{
     Key, PromptDispatch, Reducer, SessionLaunch, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
     PlutoEvent,
 };
-use crate::ui::experiments::{ExperimentNotice, Experiments};
+use crate::ui::experiments::ExperimentNotice;
 use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::{ActivityDetail, UiLayout};
 use crate::ui::state::{ConfigDefaults, UiState};
@@ -75,7 +75,6 @@ pub(super) struct RunAppArgs<'a> {
     /// A fresh-session handoff's first user prompt. Resume never supplies one.
     pub(super) initial_prompt: Option<crate::ui::contract::PlanArtifact>,
     /// Resolved once by bootstrap and copied into the fresh screen.
-    pub(super) experiments: Experiments,
     /// Unknown labels are shown once below the session header, in addition to
     /// the bootstrap log warning that is useful outside the interactive TUI.
     pub(super) experiment_notices: &'a [ExperimentNotice],
@@ -123,7 +122,6 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         auto_approve,
         catalog_refresh,
         initial_prompt,
-        experiments,
         experiment_notices,
     } = args;
     let runner = Arc::clone(runtime_session.runner());
@@ -139,7 +137,6 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         activity_detail: Some(
             ActivityDetail::from_label(&cli_config.ui.activity_detail).unwrap_or_default(),
         ),
-        experiments,
     });
     // Tool-call rows drop this prefix; every path in the session shares it.
     state.set_workspace_root(workspace.clone());

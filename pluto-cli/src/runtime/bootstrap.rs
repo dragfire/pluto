@@ -30,7 +30,7 @@ use crate::theme::{ThemeSelection, selection_from_config, theme_file_arg};
 use crate::ui;
 use crate::ui::agent_picker::AgentChoice;
 use crate::ui::contract::SessionLaunch;
-use crate::ui::experiments::{ExperimentNotice, Experiments};
+use crate::ui::experiments::ExperimentNotice;
 use crate::ui::provider_setup::ProviderOption;
 use pluto_tui::theme::{Theme, ThemeCatalog};
 
@@ -83,7 +83,7 @@ pub async fn run() -> Result<()> {
     }
 
     let cli_config = load_cli_config(&config_path);
-    let (experiments, experiment_notices) = Experiments::resolve(
+    let experiment_notices = crate::ui::experiments::classify(
         cli_config.ui.experiments.as_deref(),
         env::var("PLUTO_UI_EXPERIMENTS").ok().as_deref(),
     );
@@ -278,7 +278,6 @@ pub async fn run() -> Result<()> {
             auto_approve,
             catalog_refresh,
             initial_prompt,
-            experiments,
             experiment_notices: &experiment_notices,
         })
         .await?;

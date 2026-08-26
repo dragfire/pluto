@@ -18,7 +18,6 @@ use crate::ui::components::Behavior;
 use crate::ui::components::input::InputBehavior;
 use crate::ui::components::palette::PaletteBehavior;
 use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent, PlutoEvent};
-use crate::ui::experiments::Experiments;
 use crate::ui::header_tips::HeaderTips;
 use crate::ui::modal::Modal;
 use crate::ui::screen::{ActivityDetail, ApprovalAction, Screen, StatusLineConfig, UiLayout};
@@ -85,7 +84,6 @@ impl UiState {
         if let Some(detail) = defaults.activity_detail {
             self.model.set_activity_detail(detail);
         }
-        self.model.set_experiments(defaults.experiments);
     }
 
     /// Apply the resolved context-window size to the meter. Bootstrap-time,
@@ -251,7 +249,6 @@ pub struct ConfigDefaults<'a> {
     pub statusline: Option<&'a [String]>,
     pub statusline_order: Option<&'a [String]>,
     pub activity_detail: Option<ActivityDetail>,
-    pub experiments: Experiments,
 }
 
 impl Reducer for UiState {
@@ -535,7 +532,6 @@ mod tests {
     use crate::ui::contract::{
         Key, PromptDispatch, Reducer, SessionLaunch, UiCommand, UiEffect, UiEvent, PlutoEvent,
     };
-    use crate::ui::experiments::{Experiment, Experiments};
     use crate::ui::screen::{ApprovalAction, CementedItem, LiveContent, StatusLine};
     use crate::ui::view;
     use std::time::Duration;
@@ -548,18 +544,6 @@ mod tests {
 
     const FINAL_PLAN: &str =
         "Notes first.\n\n## Implementation Plan\n\n1. **Edit** src/lib.rs.\n\n- Verify the change.";
-
-    #[test]
-    fn apply_config_sets_experiments_on_the_model() {
-        let mut state = UiState::new(test_registry());
-        let experiments = Experiments::with(&[Experiment::StateBand]);
-        state.apply_config(ConfigDefaults {
-            experiments,
-            ..ConfigDefaults::default()
-        });
-
-        assert!(state.screen().experiments().state_band());
-    }
 
     fn state_with_completed_plan() -> UiState {
         let mut state = UiState::new(test_registry());
@@ -1118,7 +1102,6 @@ mod tests {
     fn a_turn_transitions_from_connecting_to_receipted_reasoning() {
         let mut state = UiState::new(test_registry());
         state.apply_config(ConfigDefaults {
-            experiments: Experiments::default(),
             ..ConfigDefaults::default()
         });
         state
@@ -1139,8 +1122,8 @@ mod tests {
         ));
 
         // The connection/tool portion of the turn is deliberately much older
-        // than the reasoning window. The visible header and the durable
-        // receipt must both measure only the latter.
+        // than the reasoning window. The band reports the turn's own age; the
+        // durable receipt must measure only the reasoning window.
         state.screen_mut().tick = 2_250;
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
             "Inspecting the workspace.".into(),
@@ -1152,8 +1135,8 @@ mod tests {
             frame
                 .lines
                 .iter()
-                .any(|line| line.plain_text().contains("thinking · 0.9s")),
-            "reasoning header: {:?}",
+                .any(|line| line.plain_text().contains("Thinking · 3:00")),
+            "the band did not report the thinking turn: {:?}",
             frame
                 .lines
                 .iter()
@@ -2435,7 +2418,7 @@ mod tests {
                 .map(StatusLine::label)
                 .collect::<Vec<_>>(),
             vec![
-                "layout", "agent", "context", "input", "output", "model", "approval", "phase",
+                "layout", "agent", "context", "input", "output", "model", "approval"
             ]
         );
         state.reduce(UiEvent::Key(Key::Char(' ')));
@@ -2447,7 +2430,7 @@ mod tests {
                 .map(StatusLine::label)
                 .collect::<Vec<_>>(),
             vec![
-                "layout", "context", "agent", "input", "output", "model", "approval", "phase",
+                "layout", "context", "agent", "input", "output", "model", "approval"
             ]
         );
         assert!(!state.screen().statusline_visible(StatusLine::Agent));

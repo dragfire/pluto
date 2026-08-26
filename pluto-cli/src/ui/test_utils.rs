@@ -328,7 +328,7 @@ fn open_picker(screen: &mut Screen, surface: PickerSurface) {
 
 #[test]
 fn picker_steps_open_every_shared_picker_surface() {
-    for experiments in [crate::ui::experiments::Experiments::default()] {
+    {
         for surface in [
             PickerSurface::Palette,
             PickerSurface::Model,
@@ -337,7 +337,6 @@ fn picker_steps_open_every_shared_picker_surface() {
             PickerSurface::Permissions,
         ] {
             let mut screen = Screen::new();
-            screen.set_experiments(experiments);
             let mut fixture = Fixture::default();
             apply(&mut screen, &Step::OpenPicker(surface), 0, &mut fixture);
             match surface {
