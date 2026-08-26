@@ -3,8 +3,11 @@ source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
 ────────────────────────────────────────────────────────────────────────────────
+Command palette (type to search)
+↑↓ navigate • →/Enter open • ← back • Tab complete • Esc cancel
+
 SESSION
-▸ resume       resume a past session  ▸
+› resume       resume a past session  ▸
   diff         show this session's workspace changes
   quit         exit pluto
   clear        clear the transcript
@@ -20,7 +23,7 @@ CONFIGURE
 SAFETY
   yolo         auto-approve host tool execution  ⚠
   permissions  review and revoke saved approvals  ▸
-↑↓ move  →/Enter open  ← back  Tab complete  Esc close
+────────────────────────────────────────────────────────────────────────────────
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯ /                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────╯

@@ -1,10 +1,10 @@
 ---
-source: pluto-cli/src/ui/view.rs
+source: pluto-cli/src/ui/view/tests.rs
 expression: render(&empty)
 ---
 ────────────────────────────────────────────────────────────────────────────────
 Approvals saved for this project (type to search)
-↑↓ navigate • Enter revoke • Esc close
+↑↓ navigate • Enter revoke • Esc cancel
 
   no saved approvals for this project
 ────────────────────────────────────────────────────────────────────────────────

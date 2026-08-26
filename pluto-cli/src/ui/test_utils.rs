@@ -328,12 +328,7 @@ fn open_picker(screen: &mut Screen, surface: PickerSurface) {
 
 #[test]
 fn picker_steps_open_every_shared_picker_surface() {
-    for experiments in [
-        crate::ui::experiments::Experiments::default(),
-        crate::ui::experiments::Experiments::with(&[
-            crate::ui::experiments::Experiment::UnifiedPickers,
-        ]),
-    ] {
+    for experiments in [crate::ui::experiments::Experiments::default()] {
         for surface in [
             PickerSurface::Palette,
             PickerSurface::Model,

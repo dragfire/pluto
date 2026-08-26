@@ -1,10 +1,13 @@
 ---
-source: pluto-cli/src/ui/view.rs
+source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
 ────────────────────
-▸ add  add a provid…
-↑↓ move  →/Enter op…
+Command palette /pr…
+↑↓ navigate • →/Ent…
+
+› add  add a provid…
+────────────────────
 ╭──────────────────╮
 │ ❯ /provider      │
 ╰──────────────────╯

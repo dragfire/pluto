@@ -20,7 +20,7 @@ use crate::ui::contract::{
     Key, PromptDispatch, Reducer, SessionLaunch, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
     PlutoEvent,
 };
-use crate::ui::experiments::{Experiments, UnknownExperiment};
+use crate::ui::experiments::{ExperimentNotice, Experiments};
 use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::{ActivityDetail, UiLayout};
 use crate::ui::state::{ConfigDefaults, UiState};
@@ -78,7 +78,7 @@ pub(super) struct RunAppArgs<'a> {
     pub(super) experiments: Experiments,
     /// Unknown labels are shown once below the session header, in addition to
     /// the bootstrap log warning that is useful outside the interactive TUI.
-    pub(super) unknown_experiments: &'a [UnknownExperiment],
+    pub(super) experiment_notices: &'a [ExperimentNotice],
 }
 
 enum UiMessage {
@@ -124,7 +124,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         catalog_refresh,
         initial_prompt,
         experiments,
-        unknown_experiments,
+        experiment_notices,
     } = args;
     let runner = Arc::clone(runtime_session.runner());
     let event_rx = runtime_session.take_event_rx()?;
@@ -157,7 +157,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     state.set_auto_approve(auto_approve);
     state.set_context_limit(context_limit);
     state.start_session(session_id)?;
-    for problem in unknown_experiments {
+    for problem in experiment_notices {
         state.note_session(&problem.notice());
     }
     for notice in provider_state.notices() {

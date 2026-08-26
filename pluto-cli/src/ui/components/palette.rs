@@ -22,12 +22,13 @@ pub struct PaletteView;
 
 impl RegionView for PaletteView {
     fn render(&self, ctx: &mut ViewContext) {
-        let unified = ctx.env.screen.experiments().unified_pickers()
-            && ctx
-                .env
-                .screen
-                .palette()
-                .is_some_and(|palette| !palette.dismissed && !palette.statusline_editor);
+        // The status-line editor keeps its own rendering; see
+        // `render_statusline_editor`.
+        let unified = ctx
+            .env
+            .screen
+            .palette()
+            .is_some_and(|palette| !palette.dismissed && !palette.statusline_editor);
         if unified {
             // Palette choices are a live control surface, not continuation
             // text. Keep the same cement boundary as the legacy branch while
@@ -39,7 +40,7 @@ impl RegionView for PaletteView {
             return;
         }
 
-        let rows = render_palette(ctx.env.screen, ctx.env.registry, ctx.width, ctx.theme);
+        let rows = render_statusline_editor(ctx.env.screen, ctx.width, ctx.theme);
         if rows.is_empty() {
             return;
         }
@@ -182,192 +183,52 @@ fn section_group(registry: &CommandRegistry, item: &CompletionItem) -> PaletteGr
         .unwrap_or(PaletteGroup::Session)
 }
 
-fn render_palette(
-    screen: &Screen,
-    registry: &CommandRegistry,
-    width: u16,
-    theme: &Theme,
-) -> Vec<RenderLine> {
+/// The status-line editor's own list. It keeps a private rendering because
+/// it is a different input grammar — toggles and reordering, not selection
+/// — and was deliberately left out of the unified picker family.
+fn render_statusline_editor(screen: &Screen, width: u16, theme: &Theme) -> Vec<RenderLine> {
     let Some(palette) = screen.palette() else {
         return Vec::new();
     };
-    if palette.dismissed {
+    if palette.dismissed || !palette.statusline_editor {
         return Vec::new();
     }
     let max_width = width as usize;
-    if palette.statusline_editor {
-        let mut lines = screen
-            .statusline_order()
-            .enumerate()
-            .map(|(index, status)| {
-                let marker = if index == palette.selected {
-                    "▸"
+    let mut lines = screen
+        .statusline_order()
+        .enumerate()
+        .map(|(index, status)| {
+            let marker = if index == palette.selected {
+                "▸"
+            } else {
+                " "
+            };
+            let check = if screen.statusline_visible(status) {
+                "x"
+            } else {
+                " "
+            };
+            let text = truncate_plain(&format!("{marker} [{check}] {}", status.label()), max_width);
+            RenderLine {
+                region: Region::Palette,
+                spans: vec![styled(&text, theme.foreground)],
+                cement_id: None,
+                attributes: if index == palette.selected {
+                    Attributes {
+                        reverse: true,
+                        ..Default::default()
+                    }
                 } else {
-                    " "
-                };
-                let check = if screen.statusline_visible(status) {
-                    "x"
-                } else {
-                    " "
-                };
-                let text =
-                    truncate_plain(&format!("{marker} [{check}] {}", status.label()), max_width);
-                RenderLine {
-                    region: Region::Palette,
-                    spans: vec![styled(&text, theme.foreground)],
-                    cement_id: None,
-                    attributes: if index == palette.selected {
-                        Attributes {
-                            reverse: true,
-                            ..Default::default()
-                        }
-                    } else {
-                        Attributes::default()
-                    },
-                }
-            })
-            .collect::<Vec<_>>();
-        lines.push(palette_footer_text(
-            max_width,
-            theme,
-            "↑↓ move  Shift+↑↓ reorder  Space toggle  Enter apply  Esc close",
-        ));
-        return lines;
-    }
-    if screen.experiments().palette_groups() && palette.argument_command.is_none() {
-        return render_grouped_palette(screen, registry, &palette, max_width, theme);
-    }
-    let candidates = screen.palette_candidates_with_registry(registry);
-    let mut lines = Vec::new();
-    if let Some(error) = screen.command_error() {
-        let row = truncate_plain(&format!("  error: {error}"), max_width);
-        lines.push(RenderLine {
-            region: Region::Palette,
-            spans: vec![styled(&row, theme.error)],
-            cement_id: None,
-            attributes: Attributes::default(),
-        });
-    }
-    if candidates.is_empty() {
-        let row = truncate_plain("  no matching command", max_width);
-        lines.push(RenderLine {
-            region: Region::Palette,
-            spans: vec![styled(&row, theme.muted)],
-            cement_id: None,
-            attributes: Attributes::default(),
-        });
-    } else {
-        let name_width = candidates
-            .iter()
-            .map(|item| UnicodeWidthStr::width(item_name(registry, item).as_str()))
-            .max()
-            .unwrap_or(0);
-        lines.extend(candidates.iter().enumerate().map(|(index, item)| {
-            palette_row(
-                index == palette.selected,
-                registry,
-                item,
-                name_width,
-                max_width,
-                theme,
-            )
-        }));
-    }
-    lines.push(palette_footer(max_width, theme));
-    lines
-}
-
-fn render_grouped_palette(
-    screen: &Screen,
-    registry: &CommandRegistry,
-    palette: &crate::ui::screen::PaletteState,
-    width: usize,
-    theme: &Theme,
-) -> Vec<RenderLine> {
-    let candidates = screen.palette_candidates_with_registry(registry);
-    let mut lines = Vec::new();
-    if let Some(error) = screen.command_error() {
-        lines.push(palette_message(
-            &format!("  error: {error}"),
-            width,
-            theme.error,
-        ));
-    }
-    if candidates.is_empty() {
-        return render_grouped_no_match(screen, registry, palette, width, theme, lines);
-    }
-
-    let name_width = candidates
-        .iter()
-        .map(|item| UnicodeWidthStr::width(item_name(registry, item).as_str()))
-        .max()
-        .unwrap_or(0);
-    let prefix = screen.palette_prefix();
-    // Candidate indices belong to the reducer's ranked list. Rows are emitted
-    // in the fixed section order separately, so inserting headers never shifts
-    // the index that Enter dispatches. The comparison uses the original
-    // candidate index rather than the row's position for exactly that reason.
-    for group in PaletteGroup::ALL {
-        let mut group_rows = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| section_group(registry, item) == group)
-            .peekable();
-        if group_rows.peek().is_none() {
-            continue;
-        }
-        lines.push(palette_section_header(group, width, theme));
-        for (index, item) in group_rows {
-            let matches = registry
-                .palette_match_indices(item, prefix)
-                .unwrap_or_default();
-            let availability = screen.palette_item_availability(registry, item);
-            lines.push(grouped_palette_row(GroupedPaletteRow {
-                selected: index == palette.selected,
-                selection_marker: "▸",
-                registry,
-                item,
-                matched_indices: &matches,
-                name_width,
-                width,
-                theme,
-                availability,
-            }));
-        }
-    }
-    lines.push(palette_footer(width, theme));
-    lines
-}
-
-fn render_grouped_no_match(
-    screen: &Screen,
-    registry: &CommandRegistry,
-    palette: &crate::ui::screen::PaletteState,
-    width: usize,
-    theme: &Theme,
-    mut lines: Vec<RenderLine>,
-) -> Vec<RenderLine> {
-    lines.push(palette_message("  no matching command", width, theme.muted));
-    if palette.path.is_root() && palette.argument_command.is_none() {
-        lines.push(palette_message(
-            &format!("  ↵ sends {:?} to the model as text", screen.input_chars()),
-            width,
-            theme.muted,
-        ));
-        let near_misses = registry
-            .palette_near_misses(&palette.path, screen.palette_prefix(), 3)
-            .into_iter()
-            .map(|item| item_name(registry, &item))
-            .collect::<Vec<_>>();
-        if !near_misses.is_empty() {
-            lines.push(palette_message(
-                &format!("  near misses: {}", near_misses.join(" · ")),
-                width,
-                theme.muted,
-            ));
-        }
-    }
-    lines.push(palette_footer(width, theme));
+                    Attributes::default()
+                },
+            }
+        })
+        .collect::<Vec<_>>();
+    lines.push(palette_footer_text(
+        max_width,
+        theme,
+        "↑↓ move  Shift+↑↓ reorder  Space toggle  Enter apply  Esc close",
+    ));
     lines
 }
 
@@ -523,14 +384,6 @@ fn palette_top_rule(width: u16, theme: &Theme) -> RenderLine {
     }
 }
 
-fn palette_footer(width: usize, theme: &Theme) -> RenderLine {
-    palette_footer_text(
-        width,
-        theme,
-        "↑↓ move  →/Enter open  ← back  Tab complete  Esc close",
-    )
-}
-
 fn palette_footer_text(width: usize, theme: &Theme, value: &str) -> RenderLine {
     let text = truncate_plain(value, width);
     RenderLine {
@@ -538,45 +391,6 @@ fn palette_footer_text(width: usize, theme: &Theme, value: &str) -> RenderLine {
         spans: vec![styled(&text, theme.muted)],
         cement_id: None,
         attributes: Attributes::default(),
-    }
-}
-
-fn palette_row(
-    selected: bool,
-    registry: &CommandRegistry,
-    item: &CompletionItem,
-    name_width: usize,
-    width: usize,
-    theme: &Theme,
-) -> RenderLine {
-    let marker = if selected { "▸ " } else { "  " };
-    let name = format!("{}{:<name_width$}", marker, item_name(registry, item));
-    let name_segment = format!("{name}  ");
-    let name_seg_width = UnicodeWidthStr::width(name_segment.as_str());
-    let plain = format!("{name_segment}{}", item_summary(registry, item));
-    let truncated = truncate_plain(&plain, width);
-    let spans = if UnicodeWidthStr::width(truncated.as_str()) <= name_seg_width {
-        vec![styled(&truncated, theme.foreground)]
-    } else {
-        let (name_part, summary_part) = split_at_width(&truncated, name_seg_width);
-        let mut spans = vec![styled(&name_part, theme.foreground)];
-        if !summary_part.is_empty() {
-            spans.push(styled(&summary_part, theme.muted));
-        }
-        spans
-    };
-    RenderLine {
-        region: Region::Palette,
-        spans,
-        cement_id: None,
-        attributes: if selected {
-            Attributes {
-                reverse: true,
-                ..Default::default()
-            }
-        } else {
-            Attributes::default()
-        },
     }
 }
 

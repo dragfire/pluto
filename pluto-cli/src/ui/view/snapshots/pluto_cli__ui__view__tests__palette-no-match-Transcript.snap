@@ -1,10 +1,13 @@
 ---
-source: pluto-cli/src/ui/view.rs
+source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
 ────────────────────────────────────────────────────────────────────────────────
-▸ expand  expand tool output
-↑↓ move  →/Enter open  ← back  Tab complete  Esc close
+Command palette /expand
+↑↓ navigate • →/Enter open • ← back • Tab complete • Esc cancel
+
+› expand  expand tool output
+────────────────────────────────────────────────────────────────────────────────
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯ /expand                                                                    │
 ╰──────────────────────────────────────────────────────────────────────────────╯

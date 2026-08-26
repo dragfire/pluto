@@ -1,10 +1,10 @@
 ---
-source: pluto-cli/src/ui/view.rs
+source: pluto-cli/src/ui/view/tests.rs
 expression: render(&screen)
 ---
 ────────────────────────────────────────────────────────────────────────────────
 Approvals saved for this project (type to search)
-↑↓ navigate • Enter revoke • Esc close
+↑↓ navigate • Enter revoke • Esc cancel
 
 › bash cargo test … · expires in 7h 58m
   bash cargo test && ./deploy.sh · the model asked to bypass the sandbox · expi…

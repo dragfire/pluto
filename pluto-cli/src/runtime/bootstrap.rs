@@ -30,7 +30,7 @@ use crate::theme::{ThemeSelection, selection_from_config, theme_file_arg};
 use crate::ui;
 use crate::ui::agent_picker::AgentChoice;
 use crate::ui::contract::SessionLaunch;
-use crate::ui::experiments::Experiments;
+use crate::ui::experiments::{ExperimentNotice, Experiments};
 use crate::ui::provider_setup::ProviderOption;
 use pluto_tui::theme::{Theme, ThemeCatalog};
 
@@ -83,11 +83,16 @@ pub async fn run() -> Result<()> {
     }
 
     let cli_config = load_cli_config(&config_path);
-    let (experiments, unknown_experiments) = Experiments::resolve(
+    let (experiments, experiment_notices) = Experiments::resolve(
         cli_config.ui.experiments.as_deref(),
         env::var("PLUTO_UI_EXPERIMENTS").ok().as_deref(),
     );
-    for problem in &unknown_experiments {
+    // Only an unrecognised label is worth a log line. A retired one is a
+    // config that outlived its flag, which the session notice explains.
+    for problem in experiment_notices
+        .iter()
+        .filter_map(ExperimentNotice::as_unknown)
+    {
         tracing::warn!(%problem, "ignoring unknown UI experiment");
     }
     let active_model = config.active_model().to_string();
@@ -274,7 +279,7 @@ pub async fn run() -> Result<()> {
             catalog_refresh,
             initial_prompt,
             experiments,
-            unknown_experiments: &unknown_experiments,
+            experiment_notices: &experiment_notices,
         })
         .await?;
 

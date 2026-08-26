@@ -1,10 +1,10 @@
 ---
-source: pluto-cli/src/ui/view.rs
+source: pluto-cli/src/ui/view/tests.rs
 expression: render(&filtered)
 ---
 ────────────────────────────────────────────────────────────────────────────────
 Approvals saved for this project /zzz
-↑↓ navigate • Enter revoke • Esc close
+↑↓ navigate • Enter revoke • Esc cancel
 
   no approval matches that search
 ────────────────────────────────────────────────────────────────────────────────

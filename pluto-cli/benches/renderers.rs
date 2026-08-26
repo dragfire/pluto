@@ -10,7 +10,7 @@ use pluto_cli::ui::bench::{
 use pluto_cli::ui::screen::UiLayout;
 use pluto_tui::geometry::Size;
 
-const CASES: [(Workload, &str); 31] = [
+const CASES: [(Workload, &str); 30] = [
     (Workload::Keystroke, "keystroke"),
     (Workload::PaletteGroups, "palette-groups"),
     (Workload::BracketedPaste, "bracketed-paste"),
@@ -38,7 +38,6 @@ const CASES: [(Workload, &str); 31] = [
     (Workload::DirectoryListing, "directory-listing"),
     (Workload::ThemeSwitch, "theme-switch"),
     (Workload::ModelPicker, "model-picker"),
-    (Workload::UnifiedPickers, "unified-pickers"),
     (Workload::ProviderSetup, "provider-setup"),
     (Workload::AgentPicker, "agent-picker"),
     (Workload::PlanHandoff, "plan-handoff"),

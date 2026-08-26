@@ -3,16 +3,19 @@ source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
 ────────────────────────────────────────────────────────────────────────────────
+Command palette /t
+↑↓ navigate • →/Enter open • ← back • Tab complete • Esc cancel
+
 SESSION
   quit        exit pluto
 CONFIGURE
-▸ theme       choose a theme  ▸
+› theme       choose a theme  ▸
   agent       choose an agent  ▸
   layout      choose a layout  ▸
   statusline  show or hide status-line segments  ▸
   activity    choose activity detail  ▸
   compact     choose conversation compaction  ▸
-↑↓ move  →/Enter open  ← back  Tab complete  Esc close
+────────────────────────────────────────────────────────────────────────────────
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯ /t                                                                         │
 ╰──────────────────────────────────────────────────────────────────────────────╯

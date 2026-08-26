@@ -6,9 +6,12 @@ expression: "text.join(\"\\n\")"
 
 ⠋ Thinking…
 ────────────────────────────────────────────────────────────────────────────────
+Command palette (type to search)
+↑↓ navigate • →/Enter open • ← back • Tab complete • Esc cancel
+
 SESSION
   resume       unavailable while a turn is running  ✕
-▸ diff         show this session's workspace changes
+› diff         show this session's workspace changes
   quit         exit pluto
   clear        unavailable while a turn is running  ✕
 CONFIGURE
@@ -23,7 +26,7 @@ CONFIGURE
 SAFETY
   yolo         auto-approve host tool execution  ⚠
   permissions  review and revoke saved approvals  ▸
-↑↓ move  →/Enter open  ← back  Tab complete  Esc close
+────────────────────────────────────────────────────────────────────────────────
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯ /                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────╯

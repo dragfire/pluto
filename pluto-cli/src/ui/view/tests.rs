@@ -221,10 +221,12 @@ fn palette_spacing_keeps_the_zen_composer_attached_to_an_open_palette() {
     assert_eq!(frame.lines[last_cement + 1].region, Region::Palette);
     assert!(frame.lines[last_cement + 1].plain_text().is_empty());
     assert_eq!(frame.lines[last_cement + 2].plain_text(), "─".repeat(80),);
+    // Keyed on the region rather than the footer's wording: what this guards
+    // is that nothing separates the palette's last row from the composer.
     let footer = frame
         .lines
         .iter()
-        .rposition(|line| line.plain_text().starts_with("↑↓ move"))
+        .rposition(|line| line.region == Region::Palette)
         .unwrap();
     assert_eq!(frame.lines[footer + 1].region, Region::InputChrome);
     assert!(frame.lines[footer + 1].plain_text().starts_with('╭'));
@@ -234,7 +236,7 @@ fn palette_spacing_keeps_the_zen_composer_attached_to_an_open_palette() {
     let footer = zen
         .lines
         .iter()
-        .rposition(|line| line.plain_text().starts_with("↑↓ move"))
+        .rposition(|line| line.region == Region::Palette)
         .unwrap();
     assert_eq!(zen.lines[footer + 1].region, Region::InputContent);
     assert!(zen.lines[footer + 1].plain_text().starts_with('❯'));
@@ -2913,10 +2915,11 @@ fn palette_groups_screen(input: &str, busy: bool) -> Screen {
     screen
 }
 
-/// The production flag-off path is the shipped matcher and row renderer, not
-/// a fixture-specific branch. A fuzzy mutation of `completion` must make the
-/// first assertion fail; a mutation of the old row formatter must make the
-/// second fail.
+/// The production flag-off path is the shipped matcher and the shared picker's
+/// row renderer, not a fixture-specific branch. A fuzzy mutation of
+/// `completion` must make the first assertion fail; a mutation of the row
+/// formatter must make the second fail. The third is the flag's actual
+/// contract: no group headings without `palette-groups`.
 #[test]
 fn palette_groups_off_path_keeps_prefix_matching_and_shipped_rows() {
     let registry = test_registry();
@@ -2936,7 +2939,7 @@ fn palette_groups_off_path_keeps_prefix_matching_and_shipped_rows() {
         .map(|line| line.plain_text())
         .collect::<Vec<_>>();
     assert!(
-        rows.iter().any(|row| row == "▸ theme  choose a theme"),
+        rows.iter().any(|row| row == "› theme  choose a theme  ▸"),
         "{rows:?}"
     );
     assert!(!rows.iter().any(|row| row == "CONFIGURE"), "{rows:?}");
@@ -2995,7 +2998,7 @@ fn exit_confirmation_renders_without_replacing_palette_or_composer() {
             .join("\n");
         assert!(text.contains("Press Ctrl+C again to exit"));
         assert!(text.contains("❯ /theme"));
-        assert!(text.contains("↑↓ move"));
+        assert!(text.contains("↑↓ navigate"));
     }
 }
 
@@ -3450,48 +3453,10 @@ fn palette_picker_fixture() -> Screen {
     screen
 }
 
-/// Every legacy picker byte remains pinned separately from the experiment.
-/// These fixtures use the production `Screen` opening paths rather than view
-/// internals, so an accidental flag leak is a visible snapshot failure.
-fn assert_legacy_picker_bytes(name: &str, screen: Screen) {
-    insta::assert_snapshot!(
-        format!("unified-pickers-off-{name}"),
-        picker_palette_lines(&screen, 80)
-    );
-}
-
-#[test]
-fn unified_pickers_off_palette_preserves_legacy_bytes() {
-    assert_legacy_picker_bytes("palette", palette_picker_fixture());
-}
-
-#[test]
-fn unified_pickers_off_model_preserves_legacy_bytes() {
-    assert_legacy_picker_bytes("model", model_picker_fixture());
-}
-
-#[test]
-fn unified_pickers_off_agent_preserves_legacy_bytes() {
-    assert_legacy_picker_bytes("agent", agent_picker_fixture());
-}
-
-#[test]
-fn unified_pickers_off_session_preserves_legacy_bytes() {
-    assert_legacy_picker_bytes("session", session_picker_fixture());
-}
-
-#[test]
-fn unified_pickers_off_permissions_preserves_legacy_bytes() {
-    assert_legacy_picker_bytes("permissions", permissions_picker_fixture());
-}
-
 #[test]
 fn golden_unified_palette_wide() {
     let mut palette = palette_picker_fixture();
-    palette.set_experiments(Experiments::with(&[
-        Experiment::UnifiedPickers,
-        Experiment::PaletteGroups,
-    ]));
+    palette.set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
     insta::assert_snapshot!("unified-palette-80", picker_palette_lines(&palette, 80));
 }
 
@@ -3500,20 +3465,14 @@ fn golden_unified_palette_wide() {
 #[test]
 fn golden_unified_palette_narrow() {
     let mut palette = palette_picker_fixture();
-    palette.set_experiments(Experiments::with(&[
-        Experiment::UnifiedPickers,
-        Experiment::PaletteGroups,
-    ]));
+    palette.set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
     insta::assert_snapshot!("unified-palette-20", picker_palette_lines(&palette, 20));
 }
 
 #[test]
 fn golden_unified_palette_busy() {
     let mut busy_palette = palette_picker_fixture();
-    busy_palette.set_experiments(Experiments::with(&[
-        Experiment::UnifiedPickers,
-        Experiment::PaletteGroups,
-    ]));
+    busy_palette.set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
     busy_palette.set_input("work in progress");
     assert_eq!(
         busy_palette.submit_input().as_deref(),
@@ -3528,15 +3487,13 @@ fn golden_unified_palette_busy() {
 
 #[test]
 fn golden_unified_model_picker() {
-    let mut model = model_picker_fixture();
-    model.set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
+    let model = model_picker_fixture();
     insta::assert_snapshot!("unified-model-80", picker_palette_lines(&model, 80));
 }
 
 #[test]
 fn golden_unified_agent_picker_busy() {
     let mut busy_agent = agent_picker_fixture();
-    busy_agent.set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
     busy_agent.set_input("switch agents after this turn");
     assert_eq!(
         busy_agent.submit_input().as_deref(),
@@ -3551,15 +3508,13 @@ fn golden_unified_agent_picker_busy() {
 
 #[test]
 fn golden_unified_session_picker() {
-    let mut session = session_picker_fixture();
-    session.set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
+    let session = session_picker_fixture();
     insta::assert_snapshot!("unified-session-80", picker_palette_lines(&session, 80));
 }
 
 #[test]
 fn golden_unified_permissions_picker() {
-    let mut permissions = permissions_picker_fixture();
-    permissions.set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
+    let permissions = permissions_picker_fixture();
     insta::assert_snapshot!(
         "unified-permissions-80",
         picker_palette_lines(&permissions, 80)
@@ -3576,7 +3531,6 @@ fn unified_picker_legends_share_navigation_and_dismissal_vocabulary() {
         permissions_picker_fixture(),
     ];
     for screen in &mut fixtures {
-        screen.set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
         let rows = picker_palette_lines(screen, 120);
         let legend = rows
             .lines()
@@ -3600,7 +3554,6 @@ fn unified_picker_legends_share_navigation_and_dismissal_vocabulary() {
 #[test]
 fn unified_picker_reports_hidden_filtered_rows() {
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
     screen.set_agent_catalog(
         (0..9)
             .map(|index| {

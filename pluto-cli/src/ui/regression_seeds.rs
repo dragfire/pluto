@@ -49,7 +49,6 @@ fn palette_open_close_restores_transcript_after_full_height_surface() {
     let mut screen = Screen::new();
     screen.set_experiments(Experiments::with(&[
         Experiment::PhasedLlmLive,
-        Experiment::UnifiedPickers,
         Experiment::PaletteGroups,
         Experiment::StateBand,
     ]));
@@ -321,10 +320,9 @@ fn filtering_an_overflowing_palette_uses_an_absolute_repaint() {
     let size = Size::new(120, 24);
     let registry = test_registry();
     let mut state = UiState::new(registry);
-    state.screen_mut().set_experiments(Experiments::with(&[
-        Experiment::UnifiedPickers,
-        Experiment::PaletteGroups,
-    ]));
+    state
+        .screen_mut()
+        .set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
     state.start_session("palette-filter").unwrap();
 
     let compiler = FrameCompiler::new(Theme::dark());
@@ -385,7 +383,7 @@ fn refused_palette_rows_do_not_advertise_a_second_stage() {
         "refused row advertised an affordance: {resume:?}"
     );
     assert!(
-        rows.iter().any(|row| row.starts_with("▸ diff")),
+        rows.iter().any(|row| row.starts_with("› diff")),
         "busy palette did not select the first available row: {rows:?}"
     );
 }
@@ -398,10 +396,7 @@ fn refused_palette_rows_do_not_advertise_a_second_stage() {
 fn unified_palette_keeps_selection_and_second_stage_glyphs_distinct() {
     let registry = test_registry();
     let mut screen = Screen::new();
-    screen.set_experiments(Experiments::with(&[
-        Experiment::UnifiedPickers,
-        Experiment::PaletteGroups,
-    ]));
+    screen.set_experiments(Experiments::with(&[Experiment::PaletteGroups]));
     screen.set_input_with_registry("/resume", &registry);
 
     let rows = view::layout_with_registry(&screen, 80, 24, &Theme::dark(), &registry)
@@ -432,7 +427,7 @@ fn unified_palette_keeps_selection_and_second_stage_glyphs_distinct() {
 fn picker_chrome_never_reaches_the_wrap_pending_column() {
     use pluto_engine::config::ModelDescriptor;
 
-    let experiments = Experiments::with(&[Experiment::UnifiedPickers]);
+    let experiments = Experiments::default();
     let mut permissions = Screen::new();
     permissions.set_experiments(experiments);
     permissions.open_permissions_picker(vec![crate::ui::permissions_picker::GrantChoice::new(

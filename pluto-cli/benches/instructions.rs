@@ -92,15 +92,6 @@ fn palette_groups_case() -> RenderCase {
     )
 }
 
-fn unified_pickers_case() -> RenderCase {
-    RenderCase::new(
-        Workload::UnifiedPickers,
-        UiLayout::Transcript,
-        Size::new(120, 40),
-        registry(),
-    )
-}
-
 fn bracketed_paste_case() -> RenderCase {
     RenderCase::new(
         Workload::BracketedPaste,
@@ -120,7 +111,6 @@ fn bracketed_paste_case() -> RenderCase {
 #[bench::terminal_blocks(terminal_blocks_case())]
 #[bench::keystroke(keystroke_case())]
 #[bench::palette_groups(palette_groups_case())]
-#[bench::unified_pickers(unified_pickers_case())]
 #[bench::bracketed_paste(bracketed_paste_case())]
 fn new(case: RenderCase) -> usize {
     black_box(new_end_to_end(black_box(case)))

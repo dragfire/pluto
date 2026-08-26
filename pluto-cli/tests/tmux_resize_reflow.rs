@@ -151,7 +151,7 @@ fn filtering_an_overflowing_palette_does_not_append_root_rows_to_tmux_history() 
             height: 24,
             linger_after_exit: false,
         },
-        "unified-pickers,palette-groups",
+        "palette-groups",
     )
     .expect("start isolated overflowing-palette server");
 

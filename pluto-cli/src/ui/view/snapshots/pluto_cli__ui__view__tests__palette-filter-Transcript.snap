@@ -1,10 +1,13 @@
 ---
-source: pluto-cli/src/ui/view.rs
+source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
 ────────────────────────────────────────────────────────────────────────────────
-▸ solarized-light  Solarized Light · light
-↑↓ move  →/Enter open  ← back  Tab complete  Esc close
+Command palette /theme solarized-l
+↑↓ navigate • →/Enter open • ← back • Tab complete • Esc cancel
+
+› solarized-light  Solarized Light · light  ▸
+────────────────────────────────────────────────────────────────────────────────
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯ /theme solarized-l                                                         │
 ╰──────────────────────────────────────────────────────────────────────────────╯

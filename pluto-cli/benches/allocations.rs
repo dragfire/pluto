@@ -40,7 +40,6 @@ fn main() {
         (Workload::DirectoryListing, "directory-listing"),
         (Workload::ThemeSwitch, "theme-switch"),
         (Workload::ModelPicker, "model-picker"),
-        (Workload::UnifiedPickers, "unified-pickers"),
         (Workload::ProviderSetup, "provider-setup"),
         (Workload::AgentPicker, "agent-picker"),
         (Workload::PlanHandoff, "plan-handoff"),

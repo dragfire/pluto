@@ -1662,19 +1662,15 @@ mod tests {
         );
     }
 
-    fn state_with_unified_pickers() -> UiState {
-        let mut state = UiState::new(test_registry());
-        state
-            .screen_mut()
-            .set_experiments(Experiments::with(&[Experiment::UnifiedPickers]));
-        state
+    fn state_with_pickers() -> UiState {
+        UiState::new(test_registry())
     }
 
     /// Rendering is gated, but the palette's reducer still has to dispatch the
     /// highlighted command through the production key path.
     #[test]
     fn unified_palette_enter_dispatches_the_highlighted_command() {
-        let mut state = state_with_unified_pickers();
+        let mut state = state_with_pickers();
         for character in "/yolo".chars() {
             state.reduce(UiEvent::Key(Key::Char(character)));
         }
@@ -1686,7 +1682,7 @@ mod tests {
 
     #[test]
     fn unified_model_picker_enter_dispatches_the_highlighted_model() {
-        let mut state = state_with_unified_pickers();
+        let mut state = state_with_pickers();
         let models = std::collections::BTreeMap::from([(
             "acme/atlas".to_string(),
             ModelDescriptor {
@@ -1712,7 +1708,7 @@ mod tests {
 
     #[test]
     fn unified_agent_picker_enter_dispatches_the_highlighted_agent() {
-        let mut state = state_with_unified_pickers();
+        let mut state = state_with_pickers();
         state.set_agent_catalog(vec![
             crate::ui::agent_picker::AgentChoice::new("build", None, "built-in"),
             crate::ui::agent_picker::AgentChoice::new("plan", None, "built-in"),
@@ -1731,7 +1727,7 @@ mod tests {
 
     #[test]
     fn unified_session_picker_enter_dispatches_the_highlighted_session() {
-        let mut state = state_with_unified_pickers();
+        let mut state = state_with_pickers();
         state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::ResumePicker(
             vec![
                 crate::ui::session_picker::SessionChoice::new("s-1", "first", 1),
@@ -1750,7 +1746,7 @@ mod tests {
 
     #[test]
     fn unified_permissions_picker_enter_dispatches_the_highlighted_grant() {
-        let mut state = state_with_unified_pickers();
+        let mut state = state_with_pickers();
         state.reduce(UiEvent::App(PlutoEvent::Command(
             UiCommand::PermissionsPicker(vec![
                 crate::ui::permissions_picker::GrantChoice::new(

@@ -2,7 +2,16 @@
 
 ## Status
 Implemented 2026-08-22. Phases 1–6 are shipped. Phase 7 (graduation and
-retirement) has not started and is what removes the flags all of these add.
+retirement) is **in progress**: the retirement graveyard (§7.3) landed on
+2026-08-26 together with the first graduation, `unified-pickers` → Default.
+`phased-llm-live`, `terminal-blocks`, `palette-groups` and `state-band` are
+still flagged.
+
+The graveyard did not land on its own as §7.7 assumed: with nothing yet
+retired, `RETIRED` would have been an empty table and `RetiredAs` dead code
+that `AGENTS.md` forbids, and the "moves no snapshots" check would have had
+nothing to assert. It ships with the first graduation instead; the deliberate
+snapshot movement in that commit belongs to the graduation half.
 
 Per-phase handoffs carry the detail this document deliberately does not:
 `docs/plans/done/UNIFIED_PICKERS_HANDOFF.md` (shipped) and
