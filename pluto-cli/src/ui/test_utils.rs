@@ -34,7 +34,7 @@ pub enum Step {
     Cancel,
     PromptTurnCancelled,
     PromptTurnComplete,
-    Usage(u32, u32),
+    Usage(u64, u64),
     Error(String),
     /// A terminal budget stop. Distinct from `Error`: it clears the turn the
     /// way a normal completion does, and under `terminal-blocks` it cements a
@@ -101,7 +101,7 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
         Just(Step::Cancel).boxed(),
         Just(Step::PromptTurnCancelled).boxed(),
         Just(Step::PromptTurnComplete).boxed(),
-        (0u32..500, 0u32..500)
+        (0u64..500, 0u64..500)
             .prop_map(|(input, output)| Step::Usage(input, output))
             .boxed(),
         Just(Step::Error("boom".to_string())).boxed(),
@@ -252,6 +252,8 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
         Step::Usage(input_tokens, output_tokens) => screen.on_event(AgentEvent::StreamUsage {
             input_tokens: *input_tokens,
             output_tokens: *output_tokens,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
         }),
         Step::Error(message) => screen.on_event(AgentEvent::Error(message.clone())),
         Step::BudgetExhausted => {
@@ -264,6 +266,8 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
                     tool_calls: 1600,
                     reported_input_tokens: 412_000,
                     reported_output_tokens: 38_000,
+                    cached_input_tokens: 0,
+                    cache_write_tokens: 0,
                 },
             });
             fixture.end_turn();

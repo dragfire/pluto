@@ -149,10 +149,23 @@ pub enum StopReason {
     Error,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TokenUsage {
-    pub input_tokens: u32,
-    pub output_tokens: u32,
+    /// Every input token the request was billed for, cached ones included.
+    /// Cache reads are a discount on these, not a separate pool, so summing
+    /// `input_tokens` and `cached_input_tokens` would double-count.
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// The share of `input_tokens` served from cache, when the provider says.
+    /// Zero means "no cache activity reported", which a provider that does not
+    /// report caching at all is indistinguishable from — deliberately, since
+    /// neither case gives us anything to act on.
+    pub cached_input_tokens: u64,
+    /// Input tokens written to cache on this request. Separate from
+    /// `cached_input_tokens` because a run that writes the cache on every
+    /// request and reads it on none is paying a premium for nothing, and that
+    /// is invisible if the two are added together.
+    pub cache_write_tokens: u64,
 }
 
 /// Per-request controls that are intentionally separate from a provider's
@@ -465,6 +478,120 @@ pub fn chat_completions_url(base_url: &str) -> String {
     } else {
         format!("{}/chat/completions", base_url.trim_end_matches('/'))
     }
+}
+
+/// Provider-neutral routing selected from the shared model catalog.
+///
+/// The TUI and headless entry points both need this small answer — which
+/// configured endpoint serves a model, what wire model it expects, and which
+/// environment variable names its credential. Keeping the selection here
+/// prevents the CLI from re-implementing built-in defaults, custom endpoint
+/// validation, and retired-provider handling beside the provider factory.
+/// Credentials are deliberately not part of this DTO; resolution happens at
+/// the process boundary through [`resolve_credential_for_endpoint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredEndpoint {
+    pub provider_id: String,
+    pub model: String,
+    pub base_url: String,
+    pub api_key_env: String,
+}
+
+/// Resolve one model id through the same catalog and endpoint rules used by
+/// the interactive runtime.
+///
+/// `models` is supplied by the host because the merged catalog may include a
+/// disk cache; the provider layer owns how a selected descriptor maps to an
+/// endpoint, not where that cache came from.
+pub fn resolve_configured_endpoint(
+    config: &crate::config::EngineConfig,
+    models: &BTreeMap<String, ModelDescriptor>,
+    model_id: &str,
+) -> Result<ConfiguredEndpoint> {
+    let descriptor = models
+        .get(model_id)
+        .ok_or_else(|| ProviderError::Configuration {
+            provider: model_id.to_string(),
+            message: "model is not present in the configured catalog".to_string(),
+        })?;
+    if descriptor.wire_model.is_empty() {
+        return Err(ProviderError::Configuration {
+            provider: model_id.to_string(),
+            message: "model has no wire identifier".to_string(),
+        });
+    }
+
+    match classify_endpoint(&descriptor.provider) {
+        EndpointKind::BuiltIn(kind) => {
+            let endpoint = config.providers.get(kind.as_str());
+            Ok(ConfiguredEndpoint {
+                provider_id: descriptor.provider.clone(),
+                model: descriptor.wire_model.clone(),
+                base_url: endpoint
+                    .and_then(|config| config.base_url.clone())
+                    .unwrap_or_else(|| kind.default_base_url().to_string()),
+                api_key_env: kind.credential_env().to_string(),
+            })
+        }
+        EndpointKind::Retired(provider) => Err(ProviderError::Unsupported {
+            provider: provider.to_string(),
+            message: format!(
+                "model {model_id:?} names a provider that is not implemented; point it at a supported provider"
+            ),
+        }),
+        EndpointKind::Custom(provider) => {
+            let endpoint =
+                config
+                    .providers
+                    .get(provider)
+                    .ok_or_else(|| ProviderError::Configuration {
+                        provider: provider.to_string(),
+                        message: "model names an endpoint that is not configured".to_string(),
+                    })?;
+            if endpoint.provider_type != "openai" {
+                return Err(ProviderError::Unsupported {
+                    provider: provider.to_string(),
+                    message: format!(
+                        "type {:?}; only \"openai\" is implemented",
+                        endpoint.provider_type
+                    ),
+                });
+            }
+            let base_url =
+                endpoint
+                    .base_url
+                    .clone()
+                    .ok_or_else(|| ProviderError::Configuration {
+                        provider: provider.to_string(),
+                        message: "missing base_url".to_string(),
+                    })?;
+            Ok(ConfiguredEndpoint {
+                provider_id: provider.to_string(),
+                model: descriptor.wire_model.clone(),
+                base_url,
+                api_key_env: provider_key_env(provider, endpoint),
+            })
+        }
+    }
+}
+
+/// Resolve a configured endpoint's credential without exposing the lookup
+/// policy to frontends. Inline configuration wins, then the environment, then
+/// the credentials file; only the built-in provider with an anonymous local
+/// endpoint gets a final fallback.
+pub fn resolve_credential_for_endpoint(
+    provider: &str,
+    api_key_env: &str,
+    configured: Option<&SecretString>,
+    credentials: &Credentials,
+) -> Result<SecretString> {
+    if let Some(key) = configured {
+        return Ok(key.clone());
+    }
+    let anonymous_fallback = ProviderKind::try_from(provider)
+        .ok()
+        .and_then(ProviderKind::anonymous_fallback);
+    resolve_credential(provider, api_key_env, credentials, anonymous_fallback)
 }
 
 /// Build an OpenAI-compatible provider from an already-resolved base URL,
@@ -1107,6 +1234,44 @@ mod catalog_tests {
             chat_completions_url("https://opencode.ai/zen/v1/chat/completions"),
             "https://opencode.ai/zen/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn configured_endpoint_resolution_uses_custom_endpoint_details() {
+        let mut config = crate::config::EngineConfig::default();
+        config.providers.insert(
+            "proxy",
+            EndpointConfig {
+                base_url: Some("https://proxy.example/v1".to_string()),
+                api_key_env: Some("PROXY_TOKEN".to_string()),
+                ..Default::default()
+            },
+        );
+        let models = catalog(&[("proxy/model", "proxy", "wire-model")]);
+
+        let endpoint = resolve_configured_endpoint(&config, &models, "proxy/model")
+            .expect("the configured custom endpoint resolves");
+
+        assert_eq!(endpoint.provider_id, "proxy");
+        assert_eq!(endpoint.model, "wire-model");
+        assert_eq!(endpoint.base_url, "https://proxy.example/v1");
+        assert_eq!(endpoint.api_key_env, "PROXY_TOKEN");
+    }
+
+    #[test]
+    fn configured_endpoint_resolution_reports_a_missing_catalog_entry() {
+        let error = resolve_configured_endpoint(
+            &crate::config::EngineConfig::default(),
+            &BTreeMap::new(),
+            "missing/model",
+        )
+        .expect_err("an unlisted model must not fall back to runtime defaults");
+
+        assert!(
+            matches!(error, ProviderError::Configuration { .. }),
+            "unexpected error: {error}"
+        );
+        assert!(error.to_string().contains("missing/model"));
     }
 
     /// One classification, three consumers. Before this, the registry

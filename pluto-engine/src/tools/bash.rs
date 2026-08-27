@@ -121,7 +121,10 @@ impl Tool for BashTool {
          to approve that exact call. Assume a command may run unsandboxed with the user's \
          full OS privileges unless you know a runner is configured, and do not treat \
          `sandboxed` as a safety guarantee. Host execution is never inferred as a \
-         fallback. A configured set of environment variables is stripped, execution is \
+         fallback. Use `read_file` for workspace file contents and `search_files` for \
+         workspace searches instead of cat, sed, head, tail, or grep: shell reads do not \
+         establish the filesystem revision evidence those tools maintain. A configured set \
+         of environment variables is stripped, execution is \
          time-bounded, and output is bounded with its head and tail preserved."
     }
 
@@ -466,6 +469,9 @@ mod tests {
             !description.contains("in the configured external sandbox runner by default"),
             "the unconditional claim came back: {description}"
         );
+        assert!(description.contains("Use `read_file` for workspace file contents"));
+        assert!(description.contains("`search_files` for workspace searches"));
+        assert!(description.contains("shell reads do not establish the filesystem revision"));
     }
 
     /// Schema descriptions are prompt text, not documentation.

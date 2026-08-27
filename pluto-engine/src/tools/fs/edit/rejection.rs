@@ -24,6 +24,13 @@ use std::path::Path;
 pub(super) enum Recovery {
     /// The session's view of the file is missing or stale.
     ReRead,
+    /// The session holds nothing at all for the file. Reads of it may well
+    /// have happened — ranged ones, or ones cut short by the output budget,
+    /// neither of which reaches end-of-file and so neither of which records a
+    /// revision. Kept separate from [`Recovery::ReRead`] because that
+    /// instruction is a loop here: repeating the read that established nothing
+    /// establishes nothing again.
+    ReReadWhole,
     /// This hunk's work is already in the file; the batch is otherwise fine.
     DropHunk,
     /// The anchor is close but not exact.
@@ -38,6 +45,11 @@ impl Recovery {
     fn instruction(self) -> &'static str {
         match self {
             Recovery::ReRead => "Call read_file on it before editing.",
+            Recovery::ReReadWhole => {
+                "Call read_file with include_metadata: true before editing — a read that stopped \
+                 short of the end of the file, whether ranged or cut off by the output budget, \
+                 records nothing, so repeating it will not help."
+            }
             Recovery::DropHunk => "Omit this hunk and retry the rest.",
             Recovery::ReAnchor => "Re-anchor on the text above.",
             Recovery::WidenAnchor => "Extend old_text with surrounding context until it is unique.",
@@ -92,9 +104,8 @@ impl Rejection {
     /// until its recovery is stated.
     pub(super) fn recovery(&self) -> Recovery {
         match self {
-            Rejection::NeverRead | Rejection::Stale { .. } | Rejection::Absent { .. } => {
-                Recovery::ReRead
-            }
+            Rejection::NeverRead => Recovery::ReReadWhole,
+            Rejection::Stale { .. } | Rejection::Absent { .. } => Recovery::ReRead,
             Rejection::AlreadyApplied { .. } | Rejection::NoOpHunk { .. } => Recovery::DropHunk,
             Rejection::WhitespaceDrift { .. } => Recovery::ReAnchor,
             Rejection::Ambiguous { .. } => Recovery::WidenAnchor,
@@ -109,8 +120,12 @@ impl Rejection {
         let path = target.display();
         match self {
             Rejection::NeverRead => format!(
-                "{path} has not been read in this session, so its anchors cannot be trusted \
-                 (or pass expected_sha256 if you already know its digest)"
+                "{path} has not been read in this session — either it was never read, or every \
+                 read of it stopped before the end of the file (a ranged read, or one cut off \
+                 by the output budget), which shows content but establishes nothing about the \
+                 file's revision — so its anchors cannot be trusted (or pass expected_sha256 if \
+                 you already know its digest); edit_file captured the current revision while \
+                 checking, so retry this edit if you already know the anchor"
             ),
             Rejection::Stale { read, found } => format!(
                 "{path} changed since this session read it (read sha256 {}, found {}), so the \

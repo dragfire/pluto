@@ -1018,13 +1018,13 @@ pub struct Screen {
     /// Prompt tokens of the most recent call — how full the model's context
     /// window currently is. Distinct from `input_tokens`, which totals the
     /// session's spend.
-    pub context_tokens: u32,
+    pub context_tokens: u64,
     pub input: String,
     pending_steers: Vec<PendingSteer>,
     steer_notice: Option<String>,
     restored_steer_prefix_bytes: usize,
-    pub input_tokens: u32,
-    pub output_tokens: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
     /// The active agent's name, shown in the status line and persisted as
     /// `[agent] active` on switch. Unlike the `Mode` enum it replaced, this is
     /// only ever set from an engine `AgentSwitchAccepted` — the UI never

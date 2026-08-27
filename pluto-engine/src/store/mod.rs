@@ -148,6 +148,12 @@ impl InterruptionCause {
             Self::BudgetExhausted(BudgetKind::TotalTokens) => {
                 "The preceding assistant reasoning, content, and tool activity was interrupted because the prompt turn reached its token limit and may be incomplete. Continue from here if asked, and keep further tool output narrow."
             }
+            // The only annotation that says *what to do differently*, because
+            // this is the only dimension where continuing unchanged is known to
+            // be useless: the run stopped because it was repeating itself.
+            Self::BudgetExhausted(BudgetKind::NoProgress) => {
+                "The preceding assistant reasoning, content, and tool activity was interrupted because several model requests in a row produced no new successful tool call, and may be incomplete. Before continuing, state what is actually left to do and what is blocking it. Do not re-issue tool calls that have already been made with the same arguments — their results are already above. If a tool keeps rejecting a call, read its error and change the approach rather than retrying it."
+            }
         }
     }
 

@@ -423,6 +423,7 @@ impl HistoryStore for SqliteStore {
             InterruptionCause::BudgetExhausted(BudgetKind::ModelRequests) => "budget_round_trips",
             InterruptionCause::BudgetExhausted(BudgetKind::ActiveTime) => "budget_active_time",
             InterruptionCause::BudgetExhausted(BudgetKind::TotalTokens) => "budget_total_tokens",
+            InterruptionCause::BudgetExhausted(BudgetKind::NoProgress) => "budget_no_progress",
         };
         let mut cancelled = Vec::new();
         for id in unresolved {

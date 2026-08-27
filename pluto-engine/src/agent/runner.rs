@@ -1077,6 +1077,14 @@ impl AgentRunner {
                 } else {
                     pending_steer_bytes += request.text.len();
                     steer_ids.insert(request.id.clone());
+                    // The user has said what to do differently, which is
+                    // exactly the correction the no-progress limit exists to
+                    // prompt. Stopping the run moments later would throw it
+                    // away. Spend dimensions are untouched: direction is not a
+                    // fresh allowance.
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.note_progress();
+                    }
                     self.emit(AgentEvent::SteerQueued {
                         id: request.id.clone(),
                     })
@@ -1346,6 +1354,24 @@ impl AgentRunner {
             // this iteration runs, because stopping means *not* performing them.
             let mut budget_stop: Option<(BudgetKind, Vec<ToolCallId>)> = None;
 
+            // Progress is judged from tool outcomes, so it is folded in before
+            // any stop decision below. A failure resolves the fingerprint
+            // without counting — the call was made and did not work, which is
+            // the case this dimension exists to notice.
+            match &input {
+                AgentInput::ToolCompleted { id, .. } => {
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.record_tool_outcome(id, true);
+                    }
+                }
+                AgentInput::ToolFailed { id, .. } => {
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.record_tool_outcome(id, false);
+                    }
+                }
+                _ => {}
+            }
+
             if let AgentInput::LlmCompleted { usage, calls, .. } = &input
                 && let Some(tracker) = tracker.as_mut()
             {
@@ -1361,6 +1387,26 @@ impl AgentRunner {
                         BudgetKind::TotalTokens,
                         calls.iter().map(|call| call.id.clone()).collect(),
                     ));
+                }
+                // Same shape as the token check, and for the same reason: a
+                // response asking for no tools is a finished answer, and
+                // stopping there would withhold the reply rather than prevent
+                // waste. A queued steer also stays the execution — the user has
+                // just supplied the correction this limit exists to ask for.
+                if budget_stop.is_none()
+                    && !calls.is_empty()
+                    && pending_steers.is_empty()
+                    && tracker.no_progress_exhausted()
+                {
+                    budget_stop = Some((
+                        BudgetKind::NoProgress,
+                        calls.iter().map(|call| call.id.clone()).collect(),
+                    ));
+                }
+                if budget_stop.is_none()
+                    && let Some(warning) = tracker.no_progress_warning()
+                {
+                    self.emit(AgentEvent::BudgetWarning(warning)).await?;
                 }
             }
 
@@ -1523,7 +1569,7 @@ impl AgentRunner {
                         "dispatching tool batch concurrently"
                     );
                     if let Some(tracker) = tracker.as_mut() {
-                        tracker.record_dispatched_calls(calls.len());
+                        tracker.record_dispatched_calls(calls);
                     }
                     for call in calls {
                         let grant = match approval_reasons.get(&call.id) {
@@ -1850,7 +1896,7 @@ impl AgentRunner {
             "dispatching tool batch concurrently"
         );
         if let Some(tracker) = tracker.as_mut() {
-            tracker.record_dispatched_calls(calls.len());
+            tracker.record_dispatched_calls(calls);
         }
         for call in calls {
             let grant = match approval_reasons.get(&call.id) {
@@ -2210,6 +2256,8 @@ impl AgentRunner {
                                         this.emit(AgentEvent::StreamUsage {
                                             input_tokens: usage.input_tokens,
                                             output_tokens: usage.output_tokens,
+                                            cached_input_tokens: usage.cached_input_tokens,
+                                            cache_write_tokens: usage.cache_write_tokens,
                                         }).await?;
                                     }
                                     if let Err(error) = this.validate_model_tool_calls(&calls) {
@@ -2339,6 +2387,9 @@ impl AgentRunner {
                     )
                 }
                 Err(error) => {
+                    if let Some(path) = error.artifact_path() {
+                        this.execution_context.record_artifact(id.as_str(), path);
+                    }
                     let error = error.to_string();
                     (
                         error.clone(),

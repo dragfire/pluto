@@ -262,5 +262,30 @@ Applies everywhere, not only to the proptest sweep below.
 - If no profiler change is needed, explicitly state why in the handoff.
 - Changes are incomplete if profiling or benchmark targets no longer compile, or if a new recurring hot path has no representative workload.
 
+## Feature unification: `-p` and `--workspace` are different builds
+
+Cargo unifies features across a workspace build. `cargo test -p pluto-engine`
+and `cargo test --workspace` therefore compile dependencies differently, and a
+test can pass under one and fail under the other **with no flakiness involved**.
+
+The live case: `agent-client-protocol`, `serde_with`, and `tree-sitter` each
+enable `serde_json/preserve_order`. Built alone, `pluto-engine` gets
+`serde_json::Map = BTreeMap` and re-serializing a `Value` sorts its keys. In a
+workspace build — and in the shipped binary — it is an `IndexMap` that preserves
+insertion order. Code that canonicalized JSON by round-tripping it through
+`serde_json` was correct under `-p` and wrong in production; `cargo test -p`
+agreed with it the whole time.
+
+- Never settle a question about a dependency's behavior with a per-crate test
+  run. If the answer depends on a feature, some other crate may be enabling it.
+- Do not rely on `serde_json` map ordering for anything. Sort keys explicitly
+  where order matters.
+- Run `cargo test --workspace` before merging. The per-package gates below are
+  necessary but do not build what ships.
+
+`pluto-tui`'s `theme::tests::studio_role_lists_cover_every_shipped_role` is a
+standing example: it passes under `-p pluto-tui` and fails under `--workspace`,
+for exactly this reason.
+
 ## Adding to this file
 A new rule needs three things: it is non-obvious, it has come up more than once, and it is specific enough to act on. Document traps, not architecture — the architecture lives in `docs/ARCHITECTURE.md` and can drift out from under a rules file.

@@ -712,11 +712,16 @@ fn render_budget_block(
 }
 
 /// Which budget ran out, in the words a reader recognises from configuration.
+///
+/// `NoProgress` is the exception and reads as a diagnosis rather than a
+/// resource: nothing ran out, so calling it a "budget" would invite the user to
+/// raise a limit that was not the problem.
 fn budget_dimension(kind: BudgetKind) -> &'static str {
     match kind {
         BudgetKind::ModelRequests => "request budget",
         BudgetKind::ActiveTime => "time budget",
         BudgetKind::TotalTokens => "token budget",
+        BudgetKind::NoProgress => "no progress",
     }
 }
 
@@ -727,6 +732,7 @@ fn budget_dimension_compact(kind: BudgetKind) -> &'static str {
         BudgetKind::ModelRequests => "requests",
         BudgetKind::ActiveTime => "time",
         BudgetKind::TotalTokens => "tokens",
+        BudgetKind::NoProgress => "no progress",
     }
 }
 
@@ -751,6 +757,14 @@ fn budget_detail(kind: BudgetKind, limit: u64, usage: &BudgetUsage) -> String {
         BudgetKind::TotalTokens => format!(
             "reached {limit} tokens after {} model requests ({} in, {} out)",
             usage.model_requests, usage.reported_input_tokens, usage.reported_output_tokens
+        ),
+        // Says what the run *did*, not what it exhausted. The limit is a count
+        // of repetitions, so naming it without naming the repetition would read
+        // as an arbitrary cap to raise.
+        BudgetKind::NoProgress => format!(
+            "{limit} model requests in a row without a new successful tool call, \
+             after {} tool calls",
+            usage.tool_calls
         ),
     }
 }

@@ -13,10 +13,10 @@ mod rejection;
 mod trust;
 
 use crate::registry::Named;
-use crate::tools::context::{ReadLedgerHandle, WorkspacePath};
+use crate::tools::context::{ReadEvidence, ReadLedgerHandle, WorkspacePath};
 use crate::tools::fs::{
-    atomic_persist, check_expected_digest, mutation_lock, mutation_report, revalidate_target,
-    sha256_bytes, validate_digest,
+    atomic_persist, check_expected_digest_preflight, mutation_lock, mutation_report,
+    revalidate_target, sha256_bytes, validate_digest,
 };
 use crate::tools::session_changes::{ChangeKind, ChangeLedgerHandle, record_change};
 use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
@@ -32,15 +32,20 @@ impl Named for EditFileTool {
     }
 }
 
+/// Advertised in snake_case only; the camelCase aliases exist because
+/// `deny_unknown_fields` turns a model reaching for `oldText` into a hard
+/// failure that costs a full context resend to recover from.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct EditFileArgs {
     /// Path to edit. Absolute, or relative to the workspace root.
+    #[serde(alias = "absolutePath")]
     absolute_path: String,
     /// One or more disjoint replacements. Every `old_text` is matched exactly
     /// once against the original file; edits cannot depend on or overlap one another.
     #[schemars(length(min = 1))]
     edits: Vec<TextEdit>,
+    #[serde(alias = "expectedSha256")]
     expected_sha256: Option<String>,
 }
 
@@ -51,8 +56,10 @@ struct TextEdit {
     /// Prefer the smallest anchor that is still unique: a single distinctive
     /// line beats a multi-line block, which is likelier to carry stale or
     /// reindented context and miss.
+    #[serde(alias = "oldText")]
     old_text: String,
     /// Replacement text. It must differ from `old_text`.
+    #[serde(alias = "newText")]
     new_text: String,
 }
 
@@ -281,16 +288,41 @@ fn edit_file(
         metadata.file_type().is_file(),
         "edit_file supports regular files only"
     );
-    check_expected_digest(&target, args.expected_sha256.as_deref())?;
+    // Consulted here, inside the mutation lock, so a sibling edit that already
+    // committed is visible rather than judged as an external change. Read
+    // before the digest check because that check needs it to tell a mistyped
+    // digest from a real conflict.
+    let recorded = ledger.previous_read(&target).map(|record| record.digest);
+    check_expected_digest_preflight(
+        &target,
+        args.expected_sha256.as_deref(),
+        recorded.as_deref(),
+    )?;
     let bytes = fs::read(&target)?;
     let text = std::str::from_utf8(&bytes).context("edit_file supports UTF-8 text files only")?;
     let found = sha256_bytes(&bytes);
-    // Consulted here, inside the mutation lock, so a sibling edit that already
-    // committed is visible rather than judged as an external change.
-    let known = Trust::from_ledger(ledger.previous_read(&target).map(|record| record.digest));
+    let known = Trust::from_ledger(recorded);
     match trust::verdict(&known, &found, args.expected_sha256.is_some()) {
         Verdict::Trusted => {}
-        Verdict::NeverRead => anyhow::bail!(Rejection::NeverRead.render(&target)),
+        Verdict::NeverRead => {
+            // `edit_file` has already scanned the same bytes that a whole-file
+            // read would scan before it reaches this refusal. Keep the useful
+            // part of that work — revision evidence — without claiming the
+            // model saw content that was never returned. A retry can therefore
+            // perform the normal freshness check without paying for a second
+            // whole-file read; content inspection still goes through
+            // `read_file`.
+            ledger.note_read(
+                &target,
+                found,
+                text.lines().count(),
+                ReadEvidence::RevisionOnly,
+            );
+            return Err(crate::tools::tool_error_with_artifact(
+                Rejection::NeverRead.render(&target),
+                target.as_path().display().to_string(),
+            ));
+        }
         Verdict::Stale { read } => anyhow::bail!(
             Rejection::Stale {
                 read,
@@ -404,10 +436,18 @@ fn edit_file(
     // above happens under it: the model held the pre-image and authored the
     // diff, so it knows the post-image as well as a read would have told it,
     // and a chain of edits needs exactly one read at the front.
+    //
+    // `Carried`, not `Whole`: the model knows the post-image exactly as well as
+    // it knew the pre-image, and no better. An edit anchored inside a window
+    // from a ranged read leaves the rest of the file as unseen as it was.
     ledger.note_read(
         &target,
         sha256_bytes(output.as_bytes()),
         output.lines().count(),
+        // `found` is the digest of the bytes this edit actually read, which is
+        // not necessarily what the ledger holds: `expected_sha256` can satisfy
+        // the trust gate for content the session never saw.
+        ReadEvidence::Carried { pre_image: &found },
     );
     let report = mutation_report(
         "edit",
@@ -622,6 +662,80 @@ mod tests {
         );
         assert!(error.contains("Call read_file"), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "alpha");
+    }
+
+    /// Session 70f847b7, reduced: a 3,000-line file is read twelve times in
+    /// ranges, every read succeeds and shows content, and the edit is refused
+    /// as never read. Ranged reads stop at `end_line` and so never compute a
+    /// digest — deliberate — but the refusal used to claim the content "has not
+    /// been shown" and to prescribe another `read_file`, which for this caller
+    /// is the same ranged read and the same refusal. Assert the message names
+    /// the real cause and the route out, and that the route out works.
+    #[tokio::test]
+    async fn ranged_reads_do_not_authorize_an_edit_and_the_refusal_says_why() {
+        let (root, ctx) = context(65536, 1 << 20);
+        let path = root.path().join("screen.rs");
+        let body: String = (0..3000).map(|index| format!("line {index}\n")).collect();
+        fs::write(&path, &body).unwrap();
+        let edit = serde_json::json!({
+            "absolute_path": path,
+            "edits": [{ "old_text": "line 0\n", "new_text": "LINE 0\n" }]
+        });
+
+        for (start, end) in [(1usize, 120usize), (953, 1010), (2143, 2240)] {
+            let rendered = execute(
+                &crate::tools::fs::ReadFileTool,
+                serde_json::json!({
+                    "absolute_path": path, "start_line": start, "end_line": end
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+            assert!(
+                rendered.contains("include_metadata: true"),
+                "a ranged read gave no hint that it authorizes nothing: {rendered}"
+            );
+        }
+
+        let error = execute(&EditFileTool, edit.clone(), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("stopped before the end of the file"),
+            "the refusal does not name the cause: {error}"
+        );
+        assert!(
+            error.contains("include_metadata: true"),
+            "the refusal does not name the remedy: {error}"
+        );
+        assert!(
+            !error.contains("content has not been shown"),
+            "the refusal still claims content was withheld: {error}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+
+        // The remedy, from a clean ledger: the RevisionOnly entry the refusal
+        // above seeds would let any retry through, proving nothing about the
+        // instruction the message actually gives.
+        let (root, ctx) = context(65536, 1 << 20);
+        let path = root.path().join("screen.rs");
+        fs::write(&path, &body).unwrap();
+        let mut edit = edit;
+        edit["absolute_path"] = serde_json::json!(path);
+        execute(
+            &crate::tools::fs::ReadFileTool,
+            serde_json::json!({
+                "absolute_path": path, "start_line": 1, "end_line": 20, "include_metadata": true
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        execute(&EditFileTool, edit, &ctx).await.unwrap();
+        assert!(fs::read_to_string(&path).unwrap().starts_with("LINE 0\n"));
     }
 
     /// The other half: read, then the file moves underneath — another process,

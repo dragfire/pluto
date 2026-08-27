@@ -610,14 +610,19 @@ mod tests {
             &fs::read_to_string(root.join("themes").join("kanagawa-wave.json")).unwrap(),
         )
         .unwrap();
-        // `serde_json` sorts object keys, so this is the role *set*; the order
-        // the studios list them in is the generator's business, not ours.
-        let roles: Vec<String> = asset["colors"]
+        // Do not rely on `serde_json` map order for the role set. The map is a
+        // `BTreeMap` (sorts keys) when this crate is built alone and an
+        // order-preserving `IndexMap` in a workspace build and in the shipped
+        // binary, because several workspace dependencies enable
+        // `serde_json/preserve_order`. Sort explicitly so the comparison is
+        // over the role *set* whatever the underlying map order happens to be.
+        let mut roles: Vec<String> = asset["colors"]
             .as_object()
             .unwrap()
             .keys()
             .cloned()
             .collect();
+        roles.sort();
 
         let listed = |doc: &str, name: &str| -> Vec<String> {
             let text = fs::read_to_string(root.join("docs").join(doc)).unwrap();

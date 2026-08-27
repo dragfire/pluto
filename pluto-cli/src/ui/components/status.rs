@@ -92,7 +92,10 @@ impl StatusLine {
             Self::Context => vec![
                 styled(&format!("{GAP}ctx "), theme.muted),
                 styled(&compact(screen.context_tokens), theme.tool_call),
-                styled(&format!("/{}", compact(screen.context_limit)), theme.muted),
+                styled(
+                    &format!("/{}", compact(u64::from(screen.context_limit))),
+                    theme.muted,
+                ),
             ],
             Self::Input => vec![
                 styled(&format!("{GAP}in "), theme.muted),
@@ -125,7 +128,11 @@ impl StatusLine {
 /// Integer arithmetic throughout — `count / 100` is an exact hundredth-of-a-k,
 /// so no `f64` rounding for counts near 2^53, and the millon branch keeps
 /// `200000 → "200k"` from escalating to `0.2M`.
-fn compact(count: u32) -> String {
+/// `u64` for the same reason the counters are: a session's cumulative input
+/// tokens are a running sum, and the incident this widening came from reported
+/// 53.8M in a single prompt turn. The arithmetic below is unchanged — none of
+/// it can overflow at this width.
+fn compact(count: u64) -> String {
     if count >= 1_000_000 {
         let (whole, fraction, digits) = if count < 10_000_000 {
             let rounded = (count + 5_000) / 10_000;

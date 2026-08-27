@@ -91,6 +91,13 @@ impl Screen {
             AgentEvent::StreamUsage {
                 input_tokens,
                 output_tokens,
+                // The status line reports how full the window is and what the
+                // session spent; the cached share changes neither. It is bound
+                // and dropped here rather than stored, because a field kept
+                // "for later" is how `UiIntent` came to sit behind
+                // `#[allow(dead_code)]` until it was deleted unused.
+                cached_input_tokens: _,
+                cache_write_tokens: _,
             } => self.on_usage(input_tokens, output_tokens),
             AgentEvent::PromptTurnComplete { response } => {
                 self.on_prompt_turn_complete_with_response(response)
@@ -304,7 +311,7 @@ impl Screen {
             .cement(LiveContent::Notice(warning.message().to_string()));
     }
 
-    pub fn on_usage(&mut self, input_tokens: u32, output_tokens: u32) {
+    pub fn on_usage(&mut self, input_tokens: u64, output_tokens: u64) {
         self.context_tokens = input_tokens;
         self.input_tokens = self.input_tokens.saturating_add(input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(output_tokens);

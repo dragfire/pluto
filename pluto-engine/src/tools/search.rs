@@ -10,15 +10,15 @@
 //! deterministic order, "resume after this position" would name a place that
 //! moves between calls.
 
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
+use grep_regex::RegexMatcherBuilder;
+use grep_searcher::{BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkMatch};
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
-use regex::RegexBuilder;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +38,12 @@ struct SearchFilesArgs {
     /// Match without regard to case.
     #[serde(default)]
     case_insensitive: bool,
+    /// Treat the pattern as literal text instead of a regular expression.
+    #[serde(default)]
+    fixed_strings: bool,
+    /// Require matches to begin and end at word boundaries.
+    #[serde(default)]
+    word_regexp: bool,
     /// Report only the paths that contain a match, not the matching lines.
     /// Much cheaper when the question is "which files mention this".
     #[serde(default)]
@@ -63,10 +69,12 @@ impl Tool for SearchFilesTool {
         "Searches file contents by regular expression, honouring .gitignore. \
          Returns a JSON object: `matches` holds one `path:line:text` per hit \
          (or a bare path with files_only), alongside `files_matched`, \
-         `files_searched`, and `truncated`. Results are never dropped from the \
-         middle: when the output fills up it truncates at the end and reports a \
-         `next_after` cursor to resume from. Prefer this over running grep \
-         through bash."
+         `files_searched`, `binary_files_skipped`, and `truncated`. A file detected \
+         as binary before output truncation contributes no hits; truncation can stop \
+         before a later binary marker is observed. Results are never dropped from \
+         the middle: when the output fills up it truncates at the end and reports \
+         a `next_after` cursor to resume from. Prefer this over running grep through \
+         bash."
     }
 
     fn schema(&self) -> serde_json::Value {
@@ -110,7 +118,14 @@ struct SearchResult {
     /// `path:line:text` per hit, or a bare `path` when `files_only` is set.
     matches: Vec<String>,
     files_matched: usize,
+    /// Regular-file candidates attempted, including open failures and files
+    /// where matching stopped because they were detected as binary or output
+    /// filled.
     files_searched: usize,
+    /// Files abandoned after ripgrep detected a NUL byte. Any hits retained
+    /// from such a file are rolled back before this count is incremented. A
+    /// NUL beyond the output-truncation point is deliberately not observed.
+    binary_files_skipped: usize,
     truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_after: Option<String>,
@@ -147,9 +162,12 @@ fn search_files(
     output_limit: usize,
     file_limit: usize,
 ) -> Result<String> {
-    let pattern = RegexBuilder::new(&args.pattern)
+    let matcher = RegexMatcherBuilder::new()
         .case_insensitive(args.case_insensitive)
-        .build()
+        .fixed_strings(args.fixed_strings)
+        .word(args.word_regexp)
+        .line_terminator(Some(b'\n'))
+        .build(&args.pattern)
         .with_context(|| format!("invalid regular expression: {}", args.pattern))?;
     let resume = args.after.as_deref().map(Cursor::parse).transpose()?;
 
@@ -170,16 +188,16 @@ fn search_files(
     // Reserved up front so the envelope can never be the thing that overflows
     // the budget; sized with the widest counts this search could report.
     let reserve = envelope_reserve(file_limit)?;
-    let mut rendered = Vec::new();
-    // Bytes the serialized `matches` array will occupy, charged per hit as its
-    // *escaped* length: matched source lines routinely hold quotes, tabs, and
-    // backslashes, each of which costs more inside JSON than it does raw.
-    let mut rendered_bytes = 0usize;
-    let mut matches = 0usize;
-    let mut files_matched = 0usize;
+    let mut accumulator = SearchAccumulator::new(output_limit, reserve, resume.as_ref());
     let mut files_searched = 0usize;
-    let mut truncated = false;
-    let mut next_after = None;
+    let mut searcher = SearcherBuilder::new()
+        .line_number(true)
+        .binary_detection(BinaryDetection::quit(b'\x00'))
+        // Repository searches overwhelmingly touch many small files. Buffered
+        // reads avoid mmap setup overhead and, unlike file-backed maps, remain
+        // safe when another process truncates a file during the search.
+        .memory_map(MmapChoice::never())
+        .build();
 
     'walk: for entry in builder.build() {
         let entry = entry?;
@@ -204,95 +222,220 @@ fn search_files(
         }
         files_searched += 1;
 
-        let Some(hits) = file_matches(path, &pattern, args.files_only)? else {
-            continue; // binary, or unreadable
-        };
-        if hits.is_empty() {
-            continue;
+        let mut sink = MatchSink::new(&display, args.files_only, &mut accumulator);
+        if let Err(error) = searcher.search_path(&matcher, path, &mut sink) {
+            match error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+                    sink.rollback_file();
+                    tracing::warn!(path = %path.display(), %error, "search skipped an unreadable file");
+                    continue;
+                }
+                _ => {
+                    return Err(error)
+                        .with_context(|| format!("failed to search {}", path.display()));
+                }
+            }
         }
-        let mut file_reported = false;
-
-        for (line, text) in hits {
-            if resume.as_ref().is_some_and(|at| at.covers(&display, line)) {
-                continue;
-            }
-            let entry = if args.files_only {
-                display.clone()
-            } else {
-                format!("{display}:{line}:{text}")
-            };
-            // Truncating here would put a cursor naming *this* file in the
-            // envelope, so that cursor's width is charged against the budget
-            // now rather than guessed at up front.
-            let cursor_cost = display.len() + CURSOR_OVERHEAD;
-            // The serialized hit plus the comma that will separate it.
-            let cost = serde_json::to_string(&entry)?.len() + 1;
-            if rendered_bytes + cost + reserve + cursor_cost > output_limit {
-                truncated = true;
-                next_after = Some(format!("{display}:{}", line.saturating_sub(1)));
-                break 'walk;
-            }
-            rendered_bytes += cost;
-            rendered.push(entry);
-            matches += 1;
-            if !file_reported {
-                files_matched += 1;
-                file_reported = true;
-            }
-            next_after = Some(format!("{display}:{line}"));
+        if accumulator.truncated {
+            break 'walk;
         }
     }
 
     // A truncation that reported nothing would hand back a cursor that resumes
     // to the same empty result forever, so it is an error rather than a loop.
     ensure!(
-        !truncated || matches > 0,
+        !accumulator.truncated || !accumulator.rendered.is_empty(),
         "no single match fits within the {output_limit}-byte output limit; \
          narrow the pattern or use files_only"
     );
     Ok(serde_json::to_string(&SearchResult {
-        matches: rendered,
-        files_matched,
+        matches: accumulator.rendered,
+        files_matched: accumulator.files_matched,
         files_searched,
-        truncated,
-        next_after: truncated.then(|| next_after.unwrap_or_default()),
+        binary_files_skipped: accumulator.binary_files_skipped,
+        truncated: accumulator.truncated,
+        next_after: accumulator.next_after,
     })?)
 }
 
-/// Matching lines in `path`, or `None` when the file is not UTF-8 text.
+/// Direct synchronous entry point for the Criterion target. Keeping this
+/// always available ensures the ordinary `--all-targets` gate compiles the
+/// benchmark; `doc(hidden)` avoids presenting it as a supported tool API.
+#[doc(hidden)]
+pub fn benchmark_search_files(
+    root: impl Into<PathBuf>,
+    pattern: impl Into<String>,
+    output_limit: usize,
+    file_limit: usize,
+) -> Result<String> {
+    search_files(
+        root.into(),
+        SearchFilesArgs {
+            pattern: pattern.into(),
+            glob: None,
+            path: None,
+            case_insensitive: false,
+            fixed_strings: false,
+            word_regexp: false,
+            files_only: false,
+            after: None,
+        },
+        output_limit,
+        file_limit,
+    )
+}
+
+/// Search-wide output accounting shared by each per-file ripgrep sink.
 ///
-/// Streamed rather than slurped, and abandoned at the first line that fails to
-/// decode: a binary file costs one buffer, not its whole length.
-fn file_matches(
-    path: &Path,
-    pattern: &regex::Regex,
-    files_only: bool,
-) -> Result<Option<Vec<(usize, String)>>> {
-    let Ok(file) = File::open(path) else {
-        return Ok(None);
-    };
-    let mut reader = BufReader::new(file);
-    let mut raw = Vec::new();
-    let mut hits = Vec::new();
-    let mut line = 0usize;
-    loop {
-        raw.clear();
-        if reader.read_until(b'\n', &mut raw)? == 0 {
-            break;
-        }
-        line += 1;
-        let Ok(text) = std::str::from_utf8(&raw) else {
-            return Ok(None);
-        };
-        let text = text.trim_end_matches(['\n', '\r']);
-        if pattern.is_match(text) {
-            hits.push((line, text.to_owned()));
-            if files_only {
-                break;
-            }
+/// Charging and retaining a match happen in the callback so a dense file is
+/// abandoned as soon as the response is full. The previous scanner collected
+/// every matching line in a file before it checked this budget.
+struct SearchAccumulator<'a> {
+    output_limit: usize,
+    reserve: usize,
+    resume: Option<&'a Cursor>,
+    rendered: Vec<String>,
+    rendered_bytes: usize,
+    files_matched: usize,
+    binary_files_skipped: usize,
+    truncated: bool,
+    next_after: Option<String>,
+}
+
+impl<'a> SearchAccumulator<'a> {
+    fn new(output_limit: usize, reserve: usize, resume: Option<&'a Cursor>) -> Self {
+        Self {
+            output_limit,
+            reserve,
+            resume,
+            rendered: Vec::new(),
+            rendered_bytes: 0,
+            files_matched: 0,
+            binary_files_skipped: 0,
+            truncated: false,
+            next_after: None,
         }
     }
-    Ok(Some(hits))
+
+    fn push(&mut self, path: &str, line: usize, text: &[u8], files_only: bool) -> bool {
+        if self.resume.is_some_and(|cursor| cursor.covers(path, line)) {
+            return true;
+        }
+        let entry = if files_only {
+            path.to_owned()
+        } else {
+            let text = String::from_utf8_lossy(trim_line_terminator(text));
+            format!("{path}:{line}:{text}")
+        };
+        let cursor_cost = path.len() + CURSOR_OVERHEAD;
+        let cost = json_string_len(&entry) + 1;
+        if self.rendered_bytes + cost + self.reserve + cursor_cost > self.output_limit {
+            self.truncated = true;
+            self.next_after = Some(format!("{path}:{}", line.saturating_sub(1)));
+            return false;
+        }
+        self.rendered_bytes += cost;
+        self.rendered.push(entry);
+        !files_only
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FileCheckpoint {
+    rendered_len: usize,
+    rendered_bytes: usize,
+    files_matched: usize,
+}
+
+struct MatchSink<'a, 'cursor> {
+    path: &'a str,
+    files_only: bool,
+    file_reported: bool,
+    binary_reported: bool,
+    checkpoint: FileCheckpoint,
+    accumulator: &'a mut SearchAccumulator<'cursor>,
+}
+
+impl<'a, 'cursor> MatchSink<'a, 'cursor> {
+    fn new(
+        path: &'a str,
+        files_only: bool,
+        accumulator: &'a mut SearchAccumulator<'cursor>,
+    ) -> Self {
+        let checkpoint = FileCheckpoint {
+            rendered_len: accumulator.rendered.len(),
+            rendered_bytes: accumulator.rendered_bytes,
+            files_matched: accumulator.files_matched,
+        };
+        Self {
+            path,
+            files_only,
+            file_reported: false,
+            binary_reported: false,
+            checkpoint,
+            accumulator,
+        }
+    }
+
+    fn rollback_file(&mut self) {
+        self.accumulator
+            .rendered
+            .truncate(self.checkpoint.rendered_len);
+        self.accumulator.rendered_bytes = self.checkpoint.rendered_bytes;
+        self.accumulator.files_matched = self.checkpoint.files_matched;
+        self.file_reported = false;
+    }
+}
+
+impl Sink for MatchSink<'_, '_> {
+    type Error = io::Error;
+
+    fn matched(&mut self, _searcher: &Searcher, matched: &SinkMatch<'_>) -> io::Result<bool> {
+        let line = matched
+            .line_number()
+            .ok_or_else(|| io::Error::other("searcher did not report a line number"))?
+            as usize;
+        let before = self.accumulator.rendered.len();
+        let keep_searching =
+            self.accumulator
+                .push(self.path, line, matched.bytes(), self.files_only);
+        if !self.file_reported && self.accumulator.rendered.len() > before {
+            self.accumulator.files_matched += 1;
+            self.file_reported = true;
+        }
+        Ok(keep_searching)
+    }
+
+    fn binary_data(&mut self, _searcher: &Searcher, _binary_byte_offset: u64) -> io::Result<bool> {
+        if !self.binary_reported {
+            self.rollback_file();
+            self.accumulator.binary_files_skipped += 1;
+            self.binary_reported = true;
+        }
+        Ok(false)
+    }
+}
+
+/// Length of a `str` serialized as one JSON string, including its quotes.
+fn json_string_len(value: &str) -> usize {
+    2 + value
+        .chars()
+        .map(|character| match character {
+            '"' | '\\' | '\u{08}' | '\u{0C}' | '\n' | '\r' | '\t' => 2,
+            '\u{00}'..='\u{1F}' => 6,
+            _ => character.len_utf8(),
+        })
+        .sum::<usize>()
+}
+
+fn trim_line_terminator(mut bytes: &[u8]) -> &[u8] {
+    if bytes.ends_with(b"\n") {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    if bytes.ends_with(b"\r") {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
 }
 
 fn relative(path: &Path, root: &Path) -> String {
@@ -316,6 +459,7 @@ fn envelope_reserve(file_limit: usize) -> Result<usize> {
         matches: Vec::new(),
         files_matched: file_limit,
         files_searched: file_limit,
+        binary_files_skipped: file_limit,
         truncated: true,
         next_after: None,
     })?;
@@ -536,5 +680,238 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("invalid regular expression"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn ripgrep_matcher_handles_literals_words_unicode_and_line_endings() {
+        let root = TempDir::new().unwrap();
+        std::fs::write(
+            root.path().join("text.txt"),
+            "literal .* token\r\nconcatenate cat cat!\nCAFÉ café\nlast needle",
+        )
+        .unwrap();
+        let policy = ExecutionPolicy::new(Duration::from_secs(5), 4096, Vec::new())
+            .unwrap()
+            .with_max_file_bytes(1024 * 1024)
+            .unwrap();
+        let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
+
+        let literal = search(
+            &ctx,
+            serde_json::json!({"pattern": ".*", "fixed_strings": true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits(&literal), "text.txt:1:literal .* token");
+
+        let word = search(
+            &ctx,
+            serde_json::json!({"pattern": "cat", "word_regexp": true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits(&word), "text.txt:2:concatenate cat cat!");
+
+        let unicode = search(
+            &ctx,
+            serde_json::json!({"pattern": "café", "case_insensitive": true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits(&unicode), "text.txt:3:CAFÉ café");
+
+        let unterminated = search(&ctx, serde_json::json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+        assert_eq!(hits(&unterminated), "text.txt:4:last needle");
+    }
+
+    #[tokio::test]
+    async fn honours_ignore_hidden_glob_scope_and_file_size_boundaries() {
+        let root = TempDir::new().unwrap();
+        std::fs::create_dir_all(root.path().join("src/nested")).unwrap();
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        std::fs::write(root.path().join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(root.path().join("ignored.txt"), "needle\n").unwrap();
+        std::fs::write(root.path().join(".hidden.txt"), "needle\n").unwrap();
+        std::fs::write(root.path().join("src/kept.rs"), "needle\n").unwrap();
+        std::fs::write(root.path().join("src/nested/skip.md"), "needle\n").unwrap();
+        std::fs::write(root.path().join("src/large.rs"), "needle plus padding").unwrap();
+        let policy = ExecutionPolicy::new(Duration::from_secs(5), 4096, Vec::new())
+            .unwrap()
+            .with_max_file_bytes(16)
+            .unwrap();
+        let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
+
+        let workspace = search(&ctx, serde_json::json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+        assert!(!workspace.contains("ignored.txt"), "{workspace}");
+        assert!(!workspace.contains(".hidden.txt"), "{workspace}");
+
+        let output = search(
+            &ctx,
+            serde_json::json!({"pattern": "needle", "path": "src", "glob": "**/*.rs"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits(&output), "kept.rs:1:needle");
+        assert!(!output.contains("skip.md"), "{output}");
+        assert!(!output.contains("large.rs"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn binary_and_non_utf8_inputs_follow_ripgrep_semantics() {
+        let root = TempDir::new().unwrap();
+        std::fs::write(root.path().join("binary.dat"), b"needle\0hidden\n").unwrap();
+        std::fs::write(root.path().join("lossy.txt"), b"needle \xff value\n").unwrap();
+        let policy = ExecutionPolicy::new(Duration::from_secs(5), 4096, Vec::new())
+            .unwrap()
+            .with_max_file_bytes(1024)
+            .unwrap();
+        let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
+
+        let output = search(&ctx, serde_json::json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+        assert!(!hits(&output).contains("binary.dat"), "{output}");
+        assert!(
+            hits(&output).contains("lossy.txt:1:needle � value"),
+            "{output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_arguments_and_a_match_larger_than_the_budget() {
+        let (root, ctx) = workspace(256);
+        std::fs::write(
+            root.path().join("huge.txt"),
+            format!("needle {}\n", "x".repeat(512)),
+        )
+        .unwrap();
+
+        for (args, expected) in [
+            (
+                serde_json::json!({"pattern": ""}),
+                "pattern must not be empty",
+            ),
+            (
+                serde_json::json!({"pattern": "needle", "glob": "["}),
+                "invalid glob",
+            ),
+            (
+                serde_json::json!({"pattern": "needle", "after": "not-a-cursor"}),
+                "path:line",
+            ),
+        ] {
+            let error = search(&ctx, args).await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+
+        let error = search(
+            &ctx,
+            serde_json::json!({"pattern": "needle", "glob": "huge.txt"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no single match fits"), "{error}");
+    }
+
+    #[test]
+    fn dense_match_sink_stops_at_the_output_budget() {
+        let reserve = envelope_reserve(1024 * 1024).unwrap();
+        let mut accumulator = SearchAccumulator::new(512, reserve, None);
+        let mut accepted = 0;
+        for line in 1..=1_000_000 {
+            if !accumulator.push("dense.txt", line, b"needle in every line\n", false) {
+                break;
+            }
+            accepted += 1;
+        }
+        assert!(accumulator.truncated);
+        assert_eq!(accepted, accumulator.rendered.len());
+        assert!(accepted < 20, "accepted {accepted} matches before stopping");
+    }
+
+    #[tokio::test]
+    async fn a_late_binary_marker_rolls_back_partial_hits_and_reports_the_skip() {
+        let root = TempDir::new().unwrap();
+        // grep-searcher's line buffer is 64 KiB. Put matches in its first
+        // buffer and the NUL in a later one so this exercises rollback after
+        // `matched`, not detection before the first match callback.
+        let mut binary = "needle binary payload\n".repeat(4_000).into_bytes();
+        binary.extend_from_slice(b"\0tail\n");
+        std::fs::write(root.path().join("binary.dat"), binary).unwrap();
+        std::fs::write(root.path().join("readable.txt"), "needle kept\n").unwrap();
+        let policy = ExecutionPolicy::new(Duration::from_secs(5), 256 * 1024, Vec::new())
+            .unwrap()
+            .with_max_file_bytes(512 * 1024)
+            .unwrap();
+        let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
+
+        let output = search(&ctx, serde_json::json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+        let result = parsed(&output);
+        assert_eq!(hits(&output), "readable.txt:1:needle kept");
+        assert_eq!(result["binary_files_skipped"], 1);
+        assert_eq!(result["files_matched"], 1);
+    }
+
+    #[tokio::test]
+    async fn truncation_can_precede_a_late_binary_marker() {
+        let root = TempDir::new().unwrap();
+        let mut binary = "needle binary payload\n".repeat(4_000).into_bytes();
+        binary.extend_from_slice(b"\0tail\n");
+        std::fs::write(root.path().join("binary.dat"), binary).unwrap();
+        let policy = ExecutionPolicy::new(Duration::from_secs(5), 512, Vec::new())
+            .unwrap()
+            .with_max_file_bytes(512 * 1024)
+            .unwrap();
+        let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
+
+        let output = search(&ctx, serde_json::json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+        let result = parsed(&output);
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["binary_files_skipped"], 0);
+        assert!(hits(&output).starts_with("binary.dat:1:needle binary payload"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_file_does_not_discard_readable_results() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = TempDir::new().unwrap();
+        let unreadable = root.path().join("unreadable.txt");
+        std::fs::write(&unreadable, "needle hidden\n").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::write(root.path().join("readable.txt"), "needle kept\n").unwrap();
+        let policy = ExecutionPolicy::new(Duration::from_secs(5), 4096, Vec::new())
+            .unwrap()
+            .with_max_file_bytes(1024)
+            .unwrap();
+        let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
+
+        let output = search(&ctx, serde_json::json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+        assert_eq!(hits(&output), "readable.txt:1:needle kept");
+
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn json_string_measurement_matches_serde(value in proptest::collection::vec(proptest::char::any(), 0..512)) {
+            let value = value.into_iter().collect::<String>();
+            proptest::prop_assert_eq!(json_string_len(&value), serde_json::to_string(&value).unwrap().len());
+        }
     }
 }

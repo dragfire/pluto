@@ -1941,6 +1941,8 @@ fn budget_exhausted_event() -> AgentEvent {
             tool_calls: 1600,
             reported_input_tokens: 412_000,
             reported_output_tokens: 38_000,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
         },
     }
 }
@@ -2899,6 +2901,8 @@ fn golden_budget_exhausted_after_partial_work() {
                 tool_calls: 1_600,
                 reported_input_tokens: 12_000,
                 reported_output_tokens: 3_400,
+                cached_input_tokens: 0,
+                cache_write_tokens: 0,
             },
         });
         let frame = layout(&screen, width, 40, &Theme::dark());

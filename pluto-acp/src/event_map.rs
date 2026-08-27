@@ -152,11 +152,19 @@ impl EventForwarder {
             AgentEvent::StreamUsage {
                 input_tokens,
                 output_tokens,
+                // ACP's `UsageUpdate` carries one number against the context
+                // window, and cached input already counts toward that window —
+                // it is a billing discount, not a smaller request. Reporting it
+                // separately here would need a protocol field that does not
+                // exist, so it is deliberately dropped rather than folded in
+                // somewhere it would distort the total.
+                cached_input_tokens: _,
+                cache_write_tokens: _,
             } => {
                 self.used_tokens = self
                     .used_tokens
-                    .saturating_add(u64::from(input_tokens))
-                    .saturating_add(u64::from(output_tokens));
+                    .saturating_add(input_tokens)
+                    .saturating_add(output_tokens);
                 self.send_update(SessionUpdate::UsageUpdate(UsageUpdate::new(
                     self.used_tokens,
                     u64::from(self.session.context_tokens()),
@@ -437,5 +445,10 @@ fn budget_stop_reason(kind: BudgetKind) -> agent_client_protocol::schema::v1::St
         // ACP has no active-time-specific reason; max turn requests is the
         // closest bounded-work reason and remains machine-readable as a stop.
         BudgetKind::ActiveTime => agent_client_protocol::schema::v1::StopReason::MaxTurnRequests,
+        // Nor a futility reason. `Refusal` is the closest honest mapping — the
+        // agent stopped without finishing and continuing unchanged would not
+        // help — and unlike `MaxTurnRequests` it does not tell a client to
+        // raise a limit that was never reached.
+        BudgetKind::NoProgress => agent_client_protocol::schema::v1::StopReason::Refusal,
     }
 }

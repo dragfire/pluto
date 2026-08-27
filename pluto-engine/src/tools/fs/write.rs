@@ -9,10 +9,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::registry::Named;
-use crate::tools::context::{ReadLedgerHandle, WorkspacePath};
+use crate::tools::context::{ReadEvidence, ReadLedgerHandle, WorkspacePath};
 use crate::tools::fs::{
-    atomic_persist, check_expected_digest, mutation_lock, mutation_report, revalidate_target,
-    sha256_bytes, validate_digest,
+    atomic_persist, check_expected_digest_preflight, mutation_lock, mutation_report,
+    revalidate_target, sha256_bytes, validate_digest,
 };
 use crate::tools::session_changes::{ChangeKind, ChangeLedgerHandle, record_change};
 use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
@@ -26,15 +26,24 @@ enum WriteMode {
     Append,
 }
 
+/// Advertised in snake_case only; see [`super::read::ReadFileArgs`] for why the
+/// camelCase aliases and `deny_unknown_fields` travel together. `content` has
+/// no `text` alias on purpose: that is a guess at a different tool's schema
+/// rather than a spelling of this one's field, and accepting it would let a
+/// call that meant something else write a file.
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct WriteFileArgs {
     /// Path to write. Absolute, or relative to the workspace root.
+    #[serde(alias = "absolutePath")]
     absolute_path: String,
     content: String,
     #[serde(default)]
     mode: WriteMode,
     #[serde(default = "default_true")]
+    #[serde(alias = "createParentDirs")]
     create_parent_dirs: bool,
+    #[serde(alias = "expectedSha256")]
     expected_sha256: Option<String>,
 }
 
@@ -130,7 +139,11 @@ fn write_file(
         let existing_bytes = fs::read(&target)?;
         previous = String::from_utf8(existing_bytes)
             .map_err(|_| anyhow::anyhow!("write_file supports UTF-8 text files only"))?;
-        check_expected_digest(&target, args.expected_sha256.as_deref())?;
+        check_expected_digest_preflight(
+            &target,
+            args.expected_sha256.as_deref(),
+            ledger.previous_read(&target).map(|r| r.digest).as_deref(),
+        )?;
         Some(metadata.permissions())
     } else {
         ensure!(
@@ -184,10 +197,24 @@ fn write_file(
     //
     // Hashed from `updated`, never `args.content`, which is only the tail of an
     // append.
+    //
+    // An overwrite or create delivers the whole file — the caller authored
+    // every byte. An append does not: the bytes it prepended were already there
+    // and may never have been shown, so visibility carries forward rather than
+    // being claimed. Claiming it would let the next whole-file read be answered
+    // with "unchanged since you read it" for content nothing ever read.
+    let previous_digest = sha256_bytes(previous.as_bytes());
+    let evidence = match args.mode {
+        WriteMode::Overwrite | WriteMode::Create => ReadEvidence::Whole,
+        WriteMode::Append => ReadEvidence::Carried {
+            pre_image: &previous_digest,
+        },
+    };
     ledger.note_read(
         &target,
         sha256_bytes(updated.as_bytes()),
         updated.lines().count(),
+        evidence,
     );
     Ok(report)
 }

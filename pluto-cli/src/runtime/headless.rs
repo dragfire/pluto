@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -11,14 +12,15 @@ use serde::Serialize;
 use pluto_engine::agent::{
     AgentEvent, ApprovalDecision, BudgetUsage, PromptTurnBudget, ToolStatus,
 };
-use pluto_engine::config::{EngineConfig, OpenAiRuntimeConfig};
+use pluto_engine::config::{EngineConfig, ModelDescriptor};
 use pluto_engine::history::{History, WorkspaceKey};
+use pluto_engine::providers;
 use pluto_engine::runtime::HeadlessOptions;
 use pluto_engine::tools::{ApprovalPolicy, ApprovalReason};
 
 use super::session;
 use crate::config::ensure_config_file;
-use crate::paths::{config_path, credentials_path, migrate_workspace_config};
+use crate::paths::{config_path, credentials_path, migrate_workspace_config, models_path};
 
 /// v2 adds the `budget_exhausted` and `warning` kinds. v1 closed `kind` to a
 /// fixed enum so those were not an additive change to it — a v1 consumer
@@ -123,8 +125,18 @@ enum EventData {
         reasons: Vec<ApprovalReason>,
     },
     Usage {
-        input_tokens: u32,
-        output_tokens: u32,
+        input_tokens: u64,
+        output_tokens: u64,
+        /// The share of `input_tokens` the provider served from cache. Emitted
+        /// as its own field rather than subtracted from `input_tokens`, which
+        /// stays the full billed count — a consumer that wants the uncached
+        /// share can subtract, but one that wanted the total could not have
+        /// recovered it.
+        cached_input_tokens: u64,
+        /// Input tokens written to cache on this request. A run showing writes
+        /// on every request and reads on none is a caching failure, and that is
+        /// only visible with both numbers.
+        cache_write_tokens: u64,
     },
     Error {
         message: String,
@@ -208,7 +220,10 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     let config = load_optional_config()?;
     let sandbox_runner = config.tools.sandbox_runner.clone();
     let no_sandbox = args.no_sandbox;
-    let mut runtime = resolve_runtime(&args, config.runtime)?;
+    let credentials = pluto_engine::credentials::load(credentials_path()?);
+    let model_descriptors =
+        config.model_descriptors_with(&pluto_engine::models::load(models_path()?));
+    let mut runtime = resolve_runtime(&args, &config, &model_descriptors)?;
     runtime.sandbox_runner = sandbox_runner;
     runtime.no_sandbox = no_sandbox;
     let prompt_file = required_path(args.prompt_file, "--prompt-file")?;
@@ -221,8 +236,16 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     ensure_external_path(&workspace, &events_path, "event file")?;
     fs::create_dir_all(&state_dir)?;
 
-    let api_key = std::env::var(&runtime.api_key_env)
-        .with_context(|| format!("missing provider credential {}", runtime.api_key_env))?;
+    let configured_key = config
+        .providers
+        .get(&runtime.provider_id)
+        .and_then(|endpoint| endpoint.api_key.as_ref());
+    let api_key = providers::resolve_credential_for_endpoint(
+        &runtime.provider_id,
+        &runtime.api_key_env,
+        configured_key,
+        &credentials,
+    )?;
     let prompt = fs::read_to_string(&prompt_file)
         .with_context(|| format!("unable to read prompt file {}", prompt_file.display()))?;
     if prompt.trim().is_empty() {
@@ -244,7 +267,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
         runtime.provider_id.clone(),
         runtime.model.clone(),
         runtime.base_url.clone(),
-        api_key,
+        api_key.expose().to_owned(),
         runtime.api_key_env.clone(),
     )
     .with_prompt_turn_budget(runtime.budget)
@@ -255,10 +278,7 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
     )
     .with_approval(approval);
     if let Some(web_search) = &config.tools.web_search {
-        runtime_options = runtime_options.with_web_search(
-            web_search.clone(),
-            pluto_engine::credentials::load(credentials_path()?),
-        );
+        runtime_options = runtime_options.with_web_search(web_search.clone(), credentials.clone());
     }
     if runtime.no_sandbox {
         runtime_options = runtime_options.without_sandbox();
@@ -356,8 +376,18 @@ async fn run_inner(raw_args: &[String]) -> Result<i32> {
                             },
                         })?;
                     }
-                    AgentEvent::StreamUsage { input_tokens, output_tokens } => {
-                        recorder.record(EventData::Usage { input_tokens, output_tokens })?;
+                    AgentEvent::StreamUsage {
+                        input_tokens,
+                        output_tokens,
+                        cached_input_tokens,
+                        cache_write_tokens,
+                    } => {
+                        recorder.record(EventData::Usage {
+                            input_tokens,
+                            output_tokens,
+                            cached_input_tokens,
+                            cache_write_tokens,
+                        })?;
                     }
                     AgentEvent::BudgetWarning(warning) => {
                         eprintln!("pluto: {}", warning.message());
@@ -564,45 +594,123 @@ fn parse_args(args: &[String]) -> Result<RunArgs> {
     Ok(parsed)
 }
 
-fn resolve_runtime(args: &RunArgs, config: Option<OpenAiRuntimeConfig>) -> Result<ResolvedRuntime> {
-    let config = config.unwrap_or_default();
+fn resolve_runtime(
+    args: &RunArgs,
+    config: &EngineConfig,
+    models: &BTreeMap<String, ModelDescriptor>,
+) -> Result<ResolvedRuntime> {
+    let runtime_config = config.runtime.clone().unwrap_or_default();
+    // A direct endpoint flag is an explicit headless invocation and keeps the
+    // historical `pluto run --model ...` contract. With no such flag, the
+    // shared TUI model selection is authoritative; this is what prevents a
+    // stale `[runtime].model` from silently winning after the picker changed
+    // `default_model`.
+    let direct_runtime = args.model.is_some()
+        || args.base_url.is_some()
+        || args.provider_id.is_some()
+        || args.api_key_env.is_some();
+    let (provider_id, model, base_url, api_key_env) = if !direct_runtime {
+        if let Some(model_id) = configured_model(config, models) {
+            let endpoint = providers::resolve_configured_endpoint(config, models, &model_id)?;
+            (
+                endpoint.provider_id,
+                endpoint.model,
+                endpoint.base_url,
+                endpoint.api_key_env,
+            )
+        } else {
+            (
+                args.provider_id
+                    .clone()
+                    .unwrap_or(runtime_config.provider_id.clone()),
+                args.model.clone().unwrap_or(runtime_config.model.clone()),
+                args.base_url
+                    .clone()
+                    .unwrap_or(runtime_config.base_url.clone()),
+                args.api_key_env
+                    .clone()
+                    .unwrap_or(runtime_config.api_key_env.clone()),
+            )
+        }
+    } else {
+        (
+            args.provider_id
+                .clone()
+                .unwrap_or(runtime_config.provider_id.clone()),
+            args.model.clone().unwrap_or(runtime_config.model.clone()),
+            args.base_url
+                .clone()
+                .unwrap_or(runtime_config.base_url.clone()),
+            args.api_key_env
+                .clone()
+                .unwrap_or(runtime_config.api_key_env.clone()),
+        )
+    };
     let resolved = ResolvedRuntime {
-        provider_id: args.provider_id.clone().unwrap_or(config.provider_id),
-        model: args.model.clone().unwrap_or(config.model),
-        base_url: args.base_url.clone().unwrap_or(config.base_url),
-        api_key_env: args.api_key_env.clone().unwrap_or(config.api_key_env),
+        provider_id,
+        model,
+        base_url,
+        api_key_env,
         budget: PromptTurnBudget {
             max_model_requests: args
                 .max_model_requests
-                .unwrap_or(config.budget.max_model_requests),
+                .unwrap_or(runtime_config.budget.max_model_requests),
             max_active_secs: args
                 .max_active_secs
-                .unwrap_or(config.budget.max_active_secs),
+                .unwrap_or(runtime_config.budget.max_active_secs),
             max_model_silence_secs: args
                 .max_model_silence_secs
-                .unwrap_or(config.budget.max_model_silence_secs),
+                .unwrap_or(runtime_config.budget.max_model_silence_secs),
             // `or` rather than `unwrap_or`: an absent flag must leave a
             // configured cap alone, and there is no flag spelling that means
             // "remove the cap".
-            max_total_tokens: args.max_total_tokens.or(config.budget.max_total_tokens),
+            max_total_tokens: args
+                .max_total_tokens
+                .or(runtime_config.budget.max_total_tokens),
+            // No flag: this dimension is not a spend allowance a caller tunes
+            // per invocation, and a headless run is exactly where nobody is
+            // watching for a stall. Configuration can still disable it.
+            max_no_progress_model_requests: runtime_config.budget.max_no_progress_model_requests,
         },
         command_timeout_secs: args
             .command_timeout_secs
-            .unwrap_or(config.command_timeout_secs),
-        max_output_bytes: args.max_output_bytes.unwrap_or(config.max_output_bytes),
-        max_file_bytes: args.max_file_bytes.unwrap_or(config.max_file_bytes),
+            .unwrap_or(runtime_config.command_timeout_secs),
+        max_output_bytes: args
+            .max_output_bytes
+            .unwrap_or(runtime_config.max_output_bytes),
+        max_file_bytes: args.max_file_bytes.unwrap_or(runtime_config.max_file_bytes),
         sandbox_runner: None,
-        // Both are overwritten by `run_inner` from config and flags; the
-        // resolver only handles [runtime].
+        // Both are overwritten by `run_inner` from config and flags.
         no_sandbox: false,
     };
     if resolved.model.is_empty() {
-        bail!("model is required via --model or [runtime].model");
+        bail!("model is required via --model, default_model/[providers.*], or [runtime].model");
     }
     if resolved.provider_id.is_empty() || resolved.api_key_env.is_empty() {
         bail!("provider id and API-key environment-variable name cannot be empty");
     }
     Ok(resolved)
+}
+
+/// Pick the shared model selection when the caller did not provide a direct
+/// headless endpoint. A configured `default_model` is intentionally returned
+/// even when its descriptor is missing so the endpoint resolver reports a
+/// typed configuration error instead of silently falling back to stale
+/// `[runtime]` values.
+fn configured_model(
+    config: &EngineConfig,
+    models: &BTreeMap<String, ModelDescriptor>,
+) -> Option<String> {
+    if let Some(model) = config
+        .default_model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+    {
+        return Some(model.to_string());
+    }
+    let active_provider = config.agent.active_provider.as_str();
+    (!active_provider.is_empty() && models.contains_key(active_provider))
+        .then(|| active_provider.to_string())
 }
 
 fn load_optional_config() -> Result<EngineConfig> {
@@ -635,9 +743,61 @@ fn ensure_external_path(workspace: &Path, path: &Path, label: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pluto_engine::config::OpenAiRuntimeConfig;
     use pluto_engine::providers::chat_completions_url;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The in-process headless tests exercise the real config-path resolver,
+    /// so each one needs the same isolated HOME guarantee as the spawned
+    /// harness. A lock prevents the process-global environment change from
+    /// overlapping another headless unit test; the child-process tests use
+    /// `Command::env` and do not touch this lock.
+    struct IsolatedHome {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
+        directory: tempfile::TempDir,
+    }
+
+    impl IsolatedHome {
+        fn new() -> Self {
+            let lock = HOME_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let directory = tempfile::tempdir().expect("isolated HOME");
+            let previous = std::env::var_os("HOME");
+            // SAFETY: HOME is held behind HOME_LOCK for the duration of the
+            // test, and this test module is the only in-process headless code
+            // that changes it.
+            unsafe { std::env::set_var("HOME", directory.path()) };
+            Self {
+                _lock: lock,
+                previous,
+                directory,
+            }
+        }
+
+        fn path(&self) -> &Path {
+            self.directory.path()
+        }
+    }
+
+    impl Drop for IsolatedHome {
+        fn drop(&mut self) {
+            // SAFETY: HOME is still protected by `_lock` until this value is
+            // fully dropped.
+            match &self.previous {
+                Some(previous) => unsafe { std::env::set_var("HOME", previous) },
+                None => unsafe { std::env::remove_var("HOME") },
+            }
+        }
+    }
+
+    fn isolated_home() -> IsolatedHome {
+        IsolatedHome::new()
+    }
 
     /// The published schema is a contract with consumers who never compile
     /// against these types, so it has to be checked against real emitted
@@ -671,6 +831,8 @@ mod tests {
             tool_calls: 42,
             reported_input_tokens: 1_000,
             reported_output_tokens: 200,
+            cached_input_tokens: 750,
+            cache_write_tokens: 250,
         };
         let warning = pluto_engine::agent::BudgetWarning::TokenUsageUnavailable;
 
@@ -704,6 +866,8 @@ mod tests {
             EventData::Usage {
                 input_tokens: 10,
                 output_tokens: 4,
+                cached_input_tokens: 6,
+                cache_write_tokens: 2,
             },
             EventData::Warning {
                 warning: warning.as_str(),
@@ -718,6 +882,14 @@ mod tests {
                 message: "boom".to_string(),
             },
         ];
+        for status in ["error", "cancelled"] {
+            events.push(EventData::ToolResult {
+                id: format!("c-{status}"),
+                name: "bash".to_string(),
+                output: status.to_string(),
+                status,
+            });
+        }
         for kind in [
             pluto_engine::agent::BudgetKind::ActiveTime,
             pluto_engine::agent::BudgetKind::TotalTokens,
@@ -821,7 +993,12 @@ mod tests {
                 model: Some("m".to_string()),
                 ..RunArgs::default()
             };
-            chat_completions_url(&resolve_runtime(&args, None).unwrap().base_url)
+            let config = EngineConfig::default();
+            chat_completions_url(
+                &resolve_runtime(&args, &config, &BTreeMap::new())
+                    .unwrap()
+                    .base_url,
+            )
         };
 
         assert_eq!(
@@ -852,9 +1029,8 @@ mod tests {
             max_model_silence_secs: NonZeroU64::new(30),
             ..RunArgs::default()
         };
-        let runtime = resolve_runtime(
-            &args,
-            Some(OpenAiRuntimeConfig {
+        let config = EngineConfig {
+            runtime: Some(OpenAiRuntimeConfig {
                 provider_id: "config-provider".to_string(),
                 model: "config-model".to_string(),
                 base_url: "https://config.example/v1".to_string(),
@@ -864,13 +1040,15 @@ mod tests {
                     max_active_secs: NonZeroU64::new(900).unwrap(),
                     max_model_silence_secs: NonZeroU64::new(75).unwrap(),
                     max_total_tokens: NonZeroU64::new(5_000),
+                    max_no_progress_model_requests: NonZeroUsize::new(12),
                 },
                 command_timeout_secs: 60,
                 max_output_bytes: 8_192,
                 max_file_bytes: 1024 * 1024,
             }),
-        )
-        .unwrap();
+            ..EngineConfig::default()
+        };
+        let runtime = resolve_runtime(&args, &config, &BTreeMap::new()).unwrap();
         assert_eq!(runtime.model, "cli-model");
         assert_eq!(runtime.base_url, "https://cli.example/v1");
         assert_eq!(runtime.api_key_env, "CLI_KEY");
@@ -882,6 +1060,88 @@ mod tests {
             Some(5_000)
         );
         assert_eq!(runtime.provider_id, "config-provider");
+    }
+
+    /// A headless invocation with no endpoint flags must use the same selected
+    /// catalog entry as the TUI. The stale `[runtime]` block is deliberately
+    /// present: it is the split-brain configuration that used to keep running
+    /// an old model after the picker persisted a new `default_model`.
+    #[tokio::test]
+    async fn headless_uses_the_shared_model_selection_before_legacy_runtime_values() {
+        let _home = isolated_home();
+        let server = MockServer::start().await;
+        let body = concat!(
+            "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"wire-model\",",
+            "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body),
+            )
+            .mount(&server)
+            .await;
+
+        let home = _home.path();
+        std::fs::create_dir_all(home.join(".pluto")).unwrap();
+        let config = format!(
+            r#"
+default_model = "acme/catalog-model"
+
+[agent]
+active_provider = "acme"
+
+[providers.acme]
+base_url = "{}/v1"
+api_key_env = "PLUTO_CONFIGURED_PROVIDER_KEY"
+
+[models."acme/catalog-model"]
+provider = "acme"
+model = "wire-model"
+
+[runtime]
+provider_id = "stale-provider"
+model = "stale-model"
+base_url = "https://stale.example/v1"
+api_key_env = "STALE_PROVIDER_KEY"
+"#,
+            server.uri()
+        );
+        std::fs::write(home.join(".pluto/config.toml"), config).unwrap();
+        let key_name = "PLUTO_CONFIGURED_PROVIDER_KEY";
+        // SAFETY: this test owns a unique credential name and holds HOME_LOCK.
+        unsafe { std::env::set_var(key_name, "test-key") };
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let output = root.path().join("output");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&output).unwrap();
+        let prompt = root.path().join("prompt.md");
+        std::fs::write(&prompt, "finish").unwrap();
+        let events = output.join("events.jsonl");
+        let args = vec![
+            "--prompt-file".to_string(),
+            prompt.display().to_string(),
+            "--workspace".to_string(),
+            workspace.display().to_string(),
+            "--state-dir".to_string(),
+            output.join("state").display().to_string(),
+            "--events".to_string(),
+            events.display().to_string(),
+        ];
+
+        assert_eq!(run_inner(&args).await.unwrap(), 0);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "unexpected requests: {requests:?}");
+        assert_eq!(
+            requests[0].body_json::<serde_json::Value>().unwrap()["model"],
+            "wire-model"
+        );
+        unsafe { std::env::remove_var(key_name) };
     }
 
     /// `--max-turns` was removed, not renamed. The unknown-argument path is
@@ -920,6 +1180,7 @@ mod tests {
 
     #[tokio::test]
     async fn headless_run_writes_public_events_without_secret_or_reasoning() {
+        let _home = isolated_home();
         let server = MockServer::start().await;
         let body = concat!(
             "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"test-model\",",
@@ -987,6 +1248,7 @@ mod tests {
     /// "this laptop cannot confine commands", which was never the contract.
     #[tokio::test]
     async fn headless_denies_missing_sandbox_and_records_the_reason() {
+        let _home = isolated_home();
         let server = MockServer::start().await;
         let first_response = r#"data: {"id":"1","object":"chat.completion.chunk","created":0,"model":"test-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"sandbox-headless","type":"function","function":{"name":"bash","arguments":"{\"command\":\"printf retained\"}"}}]},"finish_reason":"tool_calls"}]}
 

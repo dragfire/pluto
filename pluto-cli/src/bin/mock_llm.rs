@@ -549,6 +549,15 @@ fn usage_chunk() -> StreamChunk {
         prompt_tokens: 1_000,
         completion_tokens: 250,
         total_tokens: 1_250,
+        // Reported the way OpenRouter and OpenAI both report it: nested under
+        // `prompt_tokens_details`, and a *share of* `prompt_tokens` rather than
+        // an addition to it. Scripted here rather than in a unit test so the
+        // nesting is proven through real SSE framing and real parsing — a
+        // hand-built `ChunkUsage` would prove only that the struct round-trips.
+        prompt_tokens_details: Some(pluto_engine::providers::openai_types::PromptTokensDetails {
+            cached_tokens: 800,
+            cache_write_tokens: 200,
+        }),
     });
     chunk
 }

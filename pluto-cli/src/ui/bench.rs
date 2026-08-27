@@ -391,6 +391,8 @@ impl RenderCase {
                         tool_calls: 1_240,
                         reported_input_tokens: 4_000_000,
                         reported_output_tokens: 900_000,
+                        cached_input_tokens: 3_100_000,
+                        cache_write_tokens: 900_000,
                     },
                 });
             }

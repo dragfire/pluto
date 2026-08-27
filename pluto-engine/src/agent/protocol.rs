@@ -372,8 +372,20 @@ pub enum AgentEvent {
         status: ToolStatus,
     },
     StreamUsage {
-        input_tokens: u32,
-        output_tokens: u32,
+        input_tokens: u64,
+        output_tokens: u64,
+        /// The share of `input_tokens` the provider served from cache. Carried
+        /// so a frontend can distinguish a turn that resent a large context
+        /// cheaply from one that paid full price for it — the two are the same
+        /// number in `input_tokens` and very different in what they cost.
+        cached_input_tokens: u64,
+        /// Input tokens written to cache on this request. Carried alongside the
+        /// read count rather than folded into it: a run that writes the cache
+        /// on every request and reads it on none is paying a premium for
+        /// nothing, and that is the diagnosis a single number cannot give.
+        /// Without it here the value would reach a frontend only on budget
+        /// exhaustion, which is exactly the run that never gets diagnosed.
+        cache_write_tokens: u64,
     },
     /// The prompt turn ran out of budget and stopped. Terminal, and *not* an
     /// error: partial work is already persisted, the session is back in `Idle`,

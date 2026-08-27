@@ -137,15 +137,61 @@ impl Default for ExecutionPolicy {
     }
 }
 
-/// What an earlier `read_file` returned for a path.
+/// What this session knows about one path.
 ///
-/// Enough to answer a repeat read without resending the bytes: the digest says
-/// whether the file still holds what the model was shown, and the line count is
-/// what it would have used to pick a range.
+/// Two facts, deliberately separate, because a single "has been read" bit
+/// answers two different questions wrongly. `digest`/`lines` are *revision
+/// evidence*: Pluto scanned the file through EOF and knows what it hashed to,
+/// which is what makes an anchor-based mutation safe. `visible` is *content
+/// visibility*: the complete current contents were actually delivered into the
+/// conversation, which is the only thing that licenses answering a later read
+/// with "unchanged since you read it" instead of the bytes.
+///
+/// A ranged read with `include_metadata` produces the first without the second.
+/// Conflating them either blocks a legitimate edit or suppresses content the
+/// model has never seen; the second is the worse failure, because it looks like
+/// a successful read.
 #[derive(Debug, Clone)]
 pub struct ReadRecord {
     pub digest: String,
     pub lines: usize,
+    pub visible: bool,
+}
+
+/// What a call establishes about a path when it records into the ledger.
+///
+/// Separate from [`ReadRecord`] because the *carried* case is not a value a
+/// caller can state — it depends on what the ledger already held — so it cannot
+/// be a bare `visible: bool` parameter without every call site reimplementing
+/// the lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadEvidence<'a> {
+    /// The complete current contents reached the model: a natural whole-file
+    /// read, or a write whose full text the caller authored.
+    Whole,
+    /// Pluto walked the file to EOF and knows the revision, but the model was
+    /// shown only part of it. `include_metadata` on a ranged read.
+    ///
+    /// This never *removes* visibility that the same bytes already had — a read
+    /// cannot make the session forget what it was shown. It only declines to
+    /// grant visibility the file does not already have, and loses it when the
+    /// digest moved, because then the visible bytes are not these bytes.
+    RevisionOnly,
+    /// The caller authored the change and therefore knows the post-image as
+    /// well as a read would have told it — but only as well as it knew the
+    /// pre-image. Visibility carries forward rather than being claimed: an
+    /// append to a file never read whole must not assert that the bytes it
+    /// never saw are now visible.
+    ///
+    /// `pre_image` is the digest of what the mutation actually started from,
+    /// and carrying is conditional on it matching what was visible. Without
+    /// that check the carry is transitive through content nobody saw: read a
+    /// file whole, let another process rewrite it, append — and the appended
+    /// result would inherit visibility from a record describing bytes that are
+    /// gone, so the next read answers "unchanged" and withholds the
+    /// substitution. `expected_sha256` opens the same path through `edit_file`,
+    /// since it satisfies the trust gate for content the session never read.
+    Carried { pre_image: &'a str },
 }
 
 /// Paths already read whole in this session, keyed by canonical path.
@@ -173,10 +219,41 @@ impl ReadLedgerHandle {
         self.ledger().get(path).cloned()
     }
 
-    pub fn note_read(&self, path: &Path, digest: String, lines: usize) {
-        self.ledger()
-            .insert(path.to_path_buf(), ReadRecord { digest, lines });
+    pub fn note_read(&self, path: &Path, digest: String, lines: usize, evidence: ReadEvidence<'_>) {
+        let mut ledger = self.ledger();
+        let visible = resolve_visibility(ledger.get(path), &digest, evidence);
+        ledger.insert(
+            path.to_path_buf(),
+            ReadRecord {
+                digest,
+                lines,
+                visible,
+            },
+        );
     }
+}
+
+/// Whether the record a call is about to write claims whole-file visibility.
+///
+/// Free function rather than a method on either ledger type because both the
+/// handle and the context write records and neither owns the rule.
+///
+/// `digest` is the revision being recorded, which `RevisionOnly` needs: the
+/// first version of this took only the evidence kind, and a ranged
+/// `include_metadata` read of a file the session had just written whole
+/// therefore erased its own visibility. The stateful sweep caught it.
+fn resolve_visibility(previous: Option<&ReadRecord>, digest: &str, evidence: ReadEvidence) -> bool {
+    // Both non-`Whole` arms ask the same question — "is the content that was
+    // visible the content this call is speaking about?" — and differ only in
+    // which digest answers it: the one being recorded for a read that changed
+    // nothing, the pre-image for a mutation that did.
+    let carries_from = match evidence {
+        ReadEvidence::Whole => return true,
+        ReadEvidence::RevisionOnly => digest,
+        ReadEvidence::Carried { pre_image } => pre_image,
+    };
+    previous
+        .is_some_and(|record| record.visible && record.digest.eq_ignore_ascii_case(carries_from))
 }
 
 /// Tool-call ids whose result carries a re-fetchable artifact, keyed by the
@@ -291,10 +368,19 @@ impl ExecutionContext {
         self.ledger().get(path).cloned()
     }
 
-    /// Record what a whole-file read of `path` returned.
-    pub fn note_read(&self, path: &Path, digest: String, lines: usize) {
-        self.ledger()
-            .insert(path.to_path_buf(), ReadRecord { digest, lines });
+    /// Record what a read of `path` established. See [`ReadEvidence`] for why
+    /// the kind of evidence is a parameter rather than implied by the caller.
+    pub fn note_read(&self, path: &Path, digest: String, lines: usize, evidence: ReadEvidence<'_>) {
+        let mut ledger = self.ledger();
+        let visible = resolve_visibility(ledger.get(path), &digest, evidence);
+        ledger.insert(
+            path.to_path_buf(),
+            ReadRecord {
+                digest,
+                lines,
+                visible,
+            },
+        );
     }
 
     /// Drop what the ledger knows about `raw_path`, so the next read returns
@@ -508,7 +594,7 @@ mod tests {
         let path = fs::canonicalize(dir.path()).unwrap().join("test.txt");
         File::create(&path).unwrap();
 
-        ctx.note_read(&path, "digest".to_string(), 3);
+        ctx.note_read(&path, "digest".to_string(), 3, ReadEvidence::Whole);
         assert!(ctx.previous_read(&path).is_some());
 
         ctx.record_artifact("call-1", path.to_str().unwrap());
@@ -528,7 +614,7 @@ mod tests {
         let (dir, ctx) = setup_sandbox();
         let path = fs::canonicalize(dir.path()).unwrap().join("test.txt");
         File::create(&path).unwrap();
-        ctx.note_read(&path, "digest".to_string(), 3);
+        ctx.note_read(&path, "digest".to_string(), 3, ReadEvidence::Whole);
 
         ctx.forget_call("call-with-no-artifact");
 

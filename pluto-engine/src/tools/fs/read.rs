@@ -15,27 +15,42 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::registry::Named;
+use crate::tools::context::ReadEvidence;
 use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
 
+/// Advertised in snake_case only. The aliases exist because a model that has
+/// seen camelCase tool schemas elsewhere reaches for them, and an
+/// `#[serde(default)]` field silently ignoring `startLine` is worse than either
+/// accepting it or refusing it — the read succeeds and returns the wrong
+/// window. `deny_unknown_fields` makes anything outside this list loud.
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ReadFileArgs {
     /// Path to read. Absolute, or relative to the workspace root — relative is
     /// usually what you want, since the root is given in the system prompt.
+    #[serde(alias = "absolutePath")]
     absolute_path: String,
     /// First line to return, one-based and inclusive. Omit to start at line 1.
+    #[serde(alias = "startLine")]
     start_line: Option<usize>,
     /// Last line to return, one-based and inclusive. Omit to read to the end of
     /// the file; values past the end are clamped rather than rejected.
+    #[serde(alias = "endLine")]
     end_line: Option<usize>,
     /// Prefix each returned line with its one-based number.
     #[serde(default)]
+    #[serde(alias = "includeLineNumbers")]
     include_line_numbers: bool,
-    /// Always append the metadata footer (sha256, line counts). These are
-    /// whole-file facts, so this walks the entire file and is refused for very
-    /// large ones — omit it unless you need the digest to guard a later edit.
-    /// The footer is appended regardless when the read was truncated, so a
-    /// partial read can never be mistaken for a whole one.
+    /// Always append the metadata footer (sha256, line counts), and capture the
+    /// file's revision for a later mutation. These are whole-file facts, so
+    /// this walks the entire file and is refused for very large ones. The
+    /// captured revision is held by this session, so `edit_file` and
+    /// `write_file` will accept the path afterwards without you passing
+    /// `expected_sha256` — set this on a ranged read of a file you intend to
+    /// edit. The footer is appended regardless when the read was truncated, so
+    /// a partial read can never be mistaken for a whole one.
     #[serde(default)]
+    #[serde(alias = "includeMetadata")]
     include_metadata: bool,
     /// Return the content even if this session already read this exact file and
     /// it has not changed since. Off by default: an unchanged re-read answers
@@ -63,7 +78,10 @@ impl Tool for ReadFileTool {
          file you are about to edit, or one small enough to hold in view. When you want \
          one definition or one region of a large file, search_files for it first and then \
          read a range around the hit: one extra call costs far less than the file. Do not \
-         paginate through a file you could read in one call. Re-reading a file this \
+         use bash with cat, sed, head, or tail to read workspace files: those reads are \
+         not tracked by this session's revision ledger and resend bytes without this \
+         tool's bounded, UTF-8-aware contract. Do not paginate through a file you could \
+         read in one call. Re-reading a file this \
          session already read, unchanged since, answers with its digest instead of the \
          content — the earlier read still stands; pass force: true if you need the text \
          in front of you again."
@@ -106,20 +124,43 @@ impl Tool for ReadFileTool {
         .await
         .context("read_file worker failed")??;
 
-        // Only a complete, unranged read identifies the file well enough to
-        // answer a later one. A window says nothing about the rest.
-        let Some(identity) = outcome.whole_file else {
+        // A read that never reached EOF establishes nothing: it saw a window
+        // and cannot speak for the rest of the file.
+        let Some(revision) = outcome.revision else {
             return Ok(outcome.rendered.into());
         };
-        // Both branches below are whole-file reads that touch the ledger, so
-        // both attach the artifact: a later trim that elides either result
-        // must be able to tell the ledger to forget this path, or the ledger
-        // keeps answering for a stub the model can no longer see.
+        // Every branch below touches the ledger, so every one attaches the
+        // artifact: a later trim that elides the result must be able to tell
+        // the ledger to forget this path, or the ledger keeps vouching for a
+        // stub the model can no longer see. The revision-only branch needs this
+        // as much as the others — an elided ranged read leaves the model
+        // without the window it authored anchors from.
         let metadata = Some(ToolResultMetadata {
             artifact_path: path.as_path().display().to_string(),
         });
+        // Only a complete, unranged read identifies the file well enough to
+        // answer a later one. A window says nothing about the rest, but it does
+        // pin the revision, which is what a later mutation actually needs.
+        let Some(identity) = outcome.whole_file else {
+            ctx.note_read(
+                path.as_path(),
+                revision.digest,
+                revision.lines,
+                ReadEvidence::RevisionOnly,
+            );
+            return Ok(ToolOutput {
+                content: outcome.rendered,
+                metadata,
+            });
+        };
+        // `previous.visible` is the load-bearing condition, not `previous`
+        // existing: a ranged `include_metadata` read records the same digest
+        // without ever showing the bytes, and answering "unchanged since this
+        // session last read it" against that would withhold content the model
+        // has never seen.
         if !forced
             && let Some(previous) = ctx.previous_read(path.as_path())
+            && previous.visible
             && previous.digest == identity.digest
         {
             // The bytes are already in the conversation. Resending them is how
@@ -138,7 +179,12 @@ impl Tool for ReadFileTool {
                 metadata,
             });
         }
-        ctx.note_read(path.as_path(), identity.digest, identity.lines);
+        ctx.note_read(
+            path.as_path(),
+            identity.digest,
+            identity.lines,
+            ReadEvidence::Whole,
+        );
         Ok(ToolOutput {
             content: outcome.rendered,
             metadata,
@@ -146,11 +192,18 @@ impl Tool for ReadFileTool {
     }
 }
 
-/// A read's output plus, when the read was complete and unranged, what it says
-/// about the file as a whole.
+/// A read's output plus what it establishes about the file.
+///
+/// The two are not the same question, and were one field until a ranged
+/// `include_metadata` read — which walks to EOF and therefore *does* know the
+/// revision — was refused a subsequent edit as though it had never looked.
+/// `whole_file` is set only when the complete contents were returned;
+/// `revision` is set whenever the scan reached EOF, so `whole_file.is_some()`
+/// implies `revision.is_some()`.
 struct ReadOutcome {
     rendered: String,
     whole_file: Option<ReadIdentity>,
+    revision: Option<ReadIdentity>,
 }
 
 /// Identifies the exact file state a whole-file read returned.
@@ -204,6 +257,13 @@ fn read_file(
     // Reserved once, before the scan, so the footer's decimal widths are bounded
     // rather than known: a file of N bytes holds at most N lines.
     let reserve = footer_reserve(metadata.len() as usize, start)?;
+    // Only when the file cannot fit anyway: reserving unconditionally would
+    // shrink every read's window to buy room for advice it will never print.
+    let mut advisory_reserve = if metadata.len() as usize + reserve > output_limit {
+        PARTIAL_READ_ADVISORY.len()
+    } else {
+        0
+    };
 
     let mut reader = BufReader::new(
         File::open(&path).with_context(|| format!("Failed to read file {}", path.display()))?,
@@ -262,13 +322,22 @@ fn read_file(
             } else {
                 line
             };
-            if rendered.len() + candidate.len() + reserve > output_limit {
+            if rendered.len() + candidate.len() + reserve + advisory_reserve > output_limit {
                 if returned_end.is_none() {
-                    bail!(
+                    // A budget too small to hold one line *and* the advisory
+                    // keeps the read working and drops the advice. Bailing
+                    // instead would turn a working truncated read into a hard
+                    // error for anyone running a very small max_output_bytes.
+                    ensure!(
+                        rendered.len() + candidate.len() + reserve <= output_limit,
                         "requested line {line_number} cannot fit within the {output_limit}-byte output limit"
                     );
+                    advisory_reserve = 0;
+                    rendered.push_str(candidate);
+                    returned_end = Some(line_number);
+                } else {
+                    budget_exhausted = true;
                 }
-                budget_exhausted = true;
             } else {
                 rendered.push_str(candidate);
                 returned_end = Some(line_number);
@@ -313,6 +382,13 @@ fn read_file(
         }
         _ => None,
     };
+    // Revision evidence has a weaker precondition than visibility: the scan
+    // reached EOF, so the digest describes the whole file, whatever subset of
+    // it was rendered.
+    let revision = sha256.as_ref().map(|digest| ReadIdentity {
+        digest: digest.clone(),
+        lines: total_lines,
+    });
     // Emitted when asked for, and unconditionally when the read was truncated:
     // a partial read that looked complete would be indistinguishable from the
     // whole file, so `truncated` overrides the caller's preference upward.
@@ -320,6 +396,7 @@ fn read_file(
         return Ok(ReadOutcome {
             rendered,
             whole_file,
+            revision,
         });
     }
     let footer = metadata_footer(ReadMetadata {
@@ -330,14 +407,27 @@ fn read_file(
         truncated,
         next_line: truncated.then(|| returned_end.map_or(start, |end| end + 1)),
     })?;
+    // `reached_eof` is exactly the condition under which a digest was computed,
+    // and therefore exactly when this read records anything. The second term
+    // covers the case the reservation above skips: a ranged read of a file that
+    // would have fit, which also stops short and also establishes nothing.
+    let advisory = if !reached_eof
+        && rendered.len() + footer.len() + PARTIAL_READ_ADVISORY.len() <= output_limit
+    {
+        PARTIAL_READ_ADVISORY
+    } else {
+        ""
+    };
     ensure!(
-        rendered.len() + footer.len() <= output_limit,
+        rendered.len() + advisory.len() + footer.len() <= output_limit,
         "metadata cannot fit within output limit"
     );
+    rendered.push_str(advisory);
     rendered.push_str(&footer);
     Ok(ReadOutcome {
         rendered,
         whole_file,
+        revision,
     })
 }
 
@@ -365,6 +455,22 @@ fn footer_reserve(max_lines: usize, start: usize) -> Result<usize> {
     Ok(widest.len() + FOOTER_SLACK)
 }
 
+/// Appended to any read that stopped before end-of-file.
+///
+/// Such a read computes no whole-file digest and therefore records nothing in
+/// the session's revision ledger, so a later `edit_file` refuses the path as
+/// never read. The refusal text cannot explain *why* — it sees only an empty
+/// ledger entry — so the explanation has to be attached here, at the call that
+/// caused it. The observed failure was twelve ranged reads of one 3,000-line
+/// file followed by a refused edit; "call read_file on it before editing" is a
+/// loop for that caller, because another ranged read records nothing either.
+const PARTIAL_READ_ADVISORY: &str = "\n[read_file] This read stopped before the end of the \
+file (a range was requested, or the output budget was reached), so this session cannot \
+vouch for the rest of it and edit_file will refuse this path as not read in this session. \
+Re-reading the same way will not change that. To make the file editable, pass \
+include_metadata: true on a read — it walks to the end and records the revision without \
+resending the file — or pass expected_sha256 to the edit.\n";
+
 /// Headroom over [`footer_reserve`]'s estimate. An absent `Option` serializes
 /// as `null` (four bytes), which can outgrow the one- to three-digit number it
 /// replaces; `truncated: true` is likewise shorter than the `false` reserved.
@@ -376,6 +482,15 @@ mod tests {
     use crate::tools::fs::EditFileTool;
     use crate::tools::fs::tests::{context, execute};
     use crate::tools::fs::{sha256_bytes, sha256_file};
+
+    #[test]
+    fn description_routes_workspace_reads_through_ledger_tools() {
+        let description = ReadFileTool.description();
+
+        assert!(description.contains("Do not use bash with cat, sed, head, or tail"));
+        assert!(description.contains("search_files"));
+        assert!(description.contains("revision ledger"));
+    }
 
     #[tokio::test]
     async fn legacy_read_is_exact_and_advanced_read_is_paginated() {
@@ -568,6 +683,93 @@ mod tests {
             !second.contains("unchanged"),
             "a partial read was recorded as whole: {second}"
         );
+    }
+
+    /// The truncated read has to say why a later edit will be refused. Without
+    /// this the only guidance the model gets is `edit_file`'s "call read_file",
+    /// which repeats the same truncated read and fails identically.
+    #[tokio::test]
+    async fn a_truncated_read_names_the_route_to_editing_it() {
+        // Large enough that the advisory fits alongside the returned window.
+        let (root, ctx) = context(4096, 65536);
+        let path = root.path().join("big.txt");
+        let body: String = (0..2000).map(|index| format!("line {index}\n")).collect();
+        fs::write(&path, &body).unwrap();
+
+        let rendered = execute(
+            &ReadFileTool,
+            serde_json::json!({"absolute_path": path}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        assert!(rendered.contains("next_line"), "the read was not truncated");
+        assert!(rendered.contains("include_metadata: true"), "{rendered}");
+        assert!(rendered.contains("edit_file"), "{rendered}");
+        assert!(rendered.contains("output budget"), "{rendered}");
+        assert!(rendered.len() <= 4096, "advisory overran the output limit");
+    }
+
+    /// The complement: a read that reached the end establishes the revision, so
+    /// the advisory would be a lie. It is keyed on end-of-file, not on size.
+    #[tokio::test]
+    async fn a_complete_read_carries_no_advisory() {
+        let (root, ctx) = context(4096, 65536);
+        let path = root.path().join("small.txt");
+        fs::write(&path, "alpha\nbeta\n").unwrap();
+
+        let rendered = execute(
+            &ReadFileTool,
+            serde_json::json!({"absolute_path": path}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        assert!(!rendered.contains("include_metadata: true"), "{rendered}");
+
+        // The case that separates "the read stopped short" from "the returned
+        // window was smaller than the file": an include_metadata ranged read is
+        // reported as truncated *and* walks to EOF, so it records a revision
+        // and must not be told it authorizes nothing. Keying the advisory on
+        // `truncated` rather than end-of-file gets exactly this wrong.
+        let path = root.path().join("many.txt");
+        let body: String = (0..500).map(|index| format!("line {index}\n")).collect();
+        fs::write(&path, &body).unwrap();
+        let rendered = execute(
+            &ReadFileTool,
+            serde_json::json!({
+                "absolute_path": path, "start_line": 1, "end_line": 5, "include_metadata": true
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        assert!(rendered.contains("\"truncated\":true"), "{rendered}");
+        assert!(!rendered.contains("include_metadata: true"), "{rendered}");
+    }
+
+    /// A budget too small to hold one line plus the advisory must still read.
+    /// The advisory is advice; dropping it is correct, erroring is not.
+    #[tokio::test]
+    async fn a_tiny_budget_drops_the_advisory_rather_than_failing() {
+        let (root, ctx) = context(256, 8192);
+        let path = root.path().join("big.txt");
+        let body: String = (0..200).map(|index| format!("line {index}\n")).collect();
+        fs::write(&path, &body).unwrap();
+
+        let rendered = execute(
+            &ReadFileTool,
+            serde_json::json!({"absolute_path": path}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        assert!(rendered.contains("next_line"), "{rendered}");
+        assert!(rendered.len() <= 256, "{rendered}");
     }
 
     #[tokio::test]

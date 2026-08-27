@@ -127,7 +127,7 @@ pub trait Agent: Send + Sync + std::fmt::Debug {
     /// than one that grows until the provider silently truncates the task.
     ///
     /// Implementors serving a known model should size this with
-    /// [`history_budget_bytes`] instead of accepting the default: the default is
+    /// [`ResolvedHistoryBudget::automatic_bytes`] instead of accepting the default: the default is
     /// a floor for "window unknown", and leaving a large-window model on it
     /// throws away most of the conversation on every call.
     fn max_history_bytes(&self) -> usize {
@@ -179,7 +179,7 @@ pub struct AgentSpec {
     /// Optional rather than defaulted because the two states are not the same
     /// decision: a number here is a deliberate cap the caller wants honoured,
     /// while `None` means "nobody said", which is what lets the bootstrap derive
-    /// a budget from the model's declared window ([`history_budget_bytes`]). A
+    /// a budget from the model's declared window ([`ResolvedHistoryBudget::automatic_bytes`]). A
     /// serde default collapsed both into one value, and every large-window model
     /// silently ran on the small-model floor.
     #[serde(default)]
@@ -226,6 +226,14 @@ impl Agent for AgentSpec {
 }
 
 impl AgentSpec {
+    /// Guidance shared by the built-in coding agent and headless runs.
+    ///
+    /// This belongs in the system prompt rather than in a budget heuristic:
+    /// the runner can observe whether calls were batched only after the model
+    /// has already spent the request, while the model knows which calls are
+    /// independent when it is composing the response.
+    pub const TOOL_BATCHING_GUIDANCE: &'static str = "When several tool calls are independent, issue them together in one response so Pluto can run them as a batch; keep calls separate only when a later call depends on an earlier result.";
+
     /// Built-in "build" agent — general-purpose coding agent with all tools.
     ///
     /// Unpinned (`provider` empty), like any other agent that did not name one:
@@ -239,7 +247,10 @@ impl AgentSpec {
         Self {
             name: "build".to_string(),
             provider: String::new(),
-            system_prompt: "You are an expert software engineer. Inspect the workspace, use the available tools when needed, and make precise, production-grade changes.".to_string(),
+            system_prompt: format!(
+                "You are an expert software engineer. Inspect the workspace, use the available tools when needed, and make precise, production-grade changes. {}",
+                Self::TOOL_BATCHING_GUIDANCE
+            ),
             tools: ToolFilter::All,
             budget: PromptTurnBudget::default(),
             max_history_bytes: None,
@@ -252,7 +263,10 @@ impl AgentSpec {
         Self {
             name: "plan".to_string(),
             provider: String::new(),
-            system_prompt: "You are a software architecture planner. Analyze the request and produce a concrete implementation plan without modifying the workspace. Your final response must end with an H2 section exactly titled `## Implementation Plan`. Put the complete, decision-ready plan in that section, and include nothing after it. Do not use that handoff format for intermediate responses; finalize the plan only when it is complete.".to_string(),
+            system_prompt: format!(
+                "You are a software architecture planner. Analyze the request and produce a concrete implementation plan without modifying the workspace. Your final response must end with an H2 section exactly titled `## Implementation Plan`. Put the complete, decision-ready plan in that section, and include nothing after it. Do not use that handoff format for intermediate responses; finalize the plan only when it is complete. {}",
+                Self::TOOL_BATCHING_GUIDANCE
+            ),
             tools: ToolFilter::Subset(vec![
                 "read_file".to_string(),
                 "list_directory".to_string(),
@@ -260,6 +274,21 @@ impl AgentSpec {
             ]),
             budget: PromptTurnBudget::default(),
             max_history_bytes: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_agents_explain_when_to_batch_tool_calls() {
+        for prompt in [
+            AgentSpec::build().system_prompt,
+            AgentSpec::plan().system_prompt,
+        ] {
+            assert!(prompt.contains(AgentSpec::TOOL_BATCHING_GUIDANCE));
         }
     }
 }

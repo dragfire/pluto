@@ -126,9 +126,10 @@ impl PreparedContext {
 /// so this is on the order of 32–40k tokens.
 ///
 /// It is a floor for when the serving model's window is unknown, not a target.
-/// Callers that know the window should call [`history_budget_bytes`]: a local
-/// model loaded with a 32k window silently discards whatever does not fit, and
-/// what it discards is the oldest messages — the task.
+/// Callers that know the window size it from the window instead, through
+/// [`ResolvedHistoryBudget::automatic_bytes`]: a local model loaded with a 32k
+/// window silently discards whatever does not fit, and what it discards is the
+/// oldest messages — the task.
 pub const DEFAULT_MAX_HISTORY_BYTES: usize = 128 * 1024;
 
 /// Bytes of prompt per token, for turning a model's advertised window into a
@@ -140,24 +141,6 @@ pub const BYTES_PER_TOKEN: usize = 3;
 /// Share of the window the conversation may occupy. The remainder covers what
 /// the budget does not count: the system message, the tool schemas (which grow
 /// with the registry, not the conversation), and the completion itself.
-/// The conversation byte budget for a model advertising `context_tokens`.
-///
-/// Sizing this from the real window is the difference between an agent that
-/// remembers reading a file and one that reads it twenty-eight times: every
-/// trim drops the evidence of its own earlier work, so a budget far below the
-/// window turns exploration into a loop.
-pub fn history_budget_bytes(context_tokens: u32) -> usize {
-    ResolvedHistoryBudget::automatic_bytes(context_tokens, None, 0, 0)
-        .unwrap_or(DEFAULT_MAX_HISTORY_BYTES)
-}
-
-/// Compatibility helper for callers that need the derived history threshold.
-pub fn history_budget_tokens(context_tokens: u32) -> u32 {
-    (history_budget_bytes(context_tokens) / BYTES_PER_TOKEN)
-        .try_into()
-        .unwrap_or(u32::MAX)
-}
-
 /// Bytes a message contributes to the request.
 pub(crate) fn message_bytes(message: &Message) -> usize {
     const FRAMING: usize = 32; // role, delimiters, JSON punctuation
@@ -600,8 +583,7 @@ mod tests {
     mod window {
         use crate::context::{
             BYTES_PER_TOKEN, DEFAULT_MAX_HISTORY_BYTES, RETAINED_TOOL_RESULT_BUDGET_SHARE,
-            RETAINED_TOOL_RESULTS, ResolvedHistoryBudget, TrimOutcome, history_budget_bytes,
-            history_budget_tokens, message_bytes, trim_history,
+            RETAINED_TOOL_RESULTS, ResolvedHistoryBudget, TrimOutcome, message_bytes, trim_history,
         };
         use crate::providers::{ToolCall, ToolCallId};
         use crate::store::{Message, Role};
@@ -1039,7 +1021,6 @@ mod tests {
 
         #[test]
         fn the_automatic_budget_reserves_output_safety_and_overhead() {
-            assert_eq!(history_budget_bytes(0), DEFAULT_MAX_HISTORY_BYTES);
             assert_eq!(
                 ResolvedHistoryBudget::automatic_bytes(200_000, Some(20_000), 3_000, 6_000),
                 Some((200_000 - 20_000 - 2_000 - 3_000) * BYTES_PER_TOKEN)
@@ -1056,12 +1037,43 @@ mod tests {
 
         #[test]
         fn a_large_window_is_not_clamped_to_one_megabyte() {
-            let budget = history_budget_bytes(1_048_576);
+            let budget = ResolvedHistoryBudget::automatic_bytes(1_048_576, None, 0, 0)
+                .expect("a megabyte window is reducible");
             assert!(budget > 1024 * 1024, "{budget}");
+        }
+
+        /// The window that cannot hold a request reports so rather than
+        /// substituting a default.
+        ///
+        /// `DEFAULT_MAX_HISTORY_BYTES` used to be that substitute, reached
+        /// through a `history_budget_bytes` helper with no callers. Falling
+        /// back there is worse than the failure it hid: 128 KB is *larger* than
+        /// what a 2k-token window can carry, so the "safe" default overflowed
+        /// the very window it was protecting.
+        #[test]
+        fn an_irreducible_window_reports_rather_than_substituting_a_default() {
             assert_eq!(
-                history_budget_tokens(1_048_576) as usize,
-                budget / BYTES_PER_TOKEN
+                ResolvedHistoryBudget::automatic_bytes(2_000, Some(1_000), 0, 0),
+                None
             );
+            // Overhead alone can make an otherwise ample window irreducible.
+            assert_eq!(
+                ResolvedHistoryBudget::automatic_bytes(8_000, Some(4_000), 8_000, 8_000),
+                None
+            );
+            // The case the floor exists for, and the one the two above miss:
+            // the arithmetic *succeeds* and yields a positive budget that is
+            // still too small to assemble a request into. 2_500 - 1_000 output
+            // - 1_024 safety leaves 476 tokens, or 1_428 bytes, under the
+            // 4 KB floor. Without `MIN_AUTOMATIC_HISTORY_BYTES` this returns
+            // `Some(1_428)` and the request is built against it.
+            assert_eq!(
+                ResolvedHistoryBudget::automatic_bytes(2_500, Some(1_000), 0, 0),
+                None
+            );
+            // Just above the floor, so the filter is a threshold and not a
+            // blanket refusal of small windows.
+            assert!(ResolvedHistoryBudget::automatic_bytes(3_500, Some(1_000), 0, 0).is_some());
         }
 
         #[test]
