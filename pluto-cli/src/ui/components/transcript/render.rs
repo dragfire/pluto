@@ -612,9 +612,13 @@ fn render_phased_reasoning(
         Some(tick),
         false,
     ));
+    // Animated on the same cycle as every other in-flight marker: a fixed
+    // glyph here reads as a hung UI during a long thought, which is the thing
+    // the footer exists to deny.
     rendered.extend(rows(themed_wrapped(
         &format!(
-            "⠹ reasoning · {} words · esc cancels",
+            "{} reasoning · {} words · esc cancels",
+            SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
             reasoning.text().split_whitespace().count()
         ),
         width,
@@ -2121,9 +2125,22 @@ mod tests {
                 "∴ line3",
                 "  line4",
                 "  line5",
-                "⠹ reasoning · 5 words · esc cancels",
+                "⠋ reasoning · 5 words · esc cancels",
             ]
         );
+
+        // The footer marker moves with the tick: a fixed glyph while a thought
+        // streams reads as a hung UI.
+        let later = render_item_with_policy(
+            &LiveContent::Reasoning(ReasoningState::new("line1".to_string())),
+            40,
+            1,
+            LiveRenderLiveness::new(Duration::from_secs(14), Some(Duration::ZERO)),
+            &Theme::dark(),
+            UiLayout::Transcript,
+        );
+        let footer = row_text(later.last().expect("a footer row"));
+        assert!(footer.starts_with('⠙'), "{footer:?}");
     }
 
     #[test]
