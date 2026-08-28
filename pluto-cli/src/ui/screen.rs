@@ -496,8 +496,7 @@ pub(in crate::ui) fn expansion_of(content: &LiveContent) -> Option<LiveContent> 
     }
 }
 
-/// The terminal layout / presentation grammar. Two modes, per the chosen
-/// design (`docs/tui-designs-stress.html`, design A):
+/// The terminal layout and presentation grammar has two modes:
 /// - `Transcript`: full chrome — `›` echo prefix, `∴` reasoning, boxed input,
 ///   status line, tool output bodies.
 /// - `Zen`: whitespace-lean — no input box chrome, no ordinary status line,
