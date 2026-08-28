@@ -1,4 +1,4 @@
-//! The UI reducer and its encapsulated state (UI_FRAMEWORK_PLAN.md, Phase 2).
+//! The UI reducer and its encapsulated state.
 //!
 //! `UiState` owns the mutable UI model and implements the `Reducer` contract:
 //! it maps `UiEvent`s (keys, agent events, ticks, bridge commands) onto the

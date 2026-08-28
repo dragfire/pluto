@@ -1627,8 +1627,8 @@ fn golden_renders_ok_and_err_tools() {
     }
 }
 
-/// Tool expansion (docs/plans/done/UI_TOOL_EXPAND_PLAN.md): a >`MAX_TOOL_BODY_LINES`
-/// `ToolComplete` renders truncated with a `#n` ordinal + expand hint; a
+/// A >`MAX_TOOL_BODY_LINES` `ToolComplete` renders truncated with a `#n`
+/// ordinal + expand hint; a
 /// `ToolExpanded` item renders the full block in BOTH layouts.
 #[test]
 fn golden_truncated_and_expanded_tools() {
@@ -1839,7 +1839,7 @@ fn golden_long_command_elides_to_a_two_row_headline() {
 }
 
 // -----------------------------------------------------------------------
-// Golden content snapshots (Step 4 of docs/plans/done/UI_TESTING_IMPROVEMENTS_PLAN.md).
+// Golden content snapshots.
 // Review/update with `cargo insta review`; the committed `.snap` files are
 // the byte-level contract for glyphs, padding, wrapping, and styling.
 // -----------------------------------------------------------------------
@@ -1952,8 +1952,8 @@ fn fault_event() -> AgentEvent {
 }
 
 /// A turn that a terminal event lands on, driven through the real reducer
-/// entry point. `AGENTS.md` forbids hand-building the `LiveContent` whose use
-/// is in question, so nothing here constructs one.
+/// entry point. Nothing here hand-builds the `LiveContent` whose use is in
+/// question.
 fn terminal_event_screen(layout_kind: UiLayout, event: AgentEvent) -> Screen {
     let mut screen = Screen::new();
     screen.layout = layout_kind;
@@ -2178,7 +2178,7 @@ fn golden_turn_outcome_blocks() {
 }
 
 // -----------------------------------------------------------------------
-// state-band (Phase 6 of docs/plans/done/UI_EXPERIMENT_GATE_PLAN.md)
+// State-band tests.
 // -----------------------------------------------------------------------
 
 /// Enter a busy turn through the same submission boundary as production. The
@@ -2659,9 +2659,9 @@ fn golden_state_band() {
     }
 }
 
-/// Slash-command palette (docs/plans/done/UI_SLASH_PALETTE_PLAN.md): bare `/` lists
-/// all commands with the first row selected, a typed filter narrows to one
-/// candidate, and an unmatched prefix shows the "no matching command" row.
+/// A bare `/` lists all commands with the first row selected, a typed filter
+/// narrows to one candidate, and an unmatched prefix shows the "no matching
+/// command" row.
 /// Width 20 exercises truncation; palette rows must stay one line wide.
 #[test]
 fn golden_palette() {

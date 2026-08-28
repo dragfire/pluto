@@ -1,5 +1,5 @@
 //! UI framework contracts: the event boundary, application effects, and the
-//! `Reducer` shape (UI_FRAMEWORK_PLAN.md, Phase 1).
+//! `Reducer` shape.
 //!
 //! The controller owns the boundary. It translates raw terminal/engine events
 //! and driver bridge messages into `UiEvent`, feeds the `Reducer`,

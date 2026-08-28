@@ -10,9 +10,8 @@
 //! (an over-tall live block duplicating its body into scrollback, a stuck
 //! watermark re-emitting the session header, and unbounded headline width).
 //!
-//! Any failure found here gets distilled into a named `regression_seeds` test,
-//! per the rule in `AGENTS.md` — the seed documents *what* it guards, this
-//! documents *how* it was found.
+//! Any failure found here gets distilled into a named `regression_seeds` test:
+//! the seed documents *what* it guards, this documents *how* it was found.
 
 use proptest::prelude::*;
 use unicode_width::UnicodeWidthStr;

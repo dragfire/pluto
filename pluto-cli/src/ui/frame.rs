@@ -1,5 +1,4 @@
-//! Pure frame compilation + stateful scrollback planning (UI_FRAMEWORK_PLAN.md,
-//! Phase 9).
+//! Pure frame compilation and stateful scrollback planning.
 //!
 //! The two concerns are split deliberately:
 //!

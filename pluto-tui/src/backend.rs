@@ -1,4 +1,4 @@
-//! Terminal backend (UI_FRAMEWORK_PLAN.md, Phase 4 & 10). The UI never touches
+//! Terminal backend. The UI never touches
 //! Crossterm directly; it writes structured `RenderLine`s and semantic
 //! `TerminalCommand`s to a `Backend`. The Crossterm implementation encodes them
 //! to bytes; the test implementation is a pure in-memory model.

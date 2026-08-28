@@ -1,6 +1,6 @@
 //! The repo's gate, as a program.
 //!
-//! AGENTS.md documents what has to be green before a change lands. Until this
+//! This program defines what has to be green before a change lands. Before it
 //! existed, that list was enforced by whoever remembered it: there is no CI on
 //! push (`.github/workflows/release.yml` fires on `v*` tags only), so every
 //! run of the gate was a voluntary act. Four defects shipped in one session
@@ -276,8 +276,7 @@ fn run(step: &Step) -> Result<(), String> {
 
 /// Pluto application types must not reach the `pluto-tui` framework.
 ///
-/// AGENTS.md carries this as an `rg` invocation to run by hand. It is here
-/// because it catches application coupling that compiles and passes every
+/// This check catches application coupling that compiles and passes every
 /// rendering test, so nothing else in the gate will report it.
 fn check_framework_boundary() -> Result<(), String> {
     const FORBIDDEN: [&str; 3] = ["Screen", "CommandRegistry", "cement_live_separator"];

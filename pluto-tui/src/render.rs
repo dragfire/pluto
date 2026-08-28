@@ -1,4 +1,4 @@
-//! Structured render primitives (UI_FRAMEWORK_PLAN.md, Phase 5).
+//! Structured render primitives.
 //!
 //! Widgets produce `RenderLine`s of `Span`s whose styling is **semantic**: a
 //! `Styled` span carries an explicit `Style` that the encoder turns into SGR
@@ -199,7 +199,7 @@ pub struct CursorTarget {
     pub column: u16,
 }
 
-/// The natural-scrollback split of a frame (UI_FRAMEWORK_PLAN.md, Phase 9):
+/// The natural-scrollback split of a frame:
 /// lines that are emitted once into scrollback vs. the live tail redrawn each
 /// frame. The model does not know whether a backend uses main-buffer scrollback
 /// or an alternate screen.

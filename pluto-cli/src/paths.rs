@@ -19,8 +19,8 @@ pub fn db_path() -> Result<PathBuf> {
     Ok(pluto_home()?.join("pluto.db"))
 }
 
-/// Directory holding user-authored agent definitions, `~/.pluto/agents`.
-/// One `*.md` file per agent; see `docs/AGENTS_AUTHORING.md`.
+/// Directory holding user-authored agent definitions, `~/.pluto/agents`, with
+/// one `*.md` file per agent.
 pub fn agents_dir() -> Result<PathBuf> {
     Ok(pluto_home()?.join("agents"))
 }

@@ -1,8 +1,8 @@
 //! Named seeds for repaint bugs that shipped.
 //!
 //! Each guards one failure that was already found and fixed; the sweep in
-//! [`super::repaint_invariants`] is how they were found. `AGENTS.md` asks for
-//! both — the seed records *what* is guarded, the sweep records *how*.
+//! [`super::repaint_invariants`] is how they were found. The seed records
+//! *what* is guarded, while the sweep records *how*.
 
 use std::cell::RefCell;
 use std::io::Write;

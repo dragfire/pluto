@@ -1,7 +1,4 @@
-//! Tests for the event-driven agent FSM.
-//!
-//! See `docs/plans/done/FSM_REFACTOR_PLAN.md` §4 for the transition table these tests
-//! encode.
+//! Tests encoding the event-driven agent FSM transition table.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};

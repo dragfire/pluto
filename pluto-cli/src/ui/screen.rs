@@ -130,7 +130,7 @@ pub enum LiveContent {
     /// and the recovery line as separate fields, and `LiveContent::Notice`
     /// cannot carry them. Keeping the payload typed is also what keeps the
     /// words out of `screen::agent` — the module that decides a turn stopped
-    /// must not own how that is said (`AGENTS.md` "Design-before-code" §9).
+    /// must not own how that is said.
     ///
     /// Only reachable with the `terminal-blocks` experiment on; with it off,
     /// `Screen::on_budget_exhausted` still cements the shipped `Notice`.
@@ -3830,8 +3830,8 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Tool expansion (docs/plans/done/UI_TOOL_EXPAND_PLAN.md): truncation + append-only
-    // expansion. Expansion cements a new ToolExpanded item and never mutates
+    // Tool expansion uses truncation plus append-only expansion. Expansion
+    // cements a new ToolExpanded item and never mutates
     // the truncated ToolComplete original.
     // -----------------------------------------------------------------------
 

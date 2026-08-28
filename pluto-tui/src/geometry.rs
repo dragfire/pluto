@@ -1,4 +1,4 @@
-//! Geometry primitives (UI_FRAMEWORK_PLAN.md, Phase 6). Layout functions
+//! Geometry primitives. Layout functions
 //! produce `Rect`s from `Size` constraints; the input caret and wrapped rows
 //! are derived once from a single authoritative layout result.
 

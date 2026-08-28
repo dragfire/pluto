@@ -2,8 +2,8 @@
 //!
 //! These used to be invented at three separate sites — the freshness gate, the
 //! resolve loop, and the missing-anchor probes — each formatting its own
-//! English at the throw site. That is the shape AGENTS.md warns about: one
-//! classification spread across three places is three chances to forget one,
+//! English at the throw site. One classification spread across three places
+//! is three chances to forget one,
 //! and it is how the tool ended up telling a model "the file may have changed"
 //! about a file it had just proven unchanged.
 //!
