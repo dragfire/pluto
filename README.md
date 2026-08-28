@@ -111,9 +111,9 @@ cargo xtask full    # what should pass before a change lands
 cargo xtask deep    # adds the 1024-case repaint sweep
 ```
 
-There is no CI on push — `release.yml` fires on `v*` tags only — so running
-the gate is currently a voluntary act. Please run `full` before opening a PR.
-The tmux integration tests need `tmux` on `PATH`.
+Pull requests and pushes to `master` run the fast gate in CI. Please run `full`
+before opening a PR; the broader suites remain the contributor's pre-landing
+gate. The tmux integration tests need `tmux` on `PATH`.
 
 ## License
 

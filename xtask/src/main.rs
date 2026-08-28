@@ -1,10 +1,9 @@
 //! The repo's gate, as a program.
 //!
 //! This program defines what has to be green before a change lands. Before it
-//! existed, that list was enforced by whoever remembered it: there is no CI on
-//! push (`.github/workflows/release.yml` fires on `v*` tags only), so every
-//! run of the gate was a voluntary act. Four defects shipped in one session
-//! that the documented gate would have caught.
+//! existed, that list was enforced by whoever remembered it, and four defects
+//! shipped in one session that the documented gate would have caught. CI and
+//! local hooks now invoke this program so their definitions cannot drift.
 //!
 //! Stated once here, so the git hook, an agent hook, and a person at a
 //! terminal all run the same thing and cannot drift from each other or from

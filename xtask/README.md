@@ -14,10 +14,10 @@ cargo xtask merge <branch>   # run the gate and merge <branch> into master
 ## Why it exists
 
 [`AGENTS.md`](../AGENTS.md) documents what must be green before a change lands.
-There is no CI on push — `.github/workflows/release.yml` fires on `v*` tags
-only — so until this existed, the gate was enforced by whoever remembered it.
-Four defects shipped in a single session that the documented gate would have
-caught.
+Pull requests and pushes to `master` run `fast` in CI; local hooks invoke the
+same program. Before this shared gate existed, enforcement depended on whoever
+remembered it, and four defects shipped in one session that the documented
+gate would have caught.
 
 Stating it once here means the git hook, an agent hook, and a person at a
 terminal all run the same commands and cannot drift from each other or from the
