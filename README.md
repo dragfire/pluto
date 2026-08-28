@@ -16,6 +16,10 @@ A terminal-native AI coding agent, written in Rust.
 
 ## Install
 
+Prebuilt archives for Linux x86_64 and macOS ARM64 are attached to each
+[GitHub release](https://github.com/dragfire/pluto/releases). Each archive
+includes the binary, its checksum, and build metadata.
+
 ```bash
 cargo install --git https://github.com/dragfire/pluto pluto-cli
 ```
