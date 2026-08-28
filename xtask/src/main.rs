@@ -42,6 +42,7 @@ const FAST: &[Step] = &[
         "clippy",
         &[
             "clippy",
+            "--locked",
             "--workspace",
             "--all-targets",
             "--",
@@ -49,25 +50,35 @@ const FAST: &[Step] = &[
             "warnings",
         ],
     ),
-    cargo("engine tests", &["test", "-p", "pluto-engine"]),
-    cargo("cli unit tests", &["test", "-p", "pluto-cli", "--lib"]),
+    cargo("engine tests", &["test", "--locked", "-p", "pluto-engine"]),
+    cargo(
+        "cli unit tests",
+        &["test", "--locked", "-p", "pluto-cli", "--lib"],
+    ),
     cargo(
         "tui tests",
-        &["test", "-p", "pluto-tui", "--all-features", "--all-targets"],
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "pluto-tui",
+            "--all-features",
+            "--all-targets",
+        ],
     ),
 ];
 
 /// Everything `FAST` runs, plus the suites that need a terminal or a build of
 /// every target. The tier to run before a change lands.
 const FULL: &[Step] = &[
-    cargo("cli all tests", &["test", "-p", "pluto-cli"]),
+    cargo("cli all tests", &["test", "--locked", "-p", "pluto-cli"]),
     cargo(
         "cli targets",
-        &["check", "-p", "pluto-cli", "--all-targets"],
+        &["check", "--locked", "-p", "pluto-cli", "--all-targets"],
     ),
     cargo(
         "tui targets",
-        &["check", "-p", "pluto-tui", "--all-targets"],
+        &["check", "--locked", "-p", "pluto-tui", "--all-targets"],
     ),
 ];
 
@@ -80,7 +91,7 @@ const FULL: &[Step] = &[
 const DEEP: &[Step] = &[Step {
     label: "repaint sweep (1024 cases)",
     program: "cargo",
-    args: &["test", "-p", "pluto-cli", "repaint_invariants"],
+    args: &["test", "--locked", "-p", "pluto-cli", "repaint_invariants"],
     env: &[("PROPTEST_CASES", "1024")],
 }];
 
