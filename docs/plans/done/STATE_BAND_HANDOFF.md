@@ -66,15 +66,15 @@ literal rendering to match byte for byte.
 ❯ clean up the stale worktrees
 
 ✓ Bash  git worktree list                                        0.1s
-  /Users/dev/pluto              41a000d [main]
-  /Users/dev/wt/ref-design      e5a3a19 [ref/design_revamp]
+  /workspace/pluto              41a000d [main]
+  /workspace/ref-design         e5a3a19 [ref/design_revamp]
 ✓ Read  .git/worktrees/ref-design/gitdir                         0.0s
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ◆ HELD  1 call needs approval  · held 6s · turn 41s
   reason: the model asked to bypass the sandbox
-  cwd /Users/dev/pluto
-  $ git worktree remove --force /Users/dev/wt/ref-design
+  cwd /workspace/pluto
+  $ git worktree remove --force /workspace/ref-design
 
   ▸ 1 Approve once
     2 Approve for this session

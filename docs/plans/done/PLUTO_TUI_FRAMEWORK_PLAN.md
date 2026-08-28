@@ -9,11 +9,10 @@ that environment as an associated type would require a GAT. Static dispatch,
 the two-parameter boundary, and the no-registry composition invariant are
 preserved. The acceptance application is `pluto-tui/examples/todo.rs`.
 
-> Successor to the extraction plan (iteration 1, now executing in
-> `/Users/devajitasem/dev/worktrees/pluto-feat-pluto_tui_refactor`, verified
-> behaviour-preserving: 362 tests before and after, 67 goldens byte-identical).
-> Line numbers below were read from that worktree, **not** from `master`.
-> Iteration 1 must land before this starts.
+> Successor to the extraction plan (iteration 1), which was verified
+> behaviour-preserving: 362 tests before and after, with 67 byte-identical
+> goldens. The historical line numbers below were recorded before both
+> iterations landed and may no longer match the current source.
 
 ---
 
