@@ -16,9 +16,9 @@ A terminal-native AI coding agent, written in Rust.
 
 ## Install
 
-Prebuilt archives for Linux x86_64 and macOS ARM64 are attached to each
-[GitHub release](https://github.com/dragfire/pluto/releases). Each archive
-includes the binary, its checksum, and build metadata.
+Tagged [GitHub releases](https://github.com/dragfire/pluto/releases) publish
+prebuilt archives for Linux x86_64 and macOS ARM64. Each archive includes the
+binary, its checksum, and build metadata.
 
 ```bash
 cargo install --git https://github.com/dragfire/pluto pluto-cli
@@ -55,9 +55,9 @@ shell export can override for a single run.
 Inside the TUI, `/model` picks a model, `/agent` switches agents, `/provider
 add` adds an endpoint without leaving the session, and `/theme` changes theme.
 
-`openrouter`, `opencode`, `lmstudio` (local, no key), and Google Gemini are
-built in; any other name is a custom OpenAI-compatible endpoint needing a
-`base_url` and `api_key_env`. Full reference:
+`openrouter`, `opencode`, and `lmstudio` (local, no key) are built in; any other
+name is a custom OpenAI-compatible endpoint needing a `base_url` and
+`api_key_env`. Full reference:
 [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md).
 
 ## Other ways to run it
