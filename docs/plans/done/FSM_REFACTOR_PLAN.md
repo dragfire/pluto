@@ -67,7 +67,7 @@ This plan supersedes an earlier sketch (a 4-variant `AgentState` with
 | Naming | `FsmInput` → `AgentInput`; `UserMessage` → `Prompt`; `AgentEvent` unchanged; `AgentState` gains `AwaitingLlm { phase: LlmPhase }` (D8, amended) |
 | Cancel mechanics | `CancellationToken` per LLM task + `LlmCancelled` variant (no payload — task saves partial text before sending) |
 | Phase ordering | CLI rewrite is the **last** phase |
-| CLI model | CLI is event-driven — receives `AgentEvent`s and renders directly. No `AgentPhase`, no parallel FSM. Frontends call `Agent::prompt()` / `Agent::cancel()` — they never see `AgentInput`. See `docs/plans/done/UI_REFACTOR_PLAN.md`. |
+| CLI model | CLI is event-driven — receives `AgentEvent`s and renders directly. No `AgentPhase`, no parallel FSM. Frontends call `Agent::prompt()` / `Agent::cancel()` — they never see `AgentInput`. |
 
 ## 2. Target architecture
 
@@ -423,7 +423,8 @@ All phases ship as **scaffolding only** (`todo!()` bodies) per AGENTS.md, until 
 
 ### Phase 7 — CLI integration rewrite
 
-**This phase is now driven by `docs/plans/done/UI_REFACTOR_PLAN.md`** — the CLI is event-driven, with no `AgentPhase` and no parallel FSM. This section summarizes the engine-side changes only.
+The CLI is event-driven, with no `AgentPhase` and no parallel FSM. This section
+summarizes the engine-side changes only.
 
 - `run_loop` is spawned **once at startup** as a long-lived task (not per-turn).
 - Channel wiring:
@@ -439,8 +440,7 @@ All phases ship as **scaffolding only** (`todo!()` bodies) per AGENTS.md, until 
   1. `runner.cancel().await` — sends `AgentInput::CancelRequested` internally.
   2. **No `handle.abort()`** — `run_loop` handles cancellation via `CancellationToken`. Abort is only a forced fallback if `run_loop` itself wedges (remove after verification).
 - **No `AgentPhase`** — the CLI renders directly from `AgentEvent`s via the
-  `Screen -> Frame -> TermOp -> TermSink` pipeline. See
-  `docs/plans/done/UI_REFACTOR_PLAN.md` for the full CLI design.
+  `Screen -> Frame -> TermOp -> TermSink` pipeline.
 - **No `AgentInput` import in CLI** — the CLI calls `runner.prompt()` / `runner.cancel()`. It never constructs or sends `AgentInput` variants.
 - Files: `pluto-cli/src/main.rs`, `pluto-cli/src/app.rs`, `pluto-cli/src/ui/`
 
