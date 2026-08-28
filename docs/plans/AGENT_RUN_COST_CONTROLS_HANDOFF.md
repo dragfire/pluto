@@ -251,9 +251,8 @@ The rejected alternatives, so they are not re-proposed:
 
 - *Prewarm the ledger from paths in the initial prompt.* Grants evidence for
   bytes nothing has read, which is the exact thing the guard exists to refuse.
-- *Have `edit_file` read the file itself.* **This rejection was wrong, and the
-  live evaluation on 2026-08-21 disproved it — see
-  `TOOL_AFFORDANCE_AND_HARNESS_FINDINGS.md`.** The reasoning was "removes the
+- *Have `edit_file` read the file itself.* **This rejection was wrong, and a
+  live evaluation on 2026-08-21 disproved it.** The reasoning was "removes the
   error but not the cost". The cost is paid anyway: the observed recovery from a
   rejection was a full whole-file re-read, which is strictly more expensive than
   the read `edit_file` already performs internally *before* it decides to

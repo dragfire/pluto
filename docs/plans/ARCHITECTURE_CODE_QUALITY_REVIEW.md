@@ -10,9 +10,9 @@ implemented the shell/approval boundary described in the two security
 findings. Unresolved recommendations remain proposed; consult
 `docs/ARCHITECTURE.md` for current behavior.
 
-See also `EFFECT_INVERSE_PAIRING.md`, which covers a later pass over the same
-class of finding — argument threading, unbounded global state, and unowned
-background tasks — and records what was rejected as well as what was fixed.
+A later pass fixed the related argument-threading, unbounded-global-state, and
+unowned-background-task findings. Consult the current architecture and source
+for those shipped boundaries.
 
 ## Executive assessment
 
