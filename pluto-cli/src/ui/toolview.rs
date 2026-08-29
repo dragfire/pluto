@@ -14,11 +14,11 @@
 
 use serde::Deserialize;
 use std::path::Path;
-use pluto_engine::tools::{PlanReport, PlanStatus};
+use pluto_engine::tools::{PlanItem, PlanReport, PlanStatus};
 
 use pluto_tui::geometry::{char_width, str_width};
 use pluto_tui::markdown::Row;
-use pluto_tui::render::Span;
+use pluto_tui::render::{Attributes, Span, Style};
 use pluto_tui::text::{styled, wrap_text};
 use pluto_tui::theme::Theme;
 
@@ -525,22 +525,9 @@ fn listing_result(name: &str, output: &str) -> Option<ListingResult> {
 }
 
 /// Render the engine-owned task-list report without duplicating its wire type.
-fn plan_rows(report: &PlanReport) -> (Vec<String>, String) {
-    // One glyph family reads as a fill level. `◐` is also the resting frame of
-    // the circle spinner cycle; a cemented block itself cannot animate.
-    let rows = report
-        .items
-        .iter()
-        .map(|item| {
-            let mark = match item.status {
-                PlanStatus::Pending => '○',
-                PlanStatus::InProgress => '◐',
-                PlanStatus::Done => '●',
-            };
-            format!("{mark} {}", item.content)
-        })
-        .collect();
-    (rows, format!("{} of {} done", report.done, report.total))
+fn plan_body(report: PlanReport) -> (Vec<PlanItem>, String) {
+    let detail = format!("{} of {} done", report.done, report.total);
+    (report.items, detail)
 }
 
 /// Parse a plan result, or `None` when `name` is not the plan tool or the
@@ -634,6 +621,9 @@ impl DiffRow {
 enum Body {
     /// Raw output lines, before wrapping.
     Opaque(Vec<String>),
+    /// Engine-owned task items, retaining status so cemented rows can use the
+    /// same semantic ink and completion treatment as the live panel.
+    TaskList(Vec<PlanItem>),
     /// Diff rows, colored by their leading sign and numbered in a gutter.
     Diff(Vec<DiffRow>),
 }
@@ -644,6 +634,7 @@ impl Body {
     fn len(&self) -> usize {
         match self {
             Body::Opaque(lines) => lines.len(),
+            Body::TaskList(items) => items.len(),
             Body::Diff(rows) => rows.len(),
         }
     }
@@ -799,9 +790,47 @@ impl ToolView {
                 .flat_map(|line| wrap_text(line, width))
                 .map(|wrapped| vec![styled(&format!("  {wrapped}"), theme.muted)])
                 .collect(),
+            Body::TaskList(items) => task_list_body(items, count, width, theme),
             Body::Diff(rows) => diff_body(rows, count, width, theme),
         }
     }
+}
+
+fn task_list_body(items: &[PlanItem], count: usize, width: u16, theme: &Theme) -> Vec<Row> {
+    let content_width = width.saturating_sub(4).max(1);
+    let mut rows = Vec::new();
+    for item in items.iter().take(count) {
+        let (marker, marker_color, text_color, strikethrough) = match item.status {
+            PlanStatus::Pending => ("○", theme.muted, theme.foreground, false),
+            PlanStatus::InProgress => ("◐", theme.reasoning, theme.foreground, false),
+            PlanStatus::Done => ("●", theme.tool_result, theme.muted, true),
+        };
+        for (index, wrapped) in wrap_text(&item.content, content_width)
+            .into_iter()
+            .enumerate()
+        {
+            let prefix = if index == 0 {
+                format!("  {marker} ")
+            } else {
+                "    ".to_string()
+            };
+            rows.push(vec![
+                styled(&prefix, marker_color),
+                Span::styled(
+                    wrapped,
+                    Style {
+                        foreground: Some(text_color),
+                        attributes: Attributes {
+                            strikethrough,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+            ]);
+        }
+    }
+    rows
 }
 
 /// Diff rows over a gutter whose width is fixed for the whole diff, so every
@@ -974,8 +1003,19 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
                     let detail = listing_detail(rows.len(), files_matched, truncated);
                     (rows, Some(detail))
                 }
-                None => match plan_result(name, output).map(|report| plan_rows(&report)) {
-                    Some((rows, detail)) => (rows, Some(detail)),
+                None => match plan_result(name, output).map(plan_body) {
+                    Some((items, detail)) => {
+                        let target = call_target(name, args);
+                        return ToolView {
+                            headline: call_label(name, args),
+                            stat: None,
+                            detail: Some(detail),
+                            body: Body::TaskList(items),
+                            budget: Some(MAX_TASK_BODY_LINES),
+                            target_elided: target.is_elided(),
+                            target,
+                        };
+                    }
                     None => (output.lines().map(str::to_owned).collect(), None),
                 },
             };
@@ -2474,6 +2514,24 @@ mod tests {
                 "  ○ run the gates",
             ]
         );
+
+        let theme = Theme::dark();
+        let rows = view.rows(view.shown_lines(), 40, &theme);
+        let style_for = |needle: &str| {
+            rows.iter()
+                .flat_map(|row| row.iter())
+                .find_map(|span| match span {
+                    Span::Styled { text, style } if text.contains(needle) => Some(*style),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no styled span containing {needle:?}"))
+        };
+        assert_eq!(style_for("●").foreground, Some(theme.tool_result));
+        assert_eq!(style_for("◐").foreground, Some(theme.reasoning));
+        assert_eq!(style_for("○").foreground, Some(theme.muted));
+        let completed = style_for("wire the ledger");
+        assert_eq!(completed.foreground, Some(theme.muted));
+        assert!(completed.attributes.strikethrough);
     }
 
     /// The headline count comes from the engine's `done`, not from a second
