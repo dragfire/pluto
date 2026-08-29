@@ -6,7 +6,7 @@ The architecture below is partly aspirational. The implemented permission
 boundary is the engine's `ExecutionRequirement` → `ExecutionGrant` flow:
 `ExecutionPolicy` defaults to `ask`, and `[tools].approval = "auto_approve"`
 (or the explicit `--yolo` flag or interactive `/yolo` command) resolves host
-requirements automatically. The interactive UI shows an `approvals auto` status
+requirements automatically. The interactive UI shows an `auto` status
 segment while automatic approval is active, and `/yolo` records an
 `Automatic approvals enabled/disabled` session update for each transition.
 

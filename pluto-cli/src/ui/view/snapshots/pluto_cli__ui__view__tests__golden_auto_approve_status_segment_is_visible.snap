@@ -1,6 +1,5 @@
 ---
-source: pluto-cli/src/ui/view.rs
+source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
-[build]  transcript  ctx 0/200k  in 0  out 0  model provider/model  approvals 
-auto
+[build] · transcript · 0/200k · ↑0 · ↓0 · provider/model · auto

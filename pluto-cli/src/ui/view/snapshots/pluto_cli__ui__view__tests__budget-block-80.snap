@@ -11,4 +11,4 @@ expression: "frame_text(&screen, width).join(\"\\n\")"
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ ❯                                                                            │
 ╰──────────────────────────────────────────────────────────────────────────────╯
-[build]  transcript  ctx 0/200k  in 0  out 0  model anthropic/claude-opus-5
+[build] · transcript · 0/200k · ↑0 · ↓0 · anthropic/claude-opus-5

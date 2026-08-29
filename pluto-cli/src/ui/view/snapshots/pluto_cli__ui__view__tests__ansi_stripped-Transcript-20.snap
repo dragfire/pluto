@@ -1,5 +1,5 @@
 ---
-source: pluto-cli/src/ui/view.rs
+source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
 ❯ summarize
@@ -15,6 +15,6 @@ bold and code table
 ╭──────────────────╮
 │ ❯ 界cmd          │
 ╰──────────────────╯
-[build]  transcript 
- ctx 0/200k  in 0  
-out 0
+[build] · 
+transcript · 0/200k 
+· ↑0 · ↓0

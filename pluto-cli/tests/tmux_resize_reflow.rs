@@ -88,7 +88,7 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
     // long those take is exactly what varies with machine load.
     let capture = server.capture_until(Duration::from_secs(10), |capture| {
         TURN_ONE.iter().all(|line| occurrences(capture, line) == 1)
-            && occurrences(capture, "transcript  ctx") == 1
+            && occurrences(capture, "transcript · 42/200k") == 1
             && borders_balanced(capture)
     });
 
@@ -100,7 +100,7 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
         );
     }
     assert_eq!(
-        occurrences(&capture, "transcript  ctx"),
+        occurrences(&capture, "transcript · 42/200k"),
         1,
         "expected one live status footer:\n{capture}"
     );
@@ -249,11 +249,14 @@ fn theme_switch_repaints_cemented_native_history() {
     );
 
     let before = server.capture_pane(true);
-    let wave = role_sequence("kanagawa-wave", |theme| theme.tool_call);
-    let solarized = role_sequence("solarized-dark", |theme| theme.tool_call);
+    // Observe a role owned by the cemented transcript itself. `tool_call` used
+    // to appear in the status line too, which let this assertion pass without
+    // proving that native history had been repainted.
+    let wave = role_sequence("kanagawa-wave", |theme| theme.tool_result);
+    let solarized = role_sequence("solarized-dark", |theme| theme.tool_result);
     assert!(
         before.contains(&wave),
-        "expected the default palette's tool-call color ({wave}) before the switch"
+        "expected the default palette's tool-result color ({wave}) before the switch"
     );
 
     server

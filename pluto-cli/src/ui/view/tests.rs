@@ -176,7 +176,7 @@ fn golden_auto_approve_status_segment_is_visible() {
         .map(|line| line.plain_text())
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(zen_status, "approvals auto");
+    assert_eq!(zen_status, "auto");
 }
 
 #[test]
@@ -463,8 +463,8 @@ fn status_line_shows_mode_and_layout() {
     let status = lines_in(&frame, Region::Status).join(" ");
     assert!(status.contains("[build]"), "status: {status}");
     assert!(status.contains("transcript"), "status: {status}");
-    assert!(status.contains("ctx 100/200k"), "status: {status}");
-    assert!(status.contains("out 42"), "status: {status}");
+    assert!(status.contains("100/200k"), "status: {status}");
+    assert!(status.contains("\u{2193}42"), "status: {status}");
 }
 
 #[test]
@@ -493,7 +493,7 @@ fn statusline_draft_order_renders_live() {
     assert!(status.find("transcript") < status.find("[build]"));
 }
 
-/// The status line uses one uniform two-space gap between every visible
+/// The status line uses one uniform `·` gap between every visible
 /// segment and never opens with whitespace. Previously the gap was baked
 /// into each segment's text, so reordering (or hiding the leading `agent`
 /// segment) left a stray leading gap and a missing gap once `agent` was no
@@ -502,7 +502,10 @@ fn statusline_draft_order_renders_live() {
 fn status_line_uses_a_uniform_gap_between_segments() {
     let screen = Screen::new();
     let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
-    assert_eq!(status, "[build]  transcript  ctx 0/200k  in 0  out 0");
+    assert_eq!(
+        status,
+        "[build] \u{b7} transcript \u{b7} 0/200k \u{b7} \u{2191}0 \u{b7} \u{2193}0"
+    );
 }
 
 /// Reordering so a non-`agent` segment leads must not open the status line
@@ -521,7 +524,7 @@ fn statusline_reorder_keeps_segment_gaps_consistent() {
         "status must not open with a gap: {status:?}"
     );
     assert!(
-        status.contains("transcript  [build]"),
+        status.contains("transcript \u{b7} [build]"),
         "uniform gap before agent mid-line: {status:?}"
     );
 }
@@ -539,7 +542,10 @@ fn statusline_hide_agent_does_not_open_with_a_gap() {
         !status.starts_with(' '),
         "status must not open with a gap: {status:?}"
     );
-    assert!(status.starts_with("transcript  ctx"), "status: {status:?}");
+    assert!(
+        status.starts_with("transcript \u{b7} 0/200k"),
+        "status: {status:?}"
+    );
 }
 
 #[test]
@@ -552,16 +558,16 @@ fn status_line_reports_the_active_model_when_set() {
         with_model.contains("opencode/deepseek-v4-flash-free"),
         "status: {with_model}"
     );
-    assert!(with_model.contains("model"), "status: {with_model}");
 
     screen.set_model(String::new());
     let without = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
-    assert!(!without.contains("model"), "status: {without}");
+    assert!(!without.contains("deepseek"), "status: {without}");
 }
 
-/// Each status segment carries its own theme ink rather than the whole
-/// line in a single color: `[mode]` in `status`, the metrics in their
-/// accent slots, structural labels and the limit in `muted`.
+/// The Signal statusline is two-tone with a `status` accent: `[agent]` and
+/// the approval flag in `status`, the metric values in `foreground`, and
+/// every structural glyph — separators, arrows, the limit — in `muted`.
+/// The transcript accent slots stay reserved for transcript content.
 #[test]
 fn status_line_uses_per_segment_palette() {
     let mut screen = Screen::new();
@@ -587,17 +593,16 @@ fn status_line_uses_per_segment_palette() {
             .map(|(_, c)| *c)
     };
 
-    // Operating mode and the context metric draw accent ink.
+    // The operating mode draws the accent; the metric values draw foreground.
     assert_eq!(fg_of("[build]"), Some(theme.status));
-    assert_eq!(fg_of("100"), Some(theme.tool_call));
-    assert_eq!(fg_of("42"), Some(theme.tool_result));
-    assert_eq!(fg_of("7"), Some(theme.reasoning));
-    // Structural labels and the context ceiling stay quiet.
-    assert_eq!(fg_of("  transcript"), Some(theme.muted));
-    assert_eq!(fg_of("  ctx "), Some(theme.muted));
+    assert_eq!(fg_of("100"), Some(theme.foreground));
+    assert_eq!(fg_of("42"), Some(theme.foreground));
+    assert_eq!(fg_of("7"), Some(theme.foreground));
+    // Structural glyphs and the context ceiling stay quiet.
+    assert_eq!(fg_of(" \u{b7} transcript"), Some(theme.muted));
     assert_eq!(fg_of("/200k"), Some(theme.muted));
-    assert_eq!(fg_of("  in "), Some(theme.muted));
-    assert_eq!(fg_of("  out "), Some(theme.muted));
+    assert_eq!(fg_of(" \u{b7} \u{2191}"), Some(theme.muted));
+    assert_eq!(fg_of(" \u{b7} \u{2193}"), Some(theme.muted));
 }
 
 #[test]

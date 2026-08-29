@@ -276,6 +276,7 @@
           <label>limit <input id="pvLimit" type="number" value="200000" min="1"></label>
           <label>in <input id="pvIn" type="number" value="1204" min="0"></label>
           <label>out <input id="pvOut" type="number" value="87" min="0"></label>
+          <label>model <input id="pvModel" type="text" value="deepseek-v4-flash-free" style="width:180px"></label>
           <label>cols <input id="pvCols" type="range" min="30" max="120" value="80"> <span id="pvColsOut">80</span></label>
           <label><input id="pvBg" type="checkbox"> light surface</label>
         </div>
@@ -294,7 +295,7 @@
       <div class="panel">
         <h2>Design presets</h2>
         <div class="presets" id="presets"></div>
-        <p class="hint">“Current pluto” matches <code>StatusView</code> today: one line, <code>status</code> color only.</p>
+        <p class="hint">“Current pluto” matches the shipped <code>StatusView</code> (“Signal”): <code>·</code> separators, <code>↑</code>/<code>↓</code> token flow, values in <code>foreground</code>, structure in <code>muted</code>, <code>[mode]</code> in <code>status</code>.</p>
       </div>
 
       <div class="panel">
@@ -303,7 +304,7 @@
           <input id="format" spellcheck="false" aria-label="Statusline format string">
         </div>
         <div class="tokens" id="tokens"></div>
-        <p class="hint">This string is the value a <code>/statusline</code> command would store. Dashed tokens are proposals — the current <code>StatusView</code> only knows mode, layout, ctx/limit, in, out.</p>
+        <p class="hint">This string is the value a <code>/statusline</code> command would store. Dashed tokens are proposals — the current <code>StatusView</code> knows mode, layout, ctx/limit, in, out, model.</p>
       </div>
 
       <div class="panel">
@@ -313,7 +314,7 @@
           Color each segment with its mapped palette slot
         </label>
         <div class="segmap" id="segmap"></div>
-        <p class="hint">Off = today's behavior: the whole line renders in <code>status</code>. On = design exploration for a multi-color status line.</p>
+        <p class="hint">Off = shipped Signal behavior: <code>status</code> accent on <code>[mode]</code>, values in <code>foreground</code>, structure in <code>muted</code>. On = design exploration for remapping each segment.</p>
       </div>
     </section>
 
@@ -325,7 +326,7 @@
           <button id="loadBundled">Load</button>
         </div>
         <div class="slots" id="slots"></div>
-        <p class="hint">The eight slots are the pluto theme format (<code>themes/*.json</code>, version 1). The status line uses <code>status</code> (and <code>muted</code> for literals, in multi-color mode).</p>
+        <p class="hint">The nine slots are the pluto theme format (<code>themes/*.json</code>, version 1). The shipped status line uses <code>status</code>, <code>foreground</code>, and <code>muted</code>.</p>
       </div>
 
       <div class="panel">
@@ -343,9 +344,10 @@
   </main>
 
   <p class="footnote">
-    Pluto's <code>StatusView</code> currently renders <code>[mode] layout  ctx used/limit  in N  out N</code> in the single
-    <code>status</code> theme color. Presets beyond “Current pluto”, the extra tokens, and per-segment colors are design
-    candidates for a future <code>/statusline</code> configuration — this file is the exploration artifact, not shipped behavior.
+    Pluto's <code>StatusView</code> renders the “Signal” design: <code>[mode] · layout · used/limit · ↑in · ↓out · model</code>,
+    two-tone with a <code>status</code> accent — values in <code>foreground</code>, structural glyphs in <code>muted</code>.
+    Presets beyond “Current pluto”, the dashed tokens, and the segment remap are design candidates for a future
+    <code>/statusline</code> configuration — the exploration side of this artifact, not shipped behavior.
   </p>
 
   <div class="toast" id="toast">Copied</div>
@@ -377,13 +379,13 @@
       { key: "out",    current: true  },
       { key: "pct",    current: false },
       { key: "bar",    current: false },
-      { key: "model",  current: false },
+      { key: "model",  current: true  },
       { key: "git",    current: false },
       { key: "time",   current: false },
     ];
 
     const PRESETS = [
-      { id: "current",  name: "Current pluto", format: "[{mode}] {layout}  ctx {ctx}/{limit}  in {in}  out {out}" },
+      { id: "current",  name: "Current pluto", format: "[{mode}] · {layout} · {ctx}/{limit} · ↑{in} · ↓{out} · {model}" },
       { id: "compact",  name: "Compact",       format: "{mode} · {layout} · {pct}% · ↑{in} ↓{out}" },
       { id: "powerline",name: "Powerline",     format: " {mode} ▸ {layout} ▸ {ctx}/{limit} ▸ ↑{in} ↓{out} " },
       { id: "bar",      name: "Progress bar",  format: "[{mode}] {bar} {pct}%  ↑{in} ↓{out}" },
@@ -391,11 +393,19 @@
       { id: "minimal",  name: "Minimal",       format: "ctx {ctx}/{limit}" },
     ];
 
-    // Default segment -> palette slot map for the multi-color proposal.
+    // The shipped Signal mapping: `status` accent on the mode, metric values
+    // in `foreground`, everything structural in `muted`. Proposed tokens have
+    // no shipped ink; they render `muted` until remapped.
+    const SHIPPED_SEGMAP = {
+      mode: "status", layout: "muted", ctx: "foreground", limit: "muted",
+      in: "foreground", out: "foreground", model: "muted",
+    };
+
+    // Default segment -> palette slot map for the remap exploration.
     const DEFAULT_SEGMAP = {
-      mode: "status", layout: "muted", ctx: "tool_call", limit: "muted",
-      pct: "tool_call", bar: "tool_result", in: "tool_result", out: "reasoning",
-      model: "assistant", git: "tool_result", time: "muted",
+      mode: "status", layout: "muted", ctx: "foreground", limit: "muted",
+      pct: "tool_call", bar: "tool_result", in: "foreground", out: "foreground",
+      model: "muted", git: "tool_result", time: "muted",
     };
 
     const state = {
@@ -404,7 +414,7 @@
       format: PRESETS[0].format,
       multiColor: false,
       segmap: { ...DEFAULT_SEGMAP },
-      pv: { mode: "plan", layout: "transcript", ctx: 48210, limit: 200000, in: 1204, out: 87, cols: 80, light: false },
+      pv: { mode: "plan", layout: "transcript", ctx: 48210, limit: 200000, in: 1204, out: 87, model: "deepseek-v4-flash-free", cols: 80, light: false },
       exportTab: "theme",
     };
 
@@ -412,14 +422,14 @@
 
     // ---- formatting ----
     function tokenValues() {
-      const { mode, layout, ctx, limit, in: tin, out } = state.pv;
+      const { mode, layout, ctx, limit, in: tin, out, model } = state.pv;
       const pct = limit > 0 ? Math.round((ctx / limit) * 100) : 0;
       const filled = Math.round(pct / 10);
       return {
         mode, layout, ctx: String(ctx), limit: String(limit),
         in: String(tin), out: String(out), pct: String(pct),
         bar: "█".repeat(filled) + "░".repeat(10 - filled),
-        model: "deepseek-v4-flash-free",
+        model,
         git: "main",
         time: "12:34",
       };
@@ -443,9 +453,9 @@
     }
 
     function spanColor(span) {
-      if (!state.multiColor) return state.colors.status;
       if (!span.token) return state.colors.muted;
-      return state.colors[state.segmap[span.token]] || state.colors.status;
+      const map = state.multiColor ? state.segmap : SHIPPED_SEGMAP;
+      return state.colors[map[span.token]] || state.colors.muted;
     }
 
     // ---- preview rendering ----
@@ -461,7 +471,7 @@
       $("term").style.color = light ? "#343b58" : "#c0caf5";
 
       const lines = [];
-      lines.push(`<div class="term-line" style="color:${c.user}">› refactor the status line to use segments</div>`);
+      lines.push(`<div class="term-line" style="color:${c.prompt}">› refactor the status line to use segments</div>`);
       lines.push(`<div class="term-line" style="color:${c.assistant}">I'll update StatusView to render per-segment spans…</div>`);
       lines.push(`<div class="term-line" style="color:${c.tool_call}">⚙ edit_file pluto-cli/src/ui/components/status.rs</div>`);
       lines.push(`<div class="term-line" style="color:${c.tool_result}">✓ applied 1 edit</div>`);
@@ -473,7 +483,7 @@
 
       body.innerHTML =
         lines.join("") +
-        `<div class="term-input" style="color:${c.user}">› <span style="opacity:.7">type a message…</span></div>` +
+        `<div class="term-input" style="color:${c.prompt}">› <span style="opacity:.7">type a message…</span></div>` +
         `<div class="term-status"><div class="term-line" id="statusLine">${statusHtml}</div></div>`;
 
       // Wrap indicator: report whether the flat text exceeds the column width.
@@ -643,6 +653,7 @@
       bind("pvLimit", "limit", (v) => Math.max(1, parseInt(v) || 1));
       bind("pvIn", "in", (v) => Math.max(0, parseInt(v) || 0));
       bind("pvOut", "out", (v) => Math.max(0, parseInt(v) || 0));
+      bind("pvModel", "model");
       $("pvCols").addEventListener("input", () => { pv.cols = parseInt($("pvCols").value); $("pvColsOut").textContent = pv.cols; refresh(); });
       $("pvBg").addEventListener("change", () => { pv.light = $("pvBg").checked; refresh(); });
 

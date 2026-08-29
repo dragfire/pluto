@@ -1423,7 +1423,7 @@ fn rapid_resize_stream_then_finish_replays_each_logical_block_once() {
     assert_eq!(
         visible
             .iter()
-            .filter(|line| line.contains("transcript  ctx"))
+            .filter(|line| line.contains("transcript \u{b7} 0/200k"))
             .count(),
         1,
         "duplicate status footer: {visible:?}"

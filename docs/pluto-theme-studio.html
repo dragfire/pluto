@@ -697,22 +697,21 @@
       return body + hint;
     }
 
-    // `StatusView` paints one ink per segment; rendering the line in a single
-    // color hid that `tool_call`, `tool_result` and `reasoning` all appear in
-    // the chrome, not just in the transcript.
+    // `StatusView` ("Signal") is two-tone with a `status` accent: `[build]` in
+    // `status`, the metric values in `foreground`, and the structural glyphs —
+    // `·` separators, `↑`/`↓` arrows, the limit, the model id — in `muted`.
+    // The transcript accent slots stay out of the chrome entirely.
     function statusLine() {
       return `<span class="term-line status-line">${[
         span("[build]", "status"),
-        span(" transcript", "muted"),
-        span("  ctx ", "muted"),
-        span("42", "tool_call"),
+        span(" · transcript · ", "muted"),
+        span("42", "foreground"),
         span("/200k", "muted"),
-        span("  in ", "muted"),
-        span("42", "tool_result"),
-        span("  out ", "muted"),
-        span("31", "reasoning"),
-        span("  model ", "muted"),
-        span("opencode/deepseek-v4-flash-free", "assistant")
+        span(" · ↑", "muted"),
+        span("42", "foreground"),
+        span(" · ↓", "muted"),
+        span("31", "foreground"),
+        span(" · opencode/deepseek-v4-flash-free", "muted")
       ].join("")}</span>`;
     }
 

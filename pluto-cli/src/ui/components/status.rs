@@ -6,9 +6,14 @@ use crate::ui::screen::StatusLine;
 use pluto_tui::render::{Region, Span};
 use pluto_tui::text::{styled, wrap_styled};
 
-/// Renders the status line:
-/// `[mode] layout  ctx used/limit  in N  out N  model <id>  approvals auto`,
-/// one ink per segment drawn from the theme palette. The approval segment only
+/// Renders the status line in the "Signal" design:
+/// `[agent] · layout · used/limit · ↑in · ↓out · model-id · auto`,
+/// two-tone with a `status` accent: agent and the approval flag draw
+/// `status`, the metric values draw `foreground`, and every structural
+/// glyph (separators, arrows, the limit, the model id) stays `muted`.
+/// Reserving the transcript accent slots (`tool_call`, `tool_result`,
+/// `reasoning`, `assistant`) for transcript content is deliberate: a color
+/// that also inks chrome stops meaning anything. The approval segment only
 /// appears while automatic host approval is active.
 #[derive(Debug)]
 pub struct StatusView;
@@ -20,7 +25,7 @@ impl RegionView for StatusView {
         // Every segment embeds the same leading separator ([GAP]) so the gap
         // between segments is a property of the segment, not of its position:
         // reordering the statusline or hiding its usual leading `agent` segment
-        // keeps one uniform two-space gap and never leaves a stray gap at the
+        // keeps one uniform `·` gap and never leaves a stray gap at the
         // start of the line. The first rendered segment has that separator
         // stripped so the line never *opens* with whitespace. `wrap_styled`
         // keeps every remaining byte when it wraps, so the borders stay
@@ -43,8 +48,9 @@ impl RegionView for StatusView {
 }
 
 /// Uniform gap between adjacent status segments, embedded as the leading text
-/// of every segment.
-const GAP: &str = "  ";
+/// of every segment. A spaced middot reads as a separator rather than as part
+/// of either neighbor's text, which a bare multi-space gap cannot promise.
+const GAP: &str = " \u{b7} ";
 
 /// Drop exactly one leading [`GAP`] from a span, leaving anything else alone.
 ///
@@ -90,31 +96,29 @@ impl StatusLine {
                 )]
             }
             Self::Context => vec![
-                styled(&format!("{GAP}ctx "), theme.muted),
-                styled(&compact(screen.context_tokens), theme.tool_call),
+                styled(GAP, theme.muted),
+                styled(&compact(screen.context_tokens), theme.foreground),
                 styled(
                     &format!("/{}", compact(u64::from(screen.context_limit))),
                     theme.muted,
                 ),
             ],
+            // ↑/↓ carry the direction word labels used to: `in`/`out` spent
+            // three columns each on text the arrow says in one.
             Self::Input => vec![
-                styled(&format!("{GAP}in "), theme.muted),
-                styled(&compact(screen.input_tokens), theme.tool_result),
+                styled(&format!("{GAP}\u{2191}"), theme.muted),
+                styled(&compact(screen.input_tokens), theme.foreground),
             ],
             Self::Output => vec![
-                styled(&format!("{GAP}out "), theme.muted),
-                styled(&compact(screen.output_tokens), theme.reasoning),
+                styled(&format!("{GAP}\u{2193}"), theme.muted),
+                styled(&compact(screen.output_tokens), theme.foreground),
             ],
+            // The model id names itself; a `model` label in front of it only
+            // repeated what the value already says.
             Self::Model if screen.model.is_empty() => Vec::new(),
-            Self::Model => vec![
-                styled(&format!("{GAP}model "), theme.muted),
-                styled(&screen.model, theme.assistant),
-            ],
+            Self::Model => vec![styled(&format!("{GAP}{}", screen.model), theme.muted)],
             Self::Approval if !screen.auto_approve => Vec::new(),
-            Self::Approval => vec![
-                styled("  approvals ", theme.muted),
-                styled("auto", theme.status),
-            ],
+            Self::Approval => vec![styled(&format!("{GAP}auto"), theme.status)],
         }
     }
 }

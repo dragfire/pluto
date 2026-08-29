@@ -1,5 +1,5 @@
 ---
-source: pluto-cli/src/ui/view.rs
+source: pluto-cli/src/ui/view/tests.rs
 expression: "text.join(\"\\n\")"
 ---
 ◉ >_ ◉  PLUTO
@@ -14,5 +14,4 @@ credential ACME_API_KEY
 ╭──────────────────────────────────────╮
 │ ❯                                    │
 ╰──────────────────────────────────────╯
-[build]  transcript  ctx 0/200k  in 0  
-out 0
+[build] · transcript · 0/200k · ↑0 · ↓0
