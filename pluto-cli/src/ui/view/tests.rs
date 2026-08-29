@@ -2394,6 +2394,21 @@ fn task_status_markers_use_distinct_semantic_inks() {
         "in progress uses the warm reasoning ink"
     );
     assert_eq!(marker_ink("○ "), theme.muted, "pending stays muted");
+
+    let completed = frame
+        .lines
+        .iter()
+        .filter(|line| line.region == Region::StateBand)
+        .flat_map(|line| &line.spans)
+        .find_map(|span| match span {
+            Span::Styled { text, style } if text == "inspect the state band" => Some(style),
+            _ => None,
+        })
+        .expect("completed task text");
+    assert!(
+        completed.attributes.strikethrough,
+        "completed task text must be crossed out"
+    );
 }
 
 /// The precedence decision, stated as the inversion it rules out: a full task

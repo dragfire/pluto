@@ -5,10 +5,11 @@ expression: text
 ❯ implement the panel
 ◇ Thinking · 0s
 
-─ Plan ─
+────────────── PLAN · 1/3 ──────────────
 ● inspect the state band
-◐ render the task panel
+◐ render the task panel  IN PROGRESS
 ○ run the gates
+────────────────────────────────────────
 ╭──────────────────────────────────────╮
 │ ❯                                    │
 ╰──────────────────────────────────────╯

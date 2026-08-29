@@ -2,7 +2,7 @@ use crate::ui::components::ViewContext;
 use crate::ui::task_list::MAX_TASK_ROWS;
 use pluto_engine::tools::{PlanItem, PlanStatus};
 use pluto_tui::markdown::Row;
-use pluto_tui::render::Region;
+use pluto_tui::render::{Attributes, Region, Span, Style};
 use pluto_tui::text::{styled, truncate_plain};
 
 #[derive(Debug)]
@@ -20,20 +20,12 @@ impl TaskListView {
         if max_rows == 0 {
             return false;
         }
-        let chrome_rows = usize::from(separate_from_state) + 1;
+        let chrome_rows = usize::from(separate_from_state) + 2;
         if max_rows > chrome_rows {
             if separate_from_state {
                 ctx.push_plain(Region::StateBand, String::new(), None);
             }
-            ctx.push(
-                Region::StateBand,
-                vec![
-                    styled("─ ", ctx.theme.muted),
-                    styled("Plan", ctx.theme.foreground),
-                    styled(" ─", ctx.theme.muted),
-                ],
-                None,
-            );
+            ctx.push(Region::StateBand, header_row(ctx, state.report()), None);
         }
         let max_rows = max_rows.saturating_sub(if max_rows > chrome_rows {
             chrome_rows
@@ -89,8 +81,26 @@ impl TaskListView {
                 None,
             );
         }
+        ctx.push(
+            Region::StateBand,
+            vec![styled(&"─".repeat(ctx.width as usize), ctx.theme.muted)],
+            None,
+        );
         !indices.is_empty()
     }
+}
+
+fn header_row(ctx: &ViewContext, report: &pluto_engine::tools::PlanReport) -> Row {
+    let width = ctx.width as usize;
+    let label = truncate_plain(&format!(" PLAN · {}/{} ", report.done, report.total), width);
+    let remaining = width.saturating_sub(label.chars().count());
+    let left = remaining / 2;
+    let right = remaining - left;
+    vec![
+        styled(&"─".repeat(left), ctx.theme.muted),
+        styled(&label, ctx.theme.foreground),
+        styled(&"─".repeat(right), ctx.theme.muted),
+    ]
 }
 
 fn mark(status: PlanStatus) -> char {
@@ -111,9 +121,32 @@ fn item_row(ctx: &ViewContext, item: &PlanItem) -> Row {
         PlanStatus::Done => ctx.theme.muted,
         PlanStatus::Pending | PlanStatus::InProgress => ctx.theme.foreground,
     };
-    let content = truncate_plain(&item.content, (ctx.width as usize).saturating_sub(2));
-    vec![
+    let active_label = if item.status == PlanStatus::InProgress && ctx.width >= 32 {
+        "  IN PROGRESS"
+    } else {
+        ""
+    };
+    let content = truncate_plain(
+        &item.content,
+        (ctx.width as usize).saturating_sub(2 + active_label.len()),
+    );
+    let content = Span::styled(
+        content,
+        Style {
+            foreground: Some(text_color),
+            attributes: Attributes {
+                strikethrough: item.status == PlanStatus::Done,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let mut row = vec![
         styled(&format!("{} ", mark(item.status)), marker_color),
-        styled(&content, text_color),
-    ]
+        content,
+    ];
+    if !active_label.is_empty() {
+        row.push(styled(active_label, ctx.theme.reasoning));
+    }
+    row
 }
