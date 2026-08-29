@@ -1570,7 +1570,7 @@ mod tests {
     }
 
     #[test]
-    fn model_picker_selects_effort_and_supports_session_only_switches() {
+    fn model_picker_selects_effort_and_enter_persists() {
         let mut state = UiState::new(test_registry());
         let models = std::collections::BTreeMap::from([
             (
@@ -1615,34 +1615,64 @@ mod tests {
 
         assert_eq!(state.screen().model_picker().unwrap().providers()[0], "All");
         state.reduce(UiEvent::Key(Key::Right));
-        // Enter is the session-scoped key; Alt+S is the one that saves. The
-        // pair used to be the other way round, which made every experiment
-        // rewrite the user's hand-authored `config.toml`.
+        // Enter saves the selection as the new default; Alt+S applies it for
+        // this session only. The pair used to be the other way round, which
+        // made every experiment rewrite the user's hand-authored
+        // `config.toml`.
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Enter)),
             vec![UiEffect::RequestModelSwitch {
                 id: "dragfire/gpt-5.4".to_string(),
                 reasoning_effort: Some(ReasoningEffort::Xhigh),
-                persist: false,
+                persist: true,
             }]
         );
         assert!(state.screen().model_picker().is_none());
 
-        assert!(
-            state
-                .reduce(UiEvent::App(PlutoEvent::Agent(
-                    AgentEvent::ModelSwitchAccepted {
-                        id: "dragfire/gpt-5.4".to_string(),
-                        reasoning_effort: Some(ReasoningEffort::Xhigh),
-                        context_tokens: 1_048_576,
-                    }
-                )))
-                .is_empty()
+        // Enter persisted the request, so the acknowledgement must carry the
+        // write through to `PersistPreferences`.
+        assert_eq!(
+            state.reduce(UiEvent::App(PlutoEvent::Agent(
+                AgentEvent::ModelSwitchAccepted {
+                    id: "dragfire/gpt-5.4".to_string(),
+                    reasoning_effort: Some(ReasoningEffort::Xhigh),
+                    context_tokens: 1_048_576,
+                }
+            ))),
+            vec![UiEffect::PersistPreferences]
         );
         assert_eq!(state.screen().model, "dragfire/gpt-5.4");
         assert_eq!(
             state.screen().reasoning_effort(),
             Some(ReasoningEffort::Xhigh)
+        );
+    }
+
+    /// Alt+S is the explicit session-only scope: it applies the highlighted
+    /// model without persisting it as the default.
+    #[test]
+    fn model_picker_alt_s_is_session_only() {
+        let mut state = UiState::new(test_registry());
+        let models = std::collections::BTreeMap::from([(
+            "acme/atlas".to_string(),
+            ModelDescriptor {
+                id: "acme/atlas".to_string(),
+                provider: "acme".to_string(),
+                wire_model: "atlas".to_string(),
+                display_name: Some("Atlas".to_string()),
+                ..Default::default()
+            },
+        )]);
+        state.set_model_catalog(&models);
+        state.screen_mut().open_model_picker();
+
+        assert_eq!(
+            state.reduce(UiEvent::Key(Key::Alt('s'))),
+            vec![UiEffect::RequestModelSwitch {
+                id: "acme/atlas".to_string(),
+                reasoning_effort: None,
+                persist: false,
+            }]
         );
     }
 

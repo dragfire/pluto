@@ -308,11 +308,11 @@ async fn every_persisted_setting_survives_a_restart() {
 /// Onboarding has to *finish*, and finishing spans a process restart.
 ///
 /// A config with providers and no `default_model` opens the model picker. If
-/// that choice is applied for the session only, nothing is written and the
-/// picker opens again on the next launch, and the one after that — the
-/// install is configured and never done. Asserted across two processes
-/// against the same home because the defect is invisible inside one: the
-/// first session looks perfectly correct.
+/// that choice is not persisted, nothing is written and the picker opens
+/// again on the next launch, and the one after that — the install is
+/// configured and never done. Asserted across two processes against the same
+/// home because the defect is invisible inside one: the first session looks
+/// perfectly correct.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn choosing_the_first_model_is_saved_and_the_next_launch_skips_the_picker() {
     if !require_tmux("tmux first-model persistence regression") {
@@ -1285,21 +1285,22 @@ fn workspace() -> &'static Path {
         .expect("workspace root")
 }
 
-/// Switching models must not rewrite `config.toml`.
+/// `/model` persists the switch as the new default; `/model save` applies it
+/// for this session only.
 ///
-/// This is the property the session-scoped switch exists to guarantee, and it
+/// This is the property the picker's default scope exists to guarantee, and it
 /// cannot be proven below the terminal boundary: the reducer can be asserted
-/// to emit no `PersistPreferences`, but only a real process proves that no
-/// other path — a shutdown flush, an unrelated preference write riding along —
-/// touched the file. The config is compared byte for byte, because the writer
-/// is not format-preserving: a "harmless" rewrite still destroys the comments
-/// and key order of a hand-authored file.
+/// to emit or withhold `PersistPreferences`, but only a real process proves
+/// that no other path — a shutdown flush, an unrelated preference write riding
+/// along — touched the file. The config is compared byte for byte, because the
+/// writer is not format-preserving: a "harmless" rewrite still destroys the
+/// comments and key order of a hand-authored file.
 ///
 /// Both halves are asserted together on purpose. Without the `/model save`
 /// case this test would pass just as happily against a build where switching
 /// was broken outright and no write could ever happen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_session_switch_leaves_config_untouched_and_save_writes_it() {
+async fn model_switch_persists_and_session_only_leaves_config_untouched() {
     if !require_tmux("tmux model-switch persistence regression") {
         return;
     }
@@ -1329,7 +1330,6 @@ async fn a_session_switch_leaves_config_untouched_and_save_writes_it() {
     .expect("launch Pluto in tmux");
 
     let config = session.home().join(".pluto/config.toml");
-    let before = std::fs::read(&config).expect("read the isolated config");
 
     let initial = session.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
     assert!(
@@ -1343,13 +1343,13 @@ async fn a_session_switch_leaves_config_untouched_and_save_writes_it() {
         pane.contains("Model changed to test/other-model")
     });
     assert!(
-        switched.contains("(this session only)"),
+        switched.contains("(saved to config)"),
         "the switch did not report its scope:\n{switched}"
     );
-    assert_eq!(
-        std::fs::read(&config).expect("read the isolated config"),
-        before,
-        "a session-scoped model switch rewrote config.toml"
+    let after_switch = std::fs::read_to_string(&config).expect("read the isolated config");
+    assert!(
+        after_switch.contains("default_model = \"test/other-model\""),
+        "`/model` did not write the default:\n{after_switch}"
     );
 
     session.send_text("/model save test/test-model").unwrap();
@@ -1358,14 +1358,18 @@ async fn a_session_switch_leaves_config_untouched_and_save_writes_it() {
         pane.contains("Model changed to test/test-model")
     });
     assert!(
-        saved.contains("(saved to config)"),
+        saved.contains("(this session only)"),
         "the saved switch did not report its scope:\n{saved}"
     );
     let after = String::from_utf8(std::fs::read(&config).expect("read the isolated config"))
         .expect("config is utf-8");
     assert!(
-        after.contains("default_model = \"test/test-model\""),
-        "`/model save` did not write the model:\n{after}"
+        after.contains("default_model = \"test/other-model\""),
+        "the session-only switch rewrote the persisted default:\n{after}"
+    );
+    assert!(
+        !after.contains("default_model = \"test/test-model\""),
+        "`/model save` wrote the model:\n{after}"
     );
 
     exit_cleanly(&session);

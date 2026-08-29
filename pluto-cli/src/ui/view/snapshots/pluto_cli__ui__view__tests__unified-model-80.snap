@@ -5,7 +5,7 @@ expression: "picker_palette_lines(&model, 80)"
 ---
 ────────────────────────────────────────────────────────────────────────────────
 Select a model (type to search)
-Tab/Shift+Tab provider • ↑↓ navigate • Enter session • Alt+S save • Esc cancel
+Tab/Shift+Tab provider • ↑↓ navigate • Enter save • Alt+S session • Esc cancel
 
  All    acme    openrouter 
 › Atlas                            acme         ← current

@@ -73,18 +73,6 @@ pub struct ModelPickerState {
     search: String,
     effort_index: usize,
     current_effort: Option<ReasoningEffort>,
-    /// Whether Enter saves the choice as well as applying it.
-    ///
-    /// Enter is normally session-only: choosing a model is an experiment far
-    /// more often than a change of default, and the preference writer rewrites
-    /// `config.toml` wholesale without preserving comments, so making the
-    /// common key the persisting one costs a hand-authored file its formatting
-    /// after three experiments. That reasoning protects an *existing* default.
-    /// When there is none — a first run, or any session that opened the picker
-    /// because nothing was selected — there is nothing to protect, and a
-    /// session-only choice guarantees the picker opens again on every launch
-    /// forever.
-    persist_on_enter: bool,
 }
 
 impl ModelPickerState {
@@ -93,10 +81,6 @@ impl ModelPickerState {
         current_model: &str,
         current_effort: Option<ReasoningEffort>,
     ) -> Self {
-        // Derived from the current selection rather than passed in: "there is
-        // no model yet" is exactly the condition, and deriving it here means
-        // every entry point to the picker agrees without being told.
-        let persist_on_enter = current_model.is_empty();
         let mut providers = BTreeSet::new();
         providers.extend(models.iter().map(|model| model.provider.clone()));
         let mut providers = providers.into_iter().collect::<Vec<_>>();
@@ -114,15 +98,9 @@ impl ModelPickerState {
             search: String::new(),
             effort_index: 0,
             current_effort,
-            persist_on_enter,
         };
         state.sync_effort();
         state
-    }
-
-    /// Whether Enter saves as well as applies. See `persist_on_enter`.
-    pub fn persists_on_enter(&self) -> bool {
-        self.persist_on_enter
     }
 
     pub fn models(&self) -> &[ModelChoice] {
@@ -297,32 +275,29 @@ mod persist_tests {
         }]
     }
 
-    /// A first run must not need a keystroke nobody mentioned. With no model
-    /// configured, Enter saves the choice — otherwise `default_model` stays
-    /// unset, and the picker opens again on the next launch, and the one
-    /// after that.
+    /// Selecting a model persists it whether or not a default already exists:
+    /// the first-run case and the everyday switch share one rule, so the
+    /// picker can never leave a session without a default it must reopen on
+    /// the next launch.
     #[test]
-    fn enter_saves_when_there_is_no_model_to_protect() {
-        let picker = ModelPickerState::new(choices(), "", None);
-        assert!(picker.persists_on_enter());
-        assert_eq!(
-            picker
-                .selection(picker.persists_on_enter())
-                .map(|s| s.persist),
-            Some(true)
-        );
+    fn selection_persists_with_or_without_an_existing_default() {
+        for current_model in ["", "provider/model"] {
+            let picker = ModelPickerState::new(choices(), current_model, None);
+            assert_eq!(
+                picker.selection(true).map(|selection| selection.persist),
+                Some(true),
+                "current_model = {current_model:?}"
+            );
+        }
     }
 
-    /// With a model already chosen, Enter stays session-only: trying three
-    /// models must not rewrite a hand-authored `config.toml` three times.
+    /// The session-only scope is the explicit opt-in alternative to
+    /// persistence, never a default a keystroke has to dodge.
     #[test]
-    fn enter_stays_session_only_once_a_model_is_set() {
+    fn session_only_selection_is_an_opt_in_flag() {
         let picker = ModelPickerState::new(choices(), "provider/model", None);
-        assert!(!picker.persists_on_enter());
         assert_eq!(
-            picker
-                .selection(picker.persists_on_enter())
-                .map(|s| s.persist),
+            picker.selection(false).map(|selection| selection.persist),
             Some(false)
         );
     }
