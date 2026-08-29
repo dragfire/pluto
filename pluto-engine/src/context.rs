@@ -48,8 +48,28 @@ impl ResolvedHistoryBudget {
         tool_schema_bytes: usize,
     ) -> Option<usize> {
         let window = context_tokens as usize;
-        let output =
-            max_output_tokens.map_or_else(|| (window / 4).min(32_768), |tokens| tokens as usize);
+        let default_output = || (window / 4).min(32_768);
+        // A catalog that advertises a maximum output at least as large as the
+        // whole context window is not describing a split between input and
+        // output — it is repeating the window, which several OpenRouter entries
+        // do verbatim (`z-ai/glm-5.2:free` publishes 256000 for both). Taken at
+        // face value the reservation consumes the entire window, the
+        // subtraction below underflows, and a perfectly usable model is
+        // rejected at the first prompt as "context window too small". A value
+        // that says nothing about the split is treated as absent.
+        let output = match max_output_tokens {
+            Some(tokens) if (tokens as usize) < window => tokens as usize,
+            Some(tokens) => {
+                tracing::warn!(
+                    max_output_tokens = tokens,
+                    context_tokens,
+                    "advertised maximum output is not smaller than the context \
+                     window; sizing history from the window instead"
+                );
+                default_output()
+            }
+            None => default_output(),
+        };
         let safety = (window / 100).clamp(1_024, 8_192);
         let overhead_tokens = system_bytes
             .saturating_add(tool_schema_bytes)
@@ -1110,6 +1130,31 @@ mod tests {
             assert_eq!(
                 ResolvedHistoryBudget::automatic_bytes(2_000, Some(1_000), 0, 0),
                 None
+            );
+        }
+
+        /// Several OpenRouter catalog entries publish a maximum output equal to
+        /// the context window — `z-ai/glm-5.2:free` reports 256000 for both.
+        /// Reserving that leaves nothing, and the model was rejected at the
+        /// first prompt with "model context window is too small after output
+        /// and request overhead" immediately after being selected.
+        #[test]
+        fn an_advertised_output_as_large_as_the_window_is_sized_from_the_window() {
+            let budget =
+                ResolvedHistoryBudget::automatic_bytes(256_000, Some(256_000), 3_000, 6_000)
+                    .expect("a 256k window is usable however its output is advertised");
+            // Sized as if the catalog had said nothing: the default reservation
+            // is `(window / 4).min(32_768)`.
+            assert_eq!(budget, (256_000 - 32_768 - 2_560 - 3_000) * BYTES_PER_TOKEN);
+
+            // A window *smaller* than the advertised output is the same claim,
+            // and gets the same treatment.
+            assert!(ResolvedHistoryBudget::automatic_bytes(256_000, Some(300_000), 0, 0).is_some());
+
+            // An output that genuinely describes a split is still honored.
+            assert_eq!(
+                ResolvedHistoryBudget::automatic_bytes(256_000, Some(64_000), 0, 0),
+                Some((256_000 - 64_000 - 2_560) * BYTES_PER_TOKEN)
             );
         }
 
