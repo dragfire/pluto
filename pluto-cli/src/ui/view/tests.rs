@@ -2411,6 +2411,34 @@ fn task_status_markers_use_distinct_semantic_inks() {
     );
 }
 
+#[test]
+fn in_progress_task_marker_animates_in_place() {
+    let theme = Theme::dark();
+    let mut screen = task_list_screen();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        let frame = layout(&screen, 80, 24, &theme);
+        let marker = frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::StateBand)
+            .flat_map(|line| &line.spans)
+            .find_map(|span| match span {
+                Span::Styled { text, .. } if ["◐ ", "◓ ", "◑ ", "◒ "].contains(&text.as_str()) => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .expect("animated in-progress marker");
+        seen.push(marker);
+        for _ in 0..3 {
+            screen.tick();
+        }
+    }
+
+    assert_eq!(seen, ["◐ ", "◓ ", "◑ ", "◒ "]);
+}
+
 /// The precedence decision, stated as the inversion it rules out: a full task
 /// list must never cost the cancellation affordance a row. `cancelling` answers
 /// "can I still stop this", is available nowhere else, and is time-critical;

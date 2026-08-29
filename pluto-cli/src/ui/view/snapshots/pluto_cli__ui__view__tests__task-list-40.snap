@@ -7,7 +7,7 @@ expression: text
 
 ────────────── PLAN · 1/3 ──────────────
 ● inspect the state band
-◐ render the task panel  IN PROGRESS
+◐ render the task panel
 ○ run the gates
 ────────────────────────────────────────
 ╭──────────────────────────────────────╮

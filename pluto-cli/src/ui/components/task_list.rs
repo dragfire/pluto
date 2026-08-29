@@ -5,6 +5,9 @@ use pluto_tui::markdown::Row;
 use pluto_tui::render::{Attributes, Region, Span, Style};
 use pluto_tui::text::{styled, truncate_plain};
 
+const ACTIVE_MARKER_FRAMES: [&str; 4] = ["◐", "◓", "◑", "◒"];
+const ACTIVE_MARKER_HOLD_TICKS: usize = 3;
+
 #[derive(Debug)]
 pub struct TaskListView;
 
@@ -48,7 +51,7 @@ impl TaskListView {
             if let Some(item) = current {
                 let text = format!(
                     "{} {} · {} of {} done",
-                    mark(item.status),
+                    mark(item.status, ctx.env.screen.tick),
                     item.content,
                     report.done,
                     report.total
@@ -103,11 +106,13 @@ fn header_row(ctx: &ViewContext, report: &pluto_engine::tools::PlanReport) -> Ro
     ]
 }
 
-fn mark(status: PlanStatus) -> char {
+fn mark(status: PlanStatus, tick: usize) -> &'static str {
     match status {
-        PlanStatus::Pending => '○',
-        PlanStatus::InProgress => '◐',
-        PlanStatus::Done => '●',
+        PlanStatus::Pending => "○",
+        PlanStatus::InProgress => {
+            ACTIVE_MARKER_FRAMES[(tick / ACTIVE_MARKER_HOLD_TICKS) % ACTIVE_MARKER_FRAMES.len()]
+        }
+        PlanStatus::Done => "●",
     }
 }
 
@@ -121,15 +126,7 @@ fn item_row(ctx: &ViewContext, item: &PlanItem) -> Row {
         PlanStatus::Done => ctx.theme.muted,
         PlanStatus::Pending | PlanStatus::InProgress => ctx.theme.foreground,
     };
-    let active_label = if item.status == PlanStatus::InProgress && ctx.width >= 32 {
-        "  IN PROGRESS"
-    } else {
-        ""
-    };
-    let content = truncate_plain(
-        &item.content,
-        (ctx.width as usize).saturating_sub(2 + active_label.len()),
-    );
+    let content = truncate_plain(&item.content, (ctx.width as usize).saturating_sub(2));
     let content = Span::styled(
         content,
         Style {
@@ -141,12 +138,11 @@ fn item_row(ctx: &ViewContext, item: &PlanItem) -> Row {
             ..Default::default()
         },
     );
-    let mut row = vec![
-        styled(&format!("{} ", mark(item.status)), marker_color),
+    vec![
+        styled(
+            &format!("{} ", mark(item.status, ctx.env.screen.tick)),
+            marker_color,
+        ),
         content,
-    ];
-    if !active_label.is_empty() {
-        row.push(styled(active_label, ctx.theme.reasoning));
-    }
-    row
+    ]
 }
