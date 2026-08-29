@@ -1,6 +1,8 @@
 # Live task panel for `update_plan`
 
-Status: proposed. Written for external review before implementation.
+## Status
+
+Implemented on `feat/update-plan-tool` on 2026-08-28.
 
 ## What exists today
 

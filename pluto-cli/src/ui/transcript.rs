@@ -445,6 +445,11 @@ impl Transcript {
             return;
         }
         let mut settled = std::mem::take(&mut self.settled);
+        settled.retain(|tool| !super::screen::is_hidden_task_update(&tool.name, Some(tool.status)));
+        if settled.is_empty() {
+            self.settle_live();
+            return;
+        }
         settled.sort_by_key(|tool| tool.seq);
         self.cement_live();
 
@@ -855,6 +860,10 @@ impl Transcript {
             Some(tool) => (tool.name, tool.args),
             None => (name, String::new()),
         };
+        if super::screen::is_hidden_task_update(&name, Some(status)) {
+            self.settle_live();
+            return;
+        }
         self.cement_live();
         self.cement(LiveContent::ToolComplete {
             name,

@@ -30,6 +30,7 @@ pub enum Step {
     ToolStart(u8),
     /// Resolve a call dispatched earlier, possibly many steps later.
     ToolSettle(u8, bool),
+    PlanUpdate(u8),
     /// Escape against a still-running turn.
     Cancel,
     PromptTurnCancelled,
@@ -98,6 +99,7 @@ pub fn step_strategy() -> impl Strategy<Value = Step> {
         (0u8..3, any::<bool>())
             .prop_map(|(id, ok)| Step::ToolSettle(id, ok))
             .boxed(),
+        (0u8..8).prop_map(Step::PlanUpdate).boxed(),
         Just(Step::Cancel).boxed(),
         Just(Step::PromptTurnCancelled).boxed(),
         Just(Step::PromptTurnComplete).boxed(),
@@ -191,6 +193,27 @@ pub fn apply(screen: &mut Screen, step: &Step, seq: usize, fixture: &mut Fixture
                 name: "bash".into(),
                 output: "boom".into(),
                 status: ToolStatus::Err,
+            });
+        }
+        Step::PlanUpdate(focus) => {
+            let id = format!("plan-{seq}");
+            screen.on_event(AgentEvent::ToolStarted {
+                id: id.clone(),
+                name: "update_plan".into(),
+                args: "{}".into(),
+            });
+            screen.on_event(AgentEvent::ToolResult {
+                id,
+                name: "update_plan".into(),
+                output: serde_json::json!({
+                    "items": (0..10).map(|index| serde_json::json!({
+                        "content": format!("generated task {index}"),
+                        "status": if index < *focus { "done" } else if index == *focus { "in_progress" } else { "pending" }
+                    })).collect::<Vec<_>>(),
+                    "done": *focus as usize,
+                    "total": 10
+                }).to_string(),
+                status: ToolStatus::Ok,
             });
         }
         // The id space is small so start/settle pair up, which means the

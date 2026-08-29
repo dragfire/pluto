@@ -136,11 +136,11 @@ impl PlanLedgerHandle {
 
 /// What a plan update returns: the normalized list, plus the counts a model can
 /// read without walking it.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PlanReport {
-    items: Vec<PlanItem>,
-    done: usize,
-    total: usize,
+    pub items: Vec<PlanItem>,
+    pub done: usize,
+    pub total: usize,
 }
 
 impl PlanReport {
@@ -219,6 +219,23 @@ mod tests {
 
     fn item(content: &str, status: &str) -> serde_json::Value {
         serde_json::json!({ "content": content, "status": status })
+    }
+
+    #[test]
+    fn report_round_trips_through_its_wire_shape() {
+        let report = PlanReport::of(&[
+            PlanItem {
+                content: "inspect".to_string(),
+                status: PlanStatus::Done,
+            },
+            PlanItem {
+                content: "implement".to_string(),
+                status: PlanStatus::InProgress,
+            },
+        ]);
+        let encoded = serde_json::to_string(&report).expect("serialize report");
+        let decoded: PlanReport = serde_json::from_str(&encoded).expect("deserialize report");
+        assert_eq!(decoded, report);
     }
 
     async fn update(ctx: &ExecutionContext, items: Vec<serde_json::Value>) -> String {

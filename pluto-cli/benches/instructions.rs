@@ -56,6 +56,15 @@ fn state_band_quiet_model_case() -> RenderCase {
     )
 }
 
+fn task_list_case() -> RenderCase {
+    RenderCase::new(
+        Workload::TaskList,
+        UiLayout::Transcript,
+        Size::new(120, 40),
+        registry(),
+    )
+}
+
 fn compact_activity_quiet_model_case() -> RenderCase {
     RenderCase::new(
         Workload::CompactActivityQuietModel,
@@ -98,6 +107,7 @@ fn bracketed_paste_case() -> RenderCase {
 #[bench::file_tool_preparation(file_tool_preparation_case())]
 #[bench::state_band(state_band_case())]
 #[bench::state_band_quiet_model(state_band_quiet_model_case())]
+#[bench::task_list(task_list_case())]
 #[bench::compact_activity_quiet_model(compact_activity_quiet_model_case())]
 #[bench::keystroke(keystroke_case())]
 #[bench::palette_search(palette_search_case())]

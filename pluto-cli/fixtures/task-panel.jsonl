@@ -1,0 +1,7 @@
+{"at_ms":0,"kind":"prompt","text":"Plan the panel work and leave it unfinished"}
+{"at_ms":60,"kind":"reasoning_chunk","text":"Five steps; I will track them as I go."}
+{"at_ms":120,"kind":"tool_started","id":"panel-1","name":"update_plan","args":"{\"items\":[]}"}
+{"at_ms":200,"kind":"tool_result","id":"panel-1","name":"update_plan","output":"{\"items\":[{\"content\":\"read the ledger\",\"status\":\"done\"},{\"content\":\"render the panel\",\"status\":\"in_progress\"},{\"content\":\"run the gates\",\"status\":\"pending\"}],\"done\":1,\"total\":3}"}
+{"at_ms":320,"kind":"tool_started","id":"panel-2","name":"read_file","args":"{\"absolute_path\": \"Cargo.toml\"}"}
+{"at_ms":400,"kind":"tool_result","id":"panel-2","name":"read_file","output":"[workspace]\nmembers = [\"pluto-cli\"]\n"}
+{"at_ms":520,"kind":"text_chunk","text":"The plan is open with one step still in progress."}

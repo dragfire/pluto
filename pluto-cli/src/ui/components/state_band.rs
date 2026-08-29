@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use crate::ui::components::task_list::TaskListView;
 use crate::ui::components::{RegionView, ViewContext};
 use crate::ui::screen::{LiveContent, MODEL_UPDATE_QUIET_AFTER};
 use pluto_tui::geometry::str_width;
@@ -35,13 +36,14 @@ impl StateBandView {
         }
 
         let rows = Self::rows(ctx);
-        let rendered = !rows.is_empty();
-        for row in rows {
+        let ordinary_count = rows.len().min(max_rows);
+        for row in rows.into_iter().take(ordinary_count) {
             // A state-band row is always volatile chrome. In particular it may
             // never borrow a transcript item's cement id.
             ctx.push(Region::StateBand, row, None);
         }
-        rendered
+        let tasks_rendered = TaskListView::render_limited(ctx, max_rows - ordinary_count);
+        ordinary_count > 0 || tasks_rendered
     }
 
     fn rows(ctx: &ViewContext) -> Vec<Row> {

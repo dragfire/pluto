@@ -1173,7 +1173,7 @@ fn activity_separator(class: &toolview::CallClass) -> &'static str {
         toolview::CallClass::Shell { .. } => " $ ",
         toolview::CallClass::Explore { .. }
         | toolview::CallClass::Mutate { .. }
-        | toolview::CallClass::Plan { .. }
+        | toolview::CallClass::TaskList { .. }
         | toolview::CallClass::Opaque { .. } => " ",
     }
 }
@@ -1237,8 +1237,19 @@ fn fold_activity_calls(calls: &[ActivityCall]) -> Vec<FoldedActivityRow<'_>> {
     let mut folded = Vec::new();
     let mut start = 0;
     while start < calls.len() {
+        // A hidden call is not a row, so it can neither start a run nor be
+        // absorbed into one. Skipping it here is what keeps the runs on either
+        // side separate: this loop walks a contiguous window, and folding
+        // across a hidden call would merge two runs that were never adjacent.
+        if !calls[start].is_rail_visible() {
+            start += 1;
+            continue;
+        }
         let mut end = start + 1;
-        while end < calls.len() && can_join_activity_calls(&calls[start], &calls[end]) {
+        while end < calls.len()
+            && calls[end].is_rail_visible()
+            && can_join_activity_calls(&calls[start], &calls[end])
+        {
             end += 1;
         }
         folded.push(FoldedActivityRow {
@@ -1268,7 +1279,7 @@ fn can_join_activity_calls(first: &ActivityCall, next: &ActivityCall) -> bool {
         // reader can see the list it left behind, and a fold shows a count.
         toolview::CallClass::Mutate { .. }
         | toolview::CallClass::Shell { .. }
-        | toolview::CallClass::Plan { .. } => false,
+        | toolview::CallClass::TaskList { .. } => false,
     }
 }
 
@@ -1291,7 +1302,7 @@ fn activity_group_label(row: &FoldedActivityRow<'_>) -> ActivityLabel {
         toolview::CallClass::Opaque { past, .. } => format!("{past} {} × {count}", first.name),
         toolview::CallClass::Mutate { past, .. }
         | toolview::CallClass::Shell { past, .. }
-        | toolview::CallClass::Plan { past, .. } => {
+        | toolview::CallClass::TaskList { past, .. } => {
             format!("{past} {count} calls")
         }
     };
@@ -1549,6 +1560,11 @@ fn render_activity_rail(
     settled: bool,
     model_update_age: Option<Duration>,
 ) -> Vec<Row> {
+    let visible_call_count = activity
+        .calls
+        .iter()
+        .filter(|call| call.is_rail_visible())
+        .count();
     // A tool may run for a long time without a provider update, which is
     // expected: its own animated row is the liveness signal. The quiet model
     // state applies only once every known tool call has settled and the next
@@ -1619,6 +1635,18 @@ fn render_activity_rail(
         )]];
     }
 
+    // Every call in this segment is hidden, so there are no rows to frame. A
+    // `╭─ ╰─` around nothing is not an acceptable rendering; the reasoning
+    // heading, if there is one, still stands on its own.
+    if visible_call_count == 0 {
+        return activity.heading.as_ref().map_or_else(Vec::new, |heading| {
+            vec![vec![styled(
+                &truncate_middle(&format!("∴ {heading}"), width as usize),
+                theme.reasoning,
+            )]]
+        });
+    }
+
     let folded = fold_activity_calls(&activity.calls);
     // While live, every call gets a row: the rail is the only feedback there
     // is, and hiding an edit or a failure until the segment settles would leave
@@ -1641,7 +1669,7 @@ fn render_activity_rail(
                 &format!(
                     "∴ {} · {}",
                     activity_progress_heading(activity, false),
-                    tool_count_label(activity.calls.len())
+                    tool_count_label(visible_call_count)
                 ),
                 width as usize,
             ),
@@ -1657,7 +1685,7 @@ fn render_activity_rail(
     let heading = format!(
         "╭─ {} · {}",
         activity_progress_heading(activity, waiting_for_model),
-        tool_count_label(activity.calls.len())
+        tool_count_label(visible_call_count)
     );
     let mut rendered = vec![vec![styled(
         &truncate_middle(&heading, width as usize),
@@ -1738,9 +1766,14 @@ fn render_activity_receipt(activity: &ActivityState, width: u16, theme: &Theme) 
     let promoted: Vec<&ActivityCall> = activity
         .calls
         .iter()
-        .filter(|call| is_promoted_call(call))
+        .filter(|call| call.is_rail_visible() && is_promoted_call(call))
         .collect();
-    let lone_call = activity.calls.len() == 1 && activity.heading.is_none();
+    let visible_call_count = activity
+        .calls
+        .iter()
+        .filter(|call| call.is_rail_visible())
+        .count();
+    let lone_call = visible_call_count == 1 && activity.heading.is_none();
     // A heading is part of the receipt once reasoning has established it, even
     // when the turn made only one call. Legacy/no-heading one-call receipts
     // retain their bare row so native scrollback and reflow stay unchanged.
@@ -3003,6 +3036,134 @@ mod tests {
             2
         );
         assert!(lines.iter().any(|line| line.contains("mcp__github__issue")));
+    }
+
+    fn plan_call(id: &str, status: Option<ToolStatus>) -> ActivityCall {
+        ActivityCall {
+            id: id.into(),
+            name: "update_plan".into(),
+            args: "{}".into(),
+            output: String::new(),
+            status,
+            workspace_root: None,
+        }
+    }
+
+    fn read_call(id: &str, path: &str) -> ActivityCall {
+        ActivityCall {
+            id: id.into(),
+            name: "read_file".into(),
+            args: format!(r#"{{"absolute_path":"{path}"}}"#),
+            output: String::new(),
+            status: Some(ToolStatus::Ok),
+            workspace_root: None,
+        }
+    }
+
+    fn receipt_lines(calls: Vec<ActivityCall>, heading: Option<&str>) -> Vec<String> {
+        let activity = ActivityState {
+            reasoning: ReasoningState::new(String::new()),
+            calls,
+            preparing: None,
+            heading: heading.map(str::to_owned),
+        };
+        render_activity_receipt(&activity, 120, &Theme::dark())
+            .iter()
+            .map(|row| row.iter().map(|span| span.text()).collect::<String>())
+            .collect()
+    }
+
+    /// A hidden call must not join the runs on either side of it. The fold
+    /// walks a contiguous window, so absorbing a hidden call would merge two
+    /// runs that were never adjacent, and the merged row would claim a batch
+    /// that never happened.
+    ///
+    /// The assertion names the rendered verb, `Updated plan`, not the wire name
+    /// — the first version of this test looked for `update_plan`, which the
+    /// receipt never prints, and passed against both guards removed.
+    #[test]
+    fn a_hidden_plan_update_does_not_fold_the_runs_around_it() {
+        let lines = receipt_lines(
+            vec![
+                read_call("a", "src/one.rs"),
+                plan_call("plan", Some(ToolStatus::Ok)),
+                read_call("b", "src/two.rs"),
+            ],
+            Some("Reading both files."),
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("Updated plan")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("one.rs") || line.contains("two.rs"))
+                .count(),
+            2,
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("Read 2 files")),
+            "{lines:?}"
+        );
+    }
+
+    /// The heading counts what the reader can see. Counting hidden calls made
+    /// the receipt claim tools whose rows are not there to find.
+    #[test]
+    fn the_receipt_heading_counts_only_visible_calls() {
+        let lines = receipt_lines(
+            vec![
+                plan_call("p1", Some(ToolStatus::Ok)),
+                read_call("a", "src/one.rs"),
+                plan_call("p2", Some(ToolStatus::Ok)),
+                read_call("b", "src/two.rs"),
+                plan_call("p3", Some(ToolStatus::Ok)),
+            ],
+            Some("Working through it."),
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("2 tools")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.contains("5 tools")),
+            "{lines:?}"
+        );
+    }
+
+    /// A failed or cancelled plan update is the only report the user gets — the
+    /// panel did not change — so it stays visible and is counted.
+    ///
+    /// It renders below the rail rather than inline, because `is_promoted_call`
+    /// promotes every failure regardless of tool; that is pre-existing behavior
+    /// this design does not alter. What matters here is that hiding is keyed on
+    /// success alone, and that the failure still breaks the exploration run.
+    #[test]
+    fn a_failed_plan_update_stays_visible_and_is_counted() {
+        for status in [ToolStatus::Err, ToolStatus::Cancelled] {
+            let lines = receipt_lines(
+                vec![
+                    read_call("a", "src/one.rs"),
+                    plan_call("plan", Some(status)),
+                    read_call("b", "src/two.rs"),
+                ],
+                Some("Working through it."),
+            );
+            assert!(
+                lines.iter().any(|line| line.contains("Updated plan")),
+                "{status:?}: {lines:?}"
+            );
+            assert!(
+                lines.iter().any(|line| line.contains("3 tools")),
+                "{status:?} was not counted: {lines:?}"
+            );
+            assert!(
+                lines.iter().all(|line| !line.contains("Read 2 files")),
+                "{status:?} let the reads fold across it: {lines:?}"
+            );
+        }
     }
 
     #[test]

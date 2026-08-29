@@ -93,6 +93,9 @@ pub enum Workload {
     /// which has different allocation and width-fallback behavior from the
     /// tool-heavy `StateBand` workload.
     StateBandQuietModel,
+    /// A persistent multi-row task list sharing the state-band budget with
+    /// model status and the composer.
+    TaskList,
     /// A compact activity rail after every tool has settled and the model has
     /// gone quiet. Unlike `CompactActivity`, this isolates the static
     /// liveness-recovery row from the rail's normal animated tool rows.
@@ -294,6 +297,29 @@ impl RenderCase {
                     "Checking the next browser implementation step.".into(),
                 ));
                 screen.tick = 20_225;
+            }
+            Workload::TaskList => {
+                screen.set_activity_detail(ActivityDetail::Compact);
+                screen.input = "profile task-list rendering".into();
+                screen.submit_input();
+                screen.on_event(AgentEvent::ToolStarted {
+                    id: "bench-task-list".into(),
+                    name: "update_plan".into(),
+                    args: "{}".into(),
+                });
+                screen.on_event(AgentEvent::ToolResult {
+                    id: "bench-task-list".into(),
+                    name: "update_plan".into(),
+                    output: serde_json::json!({
+                        "items": (0..12).map(|index| serde_json::json!({
+                            "content": format!("profile task {index}"),
+                            "status": if index < 4 { "done" } else if index == 4 { "in_progress" } else { "pending" }
+                        })).collect::<Vec<_>>(),
+                        "done": 4,
+                        "total": 12
+                    }).to_string(),
+                    status: ToolStatus::Ok,
+                });
             }
             Workload::CompactActivityQuietModel => {
                 screen.set_activity_detail(ActivityDetail::Compact);
@@ -1310,6 +1336,18 @@ mod tests {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::StateBand,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            registry,
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn task_list_workload_exercises_the_persistent_panel() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::TaskList,
             UiLayout::Transcript,
             Size::new(120, 40),
             registry,

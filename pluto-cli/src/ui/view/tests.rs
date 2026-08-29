@@ -2257,6 +2257,176 @@ fn state_band_approval_screen(layout_kind: UiLayout) -> Screen {
     screen
 }
 
+fn task_list_screen() -> Screen {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Compact);
+    screen.set_model("anthropic/claude-opus-5".into());
+    screen.set_input("implement the panel");
+    screen.submit_input();
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "task-list".into(),
+        name: "update_plan".into(),
+        args: "{}".into(),
+    });
+    screen.on_event(AgentEvent::ToolResult {
+        id: "task-list".into(),
+        name: "update_plan".into(),
+        output: serde_json::json!({
+            "items": [
+                {"content": "inspect the state band", "status": "done"},
+                {"content": "render the task panel", "status": "in_progress"},
+                {"content": "run the gates", "status": "pending"}
+            ],
+            "done": 1,
+            "total": 3
+        })
+        .to_string(),
+        status: ToolStatus::Ok,
+    });
+    screen
+}
+
+#[test]
+fn task_list_renders_below_turn_state_and_yields_before_it() {
+    let screen = task_list_screen();
+    let roomy = lines_in(&layout(&screen, 80, 24, &Theme::dark()), Region::StateBand);
+    assert!(
+        roomy.first().is_some_and(|line| line.contains("Thinking")),
+        "{roomy:?}"
+    );
+    assert!(
+        roomy
+            .iter()
+            .any(|line| line.contains("◐ render the task panel")),
+        "{roomy:?}"
+    );
+
+    let tight = lines_in(&layout(&screen, 80, 4, &Theme::dark()), Region::StateBand);
+    assert!(
+        tight.iter().all(|line| !line.contains("task panel")),
+        "{tight:?}"
+    );
+}
+
+/// A list at the engine's 64-item ceiling, for the width where wrapping is
+/// worst. Both surfaces must stay bounded: the panel by `MAX_TASK_ROWS`, the
+/// cemented block by `MAX_TASK_BODY_LINES`.
+fn long_task_list_screen(cemented: bool) -> Screen {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Compact);
+    screen.set_input("exercise the ceiling");
+    screen.submit_input();
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "long".into(),
+        name: "update_plan".into(),
+        args: "{}".into(),
+    });
+    let items = (0..64)
+        .map(|index| {
+            let status = match index {
+                _ if cemented || index < 30 => "done",
+                30 => "in_progress",
+                _ => "pending",
+            };
+            serde_json::json!({
+                "content": format!("task number {index} with a long enough label to wrap"),
+                "status": status,
+            })
+        })
+        .collect::<Vec<_>>();
+    screen.on_event(AgentEvent::ToolResult {
+        id: "long".into(),
+        name: "update_plan".into(),
+        output: serde_json::json!({
+            "items": items,
+            "done": if cemented { 64 } else { 30 },
+            "total": 64
+        })
+        .to_string(),
+        status: ToolStatus::Ok,
+    });
+    screen
+}
+
+/// The panel's fixtures: an ordinary mid-list `◐`, the 64-item ceiling live and
+/// cemented, and the narrow width where wrapping is worst.
+#[test]
+fn golden_task_list() {
+    for (name, screen, width, height) in [
+        ("task-list-80", task_list_screen(), 80u16, 24u16),
+        ("task-list-40", task_list_screen(), 40, 24),
+        ("task-list-20", task_list_screen(), 20, 24),
+        ("task-list-long-20", long_task_list_screen(false), 20, 24),
+        ("task-list-cemented-20", long_task_list_screen(true), 20, 24),
+    ] {
+        let frame = layout(&screen, width, height, &Theme::dark());
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        insta::assert_snapshot!(name, text);
+    }
+}
+
+/// The precedence decision, stated as the inversion it rules out: a full task
+/// list must never cost the cancellation affordance a row. `cancelling` answers
+/// "can I still stop this", is available nowhere else, and is time-critical;
+/// the list is reference material that also reaches the transcript.
+#[test]
+fn a_full_task_list_never_displaces_the_cancelling_row() {
+    let mut with_tasks = long_task_list_screen(false);
+    with_tasks.begin_cancel();
+    // The control carries the same turn state and no list, so whatever the band
+    // renders for it is exactly what the panel is forbidden to cost.
+    let mut control = Screen::new();
+    control.set_activity_detail(ActivityDetail::Compact);
+    control.set_input("exercise the ceiling");
+    control.submit_input();
+    control.begin_cancel();
+
+    for height in [4u16, 6, 10, 24] {
+        let expected = lines_in(
+            &layout(&control, 80, height, &Theme::dark()),
+            Region::StateBand,
+        );
+        let actual = lines_in(
+            &layout(&with_tasks, 80, height, &Theme::dark()),
+            Region::StateBand,
+        );
+        // Turn-state rows come first and are untouched; the panel may only add
+        // rows after them, and at a tight budget adds none. A height where the
+        // band yields entirely (4) is pre-existing behavior and applies to the
+        // control too, which is why this compares rather than asserting text.
+        assert_eq!(
+            actual.iter().take(expected.len()).collect::<Vec<_>>(),
+            expected.iter().collect::<Vec<_>>(),
+            "height {height}: the task panel displaced turn-state chrome"
+        );
+    }
+}
+
+#[test]
+fn task_list_never_displaces_the_composer() {
+    let screen = task_list_screen();
+    let frame = layout(&screen, 40, 6, &Theme::dark());
+    assert!(
+        frame
+            .lines
+            .iter()
+            .any(|line| line.region == Region::InputContent)
+    );
+    assert!(frame.live_height <= 6);
+    assert!(
+        frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::StateBand)
+            .all(|line| line.cement_id.is_none())
+    );
+}
+
 fn assert_live_tail_fits_with_composer(screen: &Screen, case: &str, expects_band: bool) {
     for height in [10u16, 24] {
         let frame = layout(screen, 80, height, &Theme::dark());

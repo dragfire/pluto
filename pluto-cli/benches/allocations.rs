@@ -22,6 +22,7 @@ fn main() {
         (Workload::FileToolPreparation, "file-tool-preparation"),
         (Workload::StateBand, "state-band"),
         (Workload::StateBandQuietModel, "state-band-quiet-model"),
+        (Workload::TaskList, "task-list"),
         (
             Workload::CompactActivityQuietModel,
             "compact-activity-quiet-model",

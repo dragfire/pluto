@@ -262,7 +262,7 @@ impl Reducer for UiState {
 
 impl UiState {
     fn reduce_at(&mut self, event: UiEvent, now: Instant) -> Effects {
-        match event {
+        let effects = match event {
             UiEvent::Key(key) => self.reduce_key(key, now),
             UiEvent::Paste(text) => {
                 self.model.clear_exit_confirmation();
@@ -281,7 +281,14 @@ impl UiState {
             }
             UiEvent::App(PlutoEvent::Agent(agent)) => reduce_agent(&mut self.model, agent),
             UiEvent::App(PlutoEvent::Command(command)) => self.reduce_command(command),
+        };
+        if effects
+            .iter()
+            .any(|effect| matches!(effect, UiEffect::Quit | UiEffect::LaunchSession(_)))
+        {
+            self.model.cement_task_list_on_exit();
         }
+        effects
     }
 
     /// Dispatch a key event. Controller-level shortcuts (ctrl+c/l/o) run
@@ -2503,6 +2510,36 @@ mod tests {
             state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::Quit))),
             vec![UiEffect::Quit]
         );
+    }
+
+    #[test]
+    fn quit_effect_cements_an_open_task_list() {
+        let mut state = UiState::new(test_registry());
+        state.screen_mut().on_event(AgentEvent::ToolStarted {
+            id: "plan".into(),
+            name: "update_plan".into(),
+            args: "{}".into(),
+        });
+        state.screen_mut().on_event(AgentEvent::ToolResult {
+            id: "plan".into(),
+            name: "update_plan".into(),
+            output: serde_json::json!({
+                "items": [{"content": "unfinished", "status": "in_progress"}],
+                "done": 0,
+                "total": 1
+            })
+            .to_string(),
+            status: ToolStatus::Ok,
+        });
+
+        assert_eq!(
+            state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::Quit))),
+            vec![UiEffect::Quit]
+        );
+        assert!(state.screen().cemented().iter().any(|item| matches!(
+            &item.content,
+            LiveContent::ToolComplete { name, .. } if name == "update_plan"
+        )));
     }
 
     #[test]

@@ -14,6 +14,7 @@
 
 use serde::Deserialize;
 use std::path::Path;
+use pluto_engine::tools::{PlanReport, PlanStatus};
 
 use pluto_tui::geometry::{char_width, str_width};
 use pluto_tui::markdown::Row;
@@ -23,6 +24,7 @@ use pluto_tui::theme::Theme;
 
 /// Body lines rendered for an ordinary tool result before truncation.
 pub const MAX_TOOL_BODY_LINES: usize = 3;
+pub const MAX_TASK_BODY_LINES: usize = 16;
 
 /// Display columns a cemented call's target keeps before it is elided.
 ///
@@ -137,7 +139,7 @@ pub(crate) enum CallClass {
     /// would hide the only thing worth seeing — the latest list. Its own class
     /// rather than `Opaque` because `Opaque` has no verb, and the row would
     /// read `update_plan({"items":…})` where every neighbour names an action.
-    Plan {
+    TaskList {
         present: &'static str,
         past: &'static str,
     },
@@ -187,7 +189,7 @@ pub(crate) fn call_class(name: &str) -> CallClass {
             present: "Changing",
             past: "Changed",
         },
-        KnownTool::UpdatePlan => CallClass::Plan {
+        KnownTool::UpdatePlan => CallClass::TaskList {
             present: "Planning",
             past: "Updated plan",
         },
@@ -205,7 +207,7 @@ impl CallClass {
             Self::Explore { present, .. }
             | Self::Mutate { present, .. }
             | Self::Shell { present, .. }
-            | Self::Plan { present, .. }
+            | Self::TaskList { present, .. }
             | Self::Opaque { present, .. } => present,
         }
     }
@@ -215,7 +217,7 @@ impl CallClass {
             Self::Explore { past, .. }
             | Self::Mutate { past, .. }
             | Self::Shell { past, .. }
-            | Self::Plan { past, .. }
+            | Self::TaskList { past, .. }
             | Self::Opaque { past, .. } => past,
         }
     }
@@ -366,7 +368,7 @@ pub(crate) fn group_verb(name: &str) -> Option<GroupVerb> {
         }),
         CallClass::Mutate { .. }
         | CallClass::Shell { .. }
-        | CallClass::Plan { .. }
+        | CallClass::TaskList { .. }
         | CallClass::Opaque { .. } => None,
     }
 }
@@ -393,7 +395,7 @@ pub(crate) fn call_verb(name: &str) -> Option<&'static str> {
         CallClass::Explore { past, .. } => Some(past),
         CallClass::Shell { completed, .. } => Some(completed),
         CallClass::Mutate { past, .. } => Some(past),
-        CallClass::Plan { past, .. } => Some(past),
+        CallClass::TaskList { past, .. } => Some(past),
         CallClass::Opaque { .. } => None,
     }
 }
@@ -522,62 +524,28 @@ fn listing_result(name: &str, output: &str) -> Option<ListingResult> {
     serde_json::from_str(output).ok()
 }
 
-/// The subset of an `update_plan` result this view needs.
-///
-/// Every field is optional for the same reason [`ListingResult`]'s are: a
-/// failed call returns its error string, and failing to parse is how that falls
-/// through to the opaque form rather than rendering an empty checklist.
-#[derive(Deserialize)]
-struct PlanResult {
-    items: Option<Vec<PlanEntry>>,
-    done: Option<usize>,
-}
-
-#[derive(Deserialize)]
-struct PlanEntry {
-    content: String,
-    status: String,
-}
-
-impl PlanEntry {
-    /// The state mark. One glyph family — an emptying circle — so the column
-    /// reads as a fill level rather than three unrelated symbols. `◐` is also
-    /// the resting frame of the circle spinner cycle, which is what a live
-    /// surface would animate if one ever does; a cemented block cannot, because
-    /// it is rendered once and never repainted.
-    ///
-    /// An unrecognized status renders as pending rather than being dropped: the
-    /// engine's enum is closed, so this can only be reached by a transcript
-    /// written by another version, and losing the row would lose the item.
-    fn mark(&self) -> char {
-        match self.status.as_str() {
-            "done" => '●',
-            "in_progress" => '◐',
-            _ => '○',
-        }
-    }
-
-    fn row(&self) -> String {
-        format!("{} {}", self.mark(), self.content)
-    }
-}
-
-impl PlanResult {
-    /// The checklist rows, and how the count reads beside the headline.
-    fn rows(self) -> Option<(Vec<String>, String)> {
-        let items = self.items?;
-        // `done` comes from the engine rather than being recounted here: the
-        // count in the headline and the count the model was told must be the
-        // same number, and recomputing it is a second place to get it wrong.
-        let done = self.done.unwrap_or(0);
-        let detail = format!("{done} of {} done", items.len());
-        Some((items.iter().map(PlanEntry::row).collect(), detail))
-    }
+/// Render the engine-owned task-list report without duplicating its wire type.
+fn plan_rows(report: &PlanReport) -> (Vec<String>, String) {
+    // One glyph family reads as a fill level. `◐` is also the resting frame of
+    // the circle spinner cycle; a cemented block itself cannot animate.
+    let rows = report
+        .items
+        .iter()
+        .map(|item| {
+            let mark = match item.status {
+                PlanStatus::Pending => '○',
+                PlanStatus::InProgress => '◐',
+                PlanStatus::Done => '●',
+            };
+            format!("{mark} {}", item.content)
+        })
+        .collect();
+    (rows, format!("{} of {} done", report.done, report.total))
 }
 
 /// Parse a plan result, or `None` when `name` is not the plan tool or the
 /// output is not one — the same discriminator [`listing_result`] uses.
-fn plan_result(name: &str, output: &str) -> Option<PlanResult> {
+fn plan_result(name: &str, output: &str) -> Option<PlanReport> {
     if !KnownTool::parse(name).is_some_and(KnownTool::is_plan) {
         return None;
     }
@@ -1006,7 +974,7 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
                     let detail = listing_detail(rows.len(), files_matched, truncated);
                     (rows, Some(detail))
                 }
-                None => match plan_result(name, output).and_then(PlanResult::rows) {
+                None => match plan_result(name, output).map(|report| plan_rows(&report)) {
                     Some((rows, detail)) => (rows, Some(detail)),
                     None => (output.lines().map(str::to_owned).collect(), None),
                 },
@@ -1017,7 +985,11 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
                 stat: None,
                 detail,
                 body: Body::Opaque(body),
-                budget: Some(MAX_TOOL_BODY_LINES),
+                budget: Some(if KnownTool::parse(name).is_some_and(KnownTool::is_plan) {
+                    MAX_TASK_BODY_LINES
+                } else {
+                    MAX_TOOL_BODY_LINES
+                }),
                 // `headline` itself stays whole: it is what the *expanded*
                 // block prints. The elision lives in the spans the cemented
                 // renderer builds from `elided_target`, and this flag is what
@@ -1087,8 +1059,8 @@ pub(crate) fn is_truncated(name: &str, args: &str, output: &str) -> bool {
     }
     // A plan counts its items for the same reason a listing counts its rows:
     // the body is one row per item, not one per line of the JSON it arrived in.
-    if let Some((rows, _)) = plan_result(name, output).and_then(PlanResult::rows) {
-        return rows.len() > MAX_TOOL_BODY_LINES;
+    if let Some(report) = plan_result(name, output) {
+        return report.items.len() > MAX_TASK_BODY_LINES;
     }
     output.lines().count() > MAX_TOOL_BODY_LINES
 }
@@ -2517,15 +2489,6 @@ mod tests {
         assert!(body(&empty, 40).is_empty());
     }
 
-    /// A status this build does not know still renders its row. The engine's
-    /// enum is closed, so this can only arrive from another version — and
-    /// dropping the row would drop the item.
-    #[test]
-    fn an_unknown_plan_status_renders_as_pending_rather_than_vanishing() {
-        let view = tool_view("update_plan", "{}", &plan(&[("blocked step", "blocked")]));
-        assert_eq!(body(&view, 40), vec!["  ○ blocked step"]);
-    }
-
     /// A failed call returns a bare error string through the same path, and
     /// must not be rendered as an empty checklist with a `0 of 0 done` detail.
     #[test]
@@ -2542,12 +2505,12 @@ mod tests {
     /// one line, so a line count would answer "never truncated".
     #[test]
     fn a_plan_past_the_body_budget_counts_its_items() {
-        let long: Vec<_> = (0..MAX_TOOL_BODY_LINES + 1)
+        let long: Vec<_> = (0..MAX_TASK_BODY_LINES + 1)
             .map(|_| ("step", "pending"))
             .collect();
         assert!(is_truncated("update_plan", "{}", &plan(&long)));
 
-        let short: Vec<_> = (0..MAX_TOOL_BODY_LINES)
+        let short: Vec<_> = (0..MAX_TASK_BODY_LINES)
             .map(|_| ("step", "pending"))
             .collect();
         assert!(!is_truncated("update_plan", "{}", &plan(&short)));

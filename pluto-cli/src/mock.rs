@@ -267,6 +267,10 @@ const UNREGISTERED_FIXTURES: &[&str] = &[
     // land a rejection while the assistant stream is still live. Same reason
     // for staying out of the combined timeline: no `Quit`.
     "model-switch.jsonl",
+    // Leaves an unfinished task list open and never quits: the tmux panel test
+    // ends the session itself with Ctrl+C, because what it asserts is what the
+    // *exit* cemented. A fixture-driven `Quit` would take a different path out.
+    "task-panel.jsonl",
 ];
 
 /// Load every bundled fixture and splice them into a single playable

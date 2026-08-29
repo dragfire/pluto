@@ -52,6 +52,7 @@ pub mod provider_setup;
 pub mod session_picker;
 pub mod state_band;
 pub mod status;
+pub mod task_list;
 pub mod transcript;
 
 use crate::ui::command::CommandRegistry;
