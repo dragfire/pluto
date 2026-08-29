@@ -26,9 +26,9 @@ use pluto_engine::agent::{ToolBatchCall, ToolStatus};
 
 use super::components::transcript::is_promoted_call;
 use super::screen::{
-    ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow, Rail,
-    ReasoningState, RunningTool, SettledTool, SpinnerDetail, ToolCallPreparation, ToolGroupMember,
-    expansion_of, paragraph_boundary,
+    ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow,
+    PreparingCall, Rail, ReasoningState, RunningTool, SettledTool, SpinnerDetail,
+    ToolCallPreparation, ToolGroupMember, expansion_of, paragraph_boundary,
 };
 use super::toolview::{GROUP_MIN, is_groupable};
 
@@ -709,23 +709,52 @@ impl Transcript {
     /// Show that a file-mutation call is still being assembled by the
     /// provider, without treating it as a dispatched tool. A partial call has
     /// no id, arguments, approval, or execution right yet.
-    pub(super) fn on_tool_call_preparing(&mut self, preparation: ToolCallPreparation) {
+    ///
+    /// Drafts arrive on a heartbeat, so most calls here update an open
+    /// preparation rather than opening one. `PreparingCall::absorb` is what
+    /// keeps the elapsed clock anchored to the first draft: rebuilding the
+    /// payload each heartbeat would pin the meter at zero.
+    pub(super) fn on_tool_call_preparing(
+        &mut self,
+        class: ToolCallPreparation,
+        tool: String,
+        args_bytes: usize,
+        tick: usize,
+    ) {
         if self.activity_detail() == ActivityDetail::Compact {
             match &mut self.live {
-                LiveContent::Activity(activity) => activity.preparing = Some(preparation),
+                LiveContent::Activity(activity) => {
+                    let absorbed = activity
+                        .preparing
+                        .as_mut()
+                        .is_some_and(|open| open.absorb(&tool, args_bytes));
+                    if !absorbed {
+                        activity.preparing =
+                            Some(PreparingCall::new(class, tool, args_bytes, tick));
+                    }
+                    return;
+                }
                 _ => {
                     self.cement_live();
                     let mut activity = ActivityState::new();
-                    activity.preparing = Some(preparation);
+                    activity.preparing = Some(PreparingCall::new(class, tool, args_bytes, tick));
                     self.replace_live(LiveContent::Activity(activity));
                 }
             }
             return;
         }
 
+        if let LiveContent::ToolCallPreparation(open) = &mut self.live
+            && open.absorb(&tool, args_bytes)
+        {
+            return;
+        }
+
         // A verbose reasoning window must remain durable, but the preparation
         // itself must vanish once the real call starts or the turn ends.
-        self.cement_and_replace_live(LiveContent::ToolCallPreparation(preparation));
+        self.cement_and_replace_live(LiveContent::ToolCallPreparation(PreparingCall::new(
+            class, tool, args_bytes, tick,
+        )));
     }
 
     /// Drop the pre-execution receipt when another state owns the next action.

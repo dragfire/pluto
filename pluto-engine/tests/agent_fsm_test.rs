@@ -1957,6 +1957,7 @@ tools = "maybe"
                     StreamEvent::ToolCallDraft(ToolCallDraft {
                         index: 0,
                         name: "write_file".into(),
+                        args_bytes: 4096,
                     }),
                     StreamEvent::ToolCalls(vec![ToolCall {
                         id: "write-draft".into(),
@@ -1986,7 +1987,13 @@ tools = "maybe"
             .position(|event| {
                 matches!(
                     event,
-                    AgentEvent::ToolCallPreparing { name } if name == "write_file"
+                    // The size travels with the draft, so a frontend meter has
+                    // something to show before the call is dispatched. The
+                    // runner must forward it rather than re-deriving one.
+                    AgentEvent::ToolCallPreparing {
+                        name,
+                        args_bytes: 4096,
+                    } if name == "write_file"
                 )
             })
             .unwrap_or_else(|| panic!("missing file preparation event: {events:?}"));
@@ -2016,6 +2023,7 @@ tools = "maybe"
                 StreamEvent::ToolCallDraft(ToolCallDraft {
                     index: 0,
                     name: "write_file".into(),
+                    args_bytes: 12,
                 }),
                 StreamEvent::Done {
                     stop_reason: pluto_engine::providers::StopReason::EndTurn,
@@ -2030,7 +2038,10 @@ tools = "maybe"
         assert!(
             events.iter().any(|event| matches!(
                 event,
-                AgentEvent::ToolCallPreparing { name } if name == "write_file"
+                AgentEvent::ToolCallPreparing {
+                    name,
+                    args_bytes: 12,
+                } if name == "write_file"
             )),
             "draft was not forwarded: {events:?}"
         );

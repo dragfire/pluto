@@ -182,6 +182,17 @@ impl ToolCallAssembler {
         entry.args.push_str(&args);
     }
 
+    /// How many bytes of argument JSON have accumulated for one call position.
+    ///
+    /// A size, never the content: this exists so a frontend can show progress
+    /// on a call whose arguments are an entire generated file. The count is of
+    /// the raw provider fragments, so it includes JSON escaping and is an upper
+    /// bound on the file the call will eventually write — close enough for a
+    /// progress meter, and never to be used as a length for anything else.
+    pub fn args_len(&self, index: u32) -> usize {
+        self.calls.get(&index).map_or(0, |call| call.args.len())
+    }
+
     pub fn assemble(&mut self) -> Vec<ToolCall> {
         std::mem::take(&mut self.calls).into_values().collect()
     }

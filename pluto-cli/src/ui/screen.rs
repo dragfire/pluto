@@ -58,7 +58,7 @@ pub enum LiveContent {
     /// A provider has named a file-mutation tool but has not yet completed its
     /// arguments, so it cannot be approved or executed. Volatile only: this
     /// must never become transcript history.
-    ToolCallPreparation(ToolCallPreparation),
+    ToolCallPreparation(PreparingCall),
     Markdown(String),
     Reasoning(ReasoningState),
     /// A compact record of reasoning that was collapsed when answer tokens
@@ -188,6 +188,59 @@ pub enum ToolCallPreparation {
     FileMutation,
 }
 
+/// One in-flight tool call whose arguments are still streaming.
+///
+/// The class stays closed above and remains what chooses the wording; this
+/// carries the volatile numbers beside it. `started_tick` lives in the payload
+/// rather than on `Screen` so the meter measures *this* preparation: the turn
+/// clock and the phase clock both include whatever reasoning preceded the call,
+/// and a second call in the same batch needs its own zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparingCall {
+    pub(crate) class: ToolCallPreparation,
+    /// The wire name assembled so far. May be partial, and is classified by
+    /// the renderer — the screen never turns it into words itself.
+    pub(crate) tool: String,
+    /// Bytes of argument JSON received so far. Never the arguments.
+    pub(crate) args_bytes: usize,
+    /// Turn-relative tick at which this preparation opened.
+    pub(crate) started_tick: usize,
+}
+
+impl PreparingCall {
+    pub(in crate::ui) fn new(
+        class: ToolCallPreparation,
+        tool: String,
+        args_bytes: usize,
+        started_tick: usize,
+    ) -> Self {
+        Self {
+            class,
+            tool,
+            args_bytes,
+            started_tick,
+        }
+    }
+
+    /// Fold a fresh draft for the same tool into an open preparation, keeping
+    /// its original start. A different tool is a new call and must reset the
+    /// clock, so this reports whether it absorbed the update.
+    pub(in crate::ui) fn absorb(&mut self, tool: &str, args_bytes: usize) -> bool {
+        if self.tool != tool {
+            return false;
+        }
+        // The provider re-sends a growing prefix, but a heartbeat can also
+        // arrive out of order behind a retry; never let the meter run backwards.
+        self.args_bytes = self.args_bytes.max(args_bytes);
+        true
+    }
+
+    /// How long this preparation has been open, given the current turn tick.
+    pub(crate) fn elapsed(&self, tick: usize) -> Duration {
+        Screen::elapsed_for_tick(tick.saturating_sub(self.started_tick))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityState {
     pub(crate) reasoning: ReasoningState,
@@ -196,7 +249,7 @@ pub struct ActivityState {
     /// streaming. It is cleared before the real call enters `calls` and is
     /// deliberately excluded from `has_content`, so it can never cement as a
     /// fictional tool result.
-    pub(crate) preparing: Option<ToolCallPreparation>,
+    pub(crate) preparing: Option<PreparingCall>,
     /// The first complete reasoning sentence is stable for the whole segment.
     /// The reasoning state remains mutable because verbose expansion shows its
     /// latest sentence, but the compact rail must not churn while tools run.
