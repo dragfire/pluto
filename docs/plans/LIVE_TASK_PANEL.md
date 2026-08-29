@@ -324,10 +324,23 @@ panel yields rather than evicting the editor. Within that budget:
   current item is the failure mode to test for.
 - At a budget below three rows, render a single collapsed row
   (`◐ Search for grant_key · 3 of 5 done`) rather than a partial list.
-- The panel and the existing state-band content (`cancelling`, model-quiet,
-  etc.) compete for the same budget. **Decision needed:** propose the panel
-  renders *below* existing band rows and yields first when the budget is tight,
-  since the turn-state rows are about interruptibility and are time-critical.
+- **Decided: existing turn-state chrome outranks the panel.** The panel and the
+  existing band content (`cancelling`, model-quiet, and the rest of
+  `StateBandView::rows`) compete for one budget. The panel renders *below* those
+  rows and is the first thing to yield when the budget tightens — down to
+  nothing, if the turn-state rows need the space.
+
+  The turn-state rows answer "can I interrupt this, and is it still alive?",
+  which is time-critical and unavailable anywhere else. A task list is
+  reference material: it does not change while the user reads it, and the same
+  information reaches the transcript when the list is cemented. Losing a row of
+  it for a few frames costs nothing; losing the cancellation affordance while a
+  turn is running is the failure the band exists to prevent.
+
+  Concretely: `StateBandView::render_limited` keeps its current rows first, then
+  calls `TaskListView::render_limited` with whatever budget remains. A test must
+  pin that a full task list never displaces the `cancelling` row, since that is
+  the exact inversion this decision rules out.
 
 ### Cemented snapshot
 
@@ -452,9 +465,10 @@ Three changes to the landed rendering:
 
 **pluto-cli**
 
-2. `ui/task_list.rs` (new) — `TaskListState` over the engine's `PlanItem`, the
-   window-around-`◐` selection, and the cement predicate. No task or status
-   type of its own. All pure; the unit tests live here.
+2. `ui/task_list.rs` (new) — `TaskListState`, storing the engine's `PlanReport`
+   whole (counts included), plus the window-around-`◐` selection and the cement
+   predicate. No task, status, or count type of its own. All pure; the unit
+   tests live here.
 3. `ui/components/task_list.rs` (new) — `TaskListView::render_limited(ctx, max_rows)`,
    mirroring `StateBandView::render_limited` (`components/state_band.rs:32`).
 4. `ui/components/state_band.rs` — compose the task rows into the band beneath
@@ -466,8 +480,10 @@ Three changes to the landed rendering:
 7. `ui/components/transcript/render.rs` — filter hidden calls in
    `fold_activity_calls`, the rail, and the receipt heading count.
 8. `ui/toolview.rs` — delete `PlanResult`/`PlanEntry` in favour of the engine
-   type; `budget: None` for the task body with `is_truncated` agreeing; rename
+   type; add `MAX_TASK_BODY_LINES` and use it as the task body's budget, with
+   `is_truncated` counting items against the same constant; rename
    `CallClass::Plan` → `CallClass::TaskList` per the naming decision.
+   `KnownTool::UpdatePlan` keeps its wire-derived name.
 
 No `UiCommand`, no effect, no reducer arm: there is no engine query.
 
@@ -522,6 +538,8 @@ Golden (`ui/view/tests.rs`, widths 20/40/80):
 - Panel with a mid-list `◐`.
 - Panel truncated by the cap.
 - Panel yielding entirely to a tight band budget.
+- A full task list with `cancelling` active: the `cancelling` row survives and
+  the panel is what gives way, never the inverse.
 - The cemented snapshot after completion.
 - **A 64-item list at width 20**, both live and cemented. This is the engine's
   ceiling and the width where wrapping is worst; it pins that neither surface
@@ -562,8 +580,8 @@ and `ui/bench.rs` gains the matching case beside `StateBandQuietModel`.
 
 ## Open questions for review
 
-1. **Band precedence.** Panel below turn-state rows and first to yield — or
-   should a task list outrank the model-quiet notice?
+None. Every question raised in review is resolved below; the plan is
+implementation-ready.
 
 Resolved in review, recorded so the reasoning is not relitigated:
 
@@ -584,6 +602,7 @@ Resolved in review, recorded so the reasoning is not relitigated:
   empty-receipt and batch-flush invariants must hold on it.
 - The cemented block is truncated at `MAX_TASK_BODY_LINES`, not unbounded; the
   64-item-at-width-20 golden is what holds that.
+- Existing turn-state band chrome outranks the panel; the panel yields first.
 
 ## Follow-up: making a plan survive a restart
 
