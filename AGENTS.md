@@ -82,14 +82,6 @@ For any new integration, tool, provider, or configurable subsystem:
 - Present options with honest trade-offs, not a single correct answer.
 - Use ASCII box diagrams inline. Never write diagrams to `.md` files unless asked.
 
-## Design Before Code
-- For a new integration, tool, provider, or configurable subsystem, identify the stable domain contract and the volatile implementation details before editing.
-- Keep vendor or protocol-specific wire types and behavior inside an adapter. Expose a small provider-neutral interface only where the boundary is real.
-- When configuration selects an implementation, use a typed registry or factory when there are multiple implementations or a genuine extension point. Do not add an abstraction merely because one implementation exists.
-- Configuration must not promise more than the implementation supports. Unknown selections return a typed error; they must not panic or silently fall back.
-- Before implementation, briefly state the boundary, variation point, and failure modes. After implementation, review for accidental coupling, unnecessary abstraction, secret exposure, and untested failure paths.
-- Use this review checklist: what can vary independently, which code knows the external protocol, what happens for an unknown selection, and what happens when credentials, transport, or parsing fails?
-
 ## Communication Style
 - Be direct and neutral. No flattery. No "Great question!".
 - Be concise. No preamble or padding.
@@ -104,7 +96,7 @@ For any new integration, tool, provider, or configurable subsystem:
 - Do not leave a doc asserting something the code contradicts. A stale doc is worse than a missing one.
 
 ## Tests written for a specific bug
-Applies everywhere, not only to the proptest sweep below.
+Applies everywhere, not only to the `repaint_invariants` proptest sweep in `pluto-cli/AGENTS.md`.
 
 - Verify the test can fail: reintroduce the bug it claims to catch, confirm the
   test reports it, then restore. A test written against an already-fixed defect
@@ -131,136 +123,19 @@ Applies everywhere, not only to the proptest sweep below.
   rounds of "verify it can fail" this way, because every mutation tried was a
   defect already understood.
 
-## Test gate (pluto-cli and pluto-tui UI)
-- UI unit tests + goldens are under `pluto-cli/src/ui/`; framework and markdown
-  tests are under `pluto-tui`. Green before merge:
-  `cargo test -p pluto-cli`
-  `cargo test -p pluto-tui --all-features --all-targets`
-- `--all-targets` is required because it runs `examples/todo.rs`, the
-  application-independent acceptance test for the `pluto-tui` framework.
-- `--all-features` is required because `markdown` is default-off; without it,
-  its 19 tests do not compile.
-- Keep Pluto application types and render-policy fields out of the framework:
-  `rg -n '\b(Screen|CommandRegistry|cement_live_separator)\b' pluto-tui/src`
-  must produce no matches. This boundary check catches application coupling
-  that can compile and pass rendering tests unnoticed.
-- `ui::repaint_invariants` is a `proptest` sweep over
-  (step sequence × width × height × layout). Run the heavy pass before merging
-  anything touching layout, the driver, or scrollback planning:
-  `PROPTEST_CASES=1024 cargo test -p pluto-cli repaint_invariants`
-  It asserts five properties: scrollback is append-only, the emission watermark
-  never rewinds, no row reaches the wrap-pending final column, live lines stay
-  on screen in order, and **only cement reaches scrollback**. This sweep existed
-  before, was deleted in `ee70a4f` along with the legacy renderer it was written
-  against, and three of its properties each corresponded to a bug that shipped
-  during its absence (`7c2249e`, `4686995`, `51b87bf`). Do not delete it
-  alongside a harness again — port it.
-- The "verify it can fail" rule above applies to properties too, and here it
-  bites hardest: a property can pass for a reason unrelated to what it claims.
-  The over-tall-block property was written twice because the first passed
-  against a deliberately reintroduced `7c2249e` — the live-fidelity check skips exactly
-  the overflow case, and append-only holds when leaked rows are appended.
-- A proptest failure writes `pluto-cli/proptest-regressions/ui/mod.txt`. Commit
-  it when it records a real defect; delete it when the failure came from a
-  deliberate mutation.
-- Goldens: review/update with `cargo insta review` (committed `.snap` files under `pluto-cli/src/ui/snapshots/`).
-- All targets, including profiling and benchmark targets, must compile:
-  `cargo check -p pluto-cli --all-targets`
-  `cargo check -p pluto-tui --all-targets`
-- `cargo clippy -p pluto-cli -p pluto-tui --all-targets -- -D warnings` and `cargo fmt --check` should be clean.
-- A bug found through a golden, a manual repro, or the sweep gets a named unit
-  test in `ui::regression_seeds` documenting it, not just a fixed snapshot. The
-  seed records *what* is guarded; the sweep is *how* it was found. Keep both.
+## Test and profiling gates
+Gate commands and their rationale are scoped to the crate they guard, and load
+when you touch it:
 
-## Cost-free end-to-end gate (mock model)
+- `pluto-cli/AGENTS.md` — UI unit tests and goldens, the `repaint_invariants`
+  proptest sweep, the mock-model end-to-end gate, the tmux real-terminal gate,
+  and the profiling and benchmark targets.
+- `pluto-tui/AGENTS.md` — framework test gate and the application-coupling
+  boundary check.
 
-- The harness is `pluto-cli/tests/support/mock_llm.rs`; scenarios live in
-  `pluto-cli/tests/mock_headless.rs`. Run with:
-  `cargo test -p pluto-cli --test mock_headless`
-- It scripts the *model* and keeps everything else production: real HTTP, real
-  SSE parsing, real tool-call assembly, real agent loop, real tool registry,
-  real sandbox. `crate::mock` replaces the driver instead and proves none of
-  that, so the two are not substitutes.
-- Prefer this over paying a provider for any behavior that is observable in the
-  headless event log: tool dispatch, batched calls, tool failure and recovery,
-  budget termination, approval denial, sandbox confinement. A property that can
-  be asserted here should not be left to manual checking.
-- Runs must stay hermetic. Every run gets its own workspace, state directory,
-  **and `HOME`** — headless Pluto reads `$HOME/.pluto/config.toml`, and a test
-  that inherits the developer's config passes or fails on what they did
-  yesterday. `headless_denies_missing_sandbox_and_records_the_reason` was
-  written that way and broke the day a sandbox backend was added.
-- Never choose a port in the test and pass it to a spawned server. `--port 0`
-  and read the announced port back: picking one first races with every other
-  process, and under parallel load the probe connects to a squatter while the
-  real request fails as a transport error. That flake cost a debugging cycle
-  here; do not reintroduce it.
-- A sandbox assertion needs a *control* in the same run. "The credential read
-  failed" is satisfied by a command that never executed, by a profile that would
-  not compile, and by a file that was not there. Assert alongside it that a
-  workspace read succeeded and that the sentinel value is absent — and keep the
-  sentinel a real file, readable from outside the sandbox.
-- Platform-gate what is verified rather than adapting the expectation. The
-  Seatbelt tests are `#[cfg(target_os = "macos")]` because bubblewrap has never
-  been executed; a per-platform expectation would let the Linux path claim
-  coverage it does not have.
-
-## Real-terminal integration gate
-- Real terminal tests live in `pluto-cli/tests/tmux_interrupts.rs` and
-  `pluto-cli/tests/tmux_resize_reflow.rs`; reusable process and terminal setup
-  belongs in `pluto-cli/tests/support/mod.rs`. Run them with:
-  `cargo test -p pluto-cli --test tmux_interrupts -- --nocapture`
-  `cargo test -p pluto-cli --test tmux_resize_reflow -- --nocapture`
-- For every new interactive feature, decide whether a tmux test adds coverage
-  that reducer, actor, provider-parser, or renderer tests cannot. Add one when
-  correctness depends on real key translation, modal input precedence,
-  terminal-native scrollback/reflow, process lifecycle, process-group cleanup,
-  graceful exit, persistence across process restart, or coordination between
-  two or more of those boundaries. Do not duplicate behavior already proven
-  below the terminal boundary merely to increase the E2E count.
-- State-transition E2E tests must assert the contract on both sides of the
-  transition: durable transcript content, visible busy/idle state, composer
-  availability, external side effects, and whether follow-up provider or tool
-  work did or did not start. A pane merely containing expected text is not
-  sufficient evidence that the application reached the correct state.
-- Cancellation coverage must be reconsidered when adding an agent state, a
-  long-running operation, or a modal that intercepts Escape. Cover the
-  materially distinct behavior: provider cancellation, partial-stream
-  persistence, approval rejection versus whole-turn cancellation, tool/task
-  abortion, descendant-process death, post-cancel reuse, and resume without
-  replaying cancelled work. Use focused engine tests where no terminal boundary
-  is involved and tmux tests where keyboard routing or restart behavior matters.
-- Anything that must survive a restart — a resumed session, a persisted
-  preference, a completed setup — must test a second Pluto process against the
-  same isolated home. For resume, assert the restored transcript and normalized
-  state, that no provider request or tool execution restarts implicitly, and
-  that a new prompt still works; a same-process second prompt is useful
-  cancellation coverage but is not resume coverage. For persisted state, assert
-  the file *and* what the next launch does with it: a first model choice that
-  was applied for the session only left the picker reopening on every launch
-  forever, and the first session looked perfectly correct throughout.
-- Synchronize tmux actions by polling for observable readiness at the shared
-  40 ms interval. Do not type before the editable composer or target modal is
-  visible, do not use fixed stabilization sleeps, and include the last pane
-  capture plus relevant process/request state in timeout failures.
-- Missing tmux may skip locally with a clear reason but is a hard failure when
-  `CI` is set. CI must install tmux; do not weaken the availability check to
-  accommodate a workflow regression.
-
-## Profiling and benchmark gate
-- For every change affecting UI state transitions, rendering, input handling, command parsing, registries, palette behavior, or another interactive hot path, inspect:
-  - `pluto-cli/src/ui/profile.rs`
-  - `pluto-cli/src/ui/bench.rs`
-  - `pluto-cli/benches/`
-- Determine whether the change:
-  - adds or removes a user interaction or render state;
-  - changes a production API used by profilers;
-  - introduces allocations or registry traversal on a hot path;
-  - changes expected terminal repaint volume;
-  - invalidates an existing benchmark workload or comparison.
-- If affected, update or add a production-equivalent profiling workload. Profilers must use the same injected dependencies and public execution paths as production; do not use test-only compatibility helpers.
-- If no profiler change is needed, explicitly state why in the handoff.
-- Changes are incomplete if profiling or benchmark targets no longer compile, or if a new recurring hot path has no representative workload.
+Read the relevant one before merging a change to that crate. Regardless of
+which crate you touched, `cargo test --workspace` (see below) and
+`cargo fmt --check` must be clean.
 
 ## Feature unification: `-p` and `--workspace` are different builds
 
@@ -280,7 +155,7 @@ agreed with it the whole time.
   run. If the answer depends on a feature, some other crate may be enabling it.
 - Do not rely on `serde_json` map ordering for anything. Sort keys explicitly
   where order matters.
-- Run `cargo test --workspace` before merging. The per-package gates below are
+- Run `cargo test --workspace` before merging. The per-crate gates are
   necessary but do not build what ships.
 
 `pluto-tui`'s `theme::tests::studio_role_lists_cover_every_shipped_role` is a
