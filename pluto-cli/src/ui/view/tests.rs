@@ -2370,6 +2370,32 @@ fn golden_task_list() {
     }
 }
 
+#[test]
+fn task_status_markers_use_distinct_semantic_inks() {
+    let theme = Theme::dark();
+    let frame = layout(&task_list_screen(), 80, 24, &theme);
+    let marker_ink = |marker: &str| {
+        frame
+            .lines
+            .iter()
+            .filter(|line| line.region == Region::StateBand)
+            .flat_map(|line| &line.spans)
+            .find_map(|span| match span {
+                Span::Styled { text, style } if text == marker => style.foreground,
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no task marker span for {marker:?}"))
+    };
+
+    assert_eq!(marker_ink("● "), theme.tool_result, "done is green");
+    assert_eq!(
+        marker_ink("◐ "),
+        theme.reasoning,
+        "in progress uses the warm reasoning ink"
+    );
+    assert_eq!(marker_ink("○ "), theme.muted, "pending stays muted");
+}
+
 /// The precedence decision, stated as the inversion it rules out: a full task
 /// list must never cost the cancellation affordance a row. `cancelling` answers
 /// "can I still stop this", is available nowhere else, and is time-critical;

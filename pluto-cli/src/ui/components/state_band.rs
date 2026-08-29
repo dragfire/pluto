@@ -42,7 +42,8 @@ impl StateBandView {
             // never borrow a transcript item's cement id.
             ctx.push(Region::StateBand, row, None);
         }
-        let tasks_rendered = TaskListView::render_limited(ctx, max_rows - ordinary_count);
+        let tasks_rendered =
+            TaskListView::render_limited(ctx, max_rows - ordinary_count, ordinary_count > 0);
         ordinary_count > 0 || tasks_rendered
     }
 

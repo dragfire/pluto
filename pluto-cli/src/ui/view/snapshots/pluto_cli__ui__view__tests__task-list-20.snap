@@ -5,6 +5,8 @@ expression: text
 ❯ implement the 
   panel
 ◇ Thinking · 0s
+
+─ Plan ─
 ● inspect the state…
 ◐ render the task p…
 ○ run the gates

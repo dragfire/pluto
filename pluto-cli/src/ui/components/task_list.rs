@@ -9,13 +9,37 @@ use pluto_tui::text::{styled, truncate_plain};
 pub struct TaskListView;
 
 impl TaskListView {
-    pub(crate) fn render_limited(ctx: &mut ViewContext, max_rows: usize) -> bool {
+    pub(crate) fn render_limited(
+        ctx: &mut ViewContext,
+        max_rows: usize,
+        separate_from_state: bool,
+    ) -> bool {
         let Some(state) = ctx.env.screen.task_list().filter(|state| state.is_live()) else {
             return false;
         };
         if max_rows == 0 {
             return false;
         }
+        let chrome_rows = usize::from(separate_from_state) + 1;
+        if max_rows > chrome_rows {
+            if separate_from_state {
+                ctx.push_plain(Region::StateBand, String::new(), None);
+            }
+            ctx.push(
+                Region::StateBand,
+                vec![
+                    styled("─ ", ctx.theme.muted),
+                    styled("Plan", ctx.theme.foreground),
+                    styled(" ─", ctx.theme.muted),
+                ],
+                None,
+            );
+        }
+        let max_rows = max_rows.saturating_sub(if max_rows > chrome_rows {
+            chrome_rows
+        } else {
+            0
+        });
         let report = state.report();
         if max_rows < 3 {
             let current = report
@@ -78,13 +102,18 @@ fn mark(status: PlanStatus) -> char {
 }
 
 fn item_row(ctx: &ViewContext, item: &PlanItem) -> Row {
-    let text = truncate_plain(
-        &format!("{} {}", mark(item.status), item.content),
-        ctx.width as usize,
-    );
-    let color = match item.status {
-        PlanStatus::Pending | PlanStatus::Done => ctx.theme.muted,
-        PlanStatus::InProgress => ctx.theme.status,
+    let marker_color = match item.status {
+        PlanStatus::Pending => ctx.theme.muted,
+        PlanStatus::InProgress => ctx.theme.reasoning,
+        PlanStatus::Done => ctx.theme.tool_result,
     };
-    vec![styled(&text, color)]
+    let text_color = match item.status {
+        PlanStatus::Done => ctx.theme.muted,
+        PlanStatus::Pending | PlanStatus::InProgress => ctx.theme.foreground,
+    };
+    let content = truncate_plain(&item.content, (ctx.width as usize).saturating_sub(2));
+    vec![
+        styled(&format!("{} ", mark(item.status)), marker_color),
+        styled(&content, text_color),
+    ]
 }

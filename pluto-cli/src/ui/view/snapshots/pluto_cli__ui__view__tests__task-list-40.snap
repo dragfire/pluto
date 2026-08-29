@@ -4,6 +4,8 @@ expression: text
 ---
 ❯ implement the panel
 ◇ Thinking · 0s
+
+─ Plan ─
 ● inspect the state band
 ◐ render the task panel
 ○ run the gates
