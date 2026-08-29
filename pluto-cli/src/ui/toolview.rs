@@ -257,7 +257,8 @@ pub(crate) fn preparation_label(name: &str) -> &'static str {
         | KnownTool::SearchFiles
         | KnownTool::ListDirectory
         | KnownTool::Bash
-        | KnownTool::Diff => "Preparing changes",
+        | KnownTool::Diff
+        | KnownTool::UpdatePlan => "Preparing changes",
     }
 }
 
