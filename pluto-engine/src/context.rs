@@ -17,6 +17,17 @@ pub(crate) struct ContextAssembler<'a> {
     pub(crate) workspace_root: &'a Path,
     pub(crate) capabilities: &'a AgentCapabilitySnapshot,
     pub(crate) budget: Option<usize>,
+    /// The session's current plan, as `update_plan` last left it, or `None`
+    /// when there is no plan.
+    ///
+    /// Stated at the *tail* of the assembled messages rather than folded into
+    /// the system message, for two reasons. The system message is the stable
+    /// prefix a provider caches; rewriting it whenever an item's status changes
+    /// would invalidate that cache every turn. And the plan is the freshest
+    /// fact in the request, not the oldest — at the tail it is the last thing
+    /// read before the model answers, and it outlives the trim that removes the
+    /// `update_plan` result which established it.
+    pub(crate) plan: Option<String>,
 }
 
 /// Provenance-aware history retention policy resolved for a running agent.
@@ -72,6 +83,19 @@ impl ContextAssembler<'_> {
                 tool_status: None,
             },
         );
+        // Appended after the trim, so the plan is never what a budget spends
+        // its last bytes eliding — it is bounded by the tool's own item ceiling
+        // and is the one message the next turn cannot re-derive.
+        if let Some(plan) = &self.plan {
+            history.push(Message {
+                role: Role::System,
+                content: plan.clone(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            });
+        }
         PreparedContext {
             messages: history,
             elided: trim.elided,
@@ -559,6 +583,7 @@ mod tests {
                     vec!["write_file".into()],
                 ),
                 budget: None,
+                plan: None,
             }
             .assemble(vec![Message {
                 role: Role::System,
@@ -577,6 +602,59 @@ mod tests {
                 prepared.messages[1].content,
                 "Earlier plan claim: no write_file"
             );
+        }
+
+        /// The plan has to be the *last* thing in the request and has to
+        /// survive a trim that is already dropping history — it is stated
+        /// precisely because the tool result that carried it may be gone.
+        #[test]
+        fn the_plan_is_stated_last_and_outlives_a_trim_that_drops_history() {
+            let bulky = |content: &str| Message {
+                // Assistant turns rather than user prompts: the trim pins the
+                // opening task, so a history of prompts is one it declines to
+                // touch, and the test would assert nothing.
+                role: Role::Assistant,
+                content: content.repeat(500),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            };
+            let prepared = ContextAssembler {
+                system_prompt: "prompt",
+                workspace_root: Path::new("/workspace"),
+                capabilities: &crate::agent::AgentCapabilitySnapshot::new("build", Vec::new()),
+                budget: Some(1_024),
+                plan: Some("  [>] finish the tool".into()),
+            }
+            .assemble(vec![bulky("older "), bulky("newer ")]);
+
+            assert!(prepared.touched() > 0, "the trim did not engage");
+            let last = prepared.messages.last().unwrap();
+            assert_eq!(last.role, Role::System);
+            assert_eq!(last.content, "  [>] finish the tool");
+        }
+
+        #[test]
+        fn no_plan_adds_no_trailing_message() {
+            let prepared = ContextAssembler {
+                system_prompt: "prompt",
+                workspace_root: Path::new("/workspace"),
+                capabilities: &crate::agent::AgentCapabilitySnapshot::new("build", Vec::new()),
+                budget: None,
+                plan: None,
+            }
+            .assemble(vec![Message {
+                role: Role::User,
+                content: "do the thing".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            }]);
+
+            assert_eq!(prepared.messages.len(), 2);
+            assert_eq!(prepared.messages[1].content, "do the thing");
         }
     }
 

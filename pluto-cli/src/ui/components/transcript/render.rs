@@ -1173,6 +1173,7 @@ fn activity_separator(class: &toolview::CallClass) -> &'static str {
         toolview::CallClass::Shell { .. } => " $ ",
         toolview::CallClass::Explore { .. }
         | toolview::CallClass::Mutate { .. }
+        | toolview::CallClass::Plan { .. }
         | toolview::CallClass::Opaque { .. } => " ",
     }
 }
@@ -1263,7 +1264,11 @@ fn can_join_activity_calls(first: &ActivityCall, next: &ActivityCall) -> bool {
         // from their names, so keep every call visible rather than presenting
         // a consequential operation as a successful aggregate.
         toolview::CallClass::Opaque { .. } => false,
-        toolview::CallClass::Mutate { .. } | toolview::CallClass::Shell { .. } => false,
+        // A plan update never folds into a neighbour: the row exists so the
+        // reader can see the list it left behind, and a fold shows a count.
+        toolview::CallClass::Mutate { .. }
+        | toolview::CallClass::Shell { .. }
+        | toolview::CallClass::Plan { .. } => false,
     }
 }
 
@@ -1284,7 +1289,9 @@ fn activity_group_label(row: &FoldedActivityRow<'_>) -> ActivityLabel {
             }
         }
         toolview::CallClass::Opaque { past, .. } => format!("{past} {} × {count}", first.name),
-        toolview::CallClass::Mutate { past, .. } | toolview::CallClass::Shell { past, .. } => {
+        toolview::CallClass::Mutate { past, .. }
+        | toolview::CallClass::Shell { past, .. }
+        | toolview::CallClass::Plan { past, .. } => {
             format!("{past} {count} calls")
         }
     };

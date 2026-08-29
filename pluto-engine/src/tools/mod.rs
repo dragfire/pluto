@@ -3,6 +3,7 @@ pub mod context;
 pub mod diff;
 pub mod fs;
 pub mod grants;
+pub mod plan;
 pub mod sandbox;
 pub mod search;
 pub mod session_changes;
@@ -464,6 +465,7 @@ fn build_base_registry() -> ToolRegistry {
         Arc::new(fs::EditFileTool),
         Arc::new(search::SearchFilesTool),
         Arc::new(bash::BashTool),
+        Arc::new(plan::UpdatePlanTool),
     ];
 
     for tool in tools {

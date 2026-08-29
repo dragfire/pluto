@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
+use super::plan::{PlanLedger, PlanLedgerHandle};
 use super::sandbox::{ExternalRunnerConfig, SandboxBackend};
 use super::session_changes::{ChangeLedger, ChangeLedgerHandle};
 
@@ -273,6 +274,7 @@ pub struct ExecutionContext {
     read_ledger: ReadLedger,
     artifact_ledger: ArtifactLedger,
     changes: ChangeLedger,
+    plan: PlanLedger,
 }
 
 /// An absolute path that has been resolved against the workspace root.
@@ -356,6 +358,7 @@ impl ExecutionContext {
             read_ledger: ReadLedger::default(),
             artifact_ledger: ArtifactLedger::default(),
             changes: ChangeLedger::default(),
+            plan: PlanLedger::default(),
         }
     }
 
@@ -420,6 +423,18 @@ impl ExecutionContext {
     /// accumulator rather than racing two.
     pub fn change_handle(&self) -> ChangeLedgerHandle {
         ChangeLedgerHandle::wrap(Arc::clone(&self.changes))
+    }
+
+    /// A handle to the session's plan.
+    ///
+    /// Shared for the same reason the other ledgers are: the tool tasks in one
+    /// response run concurrently and each holds only `&ExecutionContext`, so
+    /// the list has to accumulate behind the context rather than inside any one
+    /// call. Unlike the others it is also *read* outside the tools layer — the
+    /// context assembler states the current plan in each request — which is
+    /// what keeps it alive after a trim removes the call that wrote it.
+    pub fn plan_handle(&self) -> PlanLedgerHandle {
+        PlanLedgerHandle::wrap(Arc::clone(&self.plan))
     }
 
     /// The ledger is a cache, so a panic in another thread must not take reads
