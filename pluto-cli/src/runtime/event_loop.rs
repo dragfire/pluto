@@ -383,7 +383,6 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                 // on its id, so this loop no longer has anything to do
                 // except wind down and hand the id up to the bootstrap.
                 ExecutionOutcome::LaunchSession(launch) => {
-                    render_final_frame(&mut state, &mut host);
                     resume_next = Some(launch.clone());
                     break;
                 }
@@ -547,11 +546,12 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
 /// Draw once more on the way out, so anything the departing reducer cemented
 /// reaches the terminal.
 ///
-/// The loop breaks on `Quit`/`LaunchSession` before its own render step, so a
-/// transition that cements *as it leaves* — the task list's exit snapshot is
-/// the first — would otherwise die in the model with nothing on screen. The
-/// tmux gate is what caught that: a unit test can only see that the item was
-/// appended to the transcript, never whether the terminal was told.
+/// The loop breaks on `Quit` before its own render step, so a transition that
+/// cements *as it leaves* — the task list's exit snapshot is the first — would
+/// otherwise die in the model with nothing on screen. `LaunchSession` skips
+/// this draw deliberately: the same process immediately rebuilds the terminal
+/// for the selected session, and painting the departing frame races that fresh
+/// composer. The tmux gates pin both sides of that distinction.
 ///
 /// Failing to draw here must not swallow the exit, so the result is logged
 /// rather than propagated: the session is already ending, and an unreadable
