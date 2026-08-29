@@ -3,8 +3,8 @@
 use crate::ui::contract::{LLM_LIVE_COMPACT_WIDTH, format_whole_seconds};
 use crate::ui::screen::{
     ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow,
-    MODEL_UPDATE_QUIET_AFTER, Rail, ReasoningState, Screen, SpinnerDetail, ToolCallPreparation,
-    ToolGroupMember, UiLayout,
+    MODEL_UPDATE_QUIET_AFTER, PreparingCall, Rail, ReasoningState, Screen, SpinnerDetail,
+    ToolCallPreparation, ToolGroupMember, UiLayout,
 };
 use crate::ui::toolview::{self, tool_view};
 use crossterm::style::Color;
@@ -998,8 +998,8 @@ fn render_item_with_policy_mode(
                 theme.assistant,
             ))
         }
-        LiveContent::ToolCallPreparation(class) => render_tool_call_preparation(
-            *class,
+        LiveContent::ToolCallPreparation(preparing) => render_tool_call_preparation(
+            preparing,
             width,
             tick,
             liveness,
@@ -1496,7 +1496,7 @@ fn model_is_quiet(model_update_age: Option<Duration>, elapsed: Duration) -> bool
 /// hidden arguments. This is deliberately distinct from a running tool row:
 /// no file has been written and no approval or execution has happened yet.
 fn render_tool_call_preparation(
-    preparation: ToolCallPreparation,
+    preparing: &PreparingCall,
     width: u16,
     tick: usize,
     liveness: LiveRenderLiveness,
@@ -1504,33 +1504,75 @@ fn render_tool_call_preparation(
     layout: UiLayout,
     show_model_wait: bool,
 ) -> Vec<Row> {
-    let label = tool_call_preparation_label(preparation);
-    let age = model_wait_age(liveness.model_update_age, liveness.phase_elapsed);
     let quiet =
         show_model_wait && model_is_quiet(liveness.model_update_age, liveness.phase_elapsed);
-    let (marker, text, color) = if quiet {
+    let (marker, text) = if quiet {
+        let age = model_wait_age(liveness.model_update_age, liveness.phase_elapsed);
         (
             "·",
-            format!("{label} · {}", model_wait_label(age)),
-            theme.muted,
+            format!(
+                "{} · {}",
+                tool_call_preparation_label(preparing),
+                model_wait_label(age)
+            ),
         )
     } else {
-        (
-            if matches!(layout, UiLayout::Zen) {
-                "·"
-            } else {
-                SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]
-            },
-            format!("{label}…"),
-            theme.muted,
-        )
+        let marker = if matches!(layout, UiLayout::Zen) {
+            "·"
+        } else {
+            SPINNER_FRAMES[tick % SPINNER_FRAMES.len()]
+        };
+        (marker, tool_call_preparation_progress(preparing, tick))
     };
-    rows(themed_wrapped(&format!("{marker} {text}"), width, color))
+    rows(themed_wrapped(
+        &format!("{marker} {text}"),
+        width,
+        theme.muted,
+    ))
 }
 
-fn tool_call_preparation_label(preparation: ToolCallPreparation) -> &'static str {
-    match preparation {
-        ToolCallPreparation::FileMutation => "Drafting file change",
+/// `Preparing edit` — the resting description, with no volatile numbers.
+///
+/// The quiet-wait row uses this alone: once the provider has gone silent, a
+/// byte count that has stopped moving and an elapsed time that has not is a
+/// confusing pair, and the wait label is the useful fact.
+fn tool_call_preparation_label(preparing: &PreparingCall) -> &'static str {
+    match preparing.class {
+        ToolCallPreparation::FileMutation => toolview::preparation_label(&preparing.tool),
+    }
+}
+
+/// `Preparing edit · 1.7 KB · 10s` — the live form.
+///
+/// The size segment is dropped when nothing has arrived rather than rendered
+/// as `0 B`: a provider that streams the name before any argument fragment
+/// would otherwise show a meter that reads as stalled from its first frame.
+fn tool_call_preparation_progress(preparing: &PreparingCall, tick: usize) -> String {
+    let mut text = tool_call_preparation_label(preparing).to_string();
+    if preparing.args_bytes > 0 {
+        text.push_str(" · ");
+        text.push_str(&format_arg_size(preparing.args_bytes));
+    }
+    text.push_str(" · ");
+    text.push_str(&format_elapsed(preparing.elapsed(tick)));
+    text
+}
+
+/// Size of a streaming tool argument, at one decimal place.
+///
+/// Decimal units, not binary: the label says `KB`, so 1000 is the divisor that
+/// makes it true. This is a progress meter for a payload nobody measures to the
+/// byte, and a wrong-by-2.4% `KiB` mislabelled `KB` is worse than either.
+fn format_arg_size(bytes: usize) -> String {
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    let bytes = bytes as f64;
+    if bytes < KB {
+        format!("{bytes:.0} B")
+    } else if bytes < MB {
+        format!("{:.1} KB", bytes / KB)
+    } else {
+        format!("{:.1} MB", bytes / MB)
     }
 }
 
@@ -1559,20 +1601,21 @@ fn render_activity_rail(
         // A named file tool may be sending a large, hidden content argument.
         // Keep this phase in the rail beside any preceding reasoning without
         // calling it "Writing" before the real `ToolStarted` event.
-        if let Some(preparation) = activity.preparing {
-            let label = tool_call_preparation_label(preparation);
-            let (marker, text, color) = if let Some(wait_label) = quiet_wait_label.as_deref() {
-                ("·", format!("{label} · {wait_label}"), theme.muted)
+        if let Some(preparing) = activity.preparing.as_ref() {
+            let (marker, text) = if let Some(wait_label) = quiet_wait_label.as_deref() {
+                (
+                    "·",
+                    format!("{} · {wait_label}", tool_call_preparation_label(preparing)),
+                )
             } else {
                 (
                     SPINNER_FRAMES[tick % SPINNER_FRAMES.len()],
-                    format!("{label}…"),
-                    theme.muted,
+                    tool_call_preparation_progress(preparing, tick),
                 )
             };
             return vec![vec![styled(
                 &truncate_middle(&format!("{marker} {text}"), width as usize),
-                color,
+                theme.muted,
             )]];
         }
         // The heading is pinned and no call row exists yet, so this row is the

@@ -191,13 +191,17 @@ impl SseStreamParser for OpenAiParser {
                 }
 
                 // Arguments frequently contain an entire generated file.
-                // Surface only the assembled name as a provider-neutral
-                // liveness signal; raw arguments must remain private until a
-                // complete `ToolCalls` event reaches the execution boundary.
+                // Surface the assembled name and how much has arrived as a
+                // provider-neutral liveness signal; the raw arguments must
+                // remain private until a complete `ToolCalls` event reaches the
+                // execution boundary. See `ToolCallDraft::args_bytes` for why
+                // the size, alone, is allowed out early.
                 if changed && let Some(name) = self.tc_assembler.name(tc_delta.index) {
+                    let name = name.to_string();
                     events.push(StreamEvent::ToolCallDraft(ToolCallDraft {
                         index: tc_delta.index,
-                        name: name.to_string(),
+                        name,
+                        args_bytes: self.tc_assembler.args_len(tc_delta.index),
                     }));
                 }
             }
@@ -639,9 +643,10 @@ mod tests {
     }
 
     /// A generated file arrives as tool arguments, not user-visible text. The
-    /// parser must surface only the incremental name until the completed call
-    /// is assembled; exposing the content here would leak a large, possibly
-    /// sensitive payload into a volatile status channel.
+    /// parser must surface only the incremental name and how many bytes have
+    /// arrived until the completed call is assembled; exposing the content here
+    /// would leak a large, possibly sensitive payload into a volatile status
+    /// channel.
     #[test]
     fn file_tool_drafts_surface_name_liveness_without_arguments() {
         let mut parser = OpenAiParser::new();
@@ -653,8 +658,11 @@ mod tests {
             .unwrap();
         assert!(matches!(
             first.as_slice(),
-            [StreamEvent::ToolCallDraft(ToolCallDraft { index: 0, name })]
-                if name == "write_"
+            [StreamEvent::ToolCallDraft(ToolCallDraft {
+                index: 0,
+                name,
+                args_bytes: 0,
+            })] if name == "write_"
         ));
 
         let second = parser
@@ -664,8 +672,15 @@ mod tests {
             .unwrap();
         assert!(matches!(
             second.as_slice(),
-            [StreamEvent::ToolCallDraft(ToolCallDraft { index: 0, name })]
-                if name == "write_file"
+            // 72 bytes: the decoded argument JSON, not the escaped wire form.
+            // Asserted exactly so a future `args_bytes` that measured the raw
+            // SSE fragment — or the whole delta — fails here rather than
+            // quietly overstating the meter.
+            [StreamEvent::ToolCallDraft(ToolCallDraft {
+                index: 0,
+                name,
+                args_bytes: 72,
+            })] if name == "write_file"
         ));
 
         let completed = parser

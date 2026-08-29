@@ -339,10 +339,14 @@ pub enum AgentEvent {
     TextChunk(String),
     ReasoningChunk(String),
     /// A provider is still assembling a tool call, before the call is valid or
-    /// eligible for approval/execution. The name may be partial and arguments
-    /// are deliberately omitted so this stays a volatile liveness event.
+    /// eligible for approval/execution. The name may be partial and the
+    /// arguments themselves are deliberately omitted so this stays a volatile
+    /// liveness event; only their accumulated size travels.
     ToolCallPreparing {
         name: String,
+        /// Bytes of argument JSON received so far. See
+        /// [`crate::providers::ToolCallDraft::args_bytes`].
+        args_bytes: usize,
     },
     ApprovalRequested {
         request_id: String,

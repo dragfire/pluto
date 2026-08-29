@@ -2245,6 +2245,7 @@ impl AgentRunner {
                                     if should_emit {
                                         this.emit(AgentEvent::ToolCallPreparing {
                                             name: draft.name.clone(),
+                                            args_bytes: draft.args_bytes,
                                         })
                                         .await?;
                                         tool_call_drafts.insert(draft.index, (draft.name, now));

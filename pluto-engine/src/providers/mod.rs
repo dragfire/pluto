@@ -219,6 +219,15 @@ pub struct ToolCallDraft {
     pub index: u32,
     /// The tool name accumulated so far. May be partial.
     pub name: String,
+    /// Bytes of argument JSON received so far — a size, never the content.
+    ///
+    /// The arguments themselves stay private until a complete `ToolCalls`
+    /// event reaches the execution boundary; this is the one thing about them
+    /// that crosses early, so a frontend can show progress on a call carrying
+    /// a whole generated file instead of an unmoving spinner. It reveals the
+    /// approximate size of a file the user is about to be shown in full
+    /// anyway, which is why it is an acceptable exception and not a leak.
+    pub args_bytes: usize,
 }
 
 pub type TokenStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;

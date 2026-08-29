@@ -122,6 +122,7 @@ fn a_file_call_is_visible_while_its_arguments_are_still_streaming() {
 
     screen.on_event(AgentEvent::ToolCallPreparing {
         name: "write_file".into(),
+        args_bytes: 1_742,
     });
     let preparing = view::layout(&screen, 80, 24, &Theme::dark())
         .lines
@@ -130,7 +131,7 @@ fn a_file_call_is_visible_while_its_arguments_are_still_streaming() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        preparing.contains("Drafting file change…"),
+        preparing.contains("Preparing write · 1.7 KB · 0s"),
         "streaming file arguments were invisible: {preparing:?}"
     );
     assert!(
@@ -154,8 +155,77 @@ fn a_file_call_is_visible_while_its_arguments_are_still_streaming() {
         "real tool execution did not replace preparation: {writing:?}"
     );
     assert!(
-        !writing.contains("Drafting file change"),
+        !writing.contains("Preparing write"),
         "preparation leaked past ToolStarted: {writing:?}"
+    );
+}
+
+/// Drafts arrive on a one-second heartbeat, so the preparation row is rebuilt
+/// many times over one call. Two things must survive that: the byte meter has
+/// to follow the newest draft, and the elapsed clock has to stay anchored to
+/// the *first* one. Anchoring it to the turn or to the phase instead would
+/// count the reasoning that preceded the call, and rebuilding the payload each
+/// heartbeat would pin it at zero — so this drives the real event entrypoint
+/// across several ticks and asserts what the row actually said.
+#[test]
+fn a_streaming_file_call_grows_its_meter_and_keeps_its_own_clock() {
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Compact);
+    screen.set_input("build the browser shell");
+    assert!(screen.submit_input().is_some());
+
+    // Reasoning first: it moves the phase clock the preparation must not adopt.
+    screen.tick = 100;
+    screen.on_event(AgentEvent::ReasoningChunk("Drafting the file.".into()));
+
+    // Repaint ticks are 80ms, so tick 150 → 175 is two seconds of streaming.
+    screen.tick = 150;
+    screen.on_event(AgentEvent::ToolCallPreparing {
+        name: "write_file".into(),
+        args_bytes: 400,
+    });
+    screen.tick = 163;
+    screen.on_event(AgentEvent::ToolCallPreparing {
+        name: "write_file".into(),
+        args_bytes: 1_742,
+    });
+    screen.tick = 175;
+
+    let row = |screen: &Screen| {
+        view::layout(screen, 80, 24, &Theme::dark())
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .find(|line| line.contains("Preparing "))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no preparation row: {:#?}",
+                    view::layout(screen, 80, 24, &Theme::dark())
+                        .lines
+                        .iter()
+                        .map(|line| line.plain_text())
+                        .collect::<Vec<_>>()
+                )
+            })
+    };
+    assert!(
+        row(&screen).contains("Preparing write · 1.7 KB · 2s"),
+        "the meter or the clock did not follow the stream: {:?}",
+        row(&screen)
+    );
+
+    // A second call in the same batch is a new preparation, not a continuation
+    // of the first: its clock restarts even though the turn's has not.
+    screen.tick = 200;
+    screen.on_event(AgentEvent::ToolCallPreparing {
+        name: "edit_file".into(),
+        args_bytes: 90,
+    });
+    screen.tick = 213;
+    assert!(
+        row(&screen).contains("Preparing edit · 90 B · 1s"),
+        "a new tool inherited the previous call's clock: {:?}",
+        row(&screen)
     );
 }
 
@@ -173,6 +243,7 @@ fn state_band_keeps_file_call_preparation_visible() {
     );
     screen.on_event(AgentEvent::ToolCallPreparing {
         name: "write_file".into(),
+        args_bytes: 1_742,
     });
 
     let frame = view::layout(&screen, 80, 24, &Theme::dark());
@@ -192,7 +263,7 @@ fn state_band_keeps_file_call_preparation_visible() {
             .lines
             .iter()
             .filter(|line| line.region == Region::Live)
-            .any(|line| line.plain_text().contains("Drafting file change…")),
+            .any(|line| line.plain_text().contains("Preparing write · 1.7 KB · 0s")),
         "activity rail hid the preparation phase: {frame:?}"
     );
 }
@@ -211,6 +282,7 @@ fn cancelling_file_argument_assembly_clears_the_preparation_receipt() {
     );
     screen.on_event(AgentEvent::ToolCallPreparing {
         name: "write_file".into(),
+        args_bytes: 1_742,
     });
 
     screen.begin_cancel();
@@ -223,7 +295,7 @@ fn cancelling_file_argument_assembly_clears_the_preparation_receipt() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        !rendered.contains("Drafting file change"),
+        !rendered.contains("Preparing write"),
         "cancelled preparation remained live: {rendered:?}"
     );
     assert!(
@@ -2494,6 +2566,7 @@ fn state_band_counts_streaming_tool_arguments_as_model_activity() {
         screen.tick = tick;
         screen.on_event(AgentEvent::ToolCallPreparing {
             name: "write_file".into(),
+            args_bytes: tick * 8,
         });
     }
     screen.tick = 410;

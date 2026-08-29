@@ -209,6 +209,33 @@ pub(crate) fn is_file_mutation_tool(name: &str) -> bool {
     )
 }
 
+/// How a call still being assembled by the provider is described.
+///
+/// Deliberately not `CallClass::present()`: "Editing" claims the edit is
+/// happening, and at this point nothing has been dispatched, approved, or
+/// written. Every label here is in the *preparing* tense for that reason.
+///
+/// The name may be a partial prefix — `edit_fi` parses to nothing — so an
+/// unclassifiable name degrades to the neutral wording rather than echoing an
+/// untrusted provider string into the frame.
+pub(crate) fn preparation_label(name: &str) -> &'static str {
+    let Some(tool) = KnownTool::parse(name) else {
+        return "Preparing changes";
+    };
+    match tool {
+        KnownTool::EditFile => "Preparing edit",
+        KnownTool::WriteFile => "Preparing write",
+        // Only file-mutation tools reach a preparation row today (see
+        // `is_file_mutation_tool`); listed rather than caught by `_` so adding
+        // a tool here is a decision instead of a silent fall-through.
+        KnownTool::ReadFile
+        | KnownTool::SearchFiles
+        | KnownTool::ListDirectory
+        | KnownTool::Bash
+        | KnownTool::Diff => "Preparing changes",
+    }
+}
+
 /// A bounded, argument-free description of work that is still in flight.
 ///
 /// This is intentionally narrower than call_label and the compact rail. The

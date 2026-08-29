@@ -258,6 +258,7 @@ impl RenderCase {
                 screen.tick = 163;
                 screen.on_event(AgentEvent::ToolCallPreparing {
                     name: "write_file".into(),
+                    args_bytes: 1_742,
                 });
                 screen.tick = 175;
             }

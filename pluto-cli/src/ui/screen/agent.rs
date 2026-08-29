@@ -65,7 +65,9 @@ impl Screen {
         match event {
             AgentEvent::TextChunk(chunk) => self.on_text_chunk(chunk),
             AgentEvent::ReasoningChunk(chunk) => self.on_reasoning_chunk(chunk),
-            AgentEvent::ToolCallPreparing { name } => self.on_tool_call_preparing(name),
+            AgentEvent::ToolCallPreparing { name, args_bytes } => {
+                self.on_tool_call_preparing(name, args_bytes)
+            }
             AgentEvent::ApprovalRequested { request_id, calls } => {
                 self.transcript.clear_tool_call_preparation();
                 if self.transcript.activity_detail() == ActivityDetail::Verbose {
@@ -162,7 +164,7 @@ impl Screen {
     /// Record hidden tool-argument traffic as a provider update, and only
     /// render the safe file-mutation wording while the phased-live experiment
     /// is enabled. A partial call never reaches the execution bookkeeping.
-    pub fn on_tool_call_preparing(&mut self, name: String) {
+    pub fn on_tool_call_preparing(&mut self, name: String, args_bytes: usize) {
         if matches!(self.busy, BusyState::Cancelling) {
             return;
         }
@@ -173,8 +175,12 @@ impl Screen {
         self.model_updated_tick = Some(self.tick);
         self.mark_busy();
         if toolview::is_file_mutation_tool(&name) {
-            self.transcript
-                .on_tool_call_preparing(ToolCallPreparation::FileMutation);
+            self.transcript.on_tool_call_preparing(
+                ToolCallPreparation::FileMutation,
+                name,
+                args_bytes,
+                self.tick,
+            );
         }
     }
 
