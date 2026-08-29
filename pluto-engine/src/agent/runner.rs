@@ -679,9 +679,49 @@ impl AgentRunner {
         Ok(())
     }
 
+    /// Emit an event to the frontend, recording it for diagnostics.
+    ///
+    /// Three variants log their payload; everything else logs only its kind.
+    /// That asymmetry is the point. `TextChunk` and `ReasoningChunk` are ~96%
+    /// of all events, and their payload is the model's output — spraying it
+    /// into a file on disk is exactly what a debug log should not do. But a
+    /// `Notice`/`Error` recorded as a bare `event_kind="notice"` cannot be told
+    /// apart from any other notice afterwards, which left "the model request
+    /// ended without a reply" uncountable across a 199 MB log; and `usage` is
+    /// what distinguishes a provider that returned nothing from a model that
+    /// spent its whole output budget in the reasoning channel and had the
+    /// truncation reported as `stop`.
     pub async fn emit(&self, event: AgentEvent) -> Result<()> {
         let event_kind: &'static str = (&event).into();
-        tracing::debug!(event_kind, "emitting agent event");
+        match &event {
+            // `detail`, not `message`: tracing reserves `message` for the
+            // event's own text, so recording it under that name replaces
+            // "emitting agent event" instead of adding a greppable field.
+            AgentEvent::Notice(detail) | AgentEvent::Error(detail) => {
+                tracing::debug!(event_kind, detail = %detail, "emitting agent event");
+            }
+            AgentEvent::StreamUsage {
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+                cache_write_tokens,
+            } => {
+                tracing::debug!(
+                    event_kind,
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens,
+                    cache_write_tokens,
+                    "emitting agent event"
+                );
+            }
+            // A catch-all, deliberately, against the repo's usual rule. The
+            // default here is the privacy-preserving one: a variant added later
+            // logs its kind and withholds its payload until someone decides
+            // that payload is safe and useful on disk. Failing closed is right
+            // for a log; an exhaustive match would force the opposite default.
+            _ => tracing::debug!(event_kind, "emitting agent event"),
+        }
         self.event_tx.send(event).await?;
         Ok(())
     }
