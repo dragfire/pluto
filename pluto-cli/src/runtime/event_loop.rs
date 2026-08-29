@@ -375,11 +375,15 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
 
             match &outcome {
                 ExecutionOutcome::Continue => {}
-                ExecutionOutcome::Quit => break,
+                ExecutionOutcome::Quit => {
+                    render_final_frame(&mut state, &mut host);
+                    break;
+                }
                 // A resumed session needs the whole interactive run rebuilt
                 // on its id, so this loop no longer has anything to do
                 // except wind down and hand the id up to the bootstrap.
                 ExecutionOutcome::LaunchSession(launch) => {
+                    render_final_frame(&mut state, &mut host);
                     resume_next = Some(launch.clone());
                     break;
                 }
@@ -540,6 +544,28 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
 ///
 /// The mock runs are how this surfaced: `resume_hint` returns `None` for them
 /// (`mocked`), so playback was the one exit path that printed nothing at all.
+/// Draw once more on the way out, so anything the departing reducer cemented
+/// reaches the terminal.
+///
+/// The loop breaks on `Quit`/`LaunchSession` before its own render step, so a
+/// transition that cements *as it leaves* — the task list's exit snapshot is
+/// the first — would otherwise die in the model with nothing on screen. The
+/// tmux gate is what caught that: a unit test can only see that the item was
+/// appended to the transcript, never whether the terminal was told.
+///
+/// Failing to draw here must not swallow the exit, so the result is logged
+/// rather than propagated: the session is already ending, and an unreadable
+/// final frame is a worse outcome than a missing one.
+fn render_final_frame(state: &mut UiState, host: &mut HostState) {
+    let (width, height) = state.size();
+    if let Err(error) = host
+        .renderer
+        .render(state, width, height, RenderIntent::Update)
+    {
+        tracing::warn!(%error, "could not draw the final frame before exiting");
+    }
+}
+
 fn exit_epilogue(rows_below_cursor: u16, hint: Option<&str>) -> String {
     // One past the last frame row, since the terminal leaves no blank of its
     // own between the frame and whatever the shell prints next.

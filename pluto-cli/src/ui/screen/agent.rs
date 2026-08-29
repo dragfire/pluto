@@ -204,9 +204,21 @@ impl Screen {
     /// about `BusyState`, it only needs to know whether to leave a cancellation
     /// spinner behind.
     pub fn on_tool_result(&mut self, id: &str, name: String, output: String, status: ToolStatus) {
+        let task_report = (status == ToolStatus::Ok
+            && toolview::KnownTool::parse(&name) == Some(toolview::KnownTool::UpdatePlan))
+        .then(|| serde_json::from_str(&output))
+        .transpose();
         let cancelling = matches!(self.busy, BusyState::Cancelling);
         self.transcript
             .on_tool_result(id, name, output, status, cancelling);
+        match task_report {
+            Ok(Some(report)) => self.accept_task_list(report),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "successful update_plan returned an invalid report")
+            }
+        }
+        self.settle_task_list_if_ready();
         self.mark_busy();
     }
 
@@ -216,6 +228,7 @@ impl Screen {
 
     pub fn on_prompt_turn_complete(&mut self) {
         self.transcript.end_turn();
+        self.settle_task_list_if_ready();
         self.reasoning_started_tick = None;
         self.model_updated_tick = None;
         self.busy = BusyState::Idle;

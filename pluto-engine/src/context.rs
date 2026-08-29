@@ -17,6 +17,17 @@ pub(crate) struct ContextAssembler<'a> {
     pub(crate) workspace_root: &'a Path,
     pub(crate) capabilities: &'a AgentCapabilitySnapshot,
     pub(crate) budget: Option<usize>,
+    /// The session's current plan, as `update_plan` last left it, or `None`
+    /// when there is no plan.
+    ///
+    /// Stated at the *tail* of the assembled messages rather than folded into
+    /// the system message, for two reasons. The system message is the stable
+    /// prefix a provider caches; rewriting it whenever an item's status changes
+    /// would invalidate that cache every turn. And the plan is the freshest
+    /// fact in the request, not the oldest — at the tail it is the last thing
+    /// read before the model answers, and it outlives the trim that removes the
+    /// `update_plan` result which established it.
+    pub(crate) plan: Option<String>,
 }
 
 /// Provenance-aware history retention policy resolved for a running agent.
@@ -37,8 +48,28 @@ impl ResolvedHistoryBudget {
         tool_schema_bytes: usize,
     ) -> Option<usize> {
         let window = context_tokens as usize;
-        let output =
-            max_output_tokens.map_or_else(|| (window / 4).min(32_768), |tokens| tokens as usize);
+        let default_output = || (window / 4).min(32_768);
+        // A catalog that advertises a maximum output at least as large as the
+        // whole context window is not describing a split between input and
+        // output — it is repeating the window, which several OpenRouter entries
+        // do verbatim (`z-ai/glm-5.2:free` publishes 256000 for both). Taken at
+        // face value the reservation consumes the entire window, the
+        // subtraction below underflows, and a perfectly usable model is
+        // rejected at the first prompt as "context window too small". A value
+        // that says nothing about the split is treated as absent.
+        let output = match max_output_tokens {
+            Some(tokens) if (tokens as usize) < window => tokens as usize,
+            Some(tokens) => {
+                tracing::warn!(
+                    max_output_tokens = tokens,
+                    context_tokens,
+                    "advertised maximum output is not smaller than the context \
+                     window; sizing history from the window instead"
+                );
+                default_output()
+            }
+            None => default_output(),
+        };
         let safety = (window / 100).clamp(1_024, 8_192);
         let overhead_tokens = system_bytes
             .saturating_add(tool_schema_bytes)
@@ -72,6 +103,19 @@ impl ContextAssembler<'_> {
                 tool_status: None,
             },
         );
+        // Appended after the trim, so the plan is never what a budget spends
+        // its last bytes eliding — it is bounded by the tool's own item ceiling
+        // and is the one message the next turn cannot re-derive.
+        if let Some(plan) = &self.plan {
+            history.push(Message {
+                role: Role::System,
+                content: plan.clone(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            });
+        }
         PreparedContext {
             messages: history,
             elided: trim.elided,
@@ -559,6 +603,7 @@ mod tests {
                     vec!["write_file".into()],
                 ),
                 budget: None,
+                plan: None,
             }
             .assemble(vec![Message {
                 role: Role::System,
@@ -577,6 +622,59 @@ mod tests {
                 prepared.messages[1].content,
                 "Earlier plan claim: no write_file"
             );
+        }
+
+        /// The plan has to be the *last* thing in the request and has to
+        /// survive a trim that is already dropping history — it is stated
+        /// precisely because the tool result that carried it may be gone.
+        #[test]
+        fn the_plan_is_stated_last_and_outlives_a_trim_that_drops_history() {
+            let bulky = |content: &str| Message {
+                // Assistant turns rather than user prompts: the trim pins the
+                // opening task, so a history of prompts is one it declines to
+                // touch, and the test would assert nothing.
+                role: Role::Assistant,
+                content: content.repeat(500),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            };
+            let prepared = ContextAssembler {
+                system_prompt: "prompt",
+                workspace_root: Path::new("/workspace"),
+                capabilities: &crate::agent::AgentCapabilitySnapshot::new("build", Vec::new()),
+                budget: Some(1_024),
+                plan: Some("  [>] finish the tool".into()),
+            }
+            .assemble(vec![bulky("older "), bulky("newer ")]);
+
+            assert!(prepared.touched() > 0, "the trim did not engage");
+            let last = prepared.messages.last().unwrap();
+            assert_eq!(last.role, Role::System);
+            assert_eq!(last.content, "  [>] finish the tool");
+        }
+
+        #[test]
+        fn no_plan_adds_no_trailing_message() {
+            let prepared = ContextAssembler {
+                system_prompt: "prompt",
+                workspace_root: Path::new("/workspace"),
+                capabilities: &crate::agent::AgentCapabilitySnapshot::new("build", Vec::new()),
+                budget: None,
+                plan: None,
+            }
+            .assemble(vec![Message {
+                role: Role::User,
+                content: "do the thing".into(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                reasoning: None,
+                tool_status: None,
+            }]);
+
+            assert_eq!(prepared.messages.len(), 2);
+            assert_eq!(prepared.messages[1].content, "do the thing");
         }
     }
 
@@ -1032,6 +1130,31 @@ mod tests {
             assert_eq!(
                 ResolvedHistoryBudget::automatic_bytes(2_000, Some(1_000), 0, 0),
                 None
+            );
+        }
+
+        /// Several OpenRouter catalog entries publish a maximum output equal to
+        /// the context window — `z-ai/glm-5.2:free` reports 256000 for both.
+        /// Reserving that leaves nothing, and the model was rejected at the
+        /// first prompt with "model context window is too small after output
+        /// and request overhead" immediately after being selected.
+        #[test]
+        fn an_advertised_output_as_large_as_the_window_is_sized_from_the_window() {
+            let budget =
+                ResolvedHistoryBudget::automatic_bytes(256_000, Some(256_000), 3_000, 6_000)
+                    .expect("a 256k window is usable however its output is advertised");
+            // Sized as if the catalog had said nothing: the default reservation
+            // is `(window / 4).min(32_768)`.
+            assert_eq!(budget, (256_000 - 32_768 - 2_560 - 3_000) * BYTES_PER_TOKEN);
+
+            // A window *smaller* than the advertised output is the same claim,
+            // and gets the same treatment.
+            assert!(ResolvedHistoryBudget::automatic_bytes(256_000, Some(300_000), 0, 0).is_some());
+
+            // An output that genuinely describes a split is still honored.
+            assert_eq!(
+                ResolvedHistoryBudget::automatic_bytes(256_000, Some(64_000), 0, 0),
+                Some((256_000 - 64_000 - 2_560) * BYTES_PER_TOKEN)
             );
         }
 

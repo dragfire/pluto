@@ -2119,6 +2119,7 @@ impl AgentRunner {
                     workspace_root: &this.execution_context.workspace_root,
                     capabilities: &capabilities,
                     budget,
+                    plan: this.execution_context.plan_handle().for_prompt(),
                 };
                 let prepared = assembler.assemble(history);
                 // The elided calls are no longer in the conversation, so

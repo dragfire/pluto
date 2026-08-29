@@ -1,0 +1,20 @@
+---
+source: pluto-cli/src/ui/view/tests.rs
+expression: text
+---
+❯ implement the 
+  panel
+◇ Thinking · 0s
+
+──── PLAN · 1/3 ────
+● inspect the state…
+◐ render the task p…
+○ run the gates
+────────────────────
+╭──────────────────╮
+│ ❯                │
+╰──────────────────╯
+[build]  transcript 
+ ctx 0/200k  in 0  
+out 0  model anthrop
+ic/claude-opus-5

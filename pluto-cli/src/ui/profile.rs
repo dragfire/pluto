@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall};
+use pluto_engine::agent::{AgentEvent, ApprovalCall, ToolBatchCall, ToolStatus};
 use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
@@ -326,6 +326,28 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
     // Exercise the same quiet-model branch that the live state band reaches
     // when a provider stops sending reasoning without ending the turn.
     screen.tick += 225;
+    render(&screen, &mut previous, &mut metrics)?;
+
+    screen.on_event(AgentEvent::ToolStarted {
+        id: "state-band-profile-plan".into(),
+        name: "update_plan".into(),
+        args: "{}".into(),
+    });
+    screen.on_event(AgentEvent::ToolResult {
+        id: "state-band-profile-plan".into(),
+        name: "update_plan".into(),
+        output: serde_json::json!({
+            "items": [
+                {"content": "inspect state-band load", "status": "done"},
+                {"content": "profile task-list rows", "status": "in_progress"},
+                {"content": "compare repaint volume", "status": "pending"}
+            ],
+            "done": 1,
+            "total": 3
+        })
+        .to_string(),
+        status: ToolStatus::Ok,
+    });
     render(&screen, &mut previous, &mut metrics)?;
 
     let calls = (0..5)
@@ -977,7 +999,7 @@ mod tests {
     #[test]
     fn state_band_profile_covers_its_owned_state_transitions() {
         let metrics = profile_state_band_workload(&test_registry()).unwrap();
-        assert_eq!(metrics.frames, 7);
+        assert_eq!(metrics.frames, 8);
         assert!(metrics.max_frame_rows > 0);
         assert!(metrics.payload_bytes > 0);
         assert!(metrics.line_breaks > 0);

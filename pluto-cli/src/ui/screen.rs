@@ -17,7 +17,7 @@ use crate::ui::command::{
     MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, RESUME_COMMAND, STATUSLINE_COMMAND,
 };
 use crate::ui::components::transcript::reasoning_may_clip;
-use crate::ui::toolview::is_truncated;
+use crate::ui::toolview::{self, is_truncated};
 
 #[cfg(test)]
 use crate::ui::command::test_registry;
@@ -27,7 +27,7 @@ use pluto_engine::agent::{
 };
 use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
 use pluto_engine::history::{HistoryEntry, Message as StoredMessage, Role, ToolOutcome};
-use pluto_engine::tools::{DiffError, DiffOutcome};
+use pluto_engine::tools::{DiffError, DiffOutcome, PlanReport};
 
 use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, PlanHandoffChoice, SessionLaunch, TICK_INTERVAL, UiEffect};
@@ -38,6 +38,7 @@ use crate::ui::permissions_picker::{GrantChoice, PermissionsPickerState};
 use crate::ui::plan::PlanHandoffState;
 use crate::ui::provider_setup::{ProviderOption, ProviderSetupState};
 use crate::ui::session_picker::{SessionChoice, SessionPickerState};
+use crate::ui::task_list::TaskListState;
 use crate::ui::transcript::Transcript;
 
 mod agent;
@@ -179,6 +180,39 @@ pub struct ActivityCall {
     pub(crate) workspace_root: Option<std::sync::Arc<std::path::Path>>,
 }
 
+impl ActivityCall {
+    /// Whether this call renders a row of its own.
+    ///
+    /// `update_plan` does not while it is in flight or once it has succeeded:
+    /// the live task panel is its rendering, and a row would restate a list the
+    /// reader can already see. A failed or cancelled one does — the panel did
+    /// not update, so the row is the only report of it.
+    pub(crate) fn is_rail_visible(&self) -> bool {
+        !is_hidden_task_update(&self.name, self.status)
+    }
+}
+
+/// Keyed on `(name, status)` alone, deliberately.
+///
+/// This runs for every call, at three sites, on every repaint — the fold, the
+/// rail's visible count, and the receipt. An earlier version also deserialized
+/// the output to confirm it was a well-formed report, which put a `PlanReport`
+/// parse and its allocations on the 80ms repaint path once per call per site.
+/// The parse bought only the case of a *successful* call whose output is not a
+/// report, which the engine cannot produce — `update_plan` returns a serialized
+/// `PlanReport` or an error — and which `Screen::accept_task_list` already
+/// warns about if a foreign transcript ever supplies one.
+///
+/// Deriving rather than storing keeps a restored session classifying old calls
+/// exactly as this one does.
+pub(crate) fn is_hidden_task_update(name: &str, status: Option<ToolStatus>) -> bool {
+    toolview::KnownTool::parse(name) == Some(toolview::KnownTool::UpdatePlan)
+        && match status {
+            None | Some(ToolStatus::Ok) => true,
+            Some(ToolStatus::Err | ToolStatus::Cancelled) => false,
+        }
+}
+
 /// A safe-to-render phase before a tool call has complete arguments or may be
 /// dispatched. This is intentionally closed: adding another pre-execution
 /// status must choose its own rendering and lifecycle rather than reusing the
@@ -293,7 +327,7 @@ impl ActivityState {
     }
 
     pub(in crate::ui) fn has_content(&self) -> bool {
-        self.has_reasoning() || !self.calls.is_empty()
+        self.has_reasoning() || self.calls.iter().any(ActivityCall::is_rail_visible)
     }
 }
 
@@ -1091,6 +1125,8 @@ pub struct Screen {
     pending_agent_switch: Option<AgentSwitchIntent>,
     queued_agent_persist: Option<bool>,
     pending_plan_handoff: Option<crate::ui::contract::PlanArtifact>,
+    task_list: Option<TaskListState>,
+    task_list_clear_pending: bool,
     /// The active model id (e.g. `opencode/deepseek-v4-flash-free`), surfaced in
     /// the status line and written back as `default_model` on switch. Empty when
     /// none is set (unit-test screens). Purely display/session state.
@@ -1217,6 +1253,8 @@ impl Screen {
             pending_agent_switch: None,
             queued_agent_persist: None,
             pending_plan_handoff: None,
+            task_list: None,
+            task_list_clear_pending: false,
             model: String::new(),
             reasoning_effort: None,
             auto_approve: false,
@@ -1536,6 +1574,64 @@ impl Screen {
     /// sequencing.
     pub(crate) fn transcript(&self) -> &Transcript {
         &self.transcript
+    }
+
+    pub(crate) fn task_list(&self) -> Option<&TaskListState> {
+        self.task_list.as_ref()
+    }
+
+    fn cement_task_list(&mut self) {
+        let Some(state) = self.task_list.as_mut() else {
+            return;
+        };
+        if !state.mark_cemented() {
+            return;
+        }
+        let output = match serde_json::to_string(state.report()) {
+            Ok(output) => output,
+            Err(error) => {
+                tracing::warn!(%error, "could not serialize task list for transcript");
+                return;
+            }
+        };
+        self.transcript.cement(LiveContent::ToolComplete {
+            name: "update_plan".to_string(),
+            args: String::new(),
+            output,
+            status: ToolStatus::Ok,
+        });
+    }
+
+    pub(crate) fn cement_task_list_on_exit(&mut self) {
+        self.cement_task_list();
+    }
+
+    fn accept_task_list(&mut self, report: PlanReport) {
+        if report.items.is_empty() {
+            self.task_list_clear_pending = true;
+            return;
+        }
+        self.task_list_clear_pending = false;
+        self.task_list = Some(TaskListState::new(report));
+    }
+
+    fn settle_task_list_if_ready(&mut self) {
+        if self.live_tool_count() > 0 {
+            return;
+        }
+        if self.task_list_clear_pending {
+            self.cement_task_list();
+            self.task_list = None;
+            self.task_list_clear_pending = false;
+            return;
+        }
+        if self
+            .task_list
+            .as_ref()
+            .is_some_and(TaskListState::is_complete)
+        {
+            self.cement_task_list();
+        }
     }
 
     /// Test-only mutable access, for setup that would otherwise have to drive a
@@ -4552,5 +4648,287 @@ mod tests {
             screen.transcript().cemented()[1].content,
             LiveContent::ActivityExpanded(_)
         ));
+    }
+
+    fn plan_output(content: &str, status: &str) -> String {
+        serde_json::json!({
+            "items": [{"content": content, "status": status}],
+            "done": usize::from(status == "done"),
+            "total": 1
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn successful_plan_result_settles_hidden_call_and_updates_panel() {
+        let mut screen = Screen::new();
+        screen.on_tool_started("plan".into(), "update_plan".into(), "{}".into());
+        screen.on_tool_result(
+            "plan",
+            "update_plan".into(),
+            plan_output("implement", "in_progress"),
+            ToolStatus::Ok,
+        );
+
+        assert_eq!(screen.live_tool_count(), 0);
+        assert_eq!(
+            screen.task_list().unwrap().report().items[0].content,
+            "implement"
+        );
+        screen.on_prompt_turn_complete();
+        assert!(screen.transcript().cemented().is_empty());
+        assert!(screen.task_list().unwrap().is_live());
+    }
+
+    #[test]
+    fn failed_plan_update_preserves_previous_revision_and_remains_visible() {
+        let mut screen = Screen::new();
+        screen.on_tool_started("first".into(), "update_plan".into(), "{}".into());
+        screen.on_tool_result(
+            "first",
+            "update_plan".into(),
+            plan_output("original", "in_progress"),
+            ToolStatus::Ok,
+        );
+        screen.on_tool_started("failed".into(), "update_plan".into(), "{}".into());
+        screen.on_tool_result(
+            "failed",
+            "update_plan".into(),
+            "invalid status".into(),
+            ToolStatus::Err,
+        );
+
+        assert_eq!(
+            screen.task_list().unwrap().report().items[0].content,
+            "original"
+        );
+        assert!(screen.transcript().cemented().iter().any(|item| matches!(
+            &item.content,
+            LiveContent::ToolComplete { name, status: ToolStatus::Err, .. }
+                if name == "update_plan"
+        )));
+    }
+
+    #[test]
+    fn completed_plan_cements_once_and_goes_dark() {
+        let mut screen = Screen::new();
+        screen.on_tool_started("plan".into(), "update_plan".into(), "{}".into());
+        screen.on_tool_result(
+            "plan",
+            "update_plan".into(),
+            plan_output("finish", "done"),
+            ToolStatus::Ok,
+        );
+
+        assert!(!screen.task_list().unwrap().is_live());
+        assert_eq!(screen.transcript().cemented().len(), 1);
+        screen.cement_task_list();
+        assert_eq!(screen.transcript().cemented().len(), 1);
+    }
+
+    #[test]
+    fn steer_changes_plan_only_after_the_following_successful_update() {
+        let mut screen = Screen::new();
+        screen.on_tool_started("first".into(), "update_plan".into(), "{}".into());
+        screen.on_tool_result(
+            "first",
+            "update_plan".into(),
+            plan_output("original", "in_progress"),
+            ToolStatus::Ok,
+        );
+        screen.input = "change direction".into();
+        let steer = screen.submit_steer().expect("busy turn accepts steer");
+
+        screen.on_event(AgentEvent::SteerQueued {
+            id: steer.id.clone(),
+        });
+        assert_eq!(
+            screen.task_list().unwrap().report().items[0].content,
+            "original"
+        );
+        screen.on_event(AgentEvent::SteerApplied { id: steer.id });
+        assert_eq!(
+            screen.task_list().unwrap().report().items[0].content,
+            "original"
+        );
+
+        screen.on_tool_started("second".into(), "update_plan".into(), "{}".into());
+        screen.on_tool_result(
+            "second",
+            "update_plan".into(),
+            plan_output("revised", "in_progress"),
+            ToolStatus::Ok,
+        );
+        assert_eq!(
+            screen.task_list().unwrap().report().items[0].content,
+            "revised"
+        );
+        assert!(screen.transcript().cemented().iter().all(|item| !matches!(
+            &item.content,
+            LiveContent::ToolComplete { name, .. } if name == "update_plan"
+        )));
+    }
+
+    /// Hidden from dispatch, not shown and then withdrawn. A row that appears
+    /// for the fraction of a second the call takes and then vanishes is the
+    /// flicker this design exists to avoid.
+    #[test]
+    fn a_pending_plan_call_is_hidden_before_its_result_arrives() {
+        let mut screen = Screen::new();
+        screen.set_activity_detail(ActivityDetail::Compact);
+        screen.on_tool_started("plan".into(), "update_plan".into(), "{}".into());
+
+        let LiveContent::Activity(activity) = screen.transcript().live() else {
+            panic!("expected a live activity rail");
+        };
+        assert_eq!(activity.calls.len(), 1, "the call is tracked");
+        assert!(
+            !activity.calls[0].is_rail_visible(),
+            "a pending plan call must not render a row"
+        );
+        assert!(
+            !activity.has_content(),
+            "a rail holding only hidden calls has nothing to show"
+        );
+    }
+
+    /// An empty list retires the revision that preceded it: the plan is gone,
+    /// so the panel goes dark, and the transcript keeps the last state it held.
+    #[test]
+    fn clearing_the_plan_cements_the_previous_revision_exactly_once() {
+        let mut screen = Screen::new();
+        screen.on_tool_started("first".into(), "update_plan".into(), "{}".into());
+        screen.on_tool_result(
+            "first",
+            "update_plan".into(),
+            plan_output("outstanding", "in_progress"),
+            ToolStatus::Ok,
+        );
+        assert!(screen.transcript().cemented().is_empty());
+
+        screen.on_tool_started("clear".into(), "update_plan".into(), "{}".into());
+        screen.on_tool_result(
+            "clear",
+            "update_plan".into(),
+            serde_json::json!({"items": [], "done": 0, "total": 0}).to_string(),
+            ToolStatus::Ok,
+        );
+
+        assert!(screen.task_list().is_none(), "the panel goes dark");
+        let cemented: Vec<_> = screen
+            .transcript()
+            .cemented()
+            .iter()
+            .filter(|item| {
+                matches!(&item.content, LiveContent::ToolComplete { name, .. } if name == "update_plan")
+            })
+            .collect();
+        assert_eq!(cemented.len(), 1, "exactly one revision was retired");
+        match &cemented[0].content {
+            LiveContent::ToolComplete { output, .. } => {
+                assert!(output.contains("outstanding"), "{output}");
+            }
+            other => panic!("expected a cemented plan, got {other:?}"),
+        }
+
+        // A second exit has nothing left to retire.
+        screen.cement_task_list_on_exit();
+        assert_eq!(
+            screen
+                .transcript()
+                .cemented()
+                .iter()
+                .filter(|item| matches!(
+                    &item.content,
+                    LiveContent::ToolComplete { name, .. } if name == "update_plan"
+                ))
+                .count(),
+            1
+        );
+    }
+
+    /// `apply_steer` calls `settle_and_cement`, so it is a cement point the
+    /// calls themselves did not trigger — the likeliest place for an empty
+    /// `╭─ ╰─` frame to slip through when every call in the turn was hidden.
+    #[test]
+    fn a_steer_after_a_hidden_only_turn_cements_its_echo_and_no_empty_frame() {
+        let mut screen = Screen::new();
+        screen.set_activity_detail(ActivityDetail::Compact);
+        screen.input = "start".into();
+        screen.submit_input();
+        screen.on_tool_started("plan".into(), "update_plan".into(), "{}".into());
+        screen.on_tool_result(
+            "plan",
+            "update_plan".into(),
+            plan_output("still going", "in_progress"),
+            ToolStatus::Ok,
+        );
+
+        screen.input = "change direction".into();
+        let steer = screen.submit_steer().expect("busy turn accepts steer");
+        screen.on_event(AgentEvent::SteerApplied { id: steer.id });
+
+        let echoes = screen
+            .transcript()
+            .cemented()
+            .iter()
+            .filter(|item| matches!(&item.content, LiveContent::Echo(text) if text == "change direction"))
+            .count();
+        assert_eq!(echoes, 1, "the steer's echo is cemented");
+        assert!(
+            screen.transcript().cemented().iter().all(|item| !matches!(
+                &item.content,
+                LiveContent::ActivityReceipt(_) | LiveContent::Activity(_)
+            )),
+            "a turn of hidden-only calls cements no receipt: {:?}",
+            screen.transcript().cemented()
+        );
+        assert!(
+            screen
+                .task_list()
+                .is_some_and(crate::ui::task_list::TaskListState::is_live),
+            "the panel is untouched by the steer"
+        );
+    }
+
+    #[test]
+    fn verbose_batch_settles_hidden_plan_without_cementing_it() {
+        let mut screen = Screen::new();
+        screen.on_event(AgentEvent::ToolBatch {
+            calls: vec![
+                pluto_engine::agent::ToolBatchCall {
+                    id: "plan".into(),
+                    name: "update_plan".into(),
+                },
+                pluto_engine::agent::ToolBatchCall {
+                    id: "read".into(),
+                    name: "read_file".into(),
+                },
+            ],
+        });
+        screen.on_tool_started("plan".into(), "update_plan".into(), "{}".into());
+        screen.on_tool_started("read".into(), "read_file".into(), "file.rs".into());
+        screen.on_tool_result(
+            "plan",
+            "update_plan".into(),
+            plan_output("continue", "in_progress"),
+            ToolStatus::Ok,
+        );
+        screen.on_tool_result(
+            "read",
+            "read_file".into(),
+            "contents".into(),
+            ToolStatus::Ok,
+        );
+
+        assert_eq!(screen.live_tool_count(), 0);
+        assert!(screen.transcript().cemented().iter().all(|item| !matches!(
+            &item.content,
+            LiveContent::ToolComplete { name, .. } if name == "update_plan"
+        )));
+        assert!(screen.transcript().cemented().iter().any(|item| matches!(
+            &item.content,
+            LiveContent::ToolComplete { name, .. } if name == "read_file"
+        )));
     }
 }

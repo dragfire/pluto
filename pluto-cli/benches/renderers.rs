@@ -10,7 +10,7 @@ use pluto_cli::ui::bench::{
 use pluto_cli::ui::screen::UiLayout;
 use pluto_tui::geometry::Size;
 
-const CASES: [(Workload, &str); 29] = [
+const CASES: [(Workload, &str); 30] = [
     (Workload::Keystroke, "keystroke"),
     (Workload::PaletteSearch, "palette-search"),
     (Workload::BracketedPaste, "bracketed-paste"),
@@ -20,6 +20,7 @@ const CASES: [(Workload, &str); 29] = [
     (Workload::FileToolPreparation, "file-tool-preparation"),
     (Workload::StateBand, "state-band"),
     (Workload::StateBandQuietModel, "state-band-quiet-model"),
+    (Workload::TaskList, "task-list"),
     (
         Workload::CompactActivityQuietModel,
         "compact-activity-quiet-model",

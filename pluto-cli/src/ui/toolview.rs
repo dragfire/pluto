@@ -14,15 +14,17 @@
 
 use serde::Deserialize;
 use std::path::Path;
+use pluto_engine::tools::{PlanItem, PlanReport, PlanStatus};
 
 use pluto_tui::geometry::{char_width, str_width};
 use pluto_tui::markdown::Row;
-use pluto_tui::render::Span;
+use pluto_tui::render::{Attributes, Span, Style};
 use pluto_tui::text::{styled, wrap_text};
 use pluto_tui::theme::Theme;
 
 /// Body lines rendered for an ordinary tool result before truncation.
 pub const MAX_TOOL_BODY_LINES: usize = 3;
+pub const MAX_TASK_BODY_LINES: usize = 16;
 
 /// Display columns a cemented call's target keeps before it is elided.
 ///
@@ -75,6 +77,7 @@ pub(crate) enum KnownTool {
     EditFile,
     WriteFile,
     Bash,
+    UpdatePlan,
     /// The synthetic `/diff` block. Not an engine tool: `cement_session_diff`
     /// emits a `LiveContent::ToolComplete` under this name so the mutation
     /// renderer below draws its report the way it draws `write_file`/`edit_file`
@@ -101,6 +104,11 @@ impl KnownTool {
     fn is_listing(self) -> bool {
         matches!(self, Self::ListDirectory | Self::SearchFiles)
     }
+
+    /// Whether this tool's result is the engine's plan report.
+    fn is_plan(self) -> bool {
+        matches!(self, Self::UpdatePlan)
+    }
 }
 
 /// Presentation class used by the compact activity rail.
@@ -123,6 +131,17 @@ pub(crate) enum CallClass {
         present: &'static str,
         past: &'static str,
         completed: &'static str,
+    },
+    /// A plan update: no file, no command, no rows read.
+    ///
+    /// Its own class rather than `Explore` because `Explore` is what makes a
+    /// tool groupable, and three plan updates collapsed into "Updated 3 plans"
+    /// would hide the only thing worth seeing — the latest list. Its own class
+    /// rather than `Opaque` because `Opaque` has no verb, and the row would
+    /// read `update_plan({"items":…})` where every neighbour names an action.
+    TaskList {
+        present: &'static str,
+        past: &'static str,
     },
     Opaque {
         present: &'static str,
@@ -170,6 +189,10 @@ pub(crate) fn call_class(name: &str) -> CallClass {
             present: "Changing",
             past: "Changed",
         },
+        KnownTool::UpdatePlan => CallClass::TaskList {
+            present: "Planning",
+            past: "Updated plan",
+        },
         KnownTool::Bash => CallClass::Shell {
             present: "Running",
             past: "Ran",
@@ -184,6 +207,7 @@ impl CallClass {
             Self::Explore { present, .. }
             | Self::Mutate { present, .. }
             | Self::Shell { present, .. }
+            | Self::TaskList { present, .. }
             | Self::Opaque { present, .. } => present,
         }
     }
@@ -193,6 +217,7 @@ impl CallClass {
             Self::Explore { past, .. }
             | Self::Mutate { past, .. }
             | Self::Shell { past, .. }
+            | Self::TaskList { past, .. }
             | Self::Opaque { past, .. } => past,
         }
     }
@@ -299,6 +324,13 @@ pub(crate) fn running_activity_summary(name: &str, count: usize) -> String {
                 "running a command".to_string()
             }
         }
+        KnownTool::UpdatePlan => {
+            if plural {
+                format!("updating the plan ({count} times)")
+            } else {
+                "updating the plan".to_string()
+            }
+        }
         KnownTool::Diff => {
             if plural {
                 format!("checking {count} changes")
@@ -361,7 +393,10 @@ pub(crate) fn group_verb(name: &str) -> Option<GroupVerb> {
             past,
             noun,
         }),
-        CallClass::Mutate { .. } | CallClass::Shell { .. } | CallClass::Opaque { .. } => None,
+        CallClass::Mutate { .. }
+        | CallClass::Shell { .. }
+        | CallClass::TaskList { .. }
+        | CallClass::Opaque { .. } => None,
     }
 }
 
@@ -387,6 +422,7 @@ pub(crate) fn call_verb(name: &str) -> Option<&'static str> {
         CallClass::Explore { past, .. } => Some(past),
         CallClass::Shell { completed, .. } => Some(completed),
         CallClass::Mutate { past, .. } => Some(past),
+        CallClass::TaskList { past, .. } => Some(past),
         CallClass::Opaque { .. } => None,
     }
 }
@@ -515,6 +551,21 @@ fn listing_result(name: &str, output: &str) -> Option<ListingResult> {
     serde_json::from_str(output).ok()
 }
 
+/// Render the engine-owned task-list report without duplicating its wire type.
+fn plan_body(report: PlanReport) -> (Vec<PlanItem>, String) {
+    let detail = format!("{} of {} done", report.done, report.total);
+    (report.items, detail)
+}
+
+/// Parse a plan result, or `None` when `name` is not the plan tool or the
+/// output is not one — the same discriminator [`listing_result`] uses.
+fn plan_result(name: &str, output: &str) -> Option<PlanReport> {
+    if !KnownTool::parse(name).is_some_and(KnownTool::is_plan) {
+        return None;
+    }
+    serde_json::from_str(output).ok()
+}
+
 /// Widest line-number gutter a diff renders, in columns. A six-digit number
 /// already names a line in a million-line file; past that the gutter would cost
 /// the body more room than the number is worth.
@@ -597,6 +648,9 @@ impl DiffRow {
 enum Body {
     /// Raw output lines, before wrapping.
     Opaque(Vec<String>),
+    /// Engine-owned task items, retaining status so cemented rows can use the
+    /// same semantic ink and completion treatment as the live panel.
+    TaskList(Vec<PlanItem>),
     /// Diff rows, colored by their leading sign and numbered in a gutter.
     Diff(Vec<DiffRow>),
 }
@@ -607,6 +661,7 @@ impl Body {
     fn len(&self) -> usize {
         match self {
             Body::Opaque(lines) => lines.len(),
+            Body::TaskList(items) => items.len(),
             Body::Diff(rows) => rows.len(),
         }
     }
@@ -762,9 +817,47 @@ impl ToolView {
                 .flat_map(|line| wrap_text(line, width))
                 .map(|wrapped| vec![styled(&format!("  {wrapped}"), theme.muted)])
                 .collect(),
+            Body::TaskList(items) => task_list_body(items, count, width, theme),
             Body::Diff(rows) => diff_body(rows, count, width, theme),
         }
     }
+}
+
+fn task_list_body(items: &[PlanItem], count: usize, width: u16, theme: &Theme) -> Vec<Row> {
+    let content_width = width.saturating_sub(4).max(1);
+    let mut rows = Vec::new();
+    for item in items.iter().take(count) {
+        let (marker, marker_color, text_color, strikethrough) = match item.status {
+            PlanStatus::Pending => ("○", theme.muted, theme.foreground, false),
+            PlanStatus::InProgress => ("◐", theme.reasoning, theme.foreground, false),
+            PlanStatus::Done => ("●", theme.tool_result, theme.muted, true),
+        };
+        for (index, wrapped) in wrap_text(&item.content, content_width)
+            .into_iter()
+            .enumerate()
+        {
+            let prefix = if index == 0 {
+                format!("  {marker} ")
+            } else {
+                "    ".to_string()
+            };
+            rows.push(vec![
+                styled(&prefix, marker_color),
+                Span::styled(
+                    wrapped,
+                    Style {
+                        foreground: Some(text_color),
+                        attributes: Attributes {
+                            strikethrough,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+            ]);
+        }
+    }
+    rows
 }
 
 /// Diff rows over a gutter whose width is fixed for the whole diff, so every
@@ -937,7 +1030,21 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
                     let detail = listing_detail(rows.len(), files_matched, truncated);
                     (rows, Some(detail))
                 }
-                None => (output.lines().map(str::to_owned).collect(), None),
+                None => match plan_result(name, output).map(plan_body) {
+                    Some((items, detail)) => {
+                        let target = call_target(name, args);
+                        return ToolView {
+                            headline: call_label(name, args),
+                            stat: None,
+                            detail: Some(detail),
+                            body: Body::TaskList(items),
+                            budget: Some(MAX_TASK_BODY_LINES),
+                            target_elided: target.is_elided(),
+                            target,
+                        };
+                    }
+                    None => (output.lines().map(str::to_owned).collect(), None),
+                },
             };
             let target = call_target(name, args);
             ToolView {
@@ -945,7 +1052,11 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
                 stat: None,
                 detail,
                 body: Body::Opaque(body),
-                budget: Some(MAX_TOOL_BODY_LINES),
+                budget: Some(if KnownTool::parse(name).is_some_and(KnownTool::is_plan) {
+                    MAX_TASK_BODY_LINES
+                } else {
+                    MAX_TOOL_BODY_LINES
+                }),
                 // `headline` itself stays whole: it is what the *expanded*
                 // block prints. The elision lives in the spans the cemented
                 // renderer builds from `elided_target`, and this flag is what
@@ -1010,10 +1121,15 @@ pub(crate) fn is_truncated(name: &str, args: &str, output: &str) -> bool {
     if str_width(args) > MAX_TARGET_COLUMNS && call_target(name, args).is_elided() {
         return true;
     }
-    match listing_result(name, output).and_then(ListingResult::rows) {
-        Some((rows, ..)) => rows.len() > MAX_TOOL_BODY_LINES,
-        None => output.lines().count() > MAX_TOOL_BODY_LINES,
+    if let Some((rows, ..)) = listing_result(name, output).and_then(ListingResult::rows) {
+        return rows.len() > MAX_TOOL_BODY_LINES;
     }
+    // A plan counts its items for the same reason a listing counts its rows:
+    // the body is one row per item, not one per line of the JSON it arrived in.
+    if let Some(report) = plan_result(name, output) {
+        return report.items.len() > MAX_TASK_BODY_LINES;
+    }
+    output.lines().count() > MAX_TOOL_BODY_LINES
 }
 
 /// How a tool invocation reads while it is still running. Tools that pass a
@@ -1398,6 +1514,14 @@ fn call_identity(name: &str) -> Option<Identity> {
         },
         KnownTool::Bash => Identity {
             keys: &["command"],
+            is_path: false,
+            default: None,
+        },
+        // No identifying argument at all: the call's payload *is* the list, and
+        // the list is what the body renders. An empty key set renders the verb
+        // alone, which is the whole headline a plan update needs.
+        KnownTool::UpdatePlan => Identity {
+            keys: &[],
             is_path: false,
             default: None,
         },
@@ -2381,6 +2505,102 @@ mod tests {
     }
 
     /// A `list_directory` result, as the engine's `Listing` serializes one.
+    /// An `update_plan` report as the engine serializes it.
+    fn plan(items: &[(&str, &str)]) -> String {
+        serde_json::json!({
+            "items": items
+                .iter()
+                .map(|(content, status)| serde_json::json!({
+                    "content": content, "status": status
+                }))
+                .collect::<Vec<_>>(),
+            "done": items.iter().filter(|(_, status)| *status == "done").count(),
+            "total": items.len(),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_plan_renders_as_a_checklist_whose_glyph_names_each_status() {
+        let view = tool_view(
+            "update_plan",
+            r#"{"items":[]}"#,
+            &plan(&[
+                ("wire the ledger", "done"),
+                ("render the block", "in_progress"),
+                ("run the gates", "pending"),
+            ]),
+        );
+
+        assert_eq!(view.detail.as_deref(), Some("1 of 3 done"));
+        assert_eq!(
+            body(&view, 40),
+            vec![
+                "  ● wire the ledger",
+                "  ◐ render the block",
+                "  ○ run the gates",
+            ]
+        );
+
+        let theme = Theme::dark();
+        let rows = view.rows(view.shown_lines(), 40, &theme);
+        let style_for = |needle: &str| {
+            rows.iter()
+                .flat_map(|row| row.iter())
+                .find_map(|span| match span {
+                    Span::Styled { text, style } if text.contains(needle) => Some(*style),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no styled span containing {needle:?}"))
+        };
+        assert_eq!(style_for("●").foreground, Some(theme.tool_result));
+        assert_eq!(style_for("◐").foreground, Some(theme.reasoning));
+        assert_eq!(style_for("○").foreground, Some(theme.muted));
+        let completed = style_for("wire the ledger");
+        assert_eq!(completed.foreground, Some(theme.muted));
+        assert!(completed.attributes.strikethrough);
+    }
+
+    /// The headline count comes from the engine's `done`, not from a second
+    /// count taken here — the model and the reader must be told the same
+    /// number, and `in_progress` is not `done` in either of them.
+    #[test]
+    fn the_plan_detail_reports_the_engines_done_count() {
+        let view = tool_view("update_plan", "{}", &plan(&[("only", "in_progress")]));
+        assert_eq!(view.detail.as_deref(), Some("0 of 1 done"));
+
+        let empty = tool_view("update_plan", "{}", &plan(&[]));
+        assert_eq!(empty.detail.as_deref(), Some("0 of 0 done"));
+        assert!(body(&empty, 40).is_empty());
+    }
+
+    /// A failed call returns a bare error string through the same path, and
+    /// must not be rendered as an empty checklist with a `0 of 0 done` detail.
+    #[test]
+    fn a_non_plan_result_falls_through_to_the_opaque_form() {
+        for output in ["update_plan failed: a plan holds at most 64 items", "{}"] {
+            let view = tool_view("update_plan", "{}", output);
+            assert_eq!(view.detail, None, "{output}");
+            assert_eq!(body(&view, 60), vec![format!("  {output}")], "{output}");
+        }
+    }
+
+    /// A plan longer than the body budget is expandable, counted by items
+    /// rather than by the lines of the JSON it arrived in — the whole report is
+    /// one line, so a line count would answer "never truncated".
+    #[test]
+    fn a_plan_past_the_body_budget_counts_its_items() {
+        let long: Vec<_> = (0..MAX_TASK_BODY_LINES + 1)
+            .map(|_| ("step", "pending"))
+            .collect();
+        assert!(is_truncated("update_plan", "{}", &plan(&long)));
+
+        let short: Vec<_> = (0..MAX_TASK_BODY_LINES)
+            .map(|_| ("step", "pending"))
+            .collect();
+        assert!(!is_truncated("update_plan", "{}", &plan(&short)));
+    }
+
     fn listing(entries: &[&str]) -> String {
         serde_json::json!({
             "entries": entries,

@@ -3,6 +3,7 @@ pub mod context;
 pub mod diff;
 pub mod fs;
 pub mod grants;
+pub mod plan;
 pub mod sandbox;
 pub mod search;
 pub mod session_changes;
@@ -27,6 +28,7 @@ pub enum ToolConfigError {
 
 pub use context::{ApprovalPolicy, ExecutionContext, ExecutionPolicy, WorkspacePath};
 pub use grants::{GrantKey, GrantScope, PermissionRule};
+pub use plan::{PlanItem, PlanReport, PlanStatus};
 pub use sandbox::{ExternalRunnerConfig, SandboxBackend};
 pub use session_changes::{ChangeKind, ChangeLedgerHandle, DiffError, DiffOutcome};
 
@@ -464,6 +466,7 @@ fn build_base_registry() -> ToolRegistry {
         Arc::new(fs::EditFileTool),
         Arc::new(search::SearchFilesTool),
         Arc::new(bash::BashTool),
+        Arc::new(plan::UpdatePlanTool),
     ];
 
     for tool in tools {
