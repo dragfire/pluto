@@ -949,6 +949,57 @@ pub(crate) struct PendingSteer {
     pub(crate) text: String,
 }
 
+/// Session-scoped recall of submitted prompts, readline-style: Up walks
+/// toward older entries, Down walks back toward the live draft.
+///
+/// Owned here rather than in a component because it is single-model state with
+/// a lifecycle tied to the composer and the two submission funnels
+/// (`submit_input` / `submit_steer`) — the same reason palette state lives on
+/// `Screen`. Never persisted; a fresh run starts with empty recall.
+const MAX_PROMPT_HISTORY: usize = 100;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct PromptHistory {
+    /// Oldest → newest. Each entry is a finished submission, deduplicated
+    /// against the immediately previous one (bash's `ignoredups`).
+    entries: Vec<String>,
+    /// `Some(index)` while the user is browsing recalled entries; `None` means
+    /// the composer is live and `draft` holds nothing.
+    position: Option<usize>,
+    /// The composer contents saved when browsing began, restored once Down
+    /// walks past the newest entry.
+    draft: String,
+}
+
+impl PromptHistory {
+    /// End an in-progress browse without changing the remembered entries.
+    ///
+    /// Clearing or handing the composer to another UI flow must not leave a
+    /// cursor pointing into the old input session: the next Up should start at
+    /// the newest entry, and Down must not resurrect the discarded draft.
+    fn reset_browsing(&mut self) {
+        self.position = None;
+        self.draft.clear();
+    }
+
+    /// Remember a finished submission. Whitespace-only text and a repeat of
+    /// the immediately previous entry are skipped; a submission always ends
+    /// browsing, so any saved draft is discarded.
+    fn record(&mut self, text: &str) {
+        self.reset_browsing();
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.entries.last().is_some_and(|last| last == text) {
+            return;
+        }
+        self.entries.push(text.to_string());
+        if self.entries.len() > MAX_PROMPT_HISTORY {
+            self.entries.remove(0);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Screen {
     /// Cemented scrollback, the live region, and the bookkeeping that governs
@@ -1021,6 +1072,9 @@ pub struct Screen {
     /// moment the missing half arrives — a provider through `/provider add`,
     /// a model through `/model`.
     prompt_block: Option<PromptBlock>,
+    /// Recall of finished submissions for Up/Down browsing. Starts empty every
+    /// session; see `PromptHistory`.
+    prompt_history: PromptHistory,
 }
 
 /// What a session is missing before it can answer anything.
@@ -1112,6 +1166,7 @@ impl Screen {
             palette: None,
             command_error: None,
             prompt_block: None,
+            prompt_history: PromptHistory::default(),
         }
     }
 
@@ -1705,6 +1760,54 @@ impl Screen {
         self.refresh_palette(registry);
     }
 
+    /// Up at the idle composer: recall the previous submitted prompt. The first
+    /// press saves the live draft; repeated presses walk toward the oldest
+    /// entry, clamped so the walk never falls off the top. Routing through
+    /// `set_input_with_registry` keeps the "palette open iff input starts with
+    /// `/`" invariant even when a recalled entry is a slash command.
+    pub(crate) fn history_previous_with_registry(&mut self, registry: &CommandRegistry) {
+        if self.prompt_history.entries.is_empty() {
+            return;
+        }
+        match self.prompt_history.position {
+            None => {
+                self.prompt_history.draft = self.input.clone();
+                self.prompt_history.position = Some(self.prompt_history.entries.len() - 1);
+            }
+            Some(position) => {
+                self.prompt_history.position = Some(position.saturating_sub(1));
+            }
+        }
+        let Some(position) = self.prompt_history.position else {
+            return;
+        };
+        let Some(entry) = self.prompt_history.entries.get(position).cloned() else {
+            self.prompt_history.reset_browsing();
+            return;
+        };
+        self.set_input_with_registry(entry, registry);
+    }
+
+    /// Down from a recalled entry: walk toward the newest. Past the newest, the
+    /// saved draft is restored and browsing ends; on a live composer (nothing
+    /// was recalled) Down is a no-op, so multi-row cursor movement is
+    /// unaffected.
+    pub(crate) fn history_next_with_registry(&mut self, registry: &CommandRegistry) {
+        let Some(position) = self.prompt_history.position else {
+            return;
+        };
+        let next = position.saturating_add(1);
+        if next >= self.prompt_history.entries.len() {
+            let draft = std::mem::take(&mut self.prompt_history.draft);
+            self.prompt_history.position = None;
+            self.set_input_with_registry(draft, registry);
+        } else {
+            self.prompt_history.position = Some(next);
+            let entry = self.prompt_history.entries[next].clone();
+            self.set_input_with_registry(entry, registry);
+        }
+    }
+
     /// The raw input buffer.
     pub fn input_chars(&self) -> &str {
         &self.input
@@ -1714,6 +1817,7 @@ impl Screen {
     /// completing a slash command). Keeps the "palette open iff input starts
     /// with `/`" invariant.
     pub fn clear_input_and_dismiss(&mut self) {
+        self.prompt_history.reset_browsing();
         self.input.clear();
         self.palette = None;
         self.command_error = None;
@@ -1794,18 +1898,21 @@ impl Screen {
         if let Some(draft) = self.statusline_draft.take() {
             self.statusline = draft;
         }
+        self.prompt_history.reset_browsing();
         self.palette = None;
         self.input.clear();
     }
 
     pub fn statusline_cancel(&mut self) {
         self.statusline_draft = None;
+        self.prompt_history.reset_browsing();
         self.palette = None;
         self.input.clear();
     }
 
     pub fn open_statusline_editor(&mut self) {
         self.statusline_draft = Some(self.statusline);
+        self.prompt_history.reset_browsing();
         self.input = "/statusline ".to_string();
         self.palette = Some(PaletteState {
             path: CommandPath::root(),
@@ -1908,6 +2015,7 @@ impl Screen {
     /// Close the palette. No-op when already closed.
     pub fn palette_dismiss(&mut self) {
         self.statusline_draft = None;
+        self.prompt_history.reset_browsing();
         if let Some(palette) = self.palette.as_mut() {
             palette.dismissed = true;
         }
@@ -1942,6 +2050,7 @@ impl Screen {
         match item {
             CompletionItem::Group(group) => {
                 let descriptor = registry.group(&group).expect("completion group exists");
+                self.prompt_history.reset_browsing();
                 self.input = format!("{} ", descriptor.path().display());
                 self.palette = Some(PaletteState {
                     path: descriptor.path().clone(),
@@ -1957,6 +2066,7 @@ impl Screen {
             CompletionItem::Command(command) => {
                 if command.as_str() == STATUSLINE_COMMAND {
                     self.statusline_draft = Some(self.statusline);
+                    self.prompt_history.reset_browsing();
                     self.input = "/statusline ".to_string();
                     self.palette = Some(PaletteState {
                         path: CommandPath::root(),
@@ -1985,6 +2095,7 @@ impl Screen {
                     .command(&command)
                     .expect("completion command exists");
                 if matches!(descriptor.schema(), ArgumentSchema::Enum(_)) {
+                    self.prompt_history.reset_browsing();
                     self.input = format!("{} ", descriptor.path().display());
                     self.palette = Some(PaletteState {
                         path: descriptor.path().clone(),
@@ -2027,6 +2138,7 @@ impl Screen {
         palette.index_hint = 0;
         palette.selected_key = None;
         palette.dismissed = false;
+        self.prompt_history.reset_browsing();
         self.input = if palette.path.is_root() {
             "/".to_string()
         } else {
@@ -2149,6 +2261,9 @@ impl Screen {
         }
 
         let input = std::mem::take(&mut self.input);
+        // Only a prompt that actually left the composer is worth recalling:
+        // the refusal guards above (empty, non-idle) return before this line.
+        self.prompt_history.record(&input);
         self.restored_steer_prefix_bytes = 0;
         self.steer_notice = None;
         self.palette = None;
@@ -2179,6 +2294,10 @@ impl Screen {
         }
 
         let text = std::mem::take(&mut self.input);
+        // A steer is real user-authored text typed at the composer; excluding
+        // it would make Up miss recent work during a long turn. All refusal
+        // paths above return early, so only accepted steers are recalled.
+        self.prompt_history.record(&text);
         self.restored_steer_prefix_bytes = 0;
         let id = SteerId::from(uuid::Uuid::new_v4().to_string());
         self.pending_steers.push(PendingSteer {
@@ -2291,6 +2410,7 @@ impl Screen {
             return;
         }
         self.palette = None;
+        self.prompt_history.reset_browsing();
         self.input.clear();
         self.command_error = None;
         self.modals
@@ -2307,6 +2427,7 @@ impl Screen {
 
     pub fn open_provider_setup(&mut self) {
         self.palette = None;
+        self.prompt_history.reset_browsing();
         // The composer is cleared and stays unused for the whole flow: the key
         // is typed into the overlay's own buffer, never into `input`, because
         // `submit_input` cements the composer to the transcript and persists
@@ -2364,6 +2485,7 @@ impl Screen {
             return;
         }
         self.palette = None;
+        self.prompt_history.reset_browsing();
         self.input.clear();
         self.command_error = None;
         self.modals
@@ -2386,6 +2508,7 @@ impl Screen {
     /// the uniform "Enter resumes the highlighted row".
     pub fn open_resume_picker(&mut self, sessions: Vec<SessionChoice>) {
         self.palette = None;
+        self.prompt_history.reset_browsing();
         self.input.clear();
         self.command_error = None;
         let current = (!self.session_id.is_empty()).then(|| self.session_id.clone());
@@ -2406,6 +2529,7 @@ impl Screen {
     /// boundary and arrives back as already-rendered rows.
     pub fn open_permissions_picker(&mut self, grants: Vec<GrantChoice>) {
         self.palette = None;
+        self.prompt_history.reset_browsing();
         self.input.clear();
         self.command_error = None;
         self.modals.set_overlay(OverlayState::permissions_picker(
@@ -2441,6 +2565,7 @@ impl Screen {
 
     pub(crate) fn open_plan_handoff(&mut self, artifact: crate::ui::contract::PlanArtifact) {
         self.palette = None;
+        self.prompt_history.reset_browsing();
         self.input.clear();
         self.command_error = None;
         self.modals
@@ -2557,6 +2682,7 @@ impl Screen {
                 SessionLaunch::fresh("build", artifact),
             )),
             PlanHandoffChoice::ModifyPlan => {
+                self.prompt_history.reset_browsing();
                 self.input.clear();
                 self.transcript.cement(LiveContent::Notice(
                     "What would you like to change in the plan?".to_string(),
@@ -2761,8 +2887,8 @@ mod tests {
     }
 
     use super::{
-        ActivityDetail, CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Rail, ReasoningState,
-        Screen, UiEffect, UiLayout, paragraph_boundary,
+        ActivityDetail, BusyState, CementedItem, LiveContent, MAX_TOOL_BODY_LINES, PromptBlock,
+        Rail, ReasoningState, Screen, UiEffect, UiLayout, paragraph_boundary,
     };
     use crate::ui::command::test_registry;
     use pluto_engine::agent::{AgentEvent, ToolStatus};
@@ -3108,6 +3234,209 @@ mod tests {
             }
         );
         assert!(screen.is_busy());
+    }
+
+    /// Submit one prompt and leave the composer idle for the next one — a
+    /// successful `submit_input` flips the screen to `Busy`, which would
+    /// refuse a second submission.
+    fn submit_idle(
+        screen: &mut Screen,
+        registry: &crate::ui::command::CommandRegistry,
+        text: &str,
+    ) {
+        screen.set_input_with_registry(text, registry);
+        assert_eq!(screen.submit_input().as_deref(), Some(text));
+        screen.busy = BusyState::Idle;
+    }
+
+    #[test]
+    fn history_up_and_down_walk_entries_and_restore_the_draft() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        for text in ["a", "b"] {
+            submit_idle(&mut screen, &registry, text);
+        }
+        screen.set_input_with_registry("wip", &registry);
+
+        screen.history_previous_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "b");
+        screen.history_previous_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "a");
+        screen.history_next_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "b");
+        // Past the newest entry the draft comes back and browsing ends.
+        screen.history_next_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "wip");
+        // Browsing over, another Down is a no-op on the live composer.
+        screen.history_next_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "wip");
+
+        // The walk is still intact: Up from the restored draft starts at the
+        // newest entry again (the draft is saved fresh, not replayed stale).
+        screen.history_previous_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "b");
+    }
+
+    #[test]
+    fn history_is_a_noop_on_empty_history_and_down_without_browsing() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.input = "untouched".to_string();
+
+        screen.history_previous_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "untouched");
+        screen.history_next_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "untouched");
+        assert!(screen.prompt_history.entries.is_empty());
+    }
+
+    #[test]
+    fn history_clamps_at_the_oldest_entry() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        for text in ["a", "b", "c"] {
+            submit_idle(&mut screen, &registry, text);
+        }
+        screen.input = "wip".to_string();
+
+        // More Ups than entries: the walk pins at the oldest instead of
+        // falling off the top.
+        for _ in 0..5 {
+            screen.history_previous_with_registry(&registry);
+        }
+        assert_eq!(screen.input_chars(), "a");
+        // And Down still walks forward from the clamped position.
+        screen.history_next_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "b");
+    }
+
+    #[test]
+    fn history_dedupes_consecutive_submissions_only() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        for text in ["x", "x"] {
+            submit_idle(&mut screen, &registry, text);
+        }
+        assert_eq!(screen.prompt_history.entries.len(), 1);
+
+        // A repeat separated by another prompt is a distinct entry again, the
+        // way bash's `ignoredups` treats only adjacent repeats.
+        submit_idle(&mut screen, &registry, "y");
+        submit_idle(&mut screen, &registry, "x");
+        assert_eq!(screen.prompt_history.entries.len(), 3);
+        assert_eq!(screen.prompt_history.entries, ["x", "y", "x"]);
+    }
+
+    #[test]
+    fn history_ignores_whitespace_only_submissions() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.set_input_with_registry("   \n\t ", &registry);
+        assert_eq!(screen.submit_input().as_deref(), Some("   \n\t "));
+        // The composer accepted and echoed it, but whitespace-only text is not
+        // worth recalling.
+        screen.busy = BusyState::Idle;
+        assert!(screen.prompt_history.entries.is_empty());
+
+        screen.set_input_with_registry("real", &registry);
+        screen.submit_input();
+        assert_eq!(screen.prompt_history.entries, ["real"]);
+        screen.busy = BusyState::Idle;
+    }
+
+    #[test]
+    fn history_caps_at_max_entries_dropping_the_oldest() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        for index in 0..101 {
+            submit_idle(&mut screen, &registry, &format!("prompt {index}"));
+        }
+
+        assert_eq!(screen.prompt_history.entries.len(), 100);
+        // The very first entry was drained; the oldest survivor is prompt 1.
+        screen.history_previous_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "prompt 100");
+        for _ in 0..99 {
+            screen.history_previous_with_registry(&registry);
+        }
+        assert_eq!(screen.input_chars(), "prompt 1");
+    }
+
+    #[test]
+    fn submitted_steers_are_recorded_for_history_recall() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.busy = BusyState::Busy;
+        screen.set_input_with_registry("focus the parser", &registry);
+
+        assert!(screen.submit_steer().is_some());
+        assert_eq!(screen.prompt_history.entries, ["focus the parser"]);
+
+        screen.history_previous_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "focus the parser");
+
+        // And a *refused* steer (while cancelling, or over the pending cap)
+        // leaves nothing behind — the guard is the refusal, not history.
+        screen.busy = BusyState::Cancelling;
+        screen.set_input_with_registry("dropped", &registry);
+        assert!(screen.submit_steer().is_none());
+        assert_eq!(screen.prompt_history.entries, ["focus the parser"]);
+    }
+
+    #[test]
+    fn refused_submissions_are_not_recorded() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+
+        // Empty input is refused by `submit_input` itself.
+        assert_eq!(screen.submit_input(), None);
+        // A submit while cancelling is refused before anything mutates.
+        screen.begin_cancel();
+        screen.set_input_with_registry("hi", &registry);
+        assert_eq!(screen.submit_input(), None);
+        assert_eq!(screen.input_chars(), "hi");
+        // A prompt blocked at onboarding never reaches `submit_input`.
+        let mut blocked = Screen::new();
+        blocked.prompt_block = Some(PromptBlock::NoProvider);
+        blocked.set_input_with_registry("hi", &registry);
+        crate::ui::command::dispatch::submit(&mut blocked, &registry);
+        assert_eq!(blocked.input_chars(), "hi");
+
+        assert!(screen.prompt_history.entries.is_empty());
+        assert!(blocked.prompt_history.entries.is_empty());
+
+        // None of the refusals poisoned the funnel: a real submit records.
+        screen.busy = BusyState::Idle;
+        screen.set_input_with_registry("go", &registry);
+        assert_eq!(screen.submit_input().as_deref(), Some("go"));
+        assert_eq!(screen.prompt_history.entries, ["go"]);
+    }
+
+    #[test]
+    fn editing_while_browsing_keeps_walking_from_where_you_are() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        for text in ["a", "b", "c"] {
+            submit_idle(&mut screen, &registry, text);
+        }
+        screen.input = "wip".to_string();
+
+        screen.history_previous_with_registry(&registry); // "c"
+        screen.history_previous_with_registry(&registry); // "b"
+        // Edit the recalled entry in place.
+        screen.set_input_with_registry("b edited", &registry);
+        // Up keeps walking further back rather than resetting to the newest.
+        screen.history_previous_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "a");
+        // Down walks forward through the saved entries as if nothing changed.
+        screen.history_next_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "b");
+        screen.history_next_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "c");
+        // Past the newest, the original draft returns and browsing ends.
+        screen.history_next_with_registry(&registry);
+        assert_eq!(screen.input_chars(), "wip");
+        assert!(screen.prompt_history.position.is_none());
     }
 
     /// An empty turn's notice cements like any other block, above whatever

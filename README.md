@@ -50,6 +50,10 @@ shell export can override for a single run.
 
 Inside the TUI, `/model` picks a model, `/agent` switches agents, `/provider
 add` adds an endpoint without leaving the session, and `/theme` changes theme.
+Up/Down recall the prompts you have submitted this session, bash-style: Up
+walks to older entries, Down comes back, and past the newest one your unsent
+draft is restored. While the `/` command menu is open, Up/Down steer its own
+selection instead.
 
 `openrouter`, `opencode`, `lmstudio` (local, no key), and Google Gemini are
 built in; any other name is a custom OpenAI-compatible endpoint needing a

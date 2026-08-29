@@ -15,6 +15,7 @@ fn main() {
     for (workload, name) in [
         (Workload::Keystroke, "keystroke"),
         (Workload::BracketedPaste, "bracketed-paste"),
+        (Workload::PromptHistory, "prompt-history"),
         (Workload::ExitConfirmation, "exit-confirmation"),
         (Workload::StreamingMarkdown, "markdown"),
         (Workload::ToolOutput, "tool"),

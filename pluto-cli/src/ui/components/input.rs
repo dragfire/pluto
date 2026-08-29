@@ -178,6 +178,20 @@ impl Behavior for InputBehavior {
                 Vec::new()
             }
             Key::Enter => submit(screen, registry),
+            // Recall submitted prompts. Guarded by `palette_visible` so Up/Down
+            // keep steering the open palette: `InputBehavior` runs before
+            // `PaletteBehavior` in `reduce_key`, so without the guard a palette
+            // navigation key would also rewrite the composer. Overlays,
+            // approvals, and the statusline editor never reach here — the key
+            // router handles them earlier.
+            Key::Up if !screen.palette_visible() => {
+                screen.history_previous_with_registry(registry);
+                Vec::new()
+            }
+            Key::Down if !screen.palette_visible() => {
+                screen.history_next_with_registry(registry);
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -215,6 +229,108 @@ mod tests {
             assert!(!effects.contains(&UiEffect::SubmitPrompt(String::new())));
         }
         assert!(state.screen().input_chars().is_empty());
+    }
+
+    /// The full reducer key path, not just `Screen` methods: typed characters,
+    /// Enter (which records through `submit_input`, then `submit_steer` once the
+    /// model is busy), and Up/Down recall with draft restoration.
+    #[test]
+    fn up_and_down_recall_submitted_prompts_through_the_reducer() {
+        let registry = test_registry();
+        let mut state = UiState::new(registry);
+        for text in ["a", "b"] {
+            for character in text.chars() {
+                state.reduce(UiEvent::Key(Key::Char(character)));
+            }
+            state.reduce(UiEvent::Key(Key::Enter));
+        }
+        for character in "wip".chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
+        }
+
+        state.reduce(UiEvent::Key(Key::Up));
+        assert_eq!(state.screen().input_chars(), "b");
+        state.reduce(UiEvent::Key(Key::Up));
+        assert_eq!(state.screen().input_chars(), "a");
+        state.reduce(UiEvent::Key(Key::Down));
+        assert_eq!(state.screen().input_chars(), "b");
+        // Past the newest entry the draft typed before browsing returns.
+        state.reduce(UiEvent::Key(Key::Down));
+        assert_eq!(state.screen().input_chars(), "wip");
+    }
+
+    /// Regression: `InputBehavior` runs before `PaletteBehavior` in
+    /// `reduce_key`, so Up/Down with the palette open must stay palette
+    /// navigation rather than rewriting the composer with recalled history.
+    /// The `palette_visible` guard on the new arms is what keeps the existing
+    /// `palette_selection_wraps_at_both_ends` test passing.
+    #[test]
+    fn palette_navigation_wins_over_history_recall_while_open() {
+        let registry = test_registry();
+        let mut state = UiState::new(registry);
+        // Record one real prompt for recall.
+        for character in "how do i parse".chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
+        }
+        state.reduce(UiEvent::Key(Key::Enter));
+        // Open the palette on top of the busy composer.
+        for key in [Key::Char('/'), Key::Char('t')] {
+            state.reduce(UiEvent::Key(key));
+        }
+        assert!(
+            state
+                .screen()
+                .palette()
+                .is_some_and(|palette| !palette.dismissed)
+        );
+
+        state.reduce(UiEvent::Key(Key::Up));
+        assert!(
+            state
+                .screen()
+                .palette()
+                .is_some_and(|palette| !palette.dismissed),
+            "palette navigation must keep the palette open"
+        );
+        state.reduce(UiEvent::Key(Key::Down));
+        assert_eq!(
+            state.screen().input_chars(),
+            "/t",
+            "palette Up/Down must not rewrite the composer with recalled history"
+        );
+
+        // Once dismissed, Up is history recall again.
+        state.reduce(UiEvent::Key(Key::Esc));
+        state.reduce(UiEvent::Key(Key::Up));
+        assert_eq!(state.screen().input_chars(), "how do i parse");
+    }
+
+    #[test]
+    fn executing_a_command_ends_history_browsing() {
+        let registry = test_registry();
+        let mut state = UiState::new(registry);
+        for text in ["a", "b"] {
+            for character in text.chars() {
+                state.reduce(UiEvent::Key(Key::Char(character)));
+            }
+            state.reduce(UiEvent::Key(Key::Enter));
+        }
+
+        state.reduce(UiEvent::Key(Key::Up));
+        assert_eq!(state.screen().input_chars(), "b");
+
+        // Use the command entry path, including its input clearing, rather
+        // than invoking the Screen reset directly. The next Up must start at
+        // the newest entry instead of continuing from the stale cursor.
+        state.reduce(UiEvent::Key(Key::Backspace));
+        for character in "/clear".chars() {
+            state.reduce(UiEvent::Key(Key::Char(character)));
+        }
+        state.reduce(UiEvent::Key(Key::Enter));
+        assert!(state.screen().input_chars().is_empty());
+
+        state.reduce(UiEvent::Key(Key::Up));
+        assert_eq!(state.screen().input_chars(), "b");
     }
 
     #[test]

@@ -38,10 +38,20 @@ fn bracketed_paste_case() -> RenderCase {
     )
 }
 
+fn prompt_history_case() -> RenderCase {
+    RenderCase::new(
+        Workload::PromptHistory,
+        UiLayout::Transcript,
+        Size::new(120, 40),
+        registry(),
+    )
+}
+
 #[library_benchmark]
 #[bench::markdown(markdown_case())]
 #[bench::keystroke(keystroke_case())]
 #[bench::bracketed_paste(bracketed_paste_case())]
+#[bench::prompt_history(prompt_history_case())]
 fn new(case: RenderCase) -> usize {
     black_box(new_end_to_end(black_box(case)))
 }
