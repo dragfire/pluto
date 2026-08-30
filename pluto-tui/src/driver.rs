@@ -157,7 +157,22 @@ impl<B: Backend> FrameDriver<B> {
         // never reclaim it and the block is repainted below its own leaked rows.
         // The absolute path clips instead — which is what the geometry already
         // intends (`layout_from_anchor` -> `skip(clipped)`).
-        let overflowing = next_live.len() > frame.viewport.height as usize;
+        let overflow_fits = frame
+            .viewport
+            .height
+            .checked_sub(self.viewport.area().y)
+            .is_some_and(|below| next_live.len() <= below as usize);
+        // The relative path rewinds to the previously recorded live top and
+        // redraws the block downward from there, so it is only safe when the
+        // new block physically fits between that top and the pane bottom. A
+        // count-vs-height comparison alone misses this: a block that fills the
+        // pane by the numbers can still overflow when the old block was pinned
+        // below visible transcript (e.g. a full-height palette opening over a
+        // running tool), and every written row then scrolls the previous frame
+        // into native scrollback (duplicating the transcript). Clip-and-reanchor
+        // via `render_explicit` instead, which restores the transcript in
+        // scroll order before placing the block.
+        let overflowing = !overflow_fits;
         // An overflowing predecessor was clipped by `render_explicit`, so its
         // logical row count is larger than the rows that physically remain on
         // screen. `render_full` rewinds from that logical count; using it for
