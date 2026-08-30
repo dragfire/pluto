@@ -50,7 +50,7 @@ struct EditFileArgs {
     /// model has to detect and finish; here every file is resolved before any
     /// is written, so a bad anchor in the last file means nothing was written
     /// anywhere.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_files")]
     files: Option<Vec<FileEdits>>,
     /// One or more disjoint replacements. Every `old_text` is matched exactly
     /// once against the original file; edits cannot depend on or overlap one another.
@@ -131,32 +131,48 @@ where
     D: serde::Deserializer<'de>,
 {
     use serde::de::Error as _;
-    let mut value = serde_json::Value::deserialize(deserializer)?;
-    // A third accepted shape: the whole array (or object) as a JSON *string*.
-    //
-    // Small models emit stringified JSON for nested arguments routinely — a
-    // real session spent three turns on `invalid type: string "[{\"old_text\":
-    // …}]", expected struct TextEdit` and then fell back to one edit per call
-    // for the rest of its run. The meaning is not in doubt, so this is the same
-    // trade the bare-object shape already makes.
-    //
-    // Only re-dispatched when the string actually parses to a container. A
-    // string that is merely malformed stays exactly as it was, so its error
-    // still names `TextEdit` rather than becoming a confusing JSON parse error
-    // about a payload the caller did not know it had double-encoded.
+    from_edit_value(serde_json::Value::deserialize(deserializer)?).map_err(D::Error::custom)
+}
+
+/// The array-or-one dispatch, over an already-extracted value.
+///
+/// Split from the `Deserializer` entry point so the optional form can inspect
+/// the value for `null` first and still share this, rather than reimplementing
+/// the dispatch and drifting from it.
+fn from_edit_value(value: serde_json::Value) -> serde_json::Result<Vec<TextEdit>> {
+    let value = unwrap_stringified_json(value);
+    if value.is_array() {
+        serde_json::from_value(value)
+    } else {
+        serde_json::from_value(value).map(|edit: TextEdit| vec![edit])
+    }
+}
+
+/// Unwrap a container that arrived as a JSON *string*.
+///
+/// Small models double-encode nested arguments routinely — not occasionally.
+/// One observed session sent all three files of a batch this way and had every
+/// call rejected; another lost three turns to it and then stopped batching for
+/// the rest of its run. The meaning is never in doubt, so accepting it is the
+/// same trade the bare-object and camelCase leniencies already make.
+///
+/// Shared by `edits` and `files` rather than written twice: the first version
+/// of this lived inline in `edits` only, and `files` — the newer field, and the
+/// one a model reaches for on exactly the multi-file renames most likely to be
+/// double-encoded — was left rejecting the shape its sibling accepted.
+///
+/// Only unwrapped when the string actually parses to a container. A string that
+/// is merely malformed is returned untouched, so its error still names the
+/// expected type rather than becoming a JSON parse error about an encoding the
+/// caller did not know it had applied.
+fn unwrap_stringified_json(value: serde_json::Value) -> serde_json::Value {
     if let Some(text) = value.as_str()
         && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text)
         && (parsed.is_array() || parsed.is_object())
     {
-        value = parsed;
+        return parsed;
     }
-    if value.is_array() {
-        serde_json::from_value(value).map_err(D::Error::custom)
-    } else {
-        serde_json::from_value(value)
-            .map(|edit: TextEdit| vec![edit])
-            .map_err(D::Error::custom)
-    }
+    value
 }
 
 /// The same leniency for the single-file `edits`, which became optional when
@@ -169,7 +185,40 @@ fn optional_one_or_many_edits<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    one_or_many_edits(deserializer).map(Some)
+    // An explicit `null` means the same thing as omitting the field, and saying
+    // so here is what lets `normalize_shape` answer with "edits is required
+    // alongside absolute_path". Left to serde it becomes `invalid type: null,
+    // expected struct TextEdit`, which describes the encoding rather than the
+    // mistake — three calls in one session got exactly that.
+    use serde::de::Error as _;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    from_edit_value(value).map(Some).map_err(D::Error::custom)
+}
+
+/// `files`, with the same string-unwrapping and the same null handling.
+///
+/// A bare object is accepted for one file, for the reason the single-edit shape
+/// is: the request is unambiguous and rejecting it costs a whole round trip.
+fn optional_files<'de, D>(deserializer: D) -> std::result::Result<Option<Vec<FileEdits>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let value = unwrap_stringified_json(serde_json::Value::deserialize(deserializer)?);
+    if value.is_null() {
+        return Ok(None);
+    }
+    if value.is_array() {
+        serde_json::from_value(value).map_err(D::Error::custom)
+    } else {
+        serde_json::from_value(value)
+            .map(|file: FileEdits| vec![file])
+            .map_err(D::Error::custom)
+    }
+    .map(Some)
 }
 
 #[async_trait]
@@ -3478,7 +3527,7 @@ impl Runner {
             "the side at fault must be named: {error}"
         );
         assert!(error.contains("U+0020"), "{error}");
-        assert!(error.contains("Copy old_text verbatim"), "{error}");
+        assert!(error.contains("copy old_text verbatim"), "{error}");
         assert_eq!(fs::read(&path).unwrap(), before);
     }
 
@@ -3605,6 +3654,146 @@ impl Runner {
             !error.contains("Call read_file on it before editing."),
             "the plain instruction is the one read_file will refuse: {error}"
         );
+    }
+
+    /// `files` is the field a model reaches for on precisely the multi-file
+    /// renames most likely to be double-encoded, and it was left rejecting the
+    /// shape `edits` accepts. Observed live: the model reasoned its way to the
+    /// multi-file API unprompted and had the call thrown out with `invalid
+    /// type: string ..., expected a sequence`.
+    #[tokio::test]
+    async fn a_stringified_files_batch_is_accepted() {
+        let (root, ctx) = context(4096, 4096);
+        let first = root.path().join("a.rs");
+        let second = root.path().join("b.rs");
+        fs::write(&first, "use SessionId;\n").unwrap();
+        fs::write(&second, "fn f(id: SessionId) {}\n").unwrap();
+        read_whole(&ctx, &first).await;
+        read_whole(&ctx, &second).await;
+
+        // The exact shape from the transcript: the whole batch as one string.
+        let batch = format!(
+            r#"[{{"absolute_path": {first}, "edits": [{{"old_text": "SessionId", "new_text": "ConversationId", "replace_all": true}}]}}, {{"absolute_path": {second}, "edits": [{{"old_text": "SessionId", "new_text": "ConversationId", "replace_all": true}}]}}]"#,
+            first = serde_json::to_string(first.to_str().unwrap()).unwrap(),
+            second = serde_json::to_string(second.to_str().unwrap()).unwrap(),
+        );
+
+        execute(&EditFileTool, serde_json::json!({ "files": batch }), &ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(&first).unwrap(), "use ConversationId;\n");
+        assert_eq!(
+            fs::read_to_string(&second).unwrap(),
+            "fn f(id: ConversationId) {}\n"
+        );
+    }
+
+    /// One file's worth of `files` as a bare object, for the reason the
+    /// single-edit shape is accepted: unambiguous, and rejecting it costs a
+    /// whole round trip.
+    #[tokio::test]
+    async fn a_bare_files_object_is_accepted_as_a_one_file_batch() {
+        let (root, ctx) = context(1024, 1024);
+        let path = root.path().join("file");
+        fs::write(&path, "alpha\n").unwrap();
+        read_whole(&ctx, &path).await;
+
+        execute(
+            &EditFileTool,
+            serde_json::json!({
+                "files": { "absolute_path": path, "edits": [
+                    { "old_text": "alpha", "new_text": "beta" }
+                ]}
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "beta\n");
+    }
+
+    /// An explicit `null` means the field was not supplied. Left to serde it
+    /// becomes `invalid type: null, expected struct TextEdit`, which describes
+    /// the encoding rather than the mistake — three calls in one session got
+    /// exactly that and learned nothing from it.
+    #[tokio::test]
+    async fn a_null_edits_field_reports_the_missing_field_not_the_json_type() {
+        let (root, ctx) = context(1024, 1024);
+        let path = root.path().join("file");
+        fs::write(&path, "alpha\n").unwrap();
+        read_whole(&ctx, &path).await;
+
+        let error = execute(
+            &EditFileTool,
+            serde_json::json!({ "absolute_path": path, "edits": null }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("edits is required"), "{error}");
+        assert!(
+            !error.contains("invalid type: null"),
+            "the JSON type is not the mistake: {error}"
+        );
+    }
+
+    /// The advice a `Confusable` gives has to be advice `read_file` will
+    /// honour. It fires only on an unchanged file, which is exactly when a
+    /// plain read returns no content — a live session followed the old wording,
+    /// was told the file was unchanged, and abandoned edit_file for write_file.
+    #[tokio::test]
+    async fn a_confusable_recovery_asks_for_the_read_that_returns_content() {
+        let (root, ctx) = context(1024, 1024);
+        let path = root.path().join("main.rs");
+        fs::write(&path, "    let total\u{00A0}= compute();\n").unwrap();
+        read_whole(&ctx, &path).await;
+
+        let error = execute(
+            &EditFileTool,
+            serde_json::json!({
+                "absolute_path": path,
+                "edits": [{
+                    "old_text": "    let total = compute();",
+                    "new_text": "    let sum = compute();"
+                }]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("force: true"), "{error}");
+    }
+
+    /// Widening an anchor means seeing the lines around it, and this rejection
+    /// hands over the line numbers — but a plain read of an unchanged file
+    /// returns nothing, so the ranged form is the one that works.
+    #[tokio::test]
+    async fn an_ambiguous_recovery_points_at_the_ranged_read() {
+        let (root, ctx) = context(4096, 4096);
+        let path = root.path().join("file");
+        fs::write(&path, "same\nother\nsame\n").unwrap();
+        read_whole(&ctx, &path).await;
+
+        let error = execute(
+            &EditFileTool,
+            serde_json::json!({
+                "absolute_path": path,
+                "edits": [{ "old_text": "same", "new_text": "changed" }]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("start_line"), "{error}");
+        assert!(error.contains("at lines 1, 3"), "{error}");
     }
 
     /// A model that sends `edits` as a JSON *string* meant the array it wrote.

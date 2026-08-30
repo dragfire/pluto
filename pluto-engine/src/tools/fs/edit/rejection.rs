@@ -74,14 +74,27 @@ impl Recovery {
             Recovery::ReAnchor => "Re-anchor on the text above.",
             // Not "retype your anchor": when the file is the side carrying the
             // look-alike, the anchor is already correct and retyping it changes
-            // nothing. Copying the file's bytes is the reliable move either way.
+            // nothing. Copying the file's bytes is the reliable move either way
+            // — but saying so without saying *how* is a dead end, because this
+            // rejection only fires on an unchanged file and a plain read of one
+            // returns no content. A live session read the advice, called
+            // read_file, was told the file was unchanged, and abandoned
+            // edit_file for write_file.
             Recovery::RetypeAnchor => {
-                "Copy old_text verbatim from the file's own bytes rather than retyping it, or \
-                 anchor on a nearby span that contains none of the characters listed."
+                "Call read_file with force: true and copy old_text verbatim from the bytes it \
+                 returns rather than retyping it — an ordinary read reports this file unchanged \
+                 and returns no content, so it cannot give you the character. Or anchor on a \
+                 nearby span containing none of the characters listed."
             }
+            // Names the ranged read specifically. Widening an anchor means
+            // seeing the lines around it, and this rejection reports the line
+            // numbers, but a plain read of an unchanged file returns nothing —
+            // `start_line`/`end_line` is the form that still returns content.
             Recovery::WidenAnchor => {
                 "Either set replace_all: true on this hunk to replace every occurrence, or \
-                 extend old_text with surrounding context until it is unique."
+                 extend old_text with surrounding context until it is unique — read_file with \
+                 start_line and end_line around the lines above returns that context even though \
+                 the file is unchanged."
             }
             Recovery::FixBatch => "Correct the batch and retry.",
         }
