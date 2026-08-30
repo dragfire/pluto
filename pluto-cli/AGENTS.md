@@ -100,8 +100,8 @@ Scoped rules for this crate. The repo-wide rules in ../AGENTS.md still apply.
   that a new prompt still works; a same-process second prompt is useful
   cancellation coverage but is not resume coverage. For persisted state, assert
   the file *and* what the next launch does with it: a first model choice that
-  was applied for the session only left the picker reopening on every launch
-  forever, and the first session looked perfectly correct throughout.
+  was not persisted left the picker reopening on every launch forever, and the
+  first session looked perfectly correct throughout.
 - Synchronize tmux actions by polling for observable readiness at the shared
   40 ms interval. Do not type before the editable composer or target modal is
   visible, do not use fixed stabilization sleeps, and include the last pane

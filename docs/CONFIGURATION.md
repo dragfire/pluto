@@ -46,9 +46,9 @@ process, so start Pluto afterwards.
 
 A session that cannot answer a prompt says so and opens the remedy: the provider
 form when nothing is configured, the model picker when providers work and
-nothing is selected. Choosing a model with no previous default **saves** it, so
-the picker does not reopen on every launch; once a default exists, Enter applies
-for the session only and `Alt+S` saves.
+nothing is selected. Choosing a model **saves** it as the new default, so the
+picker does not reopen on every launch; `Alt+S` applies the highlighted model
+for this session only, leaving `config.toml` untouched.
 
 A `[providers.*]` section that cannot be built — a missing `base_url`, an
 unresolvable credential — costs one warning line, not the session. The providers

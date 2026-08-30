@@ -18,13 +18,9 @@ impl RegionView for ModelPickerView {
             return;
         };
         let width = ctx.width as usize;
-        let legend = if picker.persists_on_enter() {
-            PickerLegend::new("Enter save").before_navigation("Tab/Shift+Tab provider")
-        } else {
-            PickerLegend::new("Enter session")
-                .before_navigation("Tab/Shift+Tab provider")
-                .after_enter("Alt+S save")
-        };
+        let legend = PickerLegend::new("Enter save")
+            .before_navigation("Tab/Shift+Tab provider")
+            .after_enter("Alt+S session");
         render_unified_header(ctx, "Select a model ", picker.search(), legend);
 
         let mut tabs = Vec::new();

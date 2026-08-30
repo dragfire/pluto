@@ -202,8 +202,10 @@ pub(crate) fn dispatch(
         id @ (MODEL_SELECT_COMMAND | MODEL_SAVE_COMMAND) => DispatchPlan::Model {
             id: one_value(&invocation, "model requires one value")?.to_string(),
             // `/model save` is a second registered path rather than a flag, so
-            // persistence is settled by which one was invoked.
-            persist: id == MODEL_SAVE_COMMAND,
+            // persistence is settled by which one was invoked. `/model`
+            // persists the switch as the new default; `/model save` applies it
+            // for this session only.
+            persist: id != MODEL_SAVE_COMMAND,
         },
         AGENT_SELECT_COMMAND => {
             DispatchPlan::Agent(one_value(&invocation, "agent requires one value")?.to_string())
@@ -286,9 +288,8 @@ pub(crate) fn dispatch(
             // preferences can move. Its acknowledgement returns through the
             // agent event channel and is reduced as the commit event.
             //
-            // Session-scoped unless `--save` was given: a switch is an
-            // experiment by default, and `config.toml` stays the user's to
-            // edit. See the picker's key handling in `ui::overlay`.
+            // `/model` persists the switch as the new default; `/model save`
+            // is session-only. See the picker's key handling in `ui::overlay`.
             screen
                 .request_model_switch(id, None, persist)
                 .into_iter()
@@ -564,7 +565,7 @@ mod tests {
             vec![UiEffect::RequestModelSwitch {
                 id: "opencode/deepseek-v4-flash-free".into(),
                 reasoning_effort: None,
-                persist: false,
+                persist: true,
             }]
         );
         assert!(
@@ -595,7 +596,7 @@ mod tests {
             vec![UiEffect::RequestModelSwitch {
                 id: "opencode/deepseek-v4-flash-free".into(),
                 reasoning_effort: None,
-                persist: true,
+                persist: false,
             }]
         );
     }

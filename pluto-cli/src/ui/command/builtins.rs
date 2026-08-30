@@ -133,21 +133,21 @@ pub fn builtin_registry(
             command(
                 MODEL_SELECT_COMMAND,
                 &["model"],
-                "choose a model for this session",
+                "choose a model and save it as the default",
                 ArgumentSchema::Enum(EnumSchema::new(models.clone())),
             )?,
             PaletteGroup::Configure,
         ));
-        // Saving is a separate command rather than a flag on the first: the
-        // argument schema holds exactly one enum value, and widening it to
-        // carry trailing flags would change parsing for every command to give
-        // one of them an option. Two paths cost one registration and keep the
-        // difference visible in the palette.
+        // Session-only scope is a separate command rather than a flag on the
+        // first: the argument schema holds exactly one enum value, and
+        // widening it to carry trailing flags would change parsing for every
+        // command to give one of them an option. Two paths cost one
+        // registration and keep the difference visible in the palette.
         builder.register_command(grouped(
             command(
                 MODEL_SAVE_COMMAND,
                 &["model", "save"],
-                "choose a model and write it to config.toml",
+                "choose a model for this session only",
                 ArgumentSchema::Enum(EnumSchema::new(models)),
             )?,
             PaletteGroup::Configure,

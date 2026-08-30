@@ -18,9 +18,11 @@ pub const CLEAR_COMMAND: &str = "pluto.ui.clear";
 pub const EXPAND_COMMAND: &str = "pluto.ui.expand";
 pub const LAYOUT_COMMAND: &str = "pluto.ui.layout";
 pub const THEME_SELECT_COMMAND: &str = "pluto.theme.select";
+/// Selects a model and persists it as `config.toml`'s `default_model`.
 pub const MODEL_SELECT_COMMAND: &str = "pluto.model.select";
-/// Selects a model *and* writes it to `config.toml`. Distinct from
-/// [`MODEL_SELECT_COMMAND`], which is session-scoped.
+/// Selects a model for this session only, leaving `config.toml` untouched.
+/// The second registered path for `/model save`; distinct from
+/// [`MODEL_SELECT_COMMAND`], which persists.
 pub const MODEL_SAVE_COMMAND: &str = "pluto.model.save";
 pub const AGENT_SELECT_COMMAND: &str = "pluto.agent.select";
 pub const PROVIDER_ADD_COMMAND: &str = "pluto.provider.add";
