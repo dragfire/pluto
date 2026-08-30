@@ -249,7 +249,12 @@ for model in "${model_list[@]}"; do
         printf 'running %s trial %s ... ' "$model" "$trial" >&2
         # A model may legitimately fail; the run's exit status is recorded but
         # never aborts the sweep, or one bad model would hide every other row.
-        endpoint=()
+        # `endpoint=()` then `"${endpoint[@]}"` is an unbound-variable error
+        # under `set -u` in bash 3.2, which is what macOS ships — and the empty
+        # case is the *default* one, reached whenever no endpoint override is
+        # passed. Seeding the array with the first real argument keeps it
+        # non-empty, so no `${arr[@]+...}` guard is needed anywhere below.
+        endpoint=(--max-model-requests "$max_requests")
         [[ -n "$base_url" ]]    && endpoint+=(--base-url "$base_url")
         [[ -n "$provider_id" ]] && endpoint+=(--provider-id "$provider_id")
         [[ -n "$api_key_env" ]] && endpoint+=(--api-key-env "$api_key_env")
@@ -262,7 +267,6 @@ for model in "${model_list[@]}"; do
             --events "$run_dir/events.jsonl" \
             --model "$model" \
             "${endpoint[@]}" \
-            --max-model-requests "$max_requests" \
             --yolo > "$run_dir/stdout.txt" 2> "$run_dir/stderr.txt"
         status=$?
         set -e
