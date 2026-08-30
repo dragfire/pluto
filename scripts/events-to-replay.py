@@ -21,23 +21,67 @@ immediately, at no provider cost.
 What it cannot do is tell you whether a better diagnostic changes the model's
 next move: the following turn is already written. That still needs a live run.
 
-    scripts/events-to-replay.py <events.jsonl> <replay.json>
+    scripts/events-to-replay.py <events.jsonl> <replay.json> [--strip-root DIR]
 
     cargo run -p pluto-cli --bin mock-llm -- --fixture <replay.json> --untamed
     # --untamed is required: taming redirects edit_file at a scratch directory,
     # which is right for replaying an old session against your real tree and
     # exactly wrong when edit_file is the thing under test.
+
+Absolute workspace paths are rewritten to relative ones. A model may address
+files either way, and one that used absolute paths recorded the *original*
+workspace — which the replay, running somewhere else, rejects with "resolves
+outside workspace root", turning every edit into a failure that never happened
+live. Tool paths resolve against the workspace root anyway, so relative paths
+replay anywhere. `--strip-root` overrides the directory to strip; by default it
+is the `ws` beside the events log, which is where the bench puts it.
 """
 
 import json
 import sys
 
 
+def relativize(args: str, strip_root: str | None) -> str:
+    """Rewrite `<strip_root>/x` to `x` inside a recorded tool-call argument blob.
+
+    Done on the raw JSON *text*, not on parsed fields, because the path can
+    appear anywhere a model chose to put it — `absolute_path`, a nested `files`
+    entry, or inside an anchor quoting a diagnostic. A workspace path contains
+    no character JSON escapes, so substring replacement over the encoded form is
+    safe and needs no schema knowledge.
+    """
+    if not strip_root:
+        return args
+    # Longest first: the bare root must not be rewritten before the
+    # root-with-separator, or `<root>/src` becomes `./src` by way of the
+    # shorter match.
+    out = args.replace(f"{strip_root}/", "")
+    return out.replace(strip_root, ".")
+
+
 def main() -> int:
-    if len(sys.argv) != 3:
+    argv = sys.argv[1:]
+    strip_root = None
+    if "--strip-root" in argv:
+        at = argv.index("--strip-root")
+        try:
+            strip_root = argv[at + 1]
+        except IndexError:
+            print("--strip-root needs a directory", file=sys.stderr)
+            return 2
+        del argv[at : at + 2]
+    if len(argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    source, destination = sys.argv[1], sys.argv[2]
+    source, destination = argv[0], argv[1]
+
+    import os
+
+    if strip_root is None:
+        candidate = os.path.join(os.path.dirname(os.path.abspath(source)), "ws")
+        if os.path.isdir(candidate):
+            strip_root = candidate
+    strip_root = os.path.abspath(strip_root) if strip_root else None
 
     events = []
     for line in open(source, encoding="utf-8"):
@@ -82,7 +126,7 @@ def main() -> int:
                 {
                     "id": event.get("id", ""),
                     "name": event.get("name", ""),
-                    "args": event.get("args", "{}"),
+                    "args": relativize(event.get("args", "{}"), strip_root),
                 }
             )
         elif kind == "tool_result":
