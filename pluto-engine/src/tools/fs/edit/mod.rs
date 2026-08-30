@@ -104,6 +104,11 @@ struct TextEdit {
     /// authoring one unique anchor per call site — the thing this tool is
     /// hardest to use for. Zero occurrences is still a failure: this relaxes
     /// the uniqueness requirement, not the existence one.
+    ///
+    /// It repeats `old_text` exactly as given, so for a rename `old_text`
+    /// should be the bare symbol. A whole line like `let total = compute();`
+    /// occurs once even when the symbol occurs five times, and setting this on
+    /// it changes one line and looks like the flag was ignored.
     #[serde(default, alias = "replaceAll")]
     replace_all: bool,
 }
@@ -118,15 +123,33 @@ struct TextEdit {
 /// leniency added to save a model one round trip cannot pay for itself by
 /// making every genuine typo unreadable.
 ///
-/// The two shapes are disjoint at the JSON type level, so peeking at the value
-/// is a total discrimination, and deserializing the concrete type afterwards
-/// lets serde's own error through intact.
+/// The shapes are disjoint at the JSON type level, so peeking at the value is a
+/// total discrimination, and deserializing the concrete type afterwards lets
+/// serde's own error through intact.
 fn one_or_many_edits<'de, D>(deserializer: D) -> std::result::Result<Vec<TextEdit>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     use serde::de::Error as _;
-    let value = serde_json::Value::deserialize(deserializer)?;
+    let mut value = serde_json::Value::deserialize(deserializer)?;
+    // A third accepted shape: the whole array (or object) as a JSON *string*.
+    //
+    // Small models emit stringified JSON for nested arguments routinely — a
+    // real session spent three turns on `invalid type: string "[{\"old_text\":
+    // …}]", expected struct TextEdit` and then fell back to one edit per call
+    // for the rest of its run. The meaning is not in doubt, so this is the same
+    // trade the bare-object shape already makes.
+    //
+    // Only re-dispatched when the string actually parses to a container. A
+    // string that is merely malformed stays exactly as it was, so its error
+    // still names `TextEdit` rather than becoming a confusing JSON parse error
+    // about a payload the caller did not know it had double-encoded.
+    if let Some(text) = value.as_str()
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text)
+        && (parsed.is_array() || parsed.is_object())
+    {
+        value = parsed;
+    }
     if value.is_array() {
         serde_json::from_value(value).map_err(D::Error::custom)
     } else {
@@ -692,11 +715,82 @@ fn fold_confusable(ch: char) -> Option<char> {
 }
 
 /// Zero-width characters vanish; look-alikes fold; everything else is itself.
-fn fold_confusables(text: &str) -> String {
-    text.chars()
-        .filter(|ch| !matches!(ch, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
-        .map(|ch| fold_confusable(ch).unwrap_or(ch))
-        .collect()
+///
+/// Returns the folded text alongside a map from each of its byte offsets back
+/// to the offset it came from, which is what lets a fold-match be reported
+/// against the real span in the file. Folding is per character, so the map is
+/// exact — unlike the length of the folded string, which is not the original's.
+fn fold_confusables(text: &str) -> (String, Vec<usize>) {
+    let mut folded = String::with_capacity(text.len());
+    let mut origins = Vec::with_capacity(text.len());
+    for (offset, ch) in text.char_indices() {
+        let Some(replacement) = fold_confusable(ch) else {
+            continue;
+        };
+        let before = folded.len();
+        folded.push(replacement);
+        origins.resize(before + replacement.len_utf8(), offset);
+    }
+    (folded, origins)
+}
+
+/// Describe how two spans that fold alike actually differ, anchor side first.
+///
+/// Walks both in parallel, skipping the zero-width characters that folding
+/// dropped, so each surviving pair is a genuine correspondence. Reports at most
+/// [`CONFUSABLE_ECHO_LIMIT`] distinct differences: a model that fixes three
+/// fixes the rest.
+fn describe_confusable_differences(anchor: &str, file_span: &str) -> Vec<String> {
+    let zero_width = |ch: &char| fold_confusable(*ch).is_none();
+    let mut anchor_chars = anchor.chars().peekable();
+    let mut file_chars = file_span.chars().peekable();
+    let mut differences: Vec<String> = Vec::new();
+    loop {
+        // Zero-width characters have no counterpart, so they are reported where
+        // they sit rather than paired off against a real character.
+        while anchor_chars.peek().is_some_and(zero_width) {
+            let ch = anchor_chars.next().expect("peeked");
+            push_unique(
+                &mut differences,
+                format!(
+                    "your anchor has U+{:04X}, a zero-width character the file does not have",
+                    ch as u32
+                ),
+            );
+        }
+        while file_chars.peek().is_some_and(zero_width) {
+            let ch = file_chars.next().expect("peeked");
+            push_unique(
+                &mut differences,
+                format!(
+                    "the file has U+{:04X}, a zero-width character your anchor does not have",
+                    ch as u32
+                ),
+            );
+        }
+        match (anchor_chars.next(), file_chars.next()) {
+            (Some(from_anchor), Some(from_file)) if from_anchor != from_file => push_unique(
+                &mut differences,
+                format!(
+                    "your anchor has U+{:04X} ('{}') where the file has U+{:04X} ('{}')",
+                    from_anchor as u32,
+                    from_anchor.escape_debug(),
+                    from_file as u32,
+                    from_file.escape_debug()
+                ),
+            ),
+            (Some(_), Some(_)) => {}
+            _ => break,
+        }
+    }
+    differences.truncate(CONFUSABLE_ECHO_LIMIT);
+    differences
+}
+
+fn push_unique(differences: &mut Vec<String>, described: String) {
+    if !differences.contains(&described) {
+        differences.push(described);
+    }
 }
 
 /// Probe for an anchor that differs from the file only in characters that
@@ -707,44 +801,37 @@ fn fold_confusables(text: &str) -> String {
 /// *look* the same, so a model re-reads, sees no difference, and re-sends the
 /// same bytes. Naming the codepoints is the only escape.
 fn explain_confusable_anchor(text: &str, old_text: &str, index: usize) -> Option<Rejection> {
-    let folded_old = fold_confusables(old_text);
-    // Nothing was folded, so a fold-match would be an exact match, which the
-    // caller already ruled out. Skip the work.
-    if folded_old == old_text {
+    let (folded_old, _) = fold_confusables(old_text);
+    let (folded_text, origins) = fold_confusables(text);
+    // Neither side carries a look-alike, so folding changed nothing and a
+    // fold-match would just be the exact match the caller already ruled out.
+    //
+    // Testing *both* sides is the whole point. An earlier version tested only
+    // the anchor and returned here whenever the anchor was clean — which is the
+    // common case, not the rare one: models type ASCII, and it is files that
+    // acquire non-breaking spaces and curly quotes from editors, documentation,
+    // and paste. A live session hit exactly that, got a bare "not found", and
+    // spent six turns guessing at the whitespace.
+    if folded_old == old_text && folded_text == text {
         return None;
     }
-    let folded_text = fold_confusables(text);
     let mut hits = folded_text.match_indices(&folded_old);
     let (at, _) = hits.next()?;
     if hits.next().is_some() {
         return None;
     }
-    // Reported against the folded text. Folding preserves line breaks and drops
-    // only zero-width characters, so it cannot move a line boundary — the line
-    // number is the same in both.
-    let first_line = line_of(&folded_text, at);
-    let mut differences: Vec<String> = Vec::new();
-    for ch in old_text.chars() {
-        let described = match fold_confusable(ch) {
-            None => format!(
-                "U+{:04X} (a zero-width character) where the file has nothing",
-                ch as u32
-            ),
-            Some(folded) if folded != ch => format!(
-                "U+{:04X} where the file has U+{:04X} ('{folded}')",
-                ch as u32, folded as u32
-            ),
-            Some(_) => continue,
-        };
-        if !differences.contains(&described) {
-            differences.push(described);
-        }
-    }
-    differences.truncate(CONFUSABLE_ECHO_LIMIT);
+    // Mapped back through `origins`, not measured on the folded text: dropping
+    // a zero-width character shifts every offset after it, so the folded
+    // offsets are not the file's.
+    let from = origins[at];
+    let to = origins
+        .get(at + folded_old.len())
+        .copied()
+        .unwrap_or(text.len());
     Some(Rejection::Confusable {
         index,
-        first_line,
-        differences,
+        first_line: line_of(text, from),
+        differences: describe_confusable_differences(old_text, &text[from..to]),
     })
 }
 
@@ -1287,13 +1374,16 @@ fn plan_file(
             // cleanly" is unreadable when three files each have an edits[0],
             // and a model acting on the unqualified sentence would re-send the
             // wrong file's hunks.
-            let scope = if single_file {
-                String::new()
+            // "anywhere" only when there is more than one file for it to mean
+            // anything about; on a single-file batch it reads as if something
+            // elsewhere might have been at risk.
+            let (scope, breadth) = if single_file {
+                (String::new(), "")
             } else {
-                format!(" for {}", target.as_path().display())
+                (format!(" for {}", target.as_path().display()), " anywhere")
             };
             message.push_str(&format!(
-                "\nNothing was written anywhere. edits[{indices}]{scope} resolved cleanly and can \
+                "\nNothing was written{breadth}. edits[{indices}]{scope} resolved cleanly and can \
                  be re-sent unchanged; only the hunks named above need correcting."
             ));
         }
@@ -3383,10 +3473,199 @@ impl Runner {
         .to_string();
 
         assert!(error.contains("look-alike characters"), "{error}");
-        assert!(error.contains("U+00A0"), "{error}");
+        assert!(
+            error.contains("your anchor has U+00A0"),
+            "the side at fault must be named: {error}"
+        );
         assert!(error.contains("U+0020"), "{error}");
-        assert!(error.contains("Retype old_text"), "{error}");
+        assert!(error.contains("Copy old_text verbatim"), "{error}");
         assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    /// The direction that actually occurs, and the one the first version of
+    /// this probe could not see: the *file* carries the non-breaking space and
+    /// the model types clean ASCII. Models emit ASCII; files acquire look-alikes
+    /// from editors, rendered docs, and paste.
+    ///
+    /// Observed live — a free-tier model spent six turns and three failed edits
+    /// on exactly this, never identified the character, and recovered only by
+    /// blindly shortening its anchor.
+    #[tokio::test]
+    async fn a_confusable_in_the_file_is_named_when_the_anchor_is_clean() {
+        let (root, ctx) = context(1024, 1024);
+        let path = root.path().join("main.rs");
+        // The file has the NBSP, exactly as the live fixture did.
+        fs::write(
+            &path,
+            "fn main() {\n    let total\u{00A0}= compute();\n    println!(\"{}\", total);\n}\n",
+        )
+        .unwrap();
+        read_whole(&ctx, &path).await;
+        let before = fs::read(&path).unwrap();
+
+        let error = execute(
+            &EditFileTool,
+            serde_json::json!({
+                "absolute_path": path,
+                "edits": [{
+                    "old_text": "    let total = compute();",
+                    "new_text": "    let sum = compute();"
+                }]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("look-alike characters"), "{error}");
+        assert!(
+            error.contains("the file has U+00A0"),
+            "the file is the side at fault here: {error}"
+        );
+        assert!(error.contains("line 2"), "{error}");
+        assert!(
+            !error.contains("your anchor has U+00A0"),
+            "must not blame the anchor, which is correct ASCII: {error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    /// Zero-width characters are *dropped* by folding, so every folded offset
+    /// after one is smaller than the file offset it came from. The match has to
+    /// be mapped back through the origin table; measuring the span on the
+    /// folded text slices the file at the wrong place, and — because the shift
+    /// lands mid-character — panics the worker rather than merely misreporting.
+    ///
+    /// Drawn from the code, not from a known failure: no other test puts a
+    /// zero-width character *before* the match, which is the only arrangement
+    /// that makes the two offset spaces disagree.
+    #[tokio::test]
+    async fn a_zero_width_character_before_the_match_does_not_shift_the_span() {
+        let (root, ctx) = context(4096, 4096);
+        let path = root.path().join("file");
+        // Four zero-width spaces on line 1 — twelve bytes that folding removes
+        // — then the real target on line 2, with an NBSP in the file.
+        fs::write(
+            &path,
+            "// \u{200B}\u{200B}\u{200B}\u{200B}x\nlet total\u{00A0}= 1;\n",
+        )
+        .unwrap();
+        read_whole(&ctx, &path).await;
+
+        let error = execute(
+            &EditFileTool,
+            serde_json::json!({
+                "absolute_path": path,
+                "edits": [{ "old_text": "let total = 1;", "new_text": "let sum = 1;" }]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            !error.contains("worker failed"),
+            "the worker panicked slicing the file: {error}"
+        );
+        assert!(error.contains("look-alike characters"), "{error}");
+        assert!(
+            error.contains("line 2"),
+            "the match is on line 2 of the file, not of the folded text: {error}"
+        );
+        assert!(error.contains("the file has U+00A0"), "{error}");
+    }
+
+    /// `Absent` fires precisely when the file has *not* changed, which is when
+    /// `read_file` suppresses its content and asks for `force: true`. Telling
+    /// the model to "call read_file" there sends it into a loop against our own
+    /// deduplication.
+    #[tokio::test]
+    async fn an_absent_anchor_asks_for_a_forced_read_not_a_plain_one() {
+        let (root, ctx) = context(1024, 1024);
+        let path = root.path().join("file");
+        fs::write(&path, "alpha\n").unwrap();
+        read_whole(&ctx, &path).await;
+
+        let error = execute(
+            &EditFileTool,
+            serde_json::json!({
+                "absolute_path": path,
+                "edits": [{ "old_text": "gamma", "new_text": "delta" }]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("force: true"), "{error}");
+        assert!(
+            !error.contains("Call read_file on it before editing."),
+            "the plain instruction is the one read_file will refuse: {error}"
+        );
+    }
+
+    /// A model that sends `edits` as a JSON *string* meant the array it wrote.
+    /// Observed live: three turns lost to `invalid type: string`, after which
+    /// the model gave up on batching for the rest of the session.
+    #[tokio::test]
+    async fn a_stringified_edits_array_is_accepted() {
+        let (root, ctx) = context(1024, 1024);
+        let path = root.path().join("file");
+        fs::write(&path, "alpha beta\n").unwrap();
+        read_whole(&ctx, &path).await;
+
+        for edits in [
+            // The array shape, double-encoded — what the live model sent.
+            serde_json::json!(
+                r#"[{"old_text": "alpha", "new_text": "ALPHA"}, {"old_text": "beta", "new_text": "BETA"}]"#
+            ),
+            // And the single-object shape, double-encoded.
+            serde_json::json!(r#"{"old_text": "alpha beta", "new_text": "ALPHA BETA"}"#),
+        ] {
+            fs::write(&path, "alpha beta\n").unwrap();
+            read_whole(&ctx, &path).await;
+            execute(
+                &EditFileTool,
+                serde_json::json!({ "absolute_path": path, "edits": edits }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "ALPHA BETA\n");
+        }
+    }
+
+    /// The leniency must not swallow a genuine mistake. A string that is not
+    /// JSON at all, and one that parses but is the wrong shape, must still fail
+    /// with a message about `TextEdit` rather than about JSON parsing.
+    #[tokio::test]
+    async fn a_string_that_is_not_an_edit_list_still_fails_clearly() {
+        let (root, ctx) = context(1024, 1024);
+        let path = root.path().join("file");
+        fs::write(&path, "alpha\n").unwrap();
+        read_whole(&ctx, &path).await;
+
+        for edits in [
+            serde_json::json!("rename alpha to beta"),
+            serde_json::json!(r#"[{"old_text": "alpha", "new_txt": "beta"}]"#),
+        ] {
+            let error = execute(
+                &EditFileTool,
+                serde_json::json!({ "absolute_path": path, "edits": edits }),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("TextEdit") || error.contains("new_txt"),
+                "{edits} gave an unhelpful error: {error}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\n");
     }
 
     #[tokio::test]

@@ -33,6 +33,16 @@ pub(super) enum Recovery {
     ReReadWhole,
     /// This hunk's work is already in the file; the batch is otherwise fine.
     DropHunk,
+    /// Re-read, but the plain instruction is a dead end here.
+    ///
+    /// `read_file` suppresses the content of a file this session has already
+    /// read and that has not changed, telling the caller to pass `force: true`.
+    /// [`Rejection::Absent`] fires precisely when the file is unchanged, so
+    /// "call read_file on it" sent the model into a loop against our own
+    /// deduplication — three reads in one observed session before it worked out
+    /// `force` for itself. The rejection knows the file is unchanged; it should
+    /// spend that knowledge here.
+    ReReadForce,
     /// The anchor is close but not exact.
     ReAnchor,
     /// The anchor differs from the file only in characters that render
@@ -50,6 +60,11 @@ impl Recovery {
     fn instruction(self) -> &'static str {
         match self {
             Recovery::ReRead => "Call read_file on it before editing.",
+            Recovery::ReReadForce => {
+                "Call read_file with force: true on it — this session has already read this file \
+                 and it has not changed, so an ordinary read reports it unchanged and returns no \
+                 content, which cannot show you why the anchor missed."
+            }
             Recovery::ReReadWhole => {
                 "Call read_file with include_metadata: true before editing — a read that stopped \
                  short of the end of the file, whether ranged or cut off by the output budget, \
@@ -57,9 +72,12 @@ impl Recovery {
             }
             Recovery::DropHunk => "Omit this hunk and retry the rest.",
             Recovery::ReAnchor => "Re-anchor on the text above.",
+            // Not "retype your anchor": when the file is the side carrying the
+            // look-alike, the anchor is already correct and retyping it changes
+            // nothing. Copying the file's bytes is the reliable move either way.
             Recovery::RetypeAnchor => {
-                "Retype old_text using the plain ASCII characters listed, or anchor on a \
-                 neighbouring line that contains none of them."
+                "Copy old_text verbatim from the file's own bytes rather than retyping it, or \
+                 anchor on a nearby span that contains none of the characters listed."
             }
             Recovery::WidenAnchor => {
                 "Either set replace_all: true on this hunk to replace every occurrence, or \
@@ -164,7 +182,12 @@ impl Rejection {
     pub(super) fn recovery(&self) -> Recovery {
         match self {
             Rejection::NeverRead => Recovery::ReReadWhole,
-            Rejection::Stale { .. } | Rejection::Absent { .. } => Recovery::ReRead,
+            // Split deliberately. `Stale` means the file *did* change, so an
+            // ordinary read returns the new content and `force` would be noise.
+            // `Absent` means it did not, which is exactly when a plain read
+            // returns nothing.
+            Rejection::Stale { .. } => Recovery::ReRead,
+            Rejection::Absent { .. } => Recovery::ReReadForce,
             Rejection::AlreadyApplied { .. } | Rejection::NoOpHunk { .. } => Recovery::DropHunk,
             Rejection::WhitespaceDrift { .. } | Rejection::PartialAnchor { .. } => {
                 Recovery::ReAnchor
@@ -262,10 +285,10 @@ impl Rejection {
                 differences,
             } => format!(
                 "edits[{index}]: old_text not found in {path}, but it matches line {first_line} \
-                 once look-alike characters are folded. Your anchor has {} — these render \
-                 identically to the file's characters, so the two look the same and re-reading \
-                 will not show you the difference",
-                differences.join(", ")
+                 once look-alike characters are folded: {}. These render identically, so the \
+                 anchor and the file look the same on screen and re-reading will not show you \
+                 the difference",
+                differences.join("; ")
             ),
             Rejection::Overlap { first, second } => {
                 format!("edits[{first}] and edits[{second}] overlap")
