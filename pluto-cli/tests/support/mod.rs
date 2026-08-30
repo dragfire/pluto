@@ -429,6 +429,12 @@ impl TmuxSession {
     pub fn send_escape(&self) -> Result<(), String> {
         self.send_key("Escape")
     }
+    pub fn send_up(&self) -> Result<(), String> {
+        self.send_key("Up")
+    }
+    pub fn send_down(&self) -> Result<(), String> {
+        self.send_key("Down")
+    }
     pub fn send_ctrl_c(&self) -> Result<(), String> {
         self.send_key("C-c")
     }

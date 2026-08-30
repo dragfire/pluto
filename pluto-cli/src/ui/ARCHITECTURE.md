@@ -120,7 +120,11 @@ objects such as `InputBehavior` and `PaletteBehavior`. Behaviors mutate the
 centralized `Screen` through its methods and return `UiEffect`s; `main.rs`
 executes effects that touch the runner, database, preferences, theme, or
 process lifetime. This keeps component extraction from splitting ownership of
-input and palette invariants across multiple state owners.
+input and palette invariants across multiple state owners. `InputBehavior`
+also maps Up/Down to session-scoped prompt recall
+(`Screen::history_previous_with_registry`/
+`history_next_with_registry`, guarded by `palette_visible` so an open palette
+keeps steering its own selection).
 
 ## Encoding: from spans to terminal bytes
 

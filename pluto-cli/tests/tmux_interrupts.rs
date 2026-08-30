@@ -385,6 +385,92 @@ async fn choosing_the_first_model_is_saved_and_the_next_launch_skips_the_picker(
     assert_eq!(second.wait_for_exit(TIMEOUT).unwrap(), 0);
 }
 
+/// Prompt history depends on the terminal adapter delivering real arrow keys,
+/// not only on the reducer's enum-level tests. Assert the visible composer at
+/// each step, using the last composer row so matching cemented prompt echoes
+/// in scrollback cannot satisfy the check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_history_recall_uses_real_terminal_arrows() {
+    if !require_tmux("tmux prompt history") {
+        return;
+    }
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(text_reply_sse("answer")),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let session = launch_openai(
+        IsolatedHome::openai(&format!("{}/v1", mock_server.uri())),
+        workspace(),
+        Vec::new(),
+    );
+    wait_for_initial_composer(&session);
+
+    session.send_text("first prompt").unwrap();
+    session.send_enter().unwrap();
+    wait_for_request_count(&mock_server, 1, &session).await;
+    let first = session.capture_until(TIMEOUT, turn_idle_with("answer"));
+    assert!(
+        turn_idle_with("answer")(&first),
+        "first prompt did not settle:\n{first}"
+    );
+
+    session.send_text("second prompt").unwrap();
+    session.send_enter().unwrap();
+    wait_for_request_count(&mock_server, 2, &session).await;
+    let second = session.capture_until(TIMEOUT, turn_idle_with("answer"));
+    assert!(
+        turn_idle_with("answer")(&second),
+        "second prompt did not settle:\n{second}"
+    );
+
+    session.send_up().unwrap();
+    let recalled_second = session.capture_until(TIMEOUT, |pane| {
+        last_composer_line(pane).is_some_and(|line| line.contains("second prompt"))
+    });
+    assert!(
+        last_composer_line(&recalled_second).is_some_and(|line| line.contains("second prompt")),
+        "first Up did not recall the newest prompt in the composer:\n{recalled_second}"
+    );
+
+    session.send_up().unwrap();
+    let recalled_first = session.capture_until(TIMEOUT, |pane| {
+        last_composer_line(pane).is_some_and(|line| line.contains("first prompt"))
+    });
+    assert!(
+        last_composer_line(&recalled_first).is_some_and(|line| line.contains("first prompt")),
+        "second Up did not walk to the older prompt:\n{recalled_first}"
+    );
+
+    session.send_down().unwrap();
+    let walked_forward = session.capture_until(TIMEOUT, |pane| {
+        last_composer_line(pane).is_some_and(|line| line.contains("second prompt"))
+    });
+    assert!(
+        last_composer_line(&walked_forward).is_some_and(|line| line.contains("second prompt")),
+        "Down did not walk back toward the newest prompt:\n{walked_forward}"
+    );
+
+    session.send_down().unwrap();
+    let restored_draft = session.capture_until(TIMEOUT, |pane| {
+        last_composer_line(pane)
+            .is_some_and(|line| !line.contains("first prompt") && !line.contains("second prompt"))
+    });
+    assert!(
+        last_composer_line(&restored_draft)
+            .is_some_and(|line| !line.contains("first prompt") && !line.contains("second prompt")),
+        "Down past the newest prompt did not restore the empty draft:\n{restored_draft}"
+    );
+
+    exit_cleanly(&session);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn escape_cancels_provider_request_and_permits_another_prompt() {
     if !require_tmux("tmux Escape cancellation regression") {
@@ -1231,6 +1317,10 @@ fn wait_for_initial_composer(session: &TmuxSession) {
         initial.contains("│ ❯"),
         "editable composer did not appear:\n{initial}"
     );
+}
+
+fn last_composer_line(pane: &str) -> Option<&str> {
+    pane.lines().rev().find(|line| line.contains("│ ❯"))
 }
 
 fn cancelled_turn_is_idle(pane: &str) -> bool {

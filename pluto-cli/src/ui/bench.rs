@@ -9,7 +9,7 @@ use pluto_engine::config::ModelDescriptor;
 use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
-use crate::ui::contract::{Reducer, UiEvent};
+use crate::ui::contract::{Key, Reducer, UiEvent, PlutoEvent};
 use crate::ui::provider_setup::ProviderOption;
 use crate::ui::screen::{ActivityDetail, Screen, UiLayout};
 use crate::ui::state::{ConfigDefaults, UiState};
@@ -63,6 +63,9 @@ pub enum Workload {
     /// frame path. This is intentionally one event: the terminal adapter no
     /// longer turns each pasted character into a separate repaint.
     BracketedPaste,
+    /// Repeated prompt submission, recall navigation, and draft restoration
+    /// through the production reducer and frame driver.
+    PromptHistory,
     /// First Ctrl-C while a slash palette is open: preserve the transient UI
     /// and composer while adding the timed exit-confirmation row.
     ExitConfirmation,
@@ -203,6 +206,7 @@ impl RenderCase {
             Workload::BracketedPaste => {
                 screen.input = BRACKETED_PASTE_TEXT.to_string();
             }
+            Workload::PromptHistory => {}
             Workload::ExitConfirmation => {
                 screen.set_input_with_registry("/theme", &registry);
                 screen.arm_exit_confirmation(
@@ -763,6 +767,9 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
     if case.workload == Workload::BracketedPaste {
         return new_bracketed_paste_cycle(case.registry, case.screen.layout, case.size);
     }
+    if case.workload == Workload::PromptHistory {
+        return new_prompt_history_cycle(case.registry, case.screen.layout, case.size);
+    }
     if case.workload == Workload::Resize {
         return new_resize_cycle(case);
     }
@@ -918,6 +925,54 @@ fn new_bracketed_paste_cycle(
     driver
         .render(&frame, &RenderFrame::default())
         .expect("virtual frame driver");
+    driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
+}
+
+fn new_prompt_history_cycle(registry: Arc<CommandRegistry>, layout: UiLayout, size: Size) -> usize {
+    let mut state = UiState::new(registry);
+    state.apply_config(ConfigDefaults {
+        layout: Some(layout),
+        ..ConfigDefaults::default()
+    });
+    let compiler = FrameCompiler::new(Theme::dark());
+    let mut driver = FrameDriver::new(VirtualTerminal::new(size.width, size.height));
+    let mut previous = RenderFrame::default();
+
+    let mut repaint = |state: &mut UiState, previous: &mut RenderFrame| {
+        let frame = compiler.compile_layout(
+            state.render_frame(compiler.theme(), size.width, size.height),
+            size,
+        );
+        driver
+            .render(&frame, previous)
+            .expect("virtual prompt-history frame");
+        *previous = frame;
+    };
+
+    for prompt in ["first prompt", "second prompt"] {
+        for character in prompt.chars() {
+            drop(state.reduce(UiEvent::Key(Key::Char(character))));
+            repaint(&mut state, &mut previous);
+        }
+        drop(state.reduce(UiEvent::Key(Key::Enter)));
+        repaint(&mut state, &mut previous);
+        drop(state.reduce(UiEvent::App(PlutoEvent::Agent(
+            AgentEvent::PromptTurnComplete {
+                response: String::new(),
+            },
+        ))));
+        repaint(&mut state, &mut previous);
+    }
+
+    for character in "unsent draft".chars() {
+        drop(state.reduce(UiEvent::Key(Key::Char(character))));
+        repaint(&mut state, &mut previous);
+    }
+    for key in [Key::Up, Key::Up, Key::Down, Key::Down] {
+        drop(state.reduce(UiEvent::Key(key)));
+        repaint(&mut state, &mut previous);
+    }
+
     driver.backend().scrollback_lines().len() + driver.backend().visible_lines().len()
 }
 
@@ -1373,6 +1428,18 @@ mod tests {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::CompactActivityQuietModel,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            registry,
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn prompt_history_workload_runs_through_the_production_reducer() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::PromptHistory,
             UiLayout::Transcript,
             Size::new(120, 40),
             registry,
