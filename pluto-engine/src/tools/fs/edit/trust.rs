@@ -10,12 +10,23 @@
 //!
 //! ```text
 //!   ┌──────────┐   a whole-file read, a write, or a   ┌────────────┐
-//!   │ Unknown  │ ──────── completed edit ───────────► │  Known{d}  │ ──┐
+//!   │ Unknown  │ ──────── completed edit ───────────► │   Seen{d}  │ ──┐
 //!   └──────────┘                                      └────────────┘ ◄─┘
-//!        ▲                                                  │  a later record
-//!        └──── the ledger has no entry (never read, or ─────┘  supersedes
+//!        ▲     │                                            │  a later record
+//!        │     │  a ranged read that reached EOF       ┌────────────┐  supersedes
+//!        │     └──── (revision recorded, bytes ──────► │Revision{d} │ ──┐
+//!        │            never shown)                     └────────────┘ ◄─┘
+//!        └──── the ledger has no entry (never read, or
 //!              a history trim forgot the read)
 //! ```
+//!
+//! `Seen` and `Revision` both reach [`Verdict::Trusted`] on a digest match.
+//! That is a decision, not an oversight: anchors are content-addressed, so an
+//! anchor a model formed inside a window either matches the whole file exactly
+//! once or is refused as absent or ambiguous — unseen regions cannot be hit by
+//! accident, and the digest still pins the revision. The two are kept apart so
+//! the *rejection* path can say the file was only ever read as a window, and so
+//! that a future change of mind here fails a test rather than passing silently.
 //!
 //! Two things are deliberately *not* states here.
 //!
@@ -33,10 +44,13 @@
 /// What this session knows about one path's contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Trust {
-    /// No whole-file read and no write: nothing to believe an anchor against.
+    /// No read of any kind and no write: nothing to believe an anchor against.
     Unknown,
     /// The session has seen exactly the bytes hashing to `digest`.
-    Known { digest: String },
+    Seen { digest: String },
+    /// The session knows the file hashes to `digest` but was never shown its
+    /// bytes — a ranged read that reached end-of-file records exactly this.
+    Revision { digest: String },
 }
 
 /// What the ledger recorded for a path, as a state.
@@ -46,11 +60,21 @@ pub(super) enum Trust {
 /// just construction — a table asserting that would be ceremony, and the
 /// interesting logic is all in [`verdict`].
 impl Trust {
-    pub(super) fn from_ledger(digest: Option<String>) -> Self {
-        match digest {
-            Some(digest) => Trust::Known { digest },
-            None => Trust::Unknown,
+    /// `visible` is the ledger's own content-visibility flag; it is meaningless
+    /// without a digest, so it is only read when one is present.
+    pub(super) fn from_ledger(digest: Option<String>, visible: bool) -> Self {
+        match (digest, visible) {
+            (Some(digest), true) => Trust::Seen { digest },
+            (Some(digest), false) => Trust::Revision { digest },
+            (None, _) => Trust::Unknown,
         }
+    }
+
+    /// Whether the file's bytes were never shown, only hashed. Drives the extra
+    /// sentence on anchor rejections: a model that only saw a window has no way
+    /// to know its anchor collides with, or is missing from, the rest.
+    pub(super) fn window_only(&self) -> bool {
+        matches!(self, Trust::Revision { .. })
     }
 }
 
@@ -69,20 +93,23 @@ pub(super) enum Verdict {
 /// Judge one observation of the file against what the session knows.
 ///
 /// `caller_verified` is set when an `expected_sha256` was supplied and already
-/// matched. That is a stronger claim than the ledger's and the only route open
-/// to a caller working from ranged reads, which deliberately never record: a
-/// window says nothing about the rest of the file, but a whole-file digest the
-/// caller can state does.
+/// matched. That is a stronger claim than the ledger's, and the only route open
+/// to a caller whose reads never reached end-of-file and so recorded nothing at
+/// all: those leave [`Trust::Unknown`], which no digest comparison can rescue.
 pub(super) fn verdict(state: &Trust, found: &str, caller_verified: bool) -> Verdict {
     if caller_verified {
         return Verdict::Trusted;
     }
-    match state {
-        Trust::Unknown => Verdict::NeverRead,
-        Trust::Known { digest } if digest.eq_ignore_ascii_case(found) => Verdict::Trusted,
-        Trust::Known { digest } => Verdict::Stale {
+    let digest = match state {
+        Trust::Unknown => return Verdict::NeverRead,
+        Trust::Seen { digest } | Trust::Revision { digest } => digest,
+    };
+    if digest.eq_ignore_ascii_case(found) {
+        Verdict::Trusted
+    } else {
+        Verdict::Stale {
             read: digest.clone(),
-        },
+        }
     }
 }
 
@@ -91,15 +118,49 @@ mod tests {
     use super::*;
 
     fn known(digest: &str) -> Trust {
-        Trust::Known {
+        Trust::Seen {
+            digest: digest.to_string(),
+        }
+    }
+
+    fn revision(digest: &str) -> Trust {
+        Trust::Revision {
             digest: digest.to_string(),
         }
     }
 
     #[test]
     fn an_absent_ledger_entry_is_unknown_and_a_present_one_is_known() {
-        assert_eq!(Trust::from_ledger(None), Trust::Unknown);
-        assert_eq!(Trust::from_ledger(Some("aa".into())), known("aa"));
+        assert_eq!(Trust::from_ledger(None, true), Trust::Unknown);
+        assert_eq!(Trust::from_ledger(None, false), Trust::Unknown);
+        assert_eq!(Trust::from_ledger(Some("aa".into()), true), known("aa"));
+        assert_eq!(
+            Trust::from_ledger(Some("aa".into()), false),
+            revision("aa"),
+            "a record whose bytes were never shown must not claim they were"
+        );
+    }
+
+    /// The decision item 6 of `EDIT_TOOL_SMALL_MODEL_FRICTION.md` makes
+    /// deliberate: a ranged read that pinned the revision authorizes an edit,
+    /// because anchors are content-addressed and the digest still catches a
+    /// concurrent change. A future change of mind must fail here.
+    #[test]
+    fn a_revision_only_record_authorizes_an_edit_but_still_goes_stale() {
+        assert_eq!(verdict(&revision("aa"), "aa", false), Verdict::Trusted);
+        assert_eq!(
+            verdict(&revision("aa"), "bb", false),
+            Verdict::Stale {
+                read: "aa".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn only_a_revision_only_record_is_window_only() {
+        assert!(revision("aa").window_only());
+        assert!(!known("aa").window_only());
+        assert!(!Trust::Unknown.window_only());
     }
 
     #[test]

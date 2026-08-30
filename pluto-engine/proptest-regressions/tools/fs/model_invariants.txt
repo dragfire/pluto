@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6e1ecc4977240cc3c3c2cce792273d7943c7881c4de6060d590f1c25bbabcef5 # shrinks to ops = [ExternalMutation(1), WriteAppend(0), Edit { old: 1, new: 2 }]

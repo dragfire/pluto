@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc f9a157f785a0d4a3cac129676e3cfaa42b089fabd43fea7c2985c5d2de60e29e # shrinks to (text, _ids) = (" <0>é", [0])
+cc 8d298a53ab9ff0ac54368e46886dcd8a4af40e73ebdc27e369720f1573a853c5 # shrinks to (text, _ids) = (" \n<0>", [0])

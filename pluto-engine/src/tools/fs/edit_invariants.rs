@@ -260,8 +260,14 @@ proptest! {
     /// unique by construction, so every case walks the origin map across the
     /// generator's multi-byte characters — where an index that is not a `char`
     /// boundary panics the worker instead of reporting a near miss.
+    /// Both outcomes of that branch are legitimate now that a uniform
+    /// reindentation is applied rather than refused, and which one a given
+    /// subject takes depends on whether the generator put whitespace inside a
+    /// line or only in front of one. The invariant is not *which*: it is that
+    /// the origin map is walked without panicking and that the anchor is never
+    /// reported as merely absent, which is what a desynced map produces.
     #[test]
-    fn a_whitespace_perturbed_anchor_reports_a_near_miss_without_panicking(
+    fn a_whitespace_perturbed_anchor_resolves_or_reports_drift_without_panicking(
         (text, _ids) in file_with_tokens(),
     ) {
         // An all-whitespace file normalizes to nothing, which the probe skips.
@@ -270,18 +276,25 @@ proptest! {
         prop_assume!(anchor != text);
 
         let (_root, ctx, path) = seeded(&text);
-        let error = run_edit(
+        let outcome = run_edit(
             &ctx,
             &path,
             vec![serde_json::json!({ "old_text": anchor, "new_text": "REPLACED" })],
-        )
-        .unwrap_err();
-
-        prop_assert!(!error.contains(WORKER_PANIC), "the worker panicked: {error}");
-        prop_assert!(
-            error.contains("ignoring whitespace"),
-            "expected the drift branch, got: {error}"
         );
+
+        match outcome {
+            Ok(report) => prop_assert!(
+                report.contains("whitespace_normalized"),
+                "an auto-applied fuzzy match must say so: {report}"
+            ),
+            Err(error) => {
+                prop_assert!(!error.contains(WORKER_PANIC), "the worker panicked: {error}");
+                prop_assert!(
+                    error.contains("ignoring whitespace"),
+                    "expected the drift branch, got: {error}"
+                );
+            }
+        }
     }
 
     /// The freshness gate holds for every input: an unread file is never
@@ -371,6 +384,19 @@ proptest! {
         prop_assert!(
             error.contains('\u{2026}'),
             "an oversized echo must be elided: {error}"
+        );
+        // The echoed span is presented as text to re-anchor on, so the fact
+        // that it was cut has to be unmistakable. A bare ellipsis was not: it
+        // reads as file content, and an anchor carrying it can never match.
+        // This subject is one enormous line, so the mid-line form is the one
+        // that must appear.
+        prop_assert!(
+            error.contains("truncated mid-line"),
+            "a mid-line cut must say so: {error}"
+        );
+        prop_assert!(
+            error.contains("marker, not file text"),
+            "the truncation marker must disclaim being file content: {error}"
         );
     }
 

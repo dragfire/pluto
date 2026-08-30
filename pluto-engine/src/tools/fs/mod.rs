@@ -68,14 +68,37 @@ fn mutation_report(
     report.to_string()
 }
 
-fn atomic_persist(
-    target: &Path,
+/// Content written and fsynced beside its target, waiting to be renamed over
+/// it.
+///
+/// Split out of [`atomic_persist`] so a batch spanning several files can do all
+/// of its fallible work — writing, fsyncing, revalidating, digest-checking —
+/// before any of it becomes visible. Everything that can reasonably fail
+/// happens in [`stage`]; [`Staged::commit`] is renames, which is as close to
+/// all-or-nothing across files as a filesystem without transactions gets.
+///
+/// Dropping a `Staged` without committing deletes the temporary file, so an
+/// error partway through staging a batch leaves nothing behind.
+#[derive(Debug)]
+struct Staged<'a> {
+    target: &'a Path,
+    temporary: NamedTempFile,
+    create_new: bool,
+}
+
+/// Write `content` beside `target` and check everything that guards the rename.
+///
+/// The digest check lands here rather than in `commit` on purpose: it is the
+/// expensive part (it rehashes the file) and the part that can legitimately
+/// fail, so it belongs in the phase that is allowed to.
+fn stage<'a>(
+    target: &'a Path,
     content: &[u8],
     permissions: Option<fs::Permissions>,
     create_new: bool,
     workspace: &Path,
     expected_sha256: Option<&str>,
-) -> Result<()> {
+) -> Result<Staged<'a>> {
     let parent = target.parent().context("target has no parent directory")?;
     let mut temporary = NamedTempFile::new_in(parent)?;
     temporary.write_all(content)?;
@@ -85,14 +108,80 @@ fn atomic_persist(
     temporary.as_file().sync_all()?;
     revalidate_target(workspace, target)?;
     check_expected_digest(target, expected_sha256)?;
-    if create_new {
-        temporary.persist_noclobber(target)?;
-    } else {
-        temporary.persist(target)?;
+    Ok(Staged {
+        target,
+        temporary,
+        create_new,
+    })
+}
+
+impl Staged<'_> {
+    /// Rename the staged content over the target.
+    ///
+    /// A failure here is genuinely exceptional — the checks are done and the
+    /// bytes are on disk — which is what makes committing a batch of these in
+    /// sequence an acceptable stand-in for a transaction. The caller reports
+    /// what did and did not land; see `commit_all`.
+    fn commit(self) -> Result<()> {
+        let parent = self
+            .target
+            .parent()
+            .context("target has no parent directory")?;
+        if self.create_new {
+            self.temporary.persist_noclobber(self.target)?;
+        } else {
+            self.temporary.persist(self.target)?;
+        }
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+        #[cfg(not(unix))]
+        let _ = parent;
+        Ok(())
     }
-    #[cfg(unix)]
-    File::open(parent)?.sync_all()?;
+}
+
+/// Commit a whole batch, naming precisely what landed if one rename fails.
+///
+/// The honest failure report matters more than the impossible guarantee: this
+/// cannot roll back a rename that already succeeded, so when the improbable
+/// happens the model is told which files changed rather than being left to
+/// infer it from a bare error.
+fn commit_all(staged: Vec<Staged<'_>>) -> Result<()> {
+    let mut committed: Vec<String> = Vec::new();
+    for entry in staged {
+        let target = entry.target.display().to_string();
+        if let Err(error) = entry.commit() {
+            if committed.is_empty() {
+                return Err(error);
+            }
+            return Err(error.context(format!(
+                "the batch was applied to {} before this failure, and those writes are not \
+                 rolled back; re-read them before editing further",
+                committed.join(", ")
+            )));
+        }
+        committed.push(target);
+    }
     Ok(())
+}
+
+fn atomic_persist(
+    target: &Path,
+    content: &[u8],
+    permissions: Option<fs::Permissions>,
+    create_new: bool,
+    workspace: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<()> {
+    stage(
+        target,
+        content,
+        permissions,
+        create_new,
+        workspace,
+        expected_sha256,
+    )?
+    .commit()
 }
 
 fn revalidate_target(workspace: &Path, target: &Path) -> Result<()> {
@@ -128,12 +217,24 @@ fn validate_digest(digest: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The commit-time digest check, run inside [`atomic_persist`] immediately
+/// before the rename.
+///
+/// `expected` is not only the caller's digest: a read-modify-write tool passes
+/// the digest of the pre-image it derived its output from, so this fires for a
+/// concurrent external write as well as for a mistyped argument. The message
+/// therefore names the window rather than blaming the caller — reaching it
+/// means the file changed after this operation read it, which is exactly the
+/// write that must not be silently discarded.
 fn check_expected_digest(path: &Path, expected: Option<&str>) -> Result<()> {
     if let Some(expected) = expected {
         let actual = sha256_file(path)?;
         ensure!(
             actual.eq_ignore_ascii_case(expected),
-            "SHA-256 conflict: expected {expected}, found {actual}"
+            "SHA-256 conflict on {}: expected {expected}, found {actual}. The file changed \
+             between this operation reading it and writing it back, so nothing was written and \
+             the other change is intact. Re-read the file and redo this edit against it.",
+            path.display()
         );
     }
     Ok(())

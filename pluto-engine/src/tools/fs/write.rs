@@ -130,6 +130,14 @@ fn write_file(
         WriteMode::Overwrite => {}
     }
     let mut previous = String::new();
+    // Digest of the pre-image an append derives its output from, re-checked at
+    // the rename. See the note at `atomic_persist` in `edit/mod.rs`: the
+    // mutation lock is process-local, so without this an external append landing
+    // between the read below and the rename is silently discarded. Only
+    // `Append` needs it — `Overwrite` and `Create` do not read the pre-image to
+    // produce their output, so making them conditional on it would be a
+    // different tool.
+    let mut append_pre_image: Option<String> = None;
     let permissions = if existing {
         let metadata = fs::metadata(&target)?;
         ensure!(
@@ -137,6 +145,9 @@ fn write_file(
             "write_file supports regular files only"
         );
         let existing_bytes = fs::read(&target)?;
+        if matches!(args.mode, WriteMode::Append) {
+            append_pre_image = Some(sha256_bytes(&existing_bytes));
+        }
         previous = String::from_utf8(existing_bytes)
             .map_err(|_| anyhow::anyhow!("write_file supports UTF-8 text files only"))?;
         check_expected_digest_preflight(
@@ -166,7 +177,9 @@ fn write_file(
         permissions,
         matches!(args.mode, WriteMode::Create),
         &workspace,
-        args.expected_sha256.as_deref(),
+        append_pre_image
+            .as_deref()
+            .or(args.expected_sha256.as_deref()),
     )?;
     // Captured here, still holding the per-path mutation lock, so `/diff`
     // reports this write as one cumulative change against the session floor.
