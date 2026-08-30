@@ -216,14 +216,20 @@ fi
 [[ -n "$models" ]] || die "--models is required (comma-separated), or use --report DIR"
 
 pluto="$repo_root/target/release/pluto"
-if [[ ! -x "$pluto" ]]; then
-    printf 'building pluto (release)...\n' >&2
-    cargo build --release -p pluto-cli --bin pluto --manifest-path "$repo_root/Cargo.toml" >&2
-fi
-# Built from this checkout on purpose. `~/.cargo/bin/pluto` is whatever was last
-# installed, which during one session was two commits behind the fixes under
-# test and produced a run that looked like a regression.
-printf 'binary: %s\n' "$pluto" >&2
+# Built every run, not just when the binary is missing.
+#
+# A benchmark exists to attribute a difference in the numbers to a change in the
+# code, so running a stale binary does not merely waste time — it produces a
+# confident, wrong answer. `~/.cargo/bin/pluto` is avoided for exactly that
+# reason (it was two commits behind the fixes under test once, and the run read
+# as a regression), and an `if [[ ! -x ]]` guard here reintroduced the same
+# defect one directory over: right path, arbitrarily old contents.
+#
+# Cargo's freshness check makes this a sub-second no-op when nothing changed.
+printf 'building pluto (release)...\n' >&2
+cargo build --release -p pluto-cli --bin pluto --manifest-path "$repo_root/Cargo.toml" >&2
+[[ -x "$pluto" ]] || die "build reported success but $pluto is missing"
+printf 'binary: %s (%s)\n' "$pluto" "$(git -C "$repo_root" rev-parse --short HEAD 2>/dev/null || echo 'no git')" >&2
 
 if [[ -z "$out_dir" ]]; then
     out_dir="$repo_root/target/edit-bench/$(date +%Y%m%d-%H%M%S)"
