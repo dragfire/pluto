@@ -204,8 +204,15 @@ render_report() {
         done < "$dir/verdicts.tsv"
         printf '\n'
     fi
+    if [[ -f "$dir/manifest.json" ]]; then
+        printf 'PROVENANCE\n'
+        sed 's/^/  /' "$dir/manifest.json"
+        printf '\n'
+    fi
     printf 'Logs: %s\n' "$dir"
-    printf 'A single trial is one sample. Compare spreads, not single numbers.\n\n'
+    printf 'A single trial is one sample. Compare spreads, not single numbers.\n'
+    printf 'To retain: copy manifest.json, results.tsv and verdicts.tsv into\n'
+    printf 'docs/bench/ — never events.jsonl, which holds whole transcripts.\n\n'
 }
 
 if [[ -n "$report_only" ]]; then
@@ -242,6 +249,33 @@ oracle="$out_dir/oracle"
 mkdir -p "$oracle"
 write_oracle "$oracle"
 write_prompt "$out_dir/prompt.txt"
+
+# The provenance a reader needs to judge the numbers, written before the sweep
+# so an interrupted run still says what it was.
+#
+# Aggregates alone are not auditable: "56% failure before and after" cannot be
+# distinguished from noise without knowing it was 10 trials, which models, at
+# which commit. This file plus `results.tsv` and `verdicts.tsv` are what a
+# result is retained as — never `events.jsonl`, which holds whole transcripts
+# and whatever the provider echoed into them.
+{
+    printf '{\n'
+    printf '  "generated": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '  "commit": "%s",\n' "$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || echo unknown)"
+    printf '  "dirty": %s,\n' \
+        "$(git -C "$repo_root" diff --quiet 2>/dev/null && echo false || echo true)"
+    printf '  "models": "%s",\n' "$models"
+    printf '  "trials_per_model": %s,\n' "$trials"
+    printf '  "max_model_requests": %s,\n' "$max_requests"
+    # The env var's *name*, never its value: the key itself must not reach a
+    # file that gets committed.
+    printf '  "base_url": "%s",\n' "${base_url:-default}"
+    printf '  "provider_id": "%s",\n' "${provider_id:-default}"
+    printf '  "api_key_env": "%s",\n' "${api_key_env:-default}"
+    printf '  "sampling": "provider defaults; pluto run sets none",\n'
+    printf '  "repro": "scripts/edit-tool-bench.sh --models %s --trials %s"\n' "$models" "$trials"
+    printf '}\n'
+} > "$out_dir/manifest.json"
 
 IFS=',' read -r -a model_list <<< "$models"
 for model in "${model_list[@]}"; do
