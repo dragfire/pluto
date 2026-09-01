@@ -63,8 +63,12 @@ async fn a_first_run_offers_provider_setup_instead_of_an_unknown_provider_error(
         "the default config must name no provider it does not configure:\n{config}"
     );
     assert!(
-        !config.contains("[providers.") && config.contains("[providers]"),
-        "the default config must invent no provider section:\n{config}"
+        !config
+            .lines()
+            .any(|line| line.trim_start().starts_with("[providers."))
+            && config.contains("[providers]"),
+        "the default config must invent no provider section (commented-out \
+         examples are fine):\n{config}"
     );
 
     // Dismissing the form leaves a session that refuses prompts rather than

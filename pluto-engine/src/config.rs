@@ -47,7 +47,12 @@ pub type Result<T> = std::result::Result<T, ConfigError>;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct EngineConfig {
+    /// Defaulted so an empty or partial file still parses: a missing `[agent]`
+    /// means the same thing as the first-run template writes.
+    #[serde(default)]
     pub agent: AgentConfig,
+    /// Defaulted likewise: no endpoints is the first-run state, not an error.
+    #[serde(default)]
     pub providers: ProvidersConfig,
     /// Selectable models, keyed by the id used to choose one.
     ///
@@ -419,13 +424,28 @@ fn default_runtime_output_bytes() -> usize {
 fn default_runtime_file_bytes() -> usize {
     16 * 1024 * 1024
 }
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize)]
 pub struct AgentConfig {
     /// Which agent to use by default (e.g. "build", "plan", or a custom name).
     #[serde(default = "default_active_agent")]
     pub active: String,
     /// Which provider to use (used for reserved agents if not overridden).
+    /// Defaulted: an empty string is the "nothing chosen yet" the onboarding
+    /// flow answers, not a parse error.
+    #[serde(default)]
     pub active_provider: String,
+}
+
+/// Hand-written so the derive could not drift from the serde field defaults:
+/// `derive(Default)` sets `active` to `""`, while an `[agent]` table that
+/// omits `active` deserializes to `"build"` — one missing key, two outcomes.
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            active: default_active_agent(),
+            active_provider: String::new(),
+        }
+    }
 }
 
 fn default_active_agent() -> String {
@@ -837,6 +857,23 @@ mod tests {
     use super::*;
     use crate::agent::DEFAULT_MAX_ACTIVE_SECS;
     use crate::providers;
+
+    /// The documentation and the generated template both say every section is
+    /// optional. That is a serde property, not a prose one: an empty file, and
+    /// an `[agent]` table missing `active_provider`, must parse to the same
+    /// defaults the first-run template writes explicitly.
+    #[test]
+    fn an_empty_or_partial_config_parses_to_defaults() {
+        let empty: EngineConfig = toml::from_str("").expect("empty config parses");
+        assert_eq!(empty.agent.active, "build");
+        assert_eq!(empty.agent.active_provider, "");
+        assert!(empty.providers.is_empty());
+
+        let partial: EngineConfig =
+            toml::from_str("[agent]\nactive = \"plan\"\n").expect("partial [agent] parses");
+        assert_eq!(partial.agent.active, "plan");
+        assert_eq!(partial.agent.active_provider, "");
+    }
 
     /// `EndpointConfig` derives `Debug` and `api_key` is a `pub` field on a
     /// public type in a library crate, so the derive prints whatever the field

@@ -1,5 +1,6 @@
 mod acp;
 mod bootstrap;
+mod config;
 mod effects;
 mod event_loop;
 mod headless;
@@ -45,6 +46,9 @@ pub async fn run() -> i32 {
     }
     if args.get(1).is_some_and(|arg| arg == "providers") {
         return providers::run(&args[2..]).await;
+    }
+    if args.get(1).is_some_and(|arg| arg == "config") {
+        return config::run(&args[2..]);
     }
     if args.get(1).is_some_and(|arg| arg == "acp") {
         return match acp::run(&args[2..]).await {

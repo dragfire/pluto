@@ -1,8 +1,21 @@
 # Configuration
 
 Pluto reads `~/.pluto/config.toml`. A missing file is created on first launch
-with an agent and no provider — naming a provider it does not configure is what
-used to open every clean install on `unknown provider`.
+as a fully commented template — every section is introduced, and commented-out
+keys carry the code's default value unless labelled "example", so uncommenting
+an unlabelled key is never a behavior change by itself. `pluto config default`
+prints that template at any time, for example to adopt it in an existing
+install:
+
+```sh
+pluto config default > ~/.pluto/config.toml.new   # then merge by hand
+```
+
+Edits survive the TUI: picking a model, theme, or layout rewrites only the key
+it owns and preserves your comments and key order.
+
+Everything in the file is optional; this document is the reference for what
+the template summarizes.
 
 ## Providers and models
 
@@ -69,3 +82,114 @@ compaction = "auto" # "auto" or "off"
 Automatic mode reserves the model's advertised maximum output, tokenizer safety headroom, the system message, and enabled tool schemas before sizing durable conversation history. `/compact auto|off` changes the next provider request and persists the setting.
 
 With `compaction = "off"`, Pluto sends complete durable history and does not silently retry an oversized request with trimming. An agent's explicit `max_history_bytes` remains authoritative in either mode.
+
+## Top-level keys
+
+| Key | Values | Default |
+|---|---|---|
+| `default_model` | a `[models.*]` id, `"<provider>/<model>"` | unset (model picker opens) |
+| `default_reasoning_effort` | `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | unset (provider default) |
+| `log_level` | e.g. `info`, `debug`, `trace` | unset |
+
+## `[agent]`
+
+`active` names the agent to start on (default `"build"`); `active_provider` is
+the provider used before any model is chosen — empty means "nothing chosen
+yet" and opens the first-run setup. Both are maintained by the TUI; hand-edits
+are fine.
+
+## `[models.*]` fields
+
+Beyond `provider` and `model` (both required for a hand-written entry):
+
+| Key | Values | Default |
+|---|---|---|
+| `max_context_size` | tokens | provider/catalog metadata |
+| `max_output_size` | tokens | provider/catalog metadata |
+| `capabilities` | any of `image_in`, `video_in`, `audio_in`, `thinking`, `always_thinking`, `tool_use` | `[]` |
+| `support_efforts` | reasoning-effort names | `[]` |
+| `display_name` | picker label | the model id |
+| `supports_tools` | boolean | `true` |
+| `reasoning_style` | `none`, `nested`, `flat` | `none` |
+| `reasoning_key` | provider-specific payload key | unset |
+
+## `[theme]`
+
+`name` selects a built-in theme (default `"dark"`; ships with catppuccin,
+gruvbox, kanagawa, solarized variants). `file` points at a custom theme JSON,
+resolved relative to the config file, and wins over `name`. Choosing a theme in
+the TUI writes `name` and clears `file`.
+
+## `[ui]`
+
+| Key | Values | Default |
+|---|---|---|
+| `layout` | `transcript`, `zen` | `transcript` |
+| `activity_detail` | `compact`, `verbose` | `compact` |
+| `statusline` / `statusline_order` | indicator names (`agent`, `layout`, `context`, `input`, `output`, `model`, `approval`) | all seven shown, in that order |
+| `resize_reflow_max_rows` | rows replayed after a resize; `0` = unlimited | `10000` |
+| `context_limit` | tokens; context-meter denominator | catalog metadata |
+| `experiments` | opt-in experiment labels | `[]`; unknown labels warn and are ignored |
+
+## `[tools]`
+
+Limits and guardrails for the agent's tool calls:
+
+| Key | Values | Default |
+|---|---|---|
+| `max_output_bytes` | captured output per tool call | `65536` (64 KiB) |
+| `max_file_bytes` | largest file a tool reads | `16777216` (16 MiB) |
+| `command_timeout_secs` | per command | `120` |
+| `sandbox` | `auto`, `off` | `auto` (sandbox when the platform offers one) |
+| `approval` | `ask`, `auto_approve` | `ask` |
+
+`[tools.sandbox_runner]` overrides the sandbox backend with an `executable` and
+`args`.
+
+### `[tools.web_search]`
+
+`enabled` (default `true` in the generated config — a hand-written
+`[tools.web_search]` table without `enabled` turns it **off**), `provider`
+(default `metasearch`, with `tavily`/`brave` fallbacks), `timeout_secs` (30),
+`default_max_results` (5), and per-provider `api_key_env` / `base_url`.
+
+## `[runtime]` (headless `pluto run`)
+
+The endpoint and limits for headless runs. `model` is required when the section
+is present; the rest default as: `provider_id = "openai-compatible"`,
+`base_url = "https://api.openai.com/v1/chat/completions"`,
+`api_key_env = "OPENAI_API_KEY"`, plus the same tool limits as `[tools]`.
+
+### `[runtime.budget]` — per-turn resource limits
+
+Applies to `[[agents]]` entries too, as `[agents.budget]` per agent:
+
+| Key | Meaning | Default |
+|---|---|---|
+| `max_model_requests` | model round-trips per turn (alias `max_round_trips`) | `800` |
+| `max_active_secs` | wall-clock per turn | `14400` (4 h) |
+| `max_model_silence_secs` | silence before/between model events | `120` |
+| `max_total_tokens` | opt-in; only where the provider reports usage | unset |
+| `max_no_progress_model_requests` | consecutive requests without progress; `false` disables | `12` |
+
+## `[[agents]]` — agents defined in TOML
+
+Additional agents alongside the built-ins and `~/.pluto/agents/` markdown files:
+
+```toml
+[[agents]]
+name = "reviewer"
+provider = "openrouter"
+system_prompt = "You are a rigorous code reviewer."
+tools = "all"            # "all", "none", or a list of tool names
+# max_history_bytes = 200000   # unset: sized from the model's context window
+
+[agents.budget]
+max_model_requests = 400
+```
+
+Unknown keys in the file are ignored so newer Pluto versions stay readable by
+older ones — which also means a typo fails silently, so prefer changing values
+through the TUI where a picker exists. Keys that were *removed* (currently
+`runtime.max_turns` and `agents.*.max_turns`) are rejected with the replacement
+named in the error.

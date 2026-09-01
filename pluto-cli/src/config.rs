@@ -8,7 +8,13 @@ use std::path::{Path, PathBuf};
 
 use crate::ui::screen::ActivityDetail;
 
-/// The smallest useful configuration: an agent, and deliberately no provider.
+/// The smallest useful configuration, annotated for a first-time reader.
+///
+/// Commented-out keys carry the code's default value unless labelled
+/// "example", so uncommenting an unlabelled key is never a behavior change.
+/// The exception is `[tools.web_search] enabled = true`, which stays live: a
+/// hand-written `[tools.web_search]` table serde-defaults `enabled` to false,
+/// so the default file must say it explicitly.
 ///
 /// `active_provider` is empty rather than a plausible-looking `"openrouter"`.
 /// The name of a provider that has no `[providers.*]` section is not a
@@ -17,14 +23,108 @@ use crate::ui::screen::ActivityDetail;
 /// `invalid agent configuration: unknown provider: openrouter`. Empty is the
 /// honest encoding of "nothing chosen yet", which the onboarding path in
 /// `runtime::onboarding` detects and answers with the provider-add flow.
-const DEFAULT_CONFIG: &str = "\
-# Pluto configuration. Add a provider with /provider.\n\
-\n\
-[agent]\n\
-active = \"build\"\n\
-active_provider = \"\"\n\
-\n\
-[providers]\n\n[tools.web_search]\nenabled = true\n";
+///
+/// Keep comments intact when editing: this text is what
+/// `pluto config default` prints, and the persist writers below are
+/// format-preserving (`toml_edit`) precisely so these comments survive every
+/// model/theme/layout toggle.
+pub(crate) const DEFAULT_CONFIG: &str = r#"# Pluto configuration.
+#
+# Everything here is optional — an empty file starts Pluto with the same
+# defaults. Commented-out keys carry the code's default value unless labelled
+# "example", so uncommenting an unlabelled key is never a behavior change.
+# Credentials never live in this file: API keys go in
+# ~/.pluto/credentials.toml (written by `pluto providers add` / `/provider add`)
+# or in environment variables.
+#
+# Full reference: docs/CONFIGURATION.md. Print a fresh copy of this template
+# with `pluto config default`.
+
+# Model to start on, as "<provider>/<model>" from the [models] catalog below.
+# Pick one in the TUI with /model (Enter persists here, Alt+S is session-only).
+# Unset: the picker opens until a model is chosen.
+# default_model = "openrouter/ling-tiny-free"  # example
+
+# Default reasoning effort for models that support it.
+# One of: "minimal", "low", "medium", "high", "xhigh", "max".
+# Unset: the model/provider default applies.
+# default_reasoning_effort = "medium"          # example
+
+# Log verbosity for the log file, e.g. "info", "debug", "trace".
+# Unset: the built-in level applies.
+# log_level = "debug"                          # example
+
+[agent]
+# Which agent to start on. "build" is the built-in general agent; add your own
+# with [[agents]] (see docs/CONFIGURATION.md) or ~/.pluto/agents/.
+active = "build"
+# Provider used when no model has been chosen yet. Empty means "nothing chosen
+# yet" and opens the first-run provider setup; /provider add fills this in.
+active_provider = ""
+
+# Model endpoints. Prefer `/provider add` (or `pluto providers add`) over
+# hand-editing — it validates the credential and writes this section for you.
+# Built-in provider names: "openrouter", "opencode", "lmstudio".
+# Any other name is a custom OpenAI-compatible endpoint and needs base_url.
+#
+# [providers.openrouter]               # example
+# type = "openai"                      # only "openai" is implemented today
+# base_url = "https://openrouter.ai/api/v1"
+# api_key_env = "OPENROUTER_API_KEY"   # read the key from this env var
+# model = ""                           # optional fallback model id
+[providers]
+
+# The model catalog: what appears in /model. `pluto models sync` fills this in
+# from your providers; hand entries are fine too.
+#
+# [models."openrouter/ling-tiny-free"]  # example entry
+# provider = "openrouter"
+# model = "inclusionai/ling-3.0-tiny:free"
+# max_context_size = 262144            # tokens; used for the context meter
+# capabilities = ["tool_use"]          # example; default is none declared.
+#                                      # Any of: image_in, video_in, audio_in,
+#                                      # thinking, always_thinking, tool_use
+# support_efforts = ["low", "high"]    # example; default is none declared
+
+[tools]
+# Limits for tool calls made by the agent. Values shown are the defaults.
+# max_output_bytes = 65536       # captured output per tool call (64 KiB)
+# max_file_bytes = 16777216      # largest file a tool will read (16 MiB)
+# command_timeout_secs = 120
+# sandbox = "auto"               # "auto" (sandbox when available) or "off"
+# approval = "ask"               # "ask" or "auto_approve" (a.k.a. yolo)
+
+[tools.web_search]
+enabled = true
+# provider = "metasearch"        # built-in; "tavily"/"brave" as fallbacks
+# timeout_secs = 30
+# default_max_results = 5
+
+# [context]
+# compaction = "auto"            # "auto" compacts history near the context
+#                                # limit; "off" disables. Toggle with /compact.
+
+# [theme]
+# name = "dark"                  # built-in theme name
+# file = "~/.pluto/my-theme.json"  # example: custom theme file; wins over
+#                                  # `name`. Unset by default.
+
+# [ui]
+# layout = "transcript"          # "transcript" or "zen"
+# activity_detail = "compact"    # "compact" or "verbose"
+# statusline = ["agent", "layout", "context", "input", "output", "model",
+#               "approval"]      # the default: all indicators. List fewer to
+#                                # hide the rest.
+# resize_reflow_max_rows = 10000 # transcript rows replayed after a resize;
+#                                # 0 = unlimited
+# context_limit = 200000         # example; unset = the model's catalog window.
+#                                # Set only for providers that don't report one.
+# experiments = []               # opt-in UI experiments, by label
+
+# Advanced sections, documented in docs/CONFIGURATION.md:
+#   [runtime]   — per-turn budgets (max_model_requests, timeouts, token caps)
+#   [[agents]]  — define additional agents in TOML (prompt, tools, budget)
+"#;
 
 /// Ensure the shared engine/CLI configuration exists.
 ///
@@ -172,6 +272,57 @@ impl ThemeConfig {
     }
 }
 
+/// Parse `config.toml` for editing. Goes through `toml_edit::DocumentMut`, not
+/// `toml::Value`: the value round-trip drops every comment and reorders keys,
+/// and this file is user-facing documentation as much as it is configuration
+/// (see `DEFAULT_CONFIG`).
+fn parse_config_doc(content: &str, path: &Path) -> Result<toml_edit::DocumentMut> {
+    content
+        .parse::<toml_edit::DocumentMut>()
+        .with_context(|| format!("Failed to parse config file at {}", path.display()))
+}
+
+/// The `section.key` assignment shared by the persist writers: create missing
+/// sections as regular tables and keep whatever decor the user wrote. A
+/// section that exists but is not a table is a config error, same as the old
+/// `toml::Value` writers reported.
+fn set_config_value(
+    doc: &mut toml_edit::DocumentMut,
+    section: &str,
+    key: &str,
+    value: impl Into<toml_edit::Value>,
+) -> Result<()> {
+    let item = &mut doc[section];
+    if item.is_none() {
+        *item = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let table = item
+        .as_table_mut()
+        .with_context(|| format!("[{section}] must be a table"))?;
+    replace_value_preserving_decor(&mut table[key], value);
+    Ok(())
+}
+
+fn write_config_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
+    fs::write(path, doc.to_string())
+        .with_context(|| format!("Failed to write config file at {}", path.display()))
+}
+
+fn string_array(items: &[&str]) -> toml_edit::Array {
+    items.iter().copied().collect()
+}
+
+/// Assign a value to an existing item without losing the comments attached to
+/// it — `item = value(..)` replaces the decor along with the value, so a
+/// model switch would silently delete `default_model = "…"  # my notes`.
+fn replace_value_preserving_decor(item: &mut toml_edit::Item, value: impl Into<toml_edit::Value>) {
+    let mut value = value.into();
+    if let Some(old) = item.as_value() {
+        *value.decor_mut() = old.decor().clone();
+    }
+    *item = toml_edit::Item::Value(value);
+}
+
 impl CliConfig {
     pub fn persist_compaction(
         path: &Path,
@@ -179,25 +330,13 @@ impl CliConfig {
     ) -> Result<()> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file at {}", path.display()))?;
-        let mut doc: toml::Value = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse config file at {}", path.display()))?;
-        let table = doc.as_table_mut().context("config root must be a table")?;
-        let context = table
-            .entry("context")
-            .or_insert_with(|| toml::Value::Table(Default::default()));
-        let context = context
-            .as_table_mut()
-            .context("[context] must be a table")?;
+        let mut doc = parse_config_doc(&content, path)?;
         let value = match mode {
             pluto_engine::config::CompactionMode::Auto => "auto",
             pluto_engine::config::CompactionMode::Off => "off",
         };
-        context.insert("compaction".into(), toml::Value::String(value.into()));
-        fs::write(
-            path,
-            toml::to_string(&doc).context("Failed to serialize config")?,
-        )
-        .with_context(|| format!("Failed to write config file at {}", path.display()))
+        set_config_value(&mut doc, "context", "compaction", value)?;
+        write_config_doc(path, &doc)
     }
 
     pub fn load(path: &str) -> Result<Self> {
@@ -275,26 +414,20 @@ impl CliConfig {
     ) -> Result<()> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file at {path}"))?;
-        let mut doc: toml::Value = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse config file at {path}"))?;
-
-        let table = doc.as_table_mut().context("config root must be a table")?;
+        let mut doc = parse_config_doc(&content, Path::new(path))?;
 
         if let Some(model) = default_model {
-            table.insert(
-                "default_model".to_string(),
-                toml::Value::String(model.to_string()),
-            );
+            replace_value_preserving_decor(&mut doc["default_model"], model);
         }
         match reasoning_effort {
             Some(effort) => {
-                table.insert(
-                    "default_reasoning_effort".to_string(),
-                    toml::Value::String(effort.as_str().to_string()),
+                replace_value_preserving_decor(
+                    &mut doc["default_reasoning_effort"],
+                    effort.as_str(),
                 );
             }
             None => {
-                table.remove("default_reasoning_effort");
+                doc.as_table_mut().remove("default_reasoning_effort");
             }
         }
 
@@ -303,62 +436,32 @@ impl CliConfig {
         // legacy `[ui] mode` is dropped on the way past, which is what retires
         // it for an existing install.
         if let Some(agent) = agent {
-            let agent_entry = table
-                .entry("agent")
-                .or_insert_with(|| toml::Value::Table(Default::default()));
-            let agent_table = agent_entry
-                .as_table_mut()
-                .context("[agent] must be a table")?;
-            agent_table.insert("active".to_string(), toml::Value::String(agent.to_string()));
+            set_config_value(&mut doc, "agent", "active", agent)?;
         }
 
-        let ui = table
-            .entry("ui")
-            .or_insert_with(|| toml::Value::Table(Default::default()));
-        let ui_table = ui.as_table_mut().context("[ui] must be a table")?;
+        set_config_value(&mut doc, "ui", "layout", layout)?;
+        let ui_table = doc["ui"].as_table_mut().context("[ui] must be a table")?;
         ui_table.remove("mode");
-        ui_table.insert(
-            "layout".to_string(),
-            toml::Value::String(layout.to_string()),
-        );
         if let Some(statusline) = &statusline {
-            ui_table.insert(
-                "statusline".to_string(),
-                toml::Value::Array(
-                    statusline
-                        .visible
-                        .iter()
-                        .map(|name| toml::Value::String((*name).to_string()))
-                        .collect(),
-                ),
+            replace_value_preserving_decor(
+                &mut ui_table["statusline"],
+                string_array(statusline.visible),
             );
-        }
-        if let Some(statusline_order) = &statusline {
-            ui_table.insert(
-                "statusline_order".to_string(),
-                toml::Value::Array(
-                    statusline_order
-                        .order
-                        .iter()
-                        .map(|name| toml::Value::String((*name).to_string()))
-                        .collect(),
-                ),
+            replace_value_preserving_decor(
+                &mut ui_table["statusline_order"],
+                string_array(statusline.order),
             );
         }
 
         // Reuse the existing `[theme]` table (also how `ThemeConfig` reads it)
         // rather than inventing a parallel key.
-        let theme_entry = table
-            .entry("theme")
-            .or_insert_with(|| toml::Value::Table(Default::default()));
-        let theme_table = theme_entry
+        set_config_value(&mut doc, "theme", "name", theme)?;
+        let theme_table = doc["theme"]
             .as_table_mut()
             .context("[theme] must be a table")?;
-        theme_table.insert("name".to_string(), toml::Value::String(theme.to_string()));
         theme_table.remove("file");
 
-        let out = toml::to_string(&doc).context("Failed to serialize config")?;
-        fs::write(path, out).with_context(|| format!("Failed to write config file at {path}"))
+        write_config_doc(Path::new(path), &doc)
     }
 
     /// Update only the activity presentation preference, preserving the
@@ -366,19 +469,9 @@ impl CliConfig {
     pub fn persist_ui_activity_detail(path: &str, detail: ActivityDetail) -> Result<()> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file at {path}"))?;
-        let mut doc: toml::Value = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse config file at {path}"))?;
-        let table = doc.as_table_mut().context("config root must be a table")?;
-        let ui = table
-            .entry("ui")
-            .or_insert_with(|| toml::Value::Table(Default::default()));
-        let ui_table = ui.as_table_mut().context("[ui] must be a table")?;
-        ui_table.insert(
-            "activity_detail".to_string(),
-            toml::Value::String(detail.label().to_string()),
-        );
-        let out = toml::to_string(&doc).context("Failed to serialize config")?;
-        fs::write(path, out).with_context(|| format!("Failed to write config file at {path}"))
+        let mut doc = parse_config_doc(&content, Path::new(path))?;
+        set_config_value(&mut doc, "ui", "activity_detail", detail.label())?;
+        write_config_doc(Path::new(path), &doc)
     }
 }
 
@@ -410,8 +503,199 @@ mod tests {
         assert!(content.contains("active = \"build\""));
         assert!(content.contains("[providers]"));
         assert!(content.contains("[tools.web_search]\nenabled = true"));
+        // The default file doubles as the reference documentation: it must
+        // introduce every section a first-time user is expected to meet.
+        for section in [
+            "[agent]",
+            "[providers]",
+            "[tools]",
+            "[tools.web_search]",
+            "[context]",
+            "[theme]",
+            "[ui]",
+        ] {
+            assert!(
+                content.contains(section),
+                "default config does not mention {section}"
+            );
+        }
+        for key in ["default_model", "default_reasoning_effort", "log_level"] {
+            assert!(
+                content.contains(key),
+                "default config does not mention {key}"
+            );
+        }
         assert!(!ensure_config_file(&path).expect("existing config is accepted"));
         assert_eq!(fs::read_to_string(&path).expect("read unchanged"), content);
+    }
+
+    /// The template promises that uncommenting a key not labelled "example" is
+    /// a no-op. That is a testable property, not prose: uncomment every key in
+    /// `DEFAULT_CONFIG` that claims to carry the code's default and assert the
+    /// resolved configuration matches the code defaults. Written against
+    /// `DEFAULT_CONFIG` itself so a future edit that drifts a value from its
+    /// serde default fails here, not in a user's file.
+    #[test]
+    fn uncommenting_non_example_keys_changes_nothing() {
+        // Every commented-out line in the template whose value claims to be
+        // the code default. Keys labelled "example" are deliberately absent.
+        const DEFAULT_CARRYING_LINES: &[&str] = &[
+            "[context]",
+            "compaction",
+            "[theme]",
+            "name =",
+            "[ui]",
+            "layout",
+            "activity_detail",
+            "statusline",
+            "\"approval\"]", // statusline continuation line
+            "resize_reflow_max_rows",
+            "experiments",
+            "max_output_bytes",
+            "max_file_bytes",
+            "command_timeout_secs",
+            "sandbox",
+            "approval =",
+            "provider =",
+            "timeout_secs",
+            "default_max_results",
+        ];
+        let mut in_example_block = false;
+        let uncommented: String = super::DEFAULT_CONFIG
+            .lines()
+            .map(|line| {
+                let Some(stripped) = line.strip_prefix("# ") else {
+                    // A live line ends any commented example block above it.
+                    if !line.starts_with('#') {
+                        in_example_block = false;
+                    }
+                    return line;
+                };
+                if stripped.contains("example") {
+                    // Header of a commented-out illustration (and the value
+                    // lines themselves): stays commented.
+                    in_example_block = stripped.starts_with('[');
+                    return line;
+                }
+                if in_example_block && !stripped.trim_start().starts_with('#') {
+                    return line;
+                }
+                let trimmed = stripped.trim_start();
+                if DEFAULT_CARRYING_LINES
+                    .iter()
+                    .any(|key| trimmed.starts_with(key))
+                {
+                    stripped
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let uncommented_path = directory.path().join("uncommented.toml");
+        fs::write(&uncommented_path, &uncommented).expect("write uncommented");
+
+        let engine = pluto_engine::config::EngineConfig::load(&uncommented_path)
+            .expect("template parses uncommented");
+        let engine_defaults = pluto_engine::config::EngineConfig::default();
+        assert_eq!(engine.active_model(), engine_defaults.active_model());
+        assert_eq!(
+            engine.tools.max_output_bytes,
+            engine_defaults.tools.max_output_bytes
+        );
+        assert_eq!(
+            engine.tools.max_file_bytes,
+            engine_defaults.tools.max_file_bytes
+        );
+        assert_eq!(
+            engine.tools.command_timeout_secs,
+            engine_defaults.tools.command_timeout_secs
+        );
+        assert_eq!(engine.context, engine_defaults.context);
+
+        let cli =
+            CliConfig::load(uncommented_path.to_str().unwrap()).expect("cli uncommented parses");
+        let cli_defaults = CliConfig::default();
+        assert_eq!(cli.ui.layout, cli_defaults.ui.layout);
+        assert_eq!(cli.ui.activity_detail, cli_defaults.ui.activity_detail);
+        assert_eq!(
+            cli.ui.resize_reflow_max_rows,
+            cli_defaults.ui.resize_reflow_max_rows
+        );
+        assert_eq!(cli.theme.name, cli_defaults.theme.name);
+        // The statusline line lists the default explicitly: all indicators.
+        let statusline = cli
+            .ui
+            .statusline
+            .expect("template shows the default statusline");
+        let all: Vec<String> = crate::ui::screen::StatusLine::ALL
+            .iter()
+            .map(|status| status.label().to_string())
+            .collect();
+        assert_eq!(statusline, all);
+    }
+
+    /// The config file is user-facing documentation as much as configuration:
+    /// a preference toggle must not strip the comments a person wrote (or the
+    /// ones the default file shipped with), nor reorder their keys.
+    #[test]
+    fn persist_ui_preserves_comments_and_key_order() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("config.toml");
+        let before = "\
+# My pluto config — hands off the comments.
+
+default_model = \"opencode/deepseek-v4-flash-free\"  # current favorite
+
+[agent]
+# active_provider stays until /provider add replaces it
+active_provider = \"opencode\"
+
+[providers.opencode]
+base_url = \"https://opencode.ai/zen/v1\"
+
+# Catalog order is mine, not the serializer's.
+[models.\"opencode/deepseek-v4-flash-free\"]
+provider = \"opencode\"
+model = \"deepseek-v4-flash-free\"
+
+[models.\"openrouter/ling-tiny-free\"]
+provider = \"openrouter\"
+model = \"inclusionai/ling-3.0-tiny:free\"
+";
+        fs::write(&path, before).expect("write config");
+
+        CliConfig::persist_ui(
+            path.to_str().expect("utf-8 temp path"),
+            Some("build"),
+            "zen",
+            "light",
+            Some("openrouter/ling-tiny-free"),
+        )
+        .expect("persist preferences");
+
+        let after = fs::read_to_string(&path).expect("read config");
+        for comment in [
+            "# My pluto config — hands off the comments.",
+            "# current favorite",
+            "# active_provider stays until /provider add replaces it",
+            "# Catalog order is mine, not the serializer's.",
+        ] {
+            assert!(after.contains(comment), "comment lost: {comment}\n{after}");
+        }
+        // Catalog order unchanged.
+        let first = after.find("deepseek-v4-flash-free\"]").unwrap();
+        let second = after.find("ling-tiny-free\"]").unwrap();
+        assert!(first < second, "model catalog was reordered:\n{after}");
+        // The toggle still landed.
+        assert!(after.contains("default_model = \"openrouter/ling-tiny-free\""));
+        assert!(after.contains("layout = \"zen\""));
+        assert!(after.contains("name = \"light\""));
+        let engine = pluto_engine::config::EngineConfig::load(&path).expect("engine load");
+        assert_eq!(engine.active_model(), "openrouter/ling-tiny-free");
+        assert_eq!(engine.models.len(), 2);
     }
 
     #[test]
@@ -421,7 +705,7 @@ mod tests {
         let path = dir.join("pluto.toml");
         fs::write(
             &path,
-            "[theme]\nname = \"dark\"\n\n[ui]\nresize_reflow_max_rows = 321\n\n[engine]\nactive_provider = \"openrouter\"\n",
+            "[theme]\nname = \"dark\"\nfile = \"/tmp/custom-theme.json\"\n\n[ui]\nresize_reflow_max_rows = 321\n\n[engine]\nactive_provider = \"openrouter\"\n",
         )
         .unwrap();
 
