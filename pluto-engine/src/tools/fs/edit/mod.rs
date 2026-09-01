@@ -263,37 +263,26 @@ impl Tool for EditFileTool {
          authoring a unique anchor per call site. Returns one unified diff."
     }
 
+    /// Plain derived schema. A `oneOf` over the two request shapes was tried
+    /// here and reverted; do not re-add it without new evidence.
+    ///
+    /// The reasoning was sound and the measurement disagreed. `files` forced
+    /// `absolute_path` and `edits` to become optional, and three
+    /// independently-optional properties invite a model to emit all of them
+    /// with nulls; `required` cannot say "exactly one of two groups" and
+    /// `oneOf` can. In a paired 10-trial sweep against the same fixture it made
+    /// the metric it targeted worse — null-filled calls went 11 to 20, and the
+    /// `{"files": null}` shape specifically went 2 to 7. The likely reading is
+    /// that naming `files` as a co-equal branch made a model likelier to reach
+    /// for it and then null it.
+    ///
+    /// What carried the improvement instead was the refusal text in
+    /// `normalize_shape`, which hands back a literal call to copy. Schema hints
+    /// are a guess about what a model attends to; the error message is read by
+    /// definition.
     fn schema(&self) -> serde_json::Value {
-        let mut schema = serde_json::to_value(schemars::schema_for!(EditFileArgs))
-            .expect("EditFileArgs schema is derived and cannot fail to serialize");
-        // Say "one of these two shapes", not "here are three optional fields".
-        //
-        // Adding `files` forced `absolute_path` and `edits` to become optional,
-        // and a schema of independently-optional properties invites a model to
-        // emit every one of them — `{"absolute_path": null, "edits": null}` was
-        // the most common argument-shape rejection in a 20-trial sweep, and it
-        // is a shape that carries no request at all. `required` cannot express
-        // "exactly one of two groups"; `oneOf` can, and it is the standard
-        // JSON Schema spelling that function-calling providers understand.
-        //
-        // The runtime check in `normalize_shape` stays regardless: this is a
-        // hint to the model, not a guarantee about what arrives.
-        if let Some(object) = schema.as_object_mut() {
-            object.insert(
-                "oneOf".to_string(),
-                serde_json::json!([
-                    {
-                        "title": "one file",
-                        "required": ["absolute_path", "edits"]
-                    },
-                    {
-                        "title": "several files",
-                        "required": ["files"]
-                    }
-                ]),
-            );
-        }
-        schema
+        serde_json::to_value(schemars::schema_for!(EditFileArgs))
+            .expect("EditFileArgs schema is derived and cannot fail to serialize")
     }
 
     async fn execute(
@@ -4150,27 +4139,22 @@ impl Runner {
     /// with `oneOf`. Without it the model sees three optional properties and
     /// fills them all in.
     #[test]
-    fn the_schema_presents_the_two_shapes_as_a_choice() {
+    fn the_schema_carries_no_one_of_over_the_request_shapes() {
         let schema = EditFileTool.schema();
-        let branches = schema["oneOf"].as_array().expect("a oneOf");
-        assert_eq!(branches.len(), 2, "{schema}");
-
-        let required: Vec<Vec<&str>> = branches
-            .iter()
-            .map(|branch| {
-                branch["required"]
-                    .as_array()
-                    .expect("required")
-                    .iter()
-                    .map(|field| field.as_str().expect("string"))
-                    .collect()
-            })
-            .collect();
         assert!(
-            required.contains(&vec!["absolute_path", "edits"]),
+            schema["oneOf"].is_null(),
+            "a `oneOf` over the two shapes was measured and made null-filled \
+             calls worse (11 -> 20 in a paired sweep, and `{{files: null}}` \
+             2 -> 7). See the note on `schema()` before re-adding one: {schema}"
+        );
+        // What the two shapes are is still asserted — by
+        // `the_two_request_shapes_are_mutually_exclusive_and_complete`, against
+        // the runtime check, which is where the guarantee actually lives.
+        assert!(schema["properties"]["files"].is_object(), "{schema}");
+        assert!(
+            schema["properties"]["absolute_path"].is_object(),
             "{schema}"
         );
-        assert!(required.contains(&vec!["files"]), "{schema}");
     }
 
     /// A model that spells a boolean as a string meant the boolean. This was
