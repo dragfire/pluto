@@ -1061,6 +1061,27 @@ fn explain_partial_anchor(text: &str, old_text: &str, index: usize) -> Option<Re
     })
 }
 
+/// One hunk's match: the byte range it claims and what replaces it.
+///
+/// A named struct rather than the `(usize, usize, Cow<str>, usize)` this was:
+/// the overlap scan reads four fields of two spans at once, and `span.3` versus
+/// `other.0` is unreadable at exactly the point where confusing an offset for a
+/// batch index silently mis-reports which hunks collided.
+///
+/// One `replace_all` hunk produces several of these, all carrying the same
+/// `edit_index` — which is why the reusable-hunk list dedups.
+#[derive(Debug)]
+struct ResolvedSpan<'a> {
+    /// Byte offset where the match starts, in the canonicalized text.
+    start: usize,
+    /// Byte offset one past its end.
+    end: usize,
+    /// The text to splice in, owned only when reindentation rewrote it.
+    replacement: Cow<'a, str>,
+    /// Which entry of the caller's `edits` array produced this span.
+    edit_index: usize,
+}
+
 /// One file and the hunks aimed at it, with the path already resolved.
 #[derive(Debug)]
 struct FileRequest {
@@ -1379,7 +1400,12 @@ fn plan_file(
                 && let Some(adjusted) = transfer_indentation(new_text.as_ref(), &step)
             {
                 normalized.push(index);
-                resolved.push((span.from, span.to, Cow::Owned(adjusted), index));
+                resolved.push(ResolvedSpan {
+                    start: span.from,
+                    end: span.to,
+                    replacement: Cow::Owned(adjusted),
+                    edit_index: index,
+                });
                 continue;
             }
             diagnostics.push(explain_missing_anchor(
@@ -1414,10 +1440,15 @@ fn plan_file(
         // disjoint by construction and the overlap check below only has to
         // consider spans from *different* hunks.
         for at in offsets {
-            resolved.push((at, at + old_text.len(), new_text.clone(), index));
+            resolved.push(ResolvedSpan {
+                start: at,
+                end: at + old_text.len(),
+                replacement: new_text.clone(),
+                edit_index: index,
+            });
         }
     }
-    resolved.sort_unstable_by_key(|(start, _, _, _)| *start);
+    resolved.sort_unstable_by_key(|span| span.start);
     // Every overlapping pair, not just adjacent ones. `windows(2)` detects that
     // *an* overlap exists — if two spans overlap, so does some adjacent pair —
     // but it reports only one of them, so a batch where one long hunk swallows
@@ -1429,7 +1460,7 @@ fn plan_file(
         for other in resolved.iter().skip(position + 1) {
             // Sorted by start, so once a later span begins at or after this
             // one ends, no span after it can overlap either.
-            if other.0 >= span.1 {
+            if other.start >= span.end {
                 break;
             }
             // No same-hunk guard is needed, and one was removed from here:
@@ -1441,13 +1472,16 @@ fn plan_file(
             //
             // Both sides matched the file, but neither is re-sendable as it
             // stands, so they are excluded from the resolved list below.
-            entangled.push(span.3);
-            entangled.push(other.3);
+            entangled.push(span.edit_index);
+            entangled.push(other.edit_index);
             // Named low-index-first. Overlap is symmetric, and `resolved` is
             // ordered by file offset, so without this the same pair of hunks
             // arrives as both `{0, 1}` and `{1, 0}` — two values that are not
             // equal and so defeat the deduplication below.
-            let (first, second) = (span.3.min(other.3), span.3.max(other.3));
+            let (first, second) = (
+                span.edit_index.min(other.edit_index),
+                span.edit_index.max(other.edit_index),
+            );
             let overlap = Rejection::Overlap { first, second };
             // A `replace_all` hunk contributes many spans, so the same pair of
             // hunks can collide repeatedly. Saying so once is informative;
@@ -1488,7 +1522,7 @@ fn plan_file(
         // order it sent.
         let mut reusable = resolved
             .iter()
-            .map(|(_, _, _, index)| *index)
+            .map(|span| span.edit_index)
             .filter(|index| !entangled.contains(index))
             .collect::<Vec<_>>();
         reusable.sort_unstable();
@@ -1523,12 +1557,10 @@ fn plan_file(
     // Only disjoint spans reach this point, so their removed bytes cannot sum
     // past the original file length. Computing capacity earlier lets overlaps
     // masquerade as arithmetic underflow and suppresses their diagnostics.
-    let final_size = resolved
-        .iter()
-        .try_fold(text.len(), |size, (start, end, replacement, _)| {
-            size.checked_sub(end - start)
-                .and_then(|size| size.checked_add(replacement.len()))
-        });
+    let final_size = resolved.iter().try_fold(text.len(), |size, span| {
+        size.checked_sub(span.end - span.start)
+            .and_then(|size| size.checked_add(span.replacement.len()))
+    });
     let final_size = final_size.context("final file size overflow")?;
     // Spans, not hunks: a `replace_all` hunk that hit six call sites performed
     // six replacements, and that is the number the caller needs to check its
@@ -1536,10 +1568,10 @@ fn plan_file(
     let replacement_count = resolved.len();
     let mut output = String::with_capacity(final_size);
     let mut cursor = 0;
-    for (start, end, replacement, _) in resolved {
-        output.push_str(&text[cursor..start]);
-        output.push_str(replacement.as_ref());
-        cursor = end;
+    for span in resolved {
+        output.push_str(&text[cursor..span.start]);
+        output.push_str(span.replacement.as_ref());
+        cursor = span.end;
     }
     output.push_str(&text[cursor..]);
     ensure!(
