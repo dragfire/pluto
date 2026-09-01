@@ -71,7 +71,7 @@ struct EditFileArgs {
     /// writing anything. Defaults to false. For checking a risky batch before
     /// spending the atomicity guarantee on it; a preview does not count as
     /// having seen the result, so the following real edit is unaffected.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     preview: bool,
 }
 
@@ -109,7 +109,7 @@ struct TextEdit {
     /// should be the bare symbol. A whole line like `let total = compute();`
     /// occurs once even when the symbol occurs five times, and setting this on
     /// it changes one line and looks like the flag was ignored.
-    #[serde(default, alias = "replaceAll")]
+    #[serde(default, alias = "replaceAll", deserialize_with = "lenient_bool")]
     replace_all: bool,
 }
 
@@ -165,6 +165,37 @@ fn from_edit_value(value: serde_json::Value) -> serde_json::Result<Vec<TextEdit>
 /// is merely malformed is returned untouched, so its error still names the
 /// expected type rather than becoming a JSON parse error about an encoding the
 /// caller did not know it had applied.
+/// A boolean that a model may have spelled as a string.
+///
+/// `"replace_all": "true"` was the single most common argument-shape rejection
+/// left in a 20-trial sweep, appearing in both models tested. It is the same
+/// double-encoding that produces a stringified `edits` array, and the same
+/// trade applies: the intent is not in doubt, and refusing costs a round trip.
+/// An explicit `null` means the field was not supplied, so it takes the default
+/// rather than becoming `invalid type: null, expected a boolean`.
+///
+/// Anything that is not recognisably a boolean is still refused — the point is
+/// to accept a different *encoding* of a true or false, not to coerce arbitrary
+/// values into one.
+fn lenient_bool<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Bool(value) => Ok(value),
+        serde_json::Value::Null => Ok(false),
+        serde_json::Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => Ok(true),
+            "false" | "no" | "0" => Ok(false),
+            _ => Err(D::Error::custom(format!(
+                "expected a boolean, or a string spelling one; got {text:?}"
+            ))),
+        },
+        other => Err(D::Error::custom(format!("expected a boolean; got {other}"))),
+    }
+}
+
 fn unwrap_stringified_json(value: serde_json::Value) -> serde_json::Value {
     if let Some(text) = value.as_str()
         && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text)
@@ -233,7 +264,36 @@ impl Tool for EditFileTool {
     }
 
     fn schema(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(EditFileArgs)).unwrap()
+        let mut schema = serde_json::to_value(schemars::schema_for!(EditFileArgs))
+            .expect("EditFileArgs schema is derived and cannot fail to serialize");
+        // Say "one of these two shapes", not "here are three optional fields".
+        //
+        // Adding `files` forced `absolute_path` and `edits` to become optional,
+        // and a schema of independently-optional properties invites a model to
+        // emit every one of them — `{"absolute_path": null, "edits": null}` was
+        // the most common argument-shape rejection in a 20-trial sweep, and it
+        // is a shape that carries no request at all. `required` cannot express
+        // "exactly one of two groups"; `oneOf` can, and it is the standard
+        // JSON Schema spelling that function-calling providers understand.
+        //
+        // The runtime check in `normalize_shape` stays regardless: this is a
+        // hint to the model, not a guarantee about what arrives.
+        if let Some(object) = schema.as_object_mut() {
+            object.insert(
+                "oneOf".to_string(),
+                serde_json::json!([
+                    {
+                        "title": "one file",
+                        "required": ["absolute_path", "edits"]
+                    },
+                    {
+                        "title": "several files",
+                        "required": ["files"]
+                    }
+                ]),
+            );
+        }
+        schema
     }
 
     async fn execute(
@@ -329,15 +389,34 @@ fn normalize_shape(
             absolute_path,
             edits,
         }],
-        (None, Some(_), None) => {
-            return Err(anyhow::anyhow!("edits is required alongside absolute_path").into());
+        (None, Some(path), None) => {
+            return Err(anyhow::anyhow!(
+                "edits is required alongside absolute_path, and was null or absent. To edit \
+                 {path}, send edits as an array: \
+                 [{{\"old_text\": \"...\", \"new_text\": \"...\"}}]"
+            )
+            .into());
         }
         (None, None, Some(_)) => {
-            return Err(anyhow::anyhow!("absolute_path is required alongside edits").into());
+            return Err(anyhow::anyhow!(
+                "absolute_path is required alongside edits, and was null or absent. Add the path \
+                 of the file these hunks belong to"
+            )
+            .into());
         }
+        // Every field null or absent. Overwhelmingly this is a model filling in
+        // the schema's optional properties with `null` rather than omitting
+        // them — `{\"absolute_path\": null, \"edits\": null}` was the most
+        // common shape rejection in a 20-trial sweep. The old message restated
+        // the signature, which the model already had; what it needs is a
+        // literal call to copy.
         (None, None, None) => {
             return Err(anyhow::anyhow!(
-                "pass absolute_path and edits for one file, or files for several"
+                "no edit was requested: absolute_path, edits and files were all null or absent. \
+                 Send one file as {{\"absolute_path\": \"src/main.rs\", \"edits\": \
+                 [{{\"old_text\": \"...\", \"new_text\": \"...\"}}]}}, or several as \
+                 {{\"files\": [{{\"absolute_path\": \"...\", \"edits\": [...]}}]}}. Omit the \
+                 fields you are not using rather than sending null."
             )
             .into());
         }
@@ -4026,6 +4105,142 @@ impl Runner {
         }
     }
 
+    /// The exact payloads a 20-trial sweep produced. Making `absolute_path`
+    /// and `edits` optional so `files` could exist turned the schema into three
+    /// independently-optional properties, and models fill those in with `null`
+    /// — 11 rejections across 20 trials, the most common shape failure of the
+    /// run. The call carries no request, so it must still fail; what it must
+    /// not do is answer with a restatement of the signature the model already
+    /// has.
+    #[tokio::test]
+    async fn an_all_null_call_is_told_what_to_send_instead() {
+        let (root, ctx) = context(1024, 1024);
+        let path = root.path().join("file");
+        fs::write(&path, "alpha\n").unwrap();
+        read_whole(&ctx, &path).await;
+
+        for (args, expected) in [
+            (
+                serde_json::json!({ "absolute_path": null, "edits": null }),
+                "no edit was requested",
+            ),
+            (
+                serde_json::json!({ "files": null }),
+                "no edit was requested",
+            ),
+            (
+                serde_json::json!({ "edits": null, "absolute_path": "src/main.rs" }),
+                "edits is required alongside absolute_path",
+            ),
+        ] {
+            let error = execute(&EditFileTool, args.clone(), &ctx)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{args}\ngot: {error}");
+            // A literal call to copy, not a description of one.
+            assert!(
+                error.contains("old_text") && error.contains("new_text"),
+                "the message must show the shape to send: {error}"
+            );
+        }
+    }
+
+    /// `required` cannot say "exactly one of two groups", so the schema says it
+    /// with `oneOf`. Without it the model sees three optional properties and
+    /// fills them all in.
+    #[test]
+    fn the_schema_presents_the_two_shapes_as_a_choice() {
+        let schema = EditFileTool.schema();
+        let branches = schema["oneOf"].as_array().expect("a oneOf");
+        assert_eq!(branches.len(), 2, "{schema}");
+
+        let required: Vec<Vec<&str>> = branches
+            .iter()
+            .map(|branch| {
+                branch["required"]
+                    .as_array()
+                    .expect("required")
+                    .iter()
+                    .map(|field| field.as_str().expect("string"))
+                    .collect()
+            })
+            .collect();
+        assert!(
+            required.contains(&vec!["absolute_path", "edits"]),
+            "{schema}"
+        );
+        assert!(required.contains(&vec!["files"]), "{schema}");
+    }
+
+    /// A model that spells a boolean as a string meant the boolean. This was
+    /// the most common argument-shape rejection left after the stringified
+    /// array was fixed, and it appeared in both models tested.
+    #[tokio::test]
+    async fn a_boolean_spelled_as_a_string_is_accepted() {
+        let (root, ctx) = context(1024, 1024);
+        let path = root.path().join("file");
+
+        for spelling in ["true", "TRUE", "yes", "1"] {
+            fs::write(&path, "a a a\n").unwrap();
+            read_whole(&ctx, &path).await;
+            execute(
+                &EditFileTool,
+                serde_json::json!({
+                    "absolute_path": path,
+                    "edits": [{ "old_text": "a", "new_text": "b", "replace_all": spelling }]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{spelling:?} was refused: {error}"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), "b b b\n", "{spelling}");
+        }
+
+        // And the false spellings must not silently read as true, which would
+        // turn a single-occurrence edit into a rename of every call site.
+        fs::write(&path, "a a a\n").unwrap();
+        read_whole(&ctx, &path).await;
+        let error = execute(
+            &EditFileTool,
+            serde_json::json!({
+                "absolute_path": path,
+                "edits": [{ "old_text": "a", "new_text": "b", "replace_all": "false" }]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("occurs 3 times"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a a a\n");
+    }
+
+    /// Leniency about spelling is not leniency about meaning: a string that is
+    /// not a boolean at all must still be refused, or a typo becomes a silent
+    /// `false`.
+    #[tokio::test]
+    async fn a_non_boolean_string_is_still_refused() {
+        let (root, ctx) = context(1024, 1024);
+        let path = root.path().join("file");
+        fs::write(&path, "a a\n").unwrap();
+        read_whole(&ctx, &path).await;
+
+        let error = execute(
+            &EditFileTool,
+            serde_json::json!({
+                "absolute_path": path,
+                "edits": [{ "old_text": "a", "new_text": "b", "replace_all": "maybe" }]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("expected a boolean"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a a\n");
+    }
+
     /// The pair that `required` cannot express is enforced in code instead, so
     /// it is asserted here: neither shape alone missing half of itself, nor
     /// both shapes at once, may reach the worker.
@@ -4054,7 +4269,7 @@ impl Runner {
                 serde_json::json!({ "edits": edits }),
                 "absolute_path is required",
             ),
-            (serde_json::json!({}), "pass absolute_path and edits"),
+            (serde_json::json!({}), "no edit was requested"),
             (serde_json::json!({ "files": [] }), "must not be empty"),
             (
                 serde_json::json!({
