@@ -305,11 +305,14 @@ impl Tool for EditFileTool {
         let changes = ctx.change_handle();
         let workspace = ctx.workspace_root.clone();
         let max_file_bytes = ctx.policy().max_file_bytes();
-        // The single-file shape's artifact. A multi-file batch refreshes the
-        // ledger for several paths and no one path can stand for it, so the
-        // history-trim hook is given the one it can act on and the batch case
-        // is handled by `forget_call` dropping every entry it recorded.
-        let artifact_path = requests[0].target.clone();
+        // Every file this call will refresh the ledger for, not just the first.
+        // No one path can stand for a batch, and recording only one left the
+        // rest of the batch authorized after a trim removed the result that
+        // showed their contents.
+        let artifact_paths: Vec<String> = requests
+            .iter()
+            .map(|request| request.target.as_path().display().to_string())
+            .collect();
         let report = tokio::task::spawn_blocking(move || {
             edit_batch(
                 requests,
@@ -323,15 +326,13 @@ impl Tool for EditFileTool {
         })
         .await
         .context("edit_file worker failed")??;
-        // This call refreshed the read ledger, so it must carry the artifact
+        // This call refreshed the read ledger, so it must carry its artifacts
         // the way a whole-file read does: if a history trim elides this result,
-        // `forget_call` needs it to drop the ledger entry. Without it the gate
-        // keeps vouching for bytes the model can no longer see.
+        // `forget_call` needs them to drop the ledger entries. Without them the
+        // gate keeps vouching for bytes the model can no longer see.
         Ok(ToolOutput {
             content: report,
-            metadata: Some(ToolResultMetadata {
-                artifact_path: artifact_path.as_path().display().to_string(),
-            }),
+            metadata: Some(ToolResultMetadata::many(artifact_paths)),
         })
     }
 }
@@ -4594,7 +4595,7 @@ impl Runner {
             )
             .await
             .unwrap();
-        ctx.record_artifact("older-read", &read.metadata.unwrap().artifact_path);
+        ctx.record_artifacts("older-read", read.metadata.unwrap().artifact_paths);
 
         let edit = EditFileTool
             .execute(
@@ -4608,7 +4609,7 @@ impl Runner {
             )
             .await
             .unwrap();
-        ctx.record_artifact("newer-edit", &edit.metadata.unwrap().artifact_path);
+        ctx.record_artifacts("newer-edit", edit.metadata.unwrap().artifact_paths);
 
         // A trim elides only the older result.
         ctx.forget_call("older-read");
@@ -4630,5 +4631,77 @@ impl Runner {
             "{error}"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "ALPHA\nbeta\n");
+    }
+
+    /// Trimming a multi-file batch must revoke *every* file it authorized.
+    ///
+    /// The batch refreshes the read ledger once per file, so a result that
+    /// carried only the first path left files two and three vouched for after
+    /// the trim removed the very output that showed their new contents — the
+    /// gate then authorizes an edit against bytes the model cannot see.
+    ///
+    /// Driven through the real tool and the real `forget_call` rather than by
+    /// asserting on the metadata: the defect was that the recorded set was
+    /// too small, and checking the set the tool reports would just restate
+    /// whatever it happens to report. What matters is that the *next* edit is
+    /// refused.
+    #[tokio::test]
+    async fn trimming_a_multi_file_batch_revokes_every_file_it_authorized() {
+        let (root, ctx) = context(8192, 8192);
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let third = root.path().join("third");
+        for path in [&first, &second, &third] {
+            fs::write(path, "alpha\nbeta\n").unwrap();
+            read_whole(&ctx, path).await;
+        }
+
+        let batch = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "files": [
+                        { "absolute_path": first,
+                          "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }] },
+                        { "absolute_path": second,
+                          "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }] },
+                        { "absolute_path": third,
+                          "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }] },
+                    ]
+                })
+                .to_string(),
+                &ctx,
+                crate::tools::ExecutionGrant::sandboxed(),
+            )
+            .await
+            .unwrap();
+        ctx.record_artifacts("the-batch", batch.metadata.unwrap().artifact_paths);
+
+        // The trim elides the batch's result, so nothing in the conversation
+        // shows any of the three files' post-images any more.
+        ctx.forget_call("the-batch");
+
+        // The last file is the one a single-path ledger would have kept
+        // authorized; every file is checked so the assertion does not depend on
+        // which path a regression happens to retain.
+        for path in [&first, &second, &third] {
+            let error = execute(
+                &EditFileTool,
+                serde_json::json!({
+                    "absolute_path": path,
+                    "edits": [{ "old_text": "beta", "new_text": "BETA" }]
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+
+            assert!(
+                error.contains("has not been read in this session"),
+                "{} was still authorized after the batch was trimmed: {error}",
+                path.display()
+            );
+            assert_eq!(fs::read_to_string(path).unwrap(), "ALPHA\nbeta\n");
+        }
     }
 }

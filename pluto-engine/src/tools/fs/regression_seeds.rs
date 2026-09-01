@@ -285,12 +285,12 @@ async fn a_revision_only_read_carries_its_artifact_so_a_trim_can_undo_it() {
         )
         .await
         .unwrap();
-    let artifact = output
+    let artifacts = output
         .metadata
         .expect("a call that records evidence must carry its artifact")
-        .artifact_path;
+        .artifact_paths;
 
-    ctx.record_artifact("call-1", &artifact);
+    ctx.record_artifacts("call-1", artifacts);
     ctx.forget_call("call-1");
     assert!(
         ctx.previous_read(&path).is_none(),

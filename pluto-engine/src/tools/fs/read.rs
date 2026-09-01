@@ -135,9 +135,9 @@ impl Tool for ReadFileTool {
         // stub the model can no longer see. The revision-only branch needs this
         // as much as the others — an elided ranged read leaves the model
         // without the window it authored anchors from.
-        let metadata = Some(ToolResultMetadata {
-            artifact_path: path.as_path().display().to_string(),
-        });
+        let metadata = Some(ToolResultMetadata::single(
+            path.as_path().display().to_string(),
+        ));
         // Only a complete, unranged read identifies the file well enough to
         // answer a later one. A window says nothing about the rest, but it does
         // pin the revision, which is what a later mutation actually needs.

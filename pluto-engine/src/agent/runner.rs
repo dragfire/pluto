@@ -2417,7 +2417,7 @@ impl AgentRunner {
                     // never sets metadata costs nothing here.
                     if let Some(metadata) = &output.metadata {
                         this.execution_context
-                            .record_artifact(id.as_str(), &metadata.artifact_path);
+                            .record_artifacts(id.as_str(), metadata.artifact_paths.iter().cloned());
                     }
                     (
                         output.content.clone(),

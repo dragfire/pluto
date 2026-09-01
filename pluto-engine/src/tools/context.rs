@@ -265,7 +265,12 @@ fn resolve_visibility(previous: Option<&ReadRecord>, digest: &str, evidence: Rea
 /// result: the trim only ever learns *which call* it removed, never what the
 /// call was for, so this is what lets `forget_call` turn a bare id into a
 /// ledger entry to drop.
-type ArtifactLedger = Arc<Mutex<HashMap<String, String>>>;
+/// Every path one call's result vouches for.
+///
+/// A `Vec`, not a single path: `edit_file` refreshes the read ledger for every
+/// file in a multi-file batch, so a ledger that could hold only one of them
+/// left the rest authorized after a trim elided the result that showed them.
+type ArtifactLedger = Arc<Mutex<HashMap<String, Vec<String>>>>;
 
 #[derive(Debug)]
 pub struct ExecutionContext {
@@ -450,11 +455,22 @@ impl ExecutionContext {
     /// later trim elides that result, [`Self::forget_call`] has something to
     /// act on.
     pub fn record_artifact(&self, call_id: &str, artifact_path: &str) {
-        self.artifacts()
-            .insert(call_id.to_string(), artifact_path.to_string());
+        self.record_artifacts(call_id, [artifact_path.to_string()]);
     }
 
-    /// Forget whatever `call_id`'s result established in the read ledger, if
+    /// The same, for a call whose result vouches for several paths at once.
+    ///
+    /// Replaces rather than extends: a call id is recorded once, and a second
+    /// record for the same id is a re-execution rather than an addition.
+    pub fn record_artifacts(&self, call_id: &str, paths: impl IntoIterator<Item = String>) {
+        let paths: Vec<String> = paths.into_iter().collect();
+        if paths.is_empty() {
+            return;
+        }
+        self.artifacts().insert(call_id.to_string(), paths);
+    }
+
+    /// Forget everything `call_id`'s result established in the read ledger, if
     /// anything did.
     ///
     /// A no-op for a call that never recorded an artifact — which is most
@@ -463,13 +479,20 @@ impl ExecutionContext {
     /// on [`Self::forget_read`]: a trim reports *which calls* it elided by
     /// id, never what kind of call they were, and this is where that id is
     /// turned into the path-keyed forget.
+    ///
+    /// Every recorded path, not the first: a multi-file batch refreshed the
+    /// ledger for all of them, and forgetting a subset leaves the remainder
+    /// vouching for bytes the trim just removed from the model's view.
     pub fn forget_call(&self, call_id: &str) {
-        if let Some(path) = self.artifacts().remove(call_id) {
+        let Some(paths) = self.artifacts().remove(call_id) else {
+            return;
+        };
+        for path in paths {
             self.forget_read(&path);
         }
     }
 
-    fn artifacts(&self) -> MutexGuard<'_, HashMap<String, String>> {
+    fn artifacts(&self) -> MutexGuard<'_, HashMap<String, Vec<String>>> {
         self.artifact_ledger.lock().unwrap_or_else(|poisoned| {
             tracing::warn!("artifact ledger lock was poisoned; continuing with its contents");
             poisoned.into_inner()

@@ -201,7 +201,10 @@ impl Model {
 #[derive(Debug)]
 struct ToolRun {
     output: Option<ToolOutput>,
-    artifact_path: Option<String>,
+    /// Every path the call vouches for. A multi-file `edit_file` batch carries
+    /// one per file, and the sweep must forget all of them or the model and
+    /// the ledger diverge on exactly the case that motivated the list.
+    artifact_paths: Vec<String>,
 }
 
 /// Run a tool, mapping an ordinary rejection to a call with no output.
@@ -221,14 +224,19 @@ async fn run_tool(
         .await
     {
         Ok(output) => Ok(ToolRun {
-            artifact_path: output
+            artifact_paths: output
                 .metadata
                 .as_ref()
-                .map(|metadata| metadata.artifact_path.clone()),
+                .map(|metadata| metadata.artifact_paths.clone())
+                .unwrap_or_default(),
             output: Some(output),
         }),
         Err(error) => {
-            let artifact_path = error.artifact_path().map(str::to_owned);
+            let artifact_paths: Vec<String> = error
+                .artifact_path()
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
             let message = error.to_string();
             if message.contains("worker failed") {
                 return Err(TestCaseError::fail(format!(
@@ -237,7 +245,7 @@ async fn run_tool(
             }
             Ok(ToolRun {
                 output: None,
-                artifact_path,
+                artifact_paths,
             })
         }
     }
@@ -258,10 +266,12 @@ fn establish(
     run: &ToolRun,
     evidence: &Evidence,
 ) -> Result<(), TestCaseError> {
-    let artifact_path = run.artifact_path.as_deref().ok_or_else(|| {
-        TestCaseError::fail("a call that establishes ledger evidence must carry its artifact")
-    })?;
-    ctx.record_artifact(&call_id, artifact_path);
+    if run.artifact_paths.is_empty() {
+        return Err(TestCaseError::fail(
+            "a call that establishes ledger evidence must carry its artifact",
+        ));
+    }
+    ctx.record_artifacts(&call_id, run.artifact_paths.iter().cloned());
     model.record(call_id, path, evidence);
     Ok(())
 }
@@ -484,7 +494,7 @@ async fn step(
                 // through this same establishment path as successful calls,
                 // so the sweep also exercises the trim contract for failures.
                 prop_assert!(
-                    run.artifact_path.is_some(),
+                    !run.artifact_paths.is_empty(),
                     "a rejected edit that scanned bytes must carry its artifact"
                 );
                 establish(

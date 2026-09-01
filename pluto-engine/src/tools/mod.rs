@@ -270,9 +270,30 @@ pub type Result<T> = std::result::Result<T, ToolError>;
 /// leaves evidence a trim can never revoke, so the freshness gate keeps
 /// vouching for bytes the model can no longer see. `edit_file` and
 /// `write_file` shipped exactly that way before they carried it.
+/// Several paths, not one: `edit_file`'s multi-file batch refreshes the read
+/// ledger for every file it wrote, so a result that could name only one of them
+/// left the rest authorized after a trim — the exact failure this type exists
+/// to prevent, surviving in the case it was hardest to notice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolResultMetadata {
-    pub artifact_path: String,
+    pub artifact_paths: Vec<String>,
+}
+
+impl ToolResultMetadata {
+    /// The single-path case: `read_file`, `write_file`, and any tool whose
+    /// result stands for exactly one file.
+    pub fn single(path: impl Into<String>) -> Self {
+        Self {
+            artifact_paths: vec![path.into()],
+        }
+    }
+
+    /// Every path a batched result vouches for.
+    pub fn many(paths: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            artifact_paths: paths.into_iter().collect(),
+        }
+    }
 }
 
 /// A tool's result: the text a provider sees, plus whatever re-fetchable

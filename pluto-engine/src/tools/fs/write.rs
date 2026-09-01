@@ -98,9 +98,9 @@ impl Tool for WriteFileTool {
         // forget the entry.
         Ok(ToolOutput {
             content: report,
-            metadata: Some(ToolResultMetadata {
-                artifact_path: artifact_path.as_path().display().to_string(),
-            }),
+            metadata: Some(ToolResultMetadata::single(
+                artifact_path.as_path().display().to_string(),
+            )),
         })
     }
 }
