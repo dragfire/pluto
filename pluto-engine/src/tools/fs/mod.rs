@@ -115,6 +115,30 @@ fn stage<'a>(
     })
 }
 
+/// Where a failed [`Staged::commit`] left the target.
+///
+/// The rename and the durability barrier that follows it fail in opposite
+/// directions, and collapsing both into one `Err` makes the caller's report
+/// wrong in the second case: the file on disk has already changed. Keeping the
+/// distinction in the type is what lets `commit_all` name every file that
+/// actually landed.
+#[derive(Debug)]
+enum CommitFailure {
+    /// The rename did not happen. The target still holds its pre-image.
+    NotApplied(anyhow::Error),
+    /// The rename landed, and only the fsync of the parent directory failed.
+    /// The new content is visible; it may not survive a power loss.
+    AppliedNotDurable(anyhow::Error),
+}
+
+impl CommitFailure {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::NotApplied(error) | Self::AppliedNotDurable(error) => error,
+        }
+    }
+}
+
 impl Staged<'_> {
     /// Rename the staged content over the target.
     ///
@@ -122,18 +146,34 @@ impl Staged<'_> {
     /// bytes are on disk — which is what makes committing a batch of these in
     /// sequence an acceptable stand-in for a transaction. The caller reports
     /// what did and did not land; see `commit_all`.
-    fn commit(self) -> Result<()> {
+    fn commit(self) -> std::result::Result<(), CommitFailure> {
         let parent = self
             .target
             .parent()
-            .context("target has no parent directory")?;
+            .context("target has no parent directory")
+            .map_err(CommitFailure::NotApplied)?;
         if self.create_new {
-            self.temporary.persist_noclobber(self.target)?;
+            self.temporary
+                .persist_noclobber(self.target)
+                .map_err(|error| CommitFailure::NotApplied(error.into()))?;
         } else {
-            self.temporary.persist(self.target)?;
+            self.temporary
+                .persist(self.target)
+                .map_err(|error| CommitFailure::NotApplied(error.into()))?;
         }
+        // Past this point the rename has landed and the target has changed.
+        // Anything that fails from here is a durability problem, never an
+        // "it did not happen" — reporting it as the latter tells the model to
+        // re-read a file it already changed.
         #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| {
+                CommitFailure::AppliedNotDurable(anyhow::Error::new(error).context(
+                    "the rename landed but the parent directory could not be fsynced; the new \
+                     content is visible but may not survive a power loss",
+                ))
+            })?;
         #[cfg(not(unix))]
         let _ = parent;
         Ok(())
@@ -150,13 +190,19 @@ fn commit_all(staged: Vec<Staged<'_>>) -> Result<()> {
     let mut committed: Vec<String> = Vec::new();
     for entry in staged {
         let target = entry.target.display().to_string();
-        if let Err(error) = entry.commit() {
+        if let Err(failure) = entry.commit() {
+            // A durability failure still changed the file, so it belongs in the
+            // list of what landed rather than in the list of what to retry.
+            if matches!(failure, CommitFailure::AppliedNotDurable(_)) {
+                committed.push(target);
+            }
+            let error = failure.into_error();
             if committed.is_empty() {
                 return Err(error);
             }
             return Err(error.context(format!(
-                "the batch was applied to {} before this failure, and those writes are not \
-                 rolled back; re-read them before editing further",
+                "the batch was applied to {}, and those writes are not rolled back; re-read them \
+                 before editing further",
                 committed.join(", ")
             )));
         }
@@ -181,7 +227,11 @@ fn atomic_persist(
         workspace,
         expected_sha256,
     )?
+    // The single-file path has nothing to report a partial commit *against*,
+    // so both failure kinds collapse to the error here; the distinction only
+    // buys anything for a batch.
     .commit()
+    .map_err(CommitFailure::into_error)
 }
 
 fn revalidate_target(workspace: &Path, target: &Path) -> Result<()> {
@@ -572,5 +622,59 @@ pub(crate) mod tests {
             )
         );
         assert_ne!(first.is_ok(), second.is_ok());
+    }
+
+    /// A rename that landed must never be reported as one that did not.
+    ///
+    /// `commit` fsyncs the parent directory *after* persisting the temporary
+    /// over the target. That fsync opening the directory can fail on its own,
+    /// and the file has already changed by then — so classifying it as "not
+    /// applied" tells the model to re-read a file it already wrote, and drops
+    /// it from `commit_all`'s list of what landed.
+    ///
+    /// Driven through the real `stage`/`commit_all` pair rather than by
+    /// constructing a `CommitFailure`: the defect was that the caller ignored
+    /// the distinction, so supplying the variant would assume the answer. The
+    /// parent is left writable and executable but unreadable, which is exactly
+    /// the split that lets `rename` succeed and `File::open` fail.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_that_landed_is_reported_as_applied_even_if_the_dir_fsync_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new().unwrap();
+        let workspace = fs::canonicalize(root.path()).unwrap();
+        let directory = workspace.join("sub");
+        fs::create_dir(&directory).unwrap();
+        let first = directory.join("first");
+        let second = directory.join("second");
+        fs::write(&first, "one").unwrap();
+        fs::write(&second, "two").unwrap();
+
+        let staged = vec![
+            stage(&first, b"ONE", None, false, &workspace, None).unwrap(),
+            stage(&second, b"TWO", None, false, &workspace, None).unwrap(),
+        ];
+        // Write + execute, no read: rename works, opening the directory does not.
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o300)).unwrap();
+        let outcome = commit_all(staged);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Running as root defeats the permission bits entirely; there is
+        // nothing to assert if the fsync was allowed to succeed.
+        if outcome.is_ok() {
+            assert_eq!(fs::read_to_string(&first).unwrap(), "ONE");
+            return;
+        }
+        let report = format!("{:#}", outcome.unwrap_err());
+        assert_eq!(fs::read_to_string(&first).unwrap(), "ONE", "{report}");
+        assert!(
+            report.contains(&first.display().to_string()),
+            "the first file landed and must be named as applied: {report}"
+        );
+        assert!(
+            report.contains("not rolled back"),
+            "the failure must be reported as a partial commit: {report}"
+        );
     }
 }

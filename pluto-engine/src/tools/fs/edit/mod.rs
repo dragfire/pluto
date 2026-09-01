@@ -42,7 +42,7 @@ struct EditFileArgs {
     /// unless `files` is given.
     #[serde(default, alias = "absolutePath")]
     absolute_path: Option<String>,
-    /// Edit several files in one atomic batch: `[{absolute_path, edits}, …]`.
+    /// Edit several files in one batch: `[{absolute_path, edits}, …]`.
     /// Mutually exclusive with the single-file `absolute_path`/`edits` pair.
     ///
     /// A cross-file rename is the case this exists for. As N separate calls it
@@ -148,23 +148,6 @@ fn from_edit_value(value: serde_json::Value) -> serde_json::Result<Vec<TextEdit>
     }
 }
 
-/// Unwrap a container that arrived as a JSON *string*.
-///
-/// Small models double-encode nested arguments routinely — not occasionally.
-/// One observed session sent all three files of a batch this way and had every
-/// call rejected; another lost three turns to it and then stopped batching for
-/// the rest of its run. The meaning is never in doubt, so accepting it is the
-/// same trade the bare-object and camelCase leniencies already make.
-///
-/// Shared by `edits` and `files` rather than written twice: the first version
-/// of this lived inline in `edits` only, and `files` — the newer field, and the
-/// one a model reaches for on exactly the multi-file renames most likely to be
-/// double-encoded — was left rejecting the shape its sibling accepted.
-///
-/// Only unwrapped when the string actually parses to a container. A string that
-/// is merely malformed is returned untouched, so its error still names the
-/// expected type rather than becoming a JSON parse error about an encoding the
-/// caller did not know it had applied.
 /// A boolean that a model may have spelled as a string.
 ///
 /// `"replace_all": "true"` was the single most common argument-shape rejection
@@ -196,6 +179,23 @@ where
     }
 }
 
+/// Unwrap a container that arrived as a JSON *string*.
+///
+/// Small models double-encode nested arguments routinely — not occasionally.
+/// One observed session sent all three files of a batch this way and had every
+/// call rejected; another lost three turns to it and then stopped batching for
+/// the rest of its run. The meaning is never in doubt, so accepting it is the
+/// same trade the bare-object and camelCase leniencies already make.
+///
+/// Shared by `edits` and `files` rather than written twice: the first version
+/// of this lived inline in `edits` only, and `files` — the newer field, and the
+/// one a model reaches for on exactly the multi-file renames most likely to be
+/// double-encoded — was left rejecting the shape its sibling accepted.
+///
+/// Only unwrapped when the string actually parses to a container. A string that
+/// is merely malformed is returned untouched, so its error still names the
+/// expected type rather than becoming a JSON parse error about an encoding the
+/// caller did not know it had applied.
 fn unwrap_stringified_json(value: serde_json::Value) -> serde_json::Value {
     if let Some(text) = value.as_str()
         && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text)
@@ -1157,7 +1157,7 @@ fn edit_batch(
     }
 
     if preview {
-        return Ok(batch_report(&workspace, &plans, |plan| {
+        return Ok(batch_report(&plans, |plan| {
             preview_report(
                 &plan.target,
                 &workspace,
@@ -1222,7 +1222,7 @@ fn edit_batch(
     }
     drop(guards);
 
-    Ok(batch_report(&workspace, &plans, |plan| {
+    Ok(batch_report(&plans, |plan| {
         mutation_report(
             "edit",
             &plan.target,
@@ -1243,20 +1243,33 @@ fn edit_batch(
 /// The single-file shape's report is unchanged byte-for-byte: `files` is an
 /// addition, and a caller that never uses it must not have to learn a new
 /// result format to keep working.
-fn batch_report(
-    workspace: &std::path::Path,
-    plans: &[FilePlan],
-    render: impl Fn(&FilePlan) -> String,
-) -> String {
+fn batch_report(plans: &[FilePlan], render: impl Fn(&FilePlan) -> String) -> String {
     if let [only] = plans {
         return render(only);
     }
     let files: Vec<serde_json::Value> = plans
         .iter()
-        .map(|plan| serde_json::from_str(&render(plan)).unwrap_or_else(|_| serde_json::json!({})))
+        .map(|plan| {
+            let rendered = render(plan);
+            serde_json::from_str(&rendered).unwrap_or_else(|error| {
+                // `render` builds its string with `serde_json`, so this is an
+                // internal invariant break rather than bad input. Reporting the
+                // file as `{}` would tell the model nothing changed for a file
+                // that was in fact written, so say which file lost its report.
+                tracing::warn!(
+                    path = %plan.target.as_path().display(),
+                    %error,
+                    "edit_file could not parse a per-file report; the batch envelope will name \
+                     the file without its diff"
+                );
+                serde_json::json!({
+                    "path": plan.target.as_path().display().to_string(),
+                    "report_unavailable": error.to_string(),
+                })
+            })
+        })
         .collect();
     let replacements: usize = plans.iter().map(|plan| plan.replacement_count).sum();
-    let _ = workspace;
     serde_json::json!({
         "operation": "edit",
         "file_count": plans.len(),
@@ -1628,8 +1641,22 @@ fn preview_report(
         updated,
         extra_report_fields(replacement_count, normalized, structure_warning),
     );
-    let mut report: serde_json::Value =
-        serde_json::from_str(&full).unwrap_or_else(|_| serde_json::json!({}));
+    // `mutation_report` builds `full` with `serde_json`, so a parse failure is
+    // an internal invariant break. It must not degrade into an empty object: a
+    // preview that loses its `written: false` marker reads as a report of a
+    // write that never happened.
+    let mut report: serde_json::Value = serde_json::from_str(&full).unwrap_or_else(|error| {
+        tracing::warn!(
+            path = %target.as_path().display(),
+            %error,
+            "edit_file could not parse its own preview report; emitting the preview marker alone"
+        );
+        serde_json::json!({
+            "operation": "preview",
+            "path": target.as_path().display().to_string(),
+            "report_unavailable": error.to_string(),
+        })
+    });
     if let Some(object) = report.as_object_mut() {
         object.remove("sha256");
         object.remove("final_size");
@@ -3267,8 +3294,15 @@ impl Runner {
     /// The lost-update window. `mutation_lock` is process-local, so an external
     /// writer — an editor saving, a formatter, another Pluto process — can land
     /// a write between this tool reading the file and renaming its result over
-    /// it. The digest passed to the rename is what turns that from a silent
+    /// it. The digest re-checked while staging is what turns that from a silent
     /// clobber into a refusal.
+    ///
+    /// Narrowed, not closed. The check runs in `stage` and the rename runs in
+    /// `commit`, so a writer landing inside *that* interval is still lost, and
+    /// a multi-file batch makes the interval longer because every file stages
+    /// before any file commits. Closing it needs locking the rename-based
+    /// commit cannot provide; what this test guards is that the window shrank
+    /// to the stage-to-commit gap rather than spanning the whole read-to-write.
     ///
     /// A race, deliberately: the bug is only observable across two writers, so
     /// a unit test asserting the predicate would be documentation rather than a
