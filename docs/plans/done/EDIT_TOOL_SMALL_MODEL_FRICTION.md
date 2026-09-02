@@ -21,18 +21,20 @@ Two things landed beyond the plan as written:
 
 ### Second pass
 
-A review of the shipped branch found one data-loss defect and six gaps. All are
-now implemented on the same branch, and three entries under **Rejected for now**
-below are no longer rejected — see the note there.
+A review of the shipped branch found one data-loss defect and six gaps. All were
+implemented on the same branch; **two were later reverted** for lacking the
+evidence their kind of change requires — see `docs/bench/README.md` for which
+evidence goes with which claim. Of the three entries under **Rejected for now**
+that this pass un-rejected, one is rejected again.
 
 | Change | Note |
 | --- | --- |
 | Stage-time digest re-check | The lost-update *narrowing* — not a fix. `atomic_persist` re-checked only the *caller's* optional digest, so the common path had no check at all between the read and the rename; `mutation_lock` is process-local and stops nothing outside it. Both `edit_file` and `write_file`'s append mode now pass the digest of the pre-image they derived their output from. The check runs in `stage`, so a writer landing between it and the rename in `commit` is still lost; a batch widens that interval because every file stages before any file commits. Closing it outright needs locking a rename-based commit cannot provide. |
-| Whitespace drift auto-applied | Now applied when the normalized match is unique *and* the block is a uniform reindentation, with the file's own base indentation substituted into `new_text`. Interior drift and non-uniform shifts still refuse. Reported as `whitespace_normalized` in the result. |
+| ~~Whitespace drift auto-applied~~ | **Reverted.** Shipped in the second pass, then cut: applying it rewrites bytes the model did not author on the strength of a normalized match, and no safety contract was written saying when that rewrite preserves meaning. The *diagnostic* remains — `Rejection::WhitespaceDrift` names the drifted span and the file's actual text — so the model is told what happened and decides itself. |
 | Multi-file batches | `files: [{absolute_path, edits}]` via stage-then-commit: everything that can reasonably fail happens before any rename, so a batch that fails normally fails having written nothing. Not a transaction — a rename that fails after an earlier one succeeded cannot be rolled back, and `commit_all` reports which files landed instead. The single-file shape and its report are byte-for-byte unchanged. |
 | Confusable/invisible characters | New `Rejection::Confusable` naming the codepoints. The one failure re-reading cannot fix, because the anchor and the file render identically. |
 | Rejection telemetry | `tracing::info!` per rejection, keyed by a stable `Rejection::kind()`. There was previously no way to tell which of these changes was doing any work. |
-| Delimiter balance delta | Reported, never enforced, and only when the edit made the count *worse* than it found it — an absolute measure would fire on every edit to a file with a stray brace or a Rust lifetime. |
+| ~~Delimiter balance delta~~ | **Reverted.** Reported, never enforced, and never measured: neither its usefulness nor its false-positive rate was established, so it was a warning aimed at a model with no way to evaluate it. Cut rather than kept on the argument that it was cheap. |
 | `preview: true` | Resolves and returns the diff without writing, and without refreshing the read ledger. |
 
 Also corrected in this pass, both found by mutation testing rather than by
@@ -325,14 +327,13 @@ is the part that must not stay accidental.
 
 ## Rejected for now
 
-> **Superseded.** The first two entries below were rejected in the first pass
-> and both shipped afterwards — `replace_all` in the first pass itself, and
-> whitespace auto-apply in the second. They are kept for the reasoning, which
-> still describes the hazard each one had to answer; the "not in this pass"
-> verdicts no longer describe the code. The safe version sketched below is
-> approximately what was built, except that the uniform *delta* it proposes
-> cannot express tab-versus-spaces — the shipped version substitutes base
-> indentation instead.
+> **Partly superseded.** `replace_all` was rejected in the first pass and
+> shipped in it. Whitespace auto-apply shipped in the second pass and was then
+> **reverted** — so the entry below stands again, and its stated hazard is
+> exactly the reason: the model wrote `new_text` believing a different
+> indentation. The "safe version" it sketches was built and is not enough on its
+> own; applying it needs a contract saying when the rewrite preserves meaning,
+> and that contract was never written.
 
 - **Auto-applying whitespace drift.** The tool knows the exact span, so applying
   is tempting. But the model wrote `new_text` believing a different indentation,

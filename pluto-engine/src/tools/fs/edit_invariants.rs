@@ -260,14 +260,12 @@ proptest! {
     /// unique by construction, so every case walks the origin map across the
     /// generator's multi-byte characters — where an index that is not a `char`
     /// boundary panics the worker instead of reporting a near miss.
-    /// Both outcomes of that branch are legitimate now that a uniform
-    /// reindentation is applied rather than refused, and which one a given
-    /// subject takes depends on whether the generator put whitespace inside a
-    /// line or only in front of one. The invariant is not *which*: it is that
-    /// the origin map is walked without panicking and that the anchor is never
-    /// reported as merely absent, which is what a desynced map produces.
+    /// Drift is always *reported* and never applied, so the outcome is a
+    /// refusal naming the whitespace. The invariant is that the origin map is
+    /// walked without panicking and that the anchor is never reported as
+    /// merely absent, which is what a desynced map produces.
     #[test]
-    fn a_whitespace_perturbed_anchor_resolves_or_reports_drift_without_panicking(
+    fn a_whitespace_perturbed_anchor_reports_drift_without_panicking(
         (text, _ids) in file_with_tokens(),
     ) {
         // An all-whitespace file normalizes to nothing, which the probe skips.
@@ -284,8 +282,8 @@ proptest! {
 
         match outcome {
             Ok(report) => prop_assert!(
-                report.contains("whitespace_normalized"),
-                "an auto-applied fuzzy match must say so: {report}"
+                false,
+                "a whitespace-drifted anchor must be refused, not applied: {report}"
             ),
             Err(error) => {
                 prop_assert!(!error.contains(WORKER_PANIC), "the worker panicked: {error}");

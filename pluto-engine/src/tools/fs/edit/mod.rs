@@ -10,12 +10,10 @@
 //!                     v
 //!   mod (edit_batch, plan_file) ──> anchor ──> text
 //!                     │                └────> confusable
-//!                     ├────────────> structure
 //!                     ├────────────> report
 //!                     └────────────> rejection
 //! ```
 
-use std::borrow::Cow;
 use std::fs;
 use std::path::PathBuf;
 
@@ -27,18 +25,13 @@ mod args;
 mod confusable;
 mod rejection;
 mod report;
-mod structure;
 mod text;
 mod trust;
 
 use anchor::{OCCURRENCE_ECHO_LIMIT, ResolvedSpan, explain_missing_anchor};
 use args::{EditFileArgs, TextEdit, normalize_shape};
 use report::{batch_report, extra_report_fields, preview_report};
-use structure::Balance;
-use text::{
-    canonicalize_line_endings, dominant_line_ending, line_of, locate_drifted_anchor, reindentation,
-    transfer_indentation,
-};
+use text::{canonicalize_line_endings, dominant_line_ending, line_of};
 
 use crate::registry::Named;
 use crate::tools::context::{ReadEvidence, ReadLedgerHandle, WorkspacePath};
@@ -163,8 +156,6 @@ struct FilePlan {
     found: String,
     output: String,
     replacement_count: usize,
-    normalized: Vec<usize>,
-    structure_warning: Option<String>,
 }
 
 /// Resolve and splice every file, then commit them together.
@@ -249,8 +240,6 @@ fn edit_batch(
                 &plan.previous,
                 &plan.output,
                 plan.replacement_count,
-                &plan.normalized,
-                plan.structure_warning.as_deref(),
             )
         }));
     }
@@ -314,11 +303,7 @@ fn edit_batch(
             &workspace,
             &plan.previous,
             &plan.output,
-            extra_report_fields(
-                plan.replacement_count,
-                &plan.normalized,
-                plan.structure_warning.as_deref(),
-            ),
+            extra_report_fields(plan.replacement_count),
         )
     }))
 }
@@ -392,7 +377,6 @@ fn plan_file(
     // back so the caller can see the tool applied its edit to a span it did not
     // name byte-for-byte; silently doing that is how a fuzzy matcher becomes
     // untrustworthy.
-    let mut normalized: Vec<usize> = Vec::new();
     for (index, edit) in edits.iter().enumerate() {
         if edit.old_text.is_empty() {
             diagnostics.push(Rejection::EmptyAnchor { index });
@@ -410,26 +394,13 @@ fn plan_file(
         }
         let mut matches = text.match_indices(old_text.as_ref()).map(|(at, _)| at);
         let Some(start) = matches.next() else {
-            // The anchor missed exactly. Before rejecting, try the one drift
-            // that is recoverable without asking the model anything: an anchor
-            // that is unique once whitespace is normalized, and differs from
-            // the file only by a uniform reindentation. The span is unambiguous
-            // and the pre-image digest still pins the revision, so refusing
-            // here bought nothing but a round trip — and this is the single
-            // most common anchor failure there is.
-            if let Some(span) = locate_drifted_anchor(text, old_text.as_ref())
-                && let Some(step) = reindentation(&text[span.from..span.to], old_text.as_ref())
-                && let Some(adjusted) = transfer_indentation(new_text.as_ref(), &step)
-            {
-                normalized.push(index);
-                resolved.push(ResolvedSpan {
-                    start: span.from,
-                    end: span.to,
-                    replacement: Cow::Owned(adjusted),
-                    edit_index: index,
-                });
-                continue;
-            }
+            // The anchor missed. Whitespace drift is *described* to the model
+            // by `explain_missing_anchor` below and never applied on its
+            // behalf: rewriting bytes the model did not author, on the strength
+            // of a normalized match, needs a safety contract saying when the
+            // rewrite is guaranteed to preserve meaning — and no such contract
+            // was written. The message names the drift, which costs a round
+            // trip and leaves the model deciding what its own edit means.
             diagnostics.push(explain_missing_anchor(
                 text,
                 old_text.as_ref(),
@@ -600,29 +571,6 @@ fn plan_file(
         output.len() <= limit,
         "final file exceeds maximum size of {limit} bytes"
     );
-    // Reported, never enforced. This tool has no parser and cannot know the
-    // edit is wrong — only that the model just moved a delimiter count in the
-    // direction that a half-applied edit moves it. Refusing on that would block
-    // legitimate work (deleting an opening brace and its closer in two hunks is
-    // fine, and staged refactors are routine); staying silent would let the
-    // model find out three edits later.
-    let imbalance = Balance::of(&output).regressions_from(&Balance::of(text));
-    let structure_warning = (!imbalance.is_empty()).then(|| {
-        format!(
-            "This edit left {} less balanced than it found them. Nothing was blocked and the \
-             edit may well be correct — a staged refactor looks like this — but if it was not \
-             intended, fix it now rather than after the next edit.",
-            imbalance.join(" and ")
-        )
-    });
-    if structure_warning.is_some() {
-        tracing::info!(
-            target: "pluto::tools::edit",
-            path = %target.as_path().display(),
-            delimiters = ?imbalance,
-            "edit_file left delimiters less balanced"
-        );
-    }
     // Nothing above touched the file. Everything that writes — staging, the
     // rename, the change ledger, the read ledger — belongs to `edit_batch`,
     // which runs it only once *every* file in the batch has planned
@@ -635,8 +583,6 @@ fn plan_file(
         found,
         output,
         replacement_count,
-        normalized,
-        structure_warning,
     })
 }
 
@@ -1239,51 +1185,6 @@ impl Runner {
         assert_eq!(fs::read(&path).unwrap(), before);
     }
 
-    /// A pure reindentation is applied, not rejected. This used to be a
-    /// refusal, and it is the most common anchor failure there is: the span is
-    /// unique, the digest still pins the revision, and the round trip bought
-    /// nothing.
-    ///
-    /// The file indents with a tab and the anchor with spaces, so the assertion
-    /// that matters is the *indentation of the result*: splicing the model's
-    /// four spaces in would turn a recovered round trip into a corrupted line.
-    #[tokio::test]
-    async fn a_reindented_anchor_is_applied_with_the_files_own_indentation() {
-        let (root, ctx) = context(1024, 1024);
-        let path = root.path().join("file");
-        fs::write(&path, "fn main() {\n\tlet x = 1;\n}\n").unwrap();
-        read_whole(&ctx, &path).await;
-
-        let report: serde_json::Value = serde_json::from_str(
-            &execute(
-                &EditFileTool,
-                serde_json::json!({
-                    "absolute_path": path,
-                    "edits": [{ "old_text": "    let x = 1;", "new_text": "    let x = 2;" }]
-                }),
-                &ctx,
-            )
-            .await
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "fn main() {\n\tlet x = 2;\n}\n",
-            "the file's tab must survive the model's spaces"
-        );
-        // Applying a fuzzy match silently is how a fuzzy matcher stops being
-        // trustworthy. It has to be on the record.
-        assert_eq!(report["whitespace_normalized"], serde_json::json!([0]));
-        assert!(
-            report["whitespace_normalized_note"]
-                .as_str()
-                .is_some_and(|note| note.contains("did not match byte-for-byte")),
-            "{report}"
-        );
-    }
-
     /// The other half: interior whitespace is not indentation, and an anchor
     /// that disagrees with the file *inside* a line is text the model got
     /// wrong rather than text it re-indented. That still refuses, with the
@@ -1344,75 +1245,10 @@ impl Runner {
         assert_eq!(fs::read(&path).unwrap(), before);
     }
 
-    /// Dedent, not just indent: the anchor carries a prefix the file lacks.
-    #[tokio::test]
-    async fn an_over_indented_anchor_is_dedented_onto_the_file() {
-        let (root, ctx) = context(1024, 1024);
-        let path = root.path().join("file");
-        fs::write(&path, "let x = 1;\nlet y = 2;\n").unwrap();
-        read_whole(&ctx, &path).await;
-
-        execute(
-            &EditFileTool,
-            serde_json::json!({
-                "absolute_path": path,
-                "edits": [{
-                    "old_text": "        let x = 1;\n        let y = 2;\n",
-                    "new_text": "        let x = 3;\n        let y = 4;\n"
-                }]
-            }),
-            &ctx,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "let x = 3;\nlet y = 4;\n"
-        );
-    }
-
-    /// A blank line inside a reindented block has no indentation to compare,
-    /// so it must be skipped rather than counted as a line that moved by zero.
-    ///
-    /// Counting it makes the block look like two different shifts — `""` for
-    /// the blank line and `"    "` for the rest — and the whole hunk is
-    /// refused. Found by mutation: deleting the skip broke no test, because
-    /// every reindentation case here was a solid block of code.
-    #[tokio::test]
-    async fn a_reindented_block_containing_a_blank_line_is_still_applied() {
-        let (root, ctx) = context(4096, 4096);
-        let path = root.path().join("file");
-        // Indented with a tab; the blank line is genuinely empty, as a
-        // formatter leaves it.
-        fs::write(&path, "\tfirst();\n\n\tsecond();\n").unwrap();
-        read_whole(&ctx, &path).await;
-
-        execute(
-            &EditFileTool,
-            serde_json::json!({
-                "absolute_path": path,
-                "edits": [{
-                    "old_text": "    first();\n\n    second();\n",
-                    "new_text": "    first();\n\n    third();\n"
-                }]
-            }),
-            &ctx,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "\tfirst();\n\n\tthird();\n",
-            "the blank line must stay blank and the tabs must survive"
-        );
-    }
-
     /// The relaxation is about *whitespace*, not about uniqueness. An anchor
     /// that normalizes onto two different places names neither.
     #[tokio::test]
-    async fn an_ambiguous_normalized_anchor_is_not_auto_applied() {
+    async fn an_ambiguous_normalized_anchor_gets_no_whitespace_hint() {
         let (root, ctx) = context(1024, 1024);
         let path = root.path().join("file");
         fs::write(&path, "\tcall();\n    call();\n").unwrap();
@@ -2973,66 +2809,6 @@ impl Runner {
         .to_string();
 
         assert!(!error.contains("look-alike"), "{error}");
-    }
-
-    /// Reported, never enforced: the tool has no parser and cannot know the
-    /// edit is wrong, only that the model moved a delimiter count the way a
-    /// half-written edit moves it.
-    #[tokio::test]
-    async fn an_edit_that_unbalances_delimiters_warns_but_still_applies() {
-        let (root, ctx) = context(1024, 1024);
-        let path = root.path().join("file");
-        fs::write(&path, "fn f() {\n    body();\n}\n").unwrap();
-        read_whole(&ctx, &path).await;
-
-        let report: serde_json::Value = serde_json::from_str(
-            &execute(
-                &EditFileTool,
-                serde_json::json!({
-                    "absolute_path": path,
-                    "edits": [{ "old_text": "fn f() {\n", "new_text": "fn f() {\n    if x {\n" }]
-                }),
-                &ctx,
-            )
-            .await
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert!(
-            report["structure_warning"]
-                .as_str()
-                .is_some_and(|warning| warning.contains("braces")),
-            "{report}"
-        );
-        assert!(fs::read_to_string(&path).unwrap().contains("if x {"));
-    }
-
-    /// A file that was already unbalanced must not warn on every edit to it —
-    /// that is the noise the delta measure exists to avoid.
-    #[tokio::test]
-    async fn an_already_unbalanced_file_does_not_warn_on_an_unrelated_edit() {
-        let (root, ctx) = context(1024, 1024);
-        let path = root.path().join("notes.md");
-        // A stray brace and a lifetime that reads as an unclosed quote.
-        fs::write(&path, "closing } and 'a lifetime\nalpha\n").unwrap();
-        read_whole(&ctx, &path).await;
-
-        let report: serde_json::Value = serde_json::from_str(
-            &execute(
-                &EditFileTool,
-                serde_json::json!({
-                    "absolute_path": path,
-                    "edits": [{ "old_text": "alpha", "new_text": "beta" }]
-                }),
-                &ctx,
-            )
-            .await
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert!(report["structure_warning"].is_null(), "{report}");
     }
 
     /// The leniency that accepts a bare edit object must not cost every genuine

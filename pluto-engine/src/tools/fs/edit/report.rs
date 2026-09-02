@@ -50,35 +50,8 @@ pub(super) fn batch_report(plans: &[FilePlan], render: impl Fn(&FilePlan) -> Str
 }
 
 /// The fields this tool adds to every [`mutation_report`], preview or not.
-pub(super) fn extra_report_fields(
-    replacement_count: usize,
-    normalized: &[usize],
-    structure_warning: Option<&str>,
-) -> serde_json::Value {
-    let mut extra = serde_json::json!({ "replacement_count": replacement_count });
-    if let Some(object) = extra.as_object_mut() {
-        // Only when it happened. A field that reads `[]` on every successful
-        // edit is a field a model learns to skip, and this one has to be read
-        // on the rare call where it is not empty.
-        if !normalized.is_empty() {
-            object.insert(
-                "whitespace_normalized".to_string(),
-                serde_json::json!(normalized),
-            );
-            object.insert(
-                "whitespace_normalized_note".to_string(),
-                serde_json::json!(
-                    "These hunks' old_text did not match byte-for-byte. They matched uniquely \
-                     once whitespace was normalized, so they were applied to that span with the \
-                     file's own indentation carried onto new_text. Check the diff."
-                ),
-            );
-        }
-        if let Some(warning) = structure_warning {
-            object.insert("structure_warning".to_string(), serde_json::json!(warning));
-        }
-    }
-    extra
+pub(super) fn extra_report_fields(replacement_count: usize) -> serde_json::Value {
+    serde_json::json!({ "replacement_count": replacement_count })
 }
 
 /// A preview's report: the diff the edit *would* produce, with the fields that
@@ -94,8 +67,6 @@ pub(super) fn preview_report(
     previous: &str,
     updated: &str,
     replacement_count: usize,
-    normalized: &[usize],
-    structure_warning: Option<&str>,
 ) -> String {
     let full = mutation_report(
         "preview",
@@ -103,7 +74,7 @@ pub(super) fn preview_report(
         workspace,
         previous,
         updated,
-        extra_report_fields(replacement_count, normalized, structure_warning),
+        extra_report_fields(replacement_count),
     );
     // `mutation_report` builds `full` with `serde_json`, so a parse failure is
     // an internal invariant break. It must not degrade into an empty object: a

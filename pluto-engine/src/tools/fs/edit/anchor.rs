@@ -194,7 +194,8 @@ pub(super) struct ResolvedSpan<'a> {
     pub(super) start: usize,
     /// Byte offset one past its end.
     pub(super) end: usize,
-    /// The text to splice in, owned only when reindentation rewrote it.
+    /// The text to splice in, owned only when line-ending canonicalization
+    /// rewrote it.
     pub(super) replacement: Cow<'a, str>,
     /// Which entry of the caller's `edits` array produced this span.
     pub(super) edit_index: usize,
