@@ -651,6 +651,22 @@ pub(crate) mod tests {
         fs::write(&first, "one").unwrap();
         fs::write(&second, "two").unwrap();
 
+        // Probe the environment *before* the real attempt, so "the failure did
+        // not happen" can never be read as "the guard held". Under root, or on
+        // a filesystem that ignores the mode bits, opening an unreadable
+        // directory still succeeds and this test cannot induce its condition;
+        // that is a skip, and it is decided here rather than inferred from the
+        // outcome of the thing under test.
+        let probe = workspace.join("probe");
+        fs::create_dir(&probe).unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o300)).unwrap();
+        let enforced = File::open(&probe).is_err();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+        if !enforced {
+            eprintln!("skipped: this environment does not enforce directory read permission");
+            return;
+        }
+
         let staged = vec![
             stage(&first, b"ONE", None, false, &workspace, None).unwrap(),
             stage(&second, b"TWO", None, false, &workspace, None).unwrap(),
@@ -660,13 +676,12 @@ pub(crate) mod tests {
         let outcome = commit_all(staged);
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
 
-        // Running as root defeats the permission bits entirely; there is
-        // nothing to assert if the fsync was allowed to succeed.
-        if outcome.is_ok() {
-            assert_eq!(fs::read_to_string(&first).unwrap(), "ONE");
-            return;
-        }
-        let report = format!("{:#}", outcome.unwrap_err());
+        // The probe said the condition is inducible, so a success here is the
+        // defect — not an environment to shrug at.
+        let report = format!(
+            "{:#}",
+            outcome.expect_err("the parent fsync was expected to fail but commit_all succeeded")
+        );
         assert_eq!(fs::read_to_string(&first).unwrap(), "ONE", "{report}");
         assert!(
             report.contains(&first.display().to_string()),

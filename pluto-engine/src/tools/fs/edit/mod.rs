@@ -56,7 +56,8 @@ impl Named for EditFileTool {
 #[async_trait]
 impl Tool for EditFileTool {
     fn description(&self) -> &'static str {
-        "Atomically applies one or more disjoint text replacements to a regular UTF-8 file. \
+        "Applies one or more disjoint text replacements to a regular UTF-8 file. Every hunk is \
+         resolved and staged before anything is written, so a batch that fails writes nothing. \
          Pass edits as a non-empty array; each old_text must occur exactly once in the original \
          file and edits must not overlap. Prefer the smallest anchor that is still unique — a \
          single distinctive line beats a multi-line block, which is likelier to carry stale or \
@@ -110,10 +111,20 @@ impl Tool for EditFileTool {
         // No one path can stand for a batch, and recording only one left the
         // rest of the batch authorized after a trim removed the result that
         // showed their contents.
-        let artifact_paths: Vec<String> = requests
-            .iter()
-            .map(|request| request.target.as_path().display().to_string())
-            .collect();
+        //
+        // Empty for a preview, which deliberately refreshes nothing. An
+        // artifact is a claim that *this result* established the evidence, so
+        // carrying one for a preview makes a trim revoke the caller's earlier
+        // `read_file` — the opposite of the documented promise that a preview
+        // leaves the following real edit unaffected.
+        let artifact_paths: Vec<String> = if preview {
+            Vec::new()
+        } else {
+            requests
+                .iter()
+                .map(|request| request.target.as_path().display().to_string())
+                .collect()
+        };
         let report = tokio::task::spawn_blocking(move || {
             edit_batch(
                 requests,
@@ -127,13 +138,16 @@ impl Tool for EditFileTool {
         })
         .await
         .context("edit_file worker failed")??;
-        // This call refreshed the read ledger, so it must carry its artifacts
-        // the way a whole-file read does: if a history trim elides this result,
+        // A call that refreshed the read ledger must carry its artifacts the way
+        // a whole-file read does: if a history trim elides this result,
         // `forget_call` needs them to drop the ledger entries. Without them the
-        // gate keeps vouching for bytes the model can no longer see.
+        // gate keeps vouching for bytes the model can no longer see. A preview
+        // refreshed nothing, so it carries none and a trim leaves the caller's
+        // own read evidence alone.
         Ok(ToolOutput {
             content: report,
-            metadata: Some(ToolResultMetadata::many(artifact_paths)),
+            metadata: (!artifact_paths.is_empty())
+                .then(|| ToolResultMetadata::many(artifact_paths)),
         })
     }
 }
@@ -574,8 +588,10 @@ fn plan_file(
     // Nothing above touched the file. Everything that writes — staging, the
     // rename, the change ledger, the read ledger — belongs to `edit_batch`,
     // which runs it only once *every* file in the batch has planned
-    // successfully. That ordering is the whole of the cross-file atomicity
-    // guarantee, so it must not be short-circuited back into this function.
+    // successfully. That ordering is the whole of what the cross-file guarantee
+    // rests on, so it must not be short-circuited back into this function. It
+    // is not atomicity: once the renames start, one failing after an earlier
+    // one succeeded cannot be rolled back, and `commit_all` says which landed.
     Ok(FilePlan {
         target,
         permissions: metadata.permissions(),
@@ -3447,5 +3463,64 @@ impl Runner {
             );
             assert_eq!(fs::read_to_string(path).unwrap(), "ALPHA\nbeta\n");
         }
+    }
+
+    /// Trimming a *preview* must not revoke the caller's own read evidence.
+    ///
+    /// A preview refreshes nothing, so it has no artifact to carry. It used to
+    /// carry one anyway, which made a trim call `forget_read` on a path whose
+    /// evidence came from the caller's earlier `read_file` — turning "a preview
+    /// leaves the following real edit unaffected" into the opposite: a preview
+    /// that later cost the model its authorization.
+    ///
+    /// Asserted through the gate rather than on the metadata: what matters is
+    /// that the edit after the trim still works.
+    #[tokio::test]
+    async fn trimming_a_preview_leaves_the_callers_read_evidence_intact() {
+        let (root, ctx) = context(4096, 8192);
+        let path = root.path().join("f");
+        fs::write(&path, "alpha\nbeta\n").unwrap();
+        read_whole(&ctx, &path).await;
+
+        let preview = EditFileTool
+            .execute(
+                &serde_json::json!({
+                    "absolute_path": path,
+                    "preview": true,
+                    "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }]
+                })
+                .to_string(),
+                &ctx,
+                crate::tools::ExecutionGrant::sandboxed(),
+            )
+            .await
+            .unwrap();
+        // The runner records whatever the result carried, then the trim elides
+        // it. Driven the way the runner does it so the test covers the wiring,
+        // not just the metadata field.
+        let carried = preview.metadata.clone();
+        if let Some(metadata) = preview.metadata {
+            ctx.record_artifacts("the-preview", metadata.artifact_paths);
+        }
+        ctx.forget_call("the-preview");
+
+        // The read that authorized this file was never elided, so the edit
+        // still goes through.
+        let report = execute(
+            &EditFileTool,
+            serde_json::json!({
+                "absolute_path": path,
+                "edits": [{ "old_text": "alpha", "new_text": "ALPHA" }]
+            }),
+            &ctx,
+        )
+        .await
+        .expect("the preview must not have revoked the caller's read evidence");
+        assert!(report.contains("\"operation\":\"edit\""), "{report}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ALPHA\nbeta\n");
+        assert!(
+            carried.is_none(),
+            "a preview establishes no evidence and must claim no artifact"
+        );
     }
 }

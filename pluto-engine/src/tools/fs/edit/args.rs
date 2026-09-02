@@ -46,8 +46,8 @@ pub(super) struct EditFileArgs {
     pub(super) expected_sha256: Option<String>,
     /// Resolve every hunk and return the diff the edit would produce without
     /// writing anything. Defaults to false. For checking a risky batch before
-    /// spending the atomicity guarantee on it; a preview does not count as
-    /// having seen the result, so the following real edit is unaffected.
+    /// committing to it; a preview does not count as having seen the result,
+    /// so the following real edit is unaffected.
     #[serde(default, deserialize_with = "lenient_bool")]
     pub(super) preview: bool,
 }
