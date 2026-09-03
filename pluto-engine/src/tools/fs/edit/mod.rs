@@ -57,7 +57,8 @@ impl Named for EditFileTool {
 impl Tool for EditFileTool {
     fn description(&self) -> &'static str {
         "Applies one or more disjoint text replacements to a regular UTF-8 file. Every hunk is \
-         resolved and staged before anything is written, so a batch that fails writes nothing. \
+         resolved and staged before commit, so planning or staging failure writes nothing; a \
+         commit failure may leave a reported subset applied. \
          Pass edits as a non-empty array; each old_text must occur exactly once in the original \
          file and edits must not overlap. Prefer the smallest anchor that is still unique — a \
          single distinctive line beats a multi-line block, which is likelier to carry stale or \
