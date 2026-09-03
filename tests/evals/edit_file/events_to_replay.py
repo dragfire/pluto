@@ -21,7 +21,7 @@ immediately, at no provider cost.
 What it cannot do is tell you whether a better diagnostic changes the model's
 next move: the following turn is already written. That still needs a live run.
 
-    scripts/events-to-replay.py <events.jsonl> <replay.json> [--strip-root DIR]
+    tests/evals/edit_file/events_to_replay.py <events.jsonl> <replay.json> [--strip-root DIR]
 
     cargo run -p pluto-cli --bin mock-llm -- --fixture <replay.json> --untamed
     # --untamed is required: taming redirects edit_file at a scratch directory,

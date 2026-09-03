@@ -23,7 +23,7 @@ Two things landed beyond the plan as written:
 
 A review of the shipped branch found one data-loss defect and six gaps. All were
 implemented on the same branch; **two were later reverted** for lacking the
-evidence their kind of change requires — see `docs/bench/README.md` for which
+evidence their kind of change requires — see `tests/evals/edit_file/README.md` for which
 evidence goes with which claim. Of the three entries under **Rejected for now**
 that this pass un-rejected, one is rejected again.
 

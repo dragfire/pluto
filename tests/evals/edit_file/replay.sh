@@ -12,9 +12,9 @@
 # previously-working anchor shows up immediately.
 #
 # Usage:
-#   scripts/edit-tool-replay.sh openrouter-free/trial-1
-#   scripts/edit-tool-replay.sh <any dir containing events.jsonl>
-#   scripts/edit-tool-replay.sh <a whole bench run dir>   # replays every trial
+#   tests/evals/edit_file/replay.sh openrouter-free/trial-1
+#   tests/evals/edit_file/replay.sh <any dir containing events.jsonl>
+#   tests/evals/edit_file/replay.sh <a whole bench run dir> # replays every trial
 #
 # A bare `openrouter-free/trial-1` is resolved against the most recent run in
 # target/edit-bench, so the usual case needs no path at all.
@@ -25,7 +25,7 @@
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd -- "$script_dir/.." && pwd)"
+repo_root="$(cd -- "$script_dir/../../.." && pwd)"
 bench_root="$repo_root/target/edit-bench"
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
@@ -150,7 +150,7 @@ for trial in "${trials[@]}"; do
     printf '\n=== %s ===\n' "$label" >&2
 
     fixture="$work/replay.json"
-    python3 "$script_dir/events-to-replay.py" "$trial/events.jsonl" "$fixture" >&2 \
+    python3 "$script_dir/events_to_replay.py" "$trial/events.jsonl" "$fixture" >&2 \
         || die "converting $trial/events.jsonl failed"
 
     # `--port 0` lets the OS choose and mock-llm prints the result on stdout.
@@ -177,7 +177,7 @@ for trial in "${trials[@]}"; do
     # `--untamed` above is load-bearing: taming redirects edit_file at a scratch
     # directory, which is right for replaying against a real tree and exactly
     # wrong when edit_file is the thing being measured.
-    HOME="$replay_home" MOCK_KEY=unused "$script_dir/edit-tool-bench.sh" \
+    HOME="$replay_home" MOCK_KEY=unused "$script_dir/bench.sh" \
         --models mock/replay \
         --trials 1 \
         --max-requests 60 \

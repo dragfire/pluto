@@ -1,5 +1,9 @@
 # `edit_file` benchmark results
 
+This directory is optional live-model evaluation infrastructure, not part of
+the `edit_file` runtime or the normal test gate. Running it may contact configured
+providers and incur cost.
+
 Measured claims about this tool are settled here, not in commit messages. A
 commit message states a conclusion; it cannot be re-read as data, and nobody can
 tell a real effect from noise in one.
@@ -14,9 +18,9 @@ Three files per run, copied out of the run directory:
 | `results.tsv` | One row per trial: turns, edits, failures, bad-argument calls, rejection kinds |
 | `verdicts.tsv` | One row per trial: `CORRECT` / `INCORRECT` against the oracle |
 
-`scripts/edit-tool-bench.sh` writes all three. **Never retain `events.jsonl`** —
+`tests/evals/edit_file/bench.sh` writes all three. **Never retain `events.jsonl`** —
 it is the whole transcript, including whatever the provider echoed back, and it
-is large. `scripts/events-to-replay.py` exists to convert one into a replayable
+is large. `tests/evals/edit_file/events_to_replay.py` converts one into a replayable
 fixture when a specific trial needs re-examining; that conversion is the
 reproduction path, not a stored artifact.
 
@@ -27,8 +31,8 @@ came from.
 ## Reproducing
 
 ```
-scripts/edit-tool-bench.sh --models <a,b> --trials 10
-scripts/edit-tool-bench.sh --report <run dir>      # re-print, with provenance
+tests/evals/edit_file/bench.sh --models <a,b> --trials 10
+tests/evals/edit_file/bench.sh --report <run dir>  # re-print, with provenance
 ```
 
 The binary is rebuilt every run. Three trials is the floor for believing any

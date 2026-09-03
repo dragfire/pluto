@@ -12,11 +12,11 @@
 # a model that finishes fast by doing the wrong thing is not recorded as a win.
 #
 # Usage:
-#   scripts/edit-tool-bench.sh --models <a[,b,...]> [--trials N] [--out DIR]
-#   scripts/edit-tool-bench.sh --report <DIR>          # re-print an earlier run
+#   tests/evals/edit_file/bench.sh --models <a[,b,...]> [--trials N] [--out DIR]
+#   tests/evals/edit_file/bench.sh --report <DIR>       # re-print an earlier run
 #
 # Example:
-#   scripts/edit-tool-bench.sh --models openrouter/free,deepseek/deepseek-v4-flash-0731 --trials 3
+#   tests/evals/edit_file/bench.sh --models openrouter/free,deepseek/deepseek-v4-flash-0731 --trials 3
 #
 # A single trial is one sample of a stochastic process. Three or more per model
 # before believing any difference; the report prints per-trial rows so a wide
@@ -25,7 +25,7 @@
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd -- "$script_dir/.." && pwd)"
+repo_root="$(cd -- "$script_dir/../../.." && pwd)"
 
 models=""
 trials=3
@@ -70,7 +70,8 @@ build_fixture() {
     mkdir -p "$ws/src"
 
     # TAB-indented. A model that writes a space-indented anchor exercises the
-    # whitespace auto-apply and must not have its tabs replaced with spaces.
+    # whitespace-drift diagnostic; the edit must be refused rather than
+    # silently replacing the file's tabs with spaces.
     printf 'pub struct Store {\n\tid: SessionId,\n}\n\nimpl Store {\n\tpub fn id(&self) -> SessionId {\n\t\tself.id\n\t}\n}\n' \
         > "$ws/src/store.rs"
 
@@ -212,7 +213,7 @@ render_report() {
     printf 'Logs: %s\n' "$dir"
     printf 'A single trial is one sample. Compare spreads, not single numbers.\n'
     printf 'To retain: copy manifest.json, results.tsv and verdicts.tsv into\n'
-    printf 'docs/bench/ — never events.jsonl, which holds whole transcripts.\n\n'
+    printf 'a review artifact — never events.jsonl, which holds whole transcripts.\n\n'
 }
 
 if [[ -n "$report_only" ]]; then
@@ -273,7 +274,7 @@ write_prompt "$out_dir/prompt.txt"
     printf '  "provider_id": "%s",\n' "${provider_id:-default}"
     printf '  "api_key_env": "%s",\n' "${api_key_env:-default}"
     printf '  "sampling": "provider defaults; pluto run sets none",\n'
-    printf '  "repro": "scripts/edit-tool-bench.sh --models %s --trials %s"\n' "$models" "$trials"
+    printf '  "repro": "tests/evals/edit_file/bench.sh --models %s --trials %s"\n' "$models" "$trials"
     printf '}\n'
 } > "$out_dir/manifest.json"
 
