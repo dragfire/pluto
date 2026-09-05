@@ -144,7 +144,7 @@ impl Screen {
         self.transcript.push_text(chunk);
         if has_text {
             self.reasoning_started_tick = None;
-            self.model_updated_tick = Some(self.tick);
+            self.selection.note_model_update(self.tick);
         }
         self.mark_busy();
     }
@@ -156,7 +156,7 @@ impl Screen {
             self.reasoning_started_tick = Some(self.tick);
         }
         if has_reasoning {
-            self.model_updated_tick = Some(self.tick);
+            self.selection.note_model_update(self.tick);
         }
         self.mark_busy();
     }
@@ -172,7 +172,7 @@ impl Screen {
         // experiments are on: without this tick the state band declares
         // "Still thinking" mid-stream while a long tool call is arriving.
         // Only the rendered wording is gated.
-        self.model_updated_tick = Some(self.tick);
+        self.selection.note_model_update(self.tick);
         self.mark_busy();
         if toolview::is_file_mutation_tool(&name) {
             self.transcript.on_tool_call_preparing(
@@ -230,14 +230,14 @@ impl Screen {
         self.transcript.end_turn();
         self.settle_task_list_if_ready();
         self.reasoning_started_tick = None;
-        self.model_updated_tick = None;
+        self.selection.clear_model_update();
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }
 
     fn on_prompt_turn_complete_with_response(&mut self, response: String) {
         self.on_prompt_turn_complete();
-        if self.agent != "plan" {
+        if self.selection.agent() != "plan" {
             return;
         }
         // The plan agent is also a conversational agent. Only a response that
@@ -265,7 +265,7 @@ impl Screen {
         self.transcript
             .cement(LiveContent::Notice("Interrupted by user".to_string()));
         self.reasoning_started_tick = None;
-        self.model_updated_tick = None;
+        self.selection.clear_model_update();
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }
@@ -298,7 +298,7 @@ impl Screen {
         self.transcript.cement(content);
         self.transcript.end_turn_dispatch();
         self.reasoning_started_tick = None;
-        self.model_updated_tick = None;
+        self.selection.clear_model_update();
         self.busy = BusyState::Idle;
         self.modals.close_approval();
     }

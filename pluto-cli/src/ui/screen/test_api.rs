@@ -46,7 +46,7 @@ impl ScreenTestExt for Screen {
     }
 
     fn pending_model_switch(&self) -> Option<&ModelSwitchIntent> {
-        self.pending_model_switch.as_ref()
+        self.selection.pending_model_switch()
     }
 
     fn push_char(&mut self, c: char) {

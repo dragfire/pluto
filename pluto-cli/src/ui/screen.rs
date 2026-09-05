@@ -27,7 +27,7 @@ use pluto_engine::tools::{DiffError, DiffOutcome, PlanReport};
 use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, PlanHandoffChoice, SessionLaunch, TICK_INTERVAL, UiEffect};
 use crate::ui::modal::{Modal, ModalStack};
-use crate::ui::model_picker::{ModelChoice, ModelPickerState};
+use crate::ui::model_picker::ModelPickerState;
 use crate::ui::overlay::{OverlayAction, OverlayState};
 use crate::ui::permissions_picker::{GrantChoice, PermissionsPickerState};
 use crate::ui::plan::PlanHandoffState;
@@ -45,6 +45,7 @@ pub(crate) mod test_api;
 
 mod composer;
 mod palette;
+mod selection;
 mod statusline;
 mod token_meter;
 
@@ -1090,31 +1091,15 @@ pub struct Screen {
     /// The composer: input buffer, recall history, pending steers, and the
     /// prompt block that gates submission. See `composer`.
     composer: composer::Composer,
-    /// The active agent's name, shown in the status line and persisted as
-    /// `[agent] active` on switch. Unlike the `Mode` enum it replaced, this is
-    /// only ever set from an engine `AgentSwitchAccepted` — the UI never
-    /// decides on its own that the agent changed.
-    agent: String,
-    /// Agent the engine has queued to apply at the end of the current turn.
-    /// Rendered next to the active one so a deferred switch is visible rather
-    /// than looking like a dropped keystroke.
-    pub(crate) queued_agent: Option<String>,
-    agent_choices: Vec<AgentChoice>,
-    provider_choices: Vec<ProviderOption>,
-    pending_agent_switch: Option<AgentSwitchIntent>,
-    queued_agent_persist: Option<bool>,
+    /// The active agent/model selection, their catalogs, the pending switch
+    /// intents, and the queued deferred switch. See `selection`.
+    selection: selection::Selection,
     pending_plan_handoff: Option<crate::ui::contract::PlanArtifact>,
     task_list: Option<TaskListState>,
     task_list_clear_pending: bool,
-    /// The active model id (e.g. `opencode/deepseek-v4-flash-free`), surfaced in
-    /// the status line and written back as `default_model` on switch. Empty when
-    /// none is set (unit-test screens). Purely display/session state.
-    model: String,
-    pub(crate) reasoning_effort: Option<ReasoningEffort>,
     /// Whether this run resolves host-execution requirements automatically.
     /// It is display-only state; the engine owns the actual policy decision.
     pub(crate) auto_approve: bool,
-    model_choices: Vec<ModelChoice>,
     /// The durable session this runtime is bound to, anchored by the header.
     /// Empty before `start_session`. Used to mark the current row in the
     /// `/resume` picker and to omit the current session when listing resumes.
@@ -1134,11 +1119,6 @@ pub struct Screen {
     /// separate from `tick` because a provider may connect and run tools for a
     /// long time before emitting the first reasoning chunk.
     reasoning_started_tick: Option<usize>,
-    /// Turn-relative tick when the most recent nonempty provider stream chunk
-    /// arrived. A completed tool must not refresh this: after tool work
-    /// settles, the state band needs to distinguish a fresh model update from
-    /// a quiet wait for the model's next event.
-    model_updated_tick: Option<usize>,
     busy: BusyState,
     /// Deadline for the interactive TUI's double-Ctrl-C exit confirmation.
     /// Kept in the model because every presentation, including fullscreen
@@ -1224,10 +1204,10 @@ impl Screen {
         self.tokens.output_tokens()
     }
     pub fn agent(&self) -> &str {
-        &self.agent
+        self.selection.agent()
     }
     pub fn model(&self) -> &str {
-        &self.model
+        self.selection.model()
     }
     pub fn layout(&self) -> UiLayout {
         self.statusline.layout()
@@ -1242,7 +1222,13 @@ impl Screen {
         self.tick
     }
     pub fn set_agent(&mut self, name: String) {
-        self.agent = name;
+        self.selection.set_agent(name);
+    }
+
+    /// Agent the engine has queued to apply at the end of the current turn,
+    /// rendered inline by the status line.
+    pub(crate) fn queued_agent(&self) -> Option<&str> {
+        self.selection.queued_agent()
     }
     pub fn set_statusline(&mut self, config: StatusLineConfig) {
         self.statusline.set_config(config);
@@ -1253,26 +1239,17 @@ impl Screen {
             transcript: Transcript::default(),
             tokens: token_meter::TokenMeter::new(),
             composer: composer::Composer::new(),
-            agent: "build".to_string(),
-            queued_agent: None,
-            agent_choices: Vec::new(),
-            provider_choices: Vec::new(),
-            pending_agent_switch: None,
-            queued_agent_persist: None,
+            selection: selection::Selection::new(),
             pending_plan_handoff: None,
             task_list: None,
             task_list_clear_pending: false,
-            model: String::new(),
-            reasoning_effort: None,
             auto_approve: false,
-            model_choices: Vec::new(),
             session_id: String::new(),
             modals: ModalStack::default(),
             pending_model_switch: None,
             statusline: statusline::StatuslineState::new(),
             tick: 0,
             reasoning_started_tick: None,
-            model_updated_tick: None,
             busy: BusyState::Idle,
             exit_confirmation_deadline: None,
             palette: palette::Palette::new(),
@@ -1376,7 +1353,7 @@ impl Screen {
     pub fn finish_provider_onboarding(&mut self) {
         // Straight from one block to the next: the provider is usable and
         // nothing is selected yet, so the picker follows the form.
-        match self.model.is_empty() {
+        match self.selection.model().is_empty() {
             true => self.begin_model_selection(),
             false => self.composer.set_block(None),
         }
@@ -1528,7 +1505,8 @@ impl Screen {
     /// use it to describe freshness but never infer provider activity from a
     /// repaint or from a tool result.
     pub(crate) fn model_update_age(&self) -> Option<Duration> {
-        self.model_updated_tick
+        self.selection
+            .model_updated_tick()
             .map(|updated| Self::elapsed_for_tick(self.tick.saturating_sub(updated)))
     }
 
@@ -1542,27 +1520,7 @@ impl Screen {
     /// presentation fact rather than being inferred from a renderer-specific
     /// spinner payload.
     pub(crate) fn spinner_detail(&self) -> SpinnerDetail {
-        if let Some(choice) = self
-            .model_choices
-            .iter()
-            .find(|choice| choice.id == self.model)
-        {
-            return SpinnerDetail {
-                provider: choice.provider.clone(),
-                model: choice.display_name.clone(),
-            };
-        }
-
-        let (provider, model) = self
-            .model
-            .split_once('/')
-            .map_or(("provider", self.model.as_str()), |(provider, model)| {
-                (provider, model)
-            });
-        SpinnerDetail {
-            provider: provider.to_string(),
-            model: model.to_string(),
-        }
+        self.selection.spinner_detail()
     }
 
     /// The transcript, for readers that want the region itself rather than one
@@ -2444,7 +2402,7 @@ impl Screen {
         self.palette.close();
         self.tick = 0;
         self.reasoning_started_tick = None;
-        self.model_updated_tick = None;
+        self.selection.clear_model_update();
         let detail = Some(self.spinner_detail());
         self.transcript.cement(LiveContent::Echo(input.clone()));
         self.transcript.replace_live(LiveContent::Spinner {
@@ -2503,17 +2461,19 @@ impl Screen {
     /// told the user the mode had changed while the engine kept running the
     /// old agent's tools.
     pub fn cycle_agent(&mut self) -> Option<UiEffect> {
-        if self.pending_agent_switch.is_some() || self.agent_choices.len() < 2 {
+        if self.selection.has_pending_agent_switch() || self.selection.agent_choices().len() < 2 {
             return None;
         }
         let index = self
-            .agent_choices
+            .selection
+            .agent_choices()
             .iter()
-            .position(|choice| choice.name == self.agent)
+            .position(|choice| choice.name == self.selection.agent())
             .unwrap_or(0);
-        let next = self.agent_choices[(index + 1) % self.agent_choices.len()]
-            .name
-            .clone();
+        let next = self.selection.agent_choices()
+            [(index + 1) % self.selection.agent_choices().len()]
+        .name
+        .clone();
         self.request_agent_switch(next, true)
     }
 
@@ -2525,23 +2485,23 @@ impl Screen {
     /// `/model` dispatch; the string shown in the status line and later persisted
     /// as `default_model`.
     pub fn set_model(&mut self, id: String) {
-        self.model = id;
+        self.selection.set_model(id);
     }
 
     pub fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>) {
-        self.reasoning_effort = effort;
+        self.selection.set_reasoning_effort(effort);
     }
 
     pub fn reasoning_effort(&self) -> Option<ReasoningEffort> {
-        self.reasoning_effort
+        self.selection.reasoning_effort()
     }
 
     pub fn set_model_catalog(&mut self, models: &BTreeMap<String, ModelDescriptor>) {
-        self.model_choices = models.values().map(ModelChoice::from_descriptor).collect();
+        self.selection.set_model_catalog(models);
     }
 
     pub fn open_model_picker(&mut self) {
-        if self.pending_model_switch.is_some() {
+        if self.selection.has_pending_model_switch() {
             return;
         }
         self.palette.close();
@@ -2550,9 +2510,9 @@ impl Screen {
         self.palette.clear_error();
         self.modals
             .set_overlay(OverlayState::model_picker(ModelPickerState::new(
-                self.model_choices.clone(),
-                &self.model,
-                self.reasoning_effort,
+                self.selection.model_choices().to_vec(),
+                self.selection.model(),
+                self.selection.reasoning_effort(),
             )));
     }
 
@@ -2571,7 +2531,7 @@ impl Screen {
         self.palette.clear_error();
         self.modals
             .set_overlay(OverlayState::provider_setup(ProviderSetupState::new(
-                self.provider_choices.clone(),
+                self.selection.provider_choices().to_vec(),
             )));
     }
 
@@ -2604,19 +2564,19 @@ impl Screen {
     }
 
     pub fn set_agent_catalog(&mut self, agents: Vec<AgentChoice>) {
-        self.agent_choices = agents;
+        self.selection.set_agent_catalog(agents);
     }
 
     pub fn set_provider_catalog(&mut self, providers: Vec<ProviderOption>) {
-        self.provider_choices = providers;
+        self.selection.set_provider_catalog(providers);
     }
 
     pub fn agent_choices(&self) -> &[AgentChoice] {
-        &self.agent_choices
+        self.selection.agent_choices()
     }
 
     pub fn open_agent_picker(&mut self) {
-        if self.pending_agent_switch.is_some() {
+        if self.selection.has_pending_agent_switch() {
             return;
         }
         self.palette.close();
@@ -2625,8 +2585,8 @@ impl Screen {
         self.palette.clear_error();
         self.modals
             .set_overlay(OverlayState::agent_picker(AgentPickerState::new(
-                self.agent_choices.clone(),
-                &self.agent,
+                self.selection.agent_choices().to_vec(),
+                self.selection.agent(),
             )));
     }
 
@@ -2719,15 +2679,15 @@ impl Screen {
         // `pending_agent_switch` has been cleared by the queue notice. So the
         // acceptance is honoured either way, and `persist` defaults to true for
         // the queued case — the user asked for it, the delay was ours.
-        let persist = self.pending_agent_switch.take().map_or_else(
-            || self.queued_agent_persist.take().unwrap_or(true),
+        let persist = self.selection.take_pending_agent_switch().map_or_else(
+            || self.selection.take_queued_agent_persist().unwrap_or(true),
             |intent| intent.persist,
         );
-        self.queued_agent = None;
-        let unchanged = self.agent == name;
+        self.selection.clear_queued_agent();
+        let unchanged = self.selection.agent() == name;
         if !unchanged {
-            self.agent = name;
-            self.cement_session_update(format!("Agent changed to {}", self.agent));
+            self.selection.set_agent(name.clone());
+            self.cement_session_update(format!("Agent changed to {}", self.selection.agent()));
         }
         if self.pending_plan_handoff.take().is_some() {
             return Some(UiEffect::SubmitPrompt(
@@ -2746,22 +2706,22 @@ impl Screen {
     /// holding it would block the user from queueing a different agent before
     /// the turn ends.
     pub(crate) fn queue_agent_switch(&mut self, name: String) {
-        self.queued_agent_persist = Some(
-            self.pending_agent_switch
-                .take()
-                .is_none_or(|intent| intent.persist),
-        );
+        let persist = self
+            .selection
+            .take_pending_agent_switch()
+            .is_none_or(|intent| intent.persist);
+        self.selection.set_queued_agent_persist(Some(persist));
         self.cement_session_update(format!(
             "Agent switch to {name} queued; applies when this turn ends"
         ));
-        self.queued_agent = Some(name);
+        self.selection.queue_agent(name);
     }
 
     pub(crate) fn reject_agent_switch(&mut self, name: &str, reason: String) {
-        self.pending_agent_switch = None;
-        self.queued_agent_persist = None;
+        self.selection.clear_pending_agent_switch();
+        self.selection.set_queued_agent_persist(None);
         self.pending_plan_handoff = None;
-        self.queued_agent = None;
+        self.selection.clear_queued_agent();
         self.cement_session_update(format!("Agent switch to {name} rejected: {reason}"));
     }
 
@@ -2827,10 +2787,10 @@ impl Screen {
             // One request in flight at a time, so a burst of Shift+Tab presses
             // cannot leave the screen holding an intent for an agent the engine
             // never heard about.
-            if self.pending_agent_switch.is_some() {
+            if self.selection.has_pending_agent_switch() {
                 return None;
             }
-            self.pending_agent_switch = Some(AgentSwitchIntent {
+            self.selection.set_pending_agent_switch(AgentSwitchIntent {
                 name: name.clone(),
                 persist: *persist,
             });
@@ -2841,10 +2801,10 @@ impl Screen {
             persist,
         } = &effect
         {
-            if self.pending_model_switch.is_some() {
+            if self.selection.has_pending_model_switch() {
                 return None;
             }
-            self.pending_model_switch = Some(ModelSwitchIntent {
+            self.selection.set_pending_model_switch(ModelSwitchIntent {
                 id: id.clone(),
                 reasoning_effort: *reasoning_effort,
                 persist: *persist,
@@ -2872,7 +2832,7 @@ impl Screen {
         id: String,
         reasoning_effort: Option<ReasoningEffort>,
     ) -> Option<UiEffect> {
-        let Some(intent) = self.pending_model_switch.as_ref() else {
+        let Some(intent) = self.selection.pending_model_switch() else {
             tracing::warn!(model = %id, "ignored model switch acknowledgement without a pending request");
             return None;
         };
@@ -2885,7 +2845,7 @@ impl Screen {
             return None;
         }
         let persist = intent.persist;
-        self.pending_model_switch = None;
+        self.selection.clear_pending_model_switch();
         self.set_model(id);
         // A session held open for want of a selection is now complete. The
         // engine accepted the switch, which means it resolved the model to a
@@ -2899,7 +2859,7 @@ impl Screen {
     }
 
     pub(crate) fn reject_model_switch(&mut self, id: &str, reason: String) {
-        let Some(intent) = self.pending_model_switch.as_ref() else {
+        let Some(intent) = self.selection.pending_model_switch() else {
             tracing::warn!(model = %id, "ignored model switch rejection without a pending request");
             return;
         };
@@ -2907,7 +2867,7 @@ impl Screen {
             tracing::warn!(requested = %intent.id, rejected = %id, "ignored mismatched model switch rejection");
             return;
         }
-        self.pending_model_switch = None;
+        self.selection.clear_pending_model_switch();
         self.on_model_switch_rejected(format!("Model switch to {id} rejected: {reason}"));
     }
 
@@ -2926,7 +2886,7 @@ impl Screen {
         self.session_id = session_id.clone();
         self.transcript.cement(LiveContent::SessionHeader {
             session_id,
-            model: self.model.clone(),
+            model: self.selection.model().to_string(),
             tip: tip.into(),
         });
     }
@@ -2944,7 +2904,10 @@ impl Screen {
         } else {
             " (this session only)"
         };
-        self.cement_session_update(format!("Model changed to {}{scope}", self.model));
+        self.cement_session_update(format!(
+            "Model changed to {}{scope}",
+            self.selection.model()
+        ));
     }
 
     fn cement_session_update(&mut self, message: String) {
@@ -3102,7 +3065,7 @@ mod tests {
                 persist: true
             }
         );
-        assert_eq!(screen.agent, "build");
+        assert_eq!(screen.agent(), "build");
     }
 
     #[test]
@@ -3119,7 +3082,7 @@ mod tests {
         assert!(screen.cycle_agent().is_none());
 
         screen.accept_agent_switch("plan".to_string());
-        assert_eq!(screen.agent, "plan");
+        assert_eq!(screen.agent(), "plan");
         let effect = screen.cycle_agent().expect("wraps to the first agent");
         assert_eq!(
             effect,
@@ -3154,16 +3117,16 @@ mod tests {
 
         screen.queue_agent_switch("plan".to_string());
 
-        assert_eq!(screen.queued_agent.as_deref(), Some("plan"));
-        assert_eq!(screen.agent, "build");
+        assert_eq!(screen.queued_agent(), Some("plan"));
+        assert_eq!(screen.agent(), "build");
         assert!(screen.transcript().cemented().iter().any(|item| matches!(
             &item.content,
             LiveContent::SessionUpdate(text) if text.contains("queued")
         )));
 
         screen.accept_agent_switch("plan".to_string());
-        assert_eq!(screen.agent, "plan");
-        assert_eq!(screen.queued_agent, None);
+        assert_eq!(screen.agent(), "plan");
+        assert_eq!(screen.queued_agent(), None);
     }
 
     #[test]
@@ -3172,7 +3135,7 @@ mod tests {
         screen.start_session("s", "tip");
         screen.reject_agent_switch("ghost", "unknown agent".to_string());
 
-        assert_eq!(screen.agent, "build");
+        assert_eq!(screen.agent(), "build");
         assert!(screen.transcript().cemented().iter().any(|item| matches!(
             &item.content,
             LiveContent::SessionUpdate(text) if text.contains("unknown agent")
@@ -3256,7 +3219,8 @@ mod tests {
             LiveContent::SessionHeader { .. }
         ));
         assert_eq!(
-            screen.model, "provider/kept",
+            screen.model(),
+            "provider/kept",
             "model is session state, not transcript"
         );
         assert_eq!(
@@ -3287,7 +3251,7 @@ mod tests {
         screen.clear_transcript();
 
         assert!(screen.transcript().cemented().is_empty());
-        assert_eq!(screen.model, "provider/kept");
+        assert_eq!(screen.model(), "provider/kept");
     }
 
     #[test]
