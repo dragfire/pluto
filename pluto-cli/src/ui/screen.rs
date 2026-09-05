@@ -45,6 +45,7 @@ mod agent;
 #[cfg(test)]
 pub(crate) mod test_api;
 
+mod palette;
 mod statusline;
 mod token_meter;
 
@@ -1216,11 +1217,11 @@ pub struct Screen {
     /// Kept in the model because every presentation, including fullscreen
     /// overlays and approval prompts, must render the same transient hint.
     exit_confirmation_deadline: Option<std::time::Instant>,
-    /// Open slash-command palette. The invariant "open iff input starts with
-    /// `/`" is maintained centrally by `refresh_palette` (called from
-    /// `push_char`/`pop_char`) plus explicit dismissal in `submit_input`.
-    palette: Option<PaletteState>,
-    command_error: Option<CommandParseError>,
+    /// Open slash-command palette and the last command parse error. The
+    /// invariant "open iff input starts with `/`" is maintained centrally by
+    /// `refresh_palette` (called from `push_char`/`pop_char`) plus explicit
+    /// dismissal in `submit_input`. See `palette`.
+    palette: palette::Palette,
     /// Why this session cannot answer a prompt yet, if it cannot.
     ///
     /// Set at bootstrap from what the provider registry found, and cleared the
@@ -1359,8 +1360,7 @@ impl Screen {
             model_updated_tick: None,
             busy: BusyState::Idle,
             exit_confirmation_deadline: None,
-            palette: None,
-            command_error: None,
+            palette: palette::Palette::new(),
             prompt_block: None,
             prompt_history: PromptHistory::default(),
         }
@@ -2118,19 +2118,17 @@ impl Screen {
     pub fn clear_input_and_dismiss(&mut self) {
         self.prompt_history.reset_browsing();
         self.input.clear();
-        self.palette = None;
-        self.command_error = None;
+        self.palette.close();
+        self.palette.clear_error();
     }
 
     /// Open palette state. Returns `None` when the palette is closed.
     pub fn palette(&self) -> Option<PaletteState> {
-        self.palette.clone()
+        self.palette.state().cloned()
     }
 
     pub(crate) fn palette_visible(&self) -> bool {
-        self.palette
-            .as_ref()
-            .is_some_and(|palette| !palette.dismissed)
+        self.palette.is_visible()
     }
 
     pub(crate) fn arm_exit_confirmation(&mut self, deadline: std::time::Instant) {
@@ -2161,9 +2159,7 @@ impl Screen {
     }
 
     pub fn statusline_editor(&self) -> bool {
-        self.palette
-            .as_ref()
-            .is_some_and(|palette| palette.statusline_editor && !palette.dismissed)
+        self.palette.is_statusline_editor()
     }
     pub fn statusline_visible(&self, status: StatusLine) -> bool {
         let configured = self.statusline.effective().is_visible(status);
@@ -2173,11 +2169,11 @@ impl Screen {
         configured || (status == StatusLine::Approval && self.auto_approve)
     }
     pub fn statusline_toggle(&mut self) {
-        let selected = self.palette.as_ref().map_or(0, |palette| palette.selected);
+        let selected = self.palette.state().map_or(0, |palette| palette.selected);
         self.statusline.toggle_at(selected);
     }
     pub fn statusline_reorder(&mut self, delta: isize) {
-        let Some(palette) = self.palette.as_mut() else {
+        let Some(palette) = self.palette.state_mut() else {
             return;
         };
         self.statusline.move_entry(&mut palette.selected, delta);
@@ -2188,14 +2184,14 @@ impl Screen {
     pub fn statusline_commit(&mut self) {
         self.statusline.commit();
         self.prompt_history.reset_browsing();
-        self.palette = None;
+        self.palette.close();
         self.input.clear();
     }
 
     pub fn statusline_cancel(&mut self) {
         self.statusline.cancel_edit();
         self.prompt_history.reset_browsing();
-        self.palette = None;
+        self.palette.close();
         self.input.clear();
     }
 
@@ -2203,7 +2199,7 @@ impl Screen {
         self.statusline.open_edit();
         self.prompt_history.reset_browsing();
         self.input = "/statusline ".to_string();
-        self.palette = Some(PaletteState {
+        self.palette.open(PaletteState {
             path: CommandPath::root(),
             selected: 0,
             selected_key: None,
@@ -2220,17 +2216,7 @@ impl Screen {
         &self,
         registry: &CommandRegistry,
     ) -> Vec<CompletionItem> {
-        let Some(palette) = self.palette.as_ref() else {
-            return Vec::new();
-        };
-        if palette.dismissed || !self.input.starts_with('/') {
-            return Vec::new();
-        }
-        let prefix = self.palette_prefix();
-        palette.argument_command.as_ref().map_or_else(
-            || registry.palette_completion(&palette.path, prefix),
-            |command| registry.argument_values(command, prefix),
-        )
+        self.palette.candidates(registry, &self.input)
     }
 
     /// Classify the selected command without importing palette wording into
@@ -2297,20 +2283,11 @@ impl Screen {
     }
 
     pub(crate) fn palette_root_no_match(&self, registry: &CommandRegistry) -> bool {
-        self.palette
-            .as_ref()
-            .is_some_and(|palette| palette.path.is_root() && palette.argument_command.is_none())
-            && self.palette_visible()
-            && self.palette_candidates_with_registry(registry).is_empty()
+        self.palette.root_no_match(registry, &self.input)
     }
 
     pub(crate) fn palette_prefix(&self) -> &str {
-        let text = self.input.strip_prefix('/').unwrap_or_default();
-        let path_len = self
-            .palette
-            .as_ref()
-            .map_or(0, |palette| palette.path.segment_count());
-        text.split_whitespace().nth(path_len).unwrap_or("")
+        self.palette.prefix(&self.input)
     }
 
     /// Move the palette selection up (wrap-around). No-op when closed.
@@ -2323,58 +2300,23 @@ impl Screen {
         self.palette_step(registry, 1);
     }
 
-    /// Move the palette selection by `delta`, wrapping at both ends. No-op when
-    /// the palette is closed or nothing matches.
-    ///
-    /// The current index is read out before the mutable borrow is taken: the
-    /// candidate list is derived from `&self`, which is why this was previously
-    /// written as an `is_none` check followed by two `expect("guarded above")`
-    /// re-assertions of it. Binding the value instead of the palette lets the
-    /// borrows stay disjoint without either.
+    /// Move the palette selection by `delta`, wrapping at both ends. No-op
+    /// when the palette is closed or nothing matches.
     fn palette_step(&mut self, registry: &CommandRegistry, delta: isize) {
-        if self.statusline_editor() {
-            self.palette_move(delta);
-            return;
-        }
-        let Some(current) = self.palette.as_ref().map(|palette| palette.selected) else {
-            return;
-        };
-        let candidates = self.palette_candidates_with_registry(registry);
-        if candidates.is_empty() {
-            return;
-        }
-        let selected = (current as isize + delta).rem_euclid(candidates.len() as isize) as usize;
-        let selected_key = candidates.get(selected).cloned();
-        let Some(palette) = self.palette.as_mut() else {
-            return;
-        };
-        palette.selected = selected;
-        palette.selected_key = selected_key;
+        self.palette.step(registry, &self.input, delta);
     }
 
     /// Close the palette. No-op when already closed.
     pub fn palette_dismiss(&mut self) {
         self.statusline.cancel_edit();
         self.prompt_history.reset_browsing();
-        if let Some(palette) = self.palette.as_mut() {
-            palette.dismissed = true;
-        }
-    }
-
-    fn palette_move(&mut self, delta: isize) {
-        if let Some(palette) = self.palette.as_mut() {
-            palette.selected = (palette.selected as isize + delta)
-                .rem_euclid(StatusLine::ALL.len() as isize) as usize;
-        }
+        self.palette.dismiss();
     }
 
     /// The currently selected command, if the palette is open and the selection
     /// indexes a candidate.
     pub fn palette_selected_item(&self, registry: &CommandRegistry) -> Option<CompletionItem> {
-        let palette = self.palette.as_ref()?;
-        self.palette_candidates_with_registry(registry)
-            .get(palette.selected)
-            .cloned()
+        self.palette.selected_item(registry, &self.input)
     }
 
     pub fn palette_enter_with_registry(&mut self, registry: &CommandRegistry) -> bool {
@@ -2386,7 +2328,7 @@ impl Screen {
                 let descriptor = registry.group(&group).expect("completion group exists");
                 self.prompt_history.reset_browsing();
                 self.input = format!("{} ", descriptor.path().display());
-                self.palette = Some(PaletteState {
+                self.palette.open(PaletteState {
                     path: descriptor.path().clone(),
                     selected: 0,
                     selected_key: None,
@@ -2401,7 +2343,7 @@ impl Screen {
                     self.statusline.open_edit();
                     self.prompt_history.reset_browsing();
                     self.input = "/statusline ".to_string();
-                    self.palette = Some(PaletteState {
+                    self.palette.open(PaletteState {
                         path: CommandPath::root(),
                         selected: 0,
                         selected_key: None,
@@ -2429,7 +2371,7 @@ impl Screen {
                 if matches!(descriptor.schema(), ArgumentSchema::Enum(_)) {
                     self.prompt_history.reset_browsing();
                     self.input = format!("{} ", descriptor.path().display());
-                    self.palette = Some(PaletteState {
+                    self.palette.open(PaletteState {
                         path: descriptor.path().clone(),
                         selected: 0,
                         selected_key: None,
@@ -2447,7 +2389,7 @@ impl Screen {
     }
 
     pub fn palette_left_with_registry(&mut self, registry: &CommandRegistry) -> bool {
-        let Some(palette) = self.palette.as_mut() else {
+        let Some(palette) = self.palette.state_mut() else {
             return false;
         };
         if palette.path.is_root() {
@@ -2473,16 +2415,13 @@ impl Screen {
     }
 
     pub fn set_command_error(&mut self, error: CommandParseError) {
-        self.command_error = Some(error);
-        if let Some(palette) = self.palette.as_mut() {
-            palette.dismissed = false;
-        }
+        self.palette.set_error(error);
     }
     pub fn command_error(&self) -> Option<&CommandParseError> {
-        self.command_error.as_ref()
+        self.palette.error()
     }
     pub fn clear_command_error(&mut self) {
-        self.command_error = None;
+        self.palette.clear_error();
     }
     pub fn set_layout(&mut self, layout: UiLayout) -> bool {
         if self.statusline.set_layout(layout) {
@@ -2497,9 +2436,9 @@ impl Screen {
     /// from every input mutation. All `selected` clamping lives here, never in
     /// key handlers.
     fn refresh_palette(&mut self, registry: &CommandRegistry) {
-        self.command_error = None;
+        self.palette.clear_error();
         if !self.input.starts_with('/') {
-            self.palette = None;
+            self.palette.close();
             return;
         }
         let words = self.input[1..].split_whitespace().collect::<Vec<_>>();
@@ -2530,11 +2469,11 @@ impl Screen {
         }
         let old_selected = self
             .palette
-            .as_ref()
+            .state()
             .and_then(|palette| palette.selected_key.clone());
-        let should_open = self.palette.is_none();
+        let should_open = self.palette.state().is_none();
         if should_open {
-            self.palette = Some(PaletteState {
+            self.palette.open(PaletteState {
                 path: desired_path.clone(),
                 selected: 0,
                 selected_key: None,
@@ -2542,7 +2481,7 @@ impl Screen {
                 dismissed: false,
                 statusline_editor: false,
             });
-        } else if let Some(palette) = self.palette.as_mut()
+        } else if let Some(palette) = self.palette.state_mut()
             && palette.path != desired_path
         {
             palette.path = desired_path.clone();
@@ -2550,7 +2489,7 @@ impl Screen {
             palette.selected = 0;
             palette.selected_key = None;
         }
-        if let Some(palette) = self.palette.as_mut() {
+        if let Some(palette) = self.palette.state_mut() {
             palette.argument_command = argument_command.clone();
             palette.dismissed = false;
         }
@@ -2559,7 +2498,7 @@ impl Screen {
             .and_then(|key| candidates.iter().position(|candidate| candidate == &key))
             .unwrap_or_else(|| self.palette_initial_selection(registry, &candidates));
         let selected_key = candidates.get(selected).cloned();
-        let Some(palette) = self.palette.as_mut() else {
+        let Some(palette) = self.palette.state_mut() else {
             return;
         };
         palette.selected = selected;
@@ -2576,7 +2515,7 @@ impl Screen {
         }
         let preferred = self
             .palette
-            .as_ref()
+            .state()
             .filter(|palette| palette.argument_command.is_none())
             .and_then(|palette| registry.palette_best_match(&palette.path, self.palette_prefix()))
             .and_then(|best| candidates.iter().position(|candidate| candidate == &best))
@@ -2612,7 +2551,7 @@ impl Screen {
         self.prompt_history.record(&input);
         self.restored_steer_prefix_bytes = 0;
         self.steer_notice = None;
-        self.palette = None;
+        self.palette.close();
         self.tick = 0;
         self.reasoning_started_tick = None;
         self.model_updated_tick = None;
@@ -2655,7 +2594,7 @@ impl Screen {
             id: id.clone(),
             text: text.clone(),
         });
-        self.palette = None;
+        self.palette.close();
         self.steer_notice = None;
         Some(SteerRequest::new(id, text))
     }
@@ -2760,10 +2699,10 @@ impl Screen {
         if self.pending_model_switch.is_some() {
             return;
         }
-        self.palette = None;
+        self.palette.close();
         self.prompt_history.reset_browsing();
         self.input.clear();
-        self.command_error = None;
+        self.palette.clear_error();
         self.modals
             .set_overlay(OverlayState::model_picker(ModelPickerState::new(
                 self.model_choices.clone(),
@@ -2777,14 +2716,14 @@ impl Screen {
     }
 
     pub fn open_provider_setup(&mut self) {
-        self.palette = None;
+        self.palette.close();
         self.prompt_history.reset_browsing();
         // The composer is cleared and stays unused for the whole flow: the key
         // is typed into the overlay's own buffer, never into `input`, because
         // `submit_input` cements the composer to the transcript and persists
         // it to `pluto.db`.
         self.input.clear();
-        self.command_error = None;
+        self.palette.clear_error();
         self.modals
             .set_overlay(OverlayState::provider_setup(ProviderSetupState::new(
                 self.provider_choices.clone(),
@@ -2835,10 +2774,10 @@ impl Screen {
         if self.pending_agent_switch.is_some() {
             return;
         }
-        self.palette = None;
+        self.palette.close();
         self.prompt_history.reset_browsing();
         self.input.clear();
-        self.command_error = None;
+        self.palette.clear_error();
         self.modals
             .set_overlay(OverlayState::agent_picker(AgentPickerState::new(
                 self.agent_choices.clone(),
@@ -2858,10 +2797,10 @@ impl Screen {
     /// marked, and it is legal to select it back, so the picker's contract is
     /// the uniform "Enter resumes the highlighted row".
     pub fn open_resume_picker(&mut self, sessions: Vec<SessionChoice>) {
-        self.palette = None;
+        self.palette.close();
         self.prompt_history.reset_browsing();
         self.input.clear();
-        self.command_error = None;
+        self.palette.clear_error();
         let current = (!self.session_id.is_empty()).then(|| self.session_id.clone());
         self.modals
             .set_overlay(OverlayState::session_picker(SessionPickerState::new(
@@ -2879,10 +2818,10 @@ impl Screen {
     /// model stays store-free, so the store read happens at the effect
     /// boundary and arrives back as already-rendered rows.
     pub fn open_permissions_picker(&mut self, grants: Vec<GrantChoice>) {
-        self.palette = None;
+        self.palette.close();
         self.prompt_history.reset_browsing();
         self.input.clear();
-        self.command_error = None;
+        self.palette.clear_error();
         self.modals.set_overlay(OverlayState::permissions_picker(
             PermissionsPickerState::new(grants),
         ));
@@ -2915,10 +2854,10 @@ impl Screen {
     }
 
     pub(crate) fn open_plan_handoff(&mut self, artifact: crate::ui::contract::PlanArtifact) {
-        self.palette = None;
+        self.palette.close();
         self.prompt_history.reset_browsing();
         self.input.clear();
-        self.command_error = None;
+        self.palette.clear_error();
         self.modals
             .set_overlay(OverlayState::plan_handoff(PlanHandoffState::new(artifact)));
     }
