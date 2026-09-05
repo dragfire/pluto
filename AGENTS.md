@@ -73,6 +73,7 @@ For any new integration, tool, provider, or configurable subsystem:
 ### Comments
 - Explain *why*, especially when the code is non-obvious or the obvious alternative is wrong. Do not narrate *what* the line below does.
 - Comments that record an invariant, a trap, or a rejected alternative earn their place. Comments that restate the function name do not.
+- State the constraint, not the incident. "The newlines are unconditional because the caret parks inside the composer" earns its place; "the mock runs are how this surfaced" does not — that belongs in the commit or the PR. If the comment goes stale once the bug is forgotten, it is history, not an invariant.
 
 ### Dead code
 - Do not add `#[allow(dead_code)]` for code you plan to use later. Speculative layers rot: `ui::widget` and `UiIntent` both sat behind that attribute until they were deleted unused.

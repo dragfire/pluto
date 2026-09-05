@@ -49,10 +49,10 @@ pub(crate) const MAX_TARGET_COLUMNS: u16 = 120;
 /// The tools this CLI knows how to describe, as one closed set.
 ///
 /// The wire name is classified here exactly once and matched as an enum
-/// thereafter. It used to be compared as a string in nine places — two `const`
-/// arrays, two `match name` blocks, and `name == "bash"` at three call sites —
-/// which is nine chances to teach one of them about a tool and forget the rest.
-/// Adding a variant now fails to compile at every site that must handle it.
+/// thereafter. Comparing it as a string at every use site — a `const` array
+/// here, a `match name` there — would be as many chances to teach one of them
+/// about a tool and forget the rest.
+/// Adding a variant fails to compile at every site that must handle it.
 ///
 /// `EnumString` derives the parse from the variant names, so `ReadFile` is
 /// `read_file`: the wire spelling cannot drift from the variant it names.
@@ -498,7 +498,7 @@ impl MutationReport {
 ///
 /// One struct for both because the two shapes differ only in what their row
 /// array is called; every field is optional so a result carrying neither is
-/// simply not a listing, which is how a failed call's error string falls
+/// simply not a listing — a failed call's error string therefore falls
 /// through to the opaque form.
 #[derive(Deserialize)]
 struct ListingResult {
@@ -1010,7 +1010,7 @@ pub(crate) fn tool_view(name: &str, args: &str, output: &str) -> ToolView {
                 diff_truncated: report.diff_truncated,
             };
             // The report's path, not the absolute one in `args`: the engine
-            // writes it relative to the workspace, which is how the rail and
+            // writes it relative to the workspace, matching how the rail and
             // every other row name a file.
             let target = compact_call_target_with_output(name, args, output);
             let verb = call_verb(name).unwrap_or(name);
@@ -1537,8 +1537,8 @@ fn call_identity(name: &str) -> Option<Identity> {
 /// label and by a group's target list, so both name a call the same way.
 ///
 /// A known tool whose identifying key is missing renders with *no* target: the
-/// verb alone. It used to fall back to the raw `args` payload, which put
-/// `{"path": "src/ui/view.rs"}` in a headline the moment a caller keyed the
+/// verb alone. Falling back to the raw `args` payload would put
+/// `{"path": "src/ui/view.rs"}` in a headline the moment a caller keys the
 /// path differently — JSON in a transcript, and unbounded JSON at that. An
 /// opaque tool still shows its args, because for a tool with no known shape the
 /// arguments *are* the only description of the call.

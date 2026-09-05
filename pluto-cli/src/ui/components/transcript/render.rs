@@ -230,10 +230,10 @@ pub(crate) fn render_cemented_item(
 /// result renders as `path +added -removed` over a colored diff instead of the
 /// raw JSON report the tool actually returned.
 ///
-/// Only the status marker carries the status color. The headline used to be one
-/// full-width green run, which made every successful call shout as loudly as the
-/// one failure among them and left nothing to distinguish the file that was read
-/// from the fact that it was read. Now the verb takes the tool accent, the
+/// Only the status marker carries the status color. A headline in one
+/// full-width color run makes every successful call shout as loudly as the one
+/// failure among them and leaves nothing to distinguish the file that was read
+/// from the fact that it was read. Instead the verb takes the tool accent, the
 /// directory recedes, and the basename is lit — with a compact gap that keeps
 /// short labels from pushing their targets toward the right edge.
 ///
@@ -1085,11 +1085,11 @@ const ECHO_INDENT: u16 = 2;
 /// A cemented prompt: `❯ ` on the first row, every continuation row aligned
 /// under it.
 ///
-/// The marker used to be part of the wrapped *text*, so it survived only on row
-/// one — a prompt that wrapped put naked, flush-left rows directly above the
-/// reply, in the same ink, and the two were indistinguishable. Making it a row
-/// prefix is what lets the block read as one utterance rather than as a marked
-/// line followed by prose.
+/// The marker is a row prefix rather than part of the wrapped *text*: inside
+/// the text it survives only on row one, and a prompt that wraps would put
+/// naked, flush-left rows directly above the reply, in the same ink,
+/// indistinguishable from it. The prefix is what lets the block read as one
+/// utterance rather than as a marked line followed by prose.
 fn render_echo(text: &str, width: u16, theme: &Theme) -> Vec<Row> {
     let body_width = width.saturating_sub(ECHO_INDENT).max(1);
     wrap_text(text, body_width)
@@ -1119,9 +1119,9 @@ fn activity_call_label(call: &ActivityCall) -> String {
 ///
 /// The two halves answer different questions and are colored differently: the
 /// lead says what happened and stays subdued, the target says to what and is the
-/// part the reader scans for. Joining them into one `String` is what made a
-/// whole row take the outcome color; a successful shell row was the only one
-/// that escaped, by rebuilding its own spans.
+/// part the reader scans for. Joining them into one `String` would make a whole
+/// row take the outcome color; they are kept split so each half carries its own
+/// ink.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActivityLabel {
     /// The verb alone — `Read`, `Ran`, `Explored` — which every surface renders
