@@ -548,16 +548,19 @@ impl<'a> Renderer<'a> {
         let mut natural = vec![0u16; columns];
         for row in std::iter::once(&table.head).chain(table.body.iter()) {
             for (index, cell) in row.iter().enumerate() {
-                let width: u16 = cell.iter().map(Span::display_width).sum();
+                let width: u16 = cell
+                    .iter()
+                    .map(Span::display_width)
+                    .fold(0u16, u16::saturating_add);
                 natural[index] = natural[index].max(width);
             }
         }
         // Separators cost 3 columns between each pair (" │ ").
-        let separators = 3 * (columns as u16 - 1);
+        let separators = crate::geometry::capped_u16(columns.saturating_sub(1).saturating_mul(3));
         let available = self
             .content_width()
             .saturating_sub(separators)
-            .max(columns as u16);
+            .max(crate::geometry::capped_u16(columns));
         let widths = fit_columns(&natural, available);
 
         let muted = Style {

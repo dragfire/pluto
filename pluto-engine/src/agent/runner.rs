@@ -13,9 +13,9 @@ use tokio_util::task::AbortOnDropHandle;
 use super::budget::{BudgetKind, PromptTurnBudgetTracker};
 use super::fsm::transition;
 use super::protocol::{
-    AgentCapabilitySnapshot, AgentEvent, AgentInput, AgentState, AgentTransition, ApprovalCall,
-    ApprovalDecision, LlmPhase, MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerRejection,
-    SteerRequest, ToolBatchCall, ToolStatus, WORKSPACE_GRANT_TTL,
+    AgentCapabilitySnapshot, AgentEvent, AgentInput, AgentPhase, AgentState, AgentTransition,
+    ApprovalCall, ApprovalDecision, LlmPhase, MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS,
+    SteerRejection, SteerRequest, ToolBatchCall, ToolStatus, WORKSPACE_GRANT_TTL,
 };
 use super::spec::{Agent, ToolFilter};
 use super::{AgentError, Result};
@@ -119,15 +119,171 @@ struct Active {
     spec: Arc<dyn Agent>,
 }
 
+/// Registry and resolver share a generation. Readers retain the snapshot while
+/// resolving, without holding a lock across an application-supplied callback.
+struct ProviderSnapshot {
+    registry: LlmProviderRegistry,
+    resolver: Option<SpecResolver>,
+}
+
+enum ControlDisposition {
+    Handled,
+    Shutdown,
+    Protocol,
+}
+
+struct TransitionPlan {
+    next: AgentState,
+    approval_reasons: HashMap<ToolCallId, GrantResolution>,
+    starting_llm: bool,
+    steer_boundary: bool,
+    budget_stop: Option<(BudgetKind, Vec<ToolCallId>)>,
+}
+
+type ToolTasks = HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>;
+
+struct LlmTask {
+    cancel: CancellationToken,
+    handle: AbortOnDropHandle<Result<()>>,
+}
+
+/// Actor-owned state. Only `ExecutingTools` owns tool tasks; persisted pending
+/// IDs are a projection of that map, never a second live collection.
+struct TurnState {
+    phase: AgentPhase<ToolTasks>,
+    tracker: Option<PromptTurnBudgetTracker>,
+    approval_decisions: HashMap<ToolCallId, ApprovalDecision>,
+    llm_task: Option<LlmTask>,
+    pending_agent: Option<String>,
+    pending_steers: VecDeque<SteerRequest>,
+    steer_ids: HashSet<super::protocol::SteerId>,
+    pending_steer_bytes: usize,
+    deferred: VecDeque<AgentInput>,
+}
+
+impl TurnState {
+    fn new(state: AgentState) -> Self {
+        let mut turn = Self {
+            phase: AgentPhase::Idle,
+            tracker: None,
+            approval_decisions: HashMap::new(),
+            llm_task: None,
+            pending_agent: None,
+            pending_steers: VecDeque::new(),
+            steer_ids: HashSet::new(),
+            pending_steer_bytes: 0,
+            deferred: VecDeque::new(),
+        };
+        turn.set_phase(state);
+        turn
+    }
+
+    async fn next_wake(&mut self, input_rx: &mut mpsc::Receiver<AgentInput>) -> Wake {
+        // Approval waiting is user time, excluded from the active-work budget.
+        let active = matches!(
+            self.phase,
+            AgentPhase::AwaitingLlm { .. } | AgentPhase::ExecutingTools { .. }
+        );
+        let deadline = self.tracker.as_mut().and_then(|budget| {
+            budget.set_active(active, Instant::now());
+            budget.active_deadline()
+        });
+        let wake = match self.deferred.pop_front() {
+            Some(input) => Wake::Input(Box::new(input)),
+            None => next_wake(input_rx, deadline).await,
+        };
+        // Biased input polling must not let continuous internal traffic defer
+        // an expired deadline. Only external control inputs preempt it.
+        match wake {
+            Wake::Input(input)
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    && !preempts_budget(&input) =>
+            {
+                Wake::Deadline
+            }
+            wake => wake,
+        }
+    }
+
+    fn snapshot(&self) -> AgentState {
+        match &self.phase {
+            AgentPhase::Idle => AgentPhase::Idle,
+            AgentPhase::Faulted(error) => AgentPhase::Faulted(error.clone()),
+            AgentPhase::AwaitingLlm { phase } => AgentPhase::AwaitingLlm { phase: *phase },
+            AgentPhase::AwaitingApproval {
+                request_id,
+                calls,
+                approval_reasons,
+            } => AgentPhase::AwaitingApproval {
+                request_id: request_id.clone(),
+                calls: calls.clone(),
+                approval_reasons: approval_reasons.clone(),
+            },
+            AgentPhase::ExecutingTools { pending } => AgentPhase::ExecutingTools {
+                pending: pending.keys().cloned().collect(),
+            },
+        }
+    }
+
+    fn set_phase(&mut self, state: AgentState) {
+        let mut tasks = self.take_tools();
+        self.phase = match state {
+            AgentPhase::Idle => AgentPhase::Idle,
+            AgentPhase::Faulted(error) => AgentPhase::Faulted(error),
+            AgentPhase::AwaitingLlm { phase } => AgentPhase::AwaitingLlm { phase },
+            AgentPhase::AwaitingApproval {
+                request_id,
+                calls,
+                approval_reasons,
+            } => AgentPhase::AwaitingApproval {
+                request_id,
+                calls,
+                approval_reasons,
+            },
+            AgentPhase::ExecutingTools { pending } => {
+                tasks.retain(|id, _| pending.contains(id));
+                AgentPhase::ExecutingTools { pending: tasks }
+            }
+        };
+    }
+
+    fn tools_mut(phase: &mut AgentPhase<ToolTasks>) -> Result<&mut ToolTasks> {
+        match phase {
+            AgentPhase::ExecutingTools { pending } => Ok(pending),
+            AgentPhase::Idle
+            | AgentPhase::Faulted(_)
+            | AgentPhase::AwaitingLlm { .. }
+            | AgentPhase::AwaitingApproval { .. } => Err(AgentError::Failure(
+                "tool dispatch outside the executing phase".to_string(),
+            )),
+        }
+    }
+
+    fn take_tools(&mut self) -> ToolTasks {
+        match &mut self.phase {
+            AgentPhase::ExecutingTools { pending } => std::mem::take(pending),
+            AgentPhase::Idle
+            | AgentPhase::Faulted(_)
+            | AgentPhase::AwaitingLlm { .. }
+            | AgentPhase::AwaitingApproval { .. } => HashMap::new(),
+        }
+    }
+
+    fn remove_tool(&mut self, id: &ToolCallId) {
+        if let AgentPhase::ExecutingTools { pending } = &mut self.phase {
+            pending.remove(id);
+        }
+    }
+
+    async fn halt(&mut self, reason: &str) {
+        let mut tasks = self.take_tools();
+        halt_background_work(&mut self.llm_task, &mut tasks, reason).await;
+    }
+}
+
 pub struct AgentRunner {
     history_store: Arc<History>,
-    /// The providers this session can dial.
-    ///
-    /// Behind an `RwLock` for the same reason as `active`: a frontend that
-    /// configures a provider mid-session swaps this in through
-    /// [`AgentRunner::reload_providers`], so the first run of a fresh install
-    /// becomes usable without quitting and starting again.
-    llm_providers: RwLock<LlmProviderRegistry>,
+    providers: RwLock<Arc<ProviderSnapshot>>,
     tools: ToolRegistry,
     execution_context: ExecutionContext,
     event_tx: mpsc::Sender<AgentEvent>,
@@ -140,15 +296,6 @@ pub struct AgentRunner {
     /// time and when it snapshots a budget for a newly accepted prompt, so a
     /// swap lands on the next turn and carries the new agent's budget with it.
     active: RwLock<Active>,
-    /// Re-resolves an `Arc<dyn Agent>` for a selection, enabling `set_model` and
-    /// `set_agent`. `None` disables switching (unit tests; headless clients that
-    /// never swap). See `AgentRunner::with_spec_resolver`.
-    ///
-    /// Swappable alongside `llm_providers`: a resolver closes over the model
-    /// catalog it was built from, so a reload that adds 345 models and leaves
-    /// the old resolver in place would register providers no selection could
-    /// resolve to.
-    resolver: RwLock<Option<SpecResolver>>,
     /// Per-request thinking level selected by the model picker. This is kept
     /// outside the model identity so a session-only effort change does not
     /// rebuild providers or alter persisted model selection.
@@ -192,8 +339,8 @@ impl std::fmt::Debug for AgentRunner {
             .field("active", &self.active)
             .field(
                 "resolver",
-                &match self.resolver.read() {
-                    Ok(resolver) if resolver.is_some() => "present",
+                &match self.providers.read() {
+                    Ok(snapshot) if snapshot.resolver.is_some() => "present",
                     Ok(_) => "unset",
                     Err(_) => "poisoned",
                 },
@@ -220,13 +367,15 @@ impl AgentRunner {
         let workspace = WorkspaceKey::new(&execution_context.workspace_root);
         Self {
             history_store,
-            llm_providers: RwLock::new(llm_providers),
+            providers: RwLock::new(Arc::new(ProviderSnapshot {
+                registry: llm_providers,
+                resolver: None,
+            })),
             tools,
             execution_context,
             event_tx,
             input_tx,
             active: RwLock::new(Active { selection, spec }),
-            resolver: RwLock::new(None),
             reasoning_effort: RwLock::new(None),
             session_grants: RwLock::new(Vec::new()),
             workspace_grants: RwLock::new(Vec::new()),
@@ -243,7 +392,14 @@ impl AgentRunner {
     /// clients that never swap leave it unset, which makes `set_model` and
     /// `set_agent` fail with "switching disabled" rather than silently no-op.
     pub fn with_spec_resolver(mut self, resolver: SpecResolver) -> Self {
-        self.resolver = RwLock::new(Some(resolver));
+        let snapshot = self
+            .providers
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *snapshot = Arc::new(ProviderSnapshot {
+            registry: snapshot.registry.clone(),
+            resolver: Some(resolver),
+        });
         self
     }
 
@@ -327,38 +483,27 @@ impl AgentRunner {
         }
     }
 
-    /// Replace the provider registry and the resolver that selects from it.
-    ///
-    /// The pair is replaced together and under one lock ordering, because a
-    /// resolver and the registry it resolves into are only meaningful as a
-    /// set: the resolver's catalog says which model ids exist, the registry
-    /// says which of them can be dialed, and a half-applied reload is a
-    /// session where `/model` offers entries that every switch rejects.
-    ///
-    /// The active spec is deliberately not re-resolved here. A reload happens
-    /// between turns (a prompt cannot be accepted without a provider), and the
-    /// frontend chooses the new model through the ordinary `set_model` path so
-    /// the choice is announced and persisted exactly as a manual switch is.
+    /// Publish one registry/resolver generation. In-flight resolutions retain
+    /// their snapshot, and live requests retain their provider `Arc`.
+    /// The frontend selects the active model through the ordinary switch path.
     pub fn reload_providers(&self, providers: LlmProviderRegistry, resolver: SpecResolver) {
-        let mut registry_guard = self
-            .llm_providers
+        *self
+            .providers
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut resolver_guard = self
-            .resolver
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *registry_guard = providers;
-        *resolver_guard = Some(resolver);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(ProviderSnapshot {
+            registry: providers,
+            resolver: Some(resolver),
+        });
         tracing::info!("provider registry reloaded");
     }
 
     /// The registry, under a read lock. Cloned `Arc`s outlive the guard, so a
     /// live request is never holding the lock while it streams.
     fn provider_for(&self, id: &str) -> Option<Arc<dyn crate::providers::LlmProvider>> {
-        self.llm_providers
+        self.providers
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .registry
             .get(id)
     }
 
@@ -366,7 +511,7 @@ impl AgentRunner {
     fn spec(&self) -> Arc<dyn Agent> {
         self.active
             .read()
-            .expect("agent spec lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .spec
             .clone()
     }
@@ -375,7 +520,7 @@ impl AgentRunner {
     pub fn selection(&self) -> AgentSelection {
         self.active
             .read()
-            .expect("agent spec lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .selection
             .clone()
     }
@@ -386,16 +531,16 @@ impl AgentRunner {
     /// the user asks, rather than at some later boundary where the error has no
     /// obvious cause.
     fn resolve(&self, selection: &AgentSelection) -> Result<Arc<dyn Agent>> {
-        let resolver = self
-            .resolver
+        let snapshot = self
+            .providers
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .ok_or(AgentError::Configuration(
-                "agent switching disabled".to_string(),
-            ))?;
+            .clone();
+        let resolver = snapshot.resolver.as_ref().ok_or(AgentError::Configuration(
+            "agent switching disabled".to_string(),
+        ))?;
         let spec = resolver(selection)?;
-        if self.provider_for(spec.provider_id()).is_none() {
+        if snapshot.registry.get(spec.provider_id()).is_none() {
             return Err(AgentError::Configuration(format!(
                 "unknown provider for model '{}': {}",
                 selection.model,
@@ -417,7 +562,10 @@ impl AgentRunner {
             model = %selection.model,
             "switched active selection"
         );
-        *self.active.write().expect("agent spec lock poisoned") = Active { selection, spec };
+        *self
+            .active
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Active { selection, spec };
         Ok(())
     }
 
@@ -791,7 +939,7 @@ impl AgentRunner {
     pub async fn workspace_diff(
         &self,
         path: Option<&str>,
-    ) -> anyhow::Result<Vec<crate::tools::DiffOutcome>> {
+    ) -> Result<Vec<crate::tools::DiffOutcome>> {
         let handle = self.execution_context.change_handle();
         // Resolve here, where the `ExecutionContext` is: the ledger module has
         // no business owning a second copy of the workspace confinement rules.
@@ -804,7 +952,8 @@ impl AgentRunner {
             }
             None => crate::tools::session_changes::render_changes(handle),
         })
-        .await?;
+        .await
+        .map_err(AgentError::WorkspaceDiff)?;
         Ok(outcomes)
     }
 
@@ -865,17 +1014,6 @@ impl AgentRunner {
         Ok(())
     }
 
-    // -----------------------------------------------------------------------
-    // Pure state transition (free function — see below)
-    // -----------------------------------------------------------------------
-
-    // `transition` is a standalone function, not a method, because it is pure
-    // and does not depend on `H`. See the module-level `transition` fn.
-
-    // -----------------------------------------------------------------------
-    // Actor event loop
-    // -----------------------------------------------------------------------
-
     /// The core actor event loop. Long-lived: spawned once at startup and
     /// driven entirely by `input_rx`. Processes `AgentInput`s, computes pure
     /// state transitions via `transition`, persists each transition (D2), and
@@ -909,14 +1047,9 @@ impl AgentRunner {
         // turn is measured against grants the user already gave.
         self.load_workspace_grants().await;
 
-        // `None` between prompt turns. Constructed when a prompt is accepted and
-        // dropped at every terminal boundary, which is what makes the budget
-        // per-prompt-turn rather than per-session: a follow-up prompt always
-        // starts from zero.
-        let mut tracker: Option<PromptTurnBudgetTracker> = None;
         // The live FSM state, bootstrapped from the store.
         let persisted_state = self.history_store.get_state(session_id).await?;
-        let mut state = match persisted_state {
+        let state = match persisted_state {
             state @ (AgentState::AwaitingLlm { .. }
             | AgentState::AwaitingApproval { .. }
             | AgentState::ExecutingTools { .. }) => {
@@ -932,868 +1065,878 @@ impl AgentRunner {
             }
             state => state,
         };
-        // Mirror of ExecutingTools.pending -> JoinHandles, for hard-abort.
-        let mut tool_handles: HashMap<ToolCallId, AbortOnDropHandle<Result<()>>> = HashMap::new();
-        // Decisions collected for the currently pending approval batch. Keyed
-        // by tool-call id so ACP can resolve one prompt per call without
-        // letting a mixed allow/deny answer leak into sibling calls.
-        let mut approval_decisions: HashMap<ToolCallId, ApprovalDecision> = HashMap::new();
-        // CancellationToken for the live LLM task, if any.
-        let mut llm_cancel: Option<CancellationToken> = None;
-        let mut llm_handle: Option<AbortOnDropHandle<Result<()>>> = None;
-        // An agent switch asked for while a turn was in flight, waiting for the
-        // turn boundary. A loop local rather than runner or FSM state: the loop
-        // already owns the authoritative answer to "is a turn running", and a
-        // turn-scoped intent persisted into `agent_states` would come back to
-        // life after a restart that has nothing to do with it. A single
-        // `Option`, so rapid cycling lands on the last agent asked for.
-        let mut pending_agent: Option<String> = None;
-        let mut pending_steers: VecDeque<SteerRequest> = VecDeque::new();
-        let mut steer_ids = HashSet::new();
-        let mut pending_steer_bytes = 0usize;
-        // Control inputs rescued from a drain, waiting to be processed. A local
-        // queue rather than a re-send on `input_tx`: re-sending would put them
-        // *behind* anything a frontend queued in the meantime, which is the
-        // wrong order for a shutdown, and would deadlock if the channel were
-        // full.
-        let mut deferred: VecDeque<AgentInput> = VecDeque::new();
+        let mut turn = TurnState::new(state);
 
         loop {
-            // Charge active time only while the FSM is doing the work the
-            // budget is meant to bound. `Idle` and `Faulted` are not the
-            // prompt turn's time, and `AwaitingApproval` is the *user's* — an
-            // prompt turn must not lose its budget to how long someone took to
-            // read an approval prompt.
-            //
-            // Recomputed at the top of every iteration rather than tracked as
-            // edges: the loop body already moves the state around through
-            // several paths, and a pinned timer that survived one of them would
-            // fire against time this budget excludes.
-            let now = Instant::now();
-            let deadline = tracker.as_mut().and_then(|tracker| {
-                tracker.set_active(
-                    matches!(
-                        state,
-                        AgentState::AwaitingLlm { .. } | AgentState::ExecutingTools { .. }
-                    ),
-                    now,
-                );
-                tracker.active_deadline()
-            });
-
-            // Control inputs preserved from a previous iteration's cleanup are
-            // owed processing before anything new is read.
-            let wake = match deferred.pop_front() {
-                Some(input) => Wake::Input(Box::new(input)),
-                None => next_wake(&mut input_rx, deadline).await,
-            };
-
-            let input = match wake {
+            let state = turn.snapshot();
+            let input = match turn.next_wake(&mut input_rx).await {
                 Wake::ChannelClosed => break,
                 Wake::Deadline => None,
-                Wake::Input(input) => {
-                    // The deadline is a boundary, not a suggestion. `next_wake`
-                    // is biased towards inputs, and an input is almost always
-                    // ready at a busy moment, so without this check a stream of
-                    // tool completions would keep winning the race and each one
-                    // could spawn the next provider request — postponing
-                    // enforcement indefinitely while the clock ran on.
-                    //
-                    // Only the inputs that must beat a budget do: the user
-                    // cancelling, the host shutting down, and an agent switch
-                    // (which changes no state and is queued anyway). Everything
-                    // else is internal traffic belonging to a prompt turn that
-                    // is already over, and is dropped with it.
-                    let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
-                    match (expired, preempts_budget(&input)) {
-                        (true, false) => {
-                            let input_kind: &'static str = input.as_ref().into();
-                            tracing::debug!(
-                                input_kind,
-                                "dropping internal input that lost the active-time deadline"
-                            );
-                            None
-                        }
-                        _ => Some(*input),
-                    }
-                }
+                Wake::Input(input) => Some(*input),
             };
 
-            let Some(mut input) = input else {
-                // Preempt whatever is running. The LLM task saves its partial
-                // text during the join inside this call, so the history is
-                // already coherent by the time the prompt turn is finalized
-                // below.
-                halt_background_work(
-                    &mut llm_cancel,
-                    &mut llm_handle,
-                    &mut tool_handles,
-                    "active-time budget exhausted",
-                )
-                .await;
-                // The completion and cancellation events those tasks just
-                // produced describe a prompt turn that is already over.
-                // Delivering them would emit a second terminal event or walk
-                // the FSM back out of `Idle`. External control inputs are a
-                // different matter and are kept: a `ShutdownRequested` that
-                // arrived while this cleanup was running is the host asking to
-                // exit, and dropping it leaves the actor idle forever with its
-                // owner waiting on a join that never completes.
-                drain_prompt_turn_inputs(&mut input_rx, &mut deferred, "the active-time deadline");
-                self.reject_pending_steers(
-                    &mut pending_steers,
-                    &mut pending_steer_bytes,
-                    SteerRejection::PromptTurnTerminated,
-                )
-                .await?;
-                let unresolved = unresolved_calls(&state);
-                if let Some(spent) = tracker.take() {
-                    self.terminate_for_budget(
-                        session_id,
-                        BudgetKind::ActiveTime,
-                        &spent,
-                        &unresolved,
-                    )
-                    .await?;
-                }
-                state = AgentState::Idle;
-                approval_decisions.clear();
-                self.apply_pending_agent(session_id, &mut pending_agent)
+            let Some(input) = input else {
+                self.expire_active_time(session_id, &mut turn, &state, &mut input_rx)
                     .await?;
                 continue;
             };
-            let previous = state.clone();
-
-            // Intercepted ahead of the FSM: a switch is not a protocol input,
-            // it changes no state, and it must not be able to interrupt a turn.
-            if let AgentInput::AgentSwitchRequested { agent } = &input {
-                let agent = agent.clone();
-                let target = AgentSelection::new(agent.clone(), self.selection().model);
-                // Resolved now, not at the boundary. A typo'd agent name must
-                // fail while the user is still looking at the keystroke that
-                // caused it, rather than minutes later when a turn happens to
-                // end.
-                match self.resolve(&target) {
-                    Err(error) => {
-                        self.emit(AgentEvent::AgentSwitchRejected {
-                            agent,
-                            reason: error.to_string(),
-                        })
-                        .await?;
-                    }
-                    Ok(_) if matches!(state, AgentState::Idle | AgentState::Faulted(_)) => {
-                        self.apply_agent_for_session(session_id, target).await?;
-                        self.emit(AgentEvent::AgentSwitchAccepted { agent }).await?;
-                    }
-                    Ok(_) => {
-                        pending_agent = Some(agent.clone());
-                        self.emit(AgentEvent::AgentSwitchQueued { agent }).await?;
-                    }
-                }
-                continue;
+            match self
+                .handle_control(session_id, &mut turn, &state, &input, &mut input_rx)
+                .await?
+            {
+                ControlDisposition::Shutdown => break,
+                ControlDisposition::Handled => continue,
+                ControlDisposition::Protocol => {}
             }
 
-            if let AgentInput::Steer(request) = &input {
-                let request = request.clone();
-                let rejection = if matches!(state, AgentState::Idle | AgentState::Faulted(_)) {
-                    Some(SteerRejection::NoActivePromptTurn)
-                } else if steer_ids.contains(&request.id) {
-                    Some(SteerRejection::DuplicateId)
-                } else if pending_steers.len() >= MAX_PENDING_STEERS {
-                    Some(SteerRejection::QueueLimit)
-                } else if pending_steer_bytes.saturating_add(request.text.len())
-                    > MAX_PENDING_STEER_BYTES
-                {
-                    Some(SteerRejection::ByteLimit)
-                } else {
-                    None
-                };
-                if let Some(reason) = rejection {
-                    self.emit(AgentEvent::SteerRejected {
-                        id: request.id,
-                        reason,
-                    })
-                    .await?;
-                } else {
-                    pending_steer_bytes += request.text.len();
-                    steer_ids.insert(request.id.clone());
-                    // The user has said what to do differently, which is
-                    // exactly the correction the no-progress limit exists to
-                    // prompt. Stopping the run moments later would throw it
-                    // away. Spend dimensions are untouched: direction is not a
-                    // fresh allowance.
-                    if let Some(tracker) = tracker.as_mut() {
-                        tracker.note_progress();
-                    }
-                    self.emit(AgentEvent::SteerQueued {
-                        id: request.id.clone(),
-                    })
-                    .await?;
-                    pending_steers.push_back(request);
-                }
-                continue;
-            }
-
-            if matches!(input, AgentInput::ShutdownRequested) {
-                self.reject_pending_steers(
-                    &mut pending_steers,
-                    &mut pending_steer_bytes,
-                    SteerRejection::PromptTurnTerminated,
-                )
+            self.process_protocol(session_id, &mut turn, state, input)
                 .await?;
-                halt_background_work(
-                    &mut llm_cancel,
-                    &mut llm_handle,
-                    &mut tool_handles,
-                    "shutting down",
-                )
-                .await;
-                if matches!(
-                    state,
-                    AgentState::AwaitingLlm { .. }
-                        | AgentState::AwaitingApproval { .. }
-                        | AgentState::ExecutingTools { .. }
-                ) {
-                    let unresolved = unresolved_calls(&state);
-                    self.finalize_interrupted_prompt_turn(
-                        session_id,
-                        &unresolved,
-                        InterruptionCause::ProcessEnded,
-                        false,
-                    )
-                    .await?;
-                }
-                break;
-            }
-
-            if matches!(input, AgentInput::CancelRequested) {
-                if matches!(state, AgentState::Idle | AgentState::Faulted(_)) {
-                    continue;
-                }
-                halt_background_work(
-                    &mut llm_cancel,
-                    &mut llm_handle,
-                    &mut tool_handles,
-                    "cancelling",
-                )
-                .await;
-                self.reject_pending_steers(
-                    &mut pending_steers,
-                    &mut pending_steer_bytes,
-                    SteerRejection::PromptTurnCancelled,
-                )
-                .await?;
-                // Inputs accepted while cancellation was unacknowledged belong
-                // to the cancelled prompt turn. In particular, a prompt queued
-                // behind CancelRequested must not spring to life after the
-                // join changes the state to Idle. Shutdown and agent switches
-                // are not part of that prompt turn and survive.
-                drain_prompt_turn_inputs(&mut input_rx, &mut deferred, "cancellation");
-                let unresolved = unresolved_calls(&state);
-                self.finalize_interrupted_prompt_turn(
-                    session_id,
-                    &unresolved,
-                    InterruptionCause::UserCancellation,
-                    true,
-                )
-                .await?;
-                state = AgentState::Idle;
-                tracker = None;
-                approval_decisions.clear();
-                self.apply_pending_agent(session_id, &mut pending_agent)
-                    .await?;
-                continue;
-            }
-
-            if let AgentInput::Prompt(text) = &input
-                && matches!(state, AgentState::Idle | AgentState::Faulted(_))
-            {
-                steer_ids.clear();
-                // A prompt in Idle (or recovering in Faulted) starts a fresh
-                // turn. Recorded through the same `record_prompt` path a
-                // frontend without a live loop uses, so every accepted prompt
-                // is persisted exactly once.
-                // The budget is per-prompt-turn, not per-session: a fresh
-                // tracker is built here, at the single point where a *new,
-                // accepted* prompt turn begins. Deliberately not on every
-                // transition into `Faulted` — only on an accepted prompt that
-                // follows one. A fault that reset the budget for free, with no
-                // real prompt behind it, would let a looping failure defeat
-                // the limit permanently.
-                //
-                // The agent's budget is snapshotted now and used for the whole
-                // prompt turn; a switch requested mid-prompt turn stays queued
-                // until the terminal boundary.
-                tracker = Some(PromptTurnBudgetTracker::new(
-                    self.spec().prompt_turn_budget(),
-                ));
-                self.record_prompt(session_id, text).await?;
-            }
-
-            if let AgentInput::LlmCompleted { calls, .. } = &input
-                && let Some(call) = calls
-                    .iter()
-                    .find(|call| !self.spec().allowed_tools().is_allowed(&call.name))
-            {
-                let message = format!(
-                    "agent '{}' cannot use tool '{}'",
-                    self.spec().name(),
-                    call.name
-                );
-                self.emit(AgentEvent::Error(message.clone())).await?;
-                input = AgentInput::LlmFailed(AgentError::Failure(message));
-            }
-
-            let mut approval_reasons = HashMap::new();
-            if let AgentInput::LlmCompleted { calls, .. } = &input {
-                // Session and workspace rules are one list at resolution time:
-                // they differ in how long they live, not in what they cover,
-                // and matching them separately would be two chances to forget
-                // one.
-                let rules = self.live_rules();
-                // One clock reading for the whole batch, so two calls in one
-                // response cannot land on opposite sides of a rule's expiry.
-                let now = SystemTime::now();
-                // A call whose arguments will not parse cannot be classified
-                // for approval — but that is not a turn-ending fault, and it
-                // must not become one just because the error surfaced here
-                // rather than at dispatch a few states later.
-                //
-                // Skipping it is safe *because* the dispatch loop fails closed:
-                // a call with no `approval_reasons` entry is granted
-                // `ExecutionGrant::sandboxed()`, and `execute_call` parses the
-                // same arguments again and fails before anything runs. The
-                // model then receives `ToolFailed` carrying the parse error and
-                // can reissue the call, which is the whole recovery this
-                // restores. Routing it through the existing path rather than
-                // reporting the failure here keeps one description of what a
-                // failed call looks like.
-                //
-                // Per call, not per batch: one unusable entry must not discard
-                // the usable ones beside it.
-                for call in calls {
-                    let requirement = match self
-                        .tools
-                        .execution_requirement(call, &self.execution_context)
-                    {
-                        Ok(requirement) => requirement,
-                        Err(error) => {
-                            tracing::warn!(
-                                call_id = %call.id.as_str(),
-                                tool = %call.name,
-                                %error,
-                                "tool call could not be classified for approval; \
-                                 dispatching sandboxed so the failure reaches the model"
-                            );
-                            continue;
-                        }
-                    };
-                    if let Some(reason) = requirement.approval_reason() {
-                        let key = self.tools.grant_key(call);
-                        approval_reasons.insert(
-                            call.id.clone(),
-                            resolve_grant(
-                                self.execution_context.policy(),
-                                &rules,
-                                now,
-                                &call.name,
-                                reason,
-                                &key,
-                            ),
-                        );
-                    }
-                }
-            }
-
-            let mut next = transition(state.clone(), &input);
-            if let (AgentState::AwaitingLlm { .. }, AgentInput::LlmCompleted { calls, .. }) =
-                (&previous, &input)
-                && approval_reasons
-                    .values()
-                    .any(|resolution| matches!(resolution, GrantResolution::NeedsAsk(_)))
-            {
-                let request_id = calls
-                    .iter()
-                    .find(|call| {
-                        matches!(
-                            approval_reasons.get(&call.id),
-                            Some(GrantResolution::NeedsAsk(_))
-                        )
-                    })
-                    .map(|call| call.id.clone())
-                    .ok_or_else(|| {
-                        AgentError::Failure("approval set lost its originating call".to_string())
-                    })?;
-                approval_decisions.clear();
-                next = AgentState::AwaitingApproval {
-                    request_id,
-                    calls: calls.clone(),
-                    approval_reasons: approval_reasons.clone(),
-                };
-            }
-
-            if let (
-                AgentState::AwaitingApproval {
-                    request_id: current_request_id,
-                    calls,
-                    approval_reasons,
-                },
-                AgentInput::ApprovalResolved {
-                    request_id: resolved_request_id,
-                    decision,
-                },
-            ) = (&state, &input)
-                && current_request_id == resolved_request_id
-            {
-                // Legacy batch resolution: the same decision applies to every
-                // call that still needed one.
-                approval_decisions.clear();
-                for call in calls {
-                    if matches!(
-                        approval_reasons.get(&call.id),
-                        Some(GrantResolution::NeedsAsk(_))
-                    ) {
-                        approval_decisions.insert(call.id.clone(), *decision);
-                    }
-                }
-            }
-
-            if let (
-                AgentState::AwaitingApproval {
-                    request_id: current_request_id,
-                    calls,
-                    approval_reasons,
-                },
-                AgentInput::ApprovalCallResolved {
-                    request_id: resolved_request_id,
-                    call_id,
-                    decision,
-                },
-            ) = (&state, &input)
-                && current_request_id == resolved_request_id
-                && matches!(
-                    approval_reasons.get(call_id),
-                    Some(GrantResolution::NeedsAsk(_))
-                )
-            {
-                approval_decisions.insert(call_id.clone(), *decision);
-                let all_decided = approval_reasons.iter().all(|(call_id, reason)| {
-                    !matches!(reason, GrantResolution::NeedsAsk(_))
-                        || approval_decisions.contains_key(call_id)
-                });
-                if all_decided {
-                    next = AgentState::ExecutingTools {
-                        pending: calls.iter().map(|call| call.id.clone()).collect(),
-                    };
-                }
-            }
-
-            // The dimension that ran out, plus the calls that must be closed as
-            // cancelled so the persisted assistant tool-call message keeps a
-            // reply for every call it made. Resolved before any side effect of
-            // this iteration runs, because stopping means *not* performing them.
-            let mut budget_stop: Option<(BudgetKind, Vec<ToolCallId>)> = None;
-
-            // Progress is judged from tool outcomes, so it is folded in before
-            // any stop decision below. A failure resolves the fingerprint
-            // without counting — the call was made and did not work, which is
-            // the case this dimension exists to notice.
-            match &input {
-                AgentInput::ToolCompleted { id, .. } => {
-                    if let Some(tracker) = tracker.as_mut() {
-                        tracker.record_tool_outcome(id, true);
-                    }
-                }
-                AgentInput::ToolFailed { id, .. } => {
-                    if let Some(tracker) = tracker.as_mut() {
-                        tracker.record_tool_outcome(id, false);
-                    }
-                }
-                _ => {}
-            }
-
-            if let AgentInput::LlmCompleted { usage, calls, .. } = &input
-                && let Some(tracker) = tracker.as_mut()
-            {
-                if let Some(warning) = tracker.record_usage(usage.as_ref()) {
-                    self.emit(AgentEvent::BudgetWarning(warning)).await?;
-                }
-                // A response that asks for no tools is a finished answer: the
-                // cap is spent, but nothing further will be spent either, so
-                // the prompt turn completes normally rather than being stopped
-                // one step short of the reply the user is waiting for.
-                if tracker.tokens_exhausted() && (!calls.is_empty() || !pending_steers.is_empty()) {
-                    budget_stop = Some((
-                        BudgetKind::TotalTokens,
-                        calls.iter().map(|call| call.id.clone()).collect(),
-                    ));
-                }
-                // Same shape as the token check, and for the same reason: a
-                // response asking for no tools is a finished answer, and
-                // stopping there would withhold the reply rather than prevent
-                // waste. A queued steer also stays the execution — the user has
-                // just supplied the correction this limit exists to ask for.
-                if budget_stop.is_none()
-                    && !calls.is_empty()
-                    && pending_steers.is_empty()
-                    && tracker.no_progress_exhausted()
-                {
-                    budget_stop = Some((
-                        BudgetKind::NoProgress,
-                        calls.iter().map(|call| call.id.clone()).collect(),
-                    ));
-                }
-                if budget_stop.is_none()
-                    && let Some(warning) = tracker.no_progress_warning()
-                {
-                    self.emit(AgentEvent::BudgetWarning(warning)).await?;
-                }
-            }
-
-            let steer_boundary = !pending_steers.is_empty()
-                && (matches!((&previous, &next, &input),
-                    (AgentState::AwaitingLlm { .. }, AgentState::Idle, AgentInput::LlmCompleted { calls, .. }) if calls.is_empty())
-                    || matches!(
-                        (&previous, &next, &input),
-                        (
-                            AgentState::ExecutingTools { .. },
-                            AgentState::AwaitingLlm { .. },
-                            AgentInput::ToolCompleted { .. } | AgentInput::ToolFailed { .. }
-                        )
-                    ));
-            if steer_boundary && matches!(next, AgentState::Idle) {
-                next = AgentState::AwaitingLlm {
-                    phase: LlmPhase::Connecting,
-                };
-            }
-
-            let entering_llm = !matches!(previous, AgentState::AwaitingLlm { .. })
-                && matches!(next, AgentState::AwaitingLlm { .. });
-            let starting_llm = entering_llm || steer_boundary;
-            if starting_llm && budget_stop.is_none() {
-                // `get_or_insert_with` rather than an `if let`: entering
-                // `AwaitingLlm` always happens inside a prompt turn, so a
-                // missing tracker is a bug — and the safe response to that bug
-                // is an enforced budget, not a silently unbounded run.
-                //
-                // The spec is read here, not cached at boot: an agent swapped
-                // in between prompt turns brings its own budget, and a cached
-                // limit would run the new agent under the old one's.
-                let tracker = tracker.get_or_insert_with(|| {
-                    PromptTurnBudgetTracker::new(self.spec().prompt_turn_budget())
-                });
-                if tracker.has_model_request_available() {
-                    tracker.record_model_request();
-                } else {
-                    // Checked before the request is spawned, so the limit is a
-                    // promise about requests actually sent.
-                    budget_stop = Some((BudgetKind::ModelRequests, Vec::new()));
-                }
-            }
-
-            if let Some((kind, unresolved)) = budget_stop {
-                self.reject_pending_steers(
-                    &mut pending_steers,
-                    &mut pending_steer_bytes,
-                    SteerRejection::PromptTurnTerminated,
-                )
-                .await?;
-                // One exit for every dimension: whatever ran out, the prompt turn
-                // closes its unresolved calls, records why it stopped, and
-                // lands in `Idle` ready for a follow-up prompt.
-                if let Some(spent) = tracker.take() {
-                    self.terminate_for_budget(session_id, kind, &spent, &unresolved)
-                        .await?;
-                }
-                state = AgentState::Idle;
-                approval_decisions.clear();
-                self.apply_pending_agent(session_id, &mut pending_agent)
-                    .await?;
-                continue;
-            }
-
-            if steer_boundary
-                && let Err(error) = self
-                    .apply_pending_steers(session_id, &mut pending_steers, &mut pending_steer_bytes)
-                    .await
-            {
-                self.reject_pending_steers(
-                    &mut pending_steers,
-                    &mut pending_steer_bytes,
-                    SteerRejection::PersistenceFailed,
-                )
-                .await?;
-                self.emit(AgentEvent::Error(error.to_string())).await?;
-                next = AgentState::Faulted(error.to_string());
-            }
-
-            if discriminant(&state) != discriminant(&next) {
-                self.history_store
-                    .update_state(session_id, next.clone())
-                    .await?;
-            }
-            if let AgentInput::LlmFailed(message) = &input {
-                self.emit(AgentEvent::Error(message.to_string())).await?;
-            }
-
-            match &input {
-                AgentInput::ToolCompleted { id, .. } | AgentInput::ToolFailed { id, .. } => {
-                    tool_handles.remove(id);
-                }
-                AgentInput::LlmCompleted { .. }
-                | AgentInput::LlmFailed(_)
-                | AgentInput::LlmCancelled => {
-                    llm_cancel = None;
-                    llm_handle = None;
-                }
-                // Nothing to clean up. `ShutdownRequested` and
-                // `AgentSwitchRequested` never reach here — both are handled
-                // above and `continue`/`break` out of the body.
-                AgentInput::Prompt(_)
-                | AgentInput::Steer(_)
-                | AgentInput::CancelRequested
-                | AgentInput::ShutdownRequested
-                | AgentInput::ApprovalResolved { .. }
-                | AgentInput::ApprovalCallResolved { .. }
-                | AgentInput::AgentSwitchRequested { .. }
-                | AgentInput::StreamingStarted
-                | AgentInput::ReasoningStarted => {}
-            }
-
-            match (&previous, &next, &input) {
-                (
-                    _,
-                    AgentState::AwaitingLlm { .. },
-                    AgentInput::Prompt(_)
-                    | AgentInput::LlmCompleted { .. }
-                    | AgentInput::ToolCompleted { .. }
-                    | AgentInput::ToolFailed { .. },
-                ) if starting_llm => {
-                    let token = CancellationToken::new();
-                    let model_silence_timeout = tracker
-                        .as_ref()
-                        .map(|tracker| tracker.budget().max_model_silence_duration())
-                        .ok_or_else(|| {
-                            AgentError::Failure(
-                                "model request started without a prompt-turn budget".to_string(),
-                            )
-                        })?;
-                    llm_handle = Some(AbortOnDropHandle::new(self.spawn_llm_task(
-                        session_id,
-                        self.input_tx(),
-                        token.clone(),
-                        model_silence_timeout,
-                    )));
-                    llm_cancel = Some(token);
-                }
-                (
-                    AgentState::AwaitingLlm { .. },
-                    AgentState::ExecutingTools { .. },
-                    AgentInput::LlmCompleted { calls, .. },
-                ) => {
-                    // Announce the whole batch before spawning any of it: this
-                    // is the only point where the roster is known ahead of the
-                    // tasks that would race to report themselves.
-                    self.emit(AgentEvent::ToolBatch {
-                        calls: calls
-                            .iter()
-                            .map(|call| ToolBatchCall {
-                                id: call.id.as_str().to_string(),
-                                name: call.name.clone(),
-                            })
-                            .collect(),
-                    })
-                    .await?;
-                    tracing::debug!(
-                        batch_size = calls.len(),
-                        "dispatching tool batch concurrently"
-                    );
-                    if let Some(tracker) = tracker.as_mut() {
-                        tracker.record_dispatched_calls(calls);
-                    }
-                    for call in calls {
-                        let grant = match approval_reasons.get(&call.id) {
-                            Some(GrantResolution::AutoApproved(_)) => {
-                                crate::tools::ExecutionGrant::host_approved()
-                            }
-                            // This arm is unreachable when the state
-                            // transition is correct, but failing closed
-                            // preserves the old host-approval boundary if
-                            // that invariant is ever violated.
-                            Some(GrantResolution::NeedsAsk(_)) | None => {
-                                crate::tools::ExecutionGrant::sandboxed()
-                            }
-                        };
-                        let handle = AbortOnDropHandle::new(self.spawn_tool_task(
-                            session_id,
-                            call.clone(),
-                            grant,
-                            self.input_tx(),
-                        ));
-                        tool_handles.insert(call.id.clone(), handle);
-                    }
-                }
-                (
-                    AgentState::AwaitingLlm { .. },
-                    AgentState::AwaitingApproval {
-                        request_id,
-                        calls,
-                        approval_reasons,
-                    },
-                    AgentInput::LlmCompleted { .. },
-                ) => {
-                    self.emit(AgentEvent::ApprovalRequested {
-                        request_id: request_id.as_str().to_string(),
-                        calls: calls
-                            .iter()
-                            .filter_map(|call| match approval_reasons.get(&call.id) {
-                                Some(GrantResolution::NeedsAsk(reason)) => Some(ApprovalCall {
-                                    id: call.id.as_str().to_string(),
-                                    name: call.name.clone(),
-                                    args: call.args.clone(),
-                                    reason: *reason,
-                                }),
-                                Some(GrantResolution::AutoApproved(_)) | None => None,
-                            })
-                            .collect(),
-                    })
-                    .await?;
-                }
-                (
-                    AgentState::AwaitingApproval {
-                        request_id,
-                        calls,
-                        approval_reasons,
-                    },
-                    AgentState::ExecutingTools { .. },
-                    AgentInput::ApprovalResolved {
-                        request_id: resolved_id,
-                        decision: _,
-                    },
-                ) if request_id == resolved_id => {
-                    self.dispatch_tool_batch(
-                        session_id,
-                        calls,
-                        approval_reasons,
-                        &approval_decisions,
-                        &mut tracker,
-                        &mut tool_handles,
-                    )
-                    .await?;
-                }
-                (
-                    AgentState::AwaitingApproval {
-                        request_id,
-                        calls,
-                        approval_reasons,
-                    },
-                    AgentState::ExecutingTools { .. },
-                    AgentInput::ApprovalCallResolved {
-                        request_id: resolved_id,
-                        ..
-                    },
-                ) if request_id == resolved_id => {
-                    self.dispatch_tool_batch(
-                        session_id,
-                        calls,
-                        approval_reasons,
-                        &approval_decisions,
-                        &mut tracker,
-                        &mut tool_handles,
-                    )
-                    .await?;
-                }
-                (
-                    _,
-                    AgentState::Idle,
-                    AgentInput::LlmCompleted {
-                        calls,
-                        stop_reason,
-                        produced_text,
-                        response,
-                        // Already folded into the tracker above; this arm only
-                        // decides how a reply-less turn is announced.
-                        usage: _,
-                    },
-                ) if calls.is_empty() => {
-                    if *produced_text {
-                        // A turn that answered is healthy and ends silently.
-                        // Whether tools ran is deliberately not part of this
-                        // decision: a turn that dispatched tools and then
-                        // closed on reasoning alone still leaves the user
-                        // without a reply, and cemented tool rails above a
-                        // silent end read as a turn that is still thinking.
-                        self.emit(AgentEvent::PromptTurnComplete {
-                            response: response.clone(),
-                        })
-                        .await?;
-                    } else {
-                        match stop_reason {
-                            // The provider closed the stream without a `Done`
-                            // event. An empty live region is byte-identical to
-                            // a hung UI, so this is a failure, not a pass.
-                            None => {
-                                self.emit(AgentEvent::Error(
-                                    "stream ended without a reply".to_string(),
-                                ))
-                                .await?;
-                            }
-                            // The turn hit its token budget before producing
-                            // text: real but not a crash.
-                            Some(StopReason::MaxTokens) => {
-                                self.emit(AgentEvent::Notice("reply truncated".to_string()))
-                                    .await?;
-                            }
-                            // A normal `EndTurn` (or any other terminal reason)
-                            // with nothing to show — e.g. a model that streamed
-                            // only reasoning and stopped. Worded as an event
-                            // rather than as an absence: this notice is the
-                            // only thing telling the user the turn is over, and
-                            // after tool calls the alternative reading is that
-                            // it is still working.
-                            Some(_) => {
-                                self.emit(AgentEvent::Notice(
-                                    "the model request ended without a reply".to_string(),
-                                ))
-                                .await?;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-
-            state = next;
-
-            // The turn boundary a queued switch was waiting for — and the end
-            // of the prompt turn the budget was tracking.
-            if matches!(state, AgentState::Idle | AgentState::Faulted(_)) {
-                if !pending_steers.is_empty() {
-                    self.reject_pending_steers(
-                        &mut pending_steers,
-                        &mut pending_steer_bytes,
-                        SteerRejection::PromptTurnTerminated,
-                    )
-                    .await?;
-                }
-                tracker = None;
-                approval_decisions.clear();
-                self.apply_pending_agent(session_id, &mut pending_agent)
-                    .await?;
-            }
         }
 
-        if let Some(token) = llm_cancel {
-            token.cancel();
+        if let Some(task) = turn.llm_task.take() {
+            task.cancel.cancel();
+            task.handle.abort();
         }
-        if let Some(handle) = llm_handle {
-            handle.abort();
-        }
-        for (_, handle) in tool_handles {
+        for (_, handle) in turn.take_tools() {
             handle.abort();
         }
         tracing::info!("--- AGENT ACTOR LOOP SHUT DOWN ---");
         Ok(())
+    }
+
+    async fn process_protocol(
+        self: &Arc<Self>,
+        session_id: &str,
+        turn: &mut TurnState,
+        state: AgentState,
+        mut input: AgentInput,
+    ) -> Result<()> {
+        let previous = state.clone();
+        if let AgentInput::Prompt(text) = &input
+            && matches!(state, AgentState::Idle | AgentState::Faulted(_))
+        {
+            turn.steer_ids.clear();
+            // A prompt in Idle (or recovering in Faulted) starts a fresh
+            // turn. Recorded through the same `record_prompt` path a
+            // frontend without a live loop uses, so every accepted prompt
+            // is persisted exactly once.
+            // The budget is per-prompt-turn, not per-session: a fresh
+            // tracker is built here, at the single point where a *new,
+            // accepted* prompt turn begins. Deliberately not on every
+            // transition into `Faulted` — only on an accepted prompt that
+            // follows one. A fault that reset the budget for free, with no
+            // real prompt behind it, would let a looping failure defeat
+            // the limit permanently.
+            //
+            // The agent's budget is snapshotted now and used for the whole
+            // prompt turn; a switch requested mid-prompt turn stays queued
+            // until the terminal boundary.
+            turn.tracker = Some(PromptTurnBudgetTracker::new(
+                self.spec().prompt_turn_budget(),
+            ));
+            self.record_prompt(session_id, text).await?;
+        }
+
+        if let AgentInput::LlmCompleted { calls, .. } = &input
+            && let Some(call) = calls
+                .iter()
+                .find(|call| !self.spec().allowed_tools().is_allowed(&call.name))
+        {
+            let message = format!(
+                "agent '{}' cannot use tool '{}'",
+                self.spec().name(),
+                call.name
+            );
+            self.emit(AgentEvent::Error(message.clone())).await?;
+            input = AgentInput::LlmFailed(AgentError::Failure(message));
+        }
+
+        let TransitionPlan {
+            mut next,
+            approval_reasons,
+            starting_llm,
+            steer_boundary,
+            budget_stop,
+        } = self.plan_transition(turn, &previous, &input).await?;
+
+        if let Some((kind, unresolved)) = budget_stop {
+            self.reject_pending_steers(
+                &mut turn.pending_steers,
+                &mut turn.pending_steer_bytes,
+                SteerRejection::PromptTurnTerminated,
+            )
+            .await?;
+            // One exit for every dimension: whatever ran out, the prompt turn
+            // closes its unresolved calls, records why it stopped, and
+            // lands in `Idle` ready for a follow-up prompt.
+            if let Some(spent) = turn.tracker.take() {
+                self.terminate_for_budget(session_id, kind, &spent, &unresolved)
+                    .await?;
+            }
+            turn.set_phase(AgentState::Idle);
+            turn.approval_decisions.clear();
+            self.apply_pending_agent(session_id, &mut turn.pending_agent)
+                .await?;
+            return Ok(());
+        }
+
+        if steer_boundary
+            && let Err(error) = self
+                .apply_pending_steers(
+                    session_id,
+                    &mut turn.pending_steers,
+                    &mut turn.pending_steer_bytes,
+                )
+                .await
+        {
+            self.reject_pending_steers(
+                &mut turn.pending_steers,
+                &mut turn.pending_steer_bytes,
+                SteerRejection::PersistenceFailed,
+            )
+            .await?;
+            self.emit(AgentEvent::Error(error.to_string())).await?;
+            next = AgentState::Faulted(error.to_string());
+        }
+
+        if discriminant(&state) != discriminant(&next) {
+            self.history_store
+                .update_state(session_id, next.clone())
+                .await?;
+        }
+        if let AgentInput::LlmFailed(message) = &input {
+            self.emit(AgentEvent::Error(message.to_string())).await?;
+        }
+
+        match &input {
+            AgentInput::ToolCompleted { id, .. } | AgentInput::ToolFailed { id, .. } => {
+                turn.remove_tool(id);
+            }
+            AgentInput::LlmCompleted { .. }
+            | AgentInput::LlmFailed(_)
+            | AgentInput::LlmCancelled => {
+                turn.llm_task = None;
+            }
+            // Nothing to clean up. `ShutdownRequested` and
+            // `AgentSwitchRequested` never reach here — both are handled
+            // above and `continue`/`break` out of the body.
+            AgentInput::Prompt(_)
+            | AgentInput::Steer(_)
+            | AgentInput::CancelRequested
+            | AgentInput::ShutdownRequested
+            | AgentInput::ApprovalResolved { .. }
+            | AgentInput::ApprovalCallResolved { .. }
+            | AgentInput::AgentSwitchRequested { .. }
+            | AgentInput::StreamingStarted
+            | AgentInput::ReasoningStarted => {}
+        }
+
+        turn.set_phase(next.clone());
+        let plan = TransitionPlan {
+            next,
+            approval_reasons,
+            starting_llm,
+            steer_boundary,
+            budget_stop: None,
+        };
+        self.dispatch_transition(session_id, turn, &previous, &plan, &input)
+            .await?;
+
+        let state = turn.snapshot();
+
+        // The turn boundary a queued switch was waiting for — and the end
+        // of the prompt turn the budget was tracking.
+        if matches!(state, AgentState::Idle | AgentState::Faulted(_)) {
+            if !turn.pending_steers.is_empty() {
+                self.reject_pending_steers(
+                    &mut turn.pending_steers,
+                    &mut turn.pending_steer_bytes,
+                    SteerRejection::PromptTurnTerminated,
+                )
+                .await?;
+            }
+            turn.tracker = None;
+            turn.approval_decisions.clear();
+            self.apply_pending_agent(session_id, &mut turn.pending_agent)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn expire_active_time(
+        &self,
+        session_id: &str,
+        turn: &mut TurnState,
+        state: &AgentState,
+        input_rx: &mut mpsc::Receiver<AgentInput>,
+    ) -> Result<()> {
+        // Preempt whatever is running. The LLM task saves its partial
+        // text during the join inside this call, so the history is
+        // already coherent by the time the prompt turn is finalized
+        // below.
+        turn.halt("active-time budget exhausted").await;
+        // The completion and cancellation events those tasks just
+        // produced describe a prompt turn that is already over.
+        // Delivering them would emit a second terminal event or walk
+        // the FSM back out of `Idle`. External control inputs are a
+        // different matter and are kept: a `ShutdownRequested` that
+        // arrived while this cleanup was running is the host asking to
+        // exit, and dropping it leaves the actor idle forever with its
+        // owner waiting on a join that never completes.
+        drain_prompt_turn_inputs(input_rx, &mut turn.deferred, "the active-time deadline");
+        self.reject_pending_steers(
+            &mut turn.pending_steers,
+            &mut turn.pending_steer_bytes,
+            SteerRejection::PromptTurnTerminated,
+        )
+        .await?;
+        let unresolved = unresolved_calls(state);
+        if let Some(spent) = turn.tracker.take() {
+            self.terminate_for_budget(session_id, BudgetKind::ActiveTime, &spent, &unresolved)
+                .await?;
+        }
+        turn.set_phase(AgentState::Idle);
+        turn.approval_decisions.clear();
+        self.apply_pending_agent(session_id, &mut turn.pending_agent)
+            .await?;
+        Ok(())
+    }
+
+    async fn handle_control(
+        &self,
+        session_id: &str,
+        turn: &mut TurnState,
+        state: &AgentState,
+        input: &AgentInput,
+        input_rx: &mut mpsc::Receiver<AgentInput>,
+    ) -> Result<ControlDisposition> {
+        // Intercepted ahead of the FSM: a switch is not a protocol input,
+        // it changes no state, and it must not be able to interrupt a turn.
+        if let AgentInput::AgentSwitchRequested { agent } = input {
+            let agent = agent.clone();
+            let target = AgentSelection::new(agent.clone(), self.selection().model);
+            // Resolved now, not at the boundary. A typo'd agent name must
+            // fail while the user is still looking at the keystroke that
+            // caused it, rather than minutes later when a turn happens to
+            // end.
+            match self.resolve(&target) {
+                Err(error) => {
+                    self.emit(AgentEvent::AgentSwitchRejected {
+                        agent,
+                        reason: error.to_string(),
+                    })
+                    .await?;
+                }
+                Ok(_) if matches!(state, AgentState::Idle | AgentState::Faulted(_)) => {
+                    self.apply_agent_for_session(session_id, target).await?;
+                    self.emit(AgentEvent::AgentSwitchAccepted { agent }).await?;
+                }
+                Ok(_) => {
+                    turn.pending_agent = Some(agent.clone());
+                    self.emit(AgentEvent::AgentSwitchQueued { agent }).await?;
+                }
+            }
+            return Ok(ControlDisposition::Handled);
+        }
+
+        if let AgentInput::Steer(request) = input {
+            let request = request.clone();
+            let rejection = if matches!(state, AgentState::Idle | AgentState::Faulted(_)) {
+                Some(SteerRejection::NoActivePromptTurn)
+            } else if turn.steer_ids.contains(&request.id) {
+                Some(SteerRejection::DuplicateId)
+            } else if turn.pending_steers.len() >= MAX_PENDING_STEERS {
+                Some(SteerRejection::QueueLimit)
+            } else if turn.pending_steer_bytes.saturating_add(request.text.len())
+                > MAX_PENDING_STEER_BYTES
+            {
+                Some(SteerRejection::ByteLimit)
+            } else {
+                None
+            };
+            if let Some(reason) = rejection {
+                self.emit(AgentEvent::SteerRejected {
+                    id: request.id,
+                    reason,
+                })
+                .await?;
+            } else {
+                turn.pending_steer_bytes += request.text.len();
+                turn.steer_ids.insert(request.id.clone());
+                // The user has said what to do differently, which is
+                // exactly the correction the no-progress limit exists to
+                // prompt. Stopping the run moments later would throw it
+                // away. Spend dimensions are untouched: direction is not a
+                // fresh allowance.
+                if let Some(budget) = turn.tracker.as_mut() {
+                    budget.note_progress();
+                }
+                self.emit(AgentEvent::SteerQueued {
+                    id: request.id.clone(),
+                })
+                .await?;
+                turn.pending_steers.push_back(request);
+            }
+            return Ok(ControlDisposition::Handled);
+        }
+
+        if matches!(input, AgentInput::ShutdownRequested) {
+            self.reject_pending_steers(
+                &mut turn.pending_steers,
+                &mut turn.pending_steer_bytes,
+                SteerRejection::PromptTurnTerminated,
+            )
+            .await?;
+            turn.halt("shutting down").await;
+            if matches!(
+                state,
+                AgentState::AwaitingLlm { .. }
+                    | AgentState::AwaitingApproval { .. }
+                    | AgentState::ExecutingTools { .. }
+            ) {
+                let unresolved = unresolved_calls(state);
+                self.finalize_interrupted_prompt_turn(
+                    session_id,
+                    &unresolved,
+                    InterruptionCause::ProcessEnded,
+                    false,
+                )
+                .await?;
+            }
+            return Ok(ControlDisposition::Shutdown);
+        }
+
+        if matches!(input, AgentInput::CancelRequested) {
+            if matches!(state, AgentState::Idle | AgentState::Faulted(_)) {
+                return Ok(ControlDisposition::Handled);
+            }
+            turn.halt("cancelling").await;
+            self.reject_pending_steers(
+                &mut turn.pending_steers,
+                &mut turn.pending_steer_bytes,
+                SteerRejection::PromptTurnCancelled,
+            )
+            .await?;
+            // Inputs accepted while cancellation was unacknowledged belong
+            // to the cancelled prompt turn. In particular, a prompt queued
+            // behind CancelRequested must not spring to life after the
+            // join changes the state to Idle. Shutdown and agent switches
+            // are not part of that prompt turn and survive.
+            drain_prompt_turn_inputs(input_rx, &mut turn.deferred, "cancellation");
+            let unresolved = unresolved_calls(state);
+            self.finalize_interrupted_prompt_turn(
+                session_id,
+                &unresolved,
+                InterruptionCause::UserCancellation,
+                true,
+            )
+            .await?;
+            turn.set_phase(AgentState::Idle);
+            turn.tracker = None;
+            turn.approval_decisions.clear();
+            self.apply_pending_agent(session_id, &mut turn.pending_agent)
+                .await?;
+            return Ok(ControlDisposition::Handled);
+        }
+
+        Ok(ControlDisposition::Protocol)
+    }
+
+    fn approval_transition(
+        &self,
+        turn: &mut TurnState,
+        state: &AgentState,
+        input: &AgentInput,
+    ) -> Result<(AgentState, HashMap<ToolCallId, GrantResolution>)> {
+        let mut approval_reasons = HashMap::new();
+        if let AgentInput::LlmCompleted { calls, .. } = input {
+            // Session and workspace rules are one list at resolution time:
+            // they differ in how long they live, not in what they cover,
+            // and matching them separately would be two chances to forget
+            // one.
+            let rules = self.live_rules();
+            // One clock reading for the whole batch, so two calls in one
+            // response cannot land on opposite sides of a rule's expiry.
+            let now = SystemTime::now();
+            // A call whose arguments will not parse cannot be classified
+            // for approval — but that is not a turn-ending fault, and it
+            // must not become one just because the error surfaced here
+            // rather than at dispatch a few states later.
+            //
+            // Skipping it is safe *because* the dispatch loop fails closed:
+            // a call with no `approval_reasons` entry is granted
+            // `ExecutionGrant::sandboxed()`, and `execute_call` parses the
+            // same arguments again and fails before anything runs. The
+            // model then receives `ToolFailed` carrying the parse error and
+            // can reissue the call, which is the whole recovery this
+            // restores. Routing it through the existing path rather than
+            // reporting the failure here keeps one description of what a
+            // failed call looks like.
+            //
+            // Per call, not per batch: one unusable entry must not discard
+            // the usable ones beside it.
+            for call in calls {
+                let requirement = match self
+                    .tools
+                    .execution_requirement(call, &self.execution_context)
+                {
+                    Ok(requirement) => requirement,
+                    Err(error) => {
+                        tracing::warn!(
+                            call_id = %call.id.as_str(),
+                            tool = %call.name,
+                            %error,
+                            "tool call could not be classified for approval; \
+                             dispatching sandboxed so the failure reaches the model"
+                        );
+                        continue;
+                    }
+                };
+                if let Some(reason) = requirement.approval_reason() {
+                    let key = self.tools.grant_key(call);
+                    approval_reasons.insert(
+                        call.id.clone(),
+                        resolve_grant(
+                            self.execution_context.policy(),
+                            &rules,
+                            now,
+                            &call.name,
+                            reason,
+                            &key,
+                        ),
+                    );
+                }
+            }
+        }
+
+        let mut next = transition(state.clone(), input);
+        if let (AgentState::AwaitingLlm { .. }, AgentInput::LlmCompleted { calls, .. }) =
+            (state, input)
+            && approval_reasons
+                .values()
+                .any(|resolution| matches!(resolution, GrantResolution::NeedsAsk(_)))
+        {
+            let request_id = calls
+                .iter()
+                .find(|call| {
+                    matches!(
+                        approval_reasons.get(&call.id),
+                        Some(GrantResolution::NeedsAsk(_))
+                    )
+                })
+                .map(|call| call.id.clone())
+                .ok_or_else(|| {
+                    AgentError::Failure("approval set lost its originating call".to_string())
+                })?;
+            turn.approval_decisions.clear();
+            next = AgentState::AwaitingApproval {
+                request_id,
+                calls: calls.clone(),
+                approval_reasons: approval_reasons.clone(),
+            };
+        }
+
+        if let (
+            AgentState::AwaitingApproval {
+                request_id: current_request_id,
+                calls,
+                approval_reasons,
+            },
+            AgentInput::ApprovalResolved {
+                request_id: resolved_request_id,
+                decision,
+            },
+        ) = (state, input)
+            && current_request_id == resolved_request_id
+        {
+            // Legacy batch resolution: the same decision applies to every
+            // call that still needed one.
+            turn.approval_decisions.clear();
+            for call in calls {
+                if matches!(
+                    approval_reasons.get(&call.id),
+                    Some(GrantResolution::NeedsAsk(_))
+                ) {
+                    turn.approval_decisions.insert(call.id.clone(), *decision);
+                }
+            }
+        }
+
+        if let (
+            AgentState::AwaitingApproval {
+                request_id: current_request_id,
+                calls,
+                approval_reasons,
+            },
+            AgentInput::ApprovalCallResolved {
+                request_id: resolved_request_id,
+                call_id,
+                decision,
+            },
+        ) = (state, input)
+            && current_request_id == resolved_request_id
+            && matches!(
+                approval_reasons.get(call_id),
+                Some(GrantResolution::NeedsAsk(_))
+            )
+        {
+            turn.approval_decisions.insert(call_id.clone(), *decision);
+            let all_decided = approval_reasons.iter().all(|(call_id, reason)| {
+                !matches!(reason, GrantResolution::NeedsAsk(_))
+                    || turn.approval_decisions.contains_key(call_id)
+            });
+            if all_decided {
+                next = AgentState::ExecutingTools {
+                    pending: calls.iter().map(|call| call.id.clone()).collect(),
+                };
+            }
+        }
+
+        Ok((next, approval_reasons))
+    }
+
+    async fn dispatch_transition(
+        self: &Arc<Self>,
+        session_id: &str,
+        turn: &mut TurnState,
+        previous: &AgentState,
+        plan: &TransitionPlan,
+        input: &AgentInput,
+    ) -> Result<()> {
+        let TransitionPlan {
+            next,
+            approval_reasons,
+            starting_llm,
+            ..
+        } = plan;
+        let starting_llm = *starting_llm;
+        match (previous, next, input) {
+            (
+                _,
+                AgentState::AwaitingLlm { .. },
+                AgentInput::Prompt(_)
+                | AgentInput::LlmCompleted { .. }
+                | AgentInput::ToolCompleted { .. }
+                | AgentInput::ToolFailed { .. },
+            ) if starting_llm => {
+                let token = CancellationToken::new();
+                let model_silence_timeout = turn
+                    .tracker
+                    .as_ref()
+                    .map(|budget| budget.budget().max_model_silence_duration())
+                    .ok_or_else(|| {
+                        AgentError::Failure(
+                            "model request started without a prompt-turn budget".to_string(),
+                        )
+                    })?;
+                let handle = AbortOnDropHandle::new(self.spawn_llm_task(
+                    session_id,
+                    self.input_tx(),
+                    token.clone(),
+                    model_silence_timeout,
+                ));
+                turn.llm_task = Some(LlmTask {
+                    cancel: token,
+                    handle,
+                });
+            }
+            (
+                AgentState::AwaitingLlm { .. },
+                AgentState::ExecutingTools { .. },
+                AgentInput::LlmCompleted { calls, .. },
+            ) => {
+                // Announce the whole batch before spawning any of it: this
+                // is the only point where the roster is known ahead of the
+                // tasks that would race to report themselves.
+                self.emit(AgentEvent::ToolBatch {
+                    calls: calls
+                        .iter()
+                        .map(|call| ToolBatchCall {
+                            id: call.id.as_str().to_string(),
+                            name: call.name.clone(),
+                        })
+                        .collect(),
+                })
+                .await?;
+                tracing::debug!(
+                    batch_size = calls.len(),
+                    "dispatching tool batch concurrently"
+                );
+                if let Some(budget) = turn.tracker.as_mut() {
+                    budget.record_dispatched_calls(calls);
+                }
+                for call in calls {
+                    let grant = match approval_reasons.get(&call.id) {
+                        Some(GrantResolution::AutoApproved(_)) => {
+                            crate::tools::ExecutionGrant::host_approved()
+                        }
+                        // This arm is unreachable when the state
+                        // transition is correct, but failing closed
+                        // preserves the old host-approval boundary if
+                        // that invariant is ever violated.
+                        Some(GrantResolution::NeedsAsk(_)) | None => {
+                            crate::tools::ExecutionGrant::sandboxed()
+                        }
+                    };
+                    let handle = AbortOnDropHandle::new(self.spawn_tool_task(
+                        session_id,
+                        call.clone(),
+                        grant,
+                        self.input_tx(),
+                    ));
+                    TurnState::tools_mut(&mut turn.phase)?.insert(call.id.clone(), handle);
+                }
+            }
+            (
+                AgentState::AwaitingLlm { .. },
+                AgentState::AwaitingApproval {
+                    request_id,
+                    calls,
+                    approval_reasons,
+                },
+                AgentInput::LlmCompleted { .. },
+            ) => {
+                self.emit(AgentEvent::ApprovalRequested {
+                    request_id: request_id.as_str().to_string(),
+                    calls: calls
+                        .iter()
+                        .filter_map(|call| match approval_reasons.get(&call.id) {
+                            Some(GrantResolution::NeedsAsk(reason)) => Some(ApprovalCall {
+                                id: call.id.as_str().to_string(),
+                                name: call.name.clone(),
+                                args: call.args.clone(),
+                                reason: *reason,
+                            }),
+                            Some(GrantResolution::AutoApproved(_)) | None => None,
+                        })
+                        .collect(),
+                })
+                .await?;
+            }
+            (
+                AgentState::AwaitingApproval {
+                    request_id,
+                    calls,
+                    approval_reasons,
+                },
+                AgentState::ExecutingTools { .. },
+                AgentInput::ApprovalResolved {
+                    request_id: resolved_id,
+                    decision: _,
+                },
+            ) if request_id == resolved_id => {
+                self.dispatch_tool_batch(
+                    session_id,
+                    calls,
+                    approval_reasons,
+                    &turn.approval_decisions,
+                    &mut turn.tracker,
+                    TurnState::tools_mut(&mut turn.phase)?,
+                )
+                .await?;
+            }
+            (
+                AgentState::AwaitingApproval {
+                    request_id,
+                    calls,
+                    approval_reasons,
+                },
+                AgentState::ExecutingTools { .. },
+                AgentInput::ApprovalCallResolved {
+                    request_id: resolved_id,
+                    ..
+                },
+            ) if request_id == resolved_id => {
+                self.dispatch_tool_batch(
+                    session_id,
+                    calls,
+                    approval_reasons,
+                    &turn.approval_decisions,
+                    &mut turn.tracker,
+                    TurnState::tools_mut(&mut turn.phase)?,
+                )
+                .await?;
+            }
+            (
+                _,
+                AgentState::Idle,
+                AgentInput::LlmCompleted {
+                    calls,
+                    stop_reason,
+                    produced_text,
+                    response,
+                    // Already folded into the tracker above; this arm only
+                    // decides how a reply-less turn is announced.
+                    usage: _,
+                },
+            ) if calls.is_empty() => {
+                if *produced_text {
+                    // A turn that answered is healthy and ends silently.
+                    // Whether tools ran is deliberately not part of this
+                    // decision: a turn that dispatched tools and then
+                    // closed on reasoning alone still leaves the user
+                    // without a reply, and cemented tool rails above a
+                    // silent end read as a turn that is still thinking.
+                    self.emit(AgentEvent::PromptTurnComplete {
+                        response: response.clone(),
+                    })
+                    .await?;
+                } else {
+                    match stop_reason {
+                        // The provider closed the stream without a `Done`
+                        // event. An empty live region is byte-identical to
+                        // a hung UI, so this is a failure, not a pass.
+                        None => {
+                            self.emit(AgentEvent::Error(
+                                "stream ended without a reply".to_string(),
+                            ))
+                            .await?;
+                        }
+                        // The turn hit its token budget before producing
+                        // text: real but not a crash.
+                        Some(StopReason::MaxTokens) => {
+                            self.emit(AgentEvent::Notice("reply truncated".to_string()))
+                                .await?;
+                        }
+                        // A normal `EndTurn` (or any other terminal reason)
+                        // with nothing to show — e.g. a model that streamed
+                        // only reasoning and stopped. Worded as an event
+                        // rather than as an absence: this notice is the
+                        // only thing telling the user the turn is over, and
+                        // after tool calls the alternative reading is that
+                        // it is still working.
+                        Some(_) => {
+                            self.emit(AgentEvent::Notice(
+                                "the model request ended without a reply".to_string(),
+                            ))
+                            .await?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    async fn plan_transition(
+        &self,
+        turn: &mut TurnState,
+        previous: &AgentState,
+        input: &AgentInput,
+    ) -> Result<TransitionPlan> {
+        let (mut next, approval_reasons) = self.approval_transition(turn, previous, input)?;
+        // The dimension that ran out, plus the calls that must be closed as
+        // cancelled so the persisted assistant tool-call message keeps a
+        // reply for every call it made. Resolved before any side effect of
+        // this iteration runs, because stopping means *not* performing them.
+        let mut budget_stop: Option<(BudgetKind, Vec<ToolCallId>)> = None;
+
+        // Progress is judged from tool outcomes, so it is folded in before
+        // any stop decision below. A failure resolves the fingerprint
+        // without counting — the call was made and did not work, which is
+        // the case this dimension exists to notice.
+        match input {
+            AgentInput::ToolCompleted { id, .. } => {
+                if let Some(budget) = turn.tracker.as_mut() {
+                    budget.record_tool_outcome(id, true);
+                }
+            }
+            AgentInput::ToolFailed { id, .. } => {
+                if let Some(budget) = turn.tracker.as_mut() {
+                    budget.record_tool_outcome(id, false);
+                }
+            }
+            _ => {}
+        }
+
+        if let AgentInput::LlmCompleted { usage, calls, .. } = input
+            && let Some(budget) = turn.tracker.as_mut()
+        {
+            if let Some(warning) = budget.record_usage(usage.as_ref()) {
+                self.emit(AgentEvent::BudgetWarning(warning)).await?;
+            }
+            // A response that asks for no tools is a finished answer: the
+            // cap is spent, but nothing further will be spent either, so
+            // the prompt turn completes normally rather than being stopped
+            // one step short of the reply the user is waiting for.
+            if budget.tokens_exhausted() && (!calls.is_empty() || !turn.pending_steers.is_empty()) {
+                budget_stop = Some((
+                    BudgetKind::TotalTokens,
+                    calls.iter().map(|call| call.id.clone()).collect(),
+                ));
+            }
+            // Same shape as the token check, and for the same reason: a
+            // response asking for no tools is a finished answer, and
+            // stopping there would withhold the reply rather than prevent
+            // waste. A queued steer also stays the execution — the user has
+            // just supplied the correction this limit exists to ask for.
+            if budget_stop.is_none()
+                && !calls.is_empty()
+                && turn.pending_steers.is_empty()
+                && budget.no_progress_exhausted()
+            {
+                budget_stop = Some((
+                    BudgetKind::NoProgress,
+                    calls.iter().map(|call| call.id.clone()).collect(),
+                ));
+            }
+            if budget_stop.is_none()
+                && let Some(warning) = budget.no_progress_warning()
+            {
+                self.emit(AgentEvent::BudgetWarning(warning)).await?;
+            }
+        }
+
+        let steer_boundary = !turn.pending_steers.is_empty()
+            && (matches!((previous, &next, input),
+                (AgentState::AwaitingLlm { .. }, AgentState::Idle, AgentInput::LlmCompleted { calls, .. }) if calls.is_empty())
+                || matches!(
+                    (previous, &next, input),
+                    (
+                        AgentState::ExecutingTools { .. },
+                        AgentState::AwaitingLlm { .. },
+                        AgentInput::ToolCompleted { .. } | AgentInput::ToolFailed { .. }
+                    )
+                ));
+        if steer_boundary && matches!(next, AgentState::Idle) {
+            next = AgentState::AwaitingLlm {
+                phase: LlmPhase::Connecting,
+            };
+        }
+
+        let entering_llm = !matches!(previous, AgentState::AwaitingLlm { .. })
+            && matches!(next, AgentState::AwaitingLlm { .. });
+        let starting_llm = entering_llm || steer_boundary;
+        if starting_llm && budget_stop.is_none() {
+            // `get_or_insert_with` rather than an `if let`: entering
+            // `AwaitingLlm` always happens inside a prompt turn, so a
+            // missing tracker is a bug — and the safe response to that bug
+            // is an enforced budget, not a silently unbounded run.
+            //
+            // The spec is read here, not cached at boot: an agent swapped
+            // in between prompt turns brings its own budget, and a cached
+            // limit would run the new agent under the old one's.
+            let budget = turn.tracker.get_or_insert_with(|| {
+                PromptTurnBudgetTracker::new(self.spec().prompt_turn_budget())
+            });
+            if budget.has_model_request_available() {
+                budget.record_model_request();
+            } else {
+                // Checked before the request is spawned, so the limit is a
+                // promise about requests actually sent.
+                budget_stop = Some((BudgetKind::ModelRequests, Vec::new()));
+            }
+        }
+
+        Ok(TransitionPlan {
+            next,
+            approval_reasons,
+            starting_llm,
+            steer_boundary,
+            budget_stop,
+        })
     }
 
     async fn apply_pending_steers(
@@ -2580,19 +2723,17 @@ fn drain_prompt_turn_inputs(
 /// anything else. Tool tasks have no such text to keep, so they are aborted and
 /// joined for descendant-process cleanup.
 async fn halt_background_work(
-    llm_cancel: &mut Option<CancellationToken>,
-    llm_handle: &mut Option<AbortOnDropHandle<Result<()>>>,
+    llm_task: &mut Option<LlmTask>,
     tool_handles: &mut HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>,
     reason: &str,
 ) {
-    if let Some(token) = llm_cancel.take() {
-        token.cancel();
-    }
-    if let Some(mut handle) = llm_handle.take()
-        && let Err(error) = (&mut handle).await
-        && !error.is_cancelled()
-    {
-        tracing::warn!(%error, reason, "LLM task failed while stopping");
+    if let Some(mut task) = llm_task.take() {
+        task.cancel.cancel();
+        if let Err(error) = (&mut task.handle).await
+            && !error.is_cancelled()
+        {
+            tracing::warn!(%error, reason, "LLM task failed while stopping");
+        }
     }
     for (id, handle) in tool_handles.drain() {
         handle.abort();

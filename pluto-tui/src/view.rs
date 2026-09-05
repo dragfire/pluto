@@ -137,7 +137,9 @@ pub fn derive_caret(
         .filter(|line| line.region != Region::Cement)
         .count();
     Some(Caret {
-        rows_up: live_height.saturating_sub(live_before_including_caret) as u16,
+        rows_up: crate::geometry::capped_u16(
+            live_height.saturating_sub(live_before_including_caret),
+        ),
         col: caret_column.min(width.max(4).saturating_sub(1)),
     })
 }
@@ -171,7 +173,7 @@ mod tests {
     impl View<&Counter> for CounterView {
         fn render(&self, ctx: &mut ViewContext<'_, &Counter>) {
             ctx.push_plain(Region::InputContent, ctx.env.editing.clone(), None);
-            ctx.caret_column = Some(ctx.env.editing.len() as u16);
+            ctx.caret_column = Some(crate::geometry::capped_u16(ctx.env.editing.len()));
         }
     }
 

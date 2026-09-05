@@ -35,8 +35,8 @@
 //! - `plan_handoff`'s state is in `ui/plan.rs`, which is named for the wider
 //!   job it also does — parsing a final plan out of assistant markdown.
 //! - `approval`, `exit_confirmation`, `input`, `palette`, `status` and
-//!   `transcript` have no state file at all: they read `Screen` fields
-//!   directly, because their state is the composer and the transcript rather
+//!   `transcript` have no state file at all: they read `Screen` through its
+//!   immutable accessors, because their state is the composer and the transcript rather
 //!   than anything a modal owns.
 
 pub mod agent_picker;

@@ -189,7 +189,9 @@ impl VirtualTerminal {
                 '\r' => self.cursor.0 = 0,
                 '\n' => self.newline(),
                 _ => {
-                    let character_width = UnicodeWidthChar::width(character).unwrap_or(0) as u16;
+                    let character_width = crate::geometry::capped_u16(
+                        UnicodeWidthChar::width(character).unwrap_or(0),
+                    );
                     if self.cursor.0 >= self.width
                         || (character_width > 0
                             && self.cursor.0 > 0

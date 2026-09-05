@@ -333,48 +333,16 @@ fn elide_oldest_tool_results(history: &mut [Message], target: usize, budget: usi
     }
 }
 
-/// Trim `history` to fit `budget`, keeping the exchange well-formed and the task
-/// intact.
+/// Trim history by eliding oldest tool results first, then dropping whole
+/// messages. Summarization is excluded: it costs a model call and can invent
+/// detail, while this boundary must be cheap and predictable.
 ///
-/// History was previously sent whole and unbounded, so a long exploration grew
-/// the request until it exceeded the model's real window. What a provider drops
-/// at that point is the *oldest* messages — the system prompt and the task —
-/// leaving a model surrounded by tool output with no idea what it was asked
-/// for. One local run confabulated an entirely different task from the source
-/// still in view.
+/// Invariants:
+/// - Move the retained prefix in chunks to preserve prompt-cache reuse.
+/// - Pin the opening task and newest user instruction regardless of budget.
+/// - Never begin with an orphaned tool result: rewind to its assistant call.
 ///
-/// Reclaims space in two stages, cheapest first:
-///
-/// 1. Elide the oldest tool results in place ([`elide_oldest_tool_results`]).
-///    This keeps every message, so the assistant's reasoning and the shape of
-///    the conversation survive — the agent still knows it read a file and what
-///    it concluded, which is the difference between resuming work and starting
-///    it again.
-/// 2. Only if eliding every eligible result still leaves the request over
-///    budget, drop whole messages from the front as before.
-///
-/// Dropping, not summarising: a summary costs a model call on every request and
-/// can invent detail, and this must be cheap and predictable.
-///
-/// Three invariants make the result usable rather than merely small:
-///
-/// - The retained window's start moves in chunks, not continuously, so the
-///   prompt prefix stays byte-identical across the calls between trims and the
-///   server's prompt cache can reuse it.
-///
-/// - The opening and newest user messages survive regardless of budget. The
-///   opening one is the task; the newest is the latest instruction. Pinning only
-///   the newest lost real briefs to conversational interjections — a session
-///   that answered "hey" mid-exploration had its actual task evicted and the
-///   agent asked what to work on. Nothing between them is pinned: replacing the
-///   task mid-session is a separate feature, not something to infer here.
-/// - The window may not begin with a tool result, whose `tool_call_id` would
-///   reference an assistant message that is gone — providers reject that. The
-///   start rewinds onto the assistant that issued the call rather than dropping
-///   the result.
-///
-/// Reports what it removed, so the caller can tell the user their conversation
-/// is being cut rather than letting it happen silently.
+/// Return removals so the caller can report lost context.
 pub(crate) fn trim_history(history: &mut Vec<Message>, budget: usize) -> TrimOutcome {
     let total: usize = history.iter().map(message_bytes).sum();
     if total <= budget || history.is_empty() {

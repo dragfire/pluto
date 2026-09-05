@@ -256,10 +256,12 @@ fn read_file(
     let requested_end = args.end_line.unwrap_or(usize::MAX);
     // Reserved once, before the scan, so the footer's decimal widths are bounded
     // rather than known: a file of N bytes holds at most N lines.
-    let reserve = footer_reserve(metadata.len() as usize, start)?;
+    let file_bytes = usize::try_from(metadata.len())
+        .with_context(|| format!("File {} exceeds the addressable size", path.display()))?;
+    let reserve = footer_reserve(file_bytes, start)?;
     // Only when the file cannot fit anyway: reserving unconditionally would
     // shrink every read's window to buy room for advice it will never print.
-    let mut advisory_reserve = if metadata.len() as usize + reserve > output_limit {
+    let mut advisory_reserve = if file_bytes.saturating_add(reserve) > output_limit {
         PARTIAL_READ_ADVISORY.len()
     } else {
         0

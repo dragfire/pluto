@@ -29,8 +29,8 @@ Scoped rules for this crate. The repo-wide rules in ../AGENTS.md still apply.
   deliberate mutation.
 - Goldens: review/update with `cargo insta review` (committed `.snap` files under `pluto-cli/src/ui/snapshots/`).
 - All targets, including profiling and benchmark targets, must compile:
-  `cargo check -p pluto-cli --all-targets`
-- `cargo clippy -p pluto-cli --all-targets -- -D warnings` should be clean.
+  `cargo check -p pluto-cli --all-targets --features bench`
+- `cargo clippy -p pluto-cli --all-targets --features bench -- -D warnings` should be clean.
 - A bug found through a golden, a manual repro, or the sweep gets a named unit
   test in `ui::regression_seeds` documenting it, not just a fixed snapshot. The
   seed records *what* is guarded; the sweep is *how* it was found. Keep both.

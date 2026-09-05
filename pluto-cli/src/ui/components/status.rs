@@ -33,7 +33,7 @@ impl RegionView for StatusView {
         let mut parts = screen
             .statusline_order()
             .filter(|status| {
-                (screen.layout.shows_status() || *status == StatusLine::Approval)
+                (screen.layout().shows_status() || *status == StatusLine::Approval)
                     && screen.statusline_visible(*status)
             })
             .flat_map(|status| status.parts(screen, theme))
@@ -83,23 +83,23 @@ impl StatusLine {
             // waiting for the turn to end: the user pressed a key, and the
             // status line is where they look to see whether it registered.
             Self::Agent => match &screen.queued_agent {
-                None => vec![styled(&format!("{GAP}[{}]", screen.agent), theme.status)],
+                None => vec![styled(&format!("{GAP}[{}]", screen.agent()), theme.status)],
                 Some(next) => vec![styled(
-                    &format!("{GAP}[{} \u{2192}{next}]", screen.agent),
+                    &format!("{GAP}[{} \u{2192}{next}]", screen.agent()),
                     theme.status,
                 )],
             },
             Self::Layout => {
                 vec![styled(
-                    &format!("{GAP}{}", screen.layout.label()),
+                    &format!("{GAP}{}", screen.layout().label()),
                     theme.muted,
                 )]
             }
             Self::Context => vec![
                 styled(GAP, theme.muted),
-                styled(&compact(screen.context_tokens), theme.foreground),
+                styled(&compact(screen.context_tokens()), theme.foreground),
                 styled(
-                    &format!("/{}", compact(u64::from(screen.context_limit))),
+                    &format!("/{}", compact(u64::from(screen.context_limit()))),
                     theme.muted,
                 ),
             ],
@@ -107,16 +107,16 @@ impl StatusLine {
             // three columns each on text the arrow says in one.
             Self::Input => vec![
                 styled(&format!("{GAP}\u{2191}"), theme.muted),
-                styled(&compact(screen.input_tokens), theme.foreground),
+                styled(&compact(screen.input_tokens()), theme.foreground),
             ],
             Self::Output => vec![
                 styled(&format!("{GAP}\u{2193}"), theme.muted),
-                styled(&compact(screen.output_tokens), theme.foreground),
+                styled(&compact(screen.output_tokens()), theme.foreground),
             ],
             // The model id names itself; a `model` label in front of it only
             // repeated what the value already says.
-            Self::Model if screen.model.is_empty() => Vec::new(),
-            Self::Model => vec![styled(&format!("{GAP}{}", screen.model), theme.muted)],
+            Self::Model if screen.model().is_empty() => Vec::new(),
+            Self::Model => vec![styled(&format!("{GAP}{}", screen.model()), theme.muted)],
             Self::Approval if !screen.auto_approve => Vec::new(),
             Self::Approval => vec![styled(&format!("{GAP}auto"), theme.status)],
         }

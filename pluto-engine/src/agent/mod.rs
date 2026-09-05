@@ -52,6 +52,8 @@ pub enum AgentError {
     Persistence(#[source] HistoryError),
     #[error("tool failed: {0}")]
     Tool(#[source] ToolError),
+    #[error("workspace diff task failed: {0}")]
+    WorkspaceDiff(#[source] tokio::task::JoinError),
     #[error("agent input channel is closed")]
     InputChannelClosed,
     #[error("agent event channel is closed")]

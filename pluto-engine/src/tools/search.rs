@@ -391,10 +391,14 @@ impl Sink for MatchSink<'_, '_> {
     type Error = io::Error;
 
     fn matched(&mut self, _searcher: &Searcher, matched: &SinkMatch<'_>) -> io::Result<bool> {
-        let line = matched
-            .line_number()
-            .ok_or_else(|| io::Error::other("searcher did not report a line number"))?
-            as usize;
+        let line = usize::try_from(
+            matched
+                .line_number()
+                .ok_or_else(|| io::Error::other("searcher did not report a line number"))?,
+        )
+        .map_err(|error| {
+            io::Error::other(format!("search result line number is too large: {error}"))
+        })?;
         let before = self.accumulator.rendered.len();
         let keep_searching =
             self.accumulator
@@ -648,7 +652,7 @@ mod tests {
             let result = parsed(&output);
             let page = result["matches"].as_array().unwrap();
             assert_eq!(
-                result["files_matched"].as_u64().unwrap() as usize,
+                usize::try_from(result["files_matched"].as_u64().unwrap()).unwrap(),
                 page.len(),
                 "files_matched must describe paths retained in this page: {output}"
             );

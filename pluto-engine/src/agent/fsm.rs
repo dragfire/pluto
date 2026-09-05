@@ -3,10 +3,7 @@
 //! Keeping this table separate from task spawning makes the protocol's legal
 //! transitions reviewable without reading persistence, provider, or tool code.
 //!
-//! Every arm is enumerated. The `_ =>` catch-alls this table used to end with
-//! were cheaper to read but meant a new `AgentInput` compiled silently into
-//! "does nothing everywhere", which is exactly the review this file exists to
-//! force.
+//! Exhaustive arms make new inputs require an explicit decision in each phase.
 
 use crate::agent::{AgentInput, AgentState, LlmPhase};
 

@@ -49,7 +49,7 @@ fn palette_open_close_restores_transcript_after_full_height_surface() {
     screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_input("build breakout");
     assert!(screen.submit_input().is_some());
-    screen.tick = 18;
+    screen.set_tick(18);
     screen.on_event(AgentEvent::ToolStarted {
         id: "edit-breakout".into(),
         name: "edit_file".into(),
@@ -175,21 +175,21 @@ fn a_streaming_file_call_grows_its_meter_and_keeps_its_own_clock() {
     assert!(screen.submit_input().is_some());
 
     // Reasoning first: it moves the phase clock the preparation must not adopt.
-    screen.tick = 100;
+    screen.set_tick(100);
     screen.on_event(AgentEvent::ReasoningChunk("Drafting the file.".into()));
 
     // Repaint ticks are 80ms, so tick 150 → 175 is two seconds of streaming.
-    screen.tick = 150;
+    screen.set_tick(150);
     screen.on_event(AgentEvent::ToolCallPreparing {
         name: "write_file".into(),
         args_bytes: 400,
     });
-    screen.tick = 163;
+    screen.set_tick(163);
     screen.on_event(AgentEvent::ToolCallPreparing {
         name: "write_file".into(),
         args_bytes: 1_742,
     });
-    screen.tick = 175;
+    screen.set_tick(175);
 
     let row = |screen: &Screen| {
         view::layout(screen, 80, 24, &Theme::dark())
@@ -216,12 +216,12 @@ fn a_streaming_file_call_grows_its_meter_and_keeps_its_own_clock() {
 
     // A second call in the same batch is a new preparation, not a continuation
     // of the first: its clock restarts even though the turn's has not.
-    screen.tick = 200;
+    screen.set_tick(200);
     screen.on_event(AgentEvent::ToolCallPreparing {
         name: "edit_file".into(),
         args_bytes: 90,
     });
-    screen.tick = 213;
+    screen.set_tick(213);
     assert!(
         row(&screen).contains("Preparing edit · 90 B · 1s"),
         "a new tool inherited the previous call's clock: {:?}",
@@ -531,11 +531,11 @@ fn phased_live_never_double_renders_the_thought() {
     screen.set_input("inspect the change");
     assert_eq!(screen.submit_input().as_deref(), Some("inspect the change"));
 
-    screen.tick = 20;
+    screen.set_tick(20);
     screen.on_event(AgentEvent::ReasoningChunk(
         "I inspected the reducer and found the duplicate thought.".into(),
     ));
-    screen.tick = 32;
+    screen.set_tick(32);
     screen.on_event(AgentEvent::TextChunk("The answer is ready.".into()));
 
     let frame = view::layout(&screen, 80, 24, &Theme::dark());
@@ -675,7 +675,7 @@ fn the_approval_hint_offers_a_digit_for_every_action_row() {
 #[test]
 fn cancellation_preserves_streamed_body_and_marks_the_turn_interrupted() {
     let mut screen = Screen::new();
-    screen.input = "explain the change".into();
+    screen.set_input("explain the change");
     screen.submit_input();
     screen.on_reasoning_chunk("I inspected the reducer. ".into());
     screen.on_text_chunk("The partial answer remains visible.".into());
@@ -724,7 +724,7 @@ fn cancellation_preserves_streamed_body_and_marks_the_turn_interrupted() {
 fn a_cancelled_turn_renders_each_tool_call_once() {
     let mut screen = Screen::new();
     screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
-    screen.input = "read both call sites".into();
+    screen.set_input("read both call sites");
     screen.submit_input();
     screen.on_event(AgentEvent::ToolStarted {
         id: "t-1".into(),
@@ -777,7 +777,7 @@ fn a_cancelled_turn_renders_each_tool_call_once() {
 fn a_result_after_a_text_chunk_cemented_its_rail_renders_once() {
     let mut screen = Screen::new();
     screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
-    screen.input = "read the fsm".into();
+    screen.set_input("read the fsm");
     screen.submit_input();
     screen.on_event(AgentEvent::ToolStarted {
         id: "t-1".into(),
@@ -936,7 +936,7 @@ fn multiline_approval_collapse_does_not_duplicate_growing_activity_rail() {
 #[test]
 fn a_no_progress_stop_explains_repetition_rather_than_naming_a_resource() {
     let mut screen = Screen::new();
-    screen.input = "finish the refactor".into();
+    screen.set_input("finish the refactor");
     screen.submit_input();
     screen.on_text_chunk("Checking the file again.".into());
 
@@ -999,7 +999,7 @@ fn a_no_progress_stop_explains_repetition_rather_than_naming_a_resource() {
 #[test]
 fn budget_exhaustion_ends_the_turn_without_losing_the_transcript() {
     let mut screen = Screen::new();
-    screen.input = "audit the call sites".into();
+    screen.set_input("audit the call sites");
     screen.submit_input();
     screen.on_text_chunk("Found them, rewriting now.".into());
     screen.on_event(AgentEvent::ToolStarted {
@@ -1057,7 +1057,7 @@ fn budget_exhaustion_ends_the_turn_without_losing_the_transcript() {
 #[test]
 fn a_budget_warning_leaves_the_turn_running() {
     let mut screen = Screen::new();
-    screen.input = "keep going".into();
+    screen.set_input("keep going");
     screen.submit_input();
     screen.on_text_chunk("Working.".into());
 
@@ -1163,7 +1163,7 @@ fn inline_frame_never_sets_vt100_soft_wrap_or_enters_alternate_screen() {
     let height = 12;
     let compiler = FrameCompiler::new(Theme::dark());
     let mut screen = Screen::new();
-    screen.input = "wide live input".to_string();
+    screen.set_input("wide live input".to_string());
     let frame = compiler.compile(&screen, Size::new(width, height));
     assert!(
         frame.lines.iter().all(|line| line.display_width() < width),
@@ -1200,7 +1200,7 @@ fn durable_model_change_stays_adjacent_to_the_composer() {
     screen.set_model("before".to_string());
     screen.start_session("session", "tip");
     for index in 0..12 {
-        screen.input = format!("history {index}");
+        screen.set_input(format!("history {index}"));
         screen.submit_input();
         screen.cement_live();
     }
@@ -1289,7 +1289,7 @@ fn repeated_width_changes_while_thinking_leave_one_footer() {
     let initial_width = 48;
     let height = 12;
     let mut screen = Screen::new();
-    screen.input = "unique cemented resize prompt".into();
+    screen.set_input("unique cemented resize prompt");
     screen.submit_input();
     let compiler = FrameCompiler::new(Theme::dark());
     let mut driver = FrameDriver::new(VirtualTerminal::new(initial_width, height));
@@ -1391,7 +1391,7 @@ fn rapid_resize_stream_then_finish_replays_each_logical_block_once() {
     let compiler = FrameCompiler::new(theme);
     let registry = test_registry();
     let mut screen = Screen::new();
-    screen.input = "unique prompt echo".into();
+    screen.set_input("unique prompt echo");
     screen.submit_input();
     screen.on_reasoning_chunk("unique reasoning ".into());
     screen.on_reasoning_chunk("transcript".into());
@@ -1536,7 +1536,7 @@ fn large_turn_complete_append_leaks_no_blank_rows_into_scrollback() {
     // Turn 1: stream a tall answer, then cement it at turn complete. The
     // consolidated render is the discontinuity frame: large append, live
     // block shrinking from ~answer height to composer + status.
-    screen.input = "unique first prompt".into();
+    screen.set_input("unique first prompt");
     screen.submit_input();
     screen.on_text_chunk(
         (0..24)
@@ -1551,7 +1551,7 @@ fn large_turn_complete_append_leaks_no_blank_rows_into_scrollback() {
 
     // Turn 2: another tall cemented turn forces further evictions, so any
     // leaked blanks sit deep inside scrollback rather than at its tail.
-    screen.input = "unique second prompt".into();
+    screen.set_input("unique second prompt");
     screen.submit_input();
     screen.on_text_chunk(
         (0..24)
@@ -1665,7 +1665,7 @@ fn stream_into_terminal(
         frame
     };
 
-    screen.input = prompt.into();
+    screen.set_input(prompt);
     screen.submit_input();
     for index in 0..steps {
         step(&mut screen, index);
@@ -2379,7 +2379,7 @@ fn state_band_names_compact_reasoning_instead_of_generic_working() {
     screen.set_model("anthropic/claude-opus-5".into());
     screen.set_input("inspect the active stream");
     assert!(screen.submit_input().is_some());
-    screen.tick = 18;
+    screen.set_tick(18);
 
     let connecting = view::layout(&screen, 80, 24, &Theme::dark());
     assert!(
@@ -2453,7 +2453,7 @@ fn state_band_activity_diamond_pulses_without_changing_status_copy() {
 
     let mut markers = Vec::new();
     for tick in [0, 3, 6, 9] {
-        screen.tick = tick;
+        screen.set_tick(tick);
         let state_band = view::layout(&screen, 80, 24, &Theme::dark())
             .lines
             .iter()
@@ -2488,7 +2488,7 @@ fn state_band_separates_fresh_reasoning_from_a_quiet_model_wait() {
     assert!(screen.submit_input().is_some());
 
     // The turn is already old, but this incoming chunk is new.
-    screen.tick = 20_000;
+    screen.set_tick(20_000);
     screen.on_event(AgentEvent::ReasoningChunk(
         "Checking the browser global scope before the next smoke test.".into(),
     ));
@@ -2509,20 +2509,20 @@ fn state_band_separates_fresh_reasoning_from_a_quiet_model_wait() {
     // Tool activity is not a model update. Once the tool has settled, 18
     // seconds without another provider chunk crosses the 15-second quiet
     // threshold. The status must stop claiming the model is actively thinking.
-    screen.tick = 20_100;
+    screen.set_tick(20_100);
     screen.on_event(AgentEvent::ToolStarted {
         id: "smoke-test".into(),
         name: "bash".into(),
         args: r#"{"command":"node .smoketest/rc9-test.js"}"#.into(),
     });
-    screen.tick = 20_150;
+    screen.set_tick(20_150);
     screen.on_event(AgentEvent::ToolResult {
         id: "smoke-test".into(),
         name: "bash".into(),
         output: "ok".into(),
         status: ToolStatus::Ok,
     });
-    screen.tick = 20_225;
+    screen.set_tick(20_225);
     let quiet = view::layout(&screen, 80, 24, &Theme::dark());
     let quiet_band = quiet
         .lines
@@ -2557,19 +2557,19 @@ fn state_band_counts_streaming_tool_arguments_as_model_activity() {
     screen.set_input("write the browser shell");
     assert!(screen.submit_input().is_some());
 
-    screen.tick = 100;
+    screen.set_tick(100);
     screen.on_event(AgentEvent::ReasoningChunk("Drafting the file.".into()));
 
     // Repaint ticks are 80ms. The arguments keep arriving, so each preparing
     // event must refresh the activity clock the same way a chunk does.
     for tick in [200, 300, 400] {
-        screen.tick = tick;
+        screen.set_tick(tick);
         screen.on_event(AgentEvent::ToolCallPreparing {
             name: "write_file".into(),
             args_bytes: tick * 8,
         });
     }
-    screen.tick = 410;
+    screen.set_tick(410);
     let band = view::layout(&screen, 80, 24, &Theme::dark())
         .lines
         .iter()
@@ -2592,11 +2592,11 @@ fn a_blank_text_chunk_does_not_close_the_reasoning_window() {
     screen.set_input("build the browser shell");
     assert!(screen.submit_input().is_some());
 
-    screen.tick = 100;
+    screen.set_tick(100);
     screen.on_event(AgentEvent::ReasoningChunk(
         "Checking the browser global scope.".into(),
     ));
-    screen.tick = 112;
+    screen.set_tick(112);
     screen.on_event(AgentEvent::TextChunk("\n".into()));
 
     let rendered = view::layout(&screen, 80, 24, &Theme::dark())
@@ -2630,7 +2630,7 @@ fn state_band_turn_that_never_starts_says_still_thinking() {
     assert!(screen.submit_input().is_some());
 
     // Repaint ticks are 80ms; this is 18 seconds without a provider event.
-    screen.tick = 225;
+    screen.set_tick(225);
     let state_band = view::layout(&screen, 80, 24, &Theme::dark())
         .lines
         .iter()
@@ -2666,24 +2666,24 @@ fn compact_activity_rail_names_a_quiet_model_wait_without_a_spinner() {
     screen.set_input("continue the browser OS build");
     assert!(screen.submit_input().is_some());
 
-    screen.tick = 20_000;
+    screen.set_tick(20_000);
     screen.on_event(AgentEvent::ReasoningChunk(
         "Checking the browser global scope before the next smoke test.".into(),
     ));
-    screen.tick = 20_100;
+    screen.set_tick(20_100);
     screen.on_event(AgentEvent::ToolStarted {
         id: "smoke-test".into(),
         name: "bash".into(),
         args: r#"{"command":"node .smoketest/rc9-test.js"}"#.into(),
     });
-    screen.tick = 20_150;
+    screen.set_tick(20_150);
     screen.on_event(AgentEvent::ToolResult {
         id: "smoke-test".into(),
         name: "bash".into(),
         output: "ok".into(),
         status: ToolStatus::Ok,
     });
-    screen.tick = 20_225;
+    screen.set_tick(20_225);
 
     let frame = view::layout(&screen, 80, 24, &Theme::dark());
     let transcript = frame
@@ -2848,7 +2848,7 @@ fn state_band_calls_the_post_tool_gap_thinking() {
     screen.set_activity_detail(crate::ui::screen::ActivityDetail::Compact);
     screen.set_input("inspect the change");
     assert!(screen.submit_input().is_some());
-    screen.tick = 18;
+    screen.set_tick(18);
     screen.on_event(AgentEvent::ToolStarted {
         id: "read".into(),
         name: "read_file".into(),

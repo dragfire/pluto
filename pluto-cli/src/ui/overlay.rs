@@ -84,7 +84,15 @@ where
         | Key::ShiftDown
         | Key::Ctrl(_)
         | Key::Alt(_)
-        | Key::Noop => OverlayAction::Noop,
+        | Key::Home
+        | Key::End
+        | Key::PageUp
+        | Key::PageDown
+        | Key::Delete
+        | Key::Insert
+        | Key::Function(_)
+        | Key::ShiftLeft
+        | Key::ShiftRight => OverlayAction::Noop,
     }
 }
 
@@ -239,7 +247,18 @@ impl OverlayState {
                     .selection(false)
                     .map(model_switch_action)
                     .unwrap_or(OverlayAction::Noop),
-                Key::Ctrl(_) | Key::ShiftUp | Key::ShiftDown | Key::Noop => OverlayAction::Noop,
+                Key::Ctrl(_)
+                | Key::ShiftUp
+                | Key::ShiftDown
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Delete
+                | Key::Insert
+                | Key::Function(_)
+                | Key::ShiftLeft
+                | Key::ShiftRight => OverlayAction::Noop,
                 Key::Alt(_) => OverlayAction::Noop,
             },
             // Agent, session and permissions share one interaction: arrows
@@ -336,7 +355,15 @@ impl OverlayState {
                 | Key::ShiftDown
                 | Key::Ctrl(_)
                 | Key::Alt(_)
-                | Key::Noop => OverlayAction::Noop,
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Delete
+                | Key::Insert
+                | Key::Function(_)
+                | Key::ShiftLeft
+                | Key::ShiftRight => OverlayAction::Noop,
             },
             Self::PlanHandoff(plan) => match key {
                 Key::Esc => OverlayAction::Close,
@@ -372,7 +399,15 @@ impl OverlayState {
                 | Key::ShiftDown
                 | Key::Ctrl(_)
                 | Key::Alt(_)
-                | Key::Noop
+                | Key::Home
+                | Key::End
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Delete
+                | Key::Insert
+                | Key::Function(_)
+                | Key::ShiftLeft
+                | Key::ShiftRight
                 | Key::Char(_) => OverlayAction::Noop,
             },
         }

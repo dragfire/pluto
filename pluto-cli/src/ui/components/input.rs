@@ -17,9 +17,9 @@ pub struct InputView;
 impl RegionView for InputView {
     fn render(&self, ctx: &mut ViewContext) {
         render_pending_steers(ctx);
-        let layout = ctx.env.screen.layout;
+        let layout = ctx.env.screen.layout();
         let (input_lines, caret_column) =
-            render_input_box(&ctx.env.screen.input, ctx.width, ctx.theme, layout);
+            render_input_box(ctx.env.screen.input_chars(), ctx.width, ctx.theme, layout);
         let input_len = input_lines.len();
         for (index, row) in input_lines.into_iter().enumerate() {
             let boxed = layout.shows_input_chrome();
@@ -30,7 +30,7 @@ impl RegionView for InputView {
             };
             ctx.push(region, row, None);
         }
-        ctx.caret_column = Some(caret_column as u16);
+        ctx.caret_column = Some(pluto_tui::geometry::capped_u16(caret_column));
     }
 }
 
@@ -133,7 +133,7 @@ fn render_input_box(
     }
     let width = width.max(4) as usize;
     let inner = width.saturating_sub(4);
-    let content = wrap_text(&prompt, inner as u16);
+    let content = wrap_text(&prompt, pluto_tui::geometry::capped_u16(inner));
     let border_width = UnicodeWidthStr::width("│ ");
     let caret_column = border_width + last_row_width(&content);
     let rule = "─".repeat(inner + 2);
@@ -192,7 +192,26 @@ impl Behavior for InputBehavior {
                 screen.history_next_with_registry(registry);
                 Vec::new()
             }
-            _ => Vec::new(),
+            Key::Esc
+            | Key::Tab
+            | Key::BackTab
+            | Key::Up
+            | Key::Down
+            | Key::ShiftUp
+            | Key::ShiftDown
+            | Key::Left
+            | Key::Right
+            | Key::Ctrl(_)
+            | Key::Alt(_)
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Delete
+            | Key::Insert
+            | Key::Function(_)
+            | Key::ShiftLeft
+            | Key::ShiftRight => Vec::new(),
         }
     }
 }

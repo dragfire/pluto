@@ -99,11 +99,11 @@ pub fn profile_production_resize_workload(
         "profile session tip",
     );
     for index in 0..history_items {
-        screen.input = format!("canonical profile history {index}");
+        screen.set_input_with_registry(format!("canonical profile history {index}"), registry);
         screen.submit_input();
         screen.cement_live();
     }
-    screen.input = "profile resize while streaming".into();
+    screen.set_input_with_registry("profile resize while streaming", registry);
     screen.submit_input();
     screen.on_event(pluto_engine::agent::AgentEvent::ReasoningChunk(
         "## Reasoning\n\nA streaming markdown paragraph with wide text 界. "
@@ -211,7 +211,7 @@ pub fn profile_busy_phases_workload(
     let mut screen = Screen::new();
     screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_model("anthropic/claude-opus-5".into());
-    screen.input = "profile phased live rendering".into();
+    screen.set_input_with_registry("profile phased live rendering", registry);
     screen
         .submit_input()
         .context("phased profile prompt was not accepted")?;
@@ -243,16 +243,16 @@ pub fn profile_busy_phases_workload(
     };
 
     render(&screen, &mut previous, &mut metrics)?;
-    screen.tick = 63;
+    screen.set_tick(63);
     render(&screen, &mut previous, &mut metrics)?;
     screen.on_reasoning_chunk("Inspecting the workspace before composing the answer.".into());
-    screen.tick = 175;
+    screen.set_tick(175);
     render(&screen, &mut previous, &mut metrics)?;
     screen.on_event(AgentEvent::ToolCallPreparing {
         name: "write_file".into(),
         args_bytes: 1_742,
     });
-    screen.tick = 187;
+    screen.set_tick(187);
     render(&screen, &mut previous, &mut metrics)?;
     screen.on_text_chunk("The answer is ready.".into());
     render(&screen, &mut previous, &mut metrics)?;
@@ -284,7 +284,7 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
     let mut screen = Screen::new();
     screen.set_activity_detail(ActivityDetail::Compact);
     screen.set_model("anthropic/claude-opus-5".into());
-    screen.input = "profile state-band rendering".into();
+    screen.set_input_with_registry("profile state-band rendering", registry);
     screen
         .submit_input()
         .context("state-band profile prompt was not accepted")?;
@@ -316,7 +316,7 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
     };
 
     render(&screen, &mut previous, &mut metrics)?;
-    screen.tick = 63;
+    screen.set_tick(63);
     render(&screen, &mut previous, &mut metrics)?;
 
     screen.on_event(AgentEvent::ReasoningChunk(
@@ -325,7 +325,7 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
     render(&screen, &mut previous, &mut metrics)?;
     // Exercise the same quiet-model branch that the live state band reaches
     // when a provider stops sending reasoning without ending the turn.
-    screen.tick += 225;
+    screen.set_tick(screen.tick_count() + 225);
     render(&screen, &mut previous, &mut metrics)?;
 
     screen.on_event(AgentEvent::ToolStarted {
@@ -364,7 +364,7 @@ pub fn profile_state_band_workload(registry: &CommandRegistry) -> Result<StateBa
             args: format!(r#"{{"absolute_path":"src/profile_{index}.rs"}}"#),
         });
     }
-    screen.input = "draft while the batch runs".into();
+    screen.set_input_with_registry("draft while the batch runs", registry);
     render(&screen, &mut previous, &mut metrics)?;
 
     screen.on_event(AgentEvent::ApprovalRequested {
@@ -422,7 +422,7 @@ pub fn profile_large_cement_append_workload(
     let mut metrics = LargeCementAppendMetrics::default();
 
     for turn in 0..turns {
-        screen.input = format!("profile append turn {turn}");
+        screen.set_input_with_registry(format!("profile append turn {turn}"), registry);
         screen.submit_input();
         screen.on_text_chunk(
             (0..48)
@@ -495,7 +495,8 @@ pub fn profile_theme_switch_workload(
     let mut compiler = FrameCompiler::new(Theme::dark());
     let mut screen = Screen::new();
     for index in 0..history_items {
-        screen.input = format!("canonical theme profile history {index}");
+        screen
+            .set_input_with_registry(format!("canonical theme profile history {index}"), registry);
         screen.submit_input();
         screen.cement_live();
     }
@@ -634,7 +635,7 @@ pub fn profile_palette_reflow_workload(
     let mut screen = Screen::new();
     screen.start_session("profile-palette-session", "profile palette reflow");
     for index in 0..4 {
-        screen.input = format!("profile palette history {index}");
+        screen.set_input_with_registry(format!("profile palette history {index}"), registry);
         screen.submit_input();
         screen.cement_live();
     }
@@ -655,7 +656,7 @@ pub fn profile_palette_reflow_workload(
         .render(&initial, &RenderFrame::default())
         .context("production palette initial render failed")?;
 
-    screen.input = "/".into();
+    screen.set_input_with_registry("/", registry);
     let open = compiler.compile_layout(
         view::layout_with_registry(
             &screen,
@@ -722,7 +723,7 @@ pub fn profile_auto_approve_status_workload(
         .render(&previous, &RenderFrame::default())
         .context("production auto-approve initial render failed")?;
     for input_tokens in 1..=frames {
-        screen.input_tokens = input_tokens as u64;
+        screen.set_input_tokens(input_tokens as u64);
         let next = compiler.compile_layout(
             view::layout_with_registry(
                 &screen,
@@ -864,7 +865,7 @@ fn profile_compact_activity_workload_with_mode(
     // The quiet state is an independent hot render path: all activity rows are
     // settled, so the rail must stop cycling the spinner and format the
     // model-update age plus its recovery affordance.
-    screen.tick += 225;
+    screen.set_tick(screen.tick_count() + 225);
     render(&mut screen, &mut previous, &mut metrics)?;
     screen.on_event(AgentEvent::PromptTurnComplete {
         response: String::new(),

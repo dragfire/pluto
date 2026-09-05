@@ -141,11 +141,8 @@ fn relative_luminance(color: Color) -> f64 {
 }
 
 const fn rgb(hex: u32) -> Color {
-    Color::Rgb {
-        r: (hex >> 16) as u8,
-        g: (hex >> 8) as u8,
-        b: hex as u8,
-    }
+    let [_, r, g, b] = hex.to_be_bytes();
+    Color::Rgb { r, g, b }
 }
 
 impl Theme {

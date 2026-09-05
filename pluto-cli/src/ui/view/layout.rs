@@ -134,7 +134,7 @@ fn compose_live_tail(
         !approval_is_front && screen.palette().is_some_and(|palette| !palette.dismissed);
     let overlay_visible = screen.overlay().is_some();
     let input_spacer = needs_input_spacer(
-        screen.layout.shows_input_chrome(),
+        screen.layout().shows_input_chrome(),
         hints.cement_live_separator,
         compact_session_update,
         palette_visible || overlay_visible,
@@ -263,7 +263,7 @@ fn render_input_tail(ctx: &mut ViewContext) {
     InputView.render(ctx);
     // Zen hides ordinary status metrics, but an automatic host-approval
     // indicator is a security boundary and must remain visible.
-    if ctx.env.screen.layout.shows_status() || ctx.env.screen.auto_approve {
+    if ctx.env.screen.layout().shows_status() || ctx.env.screen.auto_approve {
         StatusView.render(ctx);
     }
     ExitConfirmationView.render(ctx);

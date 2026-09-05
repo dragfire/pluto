@@ -46,7 +46,12 @@ impl HeaderTips {
             .fold(0xcbf29ce484222325_u64, |hash, byte| {
                 (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
             });
-        self.tips[hash as usize % self.tips.len()].clone()
+        // Reduce before narrowing so the same session selects the same tip
+        // on 32-bit and 64-bit hosts. The remainder fits the slice index.
+        let index = u128::from(hash) % self.tips.len() as u128;
+        #[allow(clippy::cast_possible_truncation)] // index < self.tips.len() <= usize::MAX
+        let index = index as usize;
+        self.tips[index].clone()
     }
 }
 

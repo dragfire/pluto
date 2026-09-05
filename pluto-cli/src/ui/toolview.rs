@@ -594,7 +594,9 @@ impl Gutter {
     fn columns(&self) -> u16 {
         match self {
             Gutter::None => 0,
-            Gutter::Single { columns } => *columns as u16 + 1,
+            Gutter::Single { columns } => {
+                pluto_tui::geometry::capped_u16(columns.saturating_add(1))
+            }
         }
     }
 
@@ -1194,7 +1196,7 @@ fn find_unquoted(text: &str, token: &str) -> Option<usize> {
 
 /// Replace oversized quoted argument bodies with one visible ellipsis.
 fn elide_quoted_arguments(text: &str) -> String {
-    const QUOTED_ARGUMENT_LIMIT: usize = 30;
+    const QUOTED_ARGUMENT_LIMIT: u16 = 30;
     let mut result = String::with_capacity(text.len());
     let mut cursor = 0;
     while cursor < text.len() {
@@ -1214,7 +1216,7 @@ fn elide_quoted_arguments(text: &str) -> String {
         };
         let end = body_start + end_offset;
         let body = &text[body_start..end];
-        if str_width(body) > QUOTED_ARGUMENT_LIMIT as u16 {
+        if str_width(body) > QUOTED_ARGUMENT_LIMIT {
             result.push('…');
         } else {
             result.push_str(&text[start..=end]);
@@ -2431,7 +2433,7 @@ mod tests {
         // gutter three columns wide, so `MIN_GUTTERED_TEXT_COLUMNS` of text
         // needs exactly 11 — and 11 must keep the gutter, not drop it.
         let columns = match mode(120) {
-            Gutter::Single { columns } => columns as u16,
+            Gutter::Single { columns } => u16::try_from(columns).unwrap(),
             other => panic!("expected a single gutter: {other:?}"),
         };
         let boundary = columns + 1 + MIN_GUTTERED_TEXT_COLUMNS;

@@ -200,8 +200,7 @@ impl BudgetWarning {
 ///
 /// Every field is `NonZero` so a zero limit — which would mean "a prompt turn
 /// may not do anything" — is rejected at deserialization rather than at the
-/// first provider call. That is what retired the old runtime `max_turns == 0`
-/// configuration check.
+/// first provider call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptTurnBudget {
     #[serde(default = "default_max_model_requests")]
@@ -237,14 +236,9 @@ pub struct PromptTurnBudget {
     /// max_no_progress_model_requests = false  # never stop for this reason
     /// ```
     ///
-    /// The `false` spelling exists because the alternative was a promise the
-    /// format could not keep. `Option<NonZeroUsize>` has no TOML surface for
-    /// `None` — TOML has no null, omission means "take the default", and `0` is
-    /// refused by `NonZeroUsize` — so a default-on limit was undisableable
-    /// while the documentation said otherwise. `0` is still refused rather than
-    /// quietly meaning "off": zero futile requests is a coherent thing to ask
-    /// for and an absurd thing to mean, and reading it as its own opposite is
-    /// the kind of overload that hides a typo.
+    /// TOML has no null and omission selects the default, so `false` explicitly
+    /// disables this limit. Zero remains invalid rather than overloading a
+    /// numeric limit with the opposite meaning.
     #[serde(default = "default_max_no_progress")]
     #[serde(
         deserialize_with = "deserialize_no_progress",
@@ -680,10 +674,7 @@ impl PromptTurnBudgetTracker {
     pub(super) fn usage(&self, now: Instant) -> BudgetUsage {
         BudgetUsage {
             model_requests: self.model_requests,
-            active_millis: self
-                .active_elapsed(now)
-                .as_millis()
-                .min(u128::from(u64::MAX)) as u64,
+            active_millis: u64::try_from(self.active_elapsed(now).as_millis()).unwrap_or(u64::MAX),
             tool_calls: self.tool_calls,
             reported_input_tokens: self.reported_input_tokens,
             reported_output_tokens: self.reported_output_tokens,

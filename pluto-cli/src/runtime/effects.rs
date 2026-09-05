@@ -479,18 +479,18 @@ fn persist_ui_config(screen: &Screen, selection: &ThemeSelection, cli_state: &Cl
         tracing::warn!("config path is not valid UTF-8; skipping UI config persist");
         return;
     };
-    let statusline = screen.statusline.labels().collect::<Vec<_>>();
+    let statusline = screen.statusline().labels().collect::<Vec<_>>();
     let statusline_order = screen
-        .statusline
+        .statusline()
         .order()
         .map(StatusLine::label)
         .collect::<Vec<_>>();
     if let Err(error) = CliConfig::persist_ui_with_statusline_ordered(
         config_path,
-        (!screen.agent.is_empty()).then_some(screen.agent.as_str()),
-        screen.layout.label(),
+        (!screen.agent().is_empty()).then_some(screen.agent()),
+        screen.layout().label(),
         theme_name,
-        (!screen.model.is_empty()).then_some(screen.model.as_str()),
+        (!screen.model().is_empty()).then_some(screen.model()),
         screen.reasoning_effort(),
         Some(StatusLinePreferences {
             visible: &statusline,

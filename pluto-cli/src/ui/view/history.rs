@@ -32,10 +32,10 @@ pub fn render_history_tail(
         || !render_item_with_policy(
             screen.live(),
             width,
-            screen.tick,
+            screen.tick_count(),
             LiveRenderLiveness::new(screen.live_elapsed(), screen.model_update_age()),
             theme,
-            screen.layout,
+            screen.layout(),
         )
         .is_empty();
     let mut truncated_ordinal = truncated_total;
@@ -62,7 +62,14 @@ pub fn render_history_tail(
             truncated_ordinal = truncated_ordinal.saturating_sub(1);
             ordinal
         });
-        let spans = render_cemented_block(item, width, screen.tick, theme, screen.layout, ordinal);
+        let spans = render_cemented_block(
+            item,
+            width,
+            screen.tick_count(),
+            theme,
+            screen.layout(),
+            ordinal,
+        );
         formatted_items += 1;
         let mut block = spans
             .into_iter()
@@ -98,15 +105,22 @@ pub fn render_history_tail(
 
     blocks.reverse();
     let mut lines = initial_header.map_or_else(Vec::new, |item| {
-        render_cemented_block(item, width, screen.tick, theme, screen.layout, None)
-            .into_iter()
-            .map(|spans| RenderLine {
-                region: Region::Cement,
-                spans,
-                cement_id: Some(item.id),
-                attributes: Attributes::default(),
-            })
-            .collect()
+        render_cemented_block(
+            item,
+            width,
+            screen.tick_count(),
+            theme,
+            screen.layout(),
+            None,
+        )
+        .into_iter()
+        .map(|spans| RenderLine {
+            region: Region::Cement,
+            spans,
+            cement_id: Some(item.id),
+            attributes: Attributes::default(),
+        })
+        .collect()
     });
     // The root header is rendered outside the reverse tail walk so a bounded
     // replay always retains session orientation. When it is the only cemented

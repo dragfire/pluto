@@ -39,9 +39,9 @@ impl RegionView<TranscriptHints> for TranscriptView {
             let spans = render_cemented_block(
                 item,
                 ctx.width,
-                ctx.env.screen.tick,
+                ctx.env.screen.tick_count(),
                 ctx.theme,
-                ctx.env.screen.layout,
+                ctx.env.screen.layout(),
                 truncated_ordinal,
             );
             if spans.is_empty() {
@@ -86,8 +86,12 @@ impl TranscriptView {
             ctx.env.screen.live_elapsed(),
             ctx.env.screen.model_update_age(),
         );
-        let mut live_spans =
-            render_running(ctx.env.screen, ctx.width, ctx.env.screen.tick, ctx.theme);
+        let mut live_spans = render_running(
+            ctx.env.screen,
+            ctx.width,
+            ctx.env.screen.tick_count(),
+            ctx.theme,
+        );
         let has_activity_live = !live_spans.is_empty();
         let mut activity_detail = match ctx.env.screen.live() {
             crate::ui::screen::LiveContent::ToolCallPreparation(_)
@@ -104,10 +108,10 @@ impl TranscriptView {
                 render_item_with_policy_for_activity_rail(
                     ctx.env.screen.live(),
                     ctx.width,
-                    ctx.env.screen.tick,
+                    ctx.env.screen.tick_count(),
                     liveness,
                     ctx.theme,
-                    ctx.env.screen.layout,
+                    ctx.env.screen.layout(),
                 )
             }
             // The state band already reports this model phase. A generic
@@ -126,10 +130,10 @@ impl TranscriptView {
                 render_item_with_policy_for_activity_rail(
                     ctx.env.screen.live(),
                     ctx.width,
-                    ctx.env.screen.tick,
+                    ctx.env.screen.tick_count(),
                     liveness,
                     ctx.theme,
-                    ctx.env.screen.layout,
+                    ctx.env.screen.layout(),
                 )
             }
             crate::ui::screen::LiveContent::Empty

@@ -18,6 +18,9 @@ path = "src/main.rs"
 name = "mock-llm"
 path = "src/bin/mock_llm.rs"
 
+[features]
+bench = []
+
 [dependencies]
 strum = { version = "0.28.0", features = ["derive"] }
 anyhow = "1.0.102"
@@ -60,15 +63,19 @@ jsonschema = { version = "0.49.9", default-features = false }
 [[bench]]
 name = "renderers"
 harness = false
+required-features = ["bench"]
 
 [[bench]]
 name = "instructions"
 harness = false
+required-features = ["bench"]
 
 [[bench]]
 name = "allocations"
 harness = false
+required-features = ["bench"]
 
 [[bench]]
 name = "commands"
 harness = false
+required-features = ["bench"]

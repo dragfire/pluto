@@ -6,6 +6,7 @@
 
 use crate::backend::{Backend, ClearMode, TerminalCommand};
 use crate::frame::{EmissionState, complete_emission_state, plan_scrollback};
+use crate::geometry::capped_u16;
 use crate::geometry::{InlineViewport, Position, Rect, Size};
 use crate::render::{
     CursorTarget, Region, RenderFrame, RenderIntent, RenderLine, ScrollbackPlan, encode_line,
@@ -252,7 +253,7 @@ impl<B: Backend> FrameDriver<B> {
                 .layout_with_cement_rows(frame.viewport, live.len(), history.len());
         let area = self.viewport.area();
         let floor = self.viewport.shell_floor().min(area.y);
-        let history_top = floor.max(area.y.saturating_sub(history.len() as u16));
+        let history_top = floor.max(area.y.saturating_sub(capped_u16(history.len())));
         let visible_history = history.iter().skip(
             history
                 .len()
@@ -272,7 +273,7 @@ impl<B: Backend> FrameDriver<B> {
             for (offset, line) in visible_history.enumerate() {
                 this.backend.command(TerminalCommand::MoveTo {
                     column: 0,
-                    row: history_top.saturating_add(offset as u16),
+                    row: history_top.saturating_add(capped_u16(offset)),
                 })?;
                 this.backend.write(line)?;
             }
@@ -280,7 +281,7 @@ impl<B: Backend> FrameDriver<B> {
             for (offset, line) in live.iter().skip(clipped).enumerate() {
                 this.backend.command(TerminalCommand::MoveTo {
                     column: 0,
-                    row: area.y.saturating_add(offset as u16),
+                    row: area.y.saturating_add(capped_u16(offset)),
                 })?;
                 this.backend.write(line)?;
             }
@@ -315,7 +316,7 @@ impl<B: Backend> FrameDriver<B> {
         } else {
             cement_inline_rows(history.len(), area.y, old_area.y)
         };
-        let compact_top = old_area.y.saturating_add(inline_rows as u16);
+        let compact_top = old_area.y.saturating_add(capped_u16(inline_rows));
         if inline_rows > 0 && compact_top < area.y {
             clipped =
                 self.viewport
@@ -377,7 +378,7 @@ impl<B: Backend> FrameDriver<B> {
             for (index, line) in history.iter().take(inline_rows).enumerate() {
                 this.backend.command(TerminalCommand::MoveTo {
                     column: 0,
-                    row: old_area.y.saturating_add(index as u16),
+                    row: old_area.y.saturating_add(capped_u16(index)),
                 })?;
                 this.backend.write(line)?;
             }
@@ -389,7 +390,7 @@ impl<B: Backend> FrameDriver<B> {
                     bottom: area.y,
                 })?;
                 let start_row = if purge && scrolled.len() < area.y as usize {
-                    area.y.saturating_sub(scrolled.len() as u16)
+                    area.y.saturating_sub(capped_u16(scrolled.len()))
                 } else if purge {
                     0
                 } else {
@@ -437,7 +438,7 @@ impl<B: Backend> FrameDriver<B> {
             for (row_offset, line) in live.iter().skip(clipped).enumerate() {
                 this.backend.command(TerminalCommand::MoveTo {
                     column: 0,
-                    row: area.y.saturating_add(row_offset as u16),
+                    row: area.y.saturating_add(capped_u16(row_offset)),
                 })?;
                 this.backend.write(line)?;
             }
@@ -501,7 +502,10 @@ impl<B: Backend> FrameDriver<B> {
                     .saturating_sub(1)
                     .saturating_sub(cursor.rows_up as usize);
                 let visible_row = logical_row.saturating_sub(clipped);
-                Position::new(cursor.column, area.y.saturating_add(visible_row as u16))
+                Position::new(
+                    cursor.column,
+                    area.y.saturating_add(capped_u16(visible_row)),
+                )
             },
         );
         let position = Rect::new(
@@ -581,7 +585,7 @@ impl<B: Backend> FrameDriver<B> {
             .unwrap_or(0);
         if rewind > 0 {
             self.backend
-                .command(TerminalCommand::MoveUp(rewind as u16))?;
+                .command(TerminalCommand::MoveUp(capped_u16(rewind)))?;
         }
         self.backend.command(TerminalCommand::MoveToColumn(0))?;
 
@@ -639,11 +643,13 @@ fn live_top_to_caret(frame: &RenderFrame) -> u16 {
     frame
         .cursor
         .map(|cursor| {
-            live_count(frame)
-                .saturating_sub(1)
-                .saturating_sub(cursor.rows_up as usize) as u16
+            capped_u16(
+                live_count(frame)
+                    .saturating_sub(1)
+                    .saturating_sub(cursor.rows_up as usize),
+            )
         })
-        .unwrap_or_else(|| live_count(frame).saturating_sub(1) as u16)
+        .unwrap_or_else(|| capped_u16(live_count(frame).saturating_sub(1)))
 }
 
 /// Number of leading append rows that can be written into the vacated band

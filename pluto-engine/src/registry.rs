@@ -37,8 +37,8 @@ impl<T: ?Sized> Registry<T> {
         self.map.is_empty()
     }
 
-    pub fn items(&self) -> impl Iterator<Item = (&String, &Arc<T>)> {
-        self.map.iter()
+    pub fn items(&self) -> impl Iterator<Item = (&str, &Arc<T>)> {
+        self.map.iter().map(|(key, item)| (key.as_str(), item))
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Arc<T>> {
@@ -50,5 +50,13 @@ impl<T: Named + ?Sized> Registry<T> {
     pub fn add(&mut self, item: Arc<T>) {
         let name = item.name();
         self.register(name, item);
+    }
+}
+
+impl<T: ?Sized> Clone for Registry<T> {
+    fn clone(&self) -> Self {
+        Self {
+            map: self.map.clone(),
+        }
     }
 }

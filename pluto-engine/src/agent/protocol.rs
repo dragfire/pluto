@@ -64,27 +64,18 @@ pub enum SteerRejection {
 // Persistent FSM state
 // ---------------------------------------------------------------------------
 
-/// The persistent state of the agent FSM.
+/// Serializable protocol state. Live execution uses the same phases with an
+/// owned task map as the pending payload.
+pub type AgentState = AgentPhase<HashSet<ToolCallId>>;
+
+/// Shared phases for the protocol snapshot and live task ownership.
 ///
-/// The LLM-busy period is a single state, `AwaitingLlm`, with a `phase`
-/// field marking what the stream is producing (D8, amended — the former
-/// `Thinking`/`Streaming`/`Reasoning` triad shared five of six transition
-/// arms, so it is one state with a phase marker, not three states):
-/// - `Connecting` — request sent, no tokens yet (spinner only)
-/// - `Streaming` — assistant tokens arriving
-/// - `Reasoning` — reasoning tokens arriving
-///
-/// The state carries **no accumulated text**. The text lives in
-/// `spawn_llm_task`'s local `String` accumulator and is saved to the DB as
-/// a message on completion/cancel (D10). `phase` exists for control flow
-/// and logging only; phase changes are not persisted (D2 persists on
-/// variant change) and are not recovery-critical.
-///
-/// Stored in the `agent_states` table as serde JSON. Persisted only when the
-/// state **variant** changes (D2) so a crash mid-prompt turn leaves a recoverable
-/// record rather than a stuck `AwaitingLlm` row.
+/// `AwaitingLlm.phase` identifies connecting, assistant text, or reasoning.
+/// Accumulated text belongs to the streaming task and is saved on completion
+/// or cancellation. Only variant changes are persisted; phase changes are
+/// transient and do not affect restart recovery.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum AgentState {
+pub enum AgentPhase<P> {
     /// No prompt turn in progress. The agent is waiting for an `AgentInput::Prompt`
     /// to begin a new prompt turn.
     Idle,
@@ -99,11 +90,9 @@ pub enum AgentState {
         calls: Vec<ToolCall>,
         approval_reasons: HashMap<ToolCallId, GrantResolution>,
     },
-    /// One or more tool calls are running concurrently. `pending` is the set
-    /// of tool-call IDs that have not yet reported back via `ToolCompleted` or
-    /// `ToolFailed`. The `run_loop` mirrors this set with a `HashMap<String,
-    /// JoinHandle>` for hard-abort on `CancelRequested`.
-    ExecutingTools { pending: HashSet<ToolCallId> },
+    /// Pending calls: persisted states carry IDs; the live runner carries
+    /// owned task handles and derives the persisted IDs from their keys.
+    ExecutingTools { pending: P },
     /// A recoverable failure (network error, unknown provider, a tool call
     /// outside the agent's filter). Recovery: `Faulted + Prompt ->
     /// AwaitingLlm` (D5). Budget exhaustion is deliberately not a fault: an

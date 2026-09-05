@@ -66,7 +66,7 @@ impl RegionView for ModelPickerView {
             for index in indices {
                 let model = &picker.models()[index];
                 let selected = picker.is_selected_model(index);
-                let current = model.id == ctx.env.screen.model;
+                let current = model.id == ctx.env.screen.model();
                 let current_marker = if current { " ← current" } else { "" };
                 render_unified_row(
                     ctx,

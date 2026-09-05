@@ -204,7 +204,8 @@ fn ordinary_rows(
     headlines: &[String],
     color: crossterm::style::Color,
 ) -> Vec<Row> {
-    let headline = animate_activity_marker(ctx.env.screen.tick, &fit_headline(ctx, headlines));
+    let headline =
+        animate_activity_marker(ctx.env.screen.tick_count(), &fit_headline(ctx, headlines));
     let headline = vec![styled(&headline, color)];
     vec![headline]
 }

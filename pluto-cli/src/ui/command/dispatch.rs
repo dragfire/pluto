@@ -70,7 +70,7 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
             .map_or_else(Vec::new, |input| vec![UiEffect::SubmitPrompt(input)]);
     }
 
-    if !screen.input.starts_with('/') {
+    if !screen.input_chars().starts_with('/') {
         // Refused before `submit_input`, so the prompt is never cemented or
         // persisted: there is no turn behind it, and the engine would answer
         // it with `unknown provider` rather than with anything useful.
@@ -403,7 +403,7 @@ mod tests {
                 persist: true
             }]
         );
-        assert_eq!(screen.agent, "build");
+        assert_eq!(screen.agent(), "build");
     }
 
     #[test]
@@ -431,7 +431,7 @@ mod tests {
             true,
             false,
         )]);
-        screen.input = "/provider add".to_string();
+        screen.set_input("/provider add".to_string());
 
         let effects = dispatch(
             &registry,
@@ -452,7 +452,7 @@ mod tests {
     fn dispatch_resume_emits_the_picker_effect_and_consumes_the_command() {
         let registry = test_registry();
         let mut screen = Screen::new();
-        screen.input = "/resume".to_string();
+        screen.set_input("/resume".to_string());
 
         let effects = dispatch(
             &registry,
@@ -469,7 +469,7 @@ mod tests {
     fn dispatch_resume_rejects_arguments_atomically() {
         let registry = test_registry();
         let mut screen = Screen::new();
-        screen.input = "/resume extra".to_string();
+        screen.set_input("/resume extra".to_string());
 
         assert!(matches!(
             dispatch(
@@ -493,7 +493,7 @@ mod tests {
         let registry = test_registry();
 
         let mut screen = Screen::new();
-        screen.input = "/diff".to_string();
+        screen.set_input("/diff".to_string());
         let effects = dispatch(
             &registry,
             &mut screen,
@@ -507,7 +507,7 @@ mod tests {
         );
 
         let mut screen = Screen::new();
-        screen.input = "/diff src/a.rs".to_string();
+        screen.set_input("/diff src/a.rs".to_string());
         let tracked = dispatch(
             &registry,
             &mut screen,
@@ -569,7 +569,7 @@ mod tests {
             }]
         );
         assert!(
-            screen.model.is_empty(),
+            screen.model().is_empty(),
             "the request is not an optimistic commit"
         );
         assert!(screen.input_chars().is_empty());
@@ -605,7 +605,7 @@ mod tests {
     fn unsupported_and_invalid_dispatches_are_atomic() {
         let registry = test_registry();
         let mut screen = Screen::new();
-        screen.input = "/layout".into();
+        screen.set_input("/layout");
         let invalid =
             CommandInvocation::new(CommandId::new(super::LAYOUT_COMMAND).unwrap(), vec![]);
         assert!(matches!(
@@ -627,7 +627,7 @@ mod tests {
             .build()
             .unwrap();
         let invocation = CommandInvocation::new(CommandId::new("plugin.acme.run").unwrap(), vec![]);
-        screen.input = "/run".into();
+        screen.set_input("/run");
         assert!(matches!(
             dispatch(&plugin_registry, &mut screen, invocation),
             Err(DispatchError::UnsupportedOrigin(_))
@@ -660,7 +660,7 @@ mod tests {
                 2,
                 LiveContent::Echo("old conversation".to_string()),
             ));
-        screen.input = "/clear".into();
+        screen.set_input("/clear");
 
         let effects = dispatch(
             &registry,
@@ -680,7 +680,8 @@ mod tests {
             LiveContent::SessionHeader { .. }
         ));
         assert_eq!(
-            screen.model, "opencode/deepseek-v4-flash-free",
+            screen.model(),
+            "opencode/deepseek-v4-flash-free",
             "the model is preserved"
         );
         assert!(
@@ -693,7 +694,7 @@ mod tests {
     fn clear_dispatch_rejects_arguments_atomically() {
         let registry = test_registry();
         let mut screen = Screen::new();
-        screen.input = "/clear extra".into();
+        screen.set_input("/clear extra");
         let invocation = CommandInvocation::new(
             CommandId::new(CLEAR_COMMAND).unwrap(),
             vec![ParsedArgument::Unsigned(7)],
@@ -711,7 +712,7 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.start_session("session-id", "stable tip");
-        screen.input = "/yolo".into();
+        screen.set_input("/yolo");
 
         let effects = dispatch(
             &registry,
@@ -731,7 +732,7 @@ mod tests {
             )
         }));
 
-        screen.input = "/yolo".into();
+        screen.set_input("/yolo");
         let effects = dispatch(
             &registry,
             &mut screen,
@@ -754,7 +755,7 @@ mod tests {
     fn yolo_dispatch_rejects_arguments_atomically() {
         let registry = test_registry();
         let mut screen = Screen::new();
-        screen.input = "/yolo extra".into();
+        screen.set_input("/yolo extra");
 
         assert!(matches!(
             dispatch(

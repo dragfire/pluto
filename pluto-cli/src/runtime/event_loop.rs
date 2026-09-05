@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
+use pluto_tui::input::translate_key;
 
 use anyhow::{Context, Result};
 use futures::StreamExt;
@@ -17,8 +18,7 @@ use crate::theme::ThemeSelection;
 use crate::ui::agent_picker::AgentChoice;
 use crate::ui::command::builtin_registry;
 use crate::ui::contract::{
-    Key, PromptDispatch, Reducer, SessionLaunch, TICK_INTERVAL, UiCommand, UiEffect, UiEvent,
-    PlutoEvent,
+    PromptDispatch, Reducer, SessionLaunch, TICK_INTERVAL, UiCommand, UiEffect, UiEvent, PlutoEvent,
 };
 use crate::ui::experiments::ExperimentNotice;
 use crate::ui::provider_setup::ProviderOption;
@@ -529,33 +529,9 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     Ok(None)
 }
 
-/// What the process prints once the UI is down: enough newlines to step past
-/// the rest of the frame, then the resume hint when there is one.
-///
-/// The newlines are unconditional, and that is the whole point. The caret is
-/// parked *inside* the composer, several rows above the bottom of the frame, so
-/// a process that exits where it stands hands the shell a cursor mid-row: zsh
-/// marks the unterminated line with a reverse-video `%` and then starts its
-/// prompt on the next row — which is the composer's bottom border. The border
-/// looks like it was never drawn. Emitting the clearance whether or not there
-/// is a hint costs one row and leaves the frame intact behind a prompt that
-/// starts below it.
-///
-/// The mock runs are how this surfaced: `resume_hint` returns `None` for them
-/// (`mocked`), so playback was the one exit path that printed nothing at all.
-/// Draw once more on the way out, so anything the departing reducer cemented
-/// reaches the terminal.
-///
-/// The loop breaks on `Quit` before its own render step, so a transition that
-/// cements *as it leaves* — the task list's exit snapshot is the first — would
-/// otherwise die in the model with nothing on screen. `LaunchSession` skips
-/// this draw deliberately: the same process immediately rebuilds the terminal
-/// for the selected session, and painting the departing frame races that fresh
-/// composer. The tmux gates pin both sides of that distinction.
-///
-/// Failing to draw here must not swallow the exit, so the result is logged
-/// rather than propagated: the session is already ending, and an unreadable
-/// final frame is a worse outcome than a missing one.
+/// Draw content cemented by the quit reducer before the terminal is released.
+/// Session launches skip this draw because they immediately rebuild the terminal.
+/// A final-frame failure is logged so it cannot prevent shutdown.
 fn render_final_frame(state: &mut UiState, host: &mut HostState) {
     let (width, height) = state.size();
     if let Err(error) = host
@@ -567,6 +543,8 @@ fn render_final_frame(state: &mut UiState, host: &mut HostState) {
 }
 
 fn exit_epilogue(rows_below_cursor: u16, hint: Option<&str>) -> String {
+    // This clearance keeps the shell prompt below the frame instead of
+    // overwriting its bottom border when the process exits mid-frame.
     // One past the last frame row, since the terminal leaves no blank of its
     // own between the frame and whatever the shell prints next.
     let mut epilogue = "\n".repeat(rows_below_cursor as usize + 1);
@@ -867,7 +845,7 @@ enum TerminalEvent {
 fn translate_terminal_event(event: crossterm::event::Event) -> Option<TerminalEvent> {
     match event {
         crossterm::event::Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press => {
-            Some(TerminalEvent::Input(UiEvent::Key(translate_key(key))))
+            translate_key(key).map(|key| TerminalEvent::Input(UiEvent::Key(key)))
         }
         crossterm::event::Event::Paste(text) => Some(TerminalEvent::Input(UiEvent::Paste(text))),
         crossterm::event::Event::Resize(width, height) => {
@@ -959,46 +937,8 @@ async fn execute_effects(
     Ok(outcome)
 }
 
-/// Translate a crossterm key event into the UI's owned key representation.
-fn translate_key(key: crossterm::event::KeyEvent) -> Key {
-    use crossterm::event::{KeyCode, KeyModifiers};
-
-    let control = KeyModifiers::CONTROL;
-    let alt = KeyModifiers::ALT;
-    let shift = KeyModifiers::SHIFT;
-    match key.code {
-        KeyCode::Char('c') if key.modifiers.contains(control) => Key::Ctrl('c'),
-        KeyCode::Char('t') if key.modifiers.contains(control) => Key::Ctrl('t'),
-        KeyCode::Char('l') if key.modifiers.contains(control) => Key::Ctrl('l'),
-        KeyCode::Char('o') if key.modifiers.contains(control) => Key::Ctrl('o'),
-        KeyCode::Char(character) if key.modifiers.contains(alt) => Key::Alt(character),
-        KeyCode::Char(character) => Key::Char(character),
-        KeyCode::Backspace => Key::Backspace,
-        KeyCode::Enter => Key::Enter,
-        KeyCode::Esc => Key::Esc,
-        KeyCode::Tab => Key::Tab,
-        KeyCode::BackTab => Key::BackTab,
-        KeyCode::Up if key.modifiers.contains(shift) => Key::ShiftUp,
-        KeyCode::Down if key.modifiers.contains(shift) => Key::ShiftDown,
-        KeyCode::Up => Key::Up,
-        KeyCode::Down => Key::Down,
-        KeyCode::Left => Key::Left,
-        KeyCode::Right => Key::Right,
-        _ => Key::Noop,
-    }
-}
-
-/// The one-time startup line explaining that `bash` runs unsandboxed, or
-/// `None` when saying so would be noise.
-///
-/// Said once at boot rather than on every approval prompt: the absence of a
-/// runner is a property of the configuration, identical for every call in the
-/// session, so repeating it per prompt trains the reader to skip the line where
-/// a real warning would appear. That is the mistake this replaced.
-///
-/// A function rather than an `if` inline in `run_app` so the decision is
-/// reachable from a test; the boot path around it needs a full runtime to
-/// stand up, which is how it went untested in the first place.
+/// Explain unsandboxed execution once at startup. Runner availability is
+/// session-wide, so repeating the notice on each approval would add noise.
 fn sandbox_notice(auto_approve: bool, has_runner: bool) -> Option<&'static str> {
     // Auto-approving sessions are never prompted, so there is nothing to
     // explain — and telling someone their commands need approval when they
@@ -1066,7 +1006,7 @@ mod tests {
     fn backtab_is_preserved_at_the_terminal_boundary() {
         assert_eq!(
             translate_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
-            Key::BackTab
+            Some(Key::BackTab)
         );
     }
 
@@ -1074,11 +1014,11 @@ mod tests {
     fn shifted_vertical_arrows_are_preserved_at_the_terminal_boundary() {
         assert_eq!(
             translate_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)),
-            Key::ShiftUp
+            Some(Key::ShiftUp)
         );
         assert_eq!(
             translate_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
-            Key::ShiftDown
+            Some(Key::ShiftDown)
         );
     }
 

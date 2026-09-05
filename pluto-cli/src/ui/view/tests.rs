@@ -133,7 +133,7 @@ fn history_tail_keeps_the_initial_header_before_a_bounded_suffix() {
 fn initial_header_renders_in_both_layouts_while_zen_keeps_no_footer() {
     for layout_kind in [UiLayout::Transcript, UiLayout::Zen] {
         let mut screen = Screen::new();
-        screen.layout = layout_kind;
+        screen.set_layout(layout_kind);
         screen.set_model("provider/model".to_string());
         screen.start_session("session-id", "stable tip");
         let frame = layout(&screen, 80, 24, &Theme::dark());
@@ -167,7 +167,7 @@ fn golden_auto_approve_status_segment_is_visible() {
         .collect::<Vec<_>>();
     insta::assert_snapshot!(text.join("\n"));
 
-    screen.layout = UiLayout::Zen;
+    screen.set_layout(UiLayout::Zen);
     let zen = layout(&screen, 80, 24, &Theme::dark());
     let zen_status = zen
         .lines
@@ -230,7 +230,7 @@ fn palette_spacing_keeps_the_zen_composer_attached_to_an_open_palette() {
     assert_eq!(frame.lines[footer + 1].region, Region::InputChrome);
     assert!(frame.lines[footer + 1].plain_text().starts_with('╭'));
 
-    screen.layout = UiLayout::Zen;
+    screen.set_layout(UiLayout::Zen);
     let zen = layout(&screen, 80, 24, &Theme::dark());
     let footer = zen
         .lines
@@ -267,7 +267,7 @@ fn newline_terminated_reasoning_keeps_single_separator() {
     // to leave a stray blank row inside the reasoning block, which stacked
     // onto the one-block separator -> two blank rows between entries.
     let mut screen = Screen::new();
-    screen.input = "q".to_string();
+    screen.set_input("q".to_string());
     screen.submit_input();
     screen.on_reasoning_chunk("thinking paragraph\n".to_string());
     screen.on_tool_started("t1".into(), "read_file".into(), "path".into());
@@ -291,7 +291,7 @@ fn newline_terminated_reasoning_keeps_single_separator() {
 fn layout_live_height_counts_non_cement_lines() {
     let mut screen = Screen::new();
     screen.on_text_chunk("one two three".to_string());
-    screen.input = "x".to_string();
+    screen.set_input("x".to_string());
     let frame = layout(&screen, 40, 20, &Theme::dark());
 
     let non_cement: usize = frame
@@ -424,7 +424,7 @@ fn empty_transcript_preserves_input_spacer() {
 #[test]
 fn hidden_zen_reasoning_does_not_create_a_spacer() {
     let mut screen = Screen::new();
-    screen.layout = UiLayout::Zen;
+    screen.set_layout(UiLayout::Zen);
     screen
         .transcript_mut()
         .push_cemented_for_test(CementedItem::new(
@@ -458,7 +458,7 @@ fn hidden_zen_reasoning_does_not_create_a_spacer() {
 fn status_line_shows_mode_and_layout() {
     let mut screen = Screen::new();
     screen.on_usage(100, 42);
-    screen.input = "x".to_string();
+    screen.set_input("x".to_string());
     let frame = layout(&screen, 80, 20, &Theme::dark());
     let status = lines_in(&frame, Region::Status).join(" ");
     assert!(status.contains("[build]"), "status: {status}");
@@ -514,10 +514,10 @@ fn status_line_uses_a_uniform_gap_between_segments() {
 #[test]
 fn statusline_reorder_keeps_segment_gaps_consistent() {
     let mut screen = Screen::new();
-    screen.statusline = StatusLineConfig::from_labels_with_order(
+    screen.set_statusline(StatusLineConfig::from_labels_with_order(
         Some(&["agent", "layout", "context", "input", "output", "model"].map(String::from)),
         Some(&["layout", "agent", "context", "input", "output", "model"].map(String::from)),
-    );
+    ));
     let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
     assert!(
         !status.starts_with(' '),
@@ -533,10 +533,10 @@ fn statusline_reorder_keeps_segment_gaps_consistent() {
 #[test]
 fn statusline_hide_agent_does_not_open_with_a_gap() {
     let mut screen = Screen::new();
-    screen.statusline = StatusLineConfig::from_labels_with_order(
+    screen.set_statusline(StatusLineConfig::from_labels_with_order(
         Some(&["layout", "context", "input", "output", "model"].map(String::from)),
         None,
-    );
+    ));
     let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
     assert!(
         !status.starts_with(' '),
@@ -571,10 +571,10 @@ fn status_line_reports_the_active_model_when_set() {
 #[test]
 fn status_line_uses_per_segment_palette() {
     let mut screen = Screen::new();
-    screen.context_tokens = 100;
-    screen.input_tokens = 42;
-    screen.output_tokens = 7;
-    screen.input = "x".to_string();
+    screen.set_context_tokens(100);
+    screen.set_input_tokens(42);
+    screen.set_output_tokens(7);
+    screen.set_input("x".to_string());
     let theme = Theme::dark();
     let frame = layout(&screen, 80, 20, &theme);
 
@@ -681,7 +681,7 @@ fn the_prompt_marker_is_one_column() {
     // And the composer's caret agrees: `│ ` + `❯ ` is four columns before
     // the first typed character.
     let mut screen = Screen::new();
-    screen.input = "x".to_string();
+    screen.set_input("x".to_string());
     let caret = layout(&screen, 40, 40, &Theme::dark())
         .caret
         .expect("a caret");
@@ -831,7 +831,7 @@ fn zen_headline_updates_only_at_boundaries_and_transcript_shows_full_reasoning()
 #[test]
 fn zen_headline_is_replaced_by_answer_tool_cancel_and_completion_transitions() {
     let mut screen = Screen::new();
-    screen.layout = UiLayout::Zen;
+    screen.set_layout(UiLayout::Zen);
     screen.on_reasoning_chunk("Inspecting. ".to_string());
     screen.on_text_chunk("Answer".to_string());
     let answer = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Live).join(" ");
@@ -995,7 +995,7 @@ fn ansi_stripping_removes_sgr() {
 #[test]
 fn the_agent_defaults_to_build() {
     let screen = Screen::new();
-    assert_eq!(screen.agent, "build");
+    assert_eq!(screen.agent(), "build");
 }
 
 #[test]
@@ -1240,8 +1240,8 @@ fn the_caret_follows_the_last_composer_row_when_the_prompt_wraps() {
     let theme = Theme::dark();
     let caret_of = |input: &str, ui_layout: UiLayout, width: u16| {
         let mut screen = Screen::new();
-        screen.layout = ui_layout;
-        screen.input = input.to_string();
+        screen.set_layout(ui_layout);
+        screen.set_input(input.to_string());
         layout(&screen, width, 40, &theme).caret.expect("a caret")
     };
 
@@ -1259,7 +1259,7 @@ fn the_caret_follows_the_last_composer_row_when_the_prompt_wraps() {
     // A pasted multi-row prompt: the caret belongs after `gamma`, not at
     // the accumulated width of all three rows.
     let pasted = caret_of("alpha\nbeta\ngamma", UiLayout::Transcript, 40);
-    assert_eq!(pasted.col, 2 + "gamma".len() as u16);
+    assert_eq!(pasted.col, 2 + u16::try_from("gamma".len()).unwrap());
 
     // A trailing newline leaves an empty last row, and the caret opens it.
     let trailing = caret_of("alpha\n", UiLayout::Transcript, 40);
@@ -1272,7 +1272,7 @@ fn the_caret_follows_the_last_composer_row_when_the_prompt_wraps() {
 
     // Zen has no border to pay for, so the row width *is* the column.
     let zen = caret_of("alpha\nbeta", UiLayout::Zen, 40);
-    assert_eq!(zen.col, "beta".len() as u16);
+    assert_eq!(zen.col, u16::try_from("beta".len()).unwrap());
 
     // Whatever the input, the caret stays inside the viewport.
     for width in [4u16, 8, 20, 40] {
@@ -1317,13 +1317,13 @@ fn the_expand_ordinal_yields_before_it_collides() {
     assert_eq!(wide.chars().count(), 40);
     // Exactly the gap still fits.
     assert_eq!(
-        render((headline.chars().count() + 4) as u16),
+        render(u16::try_from(headline.chars().count() + 4).unwrap()),
         format!("{headline}  17")
     );
     // One column less and the ordinal is dropped rather than crowding the
     // headline or pushing it onto a second row.
     assert_eq!(
-        render((headline.chars().count() + 3) as u16),
+        render(u16::try_from(headline.chars().count() + 3).unwrap()),
         headline.to_string()
     );
 }
@@ -1548,7 +1548,7 @@ fn canonical_screen() -> Screen {
     screen
         .transcript_mut()
         .push_cemented_for_test(CementedItem::new(4, tool_content(ToolStatus::Ok)));
-    screen.input = "界cmd".to_string();
+    screen.set_input("界cmd".to_string());
     screen
 }
 
@@ -1566,7 +1566,7 @@ fn golden_region_tags_per_layout_and_width() {
     for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
         for width in [20u16, 40u16, 80u16] {
             let mut screen = canonical_screen();
-            screen.layout = ui_layout;
+            screen.set_layout(ui_layout);
             let frame = layout(&screen, width, 40, &Theme::dark());
 
             // Regions must appear in order: cement, then a block of
@@ -1668,7 +1668,7 @@ fn golden_truncated_and_expanded_tools() {
         truncated_screen
             .transcript_mut()
             .push_cemented_for_test(truncated_item.clone());
-        truncated_screen.layout = ui_layout;
+        truncated_screen.set_layout(ui_layout);
         let frame = layout(&truncated_screen, 40, 40, &Theme::dark());
         let joined = frame
             .lines
@@ -1716,7 +1716,7 @@ fn golden_truncated_and_expanded_tools() {
         expanded_screen
             .transcript_mut()
             .push_cemented_for_test(expanded_item.clone());
-        expanded_screen.layout = ui_layout;
+        expanded_screen.set_layout(ui_layout);
         let frame = layout(&expanded_screen, 40, 40, &Theme::dark());
         let joined = frame
             .lines
@@ -1746,7 +1746,7 @@ fn golden_truncated_and_expanded_tools() {
             screen
                 .transcript_mut()
                 .push_cemented_for_test(expanded_item.clone());
-            screen.layout = ui_layout;
+            screen.set_layout(ui_layout);
             let frame = layout(&screen, width, 40, &Theme::dark());
             let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
             let name = format!("expand-{ui_layout:?}-{width}");
@@ -1856,7 +1856,7 @@ fn phased_live_screen(
     answer: Option<&str>,
 ) -> Screen {
     let mut screen = Screen::new();
-    screen.layout = layout_kind;
+    screen.set_layout(layout_kind);
     screen.set_model("anthropic/claude-opus-5".into());
     screen.set_input("summarize the change");
     assert_eq!(
@@ -1866,11 +1866,11 @@ fn phased_live_screen(
     if let Some(reasoning) = reasoning {
         // Leave a long connection/round-trip prefix in the turn clock, then
         // open the reasoning window shortly before the frame is captured.
-        screen.tick = tick.saturating_sub(12);
+        screen.set_tick(tick.saturating_sub(12));
         screen.on_reasoning_chunk(reasoning.to_string());
-        screen.tick = tick;
+        screen.set_tick(tick);
     } else {
-        screen.tick = tick;
+        screen.set_tick(tick);
     }
     if let Some(answer) = answer {
         screen.on_text_chunk(answer.to_string());
@@ -1961,7 +1961,7 @@ fn fault_event() -> AgentEvent {
 /// question.
 fn terminal_event_screen(layout_kind: UiLayout, event: AgentEvent) -> Screen {
     let mut screen = Screen::new();
-    screen.layout = layout_kind;
+    screen.set_layout(layout_kind);
     screen.set_model("anthropic/claude-opus-5".into());
     screen.set_input("summarize the change");
     assert_eq!(
@@ -2192,7 +2192,7 @@ fn golden_turn_outcome_blocks() {
 /// after a real prompt.
 fn state_band_busy_screen(layout_kind: UiLayout) -> Screen {
     let mut screen = Screen::new();
-    screen.layout = layout_kind;
+    screen.set_layout(layout_kind);
     screen.set_model("anthropic/claude-opus-5".into());
     screen.set_input("inspect the state-band boundary");
     assert_eq!(
@@ -2201,7 +2201,7 @@ fn state_band_busy_screen(layout_kind: UiLayout) -> Screen {
     );
     // The state clock is turn-relative, just like the production repaint
     // driver. A nonzero value makes snapshots catch a missing elapsed suffix.
-    screen.tick = 18;
+    screen.set_tick(18);
     screen
 }
 
@@ -2232,12 +2232,12 @@ fn state_band_executing_screen(layout_kind: UiLayout) -> Screen {
 fn state_band_reasoning_screen(layout_kind: UiLayout, quiet: bool) -> Screen {
     let mut screen = state_band_busy_screen(layout_kind);
     screen.set_activity_detail(ActivityDetail::Compact);
-    screen.tick = 20_000;
+    screen.set_tick(20_000);
     screen.on_event(AgentEvent::ReasoningChunk(
         "Checking the browser global scope before the next smoke test. ".into(),
     ));
     if quiet {
-        screen.tick = 20_225;
+        screen.set_tick(20_225);
     }
     screen
 }
@@ -2647,7 +2647,7 @@ fn state_band_bounds_every_variable_height_state_above_the_composer() {
 #[test]
 fn the_state_band_is_the_only_owner_of_the_turn_phase() {
     let phased = state_band_busy_screen(UiLayout::Transcript);
-    assert!(phased.layout.shows_status());
+    assert!(phased.layout().shows_status());
 
     let phased_frame = layout(&phased, 80, 24, &Theme::dark());
     let phased_rows = phased_frame
@@ -2912,7 +2912,7 @@ fn golden_palette() {
     for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
         for width in [20u16, 80u16] {
             let mut screen = Screen::new();
-            screen.layout = ui_layout;
+            screen.set_layout(ui_layout);
             screen.push_char('/');
             let frame = layout(&screen, width, 40, &Theme::dark());
             let regions: Vec<Region> = frame.lines.iter().map(|l| l.region).collect();
@@ -2932,7 +2932,7 @@ fn golden_palette() {
 
     for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
         let mut screen = Screen::new();
-        screen.layout = ui_layout;
+        screen.set_layout(ui_layout);
         for character in "/theme solarized-l".chars() {
             screen.push_char(character);
         }
@@ -2963,7 +2963,7 @@ fn golden_palette() {
 
     for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
         let mut screen = Screen::new();
-        screen.layout = ui_layout;
+        screen.set_layout(ui_layout);
         for character in "/expand".chars() {
             screen.push_char(character);
         }
@@ -3025,7 +3025,7 @@ fn golden_palette_root() {
 fn exit_confirmation_renders_without_replacing_palette_or_composer() {
     for layout_kind in [UiLayout::Transcript, UiLayout::Zen] {
         let mut screen = Screen::new();
-        screen.layout = layout_kind;
+        screen.set_layout(layout_kind);
         screen.set_input_with_registry("/theme", &test_registry());
         screen.arm_exit_confirmation(std::time::Instant::now() + std::time::Duration::from_secs(1));
 
@@ -3122,7 +3122,7 @@ fn golden_budget_exhausted_after_partial_work() {
     for width in [40u16, 80u16] {
         let mut screen = Screen::new();
         screen.start_session("session-id", "tip");
-        screen.input = "refactor the budget".into();
+        screen.set_input("refactor the budget");
         screen.submit_input();
         screen.on_event(AgentEvent::ToolStarted {
             id: "read".to_string(),
@@ -3934,7 +3934,7 @@ fn golden_mutation_and_summary_results() {
     for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
         for width in [20u16, 40u16, 80u16] {
             let mut screen = mutation_screen();
-            screen.layout = ui_layout;
+            screen.set_layout(ui_layout);
             let frame = layout(&screen, width, 40, &Theme::dark());
             let text: Vec<String> = frame.lines.iter().map(|line| line.plain_text()).collect();
             let name = format!("mutation-{ui_layout:?}-{width}");
@@ -3959,7 +3959,7 @@ fn golden_ansi_stripped_frames() {
     for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
         for width in [20u16, 40u16, 80u16] {
             let mut screen = canonical_screen();
-            screen.layout = ui_layout;
+            screen.set_layout(ui_layout);
             let frame = layout(&screen, width, 40, &Theme::dark());
             let text: Vec<String> = frame
                 .lines
@@ -3981,7 +3981,7 @@ fn golden_styled_single_layout() {
     crossterm::style::force_color_output(true);
     for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
         let mut screen = canonical_screen();
-        screen.layout = ui_layout;
+        screen.set_layout(ui_layout);
         let frame = layout(&screen, 40, 40, &Theme::dark());
         let text: Vec<String> = frame.lines.iter().map(encode_line).collect();
         let name = format!("styled-{ui_layout:?}");
@@ -4011,7 +4011,7 @@ fn golden_turn_rail() {
     for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
         for width in [20u16, 40u16, 80u16] {
             let mut screen = Screen::new();
-            screen.layout = ui_layout;
+            screen.set_layout(ui_layout);
             screen.on_event(AgentEvent::ToolBatch {
                 calls: calls
                     .iter()
@@ -4079,7 +4079,7 @@ fn golden_compact_activity_rail() {
     for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
         for width in [20u16, 80u16, 120u16] {
             let mut screen = Screen::new();
-            screen.layout = ui_layout;
+            screen.set_layout(ui_layout);
             screen.set_activity_detail(ActivityDetail::Compact);
             screen.on_event(AgentEvent::ReasoningChunk(
                 "Fixing the inconsistent statusline gap. ".into(),
@@ -4141,7 +4141,7 @@ fn golden_batch_group() {
     for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
         for width in [20u16, 40u16, 80u16] {
             let mut collapsed = Screen::new();
-            collapsed.layout = ui_layout;
+            collapsed.set_layout(ui_layout);
             collapsed
                 .transcript_mut()
                 .push_cemented_for_test(CementedItem::new(
@@ -4157,7 +4157,7 @@ fn golden_batch_group() {
             insta::assert_snapshot!(name, text.join("\n"));
 
             let mut expanded = Screen::new();
-            expanded.layout = ui_layout;
+            expanded.set_layout(ui_layout);
             expanded
                 .transcript_mut()
                 .push_cemented_for_test(CementedItem::new(

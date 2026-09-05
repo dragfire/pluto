@@ -124,7 +124,7 @@ impl StreamChunkBuilder {
     fn add_tool_call(mut self, id: Option<&str>, name: Option<&str>, args: Option<&str>) -> Self {
         let tool_calls = self.chunk.choices[0].delta.tool_calls.get_or_insert(vec![]);
         tool_calls.push(pluto_engine::providers::openai_types::ChunkToolCall {
-            index: tool_calls.len() as u32,
+            index: u32::try_from(tool_calls.len()).unwrap(),
             id: id.map(str::to_string),
             call_type: Some("function".to_string()),
             function: Some(pluto_engine::providers::openai_types::ChunkFunction {

@@ -699,7 +699,7 @@ impl Default for StatusLineConfig {
     fn default() -> Self {
         Self {
             order: StatusLine::ALL,
-            visible: ((1u16 << StatusLine::ALL.len()) - 1) as u8,
+            visible: u8::MAX >> (u8::BITS as usize - StatusLine::ALL.len()),
         }
     }
 }
@@ -1155,18 +1155,18 @@ pub struct Screen {
     /// Prompt tokens of the most recent call — how full the model's context
     /// window currently is. Distinct from `input_tokens`, which totals the
     /// session's spend.
-    pub context_tokens: u64,
-    pub input: String,
+    context_tokens: u64,
+    input: String,
     pending_steers: Vec<PendingSteer>,
     steer_notice: Option<String>,
     restored_steer_prefix_bytes: usize,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    input_tokens: u64,
+    output_tokens: u64,
     /// The active agent's name, shown in the status line and persisted as
     /// `[agent] active` on switch. Unlike the `Mode` enum it replaced, this is
     /// only ever set from an engine `AgentSwitchAccepted` — the UI never
     /// decides on its own that the agent changed.
-    pub agent: String,
+    agent: String,
     /// Agent the engine has queued to apply at the end of the current turn.
     /// Rendered next to the active one so a deferred switch is visible rather
     /// than looking like a dropped keystroke.
@@ -1181,7 +1181,7 @@ pub struct Screen {
     /// The active model id (e.g. `opencode/deepseek-v4-flash-free`), surfaced in
     /// the status line and written back as `default_model` on switch. Empty when
     /// none is set (unit-test screens). Purely display/session state.
-    pub model: String,
+    model: String,
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
     /// Whether this run resolves host-execution requirements automatically.
     /// It is display-only state; the engine owns the actual policy decision.
@@ -1198,13 +1198,13 @@ pub struct Screen {
     /// router — in opposite orders. See `ui::modal`.
     modals: ModalStack,
     pending_model_switch: Option<ModelSwitchIntent>,
-    pub layout: UiLayout,
+    layout: UiLayout,
     /// The workspace every tool call in this session resolves against, stamped
     /// onto each activity call so its row can drop the shared prefix.
-    pub statusline: StatusLineConfig,
+    statusline: StatusLineConfig,
     statusline_draft: Option<StatusLineConfig>,
-    pub context_limit: u32,
-    pub tick: usize,
+    context_limit: u32,
+    tick: usize,
     /// Turn-relative tick at which the current reasoning window opened. It is
     /// separate from `tick` because a provider may connect and run tools for a
     /// long time before emitting the first reasoning chunk.
@@ -1290,6 +1290,56 @@ impl Default for Screen {
 }
 
 impl Screen {
+    /// Advance the animation clock to an observed tick (also used by profilers).
+    pub fn set_tick(&mut self, tick: usize) {
+        self.tick = tick;
+    }
+    pub fn set_input_tokens(&mut self, tokens: u64) {
+        self.input_tokens = tokens;
+    }
+    #[cfg(test)]
+    pub fn set_output_tokens(&mut self, tokens: u64) {
+        self.output_tokens = tokens;
+    }
+    #[cfg(test)]
+    pub fn set_context_tokens(&mut self, tokens: u64) {
+        self.context_tokens = tokens;
+    }
+
+    pub fn context_tokens(&self) -> u64 {
+        self.context_tokens
+    }
+    pub fn input_tokens(&self) -> u64 {
+        self.input_tokens
+    }
+    pub fn output_tokens(&self) -> u64 {
+        self.output_tokens
+    }
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+    pub fn layout(&self) -> UiLayout {
+        self.layout
+    }
+    pub fn statusline(&self) -> StatusLineConfig {
+        self.statusline
+    }
+    pub fn context_limit(&self) -> u32 {
+        self.context_limit
+    }
+    pub fn tick_count(&self) -> usize {
+        self.tick
+    }
+    pub fn set_agent(&mut self, name: String) {
+        self.agent = name;
+    }
+    pub fn set_statusline(&mut self, config: StatusLineConfig) {
+        self.statusline = config;
+    }
+
     pub fn new() -> Self {
         Self {
             transcript: Transcript::default(),
@@ -1559,7 +1609,7 @@ impl Screen {
     /// ticks rather than a wall clock. A starved tick task under-reports this
     /// hint, which is acceptable because it is not used for billing or control.
     pub(crate) fn elapsed_for_tick(tick: usize) -> Duration {
-        TICK_INTERVAL.saturating_mul(tick as u32)
+        TICK_INTERVAL.saturating_mul(u32::try_from(tick).unwrap_or(u32::MAX))
     }
 
     pub fn turn_elapsed(&self) -> Duration {

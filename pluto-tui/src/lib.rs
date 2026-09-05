@@ -5,6 +5,7 @@ pub mod contract;
 pub mod driver;
 pub mod frame;
 pub mod geometry;
+pub mod input;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 pub mod render;

@@ -75,12 +75,13 @@ impl UiState {
     /// adding another setting does not create another telescoping overload.
     pub fn apply_config(&mut self, defaults: ConfigDefaults<'_>) {
         if let Some(layout) = defaults.layout {
-            self.model.layout = layout;
+            self.model.set_layout(layout);
         }
-        self.model.statusline = StatusLineConfig::from_labels_with_order(
-            defaults.statusline,
-            defaults.statusline_order,
-        );
+        self.model
+            .set_statusline(StatusLineConfig::from_labels_with_order(
+                defaults.statusline,
+                defaults.statusline_order,
+            ));
         if let Some(detail) = defaults.activity_detail {
             self.model.set_activity_detail(detail);
         }
@@ -95,7 +96,7 @@ impl UiState {
     /// Record the active agent name. Bootstrap-time write; every later change
     /// goes through `AgentEvent::AgentSwitchAccepted`.
     pub fn set_agent(&mut self, name: String) {
-        self.model.agent = name;
+        self.model.set_agent(name);
     }
 
     pub fn set_agent_catalog(&mut self, agents: Vec<crate::ui::agent_picker::AgentChoice>) {
@@ -338,7 +339,25 @@ impl UiState {
                         self.model.select_approval(index);
                         return confirm_approval(&mut self.model);
                     }
-                    _ => {}
+                    Key::Char(_)
+                    | Key::Backspace
+                    | Key::Tab
+                    | Key::BackTab
+                    | Key::ShiftUp
+                    | Key::ShiftDown
+                    | Key::Left
+                    | Key::Right
+                    | Key::Ctrl(_)
+                    | Key::Alt(_)
+                    | Key::Home
+                    | Key::End
+                    | Key::PageUp
+                    | Key::PageDown
+                    | Key::Delete
+                    | Key::Insert
+                    | Key::Function(_)
+                    | Key::ShiftLeft
+                    | Key::ShiftRight => {}
                 }
                 return Vec::new();
             }
@@ -632,7 +651,7 @@ mod tests {
                 )))
                 .is_empty()
         );
-        assert_eq!(state.screen().agent, "plan");
+        assert_eq!(state.screen().agent(), "plan");
         assert!(state.screen().plan_handoff().is_none());
     }
 
@@ -658,7 +677,7 @@ mod tests {
             initial_prompt.markdown(),
             "## Implementation Plan\n\n1. **Edit** src/lib.rs.\n\n- Verify the change."
         );
-        assert_eq!(state.screen().agent, "plan");
+        assert_eq!(state.screen().agent(), "plan");
         assert!(state.screen().plan_handoff().is_none());
     }
 
@@ -1131,12 +1150,12 @@ mod tests {
         // The connection/tool portion of the turn is deliberately much older
         // than the reasoning window. The band reports the turn's own age; the
         // durable receipt must measure only the reasoning window.
-        state.screen_mut().tick = 2_250;
+        state.screen_mut().set_tick(2_250);
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
             "Inspecting the workspace.".into(),
         ))));
         assert!(matches!(state.screen().live(), LiveContent::Reasoning(_)));
-        state.screen_mut().tick = 2_262;
+        state.screen_mut().set_tick(2_262);
         let frame = view::layout(state.screen(), 80, 24, &Theme::dark());
         assert!(
             frame
@@ -1648,7 +1667,7 @@ mod tests {
             ))),
             vec![UiEffect::PersistPreferences]
         );
-        assert_eq!(state.screen().model, "dragfire/gpt-5.4");
+        assert_eq!(state.screen().model(), "dragfire/gpt-5.4");
         assert_eq!(
             state.screen().reasoning_effort(),
             Some(ReasoningEffort::Xhigh)
@@ -2023,7 +2042,7 @@ mod tests {
 
         assert!(first.is_some());
         assert!(second.is_none());
-        assert_eq!(state.screen().model, "");
+        assert_eq!(state.screen().model(), "");
         assert_eq!(
             state
                 .screen()
@@ -2084,7 +2103,7 @@ mod tests {
         )));
 
         assert_eq!(effects, vec![UiEffect::PersistPreferences]);
-        assert_eq!(state.screen().model, "provider/accepted");
+        assert_eq!(state.screen().model(), "provider/accepted");
         assert!(state.screen().cemented().iter().any(|item| {
             matches!(
                 &item.content,
@@ -2115,7 +2134,7 @@ mod tests {
         )));
 
         assert!(effects.is_empty(), "{effects:?}");
-        assert_eq!(state.screen().model, "provider/accepted");
+        assert_eq!(state.screen().model(), "provider/accepted");
         assert!(state.screen().cemented().iter().any(|item| {
             matches!(
                 &item.content,
@@ -2141,7 +2160,7 @@ mod tests {
         )));
 
         assert!(effects.is_empty());
-        assert_eq!(state.screen().model, "provider/initial");
+        assert_eq!(state.screen().model(), "provider/initial");
         assert!(state.screen().cemented().iter().any(|item| {
             matches!(
                 &item.content,
@@ -2200,7 +2219,7 @@ mod tests {
             LiveContent::SessionHeader { .. }
         ));
         assert_eq!(
-            state.screen().model,
+            state.screen().model(),
             "opencode/deepseek-v4-flash-free",
             "the model survives the clear"
         );

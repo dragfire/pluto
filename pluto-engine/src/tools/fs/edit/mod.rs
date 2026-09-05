@@ -193,32 +193,16 @@ fn edit_batch(
     // unrepresentable. The guards live until this function returns.
     let mut ordered: Vec<&WorkspacePath> = requests.iter().map(|request| &request.target).collect();
     ordered.sort_unstable_by(|left, right| left.as_path().cmp(right.as_path()));
-    // Checked *here*, in the function that would otherwise hang, and not in the
-    // caller that assembles the batch.
-    //
-    // `mutation_lock` returns the same non-reentrant mutex for a given path, so
-    // a batch naming one file twice locks it twice on this thread and deadlocks
-    // — no error, no timeout, the worker simply never returns. That is a far
-    // worse failure than the one the duplicate itself would cause (two entries
-    // each resolve against the pre-image and then splice over one another, so
-    // the second rename silently discards the first entry's edits). This check
-    // guarded only the second problem while it lived one layer up in `execute`,
-    // and removing it there — as a mutation test did — hung the suite rather
-    // than failing it. Sorted, so duplicates are adjacent.
+    // Reject duplicate targets at the lock boundary: otherwise two entries
+    // splice the same pre-image and the second rename discards the first edit.
     if let Some(pair) = ordered.windows(2).find(|pair| pair[0] == pair[1]) {
         anyhow::bail!(
             "{} appears twice in files; put all of its hunks in one entry",
             pair[0].as_path().display()
         );
     }
-    // Deduplicated even though the check above has already refused the only
-    // input that could produce a duplicate. The two guards answer different
-    // questions and must not be collapsed into one: the check is about
-    // *correctness* (two entries splice over each other, so the second rename
-    // discards the first), and this is about *liveness*. Removing the check
-    // should cost a wrong answer, not a hung worker — and it did hang, on the
-    // mutation that removed it, because a lock taken twice on one thread never
-    // returns. Liveness by construction, correctness by check.
+    // A non-reentrant mutex locked twice on one thread deadlocks. The check
+    // above guards correctness; deduplication independently guards liveness.
     ordered.dedup_by(|left, right| left.as_path() == right.as_path());
     let locks: Vec<_> = ordered
         .iter()

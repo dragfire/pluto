@@ -151,7 +151,7 @@ impl InlineViewport {
     pub fn reclaim_vacated_live_rows(&mut self, size: Size, live_rows: usize, top: u16) -> usize {
         let height = size.height.max(1);
         let top = top.min(height.saturating_sub(1));
-        let visible = (live_rows as u16).min(height.saturating_sub(top));
+        let visible = capped_u16(live_rows).min(height.saturating_sub(top));
         self.area = Rect::new(0, top, size.width, visible);
         self.last_screen_size = size;
         live_rows.saturating_sub(visible as usize)
@@ -178,8 +178,8 @@ impl InlineViewport {
         let overflow = (current_top as usize)
             .saturating_add(live_rows)
             .saturating_sub(height as usize);
-        let y = current_top.saturating_sub(overflow as u16);
-        let visible = live_rows.min(height as usize) as u16;
+        let y = current_top.saturating_sub(capped_u16(overflow));
+        let visible = capped_u16(live_rows.min(height as usize));
         self.area = Rect::new(0, y, size.width, visible);
         self.last_screen_size = size;
         let bottom = y.saturating_add(visible.saturating_sub(1));
@@ -194,9 +194,9 @@ impl InlineViewport {
         let floor = self.shell_floor.min(height - 1);
         // The live block pins at the bottom once the transcript occupies the
         // whole screen (max top). Until then it tracks the cement cursor.
-        let max_top = height.saturating_sub((live_rows as u16).min(height));
-        let top = (self.cement_rows as u16).clamp(floor.min(max_top), max_top);
-        let visible = (live_rows as u16).min(height.saturating_sub(top));
+        let max_top = height.saturating_sub(capped_u16(live_rows).min(height));
+        let top = capped_u16(self.cement_rows).clamp(floor.min(max_top), max_top);
+        let visible = capped_u16(live_rows).min(height.saturating_sub(top));
         let clipped = live_rows.saturating_sub(visible as usize);
         self.area = Rect::new(0, top, size.width, visible);
         self.last_screen_size = size;
@@ -204,14 +204,21 @@ impl InlineViewport {
     }
 }
 
+/// Cap a row or cell count at the terminal protocol's coordinate limit.
+/// Saturation must precede layout arithmetic; truncation can wrap a large
+/// transcript back to the top of the screen.
+pub fn capped_u16(value: usize) -> u16 {
+    u16::try_from(value).unwrap_or(u16::MAX)
+}
+
 /// Display width of a character in cells (0 for combining, 2 for wide).
 pub fn char_width(c: char) -> u16 {
-    UnicodeWidthChar::width(c).unwrap_or(1) as u16
+    capped_u16(UnicodeWidthChar::width(c).unwrap_or(1))
 }
 
 /// Display width of a string in cells.
 pub fn str_width(s: &str) -> u16 {
-    UnicodeWidthStr::width(s) as u16
+    capped_u16(UnicodeWidthStr::width(s))
 }
 
 /// Width available to an inline main-buffer UI.
@@ -229,6 +236,18 @@ pub const fn inline_content_width(terminal_width: u16) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn large_transcripts_do_not_wrap_terminal_coordinates() {
+        let size = super::Size::new(80, 24);
+        let mut viewport = super::InlineViewport::new(size, super::Position::new(0, 0));
+        assert_eq!(viewport.layout(size, 3, 65_536), 0);
+        assert_eq!(viewport.area().y, 21);
+        assert_eq!(viewport.layout(size, 65_536, 0), 65_536 - 24);
+        assert_eq!(viewport.area(), super::Rect::new(0, 0, 80, 24));
+        assert_eq!(super::str_width(&"x".repeat(65_536)), u16::MAX);
+        assert_eq!(super::str_width(&"x".repeat(65_535)), u16::MAX);
+    }
+
     use super::{
         InlineViewport, Position, Rect, Size, char_width, inline_content_width, str_width,
     };

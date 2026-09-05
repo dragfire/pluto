@@ -296,34 +296,10 @@ pub async fn run() -> Result<()> {
     }
 }
 
-/// Refresh a stale model catalog in the background, for the *next* launch.
-///
-/// Best-effort. It deliberately does not swap the running session's catalog:
-/// the provider registry is built once from those descriptors, so offering
-/// newly-synced models mid-session would put entries in the picker that the
-/// registry cannot resolve and that every switch would reject. Writing the
-/// cache and letting the next launch pick it up is the version of this that
-/// cannot be wrong. `pluto models sync` remains the way to refresh on demand.
-///
-/// Startup never waits on it. Fetching the catalog synchronously at launch is
-/// exactly the three-second network dependency this change removed.
-///
-/// The handle is returned rather than dropped so `run_app` can hand it to
-/// `RuntimeSession::own_task`. It used to be detached, which let a quit report
-/// a clean shutdown while this was still fetching and writing.
-///
-/// It races `cancel` for the same reason the message bridge and tick source do,
-/// and here the reason is user-visible: quit runs `shutdown` *before*
-/// `disable_raw_mode`, so a task that ignored the signal would hold the
-/// terminal in raw mode for the whole `SHUTDOWN_JOIN_TIMEOUT` and then be
-/// reported as an unclean abort on an ordinary quit. Dropping the fetch
-/// mid-flight costs nothing: the refresh is for the *next* launch, and
-/// `models::store` writes through a temporary and persists, so an abandoned
-/// refresh leaves the previous cache intact.
-///
-/// The config is re-read inside the task rather than borrowed: `EngineConfig`
-/// is not `Clone`, and one more file read is nothing beside the request that
-/// follows it.
+/// Refresh the catalog cache for the next launch without delaying startup.
+/// The running catalog and provider registry must remain paired, so this task
+/// only updates disk. `RuntimeSession` owns the handle and cancels it on quit;
+/// atomic cache replacement leaves the previous cache intact if cancelled.
 fn spawn_catalog_refresh(
     cache: &pluto_engine::models::ModelsFile,
     mut cancel: tokio::sync::watch::Receiver<bool>,

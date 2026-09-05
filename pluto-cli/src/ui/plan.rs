@@ -149,7 +149,9 @@ impl PlanHandoffState {
     }
 
     pub fn move_selection(&mut self, delta: i32) {
-        self.selected = (self.selected as i32 + delta).rem_euclid(3) as usize;
+        #[allow(clippy::cast_possible_truncation)] // remainder is in 0..3
+        let step = delta.rem_euclid(3) as usize;
+        self.selected = (self.selected + step) % 3;
     }
 
     pub fn select(&mut self, index: usize) {

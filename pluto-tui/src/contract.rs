@@ -27,7 +27,15 @@ pub enum Key {
     Right,
     Ctrl(char),
     Alt(char),
-    Noop,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Delete,
+    Insert,
+    Function(u8),
+    ShiftLeft,
+    ShiftRight,
 }
 
 /// A state machine that returns effects for its application shell to execute.

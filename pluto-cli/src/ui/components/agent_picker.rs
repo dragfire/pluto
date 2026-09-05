@@ -14,7 +14,7 @@ impl RegionView for AgentPickerView {
         let Some(picker) = ctx.env.screen.agent_picker() else {
             return;
         };
-        let active = &ctx.env.screen.agent;
+        let active = &ctx.env.screen.agent();
         let availability = ctx.env.screen.agent_picker_availability();
         render_unified_header(
             ctx,

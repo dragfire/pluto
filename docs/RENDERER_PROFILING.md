@@ -66,21 +66,21 @@ renderers.
 Run the optimized benchmark:
 
 ```bash
-cargo bench -p pluto-cli --bench renderers
+cargo bench -p pluto-cli --features bench --bench renderers
 ```
 
 Run one group or workload:
 
 ```bash
-cargo bench -p pluto-cli --bench renderers -- 'renderer/stages'
-cargo bench -p pluto-cli --bench renderers -- 'markdown'
+cargo bench -p pluto-cli --features bench --bench renderers -- 'renderer/stages'
+cargo bench -p pluto-cli --features bench --bench renderers -- 'markdown'
 ```
 
 Save and compare baselines:
 
 ```bash
-cargo bench -p pluto-cli --bench renderers -- --save-baseline before
-cargo bench -p pluto-cli --bench renderers -- --baseline before
+cargo bench -p pluto-cli --features bench --bench renderers -- --save-baseline before
+cargo bench -p pluto-cli --features bench --bench renderers -- --baseline before
 ```
 
 Criterion warms each group for two seconds, takes at least 40 end-to-end or 60
@@ -108,7 +108,7 @@ more stable than wall-clock timing in CI but requires Valgrind and therefore a
 supported Linux environment.
 
 ```bash
-cargo bench -p pluto-cli --bench instructions
+cargo bench -p pluto-cli --features bench --bench instructions
 ```
 
 The suite compares legacy and new end-to-end rendering for the keystroke and
@@ -134,7 +134,7 @@ Use Instruments Time Profiler locally for native macOS call stacks.
 Run:
 
 ```bash
-cargo bench -p pluto-cli --bench allocations
+cargo bench -p pluto-cli --features bench --bench allocations
 ```
 
 The DHAT allocator is active only in this benchmark executable. Workload setup
@@ -185,7 +185,7 @@ Recommended gates:
 Every PR:
   cargo test -p pluto-cli
   cargo clippy -p pluto-cli --all-targets -- -D warnings
-  cargo bench -p pluto-cli --no-run
+  cargo bench -p pluto-cli --features bench --no-run
 
 Dedicated stable Linux performance runner:
   Criterion baseline comparison

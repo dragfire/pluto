@@ -464,11 +464,12 @@ fn stream_turn(stream: &mut TcpStream, turn: Option<&Turn>) -> Result<()> {
         send(stream, &finish("stop"))?;
     } else {
         for (index, call) in turn.tool_calls.iter().enumerate() {
+            let index = u32::try_from(index).context("too many tool calls in the recorded turn")?;
             // Id and name first, arguments in a second delta: that is how a
             // real endpoint splits them, and it is what the assembler is for.
             let opening = ChunkDelta {
                 tool_calls: Some(vec![ChunkToolCall {
-                    index: index as u32,
+                    index,
                     id: Some(call.id.clone()),
                     call_type: None,
                     function: Some(ChunkFunction {
@@ -483,7 +484,7 @@ fn stream_turn(stream: &mut TcpStream, turn: Option<&Turn>) -> Result<()> {
             for piece in chunks_of(&call.args) {
                 let argument = ChunkDelta {
                     tool_calls: Some(vec![ChunkToolCall {
-                        index: index as u32,
+                        index,
                         id: None,
                         call_type: None,
                         function: Some(ChunkFunction {

@@ -91,7 +91,15 @@ impl Behavior for TodoBehavior {
             | Key::ShiftDown
             | Key::Ctrl(_)
             | Key::Alt(_)
-            | Key::Noop
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Delete
+            | Key::Insert
+            | Key::Function(_)
+            | Key::ShiftLeft
+            | Key::ShiftRight
             | Key::Esc => {}
         }
         Vec::new()
@@ -166,9 +174,9 @@ impl View<&TodoState> for ComposerView {
         for row in &rows {
             ctx.push_plain(Region::InputContent, row, None);
         }
-        ctx.caret_column = rows
-            .last()
-            .map(|row| unicode_width::UnicodeWidthStr::width(row.as_str()) as u16);
+        ctx.caret_column = rows.last().map(|row| {
+            pluto_tui::geometry::capped_u16(unicode_width::UnicodeWidthStr::width(row.as_str()))
+        });
     }
 }
 
@@ -209,7 +217,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{TodoEvent, TodoState, layout};
-    use pluto_tui::contract::{Key, Reducer, UiEvent};
+    use pluto_tui::contract::{Reducer, UiEvent};
     use pluto_tui::driver::FrameDriver;
     use pluto_tui::frame::FrameCompiler;
     use pluto_tui::geometry::{Position, Size};
@@ -224,14 +232,23 @@ mod tests {
             "ship framework".into(),
             "write docs".into(),
         ])));
-        for key in [
-            Key::Char('t'),
-            Key::Char('e'),
-            Key::Char('s'),
-            Key::Char('t'),
-        ] {
+        for character in "test".chars() {
+            let event = crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(character),
+                crossterm::event::KeyModifiers::NONE,
+            );
+            let key = pluto_tui::input::translate_key(event).expect("character press");
             state.reduce(UiEvent::Key(key));
         }
+        assert_eq!(state.editing, "test");
+        let control = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('a'),
+            crossterm::event::KeyModifiers::CONTROL,
+        );
+        state.reduce(UiEvent::Key(
+            pluto_tui::input::translate_key(control).unwrap(),
+        ));
+        assert_eq!(state.editing, "test", "control keys must not insert text");
 
         let theme = Theme::dark();
         let size = Size::new(40, 8);

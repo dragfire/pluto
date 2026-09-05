@@ -150,12 +150,11 @@ its own limits.
 
 `AgentInput::AgentSwitchRequested` is intercepted at the top of `run_loop`
 *before* the FSM and never produces a transition. In `Idle`/`Faulted` it applies
-immediately (`AgentSwitchAccepted`); otherwise it is held in a `run_loop`-local
-`Option` and applied at the next `Idle` (`AgentSwitchQueued`, then
+immediately (`AgentSwitchAccepted`); otherwise it is held in `TurnState::pending_agent` and applied at the next `Idle` (`AgentSwitchQueued`, then
 `AgentSwitchAccepted`). Deferring keeps one turn under one system prompt and one
 tool allowlist. Each provider request declares its attached tool definitions
 authoritative over capability claims retained from an earlier agent in durable
-history. The queue is a loop local rather than persisted state, because a
+history. The queue is actor-owned rather than persisted state, because a
 turn-scoped intent stored in `agent_states` would come back to life after an
 unrelated restart.
 
@@ -200,18 +199,21 @@ the durable history is provider-valid and no cancelled work remains alive.
 ```
 
 - `Idle` — no turn in progress.
-- `AwaitingLlm { phase }` — an LLM stream is in flight (`spawn_llm_task`); `phase` is a data field (`Connecting` / `Streaming` / `Reasoning`), not a separate state — this collapsed a former three-state `Thinking`/`Streaming`/`Reasoning` split because the transition arms were identical (see the doc comment above `AgentState` in `agent/protocol.rs`).
+- `AwaitingLlm { phase }` — an LLM stream is in flight (`spawn_llm_task`); `phase` is a data field (`Connecting` / `Streaming` / `Reasoning`), not a separate state (all phases share the same protocol transitions).
 - `AwaitingApproval { request_id, calls, approval_reasons }` — the exact tool-call batch is persisted while a frontend asks whether its host-bound calls may run. A stale response with another request id is ignored. The TUI resolves the batch together; ACP resolves each retained call independently, so sibling calls can be allowed, denied, or remembered for the session without changing one another.
 - `ExecutingTools { pending }` — one or more tool calls running concurrently; `pending` is the set of call IDs not yet reported back.
 - `Faulted(String)` — recoverable failure (network error, unknown provider, a tool call outside the agent's `ToolFilter`). A `Prompt` while `Faulted` starts a fresh turn. Budget exhaustion is deliberately *not* here: an operation that used its allowance did not fail, so it persists its partial work and returns to `Idle` with an `AgentEvent::BudgetExhausted` instead (see `agent::budget`).
 
 There is no generic confirmation state for every tool and no separate `Thinking`/`Finished` state. Approval is deliberately narrower: only a tool declaring `ExecutionRequirement::HostApproval` enters `AwaitingApproval`.
 
-Pure transition logic lives in the standalone `transition(state, input) -> state` function (`agent/fsm.rs`), performing no I/O. `AgentRunner::run_loop` (`agent/runner.rs`) drives it: it receives `AgentInput` on an mpsc channel, calls `transition`, persists the new state through the private history boundary only when the state's *variant* changes (not on `phase` changes within `AwaitingLlm`), and reacts to the previous/next state pair to spawn background tasks or emit `AgentEvent`s.
+Pure transition logic lives in `transition(state, input) -> state` (`agent/fsm.rs`) and performs no I/O. `AgentRunner::run_loop` receives inputs and delegates control handling, transition planning, budget checks, and task dispatch. `TurnState` owns the live `AgentPhase<ToolTasks>`; only its `ExecutingTools` variant carries the task map. The persisted `AgentState` is an `AgentPhase<HashSet<ToolCallId>>`, projected from the live handles for the transition table and history boundary. Pending IDs are not retained as a second live collection. State variant changes are persisted before their effects; LLM phase changes remain transient.
+
+Provider reloads publish one immutable registry/resolver snapshot under one lock. Resolution retains that snapshot across the callback and provider validation, so callbacks run without a lock and cannot observe mixed generations. Existing requests retain their provider `Arc`.
 
 ## Tool dispatch: concurrent `tokio::spawn`, not `futures::join_all`
 
-When `LlmCompleted` carries a non-empty `calls` list, `run_loop` emits one `AgentEvent::ToolBatch` announcing the whole batch, then calls `self.spawn_tool_task(...)` **once per call** (`agent/runner.rs`, the `AwaitingLlm -> ExecutingTools` arm), each producing its own `tokio::task::JoinHandle` stored in a `HashMap<ToolCallId, JoinHandle>`. This is not `futures::join_all` — the old document's claim was wrong on the specific primitive. The practical difference matters: because each call is an independently-tracked task, `CancelRequested` can `.abort()` each handle individually (`run_loop`'s `ExecutingTools` cancel arm), rather than needing the whole joined future to resolve.
+When `LlmCompleted` carries a non-empty `calls` list, dispatch emits one `AgentEvent::ToolBatch` before spawning each call independently. `ExecutingTools.pending` owns the `HashMap<ToolCallId, AbortOnDropHandle<Result<()>>>`; cancellation aborts and joins those tasks for descendant-process cleanup. Dropping the actor also aborts its owned tasks.
+
 
 Each `spawn_tool_task` emits `ToolStarted`, calls `ToolRegistry::execute_call` with an unforgeable-in-downstream-crates `ExecutionGrant`, persists the result as a `Role::Tool` message, emits `ToolResult`, and reports `ToolCompleted`/`ToolFailed` back on the input channel. Persistence precedes the result event so cancellation cannot misclassify a completed call. `run_loop` first applies the static `ToolFilter`, then asks each tool for its execution requirement. A batch containing host-bound calls is retained in `AwaitingApproval`; the TUI can resolve it with `ApprovalResolved`, while ACP uses `ApprovalCallResolved` so each exact retained call gets its own grant.
 

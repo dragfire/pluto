@@ -94,7 +94,7 @@ mod tests {
         screen
             .transcript_mut()
             .push_cemented_for_test(CementedItem::new(2, LiveContent::Echo("world".to_string())));
-        screen.input = "hi".to_string();
+        screen.set_input("hi".to_string());
         screen
     }
 

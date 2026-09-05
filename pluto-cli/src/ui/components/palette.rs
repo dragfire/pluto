@@ -419,7 +419,23 @@ impl Behavior for PaletteBehavior {
                 screen.palette_enter_with_registry(registry);
             }
             Key::Tab => complete(screen, registry),
-            _ => {}
+            Key::Char(_)
+            | Key::Backspace
+            | Key::Enter
+            | Key::BackTab
+            | Key::ShiftUp
+            | Key::ShiftDown
+            | Key::Ctrl(_)
+            | Key::Alt(_)
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Delete
+            | Key::Insert
+            | Key::Function(_)
+            | Key::ShiftLeft
+            | Key::ShiftRight => {}
         }
         Vec::new()
     }

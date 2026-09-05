@@ -36,7 +36,7 @@ pub(crate) fn render_session_update(message: &str, width: u16, theme: &Theme) ->
 fn render_wide(session_id: &str, model: &str, tip: &str, width: u16, theme: &Theme) -> Vec<Row> {
     let width = usize::from(width);
     // `╭` + left column + `┬` + right column + `╮` is exactly `width`.
-    let right_width = width.saturating_sub(LOGO_WIDTH + 3).max(1) as u16;
+    let right_width = pluto_tui::geometry::capped_u16(width.saturating_sub(LOGO_WIDTH + 3).max(1));
     let metadata_width = right_width.saturating_sub(1).max(1);
     let face = if theme.is_light() {
         "○  >_  ○"
@@ -100,7 +100,7 @@ fn render_wide(session_id: &str, model: &str, tip: &str, width: u16, theme: &The
         rows.push(line);
     }
     rows.push(vec![styled(&bottom, theme.muted)]);
-    rows.extend(tip_rows(tip, width as u16, theme));
+    rows.extend(tip_rows(tip, pluto_tui::geometry::capped_u16(width), theme));
     rows
 }
 

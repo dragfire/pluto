@@ -927,6 +927,67 @@ mod run_loop_integration {
             .expect("the reloaded provider is selectable");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selection_keeps_one_provider_generation_during_reload() {
+        let store = Arc::new(History::in_memory().await.unwrap());
+        let (runner, _, _, _events) = build_runner_with_store(
+            "old",
+            Arc::new(MockProvider::new("old", vec![])),
+            vec![],
+            ExecutionContext::with_test_policy(std::env::current_dir().unwrap()),
+            store,
+        )
+        .await;
+        let spec = |provider: &str| -> Arc<dyn Agent> {
+            Arc::new(AgentSpec {
+                name: "test".into(),
+                provider: provider.into(),
+                system_prompt: "test".into(),
+                tools: ToolFilter::All,
+                budget: PromptTurnBudget::default(),
+                max_history_bytes: None,
+            })
+        };
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let mut old = LlmProviderRegistry::new();
+        old.register("old", Arc::new(MockProvider::new("old", vec![])));
+        runner.reload_providers(
+            old,
+            Arc::new(move |_| {
+                entered_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                Ok(spec("old"))
+            }),
+        );
+        let selecting = {
+            let runner = runner.clone();
+            tokio::spawn(async move { runner.set_model("old").await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut new = LlmProviderRegistry::new();
+        new.register("new", Arc::new(MockProvider::new("new", vec![])));
+        runner.reload_providers(new, Arc::new(move |_| Ok(spec("new"))));
+        release_tx.send(()).unwrap();
+        selecting
+            .await
+            .unwrap()
+            .expect("in-flight resolution retains its registry");
+        runner
+            .set_model("new")
+            .await
+            .expect("later resolutions use the new generation");
+    }
+
     /// A budget too small to hold a system prompt plus one user message cannot
     /// produce a working turn: trimming succeeds and the model is handed an
     /// empty conversation, so the failure is silent rather than loud. Startup

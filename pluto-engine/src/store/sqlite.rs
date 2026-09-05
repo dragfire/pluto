@@ -509,7 +509,7 @@ impl HistoryStore for SqliteStore {
             .into_iter()
             .map(|(id, messages, opening_prompt, workspace)| SessionSummary {
                 id,
-                messages: messages.max(0) as usize,
+                messages: usize::try_from(messages.max(0)).unwrap_or(usize::MAX),
                 opening_prompt: opening_prompt.unwrap_or_default(),
                 workspace: workspace.map(WorkspaceKey::from),
             })
