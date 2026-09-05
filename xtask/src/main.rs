@@ -296,7 +296,7 @@ fn check_framework_boundary() -> Result<(), String> {
         let contents = std::fs::read_to_string(&entry)
             .map_err(|error| format!("reading {}: {error}", entry.display()))?;
         for (number, line) in contents.lines().enumerate() {
-            if let Some(name) = FORBIDDEN.iter().find(|name| line.contains(**name)) {
+            if let Some(name) = FORBIDDEN.iter().find(|name| contains_word(line, name)) {
                 offenders.push(format!("{}:{}: {name}", entry.display(), number + 1));
             }
         }
@@ -309,6 +309,27 @@ fn check_framework_boundary() -> Result<(), String> {
          The framework may not know what a Screen is; move the coupling into pluto-cli.",
         offenders.join("\n    ")
     ))
+}
+
+/// Whether `line` names `word` as a whole identifier rather than as a fragment
+/// of a longer one.
+///
+/// A plain `contains` was the same check for as long as `pluto-tui` had no
+/// input code, then rejected crossterm's `KeyCode::PrintScreen` — a name the
+/// framework is entitled to. Matching the word rather than the substring is
+/// what `pluto-tui/AGENTS.md` documents this check as doing; the two only
+/// disagreed because nothing had exercised the difference. Hand-rolled because
+/// this crate takes no dependencies: the gate has to run when the workspace
+/// does not compile.
+fn contains_word(line: &str, word: &str) -> bool {
+    let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let bytes = line.as_bytes();
+    line.match_indices(word).any(|(start, _)| {
+        let end = start + word.len();
+        let before = start == 0 || !is_ident(bytes[start - 1]);
+        let after = end == bytes.len() || !is_ident(bytes[end]);
+        before && after
+    })
 }
 
 fn walk(root: &str) -> Result<Vec<std::path::PathBuf>, String> {
@@ -340,6 +361,38 @@ fn command_line(step: &Step) -> String {
 
 fn elapsed(since: Instant) -> f64 {
     since.elapsed().as_secs_f64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_word;
+
+    #[test]
+    fn the_boundary_check_reads_identifiers_not_substrings() {
+        // The case that sent a real fix the wrong way: an exhaustive crossterm
+        // match was replaced with a catch-all to get past this check.
+        assert!(!contains_word("        | KeyCode::PrintScreen", "Screen"));
+        assert!(!contains_word("let screenful = rows;", "Screen"));
+        assert!(!contains_word("struct ScreenReader;", "Screen"));
+        // Still caught, which is the whole point of the check.
+        assert!(contains_word("use crate::ui::screen::Screen;", "Screen"));
+        assert!(contains_word("fn draw(screen: &Screen) {", "Screen"));
+        assert!(contains_word(
+            "    registry: CommandRegistry,",
+            "CommandRegistry"
+        ));
+        assert!(contains_word(
+            "cement_live_separator(&mut frame);",
+            "cement_live_separator"
+        ));
+    }
+
+    #[test]
+    fn a_word_at_either_end_of_the_line_still_matches() {
+        assert!(contains_word("Screen", "Screen"));
+        assert!(contains_word("Screen,", "Screen"));
+        assert!(contains_word("&Screen", "Screen"));
+    }
 }
 
 // deliberate fmt break
