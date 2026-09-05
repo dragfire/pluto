@@ -45,6 +45,8 @@ mod agent;
 #[cfg(test)]
 pub(crate) mod test_api;
 
+mod token_meter;
+
 /// After this much silence, a rendered activity state must describe the lack
 /// of a model update rather than keep animating as though work were observable.
 /// This is presentation-only; the engine's independently configurable watchdog
@@ -778,9 +780,6 @@ impl StatusLineConfig {
     }
 }
 
-/// Default context window (tokens) used when no configured limit is supplied.
-pub const DEFAULT_CONTEXT_LIMIT: u32 = 200_000;
-
 /// Body-line budget for an opaque `ToolComplete` item. Longer bodies are
 /// truncated at render time (see `components::transcript::render_tool`); the
 /// full output is reachable via `/expand` / `ctrl+o`, which cements a new
@@ -1154,16 +1153,14 @@ pub struct Screen {
     /// Cemented scrollback, the live region, and the bookkeeping that governs
     /// what may cross between them. See `ui::transcript`.
     transcript: Transcript,
-    /// Prompt tokens of the most recent call — how full the model's context
-    /// window currently is. Distinct from `input_tokens`, which totals the
-    /// session's spend.
-    context_tokens: u64,
+    /// Token accounting for the status line — how full the model's context
+    /// window is, the session's cumulative spend, and the ceiling it divides
+    /// by. See `token_meter`.
+    tokens: token_meter::TokenMeter,
     input: String,
     pending_steers: Vec<PendingSteer>,
     steer_notice: Option<String>,
     restored_steer_prefix_bytes: usize,
-    input_tokens: u64,
-    output_tokens: u64,
     /// The active agent's name, shown in the status line and persisted as
     /// `[agent] active` on switch. Unlike the `Mode` enum it replaced, this is
     /// only ever set from an engine `AgentSwitchAccepted` — the UI never
@@ -1205,7 +1202,6 @@ pub struct Screen {
     /// onto each activity call so its row can drop the shared prefix.
     statusline: StatusLineConfig,
     statusline_draft: Option<StatusLineConfig>,
-    context_limit: u32,
     tick: usize,
     /// Turn-relative tick at which the current reasoning window opened. It is
     /// separate from `tick` because a provider may connect and run tools for a
@@ -1297,17 +1293,17 @@ impl Screen {
         self.tick = tick;
     }
     pub fn set_input_tokens(&mut self, tokens: u64) {
-        self.input_tokens = tokens;
+        self.tokens.set_input_tokens(tokens);
     }
 
     pub fn context_tokens(&self) -> u64 {
-        self.context_tokens
+        self.tokens.context_tokens()
     }
     pub fn input_tokens(&self) -> u64 {
-        self.input_tokens
+        self.tokens.input_tokens()
     }
     pub fn output_tokens(&self) -> u64 {
-        self.output_tokens
+        self.tokens.output_tokens()
     }
     pub fn agent(&self) -> &str {
         &self.agent
@@ -1322,7 +1318,7 @@ impl Screen {
         self.statusline
     }
     pub fn context_limit(&self) -> u32 {
-        self.context_limit
+        self.tokens.context_limit()
     }
     pub fn tick_count(&self) -> usize {
         self.tick
@@ -1337,13 +1333,11 @@ impl Screen {
     pub fn new() -> Self {
         Self {
             transcript: Transcript::default(),
-            context_tokens: 0,
+            tokens: token_meter::TokenMeter::new(),
             input: String::new(),
             pending_steers: Vec::new(),
             steer_notice: None,
             restored_steer_prefix_bytes: 0,
-            input_tokens: 0,
-            output_tokens: 0,
             agent: "build".to_string(),
             queued_agent: None,
             agent_choices: Vec::new(),
@@ -1363,7 +1357,6 @@ impl Screen {
             layout: UiLayout::Transcript,
             statusline: StatusLineConfig::default(),
             statusline_draft: None,
-            context_limit: DEFAULT_CONTEXT_LIMIT,
             tick: 0,
             reasoning_started_tick: None,
             model_updated_tick: None,
@@ -1567,9 +1560,7 @@ impl Screen {
     /// `apply_config`, never a reducer transition. Zero is ignored: a meter
     /// divided by nothing reports every session as full.
     pub fn set_context_limit(&mut self, tokens: u32) {
-        if tokens > 0 {
-            self.context_limit = tokens;
-        }
+        self.tokens.set_context_limit(tokens);
     }
 
     pub fn set_auto_approve(&mut self, enabled: bool) {
@@ -4361,9 +4352,9 @@ mod tests {
     fn context_limit_ignores_a_zero_window() {
         let mut screen = Screen::new();
         screen.set_context_limit(128_000);
-        assert_eq!(screen.context_limit, 128_000);
+        assert_eq!(screen.context_limit(), 128_000);
         screen.set_context_limit(0);
-        assert_eq!(screen.context_limit, 128_000);
+        assert_eq!(screen.context_limit(), 128_000);
     }
 
     /// ctrl+o reaches thinking too: a reasoning block the 3-row window clips

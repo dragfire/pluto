@@ -31,11 +31,11 @@ pub(crate) trait ScreenTestExt {
 
 impl ScreenTestExt for Screen {
     fn set_output_tokens(&mut self, tokens: u64) {
-        self.output_tokens = tokens;
+        self.tokens.set_output_tokens(tokens);
     }
 
     fn set_context_tokens(&mut self, tokens: u64) {
-        self.context_tokens = tokens;
+        self.tokens.set_context_tokens(tokens);
     }
 
     fn transcript_mut(&mut self) -> &mut Transcript {

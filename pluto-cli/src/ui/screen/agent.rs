@@ -331,8 +331,6 @@ impl Screen {
     }
 
     pub fn on_usage(&mut self, input_tokens: u64, output_tokens: u64) {
-        self.context_tokens = input_tokens;
-        self.input_tokens = self.input_tokens.saturating_add(input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(output_tokens);
+        self.tokens.record_usage(input_tokens, output_tokens);
     }
 }
