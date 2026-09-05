@@ -45,6 +45,7 @@ mod agent;
 #[cfg(test)]
 pub(crate) mod test_api;
 
+mod statusline;
 mod token_meter;
 
 /// After this much silence, a rendered activity state must describe the lack
@@ -1197,11 +1198,9 @@ pub struct Screen {
     /// router — in opposite orders. See `ui::modal`.
     modals: ModalStack,
     pending_model_switch: Option<ModelSwitchIntent>,
-    layout: UiLayout,
-    /// The workspace every tool call in this session resolves against, stamped
-    /// onto each activity call so its row can drop the shared prefix.
-    statusline: StatusLineConfig,
-    statusline_draft: Option<StatusLineConfig>,
+    /// Status-line configuration, its editor draft, and the transcript/zen
+    /// layout the line belongs to. See `statusline`.
+    statusline: statusline::StatuslineState,
     tick: usize,
     /// Turn-relative tick at which the current reasoning window opened. It is
     /// separate from `tick` because a provider may connect and run tools for a
@@ -1312,10 +1311,10 @@ impl Screen {
         &self.model
     }
     pub fn layout(&self) -> UiLayout {
-        self.layout
+        self.statusline.layout()
     }
     pub fn statusline(&self) -> StatusLineConfig {
-        self.statusline
+        self.statusline.config()
     }
     pub fn context_limit(&self) -> u32 {
         self.tokens.context_limit()
@@ -1327,7 +1326,7 @@ impl Screen {
         self.agent = name;
     }
     pub fn set_statusline(&mut self, config: StatusLineConfig) {
-        self.statusline = config;
+        self.statusline.set_config(config);
     }
 
     pub fn new() -> Self {
@@ -1354,9 +1353,7 @@ impl Screen {
             session_id: String::new(),
             modals: ModalStack::default(),
             pending_model_switch: None,
-            layout: UiLayout::Transcript,
-            statusline: StatusLineConfig::default(),
-            statusline_draft: None,
+            statusline: statusline::StatuslineState::new(),
             tick: 0,
             reasoning_started_tick: None,
             model_updated_tick: None,
@@ -2169,10 +2166,7 @@ impl Screen {
             .is_some_and(|palette| palette.statusline_editor && !palette.dismissed)
     }
     pub fn statusline_visible(&self, status: StatusLine) -> bool {
-        let configured = self
-            .statusline_draft
-            .unwrap_or(self.statusline)
-            .is_visible(status);
+        let configured = self.statusline.effective().is_visible(status);
         // Hiding the automatic-approval indicator would make a security
         // boundary invisible. It remains rendered while active even when an
         // older persisted statusline preference omitted the new segment.
@@ -2180,40 +2174,33 @@ impl Screen {
     }
     pub fn statusline_toggle(&mut self) {
         let selected = self.palette.as_ref().map_or(0, |palette| palette.selected);
-        let mut draft = self.statusline_draft.unwrap_or(self.statusline);
-        let status = draft.at(selected);
-        draft.set(status, !draft.is_visible(status));
-        self.statusline_draft = Some(draft);
+        self.statusline.toggle_at(selected);
     }
     pub fn statusline_reorder(&mut self, delta: isize) {
         let Some(palette) = self.palette.as_mut() else {
             return;
         };
-        let mut draft = self.statusline_draft.unwrap_or(self.statusline);
-        draft.move_entry(&mut palette.selected, delta);
-        self.statusline_draft = Some(draft);
+        self.statusline.move_entry(&mut palette.selected, delta);
     }
     pub fn statusline_order(&self) -> impl Iterator<Item = StatusLine> {
-        self.statusline_draft.unwrap_or(self.statusline).order()
+        self.statusline.effective().order()
     }
     pub fn statusline_commit(&mut self) {
-        if let Some(draft) = self.statusline_draft.take() {
-            self.statusline = draft;
-        }
+        self.statusline.commit();
         self.prompt_history.reset_browsing();
         self.palette = None;
         self.input.clear();
     }
 
     pub fn statusline_cancel(&mut self) {
-        self.statusline_draft = None;
+        self.statusline.cancel_edit();
         self.prompt_history.reset_browsing();
         self.palette = None;
         self.input.clear();
     }
 
     pub fn open_statusline_editor(&mut self) {
-        self.statusline_draft = Some(self.statusline);
+        self.statusline.open_edit();
         self.prompt_history.reset_browsing();
         self.input = "/statusline ".to_string();
         self.palette = Some(PaletteState {
@@ -2367,7 +2354,7 @@ impl Screen {
 
     /// Close the palette. No-op when already closed.
     pub fn palette_dismiss(&mut self) {
-        self.statusline_draft = None;
+        self.statusline.cancel_edit();
         self.prompt_history.reset_browsing();
         if let Some(palette) = self.palette.as_mut() {
             palette.dismissed = true;
@@ -2411,7 +2398,7 @@ impl Screen {
             }
             CompletionItem::Command(command) => {
                 if command.as_str() == STATUSLINE_COMMAND {
-                    self.statusline_draft = Some(self.statusline);
+                    self.statusline.open_edit();
                     self.prompt_history.reset_browsing();
                     self.input = "/statusline ".to_string();
                     self.palette = Some(PaletteState {
@@ -2498,12 +2485,11 @@ impl Screen {
         self.command_error = None;
     }
     pub fn set_layout(&mut self, layout: UiLayout) -> bool {
-        if self.layout == layout {
-            false
-        } else {
-            self.layout = layout;
+        if self.statusline.set_layout(layout) {
             self.cement_session_update(format!("Layout changed to {}", layout.label()));
             true
+        } else {
+            false
         }
     }
 
@@ -2748,7 +2734,7 @@ impl Screen {
     }
 
     pub fn cycle_layout(&mut self) {
-        self.set_layout(self.layout.cycle());
+        self.set_layout(self.statusline.layout().cycle());
     }
 
     /// Record the active model id (see `.model`). Called at bootstrap and by
@@ -3298,11 +3284,11 @@ mod tests {
     #[test]
     fn layout_cycles_transcript_zen() {
         let mut screen = Screen::new();
-        assert_eq!(screen.layout, UiLayout::Transcript);
+        assert_eq!(screen.layout(), UiLayout::Transcript);
         screen.cycle_layout();
-        assert_eq!(screen.layout, UiLayout::Zen);
+        assert_eq!(screen.layout(), UiLayout::Zen);
         screen.cycle_layout();
-        assert_eq!(screen.layout, UiLayout::Transcript);
+        assert_eq!(screen.layout(), UiLayout::Transcript);
     }
 
     #[test]
