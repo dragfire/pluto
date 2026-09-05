@@ -558,6 +558,7 @@ mod tests {
     use crate::ui::contract::{
         Key, PromptDispatch, Reducer, SessionLaunch, UiCommand, UiEffect, UiEvent, PlutoEvent,
     };
+    use crate::ui::screen::test_api::ScreenTestExt;
     use crate::ui::screen::{ApprovalAction, CementedItem, LiveContent, StatusLine};
     use crate::ui::view;
     use std::time::Duration;

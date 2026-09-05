@@ -11,6 +11,7 @@ use std::rc::Rc;
 use crate::ui::command::test_registry;
 use crate::ui::contract::{Key, Reducer, UiEffect, UiEvent};
 use crate::ui::frame::ScreenCompile;
+use crate::ui::screen::test_api::ScreenTestExt;
 use crate::ui::screen::{ActivityDetail, Screen};
 use crate::ui::state::UiState;
 use crate::ui::test_utils::norm;

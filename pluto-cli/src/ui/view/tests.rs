@@ -9,6 +9,7 @@ use crate::ui::command::test_registry;
 use crate::ui::components::transcript::{render_item, render_tool};
 use crate::ui::contract::Key;
 use crate::ui::provider_setup::ProviderOption;
+use crate::ui::screen::test_api::ScreenTestExt;
 use crate::ui::screen::{
     ActivityDetail, CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLineConfig,
     ToolGroupMember, UiLayout,

@@ -18,9 +18,6 @@ use crate::ui::command::{
 };
 use crate::ui::components::transcript::reasoning_may_clip;
 use crate::ui::toolview::{self, is_truncated};
-
-#[cfg(test)]
-use crate::ui::command::test_registry;
 use pluto_engine::agent::{ApprovalCall, ApprovalDecision, BudgetKind, BudgetUsage, ToolStatus};
 use pluto_engine::agent::{
     MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId, SteerRejection, SteerRequest,
@@ -42,6 +39,11 @@ use crate::ui::task_list::TaskListState;
 use crate::ui::transcript::Transcript;
 
 mod agent;
+
+/// Test-only conveniences (`ScreenTestExt`): bare wrappers over the
+/// `_with_registry` twins plus direct field accessors for test setup.
+#[cfg(test)]
+pub(crate) mod test_api;
 
 /// After this much silence, a rendered activity state must describe the lack
 /// of a model update rather than keep animating as though work were observable.
@@ -1297,14 +1299,6 @@ impl Screen {
     pub fn set_input_tokens(&mut self, tokens: u64) {
         self.input_tokens = tokens;
     }
-    #[cfg(test)]
-    pub fn set_output_tokens(&mut self, tokens: u64) {
-        self.output_tokens = tokens;
-    }
-    #[cfg(test)]
-    pub fn set_context_tokens(&mut self, tokens: u64) {
-        self.context_tokens = tokens;
-    }
 
     pub fn context_tokens(&self) -> u64 {
         self.context_tokens
@@ -1739,13 +1733,6 @@ impl Screen {
         }
     }
 
-    /// Test-only mutable access, for setup that would otherwise have to drive a
-    /// whole turn to reach the state under test.
-    #[cfg(test)]
-    pub(crate) fn transcript_mut(&mut self) -> &mut Transcript {
-        &mut self.transcript
-    }
-
     /// Settle the live region into cement. See `Transcript::cement_live`.
     pub fn cement_live(&mut self) {
         self.transcript.cement_live();
@@ -2063,21 +2050,9 @@ impl Screen {
         )
     }
 
-    #[cfg(test)]
-    pub fn push_char(&mut self, c: char) {
-        let registry = test_registry();
-        self.push_char_with_registry(c, &registry);
-    }
-
     pub fn push_char_with_registry(&mut self, c: char, registry: &CommandRegistry) {
         self.input.push(c);
         self.refresh_palette(registry);
-    }
-
-    #[cfg(test)]
-    pub fn pop_char(&mut self) {
-        let registry = test_registry();
-        self.pop_char_with_registry(&registry);
     }
 
     pub fn pop_char_with_registry(&mut self, registry: &CommandRegistry) {
@@ -2087,12 +2062,6 @@ impl Screen {
 
     /// Replace the whole input buffer and reconcile the palette state. Central
     /// entry point for completing a command or injecting text (paste/controller).
-    #[cfg(test)]
-    pub fn set_input(&mut self, input: impl Into<String>) {
-        let registry = test_registry();
-        self.set_input_with_registry(input, &registry);
-    }
-
     pub fn set_input_with_registry(
         &mut self,
         input: impl Into<String>,
@@ -2269,12 +2238,6 @@ impl Screen {
     /// The currently matching entries at the active group path, or `[]` when
     /// the palette is dismissed or nothing matches. The typed prefix is
     /// matched against root names or submenu leaf slugs.
-    #[cfg(test)]
-    pub fn palette_candidates(&self) -> Vec<CompletionItem> {
-        let registry = test_registry();
-        self.palette_candidates_with_registry(&registry)
-    }
-
     pub fn palette_candidates_with_registry(
         &self,
         registry: &CommandRegistry,
@@ -2373,23 +2336,11 @@ impl Screen {
     }
 
     /// Move the palette selection up (wrap-around). No-op when closed.
-    #[cfg(test)]
-    pub fn palette_up(&mut self) {
-        let registry = test_registry();
-        self.palette_up_with_registry(&registry);
-    }
-
     pub fn palette_up_with_registry(&mut self, registry: &CommandRegistry) {
         self.palette_step(registry, -1);
     }
 
     /// Move the palette selection down (wrap-around). No-op when closed.
-    #[cfg(test)]
-    pub fn palette_down(&mut self) {
-        let registry = test_registry();
-        self.palette_down_with_registry(&registry);
-    }
-
     pub fn palette_down_with_registry(&mut self, registry: &CommandRegistry) {
         self.palette_step(registry, 1);
     }
@@ -2446,12 +2397,6 @@ impl Screen {
         self.palette_candidates_with_registry(registry)
             .get(palette.selected)
             .cloned()
-    }
-
-    #[cfg(test)]
-    pub fn palette_enter(&mut self) -> bool {
-        let registry = test_registry();
-        self.palette_enter_with_registry(&registry)
     }
 
     pub fn palette_enter_with_registry(&mut self, registry: &CommandRegistry) -> bool {
@@ -2521,12 +2466,6 @@ impl Screen {
             }
             CompletionItem::ArgumentValue { .. } => false,
         }
-    }
-
-    #[cfg(test)]
-    pub fn palette_left(&mut self) -> bool {
-        let registry = test_registry();
-        self.palette_left_with_registry(&registry)
     }
 
     pub fn palette_left_with_registry(&mut self, registry: &CommandRegistry) -> bool {
@@ -3076,11 +3015,6 @@ impl Screen {
         self.modals.top()
     }
 
-    #[cfg(test)]
-    pub(crate) fn pending_model_switch(&self) -> Option<&ModelSwitchIntent> {
-        self.pending_model_switch.as_ref()
-    }
-
     /// Route input to the active overlay before any other UI behavior.
     pub(crate) fn handle_overlay_key(&mut self, key: Key) -> Vec<UiEffect> {
         let Some(overlay) = self.modals.overlay_mut() else {
@@ -3273,6 +3207,8 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
+    use super::test_api::ScreenTestExt;
+
     /// Models routinely open by narrating the prompt back. Because the heading
     /// is pinned for the whole segment, such a sentence would sit above the
     /// rail restating what the user typed one line above it.
