@@ -45,6 +45,12 @@ const FAST: &[Step] = &[
             "--locked",
             "--workspace",
             "--all-targets",
+            // `pluto-cli`'s benchmark targets declare `required-features =
+            // ["bench"]`, so without this they are silently not built and a
+            // broken bench passes the gate. Namespaced because this is a
+            // workspace invocation; the per-package steps spell it `bench`.
+            "--features",
+            "pluto-cli/bench",
             "--",
             "-D",
             "warnings",
@@ -74,7 +80,15 @@ const FULL: &[Step] = &[
     cargo("cli all tests", &["test", "--locked", "-p", "pluto-cli"]),
     cargo(
         "cli targets",
-        &["check", "--locked", "-p", "pluto-cli", "--all-targets"],
+        &[
+            "check",
+            "--locked",
+            "-p",
+            "pluto-cli",
+            "--all-targets",
+            "--features",
+            "bench",
+        ],
     ),
     cargo(
         "tui targets",
