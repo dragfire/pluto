@@ -2,14 +2,46 @@
 
 ## Status
 
-**Not started.** Two workstreams left over from the September 2026 review of
-`pluto-cli`, `pluto-tui` and `pluto-engine`. Six findings came out of that
-review; four shipped in `cbb0fa1`, two gate bugs in `184aafa` and `b130346`,
-and the two below were deferred as follow-up rather than merge blockers.
+**Shipped** on `ref/review_1`. Two workstreams left over from the September
+2026 review of `pluto-cli`, `pluto-tui` and `pluto-engine`. Six findings came
+out of that review; four shipped in `cbb0fa1`, two gate bugs in `184aafa` and
+`b130346`, and the two below were deferred as follow-up rather than merge
+blockers. This plan was written after those gate fixes and landed alongside the
+work it describes, which is why it lists them as already done.
 
-Every measurement here was taken at `b130346`. Line numbers drift — re-derive
-them with the commands given rather than trusting them after the first commit
-that touches these files.
+Everything below happened. Steps 1a-1f are complete (`a220909`, `0678b84`,
+`eef374c`, `1101b82`, `b14085e`, `7e9140b`), workstream 2's rule change is
+`f7fd955`, and workstream 3's repair is `b9035de`. The encapsulation invariant
+held throughout: `Screen` has no `pub` fields, and `queued_agent` and
+`reasoning_effort` went further than required — they are now private behind
+`Selection` rather than `pub(crate)`. No golden moved.
+
+**What the decomposition did not achieve.** The plan's landing point was "about
+40-50 methods of genuine cross-cutting coordination rather than 150". State
+moved but surface did not:
+
+| Measure | `b130346` | `7e9140b` |
+| --- | --- | --- |
+| `Screen` fields | 37 | 17 |
+| `impl Screen` production methods | 150 | 150 |
+| `screen.rs` lines | 5313 | 4974 |
+
+Every extracted method gained a 1:1 delegator on `Screen`, some with two hops
+(`palette_up_with_registry` → `palette_step` → `self.palette.step`). `Screen`
+is a pass-through layer *over* the sub-states rather than a thinner
+coordinator, and step 1d's `_with_registry` doubling did not retire — the ten
+pairs still exist, with the bare forms in `ScreenTestExt`. That is not a
+divergence risk today, because each `ScreenTestExt` method is a one-line
+delegation to its twin, but it is the precondition step 1d needed: the tests
+still drive `Screen` rather than the extracted states.
+
+Bringing the method count down is follow-on work and needs the callers to reach
+the sub-states directly — `pluto-cli/src/ui/components/status.rs` and
+`pluto-cli/src/ui/command/dispatch.rs` are the two to start with.
+
+Measurements in the body below were taken at `b130346` and the extraction has
+invalidated them. Re-derive with the commands given rather than trusting the
+numbers.
 
 ## What already shipped, so it is not re-attempted
 
