@@ -285,10 +285,10 @@ fn overlay(
 
 /// The reasoning wire shape a hand-written catalog entry implies.
 ///
-/// Reproduces the provider-name inference request time made for entries
-/// written before the catalog carried an explicit style, so an install that
-/// has not run
-/// `pluto models sync` keeps behaving as it did. New knowledge arrives on
+/// `apply_reasoning_options` takes the style as a parameter rather than
+/// inferring it from the provider name; this function is where that inference
+/// still lives, and it must reproduce it exactly, or an install that has not
+/// run `pluto models sync` changes behavior under it. New knowledge arrives on
 /// synced entries, which carry an explicit style.
 fn derived_reasoning_style(config: &ModelConfig) -> ReasoningStyle {
     let reasons = !config.support_efforts.is_empty()
