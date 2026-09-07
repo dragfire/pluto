@@ -468,6 +468,30 @@ actor, and release the barrier. Assert the final file state, persisted outcome,
 idle/composer state, and behavior of a follow-up request and second process.
 Use deterministic synchronization; a sleep around a tiny write is insufficient.
 
+**Status: fixed.** `MutationSupervisor` on `ExecutionContext` owns the blocking
+workers: `spawn` tracks them, `token` is what they check, and `settle` cancels,
+waits for every in-flight worker, then reopens with a fresh token so the next
+turn is not born cancelled. `write_file` and `edit_file` check the token
+immediately before `atomic_persist`/`commit_all` — after that point the commit
+runs to completion, because a half-applied rename is worse than a late one —
+and the runner calls `settle` after every `halt`: cancellation, shutdown, and
+active-time exhaustion.
+
+Guards: `tools::context::tests::settle_waits_for_a_worker_that_has_already_started`
+parks a worker on a channel barrier, starts `settle`, and asserts it cannot
+return until the worker commits; it fails when the wait is removed.
+`tools::fs::tests::a_cancelled_turn_commits_neither_a_write_nor_an_edit` drives
+both real tools with a cancelled token and asserts the files are byte-identical;
+it fails when the pre-commit checks are removed.
+`MutationEnv` bundles what a worker needs, which is also what keeps the
+parameter lists readable.
+
+Not covered: the composition — cancelling *through the actor* with a barrier
+inside the commit, a follow-up request, and a second process. The two halves
+are each tested at their own boundary, but no test drives the FSM end to end
+through a cancelled mutation, so the ordering claim rests on the call sites
+being right rather than on an observed run.
+
 ### R09 — P2 — External-runner input is outside the command timeout and cleanup guard
 
 **Evidence: reproduced.** `tools/bash.rs:250-271` spawns the runner and awaits

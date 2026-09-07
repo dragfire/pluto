@@ -36,10 +36,10 @@ use text::{canonicalize_line_endings, dominant_line_ending, line_of};
 use crate::registry::Named;
 use crate::tools::context::{ReadEvidence, ReadLedgerHandle, WorkspacePath};
 use crate::tools::fs::{
-    check_expected_digest_preflight, commit_all, mutation_lock, mutation_report, read_within_limit,
-    revalidate_target, sha256_bytes, stage, validate_digest,
+    MutationEnv, check_expected_digest_preflight, commit_all, mutation_lock, mutation_report,
+    read_within_limit, revalidate_target, sha256_bytes, stage, validate_digest,
 };
-use crate::tools::session_changes::{ChangeKind, ChangeLedgerHandle, record_change};
+use crate::tools::session_changes::{ChangeKind, record_change};
 use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
 use rejection::Rejection;
 use trust::{Trust, Verdict};
@@ -104,10 +104,8 @@ impl Tool for EditFileTool {
                 edits: file.edits,
             });
         }
-        let ledger = ctx.read_ledger_handle();
-        let changes = ctx.change_handle();
         let workspace = ctx.workspace_root.clone();
-        let max_file_bytes = ctx.policy().max_file_bytes();
+        let env = MutationEnv::from_context(ctx);
         // Every file this call will refresh the ledger for, not just the first.
         // No one path can stand for a batch, and recording only one left the
         // rest of the batch authorized after a trim removed the result that
@@ -126,19 +124,11 @@ impl Tool for EditFileTool {
                 .map(|request| request.target.as_path().display().to_string())
                 .collect()
         };
-        let report = tokio::task::spawn_blocking(move || {
-            edit_batch(
-                requests,
-                workspace,
-                expected_sha256,
-                preview,
-                max_file_bytes,
-                ledger,
-                changes,
-            )
-        })
-        .await
-        .context("edit_file worker failed")??;
+        let report = ctx
+            .mutations()
+            .spawn(move || edit_batch(requests, workspace, expected_sha256, preview, env))
+            .await
+            .context("edit_file worker failed")??;
         // A call that refreshed the read ledger must carry its artifacts the way
         // a whole-file read does: if a history trim elides this result,
         // `forget_call` needs them to drop the ledger entries. Without them the
@@ -183,10 +173,14 @@ fn edit_batch(
     workspace: PathBuf,
     expected_sha256: Option<String>,
     preview: bool,
-    limit: usize,
-    ledger: ReadLedgerHandle,
-    changes: ChangeLedgerHandle,
+    env: MutationEnv,
 ) -> Result<String> {
+    let MutationEnv {
+        limit,
+        ledger,
+        changes,
+        cancel,
+    } = env;
     // Locked in path order, not request order. Two concurrent batches naming
     // the same two files in opposite orders would otherwise each hold what the
     // other waits for; a total order over the paths makes that deadlock
@@ -258,6 +252,12 @@ fn edit_batch(
             Some(&plan.found),
         )?);
     }
+    // The last point before anything on disk changes. Past it the batch runs
+    // to completion: a half-committed batch is worse than a late one.
+    ensure!(
+        !cancel.is_cancelled(),
+        "cancelled before the edits were committed; the files are unchanged"
+    );
     commit_all(staged)?;
 
     for plan in &plans {

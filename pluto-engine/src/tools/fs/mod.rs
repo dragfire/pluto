@@ -68,6 +68,30 @@ fn mutation_report(
     report.to_string()
 }
 
+/// What a blocking mutation worker needs besides the request itself.
+///
+/// Bundled because every one of these travels to every mutation worker, and
+/// `cancel` was the argument that pushed the parameter lists past readable.
+pub(crate) struct MutationEnv {
+    pub(crate) limit: usize,
+    pub(crate) ledger: crate::tools::context::ReadLedgerHandle,
+    pub(crate) changes: crate::tools::session_changes::ChangeLedgerHandle,
+    /// Cancelled when the prompt turn is halted; checked immediately before
+    /// the irreversible step. See `MutationSupervisor`.
+    pub(crate) cancel: tokio_util::sync::CancellationToken,
+}
+
+impl MutationEnv {
+    pub(crate) fn from_context(ctx: &crate::tools::ExecutionContext) -> Self {
+        Self {
+            limit: ctx.policy().max_file_bytes(),
+            ledger: ctx.read_ledger_handle(),
+            changes: ctx.change_handle(),
+            cancel: ctx.mutations().token(),
+        }
+    }
+}
+
 /// Content written and fsynced beside its target, waiting to be renamed over
 /// it.
 ///
@@ -450,6 +474,56 @@ pub(crate) mod tests {
             .unwrap();
         let ctx = ExecutionContext::with_policy(root.path().to_path_buf(), policy);
         (root, ctx)
+    }
+
+    /// R08. A cancelled turn must not leave a rename behind it.
+    ///
+    /// The token is cancelled before the call, so the tools reach their
+    /// pre-commit check with the same state a cancellation mid-turn leaves,
+    /// and the assertion is on the filesystem rather than on the message.
+    #[tokio::test]
+    async fn a_cancelled_turn_commits_neither_a_write_nor_an_edit() {
+        let (root, ctx) = context(4096, 4096);
+        let written = root.path().join("write.txt");
+        std::fs::write(&written, "original").unwrap();
+        let edited = root.path().join("edit.txt");
+        std::fs::write(&edited, "alpha beta").unwrap();
+        // Read first, so the edit's freshness gate is satisfied and the only
+        // thing left to stop it is the cancellation.
+        execute(
+            &crate::tools::fs::ReadFileTool,
+            serde_json::json!({"absolute_path": edited}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        ctx.mutations().token().cancel();
+
+        let write_error = execute(
+            &crate::tools::fs::WriteFileTool,
+            serde_json::json!({"absolute_path": written, "content": "replaced"}),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        let edit_error = execute(
+            &crate::tools::fs::EditFileTool,
+            serde_json::json!({
+                "absolute_path": edited,
+                "edits": [{"old_text": "beta", "new_text": "gamma"}]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(write_error.contains("cancelled before"), "{write_error}");
+        assert!(edit_error.contains("cancelled before"), "{edit_error}");
+        assert_eq!(fs::read_to_string(&written).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&edited).unwrap(), "alpha beta");
     }
 
     pub(crate) async fn execute(

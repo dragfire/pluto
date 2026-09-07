@@ -310,6 +310,68 @@ pub struct ExecutionContext {
     artifact_ledger: ArtifactLedger,
     changes: ChangeLedger,
     plan: PlanLedger,
+    mutations: MutationSupervisor,
+}
+
+/// Ownership of the blocking workers that change files.
+///
+/// `spawn_blocking` closures cannot be aborted — the pinned Tokio source says
+/// so — so cancelling a tool call aborted the async wrapper and left the
+/// worker running: the turn reported cancelled and the composer came back
+/// while a rename was still to come. This gives those workers a token to stop
+/// at and a place to be waited on.
+#[derive(Debug, Clone)]
+pub struct MutationSupervisor {
+    tracker: tokio_util::task::TaskTracker,
+    /// Replaced rather than reset on settle: a `CancellationToken` cannot be
+    /// un-cancelled, and the next prompt turn must not be born cancelled.
+    cancel: Arc<Mutex<tokio_util::sync::CancellationToken>>,
+}
+
+impl Default for MutationSupervisor {
+    fn default() -> Self {
+        Self {
+            tracker: tokio_util::task::TaskTracker::new(),
+            cancel: Arc::new(Mutex::new(tokio_util::sync::CancellationToken::new())),
+        }
+    }
+}
+
+impl MutationSupervisor {
+    /// The token a worker checks before an irreversible step.
+    pub fn token(&self) -> tokio_util::sync::CancellationToken {
+        self.cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Run a file mutation on the blocking pool, tracked so [`Self::settle`]
+    /// can wait for it.
+    pub fn spawn<F, T>(&self, work: F) -> tokio::task::JoinHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.tracker.spawn_blocking(work)
+    }
+
+    /// Ask every in-flight mutation to stop and wait until none is left.
+    ///
+    /// A worker past its cancellation check finishes its commit rather than
+    /// being torn apart mid-rename; the wait is what keeps that commit ordered
+    /// before the caller reports the turn over.
+    pub async fn settle(&self) {
+        self.token().cancel();
+        self.tracker.close();
+        self.tracker.wait().await;
+        self.tracker.reopen();
+        *self
+            .cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            tokio_util::sync::CancellationToken::new();
+    }
 }
 
 /// An absolute path that has been resolved against the workspace root.
@@ -394,7 +456,13 @@ impl ExecutionContext {
             artifact_ledger: ArtifactLedger::default(),
             changes: ChangeLedger::default(),
             plan: PlanLedger::default(),
+            mutations: MutationSupervisor::default(),
         }
+    }
+
+    /// The supervisor owning this context's file-mutation workers.
+    pub fn mutations(&self) -> &MutationSupervisor {
+        &self.mutations
     }
 
     pub fn policy(&self) -> &ExecutionPolicy {
@@ -820,5 +888,68 @@ mod tests {
         );
         symlink("/tmp", dir.path().join("escape")).unwrap();
         assert!(ctx.resolve_write_target("escape/file").is_err());
+    }
+
+    /// R08. `settle` must not return while a blocking worker is still able to
+    /// touch the filesystem. Aborting the async wrapper never stopped one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settle_waits_for_a_worker_that_has_already_started() {
+        let context = ExecutionContext::with_test_policy(std::env::temp_dir());
+        let supervisor = context.mutations().clone();
+        let token = supervisor.token();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_committed = Arc::clone(&committed);
+
+        let handle = supervisor.spawn(move || {
+            started_tx.send(()).expect("report start");
+            release_rx.recv().expect("barrier");
+            // Stands for the rename: what must not happen after the caller
+            // has been told the turn is over.
+            worker_committed.store(true, std::sync::atomic::Ordering::SeqCst);
+            token.is_cancelled()
+        });
+        started_rx.recv().expect("the worker started");
+
+        let observer = supervisor.token();
+        let mut settling = tokio::spawn(async move { supervisor.settle().await });
+        // Deterministic start: `settle` cancels before it waits, so this
+        // resolves exactly once it has begun and not before.
+        observer.cancelled().await;
+        // The worker is parked on the barrier and cannot finish, so a `settle`
+        // that waits cannot return here. One that does not wait returns
+        // immediately — the window is a formality, not a stabilization sleep.
+        let returned_early =
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut settling).await;
+        assert!(
+            returned_early.is_err(),
+            "settle returned while a mutation was still in flight"
+        );
+        assert!(!committed.load(std::sync::atomic::Ordering::SeqCst));
+
+        release_tx.send(()).expect("release");
+        settling.await.expect("settle");
+        assert!(
+            committed.load(std::sync::atomic::Ordering::SeqCst),
+            "settle returned before the worker committed"
+        );
+        assert!(
+            handle.await.expect("worker"),
+            "the worker saw the cancellation"
+        );
+    }
+
+    /// A settled supervisor is reusable: the next prompt turn must not be born
+    /// cancelled.
+    #[tokio::test]
+    async fn a_settled_supervisor_hands_out_a_fresh_token() {
+        let context = ExecutionContext::with_test_policy(std::env::temp_dir());
+
+        context.mutations().settle().await;
+
+        assert!(!context.mutations().token().is_cancelled());
+        let ran = context.mutations().spawn(|| 7).await.expect("worker");
+        assert_eq!(ran, 7);
     }
 }

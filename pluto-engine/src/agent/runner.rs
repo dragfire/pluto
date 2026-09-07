@@ -1304,6 +1304,7 @@ impl AgentRunner {
         // already coherent by the time the prompt turn is finalized
         // below.
         turn.halt("active-time budget exhausted").await;
+        self.execution_context.mutations().settle().await;
         // The completion and cancellation events those tasks just
         // produced describe a prompt turn that is already over.
         // Delivering them would emit a second terminal event or walk
@@ -1417,6 +1418,7 @@ impl AgentRunner {
             )
             .await?;
             turn.halt("shutting down").await;
+            self.execution_context.mutations().settle().await;
             if matches!(
                 state,
                 AgentState::AwaitingLlm { .. }
@@ -1440,6 +1442,11 @@ impl AgentRunner {
                 return Ok(ControlDisposition::Handled);
             }
             turn.halt("cancelling").await;
+            // Aborting a tool task says nothing about the blocking worker it
+            // spawned: `spawn_blocking` closures run to completion. Waiting
+            // here is what stops the composer coming back while a rename is
+            // still to happen.
+            self.execution_context.mutations().settle().await;
             self.reject_pending_steers(
                 &mut turn.pending_steers,
                 &mut turn.pending_steer_bytes,
