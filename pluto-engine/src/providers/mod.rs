@@ -2,12 +2,24 @@
 /// signature. Without it no other crate can call or implement that trait
 /// without independently depending on the same version of the crate, which is
 /// a version conflict waiting to happen.
+///
+/// Behind `wire-types` with everything else protocol-shaped: see the feature's
+/// note in `Cargo.toml`.
+#[cfg(feature = "wire-types")]
 pub use eventsource_stream;
 
 pub mod openai;
-pub mod openai_types;
 pub mod openrouter;
+
+#[cfg(feature = "wire-types")]
+pub mod openai_types;
+#[cfg(not(feature = "wire-types"))]
+pub(crate) mod openai_types;
+
+#[cfg(feature = "wire-types")]
 pub mod utils;
+#[cfg(not(feature = "wire-types"))]
+pub(crate) mod utils;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -268,6 +280,9 @@ pub struct ToolCallDraft {
 
 pub type TokenStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
 
+/// The adapter's own SSE plumbing. `pub` because `openai` implements it and
+/// that module is public for construction; it is not part of the
+/// provider-neutral contract, which is [`LlmProvider`] and [`StreamEvent`].
 pub trait SseStreamParser: Send + 'static {
     fn parse_event(&mut self, event: eventsource_stream::Event) -> Result<Vec<StreamEvent>>;
 

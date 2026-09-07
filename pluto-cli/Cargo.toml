@@ -25,7 +25,12 @@ bench = []
 strum = { version = "0.28.0", features = ["derive"] }
 anyhow = "1.0.102"
 dotenvy = "0.15.7"
-pluto-engine = { version = "0.1.0", path = "../pluto-engine" }
+# `wire-types` for `mock-llm`, which serves the OpenAI wire format, and for
+# the test that feeds its output to the real parser. Nothing in the product
+# reads those types.
+pluto-engine = { version = "0.1.0", path = "../pluto-engine", features = [
+    "wire-types",
+] }
 pluto-acp = { version = "0.1.0", path = "../pluto-acp" }
 pluto-tui = { version = "0.1.0", path = "../pluto-tui", features = ["markdown"] }
 tokio = { version = "1.40", features = ["macros", "rt-multi-thread", "signal"] }

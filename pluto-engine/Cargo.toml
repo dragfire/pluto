@@ -6,6 +6,14 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# Re-exposes the OpenAI wire DTOs, the SSE plumbing and the parser trait for
+# Pluto's own test harness (`mock-llm` and the test that feeds its output to
+# the real parser). Not a stable API and not enabled by the shipped binary:
+# protocol details belong to the adapter, and a consumer that depends on them
+# turns an adapter change into public API churn.
+wire-types = []
+
 [dependencies]
 anyhow = "1.0.102"
 async-stream = "0.3.6"
@@ -36,6 +44,10 @@ grep-regex = "0.1.14"
 grep-searcher = "0.1.17"
 
 [dev-dependencies]
+# A crate depending on itself to turn on a feature for its own test targets:
+# integration tests link the library as an external crate, so there is no
+# other way to give them `wire-types` without enabling it for the build.
+pluto-engine = { path = ".", features = ["wire-types"] }
 criterion = "0.8.2"
 proptest = "1"
 tempfile = "3.27.0"

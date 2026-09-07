@@ -1170,6 +1170,27 @@ solely for testing.
 visibility. Inspect generated public documentation and ensure implementing a
 new `LlmProvider` does not require knowledge of another adapter's wire types.
 
+**Status: fixed.** `openai_types`, `utils` and the `eventsource_stream`
+re-export are `pub(crate)` unless the new `wire-types` feature is on, which it
+is not by default. The feature exists for one stated reason — Pluto's own mock
+harness serves the OpenAI wire format, and one test feeds its output to the
+real parser — and `pluto-cli` enables it explicitly; nothing in the product
+reads those types. The engine dev-depends on itself to give its own
+integration tests the same feature, since integration tests link the library
+as an external crate.
+
+Verified against a scratch downstream crate rather than by reading the source:
+with default features it can name `LlmProvider`, `StreamEvent`, `TokenStream`
+and `ProviderError`, and `providers::openai_types` and
+`providers::eventsource_stream` both fail to resolve. The whole workspace
+builds with the feature on, and `cargo test -p pluto-engine
+--no-default-features` passes with it off.
+
+`SseStreamParser` stays `pub` — `openai` implements it and that module is
+public for construction — but it is documented as adapter plumbing rather than
+part of the provider-neutral contract. Implementing a new `LlmProvider` needs
+`LlmProvider`, `TokenStream` and `StreamEvent`, none of which mention it.
+
 ### R24 — P3 — Zero-width truncation still emits a visible character
 
 **Evidence: reproduced.** `pluto-tui/src/text.rs:309-325`, `truncate_plain`,
