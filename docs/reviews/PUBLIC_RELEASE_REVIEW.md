@@ -763,6 +763,24 @@ operation. Add durable writes and a common lock for credential mutations.
 credential files containing fake existing keys. After failure, assert exact
 original bytes. Test concurrent additions preserving both credentials.
 
+**Status: fixed.** `load` keeps its tolerance, which is right for starting a
+session; `load_strict` returns a typed `CredentialReadError` distinguishing
+"absent" from "could not be read", and `update` takes the `persist` lock,
+strict-reads under it, applies the edit, and writes. Provider setup uses
+`update`, so a damaged store is now a refusal rather than a replacement, and
+two concurrent additions queue instead of each writing back the one key it
+added. `store` goes through `persist::write_atomic`, which adds the parent
+fsync and keeps the owner-only mode set before the secret is written.
+
+Guards: `adding_a_credential_to_a_damaged_store_fails_and_changes_nothing`
+asserts the exact original bytes survive and that the error does not quote
+them (R01's contract), `an_unreadable_store_is_an_error_rather_than_an_empty_one`
+covers the permissions case, and `an_update_keeps_the_keys_it_did_not_touch`
+is the control. The first fails when `update` reads tolerantly again.
+
+Concurrency is covered by the shared lock and `persist`'s own cross-process
+test rather than by a second credential-specific one.
+
 ### R15 — P2 — Default diagnostics record full content indefinitely
 
 **Evidence: source-confirmed.** CLI `runtime/bootstrap.rs:64` defaults to

@@ -205,10 +205,13 @@ async fn add_at(setup: ProviderSetup, paths: ProviderPaths) -> Result<SetupOutco
     // The key first: a config section naming a provider whose credential was
     // never stored is the more confusing of the two halves to be left with.
     if let Some(key) = &setup.api_key {
-        let mut credentials = credentials::load(&paths.credentials);
-        credentials.set(&setup.name, key.expose());
-        credentials::store(&paths.credentials, &credentials)
-            .with_context(|| format!("storing the {} credential", setup.name))?;
+        // `update`, not `load` + `store`: `load` answers a damaged file with
+        // an empty store, and writing that back replaced every other key the
+        // file still held with the one being added.
+        credentials::update(&paths.credentials, |credentials| {
+            credentials.set(&setup.name, key.expose());
+        })
+        .with_context(|| format!("storing the {} credential", setup.name))?;
     }
 
     append(
