@@ -6,6 +6,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::geometry::char_width;
 use crate::render::{Attributes, Span, Style};
+use crate::sanitize;
 
 /// One theme-color `Styled` span.
 pub fn styled(text: &str, color: Color) -> Span {
@@ -172,7 +173,13 @@ enum BreakMode {
 /// Shared implementation for plain and styled wrapping. The mode changes only
 /// how an overlong non-whitespace token starts; ordinary words and whitespace
 /// always use the same whitespace-aware behavior.
+///
+/// Sanitizes first. Wrapping is where text stops being a string and becomes a
+/// row count and a column budget, and an escape sequence measured as its
+/// printable parameters makes both wrong — before it goes on to move the
+/// cursor out from under the frame.
 fn wrap_text_inner(text: &str, width: u16, mode: WrapMode) -> Vec<String> {
+    let text = sanitize::for_layout(text);
     let width = width.max(1) as usize;
     let mut lines = Vec::new();
 
@@ -307,6 +314,8 @@ impl WrapState {
 /// Truncate `text` to at most `max_width` display columns, appending `…` when
 /// it would overflow. Never wraps. The result is at most `max_width` wide.
 pub fn truncate_plain(text: &str, max_width: usize) -> String {
+    let text = sanitize::for_layout(text);
+    let text = text.as_ref();
     if UnicodeWidthStr::width(text) <= max_width {
         return text.to_string();
     }
@@ -327,6 +336,8 @@ pub fn truncate_plain(text: &str, max_width: usize) -> String {
 /// Truncate `text` to at most `width` display columns by eliding its middle.
 /// Never splits a character and reserves one column for the ellipsis.
 pub fn truncate_middle(text: &str, width: usize) -> String {
+    let text = sanitize::for_layout(text);
+    let text = text.as_ref();
     if width == 0 {
         return String::new();
     }
@@ -404,10 +415,13 @@ fn span_width(span: &Span) -> usize {
 }
 
 /// Re-ink `text` with `span`'s style. A raw fragment cannot survive being cut,
-/// so what is left of it is carried as plain text rather than as broken escapes.
+/// so what is left of it is carried as plain text rather than as broken
+/// escapes — which is exactly why it goes through the `Span::plain`
+/// constructor: a cut through a raw fragment lands anywhere, including the
+/// middle of a sequence.
 fn respan(span: &Span, text: String) -> Span {
     match span {
-        Span::Plain(_) | Span::RawAnsi(_) => Span::Plain(text),
+        Span::Plain(_) | Span::RawAnsi(_) => Span::plain(text),
         Span::Styled { style, .. } => Span::styled(text, *style),
     }
 }

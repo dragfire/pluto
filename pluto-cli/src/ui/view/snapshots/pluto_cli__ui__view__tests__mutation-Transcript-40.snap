@@ -28,8 +28,8 @@ expression: "text.join(\"\\n\")"
   4 +}
 
 ✓ Listed  pluto-cli/src/ui — 2 entries
-  toolview.rs	9210
-  view.rs	41880
+  toolview.rs    9210
+  view.rs    41880
 
 ╭──────────────────────────────────────╮
 │ ❯                                    │

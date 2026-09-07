@@ -9,6 +9,7 @@ pub mod input;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 pub mod render;
+pub mod sanitize;
 pub mod term;
 pub mod text;
 pub mod theme;

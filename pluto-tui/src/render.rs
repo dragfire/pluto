@@ -21,6 +21,7 @@
 use crossterm::style::Color;
 
 use crate::geometry;
+use crate::sanitize;
 
 /// Why a frame is being emitted. Resize preview is deliberately read-only and
 /// live-only; resize reflow replaces native history from the canonical model.
@@ -75,13 +76,21 @@ pub enum Span {
 }
 
 impl Span {
+    /// Text with no styling.
+    ///
+    /// Sanitized on the way in ([`crate::sanitize::for_layout`]): a span is
+    /// the unit the frame measures, and a caller holding a tool result or a
+    /// filename has no way to know whether it contains an escape sequence.
+    /// `raw_ansi` is the way to say the bytes are meant to reach the terminal.
     pub fn plain(text: impl Into<String>) -> Self {
-        Span::Plain(text.into())
+        Span::Plain(sanitize::for_layout(&text.into()).into_owned())
     }
 
+    /// Text with an explicit style. Sanitized like [`Self::plain`] — a style
+    /// is not a sanitization boundary.
     pub fn styled(text: impl Into<String>, style: Style) -> Self {
         Span::Styled {
-            text: text.into(),
+            text: sanitize::for_layout(&text.into()).into_owned(),
             style,
         }
     }
@@ -303,13 +312,22 @@ fn attribute_params(attributes: Attributes) -> Vec<String> {
     params
 }
 
-/// Encode one `Span` into ANSI bytes. `Plain` and `RawAnsi` pass through
-/// verbatim; `Styled` emits crossterm-compatible SGR + text + reset.
+/// Encode one `Span` into ANSI bytes. `RawAnsi` passes through verbatim;
+/// `Plain` and `Styled` are sanitized and `Styled` emits crossterm-compatible
+/// SGR + text + reset.
+///
+/// The sanitize call is the enforcement point rather than the only one: the
+/// constructors and the layout helpers sanitize before anything is measured,
+/// and this repeats it so a directly-constructed variant cannot put cursor
+/// movement on the wire. `RawAnsi` is the deliberate exception — it exists to
+/// carry styled bytes, and that decision belongs at its call site.
 pub fn encode_span(span: &Span) -> String {
     match span {
-        Span::Plain(text) => text.clone(),
+        Span::Plain(text) => sanitize::for_emission(text).into_owned(),
         Span::RawAnsi(text) => text.clone(),
         Span::Styled { text, style } => {
+            let text = sanitize::for_emission(text);
+            let text = text.as_ref();
             let style = *style;
             let mut reset_background = false;
             let mut reset_foreground = false;

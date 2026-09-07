@@ -213,6 +213,34 @@ backend and an independent terminal oracle, using control-bearing output and
 filenames. Assert no unrequested cursor movement, screen erasure, or OSC
 sequence reaches the terminal. Include controls split across stream chunks.
 
+**Status: fixed.** `pluto-tui/src/sanitize.rs` defines two contracts:
+`for_layout` runs before wrapping, truncation, and span construction, and
+`for_emission` runs in `encode_span`. Both remove C0/C1/DEL and CSI, OSC, DCS
+and two-character escape sequences, including truncated ones; the layout
+contract keeps `\n` for the wrapper to split on and expands `\t`, which the
+wrapper otherwise could not measure. `Span::plain`/`Span::styled` sanitize on
+construction, so a style is no longer a sanitization boundary, and `respan`
+now routes a cut `RawAnsi` fragment through the constructor rather than
+depositing its broken escape bytes into a `Plain` span. `RawAnsi` remains the
+one explicit path for raw bytes.
+
+Sanitizing *before* measurement is the part that also fixes the geometry:
+`unicode_width` counts an escape sequence's parameters as three printable
+columns for `\x1b[2J` while the terminal draws none. Four transcript goldens
+changed because a tab in tool output now occupies measured columns instead of
+silently overflowing the frame.
+
+Guard: `ui::regression_seeds::hostile_tool_output_cannot_erase_the_screen_or_move_the_cursor`
+renders a hostile filename, tool result, and streamed answer through the real
+compiler, driver, and backend into `vt100`, and compares the resulting screen
+and cursor position against a benign twin with identical visible characters.
+It fails with the sanitizer disabled; `sanitize::tests::c0_c1_and_delete_are_removed`
+fails under a mutation of `is_control` that drops the C1 range.
+
+A sequence split across two markdown tokens loses its introducer and renders
+as literal text rather than disappearing. That is inert but visible, and the
+test states it rather than asserting the twin comparison over streamed text.
+
 ### R04 — P1 — The sandbox allows modification of credentials and host executables
 
 **Evidence: reproduced on Seatbelt; shared write policy source-confirmed.**

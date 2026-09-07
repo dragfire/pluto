@@ -35,7 +35,9 @@ impl<'a, E> ViewContext<'a, E> {
     pub fn push_plain(&mut self, region: Region, text: impl Into<String>, cement_id: Option<u64>) {
         self.lines.push(RenderLine {
             region,
-            spans: vec![Span::Plain(text.into())],
+            // `Span::plain`, not the variant: the constructor is where the
+            // control-sequence contract is applied.
+            spans: vec![Span::plain(text)],
             cement_id,
             attributes: Attributes::default(),
         });
