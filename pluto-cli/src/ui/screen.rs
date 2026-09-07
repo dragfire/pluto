@@ -8,7 +8,7 @@
 //! Agent-event transitions live in [`agent`]; everything else — composer,
 //! palette, transcript, modals, session — is here.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use crate::ui::command::{
@@ -18,13 +18,8 @@ use crate::ui::command::{
 };
 use crate::ui::components::transcript::reasoning_may_clip;
 use crate::ui::toolview::{self, is_truncated};
-
-#[cfg(test)]
-use crate::ui::command::test_registry;
 use pluto_engine::agent::{ApprovalCall, ApprovalDecision, BudgetKind, BudgetUsage, ToolStatus};
-use pluto_engine::agent::{
-    MAX_PENDING_STEER_BYTES, MAX_PENDING_STEERS, SteerId, SteerRejection, SteerRequest,
-};
+use pluto_engine::agent::{SteerId, SteerRejection, SteerRequest};
 use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
 use pluto_engine::history::{HistoryEntry, Message as StoredMessage, Role, ToolOutcome};
 use pluto_engine::models::{ProviderRefreshStatus, RefreshReport};
@@ -33,7 +28,7 @@ use pluto_engine::tools::{DiffError, DiffOutcome, PlanReport};
 use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, PlanHandoffChoice, SessionLaunch, TICK_INTERVAL, UiEffect};
 use crate::ui::modal::{Modal, ModalStack};
-use crate::ui::model_picker::{ModelChoice, ModelPickerState, ProviderFreshness, RefreshSnapshot};
+use crate::ui::model_picker::ModelPickerState;
 use crate::ui::overlay::{OverlayAction, OverlayState};
 use crate::ui::permissions_picker::{GrantChoice, PermissionsPickerState};
 use crate::ui::plan::PlanHandoffState;
@@ -43,6 +38,20 @@ use crate::ui::task_list::TaskListState;
 use crate::ui::transcript::Transcript;
 
 mod agent;
+
+/// Test-only conveniences (`ScreenTestExt`): bare wrappers over the
+/// `_with_registry` twins plus direct field accessors for test setup.
+#[cfg(test)]
+pub(crate) mod test_api;
+
+mod composer;
+pub(crate) mod model_refresh;
+mod palette;
+mod selection;
+mod statusline;
+mod token_meter;
+
+pub(crate) use composer::PendingSteer;
 
 /// After this much silence, a rendered activity state must describe the lack
 /// of a model update rather than keep animating as though work were observable.
@@ -777,9 +786,6 @@ impl StatusLineConfig {
     }
 }
 
-/// Default context window (tokens) used when no configured limit is supplied.
-pub const DEFAULT_CONTEXT_LIMIT: u32 = 200_000;
-
 /// Body-line budget for an opaque `ToolComplete` item. Longer bodies are
 /// truncated at render time (see `components::transcript::render_tool`); the
 /// full output is reachable via `/expand` / `ctrl+o`, which cements a new
@@ -1075,130 +1081,30 @@ pub enum BusyState {
     Cancelling,
 }
 
-fn steer_rejection_message(reason: SteerRejection) -> &'static str {
-    match reason {
-        SteerRejection::NoActivePromptTurn => {
-            "The prompt turn ended before this steer was accepted"
-        }
-        SteerRejection::DuplicateId => "This steer was already submitted",
-        SteerRejection::QueueLimit => "The pending steer limit was reached",
-        SteerRejection::ByteLimit => "The pending steer byte limit was reached",
-        SteerRejection::PromptTurnCancelled => "Pending steer restored after cancellation",
-        SteerRejection::PromptTurnTerminated => {
-            "Pending steer restored because the prompt turn ended"
-        }
-        SteerRejection::PersistenceFailed => "Pending steer restored after a history write failed",
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingSteer {
-    pub(crate) id: SteerId,
-    pub(crate) text: String,
-}
-
-/// Session-scoped recall of submitted prompts, readline-style: Up walks
-/// toward older entries, Down walks back toward the live draft.
-///
-/// Owned here rather than in a component because it is single-model state with
-/// a lifecycle tied to the composer and the two submission funnels
-/// (`submit_input` / `submit_steer`) — the same reason palette state lives on
-/// `Screen`. Never persisted; a fresh run starts with empty recall.
-const MAX_PROMPT_HISTORY: usize = 100;
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct PromptHistory {
-    /// Oldest → newest. Each entry is a finished submission, deduplicated
-    /// against the immediately previous one (bash's `ignoredups`).
-    entries: Vec<String>,
-    /// `Some(index)` while the user is browsing recalled entries; `None` means
-    /// the composer is live and `draft` holds nothing.
-    position: Option<usize>,
-    /// The composer contents saved when browsing began, restored once Down
-    /// walks past the newest entry.
-    draft: String,
-}
-
-impl PromptHistory {
-    /// End an in-progress browse without changing the remembered entries.
-    ///
-    /// Clearing or handing the composer to another UI flow must not leave a
-    /// cursor pointing into the old input session: the next Up should start at
-    /// the newest entry, and Down must not resurrect the discarded draft.
-    fn reset_browsing(&mut self) {
-        self.position = None;
-        self.draft.clear();
-    }
-
-    /// Remember a finished submission. Whitespace-only text and a repeat of
-    /// the immediately previous entry are skipped; a submission always ends
-    /// browsing, so any saved draft is discarded.
-    fn record(&mut self, text: &str) {
-        self.reset_browsing();
-        if text.trim().is_empty() {
-            return;
-        }
-        if self.entries.last().is_some_and(|last| last == text) {
-            return;
-        }
-        self.entries.push(text.to_string());
-        if self.entries.len() > MAX_PROMPT_HISTORY {
-            self.entries.remove(0);
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Screen {
     /// Cemented scrollback, the live region, and the bookkeeping that governs
     /// what may cross between them. See `ui::transcript`.
     transcript: Transcript,
-    /// Prompt tokens of the most recent call — how full the model's context
-    /// window currently is. Distinct from `input_tokens`, which totals the
-    /// session's spend.
-    context_tokens: u64,
-    input: String,
-    pending_steers: Vec<PendingSteer>,
-    steer_notice: Option<String>,
-    restored_steer_prefix_bytes: usize,
-    input_tokens: u64,
-    output_tokens: u64,
-    /// The active agent's name, shown in the status line and persisted as
-    /// `[agent] active` on switch. Unlike the `Mode` enum it replaced, this is
-    /// only ever set from an engine `AgentSwitchAccepted` — the UI never
-    /// decides on its own that the agent changed.
-    agent: String,
-    /// Agent the engine has queued to apply at the end of the current turn.
-    /// Rendered next to the active one so a deferred switch is visible rather
-    /// than looking like a dropped keystroke.
-    pub(crate) queued_agent: Option<String>,
-    agent_choices: Vec<AgentChoice>,
-    provider_choices: Vec<ProviderOption>,
-    pending_agent_switch: Option<AgentSwitchIntent>,
-    queued_agent_persist: Option<bool>,
+    /// Token accounting for the status line — how full the model's context
+    /// window is, the session's cumulative spend, and the ceiling it divides
+    /// by. See `token_meter`.
+    tokens: token_meter::TokenMeter,
+    /// The composer: input buffer, recall history, pending steers, and the
+    /// prompt block that gates submission. See `composer`.
+    composer: composer::Composer,
+    /// The active agent/model selection, their catalogs, the pending switch
+    /// intents, and the queued deferred switch. See `selection`.
+    selection: selection::Selection,
     pending_plan_handoff: Option<crate::ui::contract::PlanArtifact>,
     task_list: Option<TaskListState>,
     task_list_clear_pending: bool,
-    /// The active model id (e.g. `opencode/deepseek-v4-flash-free`), surfaced in
-    /// the status line and written back as `default_model` on switch. Empty when
-    /// none is set (unit-test screens). Purely display/session state.
-    model: String,
-    pub(crate) reasoning_effort: Option<ReasoningEffort>,
     /// Whether this run resolves host-execution requirements automatically.
     /// It is display-only state; the engine owns the actual policy decision.
     pub(crate) auto_approve: bool,
-    model_choices: Vec<ModelChoice>,
-    model_provider_names: Vec<String>,
-    model_refresh_enabled: bool,
-    model_refreshing: bool,
-    model_refresh: RefreshSnapshot,
-    /// Wall clock, in Unix seconds, as of the last tick. Model freshness is a
-    /// wall-clock fact — the cache records when a provider was enumerated,
-    /// across launches — so it cannot be derived from `tick`, which counts
-    /// animation frames and only advances while busy. Held here rather than
-    /// read in the view so a golden renders one fixed instant.
-    now_unix: u64,
-    model_no_longer_listed: bool,
+    /// Catalog provenance: how fresh each provider is, what the last refresh
+    /// changed, and whether it may run at all. See `model_refresh`.
+    model_refresh: model_refresh::ModelRefresh,
     /// The durable session this runtime is bound to, anchored by the header.
     /// Empty before `start_session`. Used to mark the current row in the
     /// `/resume` picker and to omit the current session when listing resumes.
@@ -1210,41 +1116,24 @@ pub struct Screen {
     /// router — in opposite orders. See `ui::modal`.
     modals: ModalStack,
     pending_model_switch: Option<ModelSwitchIntent>,
-    layout: UiLayout,
-    /// The workspace every tool call in this session resolves against, stamped
-    /// onto each activity call so its row can drop the shared prefix.
-    statusline: StatusLineConfig,
-    statusline_draft: Option<StatusLineConfig>,
-    context_limit: u32,
+    /// Status-line configuration, its editor draft, and the transcript/zen
+    /// layout the line belongs to. See `statusline`.
+    statusline: statusline::StatuslineState,
     tick: usize,
     /// Turn-relative tick at which the current reasoning window opened. It is
     /// separate from `tick` because a provider may connect and run tools for a
     /// long time before emitting the first reasoning chunk.
     reasoning_started_tick: Option<usize>,
-    /// Turn-relative tick when the most recent nonempty provider stream chunk
-    /// arrived. A completed tool must not refresh this: after tool work
-    /// settles, the state band needs to distinguish a fresh model update from
-    /// a quiet wait for the model's next event.
-    model_updated_tick: Option<usize>,
     busy: BusyState,
     /// Deadline for the interactive TUI's double-Ctrl-C exit confirmation.
     /// Kept in the model because every presentation, including fullscreen
     /// overlays and approval prompts, must render the same transient hint.
     exit_confirmation_deadline: Option<std::time::Instant>,
-    /// Open slash-command palette. The invariant "open iff input starts with
-    /// `/`" is maintained centrally by `refresh_palette` (called from
-    /// `push_char`/`pop_char`) plus explicit dismissal in `submit_input`.
-    palette: Option<PaletteState>,
-    command_error: Option<CommandParseError>,
-    /// Why this session cannot answer a prompt yet, if it cannot.
-    ///
-    /// Set at bootstrap from what the provider registry found, and cleared the
-    /// moment the missing half arrives — a provider through `/provider add`,
-    /// a model through `/model`.
-    prompt_block: Option<PromptBlock>,
-    /// Recall of finished submissions for Up/Down browsing. Starts empty every
-    /// session; see `PromptHistory`.
-    prompt_history: PromptHistory,
+    /// Open slash-command palette and the last command parse error. The
+    /// invariant "open iff input starts with `/`" is maintained centrally by
+    /// `refresh_palette` (called from `push_char`/`pop_char`) plus explicit
+    /// dismissal in `submit_input`. See `palette`.
+    palette: palette::Palette,
 }
 
 /// What a session is missing before it can answer anything.
@@ -1301,173 +1190,75 @@ impl Default for Screen {
     }
 }
 
-/// The wall clock, in Unix seconds, in the same domain the model cache stamps
-/// its provider timestamps in. A clock before the epoch is not representable
-/// as an age, so it reads as zero rather than panicking on the conversion.
-pub(crate) fn wall_clock_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
-
-/// Reduce one report to the facts the picker renders.
-///
-/// Every provider in the cache gets an entry, not only the ones this refresh
-/// touched: a picker tab for a provider that was skipped as fresh, or that has
-/// never been enumerated, still has to say something truthful about its age,
-/// and it can only do that from a timestamp it was given.
-fn refresh_snapshot(report: &RefreshReport) -> RefreshSnapshot {
-    let mut providers = report
-        .cache
-        .providers
-        .keys()
-        .chain(report.cache.provider_checked_at.keys())
-        .map(|provider| {
-            (
-                provider.clone(),
-                ProviderFreshness::new(report.cache.provider_checked_at.get(provider).copied()),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    let mut added = BTreeSet::new();
-    let mut updated = BTreeSet::new();
-    let mut removed = 0;
-    let mut rejected = 0;
-    for outcome in &report.outcomes {
-        let freshness = providers
-            .entry(outcome.provider.clone())
-            .or_insert_with(|| {
-                ProviderFreshness::new(
-                    report
-                        .cache
-                        .provider_checked_at
-                        .get(&outcome.provider)
-                        .copied(),
-                )
-            })
-            .clone();
-        let freshness = match &outcome.status {
-            ProviderRefreshStatus::Updated(summary) => {
-                added.extend(summary.added.iter().cloned());
-                updated.extend(summary.updated.iter().cloned());
-                removed += summary.removed.len();
-                rejected += summary.rejected;
-                freshness
-            }
-            ProviderRefreshStatus::Failed {
-                reason,
-                cached_models,
-                ..
-            } => freshness.failed(reason.clone(), *cached_models),
-            // A supersession is not a failure the user can act on: a newer
-            // request for the same provider is already in flight, and its
-            // outcome is what the picker will report.
-            ProviderRefreshStatus::Superseded { .. }
-            | ProviderRefreshStatus::SkippedFresh
-            | ProviderRefreshStatus::SkippedDisabled
-            | ProviderRefreshStatus::RetryCoolingDown => freshness,
-        };
-        providers.insert(outcome.provider.clone(), freshness);
-    }
-    RefreshSnapshot::new(providers, added, updated, removed, rejected)
-}
-
 impl Screen {
     /// Advance the animation clock to an observed tick (also used by profilers).
     pub fn set_tick(&mut self, tick: usize) {
         self.tick = tick;
     }
     pub fn set_input_tokens(&mut self, tokens: u64) {
-        self.input_tokens = tokens;
-    }
-    #[cfg(test)]
-    pub fn set_output_tokens(&mut self, tokens: u64) {
-        self.output_tokens = tokens;
-    }
-    #[cfg(test)]
-    pub fn set_context_tokens(&mut self, tokens: u64) {
-        self.context_tokens = tokens;
+        self.tokens.set_input_tokens(tokens);
     }
 
     pub fn context_tokens(&self) -> u64 {
-        self.context_tokens
+        self.tokens.context_tokens()
     }
     pub fn input_tokens(&self) -> u64 {
-        self.input_tokens
+        self.tokens.input_tokens()
     }
     pub fn output_tokens(&self) -> u64 {
-        self.output_tokens
+        self.tokens.output_tokens()
     }
     pub fn agent(&self) -> &str {
-        &self.agent
+        self.selection.agent()
     }
     pub fn model(&self) -> &str {
-        &self.model
+        self.selection.model()
     }
     pub fn layout(&self) -> UiLayout {
-        self.layout
+        self.statusline.layout()
     }
     pub fn statusline(&self) -> StatusLineConfig {
-        self.statusline
+        self.statusline.config()
     }
     pub fn context_limit(&self) -> u32 {
-        self.context_limit
+        self.tokens.context_limit()
     }
     pub fn tick_count(&self) -> usize {
         self.tick
     }
     pub fn set_agent(&mut self, name: String) {
-        self.agent = name;
+        self.selection.set_agent(name);
+    }
+
+    /// Agent the engine has queued to apply at the end of the current turn,
+    /// rendered inline by the status line.
+    pub(crate) fn queued_agent(&self) -> Option<&str> {
+        self.selection.queued_agent()
     }
     pub fn set_statusline(&mut self, config: StatusLineConfig) {
-        self.statusline = config;
+        self.statusline.set_config(config);
     }
 
     pub fn new() -> Self {
         Self {
             transcript: Transcript::default(),
-            context_tokens: 0,
-            input: String::new(),
-            pending_steers: Vec::new(),
-            steer_notice: None,
-            restored_steer_prefix_bytes: 0,
-            input_tokens: 0,
-            output_tokens: 0,
-            agent: "build".to_string(),
-            queued_agent: None,
-            agent_choices: Vec::new(),
-            provider_choices: Vec::new(),
-            pending_agent_switch: None,
-            queued_agent_persist: None,
+            tokens: token_meter::TokenMeter::new(),
+            composer: composer::Composer::new(),
+            selection: selection::Selection::new(),
             pending_plan_handoff: None,
             task_list: None,
             task_list_clear_pending: false,
-            model: String::new(),
-            reasoning_effort: None,
             auto_approve: false,
-            model_choices: Vec::new(),
-            model_provider_names: Vec::new(),
-            model_refresh_enabled: true,
-            model_refreshing: false,
-            model_refresh: RefreshSnapshot::default(),
-            now_unix: wall_clock_unix(),
-            model_no_longer_listed: false,
+            model_refresh: model_refresh::ModelRefresh::new(),
             session_id: String::new(),
             modals: ModalStack::default(),
             pending_model_switch: None,
-            layout: UiLayout::Transcript,
-            statusline: StatusLineConfig::default(),
-            statusline_draft: None,
-            context_limit: DEFAULT_CONTEXT_LIMIT,
+            statusline: statusline::StatuslineState::new(),
             tick: 0,
             reasoning_started_tick: None,
-            model_updated_tick: None,
             busy: BusyState::Idle,
             exit_confirmation_deadline: None,
-            palette: None,
-            command_error: None,
-            prompt_block: None,
-            prompt_history: PromptHistory::default(),
+            palette: palette::Palette::new(),
         }
     }
 
@@ -1478,7 +1269,7 @@ impl Screen {
     /// Called at bootstrap, after `start_session` — the notice is a session
     /// update, which only cements below a session header.
     pub fn begin_provider_onboarding(&mut self) {
-        self.prompt_block = Some(PromptBlock::NoProvider);
+        self.composer.set_block(Some(PromptBlock::NoProvider));
         self.open_provider_setup();
     }
 
@@ -1486,7 +1277,7 @@ impl Screen {
     /// model picker, which is the remedy in the same way the provider form is
     /// the remedy for having no provider at all.
     pub fn begin_model_selection(&mut self) {
-        self.prompt_block = Some(PromptBlock::NoModel);
+        self.composer.set_block(Some(PromptBlock::NoModel));
         self.open_model_picker();
     }
 
@@ -1509,15 +1300,15 @@ impl Screen {
     /// line: a picker-open sweep also stays quiet, since its result is on
     /// screen in the picker that triggered it.
     pub fn note_model_refresh(&mut self, report: &RefreshReport) {
-        self.model_refreshing = false;
-        self.model_refresh = refresh_snapshot(report);
+        self.model_refresh.settle(report);
+        let snapshot = self.model_refresh.snapshot().clone();
         if let Some(picker) = self
             .modals
             .overlay_mut()
             .and_then(OverlayState::model_picker_mut)
         {
             picker.set_refreshing(false);
-            picker.set_refresh(self.model_refresh.clone());
+            picker.set_refresh(snapshot);
         }
         if !report.reason.is_explicit() {
             return;
@@ -1643,15 +1434,15 @@ impl Screen {
     pub fn finish_provider_onboarding(&mut self) {
         // Straight from one block to the next: the provider is usable and
         // nothing is selected yet, so the picker follows the form.
-        match self.model.is_empty() {
+        match self.selection.model().is_empty() {
             true => self.begin_model_selection(),
-            false => self.prompt_block = None,
+            false => self.composer.set_block(None),
         }
     }
 
     /// Why a prompt cannot be answered yet, if it cannot.
     pub(crate) fn prompt_block(&self) -> Option<PromptBlock> {
-        self.prompt_block
+        self.composer.block()
     }
 
     /// Answer a prompt that has nowhere to go. The composer keeps its text, so
@@ -1737,9 +1528,7 @@ impl Screen {
     /// `apply_config`, never a reducer transition. Zero is ignored: a meter
     /// divided by nothing reports every session as full.
     pub fn set_context_limit(&mut self, tokens: u32) {
-        if tokens > 0 {
-            self.context_limit = tokens;
-        }
+        self.tokens.set_context_limit(tokens);
     }
 
     pub fn set_auto_approve(&mut self, enabled: bool) {
@@ -1797,7 +1586,8 @@ impl Screen {
     /// use it to describe freshness but never infer provider activity from a
     /// repaint or from a tool result.
     pub(crate) fn model_update_age(&self) -> Option<Duration> {
-        self.model_updated_tick
+        self.selection
+            .model_updated_tick()
             .map(|updated| Self::elapsed_for_tick(self.tick.saturating_sub(updated)))
     }
 
@@ -1811,27 +1601,7 @@ impl Screen {
     /// presentation fact rather than being inferred from a renderer-specific
     /// spinner payload.
     pub(crate) fn spinner_detail(&self) -> SpinnerDetail {
-        if let Some(choice) = self
-            .model_choices
-            .iter()
-            .find(|choice| choice.id == self.model)
-        {
-            return SpinnerDetail {
-                provider: choice.provider.clone(),
-                model: choice.display_name.clone(),
-            };
-        }
-
-        let (provider, model) = self
-            .model
-            .split_once('/')
-            .map_or(("provider", self.model.as_str()), |(provider, model)| {
-                (provider, model)
-            });
-        SpinnerDetail {
-            provider: provider.to_string(),
-            model: model.to_string(),
-        }
+        self.selection.spinner_detail()
     }
 
     /// The transcript, for readers that want the region itself rather than one
@@ -1901,13 +1671,6 @@ impl Screen {
         {
             self.cement_task_list();
         }
-    }
-
-    /// Test-only mutable access, for setup that would otherwise have to drive a
-    /// whole turn to reach the state under test.
-    #[cfg(test)]
-    pub(crate) fn transcript_mut(&mut self) -> &mut Transcript {
-        &mut self.transcript
     }
 
     /// Settle the live region into cement. See `Transcript::cement_live`.
@@ -2227,42 +1990,24 @@ impl Screen {
         )
     }
 
-    #[cfg(test)]
-    pub fn push_char(&mut self, c: char) {
-        let registry = test_registry();
-        self.push_char_with_registry(c, &registry);
-    }
-
     pub fn push_char_with_registry(&mut self, c: char, registry: &CommandRegistry) {
-        self.input.push(c);
+        self.composer.push_char(c);
         self.refresh_palette(registry);
     }
 
-    #[cfg(test)]
-    pub fn pop_char(&mut self) {
-        let registry = test_registry();
-        self.pop_char_with_registry(&registry);
-    }
-
     pub fn pop_char_with_registry(&mut self, registry: &CommandRegistry) {
-        self.input.pop();
+        self.composer.pop_char();
         self.refresh_palette(registry);
     }
 
     /// Replace the whole input buffer and reconcile the palette state. Central
     /// entry point for completing a command or injecting text (paste/controller).
-    #[cfg(test)]
-    pub fn set_input(&mut self, input: impl Into<String>) {
-        let registry = test_registry();
-        self.set_input_with_registry(input, &registry);
-    }
-
     pub fn set_input_with_registry(
         &mut self,
         input: impl Into<String>,
         registry: &CommandRegistry,
     ) {
-        self.input = input.into();
+        self.composer.set_input(input);
         self.refresh_palette(registry);
     }
 
@@ -2272,26 +2017,9 @@ impl Screen {
     /// `set_input_with_registry` keeps the "palette open iff input starts with
     /// `/`" invariant even when a recalled entry is a slash command.
     pub(crate) fn history_previous_with_registry(&mut self, registry: &CommandRegistry) {
-        if self.prompt_history.entries.is_empty() {
-            return;
+        if let Some(entry) = self.composer.history_up() {
+            self.set_input_with_registry(entry, registry);
         }
-        match self.prompt_history.position {
-            None => {
-                self.prompt_history.draft = self.input.clone();
-                self.prompt_history.position = Some(self.prompt_history.entries.len() - 1);
-            }
-            Some(position) => {
-                self.prompt_history.position = Some(position.saturating_sub(1));
-            }
-        }
-        let Some(position) = self.prompt_history.position else {
-            return;
-        };
-        let Some(entry) = self.prompt_history.entries.get(position).cloned() else {
-            self.prompt_history.reset_browsing();
-            return;
-        };
-        self.set_input_with_registry(entry, registry);
     }
 
     /// Down from a recalled entry: walk toward the newest. Past the newest, the
@@ -2299,45 +2027,33 @@ impl Screen {
     /// was recalled) Down is a no-op, so multi-row cursor movement is
     /// unaffected.
     pub(crate) fn history_next_with_registry(&mut self, registry: &CommandRegistry) {
-        let Some(position) = self.prompt_history.position else {
-            return;
-        };
-        let next = position.saturating_add(1);
-        if next >= self.prompt_history.entries.len() {
-            let draft = std::mem::take(&mut self.prompt_history.draft);
-            self.prompt_history.position = None;
-            self.set_input_with_registry(draft, registry);
-        } else {
-            self.prompt_history.position = Some(next);
-            let entry = self.prompt_history.entries[next].clone();
+        if let Some(entry) = self.composer.history_down() {
             self.set_input_with_registry(entry, registry);
         }
     }
 
     /// The raw input buffer.
     pub fn input_chars(&self) -> &str {
-        &self.input
+        self.composer.text()
     }
 
     /// Clear the input and close any open palette (used after executing or
     /// completing a slash command). Keeps the "palette open iff input starts
     /// with `/`" invariant.
     pub fn clear_input_and_dismiss(&mut self) {
-        self.prompt_history.reset_browsing();
-        self.input.clear();
-        self.palette = None;
-        self.command_error = None;
+        self.composer.reset_browsing();
+        self.composer.clear();
+        self.palette.close();
+        self.palette.clear_error();
     }
 
     /// Open palette state. Returns `None` when the palette is closed.
     pub fn palette(&self) -> Option<PaletteState> {
-        self.palette.clone()
+        self.palette.state().cloned()
     }
 
     pub(crate) fn palette_visible(&self) -> bool {
-        self.palette
-            .as_ref()
-            .is_some_and(|palette| !palette.dismissed)
+        self.palette.is_visible()
     }
 
     pub(crate) fn arm_exit_confirmation(&mut self, deadline: std::time::Instant) {
@@ -2368,59 +2084,47 @@ impl Screen {
     }
 
     pub fn statusline_editor(&self) -> bool {
-        self.palette
-            .as_ref()
-            .is_some_and(|palette| palette.statusline_editor && !palette.dismissed)
+        self.palette.is_statusline_editor()
     }
     pub fn statusline_visible(&self, status: StatusLine) -> bool {
-        let configured = self
-            .statusline_draft
-            .unwrap_or(self.statusline)
-            .is_visible(status);
+        let configured = self.statusline.effective().is_visible(status);
         // Hiding the automatic-approval indicator would make a security
         // boundary invisible. It remains rendered while active even when an
         // older persisted statusline preference omitted the new segment.
         configured || (status == StatusLine::Approval && self.auto_approve)
     }
     pub fn statusline_toggle(&mut self) {
-        let selected = self.palette.as_ref().map_or(0, |palette| palette.selected);
-        let mut draft = self.statusline_draft.unwrap_or(self.statusline);
-        let status = draft.at(selected);
-        draft.set(status, !draft.is_visible(status));
-        self.statusline_draft = Some(draft);
+        let selected = self.palette.state().map_or(0, |palette| palette.selected);
+        self.statusline.toggle_at(selected);
     }
     pub fn statusline_reorder(&mut self, delta: isize) {
-        let Some(palette) = self.palette.as_mut() else {
+        let Some(palette) = self.palette.state_mut() else {
             return;
         };
-        let mut draft = self.statusline_draft.unwrap_or(self.statusline);
-        draft.move_entry(&mut palette.selected, delta);
-        self.statusline_draft = Some(draft);
+        self.statusline.move_entry(&mut palette.selected, delta);
     }
     pub fn statusline_order(&self) -> impl Iterator<Item = StatusLine> {
-        self.statusline_draft.unwrap_or(self.statusline).order()
+        self.statusline.effective().order()
     }
     pub fn statusline_commit(&mut self) {
-        if let Some(draft) = self.statusline_draft.take() {
-            self.statusline = draft;
-        }
-        self.prompt_history.reset_browsing();
-        self.palette = None;
-        self.input.clear();
+        self.statusline.commit();
+        self.composer.reset_browsing();
+        self.palette.close();
+        self.composer.clear();
     }
 
     pub fn statusline_cancel(&mut self) {
-        self.statusline_draft = None;
-        self.prompt_history.reset_browsing();
-        self.palette = None;
-        self.input.clear();
+        self.statusline.cancel_edit();
+        self.composer.reset_browsing();
+        self.palette.close();
+        self.composer.clear();
     }
 
     pub fn open_statusline_editor(&mut self) {
-        self.statusline_draft = Some(self.statusline);
-        self.prompt_history.reset_browsing();
-        self.input = "/statusline ".to_string();
-        self.palette = Some(PaletteState {
+        self.statusline.open_edit();
+        self.composer.reset_browsing();
+        self.composer.set_input("/statusline ");
+        self.palette.open(PaletteState {
             path: CommandPath::root(),
             selected: 0,
             selected_key: None,
@@ -2433,27 +2137,11 @@ impl Screen {
     /// The currently matching entries at the active group path, or `[]` when
     /// the palette is dismissed or nothing matches. The typed prefix is
     /// matched against root names or submenu leaf slugs.
-    #[cfg(test)]
-    pub fn palette_candidates(&self) -> Vec<CompletionItem> {
-        let registry = test_registry();
-        self.palette_candidates_with_registry(&registry)
-    }
-
     pub fn palette_candidates_with_registry(
         &self,
         registry: &CommandRegistry,
     ) -> Vec<CompletionItem> {
-        let Some(palette) = self.palette.as_ref() else {
-            return Vec::new();
-        };
-        if palette.dismissed || !self.input.starts_with('/') {
-            return Vec::new();
-        }
-        let prefix = self.palette_prefix();
-        palette.argument_command.as_ref().map_or_else(
-            || registry.palette_completion(&palette.path, prefix),
-            |command| registry.argument_values(command, prefix),
-        )
+        self.palette.candidates(registry, self.composer.text())
     }
 
     /// Classify the selected command without importing palette wording into
@@ -2520,102 +2208,40 @@ impl Screen {
     }
 
     pub(crate) fn palette_root_no_match(&self, registry: &CommandRegistry) -> bool {
-        self.palette
-            .as_ref()
-            .is_some_and(|palette| palette.path.is_root() && palette.argument_command.is_none())
-            && self.palette_visible()
-            && self.palette_candidates_with_registry(registry).is_empty()
+        self.palette.root_no_match(registry, self.composer.text())
     }
 
     pub(crate) fn palette_prefix(&self) -> &str {
-        let text = self.input.strip_prefix('/').unwrap_or_default();
-        let path_len = self
-            .palette
-            .as_ref()
-            .map_or(0, |palette| palette.path.segment_count());
-        text.split_whitespace().nth(path_len).unwrap_or("")
+        self.palette.prefix(self.composer.text())
     }
 
     /// Move the palette selection up (wrap-around). No-op when closed.
-    #[cfg(test)]
-    pub fn palette_up(&mut self) {
-        let registry = test_registry();
-        self.palette_up_with_registry(&registry);
-    }
-
     pub fn palette_up_with_registry(&mut self, registry: &CommandRegistry) {
         self.palette_step(registry, -1);
     }
 
     /// Move the palette selection down (wrap-around). No-op when closed.
-    #[cfg(test)]
-    pub fn palette_down(&mut self) {
-        let registry = test_registry();
-        self.palette_down_with_registry(&registry);
-    }
-
     pub fn palette_down_with_registry(&mut self, registry: &CommandRegistry) {
         self.palette_step(registry, 1);
     }
 
-    /// Move the palette selection by `delta`, wrapping at both ends. No-op when
-    /// the palette is closed or nothing matches.
-    ///
-    /// The current index is read out before the mutable borrow is taken: the
-    /// candidate list is derived from `&self`, which is why this was previously
-    /// written as an `is_none` check followed by two `expect("guarded above")`
-    /// re-assertions of it. Binding the value instead of the palette lets the
-    /// borrows stay disjoint without either.
+    /// Move the palette selection by `delta`, wrapping at both ends. No-op
+    /// when the palette is closed or nothing matches.
     fn palette_step(&mut self, registry: &CommandRegistry, delta: isize) {
-        if self.statusline_editor() {
-            self.palette_move(delta);
-            return;
-        }
-        let Some(current) = self.palette.as_ref().map(|palette| palette.selected) else {
-            return;
-        };
-        let candidates = self.palette_candidates_with_registry(registry);
-        if candidates.is_empty() {
-            return;
-        }
-        let selected = (current as isize + delta).rem_euclid(candidates.len() as isize) as usize;
-        let selected_key = candidates.get(selected).cloned();
-        let Some(palette) = self.palette.as_mut() else {
-            return;
-        };
-        palette.selected = selected;
-        palette.selected_key = selected_key;
+        self.palette.step(registry, self.composer.text(), delta);
     }
 
     /// Close the palette. No-op when already closed.
     pub fn palette_dismiss(&mut self) {
-        self.statusline_draft = None;
-        self.prompt_history.reset_browsing();
-        if let Some(palette) = self.palette.as_mut() {
-            palette.dismissed = true;
-        }
-    }
-
-    fn palette_move(&mut self, delta: isize) {
-        if let Some(palette) = self.palette.as_mut() {
-            palette.selected = (palette.selected as isize + delta)
-                .rem_euclid(StatusLine::ALL.len() as isize) as usize;
-        }
+        self.statusline.cancel_edit();
+        self.composer.reset_browsing();
+        self.palette.dismiss();
     }
 
     /// The currently selected command, if the palette is open and the selection
     /// indexes a candidate.
     pub fn palette_selected_item(&self, registry: &CommandRegistry) -> Option<CompletionItem> {
-        let palette = self.palette.as_ref()?;
-        self.palette_candidates_with_registry(registry)
-            .get(palette.selected)
-            .cloned()
-    }
-
-    #[cfg(test)]
-    pub fn palette_enter(&mut self) -> bool {
-        let registry = test_registry();
-        self.palette_enter_with_registry(&registry)
+        self.palette.selected_item(registry, self.composer.text())
     }
 
     pub fn palette_enter_with_registry(&mut self, registry: &CommandRegistry) -> bool {
@@ -2625,9 +2251,10 @@ impl Screen {
         match item {
             CompletionItem::Group(group) => {
                 let descriptor = registry.group(&group).expect("completion group exists");
-                self.prompt_history.reset_browsing();
-                self.input = format!("{} ", descriptor.path().display());
-                self.palette = Some(PaletteState {
+                self.composer.reset_browsing();
+                self.composer
+                    .set_input(format!("{} ", descriptor.path().display()));
+                self.palette.open(PaletteState {
                     path: descriptor.path().clone(),
                     selected: 0,
                     selected_key: None,
@@ -2639,10 +2266,10 @@ impl Screen {
             }
             CompletionItem::Command(command) => {
                 if command.as_str() == STATUSLINE_COMMAND {
-                    self.statusline_draft = Some(self.statusline);
-                    self.prompt_history.reset_browsing();
-                    self.input = "/statusline ".to_string();
-                    self.palette = Some(PaletteState {
+                    self.statusline.open_edit();
+                    self.composer.reset_browsing();
+                    self.composer.set_input("/statusline ");
+                    self.palette.open(PaletteState {
                         path: CommandPath::root(),
                         selected: 0,
                         selected_key: None,
@@ -2671,9 +2298,10 @@ impl Screen {
                     descriptor.schema(),
                     ArgumentSchema::Enum(_) | ArgumentSchema::OptionalEnum(_)
                 ) {
-                    self.prompt_history.reset_browsing();
-                    self.input = format!("{} ", descriptor.path().display());
-                    self.palette = Some(PaletteState {
+                    self.composer.reset_browsing();
+                    self.composer
+                        .set_input(format!("{} ", descriptor.path().display()));
+                    self.palette.open(PaletteState {
                         path: descriptor.path().clone(),
                         selected: 0,
                         selected_key: None,
@@ -2690,14 +2318,8 @@ impl Screen {
         }
     }
 
-    #[cfg(test)]
-    pub fn palette_left(&mut self) -> bool {
-        let registry = test_registry();
-        self.palette_left_with_registry(&registry)
-    }
-
     pub fn palette_left_with_registry(&mut self, registry: &CommandRegistry) -> bool {
-        let Some(palette) = self.palette.as_mut() else {
+        let Some(palette) = self.palette.state_mut() else {
             return false;
         };
         if palette.path.is_root() {
@@ -2712,35 +2334,31 @@ impl Screen {
         palette.selected = 0;
         palette.selected_key = None;
         palette.dismissed = false;
-        self.prompt_history.reset_browsing();
-        self.input = if palette.path.is_root() {
+        self.composer.reset_browsing();
+        self.composer.set_input(if palette.path.is_root() {
             "/".to_string()
         } else {
             format!("{} ", palette.path.display())
-        };
+        });
         self.refresh_palette(registry);
         true
     }
 
     pub fn set_command_error(&mut self, error: CommandParseError) {
-        self.command_error = Some(error);
-        if let Some(palette) = self.palette.as_mut() {
-            palette.dismissed = false;
-        }
+        self.palette.set_error(error);
     }
     pub fn command_error(&self) -> Option<&CommandParseError> {
-        self.command_error.as_ref()
+        self.palette.error()
     }
     pub fn clear_command_error(&mut self) {
-        self.command_error = None;
+        self.palette.clear_error();
     }
     pub fn set_layout(&mut self, layout: UiLayout) -> bool {
-        if self.layout == layout {
-            false
-        } else {
-            self.layout = layout;
+        if self.statusline.set_layout(layout) {
             self.cement_session_update(format!("Layout changed to {}", layout.label()));
             true
+        } else {
+            false
         }
     }
 
@@ -2748,13 +2366,20 @@ impl Screen {
     /// from every input mutation. All `selected` clamping lives here, never in
     /// key handlers.
     fn refresh_palette(&mut self, registry: &CommandRegistry) {
-        self.command_error = None;
-        if !self.input.starts_with('/') {
-            self.palette = None;
+        self.palette.clear_error();
+        if !self.composer.text().starts_with('/') {
+            self.palette.close();
             return;
         }
-        let words = self.input[1..].split_whitespace().collect::<Vec<_>>();
-        let trailing_space = self.input.chars().last().is_some_and(char::is_whitespace);
+        let words = self.composer.text()[1..]
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let trailing_space = self
+            .composer
+            .text()
+            .chars()
+            .last()
+            .is_some_and(char::is_whitespace);
         let mut desired_path = CommandPath::root();
         let mut argument_command = None;
         for length in (1..=words.len()).rev() {
@@ -2783,11 +2408,11 @@ impl Screen {
         }
         let old_selected = self
             .palette
-            .as_ref()
+            .state()
             .and_then(|palette| palette.selected_key.clone());
-        let should_open = self.palette.is_none();
+        let should_open = self.palette.state().is_none();
         if should_open {
-            self.palette = Some(PaletteState {
+            self.palette.open(PaletteState {
                 path: desired_path.clone(),
                 selected: 0,
                 selected_key: None,
@@ -2795,7 +2420,7 @@ impl Screen {
                 dismissed: false,
                 statusline_editor: false,
             });
-        } else if let Some(palette) = self.palette.as_mut()
+        } else if let Some(palette) = self.palette.state_mut()
             && palette.path != desired_path
         {
             palette.path = desired_path.clone();
@@ -2803,7 +2428,7 @@ impl Screen {
             palette.selected = 0;
             palette.selected_key = None;
         }
-        if let Some(palette) = self.palette.as_mut() {
+        if let Some(palette) = self.palette.state_mut() {
             palette.argument_command = argument_command.clone();
             palette.dismissed = false;
         }
@@ -2812,7 +2437,7 @@ impl Screen {
             .and_then(|key| candidates.iter().position(|candidate| candidate == &key))
             .unwrap_or_else(|| self.palette_initial_selection(registry, &candidates));
         let selected_key = candidates.get(selected).cloned();
-        let Some(palette) = self.palette.as_mut() else {
+        let Some(palette) = self.palette.state_mut() else {
             return;
         };
         palette.selected = selected;
@@ -2829,7 +2454,7 @@ impl Screen {
         }
         let preferred = self
             .palette
-            .as_ref()
+            .state()
             .filter(|palette| palette.argument_command.is_none())
             .and_then(|palette| registry.palette_best_match(&palette.path, self.palette_prefix()))
             .and_then(|best| candidates.iter().position(|candidate| candidate == &best))
@@ -2855,20 +2480,15 @@ impl Screen {
         // Refuse outside `Idle`: a submission while `Busy` races the live
         // turn and one while `Cancelling` races the still-live old task
         // (`transition`'s `AwaitingLlm` arm silently drops an unexpected
-        if self.input.is_empty() || !matches!(self.busy, BusyState::Idle) {
+        // start rather than rejecting it).
+        if !matches!(self.busy, BusyState::Idle) {
             return None;
         }
-
-        let input = std::mem::take(&mut self.input);
-        // Only a prompt that actually left the composer is worth recalling:
-        // the refusal guards above (empty, non-idle) return before this line.
-        self.prompt_history.record(&input);
-        self.restored_steer_prefix_bytes = 0;
-        self.steer_notice = None;
-        self.palette = None;
+        let input = self.composer.take_submitted()?;
+        self.palette.close();
         self.tick = 0;
         self.reasoning_started_tick = None;
-        self.model_updated_tick = None;
+        self.selection.clear_model_update();
         let detail = Some(self.spinner_detail());
         self.transcript.cement(LiveContent::Echo(input.clone()));
         self.transcript.replace_live(LiveContent::Spinner {
@@ -2880,77 +2500,32 @@ impl Screen {
     }
 
     pub(crate) fn submit_steer(&mut self) -> Option<SteerRequest> {
-        if self.input.is_empty() || !matches!(self.busy, BusyState::Busy) {
+        if !matches!(self.busy, BusyState::Busy) {
             return None;
         }
-        if self.pending_steers.len() >= MAX_PENDING_STEERS {
-            self.steer_notice = Some(format!("At most {MAX_PENDING_STEERS} pending steers"));
-            return None;
-        }
-        let pending_bytes = self
-            .pending_steers
-            .iter()
-            .map(|steer| steer.text.len())
-            .sum::<usize>();
-        if pending_bytes.saturating_add(self.input.len()) > MAX_PENDING_STEER_BYTES {
-            self.steer_notice = Some("Pending steers exceed the 32 KiB limit".to_string());
-            return None;
-        }
-
-        let text = std::mem::take(&mut self.input);
-        // A steer is real user-authored text typed at the composer; excluding
-        // it would make Up miss recent work during a long turn. All refusal
-        // paths above return early, so only accepted steers are recalled.
-        self.prompt_history.record(&text);
-        self.restored_steer_prefix_bytes = 0;
-        let id = SteerId::from(uuid::Uuid::new_v4().to_string());
-        self.pending_steers.push(PendingSteer {
-            id: id.clone(),
-            text: text.clone(),
-        });
-        self.palette = None;
-        self.steer_notice = None;
-        Some(SteerRequest::new(id, text))
+        let request = self.composer.accept_steer()?;
+        self.palette.close();
+        Some(request)
     }
 
     pub(crate) fn pending_steers(&self) -> impl Iterator<Item = &PendingSteer> {
-        self.pending_steers.iter()
+        self.composer.steers()
     }
 
     pub(crate) fn steer_notice(&self) -> Option<&str> {
-        self.steer_notice.as_deref()
+        self.composer.steer_notice()
     }
 
     pub(crate) fn apply_steer(&mut self, id: &SteerId) {
-        let Some(index) = self.pending_steers.iter().position(|steer| &steer.id == id) else {
+        let Some(text) = self.composer.settle_steer(id) else {
             return;
         };
-        let steer = self.pending_steers.remove(index);
         self.transcript.settle_and_cement();
-        self.transcript.cement(LiveContent::Echo(steer.text));
-        self.steer_notice = None;
+        self.transcript.cement(LiveContent::Echo(text));
     }
 
     pub(crate) fn reject_steer(&mut self, id: &SteerId, reason: SteerRejection) {
-        let Some(index) = self.pending_steers.iter().position(|steer| &steer.id == id) else {
-            return;
-        };
-        let steer = self.pending_steers.remove(index);
-        let insertion = if self.restored_steer_prefix_bytes == 0 {
-            if self.input.is_empty() {
-                steer.text
-            } else {
-                format!("{}\n\n", steer.text)
-            }
-        } else if self.restored_steer_prefix_bytes == self.input.len() {
-            format!("\n\n{}", steer.text)
-        } else {
-            format!("{}\n\n", steer.text)
-        };
-        let offset = self.restored_steer_prefix_bytes.min(self.input.len());
-        self.input.insert_str(offset, &insertion);
-        self.restored_steer_prefix_bytes = offset + insertion.len();
-        self.steer_notice = Some(steer_rejection_message(reason).to_string());
+        self.composer.reject_steer(id, reason);
     }
 
     pub fn is_busy(&self) -> bool {
@@ -2972,82 +2547,82 @@ impl Screen {
     /// told the user the mode had changed while the engine kept running the
     /// old agent's tools.
     pub fn cycle_agent(&mut self) -> Option<UiEffect> {
-        if self.pending_agent_switch.is_some() || self.agent_choices.len() < 2 {
+        if self.selection.has_pending_agent_switch() || self.selection.agent_choices().len() < 2 {
             return None;
         }
         let index = self
-            .agent_choices
+            .selection
+            .agent_choices()
             .iter()
-            .position(|choice| choice.name == self.agent)
+            .position(|choice| choice.name == self.selection.agent())
             .unwrap_or(0);
-        let next = self.agent_choices[(index + 1) % self.agent_choices.len()]
-            .name
-            .clone();
+        let next = self.selection.agent_choices()
+            [(index + 1) % self.selection.agent_choices().len()]
+        .name
+        .clone();
         self.request_agent_switch(next, true)
     }
 
     pub fn cycle_layout(&mut self) {
-        self.set_layout(self.layout.cycle());
+        self.set_layout(self.statusline.layout().cycle());
     }
 
     /// Record the active model id (see `.model`). Called at bootstrap and by
     /// `/model` dispatch; the string shown in the status line and later persisted
     /// as `default_model`.
     pub fn set_model(&mut self, id: String) {
-        self.model = id;
-        self.model_no_longer_listed = false;
+        self.selection.set_model(id);
+        // A model the user just chose is listed by definition; leaving the
+        // flag set would caption the new selection with the old one's warning.
+        self.model_refresh.clear_no_longer_listed();
     }
 
     pub fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>) {
-        self.reasoning_effort = effort;
+        self.selection.set_reasoning_effort(effort);
     }
 
     pub fn reasoning_effort(&self) -> Option<ReasoningEffort> {
-        self.reasoning_effort
+        self.selection.reasoning_effort()
     }
 
     pub fn set_model_catalog(&mut self, models: &BTreeMap<String, ModelDescriptor>) {
-        let choices: Vec<ModelChoice> = models.values().map(ModelChoice::from_descriptor).collect();
-        self.model_choices = choices.clone();
-        if let Some(picker) = self
-            .modals
-            .overlay_mut()
-            .and_then(OverlayState::model_picker_mut)
-        {
-            picker.replace_models(choices, self.model_provider_names.clone());
-        }
+        self.selection.set_model_catalog(models);
+        self.republish_model_choices();
     }
 
     pub fn set_model_provider_names(&mut self, providers: Vec<String>) {
-        self.model_provider_names = providers;
+        self.model_refresh.set_provider_names(providers);
+        self.republish_model_choices();
+    }
+
+    /// Hand a live picker the catalog it is displaying. The picker keeps its
+    /// own copy so it can filter and scroll without reaching back into the
+    /// screen, which means a catalog that changes under an open picker has to
+    /// be pushed rather than pulled.
+    fn republish_model_choices(&mut self) {
+        let choices = self.selection.model_choices().to_vec();
+        let providers = self.model_refresh.provider_names().to_vec();
         if let Some(picker) = self
             .modals
             .overlay_mut()
             .and_then(OverlayState::model_picker_mut)
         {
-            picker.replace_models(
-                self.model_choices.clone(),
-                self.model_provider_names.clone(),
-            );
+            picker.replace_models(choices, providers);
         }
     }
 
     pub fn set_model_refresh_enabled(&mut self, enabled: bool) {
-        self.model_refresh_enabled = enabled;
-        if !enabled {
-            self.model_refreshing = false;
-        }
+        self.model_refresh.set_enabled(enabled);
     }
 
     pub(crate) fn model_refresh_enabled(&self) -> bool {
-        self.model_refresh_enabled
+        self.model_refresh.enabled()
     }
 
     pub fn begin_model_refresh(&mut self) {
-        if !self.model_refresh_enabled {
+        if !self.model_refresh.begin() {
             return;
         }
-        self.model_refreshing = true;
         if let Some(picker) = self
             .modals
             .overlay_mut()
@@ -3058,36 +2633,43 @@ impl Screen {
     }
 
     pub fn model_no_longer_listed(&self) -> bool {
-        self.model_no_longer_listed
+        self.model_refresh.no_longer_listed()
     }
 
     pub fn mark_model_listing(&mut self, models: &BTreeMap<String, ModelDescriptor>) {
-        self.model_no_longer_listed = !self.model.is_empty() && !models.contains_key(&self.model);
+        let model = self.selection.model();
+        self.model_refresh
+            .mark_listing(model.is_empty() || models.contains_key(model));
     }
 
     pub fn open_model_picker(&mut self) {
-        if self.pending_model_switch.is_some() {
+        if self.selection.has_pending_model_switch() {
             return;
         }
-        self.palette = None;
-        self.prompt_history.reset_browsing();
-        self.input.clear();
-        self.command_error = None;
+        self.palette.close();
+        self.composer.reset_browsing();
+        self.composer.clear();
+        self.palette.clear_error();
         self.modals.set_overlay(OverlayState::model_picker(
             ModelPickerState::with_provider_names(
-                self.model_choices.clone(),
-                self.model_provider_names.clone(),
-                &self.model,
-                self.reasoning_effort,
+                self.selection.model_choices().to_vec(),
+                self.model_refresh.provider_names().to_vec(),
+                self.selection.model(),
+                self.selection.reasoning_effort(),
             ),
         ));
+        // A picker opened mid-refresh, or after one landed, inherits what the
+        // screen already knows. Without this it would open blank and only fill
+        // in if another refresh happened to complete while it was up.
+        let refreshing = self.model_refresh.refreshing();
+        let snapshot = self.model_refresh.snapshot().clone();
         if let Some(picker) = self
             .modals
             .overlay_mut()
             .and_then(OverlayState::model_picker_mut)
         {
-            picker.set_refreshing(self.model_refreshing);
-            picker.set_refresh(self.model_refresh.clone());
+            picker.set_refreshing(refreshing);
+            picker.set_refresh(snapshot);
         }
     }
 
@@ -3098,25 +2680,25 @@ impl Screen {
     /// The clock the picker measures catalog freshness against. Advanced from
     /// the tick loop so one frame renders one instant.
     pub(crate) fn now_unix(&self) -> u64 {
-        self.now_unix
+        self.model_refresh.now_unix()
     }
 
     pub(crate) fn observe_now(&mut self, now_unix: u64) {
-        self.now_unix = now_unix;
+        self.model_refresh.observe_now(now_unix);
     }
 
     pub fn open_provider_setup(&mut self) {
-        self.palette = None;
-        self.prompt_history.reset_browsing();
+        self.palette.close();
+        self.composer.reset_browsing();
         // The composer is cleared and stays unused for the whole flow: the key
         // is typed into the overlay's own buffer, never into `input`, because
         // `submit_input` cements the composer to the transcript and persists
         // it to `pluto.db`.
-        self.input.clear();
-        self.command_error = None;
+        self.composer.clear();
+        self.palette.clear_error();
         self.modals
             .set_overlay(OverlayState::provider_setup(ProviderSetupState::new(
-                self.provider_choices.clone(),
+                self.selection.provider_choices().to_vec(),
             )));
     }
 
@@ -3149,29 +2731,29 @@ impl Screen {
     }
 
     pub fn set_agent_catalog(&mut self, agents: Vec<AgentChoice>) {
-        self.agent_choices = agents;
+        self.selection.set_agent_catalog(agents);
     }
 
     pub fn set_provider_catalog(&mut self, providers: Vec<ProviderOption>) {
-        self.provider_choices = providers;
+        self.selection.set_provider_catalog(providers);
     }
 
     pub fn agent_choices(&self) -> &[AgentChoice] {
-        &self.agent_choices
+        self.selection.agent_choices()
     }
 
     pub fn open_agent_picker(&mut self) {
-        if self.pending_agent_switch.is_some() {
+        if self.selection.has_pending_agent_switch() {
             return;
         }
-        self.palette = None;
-        self.prompt_history.reset_browsing();
-        self.input.clear();
-        self.command_error = None;
+        self.palette.close();
+        self.composer.reset_browsing();
+        self.composer.clear();
+        self.palette.clear_error();
         self.modals
             .set_overlay(OverlayState::agent_picker(AgentPickerState::new(
-                self.agent_choices.clone(),
-                &self.agent,
+                self.selection.agent_choices().to_vec(),
+                self.selection.agent(),
             )));
     }
 
@@ -3187,10 +2769,10 @@ impl Screen {
     /// marked, and it is legal to select it back, so the picker's contract is
     /// the uniform "Enter resumes the highlighted row".
     pub fn open_resume_picker(&mut self, sessions: Vec<SessionChoice>) {
-        self.palette = None;
-        self.prompt_history.reset_browsing();
-        self.input.clear();
-        self.command_error = None;
+        self.palette.close();
+        self.composer.reset_browsing();
+        self.composer.clear();
+        self.palette.clear_error();
         let current = (!self.session_id.is_empty()).then(|| self.session_id.clone());
         self.modals
             .set_overlay(OverlayState::session_picker(SessionPickerState::new(
@@ -3208,10 +2790,10 @@ impl Screen {
     /// model stays store-free, so the store read happens at the effect
     /// boundary and arrives back as already-rendered rows.
     pub fn open_permissions_picker(&mut self, grants: Vec<GrantChoice>) {
-        self.palette = None;
-        self.prompt_history.reset_browsing();
-        self.input.clear();
-        self.command_error = None;
+        self.palette.close();
+        self.composer.reset_browsing();
+        self.composer.clear();
+        self.palette.clear_error();
         self.modals.set_overlay(OverlayState::permissions_picker(
             PermissionsPickerState::new(grants),
         ));
@@ -3244,10 +2826,10 @@ impl Screen {
     }
 
     pub(crate) fn open_plan_handoff(&mut self, artifact: crate::ui::contract::PlanArtifact) {
-        self.palette = None;
-        self.prompt_history.reset_browsing();
-        self.input.clear();
-        self.command_error = None;
+        self.palette.close();
+        self.composer.reset_browsing();
+        self.composer.clear();
+        self.palette.clear_error();
         self.modals
             .set_overlay(OverlayState::plan_handoff(PlanHandoffState::new(artifact)));
     }
@@ -3264,15 +2846,15 @@ impl Screen {
         // `pending_agent_switch` has been cleared by the queue notice. So the
         // acceptance is honoured either way, and `persist` defaults to true for
         // the queued case — the user asked for it, the delay was ours.
-        let persist = self.pending_agent_switch.take().map_or_else(
-            || self.queued_agent_persist.take().unwrap_or(true),
+        let persist = self.selection.take_pending_agent_switch().map_or_else(
+            || self.selection.take_queued_agent_persist().unwrap_or(true),
             |intent| intent.persist,
         );
-        self.queued_agent = None;
-        let unchanged = self.agent == name;
+        self.selection.clear_queued_agent();
+        let unchanged = self.selection.agent() == name;
         if !unchanged {
-            self.agent = name;
-            self.cement_session_update(format!("Agent changed to {}", self.agent));
+            self.selection.set_agent(name.clone());
+            self.cement_session_update(format!("Agent changed to {}", self.selection.agent()));
         }
         if self.pending_plan_handoff.take().is_some() {
             return Some(UiEffect::SubmitPrompt(
@@ -3291,22 +2873,22 @@ impl Screen {
     /// holding it would block the user from queueing a different agent before
     /// the turn ends.
     pub(crate) fn queue_agent_switch(&mut self, name: String) {
-        self.queued_agent_persist = Some(
-            self.pending_agent_switch
-                .take()
-                .is_none_or(|intent| intent.persist),
-        );
+        let persist = self
+            .selection
+            .take_pending_agent_switch()
+            .is_none_or(|intent| intent.persist);
+        self.selection.set_queued_agent_persist(Some(persist));
         self.cement_session_update(format!(
             "Agent switch to {name} queued; applies when this turn ends"
         ));
-        self.queued_agent = Some(name);
+        self.selection.queue_agent(name);
     }
 
     pub(crate) fn reject_agent_switch(&mut self, name: &str, reason: String) {
-        self.pending_agent_switch = None;
-        self.queued_agent_persist = None;
+        self.selection.clear_pending_agent_switch();
+        self.selection.set_queued_agent_persist(None);
         self.pending_plan_handoff = None;
-        self.queued_agent = None;
+        self.selection.clear_queued_agent();
         self.cement_session_update(format!("Agent switch to {name} rejected: {reason}"));
     }
 
@@ -3319,11 +2901,6 @@ impl Screen {
     /// than frontness and disagreed with each other when both were `Some`.
     pub(crate) fn active_modal(&self) -> Option<&Modal> {
         self.modals.top()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_model_switch(&self) -> Option<&ModelSwitchIntent> {
-        self.pending_model_switch.as_ref()
     }
 
     /// Route input to the active overlay before any other UI behavior.
@@ -3371,8 +2948,8 @@ impl Screen {
                 SessionLaunch::fresh("build", artifact),
             )),
             PlanHandoffChoice::ModifyPlan => {
-                self.prompt_history.reset_browsing();
-                self.input.clear();
+                self.composer.reset_browsing();
+                self.composer.clear();
                 self.transcript.cement(LiveContent::Notice(
                     "What would you like to change in the plan?".to_string(),
                 ));
@@ -3382,7 +2959,7 @@ impl Screen {
     }
 
     fn prepare_overlay_effect(&mut self, effect: UiEffect) -> Option<UiEffect> {
-        if matches!(&effect, UiEffect::RefreshModels { .. }) && !self.model_refresh_enabled {
+        if matches!(&effect, UiEffect::RefreshModels { .. }) && !self.model_refresh.enabled() {
             return None;
         }
         if matches!(&effect, UiEffect::RefreshModels { .. }) {
@@ -3392,10 +2969,10 @@ impl Screen {
             // One request in flight at a time, so a burst of Shift+Tab presses
             // cannot leave the screen holding an intent for an agent the engine
             // never heard about.
-            if self.pending_agent_switch.is_some() {
+            if self.selection.has_pending_agent_switch() {
                 return None;
             }
-            self.pending_agent_switch = Some(AgentSwitchIntent {
+            self.selection.set_pending_agent_switch(AgentSwitchIntent {
                 name: name.clone(),
                 persist: *persist,
             });
@@ -3406,10 +2983,10 @@ impl Screen {
             persist,
         } = &effect
         {
-            if self.pending_model_switch.is_some() {
+            if self.selection.has_pending_model_switch() {
                 return None;
             }
-            self.pending_model_switch = Some(ModelSwitchIntent {
+            self.selection.set_pending_model_switch(ModelSwitchIntent {
                 id: id.clone(),
                 reasoning_effort: *reasoning_effort,
                 persist: *persist,
@@ -3437,7 +3014,7 @@ impl Screen {
         id: String,
         reasoning_effort: Option<ReasoningEffort>,
     ) -> Option<UiEffect> {
-        let Some(intent) = self.pending_model_switch.as_ref() else {
+        let Some(intent) = self.selection.pending_model_switch() else {
             tracing::warn!(model = %id, "ignored model switch acknowledgement without a pending request");
             return None;
         };
@@ -3450,13 +3027,13 @@ impl Screen {
             return None;
         }
         let persist = intent.persist;
-        self.pending_model_switch = None;
+        self.selection.clear_pending_model_switch();
         self.set_model(id);
         // A session held open for want of a selection is now complete. The
         // engine accepted the switch, which means it resolved the model to a
         // registered provider — the exact condition the block was waiting on.
-        if self.prompt_block == Some(PromptBlock::NoModel) {
-            self.prompt_block = None;
+        if self.composer.block() == Some(PromptBlock::NoModel) {
+            self.composer.set_block(None);
         }
         self.cement_session_metadata_update(persist);
         self.set_reasoning_effort(reasoning_effort);
@@ -3464,7 +3041,7 @@ impl Screen {
     }
 
     pub(crate) fn reject_model_switch(&mut self, id: &str, reason: String) {
-        let Some(intent) = self.pending_model_switch.as_ref() else {
+        let Some(intent) = self.selection.pending_model_switch() else {
             tracing::warn!(model = %id, "ignored model switch rejection without a pending request");
             return;
         };
@@ -3472,7 +3049,7 @@ impl Screen {
             tracing::warn!(requested = %intent.id, rejected = %id, "ignored mismatched model switch rejection");
             return;
         }
-        self.pending_model_switch = None;
+        self.selection.clear_pending_model_switch();
         self.on_model_switch_rejected(format!("Model switch to {id} rejected: {reason}"));
     }
 
@@ -3491,7 +3068,7 @@ impl Screen {
         self.session_id = session_id.clone();
         self.transcript.cement(LiveContent::SessionHeader {
             session_id,
-            model: self.model.clone(),
+            model: self.selection.model().to_string(),
             tip: tip.into(),
         });
     }
@@ -3509,7 +3086,10 @@ impl Screen {
         } else {
             " (this session only)"
         };
-        self.cement_session_update(format!("Model changed to {}{scope}", self.model));
+        self.cement_session_update(format!(
+            "Model changed to {}{scope}",
+            self.selection.model()
+        ));
     }
 
     fn cement_session_update(&mut self, message: String) {
@@ -3533,6 +3113,8 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
+    use super::test_api::ScreenTestExt;
+
     /// Models routinely open by narrating the prompt back. Because the heading
     /// is pinned for the whole segment, such a sentence would sit above the
     /// rail restating what the user typed one line above it.
@@ -3631,11 +3213,11 @@ mod tests {
     #[test]
     fn layout_cycles_transcript_zen() {
         let mut screen = Screen::new();
-        assert_eq!(screen.layout, UiLayout::Transcript);
+        assert_eq!(screen.layout(), UiLayout::Transcript);
         screen.cycle_layout();
-        assert_eq!(screen.layout, UiLayout::Zen);
+        assert_eq!(screen.layout(), UiLayout::Zen);
         screen.cycle_layout();
-        assert_eq!(screen.layout, UiLayout::Transcript);
+        assert_eq!(screen.layout(), UiLayout::Transcript);
     }
 
     #[test]
@@ -3665,7 +3247,7 @@ mod tests {
                 persist: true
             }
         );
-        assert_eq!(screen.agent, "build");
+        assert_eq!(screen.agent(), "build");
     }
 
     #[test]
@@ -3682,7 +3264,7 @@ mod tests {
         assert!(screen.cycle_agent().is_none());
 
         screen.accept_agent_switch("plan".to_string());
-        assert_eq!(screen.agent, "plan");
+        assert_eq!(screen.agent(), "plan");
         let effect = screen.cycle_agent().expect("wraps to the first agent");
         assert_eq!(
             effect,
@@ -3717,16 +3299,16 @@ mod tests {
 
         screen.queue_agent_switch("plan".to_string());
 
-        assert_eq!(screen.queued_agent.as_deref(), Some("plan"));
-        assert_eq!(screen.agent, "build");
+        assert_eq!(screen.queued_agent(), Some("plan"));
+        assert_eq!(screen.agent(), "build");
         assert!(screen.transcript().cemented().iter().any(|item| matches!(
             &item.content,
             LiveContent::SessionUpdate(text) if text.contains("queued")
         )));
 
         screen.accept_agent_switch("plan".to_string());
-        assert_eq!(screen.agent, "plan");
-        assert_eq!(screen.queued_agent, None);
+        assert_eq!(screen.agent(), "plan");
+        assert_eq!(screen.queued_agent(), None);
     }
 
     #[test]
@@ -3735,7 +3317,7 @@ mod tests {
         screen.start_session("s", "tip");
         screen.reject_agent_switch("ghost", "unknown agent".to_string());
 
-        assert_eq!(screen.agent, "build");
+        assert_eq!(screen.agent(), "build");
         assert!(screen.transcript().cemented().iter().any(|item| matches!(
             &item.content,
             LiveContent::SessionUpdate(text) if text.contains("unknown agent")
@@ -3819,7 +3401,8 @@ mod tests {
             LiveContent::SessionHeader { .. }
         ));
         assert_eq!(
-            screen.model, "provider/kept",
+            screen.model(),
+            "provider/kept",
             "model is session state, not transcript"
         );
         assert_eq!(
@@ -3850,7 +3433,7 @@ mod tests {
         screen.clear_transcript();
 
         assert!(screen.transcript().cemented().is_empty());
-        assert_eq!(screen.model, "provider/kept");
+        assert_eq!(screen.model(), "provider/kept");
     }
 
     #[test]
@@ -3916,7 +3499,7 @@ mod tests {
     #[test]
     fn submitting_input_cements_echo_and_starts_spinner() {
         let mut screen = Screen::new();
-        screen.input = "ls".to_string();
+        screen.set_input("ls");
 
         assert_eq!(screen.submit_input().as_deref(), Some("ls"));
         assert_eq!(
@@ -3978,13 +3561,13 @@ mod tests {
     fn history_is_a_noop_on_empty_history_and_down_without_browsing() {
         let registry = test_registry();
         let mut screen = Screen::new();
-        screen.input = "untouched".to_string();
+        screen.set_input("untouched");
 
         screen.history_previous_with_registry(&registry);
         assert_eq!(screen.input_chars(), "untouched");
         screen.history_next_with_registry(&registry);
         assert_eq!(screen.input_chars(), "untouched");
-        assert!(screen.prompt_history.entries.is_empty());
+        assert!(screen.history_entries().is_empty());
     }
 
     #[test]
@@ -3994,7 +3577,7 @@ mod tests {
         for text in ["a", "b", "c"] {
             submit_idle(&mut screen, &registry, text);
         }
-        screen.input = "wip".to_string();
+        screen.set_input("wip");
 
         // More Ups than entries: the walk pins at the oldest instead of
         // falling off the top.
@@ -4014,14 +3597,14 @@ mod tests {
         for text in ["x", "x"] {
             submit_idle(&mut screen, &registry, text);
         }
-        assert_eq!(screen.prompt_history.entries.len(), 1);
+        assert_eq!(screen.history_entries().len(), 1);
 
         // A repeat separated by another prompt is a distinct entry again, the
         // way bash's `ignoredups` treats only adjacent repeats.
         submit_idle(&mut screen, &registry, "y");
         submit_idle(&mut screen, &registry, "x");
-        assert_eq!(screen.prompt_history.entries.len(), 3);
-        assert_eq!(screen.prompt_history.entries, ["x", "y", "x"]);
+        assert_eq!(screen.history_entries().len(), 3);
+        assert_eq!(screen.history_entries(), ["x", "y", "x"]);
     }
 
     #[test]
@@ -4033,11 +3616,11 @@ mod tests {
         // The composer accepted and echoed it, but whitespace-only text is not
         // worth recalling.
         screen.busy = BusyState::Idle;
-        assert!(screen.prompt_history.entries.is_empty());
+        assert!(screen.history_entries().is_empty());
 
         screen.set_input_with_registry("real", &registry);
         screen.submit_input();
-        assert_eq!(screen.prompt_history.entries, ["real"]);
+        assert_eq!(screen.history_entries(), ["real"]);
         screen.busy = BusyState::Idle;
     }
 
@@ -4049,7 +3632,7 @@ mod tests {
             submit_idle(&mut screen, &registry, &format!("prompt {index}"));
         }
 
-        assert_eq!(screen.prompt_history.entries.len(), 100);
+        assert_eq!(screen.history_entries().len(), 100);
         // The very first entry was drained; the oldest survivor is prompt 1.
         screen.history_previous_with_registry(&registry);
         assert_eq!(screen.input_chars(), "prompt 100");
@@ -4067,7 +3650,7 @@ mod tests {
         screen.set_input_with_registry("focus the parser", &registry);
 
         assert!(screen.submit_steer().is_some());
-        assert_eq!(screen.prompt_history.entries, ["focus the parser"]);
+        assert_eq!(screen.history_entries(), ["focus the parser"]);
 
         screen.history_previous_with_registry(&registry);
         assert_eq!(screen.input_chars(), "focus the parser");
@@ -4077,7 +3660,7 @@ mod tests {
         screen.busy = BusyState::Cancelling;
         screen.set_input_with_registry("dropped", &registry);
         assert!(screen.submit_steer().is_none());
-        assert_eq!(screen.prompt_history.entries, ["focus the parser"]);
+        assert_eq!(screen.history_entries(), ["focus the parser"]);
     }
 
     #[test]
@@ -4094,19 +3677,19 @@ mod tests {
         assert_eq!(screen.input_chars(), "hi");
         // A prompt blocked at onboarding never reaches `submit_input`.
         let mut blocked = Screen::new();
-        blocked.prompt_block = Some(PromptBlock::NoProvider);
+        blocked.set_prompt_block(Some(PromptBlock::NoProvider));
         blocked.set_input_with_registry("hi", &registry);
         crate::ui::command::dispatch::submit(&mut blocked, &registry);
         assert_eq!(blocked.input_chars(), "hi");
 
-        assert!(screen.prompt_history.entries.is_empty());
-        assert!(blocked.prompt_history.entries.is_empty());
+        assert!(screen.history_entries().is_empty());
+        assert!(blocked.history_entries().is_empty());
 
         // None of the refusals poisoned the funnel: a real submit records.
         screen.busy = BusyState::Idle;
         screen.set_input_with_registry("go", &registry);
         assert_eq!(screen.submit_input().as_deref(), Some("go"));
-        assert_eq!(screen.prompt_history.entries, ["go"]);
+        assert_eq!(screen.history_entries(), ["go"]);
     }
 
     #[test]
@@ -4116,7 +3699,7 @@ mod tests {
         for text in ["a", "b", "c"] {
             submit_idle(&mut screen, &registry, text);
         }
-        screen.input = "wip".to_string();
+        screen.set_input("wip");
 
         screen.history_previous_with_registry(&registry); // "c"
         screen.history_previous_with_registry(&registry); // "b"
@@ -4133,7 +3716,7 @@ mod tests {
         // Past the newest, the original draft returns and browsing ends.
         screen.history_next_with_registry(&registry);
         assert_eq!(screen.input_chars(), "wip");
-        assert!(screen.prompt_history.position.is_none());
+        assert!(screen.history_position().is_none());
     }
 
     /// An empty turn's notice cements like any other block, above whatever
@@ -4685,9 +4268,9 @@ mod tests {
     fn context_limit_ignores_a_zero_window() {
         let mut screen = Screen::new();
         screen.set_context_limit(128_000);
-        assert_eq!(screen.context_limit, 128_000);
+        assert_eq!(screen.context_limit(), 128_000);
         screen.set_context_limit(0);
-        assert_eq!(screen.context_limit, 128_000);
+        assert_eq!(screen.context_limit(), 128_000);
     }
 
     /// ctrl+o reaches thinking too: a reasoning block the 3-row window clips
@@ -5375,7 +4958,7 @@ mod tests {
             plan_output("original", "in_progress"),
             ToolStatus::Ok,
         );
-        screen.input = "change direction".into();
+        screen.set_input("change direction");
         let steer = screen.submit_steer().expect("busy turn accepts steer");
 
         screen.on_event(AgentEvent::SteerQueued {
@@ -5493,7 +5076,7 @@ mod tests {
     fn a_steer_after_a_hidden_only_turn_cements_its_echo_and_no_empty_frame() {
         let mut screen = Screen::new();
         screen.set_activity_detail(ActivityDetail::Compact);
-        screen.input = "start".into();
+        screen.set_input("start");
         screen.submit_input();
         screen.on_tool_started("plan".into(), "update_plan".into(), "{}".into());
         screen.on_tool_result(
@@ -5503,7 +5086,7 @@ mod tests {
             ToolStatus::Ok,
         );
 
-        screen.input = "change direction".into();
+        screen.set_input("change direction");
         let steer = screen.submit_steer().expect("busy turn accepts steer");
         screen.on_event(AgentEvent::SteerApplied { id: steer.id });
 

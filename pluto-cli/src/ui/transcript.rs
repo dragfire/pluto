@@ -55,8 +55,8 @@ pub struct Transcript {
     ///
     /// Cement is appended to terminal scrollback and never revised, so a call
     /// whose row is already cemented cannot be updated in place — and must not
-    /// be re-created in a fresh rail either, which is exactly how the same call
-    /// came to render two and three times. Membership here is the structural
+    /// be re-created in a fresh rail either: a re-created row would render the
+    /// same call a second time. Membership here is the structural
     /// guard: `on_tool_result` may only push a call this set has never seen.
     railed: HashSet<String>,
     /// Ids of the open batch, or `None` when nothing is being held.
@@ -269,8 +269,8 @@ impl Transcript {
             // An in-flight rail is the activity equivalent of a mid-fence
             // split: cementing it freezes `•` rows into scrollback that no
             // later result can revise, and on a short viewport this fires
-            // repeatedly within one turn — which is how the same call reached
-            // three copies. Clipping an oversized tail is recoverable on the
+            // repeatedly within one turn, and each firing would render the
+            // same call again. Clipping an oversized tail is recoverable on the
             // next frame; corrupted scrollback is not.
             LiveContent::Activity(_) if self.has_unresolved_rail() => return,
             _ => {
@@ -814,8 +814,8 @@ impl Transcript {
                 }
                 // The row exists, but in a receipt that is already in terminal
                 // scrollback and cannot be revised. Re-creating it in a fresh
-                // rail is what made the same call render two and three times,
-                // so the update is dropped instead — loudly, because the user
+                // rail would render the same call a second time, so the update
+                // is dropped instead — loudly, because the user
                 // is left looking at an unresolved `•` row.
                 None if self.railed.contains(id) => {
                     tracing::warn!(

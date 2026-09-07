@@ -312,7 +312,8 @@ impl UiState {
                 // which a monotonic instant cannot express. Advancing it here
                 // keeps every frame reading one instant instead of each row
                 // sampling its own.
-                self.model.observe_now(crate::ui::screen::wall_clock_unix());
+                self.model
+                    .observe_now(crate::ui::screen::model_refresh::wall_clock_unix());
                 if self.model.is_busy() {
                     self.model.tick();
                 }
@@ -600,6 +601,7 @@ mod tests {
     use crate::ui::contract::{
         Key, PromptDispatch, Reducer, SessionLaunch, UiCommand, UiEffect, UiEvent, PlutoEvent,
     };
+    use crate::ui::screen::test_api::ScreenTestExt;
     use crate::ui::screen::{ApprovalAction, CementedItem, LiveContent, StatusLine};
     use crate::ui::view;
     use std::time::Duration;

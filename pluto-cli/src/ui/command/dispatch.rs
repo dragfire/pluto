@@ -463,6 +463,7 @@ mod tests {
     };
     use crate::ui::contract::UiEffect;
     use crate::ui::provider_setup::ProviderOption;
+    use crate::ui::screen::test_api::ScreenTestExt;
     use crate::ui::screen::{CementedItem, LiveContent, Screen};
     use pluto_tui::theme::ThemeCatalog;
 

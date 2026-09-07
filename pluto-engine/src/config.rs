@@ -27,7 +27,7 @@ pub enum ConfigError {
         #[source]
         source: toml::de::Error,
     },
-    /// A key that used to be supported and now has a replacement.
+    /// A key that has been removed in favor of a replacement.
     ///
     /// Distinct from `Parse` because the two need different remedies and
     /// `serde` cannot express this one: the engine deliberately tolerates
@@ -222,8 +222,8 @@ pub struct ModelDescriptor {
     /// Wire shape for the reasoning parameter. This is a *model* fact, not a
     /// provider one: the same endpoint serves models that want the nested
     /// `reasoning: {effort}` object and models that want a flat
-    /// `reasoning_effort` string, and picking by provider name is what made a
-    /// mid-session switch answer 400.
+    /// `reasoning_effort` string, so the style must be chosen per model, never
+    /// by provider name.
     pub reasoning_style: ReasoningStyle,
     pub tool_support: CapabilityEvidence,
 }
@@ -363,9 +363,10 @@ fn overlay(
 
 /// The reasoning wire shape a hand-written catalog entry implies.
 ///
-/// Reproduces exactly what `apply_reasoning_options` used to decide at request
-/// time from the provider name, so an install that has not run
-/// `pluto models sync` keeps behaving as it did. New knowledge arrives on
+/// `apply_reasoning_options` takes the style as a parameter rather than
+/// inferring it from the provider name; this function is where that inference
+/// still lives, and it must reproduce it exactly, or an install that has not
+/// run `pluto models sync` changes behavior under it. New knowledge arrives on
 /// synced entries, which carry an explicit style.
 fn derived_reasoning_style(config: &ModelConfig) -> ReasoningStyle {
     let reasons = !config.support_efforts.is_empty()
@@ -461,9 +462,9 @@ pub struct OpenAiRuntimeConfig {
 }
 
 /// Built from the same `default_*` functions serde uses, so an absent
-/// `[runtime]` section and an absent flag land on identical values. `pluto
-/// run` used to restate all eight literals in its own argument resolver, which
-/// is two copies of one set of defaults and one edit away from disagreeing.
+/// `[runtime]` section and an absent flag land on identical values. Two copies
+/// of one set of defaults — one here, one in the CLI's argument resolver —
+/// would be one edit away from disagreeing.
 impl Default for OpenAiRuntimeConfig {
     fn default() -> Self {
         Self {

@@ -85,8 +85,8 @@ pub enum ProviderError {
     /// Separate from [`Self::Http`] because this string reaches the transcript
     /// verbatim (`AgentEvent::Error`). A raw provider JSON body wrapped onto
     /// four terminal lines tells the user that something failed and nothing
-    /// about what to do, which is how "switching models shows a 400" became a
-    /// dead end rather than a fixable mistake.
+    /// about what to do. A rejection the user can only stare at is a dead end;
+    /// this message must be a fixable mistake instead.
     #[error("{provider} rejected the request (HTTP {status}): {message}{hint}")]
     Rejected {
         provider: String,
@@ -357,10 +357,8 @@ impl ProviderKind {
     /// key it declared inline, if any.
     ///
     /// The single factory both the catalog path and the bare-section path go
-    /// through: the two used to construct an `OpenAiCompatibleProvider`
-    /// independently, with credential lookup and endpoint normalization
-    /// duplicated between them, which is exactly the drift this type exists
-    /// to close off.
+    /// through, so credential lookup and endpoint normalization cannot drift
+    /// between two independently built providers.
     pub(crate) fn build_with_key(
         self,
         client: &reqwest::Client,
@@ -437,9 +435,8 @@ impl TryFrom<&str> for ProviderKind {
 /// This is the single place that has to know about both ways a provider
 /// becomes live. [`credential_environment`] and [`build_registry`] /
 /// [`register_catalog`] must never independently decide "is this provider
-/// configured" — a config that constructs a provider through one path but
-/// is judged unconfigured by the other is exactly how a credential goes
-/// unexcluded while still being read.
+/// configured" — if the two disagree, a credential is read by the process
+/// without being excluded from tool environments.
 fn provider_kind_is_configured(
     config: &ProvidersConfig,
     models: &BTreeMap<String, ModelDescriptor>,
@@ -773,9 +770,9 @@ fn provider_key_env(name: &str, config: &EndpointConfig) -> String {
 ///
 /// A failure is reported rather than returned because a config may declare
 /// several providers and they fail independently: one `[providers.x]` missing
-/// its `base_url` used to discard every working endpoint beside it and abort
-/// the process, which is a strictly worse answer than running on the providers
-/// that *are* usable and saying which one was left out.
+/// its `base_url` must not discard the working endpoints beside it. Running on
+/// the providers that *are* usable and saying which one was left out is a
+/// strictly better answer than aborting the process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderFailure {
     /// The `[providers.*]` section or `[models.*]` id that could not be built.
@@ -1003,8 +1000,7 @@ pub async fn build_registry(
             // sessions that never asked for that provider. The case that *is*
             // reported — a catalog entry naming it, i.e. someone actually
             // trying to use it — is handled in `register_catalog`, at the
-            // point of use. Registering it instead is what made the first use
-            // panic.
+            // point of use.
             EndpointKind::Retired(name) => {
                 tracing::warn!(
                     provider = %name,

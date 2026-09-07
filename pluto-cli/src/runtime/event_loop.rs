@@ -635,6 +635,12 @@ fn render_final_frame(state: &mut UiState, host: &mut HostState) {
     }
 }
 
+/// The newlines are unconditional because the caret parks *inside* the
+/// composer, several rows above the bottom of the frame. A process that exits
+/// where it stands hands the shell a cursor mid-row: zsh marks the
+/// unterminated line with a reverse-video `%` and starts its prompt on the
+/// composer's bottom border, which makes the border look like it was never
+/// drawn.
 fn exit_epilogue(rows_below_cursor: u16, hint: Option<&str>) -> String {
     // This clearance keeps the shell prompt below the frame instead of
     // overwriting its bottom border when the process exits mid-frame.

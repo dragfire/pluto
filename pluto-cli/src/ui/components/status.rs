@@ -173,7 +173,7 @@ impl StatusLine {
             // A queued switch renders inline (`[build →plan]`) rather than
             // waiting for the turn to end: the user pressed a key, and the
             // status line is where they look to see whether it registered.
-            Self::Agent => match &screen.queued_agent {
+            Self::Agent => match screen.queued_agent() {
                 None => vec![styled(&format!("{GAP}[{}]", screen.agent()), theme.status)],
                 Some(next) => vec![styled(
                     &format!("{GAP}[{} \u{2192}{next}]", screen.agent()),

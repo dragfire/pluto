@@ -37,10 +37,22 @@ pub fn translate_key(event: KeyEvent) -> Option<Key> {
         KeyCode::Delete => Key::Delete,
         KeyCode::Insert => Key::Insert,
         KeyCode::F(number) => Key::Function(number),
-        // Lock, media, modifier-only, and future backend-specific events do
-        // not have an application-level key. Keep the adapter forward
-        // compatible with crossterm additions.
-        _ => return None,
+        // Locks, media, and modifier-only presses carry no application key.
+        // Enumerated rather than caught by `_`: `KeyCode` is not
+        // `#[non_exhaustive]`, so a crossterm upgrade that adds a key fails to
+        // compile here and has to be classified. Under a catch-all it would
+        // instead become silently unreachable, which is the defect this
+        // adapter was written to remove.
+        KeyCode::Null
+        | KeyCode::CapsLock
+        | KeyCode::ScrollLock
+        | KeyCode::NumLock
+        | KeyCode::PrintScreen
+        | KeyCode::Pause
+        | KeyCode::Menu
+        | KeyCode::KeypadBegin
+        | KeyCode::Media(_)
+        | KeyCode::Modifier(_) => return None,
     })
 }
 

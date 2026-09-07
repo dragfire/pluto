@@ -5,6 +5,7 @@ use proptest::prelude::*;
 use pluto_engine::agent::{AgentEvent, BudgetKind, BudgetUsage, ToolStatus};
 
 use crate::ui::screen::Screen;
+use crate::ui::screen::test_api::ScreenTestExt;
 
 /// Whitespace + wide-char-copy normalization. Rows are space-padded and
 /// wrapping inserts whitespace; keep wide chars' content so duplicates are not

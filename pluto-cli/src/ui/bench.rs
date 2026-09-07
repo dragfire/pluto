@@ -1417,6 +1417,7 @@ mod tests {
     use super::{RenderCase, Workload, benchmark_registry, new_end_to_end};
     use crate::ui::contract::PlutoEvent;
     use crate::ui::frame::ScreenCompile;
+    use crate::ui::screen::test_api::ScreenTestExt;
     use crate::ui::screen::{CementedItem, LiveContent, Screen, UiLayout};
     use std::sync::Arc;
     use pluto_tui::driver::FrameDriver;
