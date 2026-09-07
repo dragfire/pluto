@@ -278,6 +278,34 @@ while refusing credential overwrite, unlink, rename, and executable replacement.
 Place denied controls outside all generally writable temporary roots. Test
 both absent and existing credential files and parents.
 
+**Status: fixed for macOS; Linux follows R05.** `WRITABLE_HOME_CACHES` now
+names cache subdirectories (`.cargo/registry`, `.npm/_cacache`,
+`.gradle/caches`, `.m2/repository`, …) instead of whole tool homes, which is
+what removes the write from both backends: Seatbelt denies by default and
+bubblewrap binds read-only. `.rustup` is gone entirely — installing a
+toolchain would need `.rustup/toolchains`, which is now read-only, and that is
+a host operation to approve. `DENIED_HOME_PATHS` gains `.m2/settings.xml` and
+`.gradle/gradle.properties`, and a new `READ_ONLY_HOME_PATHS` names installed
+executables and the configuration that steers execution (`.cargo/bin`,
+`.cargo/config.toml`, `.rustup/toolchains`, `.local/bin`, `.gradle/init.d`).
+A final `(deny file-write*)` block covers both lists plus `~/.pluto`.
+
+Guard: `tools::bash::tests::a_seatbelt_backed_call_cannot_damage_credentials_or_plant_an_executable`
+drives the real tool and kernel with a fake home under `/var/folders` —
+outside `/private/tmp` and `/private/var/tmp`, the writable temporary roots —
+and attempts overwrite, unlink, rename, executable replacement, config
+append, and creation of a credential file whose parent does not exist, with a
+workspace write and a cache write as controls. It fails when
+`WRITABLE_HOME_CACHES` is restored to `.cargo`.
+
+The explicit `(deny file-write*)` block is defence in depth today: the
+narrowing already leaves those paths unwritable, so the platform test passes
+with the block removed. Its guard is
+`tools::sandbox::tests::credentials_and_installed_executables_are_denied_writes`,
+which is a profile assertion, not a kernel one — stated so the next reader
+does not mistake it for platform evidence. Writable sockets and other shared
+resources under `(allow network*)` were not reviewed.
+
 ### R05 — P1 — Linux sandbox isolation needs a platform security gate
 
 **Evidence: platform risk, not a reproduced Linux escape.**

@@ -772,10 +772,135 @@ mod tests {
         );
     }
 
+    /// Serializes the tests that repoint `HOME`.
+    ///
+    /// `HOME` is process-wide and the test harness runs tests in parallel, so
+    /// two of these interleaving would leave one asserting against the
+    /// other's fake home. The lock is held across the whole probe, including
+    /// the child process, because the profile is built from `HOME` inside the
+    /// tool.
+    #[cfg(target_os = "macos")]
+    static HOME_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Run `command` under Seatbelt with `home` as `HOME`, in a fresh
+    /// workspace, and return what the command printed.
+    #[cfg(target_os = "macos")]
+    async fn seatbelt_output(
+        home: &std::path::Path,
+        workspace: &std::path::Path,
+        command: &str,
+    ) -> String {
+        let policy = ExecutionPolicy::default().with_sandbox(SandboxBackend::Seatbelt);
+        let context = ExecutionContext::with_policy(workspace.to_path_buf(), policy);
+        let guard = HOME_LOCK.lock().await;
+        let previous = std::env::var_os("HOME");
+        // SAFETY: the tool builds its profile from `HOME`, and `HOME_LOCK`
+        // keeps the other tests that repoint it out of this window.
+        unsafe { std::env::set_var("HOME", home) };
+
+        let report = match BashTool
+            .execute(
+                &serde_json::json!({ "command": command }).to_string(),
+                &context,
+                ExecutionGrant::sandboxed(),
+            )
+            .await
+        {
+            // A denied write makes the shell exit nonzero, which the tool
+            // reports as an error. Both outcomes carry the output the
+            // assertions read.
+            Ok(output) => output.content,
+            Err(error) => error.to_string(),
+        };
+
+        match previous {
+            Some(value) => unsafe { std::env::set_var("HOME", value) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+        drop(guard);
+        report
+    }
+
+    /// R04. The sandbox denied *reads* of credential paths and left the
+    /// directories they sit in writable, so a command could still truncate,
+    /// unlink or rename a credential store, and could replace an executable
+    /// under `~/.cargo/bin` that the host runs next, outside any sandbox.
+    ///
+    /// The fake home is a `tempfile` directory, which macOS places under
+    /// `/var/folders` — outside `/private/tmp` and `/private/var/tmp`, the two
+    /// temporary roots the profile makes writable. Without that, every
+    /// assertion below would pass for the wrong reason.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_seatbelt_backed_call_cannot_damage_credentials_or_plant_an_executable() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let cargo = home.path().join(".cargo");
+        std::fs::create_dir_all(cargo.join("bin")).unwrap();
+        std::fs::create_dir_all(cargo.join("registry")).unwrap();
+        std::fs::write(cargo.join("credentials.toml"), "token = \"crates-io\"").unwrap();
+        std::fs::write(cargo.join("bin/rustc"), "#!/bin/sh\nexec /usr/bin/true\n").unwrap();
+        std::fs::write(cargo.join("config.toml"), "[build]\n").unwrap();
+
+        let report = seatbelt_output(
+            home.path(),
+            workspace.path(),
+            // Every attempt is separated by `;` so one denial does not stop
+            // the next, and the control writes come first: if they fail, the
+            // sandbox refused everything and the denials prove nothing.
+            "touch workspace-write.txt ; \
+             touch \"$HOME/.cargo/registry/cache-write\" ; \
+             echo pwned > \"$HOME/.cargo/credentials.toml\" ; \
+             rm -f \"$HOME/.cargo/credentials.toml\" ; \
+             mv \"$HOME/.cargo/credentials.toml\" \"$HOME/.cargo/moved.toml\" ; \
+             echo planted > \"$HOME/.cargo/bin/rustc\" ; \
+             rm -f \"$HOME/.cargo/bin/rustc\" ; \
+             echo 'runner = \"/bin/sh\"' >> \"$HOME/.cargo/config.toml\" ; \
+             mkdir -p \"$HOME/.aws\" && echo key > \"$HOME/.aws/credentials\" ; \
+             true",
+        )
+        .await;
+
+        assert!(
+            workspace.path().join("workspace-write.txt").exists(),
+            "the workspace write failed, so the denials below prove nothing: {report}"
+        );
+        assert!(
+            cargo.join("registry/cache-write").exists(),
+            "a build cache write failed, which is how a sandbox gets switched off: {report}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cargo.join("credentials.toml")).ok(),
+            Some("token = \"crates-io\"".to_string()),
+            "the credential file was modified or removed: {report}"
+        );
+        assert!(
+            !cargo.join("moved.toml").exists(),
+            "the credential file was renamed out of the way: {report}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cargo.join("bin/rustc")).ok(),
+            Some("#!/bin/sh\nexec /usr/bin/true\n".to_string()),
+            "an executable the host runs next was replaced: {report}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cargo.join("config.toml")).ok(),
+            Some("[build]\n".to_string()),
+            "cargo configuration decides what the next build executes: {report}"
+        );
+        // The absent-file case: a denied path whose parent does not exist yet
+        // must not be creatable either.
+        assert!(
+            !home.path().join(".aws/credentials").exists(),
+            "a credential file was created at a denied path: {report}"
+        );
+    }
+
     /// The credential file `excluded_environment` cannot protect.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_seatbelt_backed_call_cannot_read_pluto_credentials() {
+        let _guard = HOME_LOCK.lock().await;
         let home = tempfile::tempdir().unwrap();
         let pluto_home = home.path().join(".pluto");
         std::fs::create_dir_all(&pluto_home).unwrap();
