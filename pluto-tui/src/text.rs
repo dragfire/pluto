@@ -6,7 +6,6 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::geometry::char_width;
 use crate::render::{Attributes, Span, Style};
 use crate::sanitize;
 
@@ -330,16 +329,26 @@ pub fn truncate_plain(text: &str, max_width: usize) -> String {
     if UnicodeWidthStr::width(text) <= max_width {
         return text.to_string();
     }
-    let budget = max_width.saturating_sub(1); // room for the trailing `…`
+    // A zero-column region gets nothing, not an ellipsis. `saturating_sub`
+    // reserved the ellipsis's column out of a budget of zero and then appended
+    // it anyway, so `truncate_plain("a", 0)` was one column wide — and a
+    // caller doing saturating layout arithmetic wrote it past an exhausted
+    // region.
+    if max_width == 0 {
+        return String::new();
+    }
+    let budget = max_width - 1; // room for the trailing `…`
     let mut prefix = String::new();
     let mut prefix_width = 0usize;
-    for character in text.chars() {
-        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-        if prefix_width + character_width > budget {
+    // Clusters, not characters: the same reason `WrapState::push` measures
+    // them, and it keeps a combining mark with the character it belongs to.
+    for cluster in text.graphemes(true) {
+        let cluster_width = UnicodeWidthStr::width(cluster);
+        if prefix_width + cluster_width > budget {
             break;
         }
-        prefix.push(character);
-        prefix_width += character_width;
+        prefix.push_str(cluster);
+        prefix_width += cluster_width;
     }
     format!("{prefix}…")
 }
@@ -361,27 +370,33 @@ pub fn truncate_middle(text: &str, width: usize) -> String {
     let budget = width - 1;
     let left_budget = budget.div_ceil(2);
     let right_budget = budget / 2;
+    // Clusters, and `UnicodeWidthStr`, so both halves of the budget mean the
+    // same thing they do in `truncate_plain` and in the wrapper. `char_width`
+    // counts a combining mark as a column, which would spend budget on
+    // something that draws nothing.
     let mut left = String::new();
     let mut left_width = 0;
-    for character in text.chars() {
-        let character_width = char_width(character) as usize;
+    for cluster in text.graphemes(true) {
+        let character_width = UnicodeWidthStr::width(cluster);
         if left_width + character_width > left_budget {
             break;
         }
-        left.push(character);
+        left.push_str(cluster);
         left_width += character_width;
     }
     let mut right = String::new();
     let mut right_width = 0;
-    for character in text.chars().rev() {
-        let character_width = char_width(character) as usize;
+    for cluster in text.graphemes(true).rev() {
+        let character_width = UnicodeWidthStr::width(cluster);
         if right_width + character_width > right_budget {
             break;
         }
-        right.push(character);
+        // Collected front-to-back and reversed at the end would split a
+        // cluster; pushing each cluster onto the front keeps it whole.
+        right.insert_str(0, cluster);
         right_width += character_width;
     }
-    format!("{left}…{}", right.chars().rev().collect::<String>())
+    format!("{left}…{right}")
 }
 
 /// [`truncate_middle`] for a run of differently-inked spans: elide the middle
@@ -455,13 +470,16 @@ fn take_span_prefix(spans: &[Span], budget: usize) -> Vec<Span> {
         }
         let mut text = String::new();
         let mut fits = true;
-        for character in span.text().chars() {
-            let character_width = char_width(character) as usize;
+        // Clusters, like every other budget in this module: `char_width`
+        // counts a combining mark as a column and undercounts an emoji
+        // presentation sequence, either of which puts the result over budget.
+        for cluster in span.text().graphemes(true) {
+            let character_width = UnicodeWidthStr::width(cluster);
             if used + character_width > budget {
                 fits = false;
                 break;
             }
-            text.push(character);
+            text.push_str(cluster);
             used += character_width;
         }
         if !text.is_empty() {
@@ -490,19 +508,20 @@ fn take_span_suffix(spans: &[Span], budget: usize) -> Vec<Span> {
             taken.push(span.clone());
             continue;
         }
-        let mut reversed = String::new();
+        let mut suffix = String::new();
         let mut fits = true;
-        for character in span.text().chars().rev() {
-            let character_width = char_width(character) as usize;
+        for cluster in span.text().graphemes(true).rev() {
+            let character_width = UnicodeWidthStr::width(cluster);
             if used + character_width > budget {
                 fits = false;
                 break;
             }
-            reversed.push(character);
+            // Onto the front, so a cluster is never reassembled backwards.
+            suffix.insert_str(0, cluster);
             used += character_width;
         }
-        if !reversed.is_empty() {
-            taken.push(respan(span, reversed.chars().rev().collect()));
+        if !suffix.is_empty() {
+            taken.push(respan(span, suffix));
         }
         if !fits {
             break;
@@ -545,11 +564,64 @@ pub fn row_text(row: &[Span]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        row_text, span_width, styled, truncate_middle, truncate_middle_spans, wrap_styled,
+        row_text, span_width, styled, truncate_middle, truncate_middle_spans, truncate_plain,
+        wrap_styled,
     };
     use crate::render::Span;
     use crossterm::style::Color;
     use unicode_width::UnicodeWidthStr;
+
+    /// R24. `truncate_plain` reserved the ellipsis's column with
+    /// `saturating_sub` and then appended it regardless, so a zero-column
+    /// region still received one column of output — and a caller doing
+    /// saturating layout arithmetic wrote past a region it had exhausted.
+    ///
+    /// Asserted as one contract over all three helpers, at every narrow
+    /// budget, over text the width helpers disagree about if measured per
+    /// character.
+    #[test]
+    fn no_truncation_helper_exceeds_its_budget() {
+        let samples = [
+            "a",
+            "abcdef",
+            "界界界",
+            "e\u{301}cole",
+            "\u{2764}\u{fe0f} ok",
+            "a\u{300}\u{301}b",
+        ];
+
+        for text in samples {
+            for width in 0..8usize {
+                let plain = truncate_plain(text, width);
+                assert!(
+                    UnicodeWidthStr::width(plain.as_str()) <= width,
+                    "truncate_plain({text:?}, {width}) = {plain:?}"
+                );
+
+                let middle = truncate_middle(text, width);
+                assert!(
+                    UnicodeWidthStr::width(middle.as_str()) <= width,
+                    "truncate_middle({text:?}, {width}) = {middle:?}"
+                );
+
+                let spans = truncate_middle_spans(&[Span::plain(text)], width);
+                let rendered: String = spans.iter().map(Span::text).collect();
+                assert!(
+                    UnicodeWidthStr::width(rendered.as_str()) <= width,
+                    "truncate_middle_spans({text:?}, {width}) = {rendered:?}"
+                );
+            }
+        }
+    }
+
+    /// The specific case the finding names, kept as its own assertion so a
+    /// failure says which one it was.
+    #[test]
+    fn a_zero_width_budget_produces_no_output() {
+        assert_eq!(truncate_plain("a", 0), "");
+        assert_eq!(truncate_middle("a", 0), "");
+        assert!(truncate_middle_spans(&[Span::plain("a")], 0).is_empty());
+    }
 
     #[test]
     fn span_truncation_keeps_each_surviving_fragment_inked() {

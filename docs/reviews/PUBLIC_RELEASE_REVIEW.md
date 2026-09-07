@@ -1210,6 +1210,21 @@ truncation helpers.
 zero, one, and narrow budgets, including wide and combining characters. Drive
 the public helper and retain a named zero-width regression.
 
+**Status: fixed.** `truncate_plain` returns empty for a zero budget instead of
+reserving the ellipsis's column out of nothing and then appending it anyway.
+Writing the guard as one contract over all three helpers found that
+`truncate_middle_spans` overflowed too, for the R21 reason — `take_span_prefix`
+and `take_span_suffix` measured per character — so those and `truncate_middle`
+now measure grapheme clusters against `UnicodeWidthStr`, like the wrapper.
+Building a reversed half by pushing characters and reversing at the end would
+have split a cluster; both suffix paths insert at the front instead.
+
+Guards: `no_truncation_helper_exceeds_its_budget` asserts every budget from 0
+to 7 over plain, wide, decomposed and emoji-presentation text for all three
+helpers, and `a_zero_width_budget_produces_no_output` is the named zero-width
+regression. The first reports `truncate_plain("a", 0) = "…"` with the
+`saturating_sub` restored — the exact value the finding names.
+
 ## Handoff order and completion criteria
 
 Suggested work order, with separate focused changes:
