@@ -1130,6 +1130,22 @@ semantic styling contract.
 especially foreground/background Reset following a nondefault color. Compare
 with Crossterm output; keep this separate from screenshot-only goldens.
 
+**Status: fixed.** `sgr_foreground` and `sgr_background` handle `Color::Reset`
+before the `38;`/`48;` introducer, emitting the standalone `39` and `49`.
+`sgr_color` keeps its `Reset` arm — now unreachable through those two — so
+adding a `Color` variant is still a compile error at that site rather than a
+silent catch-all.
+
+Guard: `a_reset_colour_encodes_as_the_standalone_default_parameter` asserts
+the exact bytes and fails with the introducer restored.
+`a_reset_after_a_colour_returns_the_terminal_default` drives `vt100` and pins
+the intended end state, but it is recorded in the test itself as *not*
+discriminating: `vt100` recovers the default from the malformed `38;39` too.
+The byte assertion is the guard.
+
+Not done: a per-variant sweep over every `Color`, and a comparison against
+Crossterm's own encoder output.
+
 ### R23 — P3 — Provider wire types are exposed as public engine API
 
 **Evidence: source-confirmed design debt.** `providers/mod.rs:5-10` publicly
