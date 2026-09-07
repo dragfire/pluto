@@ -4693,6 +4693,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "two-face",
+ "unicode-segmentation",
  "unicode-width",
  "vt100",
 ]

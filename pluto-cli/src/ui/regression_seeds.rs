@@ -1161,6 +1161,36 @@ fn theme_reflow_of_a_fresh_session_does_not_append_the_header_on_typing() {
     );
 }
 
+/// R21, found by the sweep once its generator produced Unicode: a frame line
+/// reached the terminal's final column, which is the wrap-pending state the
+/// geometry deliberately avoids — a later width change reflows those rows into
+/// native scrollback before the application hears about it.
+///
+/// The cause was width measured per character. An emoji presentation sequence
+/// is two columns, while its base and its variation selector measure 1 and 0
+/// separately, so every per-character wrapper undercounted it by one and the
+/// frame — which measures the finished string — then reported a row one column
+/// wider than the budget it was given.
+#[test]
+fn an_emoji_presentation_sequence_does_not_overflow_the_frame() {
+    let width = 10;
+    let mut screen = Screen::new();
+    screen.set_activity_detail(ActivityDetail::Compact);
+    screen.on_event(AgentEvent::TextChunk("e\u{301}cole".into()));
+    screen.on_event(AgentEvent::TextChunk("\u{2764}\u{fe0f} ok".into()));
+
+    let content_width = inline_content_width(width).expect("usable width");
+    let frame = view::layout(&screen, content_width, 24, &Theme::dark());
+
+    for line in &frame.lines {
+        let text = line.plain_text();
+        assert!(
+            UnicodeWidthStr::width(text.as_str()) < width as usize,
+            "line reached the wrap-pending column: {text:?}"
+        );
+    }
+}
+
 /// R03. Tool output, tool arguments, and streamed model text are bytes
 /// someone else chose. Rendered as text they were not text: `\x1b[2J` erased
 /// the screen, `\x1b[H` re-homed the cursor, and an OSC sequence reached the

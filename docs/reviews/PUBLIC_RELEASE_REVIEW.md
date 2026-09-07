@@ -1078,6 +1078,34 @@ selectors, and representative emoji sequences with an independent emulator
 and selected real-terminal tests. Add Unicode cases to the repaint property
 generator, and verify a relevant width mutation causes a failure.
 
+**Status: fixed, and it found a shipped bug.** `VirtualTerminal`'s cell became
+a base character plus its combining marks, with a `None` base marking a
+double-width continuation column. A zero-width mark now attaches to the
+character before it and does not advance the cursor.
+`combining_marks_agree_with_an_independent_emulator` checks cursor column and
+contents against `vt100` for combining marks, stacked marks, a mark on a
+wide base and wide-only text; `a_written_row_is_as_wide_as_str_width_says`
+checks the same rows against the width helper the layout consults. Both fail
+against the old model with exactly the 3-versus-2 disagreement the review
+measured.
+
+Unicode then went into the sweep's generator — a combining acute among the
+pushable characters, and decomposed, wide and emoji-with-variation-selector
+strings among the text steps — and the sweep immediately failed: a frame line
+reached the terminal's final column, the wrap-pending state the geometry
+exists to avoid. The cause was width measured per character. An emoji
+presentation sequence is two columns while its base and variation selector
+measure 1 and 0 apart, so every per-character wrapper undercounted it and the
+frame, which measures the finished string, then reported a row wider than its
+budget. `text::WrapState` and `markdown`'s `hard_wrap`, `hard_wrap_spans` and
+`str_width` now measure grapheme clusters against `UnicodeWidthStr`.
+`regression_seeds::an_emoji_presentation_sequence_does_not_overflow_the_frame`
+records it and fails under a per-character mutation of `str_width`; the
+proptest regression seed is committed with it.
+
+Not done: real-terminal (tmux) Unicode cases. The oracle and the layout now
+agree with `vt100`; none of that has been checked against a live terminal.
+
 ### R22 — P3 — TUI reset colors encode invalid SGR parameters
 
 **Evidence: reproduced.** `pluto-tui/src/render.rs:248-277` always prefixes

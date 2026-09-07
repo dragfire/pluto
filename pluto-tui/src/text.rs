@@ -4,6 +4,8 @@
 use crossterm::style::Color;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::geometry::char_width;
 use crate::render::{Attributes, Span, Style};
 use crate::sanitize;
@@ -192,8 +194,8 @@ fn wrap_text_inner(text: &str, width: u16, mode: WrapMode) -> Vec<String> {
         let mut state = WrapState::new(width);
         match mode {
             WrapMode::BreakWords => {
-                for character in source_line.chars() {
-                    state.push(character, BreakMode::PreferWhitespace);
+                for cluster in source_line.graphemes(true) {
+                    state.push(cluster, BreakMode::PreferWhitespace);
                 }
             }
             WrapMode::ConsumeLongTokens => {
@@ -203,8 +205,8 @@ fn wrap_text_inner(text: &str, width: u16, mode: WrapMode) -> Vec<String> {
                         TokenKind::Word if UnicodeWidthStr::width(token) > width => BreakMode::Hard,
                         TokenKind::Word => BreakMode::PreferWhitespace,
                     };
-                    for character in token.chars() {
-                        state.push(character, break_mode);
+                    for cluster in token.graphemes(true) {
+                        state.push(cluster, break_mode);
                     }
                 }
             }
@@ -263,8 +265,17 @@ impl WrapState {
         }
     }
 
-    fn push(&mut self, character: char, break_mode: BreakMode) {
-        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+    /// Append one grapheme cluster.
+    ///
+    /// A cluster, not a `char`: summing per-character widths disagrees with
+    /// `UnicodeWidthStr::width` of the same text, because an emoji presentation
+    /// sequence is two columns while its base and its variation selector
+    /// measure 1 and 0 separately. The frame measures the finished string, so
+    /// a wrapper that measured characters produced rows one column wider than
+    /// the budget it was given — found by the repaint sweep once combining and
+    /// emoji cases were generated.
+    fn push(&mut self, cluster: &str, break_mode: BreakMode) {
+        let character_width = UnicodeWidthStr::width(cluster);
         if self.current_width + character_width > self.width {
             let split_at_space = match break_mode {
                 BreakMode::PreferWhitespace => self.split_at_last_space(),
@@ -274,7 +285,7 @@ impl WrapState {
                 self.flush_current();
             }
         }
-        self.current.push(character);
+        self.current.push_str(cluster);
         self.current_width += character_width;
     }
 
