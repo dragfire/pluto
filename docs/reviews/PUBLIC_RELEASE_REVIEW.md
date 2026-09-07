@@ -515,6 +515,25 @@ joins or aborts reader tasks and accounts for descendants.
 one that writes more than a pipe buffer before reading, and one that forks
 before blocking. Verify deadline, process death, and subsequent tool reuse.
 
+**Status: fixed.** `ProcessGroupGuard` is taken immediately after the spawn,
+before anything that can block, and the request write moved inside the `run`
+future — so it is under the same deadline as the wait and happens after both
+output readers are draining. The payload is serialized before the spawn, which
+leaves the spawn as the only fallible step between it and the guard. A
+non-runner command now gets `Stdio::null()` for stdin rather than inheriting
+the terminal the user is typing into.
+
+Guards, both real subprocesses:
+`a_runner_that_never_reads_its_request_still_hits_the_timeout` sends a 1 MiB
+request to a runner that only sleeps, under an outer timeout far above the
+command timeout;
+`a_runner_that_writes_before_reading_does_not_deadlock` has the runner emit
+1 MiB before reading a 1 MiB request, which blocks in both directions at once.
+Both fail with the write restored to its old position.
+
+Not covered: a runner that forks before blocking, and reuse of the tool after
+a timeout.
+
 ### R10 — P1 — Canonical path checks do not provide a race-resistant file boundary
 
 **Evidence: source-confirmed check/use gap; no adversarial race exploit run.**

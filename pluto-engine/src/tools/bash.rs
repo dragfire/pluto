@@ -240,35 +240,38 @@ impl Tool for BashTool {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if !through_runner {
+            // Nothing writes to a plain command's stdin, and leaving it
+            // inherited hands the child the terminal the user is typing into.
+            command.stdin(Stdio::null());
+        }
         for name in ctx.policy().excluded_environment() {
             command.env_remove(name);
         }
         #[cfg(unix)]
         command.process_group(0);
 
+        // Serialized before the spawn so the only fallible step left between
+        // the spawn and the guard below is the spawn itself.
+        let request_payload = through_runner
+            .then(|| {
+                serde_json::to_vec(&RunnerRequest {
+                    protocol: "pluto.external-runner/v1",
+                    workspace: &ctx.workspace_root,
+                    command: &args.command,
+                })
+            })
+            .transpose()
+            .context("serialize sandbox request")?;
+
         let mut child = command.spawn().context("Failed to spawn bash process")?;
-        if through_runner {
-            let request = RunnerRequest {
-                protocol: "pluto.external-runner/v1",
-                workspace: &ctx.workspace_root,
-                command: &args.command,
-            };
-            let payload = serde_json::to_vec(&request).context("serialize sandbox request")?;
-            let mut stdin = child
-                .stdin
-                .take()
-                .context("sandbox runner missing stdin pipe")?;
-            stdin
-                .write_all(&payload)
-                .await
-                .context("write request to sandbox runner")?;
-            stdin
-                .shutdown()
-                .await
-                .context("close sandbox runner stdin")?;
-        }
+        // Immediately after the spawn, before anything that can block. The
+        // request write used to happen first, so a runner that never read its
+        // stdin hung with no deadline and no cleanup ownership over its
+        // descendants.
         #[cfg(unix)]
         let process_group = ProcessGroupGuard(child.id());
+        let request_stdin = child.stdin.take();
 
         // Streams are piped, so these are always present immediately after spawn.
         let stdout = child
@@ -291,6 +294,20 @@ impl Tool for BashTool {
 
         let timeout = ctx.policy().command_timeout();
         let run = async {
+            // Inside the deadline, and after the readers are draining: a
+            // runner that fills its output pipe before reading the request
+            // would otherwise deadlock against a write nothing was bounding.
+            if let Some(payload) = request_payload {
+                let mut stdin = request_stdin.context("sandbox runner missing stdin pipe")?;
+                stdin
+                    .write_all(&payload)
+                    .await
+                    .context("write request to sandbox runner")?;
+                stdin
+                    .shutdown()
+                    .await
+                    .context("close sandbox runner stdin")?;
+            }
             let status = child
                 .wait()
                 .await
@@ -1074,6 +1091,105 @@ mod tests {
             "the command did not run, so the absence below proves nothing: {output}"
         );
         assert!(!output.contains("overridden-secret"), "{output}");
+    }
+
+    /// R09. The request write sat before the timeout started and before the
+    /// process group was owned, so a runner that never read its stdin hung
+    /// forever with nothing to kill it.
+    ///
+    /// The outer timeout is the assertion: it is an order of magnitude above
+    /// the command timeout, so it can only expire if the command timeout did
+    /// not.
+    #[tokio::test]
+    async fn a_runner_that_never_reads_its_request_still_hits_the_timeout() {
+        let workspace = tempfile::tempdir().unwrap();
+        let policy = ExecutionPolicy::new(Duration::from_millis(200), 4_096, Vec::new())
+            .unwrap()
+            .with_external_runner(
+                // Never reads stdin, and outlives the command timeout.
+                crate::tools::ExternalRunnerConfig::new(
+                    "sh",
+                    vec!["-c".to_string(), "sleep 30".to_string()],
+                )
+                .unwrap(),
+            );
+        let context = ExecutionContext::with_policy(workspace.path().to_path_buf(), policy);
+        // Larger than a pipe buffer, so the write cannot complete on its own.
+        let command = "x".repeat(1024 * 1024);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            BashTool.execute(
+                &serde_json::json!({ "command": command }).to_string(),
+                &context,
+                ExecutionGrant::sandboxed(),
+            ),
+        )
+        .await
+        .expect("the command timeout must fire before this one");
+
+        let error = outcome.expect_err("a runner that never answers is a failure");
+        assert!(error.to_string().contains("timed out"), "{error}");
+    }
+
+    /// The other order: a runner that writes more than a pipe buffer before it
+    /// reads. Draining has to be underway while the request is written, or the
+    /// two block against each other.
+    #[tokio::test]
+    async fn a_runner_that_writes_before_reading_does_not_deadlock() {
+        let workspace = tempfile::tempdir().unwrap();
+        // Deliberately far above the outer timeout below: the deadlock this
+        // guards against must be caught as a hang, not as a command timeout.
+        let policy = ExecutionPolicy::new(Duration::from_secs(60), 4_096, Vec::new())
+            .unwrap()
+            .with_external_runner(
+                crate::tools::ExternalRunnerConfig::new(
+                    "sh",
+                    vec![
+                        "-c".to_string(),
+                        // 1 MiB out before a single byte in.
+                        // Echoing the request back would be a megabyte of
+                        // output that truncation drops; its length is the
+                        // evidence that it arrived.
+                        "yes filler | head -c 1048576; IFS= read -r request; \
+                         printf 'REQUEST-BYTES:%s' \"${#request}\""
+                            .to_string(),
+                    ],
+                )
+                .unwrap(),
+            );
+        let context = ExecutionContext::with_policy(workspace.path().to_path_buf(), policy);
+        // Larger than a pipe buffer in *both* directions: the parent's write
+        // cannot finish until the runner reads, and the runner's write cannot
+        // finish until the parent drains.
+        let command = "x".repeat(1024 * 1024);
+
+        let output = tokio::time::timeout(
+            Duration::from_secs(8),
+            BashTool.execute(
+                &serde_json::json!({ "command": command }).to_string(),
+                &context,
+                ExecutionGrant::sandboxed(),
+            ),
+        )
+        .await
+        .expect("neither side may block the other")
+        .expect("the runner completes")
+        .content;
+
+        let reported = output
+            .split("REQUEST-BYTES:")
+            .nth(1)
+            .unwrap_or_else(|| panic!("the runner never read the request: {output}"))
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<usize>()
+            .expect("a byte count");
+        assert!(
+            reported > 1024 * 1024,
+            "the request arrived truncated: {reported}"
+        );
     }
 
     /// End-to-end regression test: a real child process emitting far more
