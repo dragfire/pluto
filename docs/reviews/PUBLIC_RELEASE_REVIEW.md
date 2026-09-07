@@ -335,6 +335,15 @@ process/terminal access, credential access through alternate filesystem views,
 and exposed host-service sockets. Exercise cancellation and descendants under
 the selected namespace layout. A successful `true` probe is not this test.
 
+**Status: open, deliberately deferred.** Held back rather than written blind:
+the finding's own bar is a working Linux containment test, and no Linux
+machine is available to this work. Writing `--unshare-pid`, `--new-session`
+and a reduced mount view without executing them would produce exactly the
+unverified protection claim this finding is about. R04's narrowing of
+`WRITABLE_HOME_CACHES` does reach bubblewrap — its writable binds come from
+the same list — but that is a filesystem change, not the process, terminal,
+and IPC isolation this finding asks for.
+
 ### R06 — P1 — First launch promotes repository configuration to global trust
 
 **Evidence: source-confirmed.** CLI `paths.rs:65-81`,
@@ -358,6 +367,26 @@ explicitly and prohibit untrusted project settings from relaxing host policy.
 repository containing a hostile synthetic `pluto.toml`. Assert it neither
 persists those global settings nor activates approval/sandbox changes. Test
 the authorized migration path separately.
+
+**Status: fixed.** `migrate_workspace_config` is replaced by
+`legacy_workspace_config` (reports) and `import_workspace_config` (copies,
+refusing to overwrite). All three frontends now warn and continue instead of
+importing; first-run defaults come from the binary. The authorized path is
+`pluto config migrate`, which prints what the file would grant — approval,
+sandbox, sandbox runner, provider endpoints and whether one carries an inline
+key, custom agent count — and imports only with `--yes`.
+
+Guard: `mock_headless::a_repository_pluto_toml_does_not_become_global_configuration`
+runs the real binary in a workspace holding a hostile `pluto.toml` with an
+isolated `HOME`, and asserts the command is denied rather than auto-approved,
+that nothing was persisted globally, and that the user was told. It fails when
+the import is restored. The harness now also sets the child's working
+directory to the test workspace, without which no test could see this file at
+all. `runtime::config::tests` cover the review output, including that an
+inline key is reported but never printed.
+
+Only the headless frontend is driven end-to-end; the TUI and ACP paths share
+`legacy_workspace_config` but have no equivalent test here.
 
 ### R07 — P2 — File limits are enforced after unbounded allocations
 

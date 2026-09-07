@@ -55,28 +55,43 @@ pub fn models_path() -> Result<PathBuf> {
     Ok(pluto_home()?.join("models.toml"))
 }
 
-/// One-time upgrade from the old workspace-local layout: if the global config
-/// is absent but a legacy `pluto.toml` sits in the working directory, copy it
-/// into `~/.pluto/config.toml` so an upgrade doesn't silently drop the model
-/// catalog or provider settings. No-op otherwise.
+/// The legacy workspace-local `pluto.toml` an upgrade could import, if there
+/// is one and no global config has been written yet.
 ///
-/// The copy is pure — the legacy file is left in place for the caller to
-/// clean up once the migration has happened.
-pub fn migrate_workspace_config() -> Result<bool> {
-    let config = config_path()?;
-    if config.exists() {
-        return Ok(false);
+/// Reported, never copied: startup importing this file meant a cloned
+/// repository could set the user's approval policy, sandbox, and provider
+/// endpoints for every later session. The import is
+/// [`import_workspace_config`], reached through `pluto config migrate`.
+pub fn legacy_workspace_config() -> Result<Option<PathBuf>> {
+    if config_path()?.exists() {
+        return Ok(None);
     }
     let legacy = PathBuf::from("pluto.toml");
-    if !legacy.exists() {
-        return Ok(false);
+    Ok(legacy.exists().then_some(legacy))
+}
+
+/// Copy a legacy `pluto.toml` into `~/.pluto/config.toml`.
+///
+/// Refuses to overwrite an existing global config: this is an upgrade path for
+/// an install that has none, not a way to replace one. The source is left in
+/// place for the caller to clean up.
+pub fn import_workspace_config(legacy: &std::path::Path) -> Result<PathBuf> {
+    let config = config_path()?;
+    anyhow::ensure!(
+        !config.exists(),
+        "{} already exists; edit it directly rather than importing over it",
+        config.display()
+    );
+    if let Some(parent) = config.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    std::fs::copy(&legacy, &config).with_context(|| {
+    std::fs::copy(legacy, &config).with_context(|| {
         format!(
-            "failed to migrate {} to {}",
+            "failed to import {} to {}",
             legacy.display(),
             config.display()
         )
     })?;
-    Ok(true)
+    Ok(config)
 }

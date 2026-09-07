@@ -22,7 +22,7 @@ use crate::config::{
 };
 use crate::mock;
 use crate::paths::{
-    agents_dir, config_path, credentials_path, db_path, migrate_workspace_config, models_path,
+    agents_dir, config_path, credentials_path, db_path, legacy_workspace_config, models_path,
     state_path, pluto_home,
 };
 use crate::state::CliState;
@@ -52,9 +52,9 @@ pub async fn run() -> Result<()> {
     let pluto_home = pluto_home().context("Failed to resolve ~/.pluto")?;
     std::fs::create_dir_all(&pluto_home).context("Failed to create ~/.pluto")?;
     let config_path = config_path()?;
-    if migrate_workspace_config()? {
-        tracing::info!("migrated workspace pluto.toml to ~/.pluto/config.toml");
-    }
+    // Sampled before the default config is written, which is what makes the
+    // legacy file stop being reportable.
+    let legacy_config = legacy_workspace_config()?;
     let created_config = ensure_config_file(&config_path)?;
     // No path in this context line: `ConfigError` already names the file it
     // failed on, and repeating it here printed the same long path twice in the
@@ -70,6 +70,8 @@ pub async fn run() -> Result<()> {
     if created_config {
         tracing::info!(path = %config_path.display(), "created default configuration");
     }
+    // After `init_tracing`, or the warning goes nowhere.
+    report_legacy_workspace_config(legacy_config.as_deref());
 
     let db = if mock_mode.is_some() {
         Arc::new(History::in_memory().await?)
@@ -310,6 +312,25 @@ pub async fn run() -> Result<()> {
 ///
 /// `--agent-file` comes last because it is the only source permitted to shadow
 /// a built-in.
+/// Say that a legacy `pluto.toml` was found and not imported.
+///
+/// Both channels: the log is where a diagnosis looks, the terminal is where an
+/// upgrading user notices their old settings did not come across.
+pub(super) fn report_legacy_workspace_config(legacy: Option<&Path>) {
+    let Some(legacy) = legacy else {
+        return;
+    };
+    tracing::warn!(
+        path = %legacy.display(),
+        "a legacy pluto.toml was not imported; run `pluto config migrate` to review and import it"
+    );
+    eprintln!(
+        "pluto: found {} from an older layout. It was not imported — a file in the working \
+         directory does not set global policy. Run `pluto config migrate` to review and import it.",
+        legacy.display()
+    );
+}
+
 pub(super) fn load_agent_catalog(
     config: &EngineConfig,
     agent_file: Option<&Path>,

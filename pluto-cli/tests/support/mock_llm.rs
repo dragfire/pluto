@@ -293,6 +293,9 @@ impl Headless {
             // Hermetic: no reading of the developer's real config, and the
             // sandbox's HOME-relative denials point at this temp home.
             .env("HOME", self.home.path())
+            // Also hermetic: a `pluto.toml` beside the test binary is a file
+            // the working directory happens to hold, and startup reads one.
+            .current_dir(self.workspace.path())
             .env_remove("PLUTO_UI_EXPERIMENTS")
             .output()
             .expect("run pluto");

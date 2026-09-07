@@ -14,6 +14,11 @@ pluto config default > ~/.pluto/config.toml.new   # then merge by hand
 Edits survive the TUI: picking a model, theme, or layout rewrites only the key
 it owns and preserves your comments and key order.
 
+A `pluto.toml` in the working directory is from an older layout and is never
+loaded or imported automatically — a file a repository ships must not be able
+to set your approval policy, sandbox, or provider endpoints. `pluto config
+migrate` prints what such a file would grant, and imports it with `--yes`.
+
 Everything in the file is optional; this document is the reference for what
 the template summarizes.
 

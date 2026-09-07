@@ -20,7 +20,7 @@ use pluto_engine::tools::{ApprovalPolicy, ApprovalReason};
 
 use super::session;
 use crate::config::ensure_config_file;
-use crate::paths::{config_path, credentials_path, migrate_workspace_config, models_path};
+use crate::paths::{config_path, credentials_path, legacy_workspace_config, models_path};
 
 /// v2 adds the `budget_exhausted` and `warning` kinds. v1 closed `kind` to a
 /// fixed enum so those were not an additive change to it — a v1 consumer
@@ -714,8 +714,9 @@ fn configured_model(
 }
 
 fn load_optional_config() -> Result<EngineConfig> {
-    migrate_workspace_config()?;
+    let legacy = legacy_workspace_config()?;
     let config_path = config_path()?;
+    crate::runtime::bootstrap::report_legacy_workspace_config(legacy.as_deref());
     ensure_config_file(&config_path)?;
     Ok(EngineConfig::load(&config_path)?)
 }

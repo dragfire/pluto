@@ -10,7 +10,7 @@ use pluto_engine::history::History;
 use super::bootstrap;
 use crate::config::{agent_arg, agent_file_arg, model_arg};
 use crate::paths::{
-    config_path, credentials_path, db_path, migrate_workspace_config, models_path, state_path,
+    config_path, credentials_path, db_path, legacy_workspace_config, models_path, state_path,
     pluto_home,
 };
 use crate::state::CliState;
@@ -40,7 +40,7 @@ pub async fn run(args: &[String]) -> Result<()> {
     std::fs::create_dir_all(&pluto_home).context("failed to create ~/.pluto")?;
 
     let config_path = config_path()?;
-    migrate_workspace_config()?;
+    let legacy_config = legacy_workspace_config()?;
     // Configuration and catalog failures happen before ACP owns stdout, so
     // the CLI wrapper can report them as ordinary stderr diagnostics.
     let config = EngineConfig::load(&config_path).context("startup failed")?;
@@ -49,6 +49,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         config.log_level.as_deref().unwrap_or("pluto=debug"),
         parsed.verbose,
     )?;
+    bootstrap::report_legacy_workspace_config(legacy_config.as_deref());
 
     let cli_config = bootstrap::load_cli_config(&config_path);
     let workspace = env::current_dir()?
