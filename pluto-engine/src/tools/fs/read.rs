@@ -5,7 +5,7 @@
 //! See [`read_file`] for how the scan decides when it can stop.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -73,8 +73,10 @@ impl Named for ReadFileTool {
 impl Tool for ReadFileTool {
     fn description(&self) -> &'static str {
         "Reads a regular UTF-8 file. Call with only absolute_path to read the whole file; \
-         this is safe at any size, because an oversized read returns a prefix plus a \
-         next_line cursor to resume from. Read whole when you need the whole file — a \
+         an oversized read returns a prefix plus a next_line cursor to resume from. A \
+         single line longer than the configured scan limit is refused rather than \
+         truncated — generated or minified files may need a different tool. \
+         Read whole when you need the whole file — a \
          file you are about to edit, or one small enough to hold in view. When you want \
          one definition or one region of a large file, search_files for it first and then \
          read a range around the hit: one extra call costs far less than the file. Do not \
@@ -282,7 +284,13 @@ fn read_file(
 
     loop {
         raw.clear();
-        if reader.read_until(b'\n', &mut raw)? == 0 {
+        // Bounded by what is left of the scan budget rather than by the line:
+        // `read_until` on a 64 MiB file with no newline allocates 64 MiB
+        // before the limit below is consulted, which is the limit failing to
+        // limit anything. One byte past the budget is enough to know the line
+        // overruns it.
+        let cap = scan_limit as u64 + 1;
+        if (&mut reader).take(cap).read_until(b'\n', &mut raw)? == 0 {
             reached_eof = true;
             break;
         }
@@ -305,6 +313,16 @@ fn read_file(
                  the {scan_limit}-byte scan limit; omit include_metadata to read a \
                  bounded window"
             );
+            // A line that does not end within the budget is a different
+            // failure from a window that starts past it, and "start_line 1
+            // lies beyond the first N bytes" is nonsense for the first line.
+            if raw.len() > scan_limit {
+                bail!(
+                    "line {} of the file is longer than the {scan_limit}-byte scan limit; \
+                     read_file cannot return a line it cannot bound",
+                    total_lines + 1
+                );
+            }
             bail!("start_line {start} lies beyond the first {scan_limit} bytes of the file");
         }
         hasher.update(&raw);
@@ -934,6 +952,36 @@ mod tests {
         let metadata = footer_of(&scanned);
         assert_eq!(metadata["total_lines"], 5000);
         assert_eq!(metadata["sha256"], sha256_file(&path).unwrap());
+    }
+
+    /// R07. A line that ends exactly on the limit is readable; one byte more
+    /// is refused as an over-long line, not as a window past the limit.
+    #[tokio::test]
+    async fn a_line_ending_exactly_on_the_scan_limit_still_reads() {
+        let (root, ctx) = context(4096, 16);
+        let exact = root.path().join("exact");
+        fs::write(&exact, "x".repeat(15) + "\n").unwrap();
+        let over = root.path().join("over");
+        fs::write(&over, "x".repeat(16) + "\n").unwrap();
+
+        let output = execute(
+            &ReadFileTool,
+            serde_json::json!({"absolute_path": exact}),
+            &ctx,
+        )
+        .await
+        .expect("a line filling the budget exactly is within it");
+        assert!(output.contains(&"x".repeat(15)), "{output}");
+
+        let error = execute(
+            &ReadFileTool,
+            serde_json::json!({"absolute_path": over}),
+            &ctx,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("line 1 of the file is longer"), "{error}");
     }
 
     #[tokio::test]

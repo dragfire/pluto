@@ -12,7 +12,7 @@ use crate::registry::Named;
 use crate::tools::context::{ReadEvidence, ReadLedgerHandle, WorkspacePath};
 use crate::tools::fs::{
     atomic_persist, check_expected_digest_preflight, mutation_lock, mutation_report,
-    revalidate_target, sha256_bytes, validate_digest,
+    read_within_limit, revalidate_target, sha256_bytes, validate_digest,
 };
 use crate::tools::session_changes::{ChangeKind, ChangeLedgerHandle, record_change};
 use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
@@ -144,7 +144,8 @@ fn write_file(
             metadata.file_type().is_file(),
             "write_file supports regular files only"
         );
-        let existing_bytes = fs::read(&target)?;
+        // Bounded: a small replacement must not allocate a huge pre-image.
+        let existing_bytes = read_within_limit(&target, limit)?;
         if matches!(args.mode, WriteMode::Append) {
             append_pre_image = Some(sha256_bytes(&existing_bytes));
         }

@@ -420,6 +420,27 @@ large line, and a growing file. Measure allocation or enforce a process memory
 limit while driving the real tools. Assert a classified size/line error and
 unchanged files, with resource use proportional to the configured limit.
 
+**Status: fixed.** `read_file` reads each line through `take(scan_limit + 1)`,
+so a line is bounded by the limit rather than by the file, and the look-ahead
+that proves "there is more" is bounded with it. An over-long line is now its
+own classified error instead of the misleading "start_line 1 lies beyond the
+first N bytes". `read_within_limit` in `fs/mod.rs` bounds the pre-image reads
+in `write_file` and `edit_file`, which a metadata check alone cannot: the file
+can grow between the check and the read. The tool description no longer claims
+a whole-file read is "safe at any size".
+
+Guard: `pluto-engine/tests/fs_allocation_limits.rs` installs a counting global
+allocator — hence its own single-test binary — and drives the real tools
+against a 64 MiB single-line file and a one-line window followed by a 32 MiB
+line, asserting peak allocation stays under 1 MiB against a 1 KiB limit and
+that the refused write left the file unchanged. Against the original
+`read_until` it peaks at 67,119,127 bytes.
+`read::tests::a_line_ending_exactly_on_the_scan_limit_still_reads` fails under
+an off-by-one mutation of the cap.
+
+The growing-file case is covered by construction — the read is capped rather
+than trusted to metadata — not by a racing writer.
+
 ### R08 — P1 — Cancellation can report completion while filesystem mutations continue
 
 **Evidence: source-confirmed.** `tools/fs/write.rs:91-95` and

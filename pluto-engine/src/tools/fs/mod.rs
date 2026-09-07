@@ -351,6 +351,24 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Read a file that must not exceed `limit` bytes, allocating no more than
+/// that plus one.
+///
+/// A metadata check alone is not a bound: the file can grow between the check
+/// and the read, and a mutation tool reads the pre-image of a file it does not
+/// control. The extra byte is what distinguishes "exactly at the limit" from
+/// "over it".
+fn read_within_limit(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= limit,
+        "file exceeds maximum size of {limit} bytes"
+    );
+    Ok(bytes)
+}
+
 /// The exclusion one in-place file mutation holds against another on the same
 /// path. Handed out by [`MutationLocks::acquire`] and locked by the caller.
 type MutationMutex = Arc<Mutex<()>>;

@@ -36,8 +36,8 @@ use text::{canonicalize_line_endings, dominant_line_ending, line_of};
 use crate::registry::Named;
 use crate::tools::context::{ReadEvidence, ReadLedgerHandle, WorkspacePath};
 use crate::tools::fs::{
-    check_expected_digest_preflight, commit_all, mutation_lock, mutation_report, revalidate_target,
-    sha256_bytes, stage, validate_digest,
+    check_expected_digest_preflight, commit_all, mutation_lock, mutation_report, read_within_limit,
+    revalidate_target, sha256_bytes, stage, validate_digest,
 };
 use crate::tools::session_changes::{ChangeKind, ChangeLedgerHandle, record_change};
 use crate::tools::{ExecutionContext, Tool, ToolOutput, ToolResultMetadata};
@@ -335,7 +335,7 @@ fn plan_file(
     // still allows it, but now as a named state rather than by omission.
     let visible = previous.as_ref().is_some_and(|record| record.visible);
     check_expected_digest_preflight(&target, expected_sha256, recorded.as_deref())?;
-    let bytes = fs::read(&target)?;
+    let bytes = read_within_limit(&target, limit)?;
     let text = std::str::from_utf8(&bytes).context("edit_file supports UTF-8 text files only")?;
     let found = sha256_bytes(&bytes);
     let known = Trust::from_ledger(recorded, visible);
