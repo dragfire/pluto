@@ -988,6 +988,67 @@ mod run_loop_integration {
             .expect("later resolutions use the new generation");
     }
 
+    #[tokio::test]
+    async fn catalog_reload_preserves_active_binding_until_explicit_switch() {
+        let events = |text: &str| {
+            vec![
+                StreamEvent::TextChunk(text.into()),
+                StreamEvent::Done {
+                    stop_reason: pluto_engine::providers::StopReason::EndTurn,
+                    usage: None,
+                },
+            ]
+        };
+        let (runner, input_tx, input_rx, mut event_rx) = build_mock_runner(
+            MockProvider::new("mock", events("original binding")),
+            vec![],
+        )
+        .await;
+        let mut replacement = LlmProviderRegistry::new();
+        replacement.register(
+            "mock",
+            Arc::new(MockProvider::new("mock", events("refreshed binding"))),
+        );
+        runner.reload_providers(
+            replacement,
+            Arc::new(|_| {
+                Ok(Arc::new(AgentSpec {
+                    name: "test".into(),
+                    provider: "mock".into(),
+                    system_prompt: "test".into(),
+                    tools: ToolFilter::All,
+                    budget: PromptTurnBudget::default(),
+                    max_history_bytes: None,
+                }))
+            }),
+        );
+        let running = runner.clone();
+        let task = tokio::spawn(async move { running.run_loop("binding-refresh", input_rx).await });
+        for expected in ["original binding", "refreshed binding"] {
+            if expected == "refreshed binding" {
+                runner.set_model("mock").await.unwrap();
+            }
+            input_tx
+                .send(AgentInput::Prompt("answer".into()))
+                .await
+                .unwrap();
+            let response = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let AgentEvent::PromptTurnComplete { response } =
+                        event_rx.recv().await.unwrap()
+                    {
+                        break response;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(response, expected);
+        }
+        input_tx.send(AgentInput::ShutdownRequested).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
     /// A budget too small to hold a system prompt plus one user message cannot
     /// produce a working turn: trimming succeeds and the model is handed an
     /// empty conversation, so the failure is silent rather than loud. Startup

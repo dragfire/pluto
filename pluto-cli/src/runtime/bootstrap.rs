@@ -242,16 +242,24 @@ pub async fn run() -> Result<()> {
                 credentials: credentials_path()?,
             },
         );
+        let credentials = pluto_engine::credentials::load(credentials_path()?);
+        let refresh_service =
+            super::models::refresh_service(&config, models_path()?, &credentials)?;
+        let configured_provider_names = config
+            .providers
+            .iter()
+            .map(|(name, _)| name.to_string())
+            .collect::<Vec<_>>();
         let reasoning_effort = runtime_parts.reasoning_effort;
         let auto_approve = runtime_parts.auto_approve;
         let runtime_session = session::RuntimeSession::new(runtime_parts);
-        // The catalog refresh is for the *next* launch; one background fetch
-        // per process is enough, so only the first iteration spawns it.
-        let catalog_refresh = if first_iteration {
-            spawn_catalog_refresh(&model_cache, runtime_session.cancel_signal())
-        } else {
-            None
-        };
+        // One startup refresh per process is enough. It is started by the
+        // event loop after the terminal bridge exists, so its report can be
+        // applied to this session as well as persisted for the next launch.
+        // Whether live discovery is *permitted* is not decided here: the event
+        // loop owns that for every trigger at once.
+        let startup_refresh =
+            startup_refresh_requested(first_iteration, config.model_catalog.auto_refresh);
         first_iteration = false;
 
         let next = run_app(RunAppArgs {
@@ -267,6 +275,8 @@ pub async fn run() -> Result<()> {
             context_limit,
             model: active_model.clone(),
             models,
+            configured_provider_names,
+            refresh_service: Some(refresh_service),
             agent: run_agent,
             agents: agent_choices.clone(),
             providers: providers.clone(),
@@ -276,7 +286,7 @@ pub async fn run() -> Result<()> {
             workspace: workspace.clone(),
             reasoning_effort,
             auto_approve,
-            catalog_refresh,
+            startup_refresh,
             initial_prompt,
             experiment_notices: &experiment_notices,
         })
@@ -294,39 +304,6 @@ pub async fn run() -> Result<()> {
             None => return Ok(()),
         }
     }
-}
-
-/// Refresh the catalog cache for the next launch without delaying startup.
-/// The running catalog and provider registry must remain paired, so this task
-/// only updates disk. `RuntimeSession` owns the handle and cancels it on quit;
-/// atomic cache replacement leaves the previous cache intact if cancelled.
-fn spawn_catalog_refresh(
-    cache: &pluto_engine::models::ModelsFile,
-    mut cancel: tokio::sync::watch::Receiver<bool>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    if !cache.is_stale(crate::runtime::models::STALE_AFTER) {
-        return None;
-    }
-    Some(tokio::spawn(async move {
-        let Ok(path) = config_path() else {
-            return;
-        };
-        let Ok(config) = EngineConfig::load(&path) else {
-            return;
-        };
-        tokio::select! {
-            refreshed = crate::runtime::models::refresh_if_stale(&config) => {
-                if refreshed.is_some() {
-                    tracing::info!(
-                        "model catalog refreshed; the new models appear on next launch"
-                    );
-                }
-            }
-            _ = cancel.changed() => {
-                tracing::debug!("model catalog refresh abandoned at shutdown");
-            }
-        }
-    }))
 }
 
 /// Load every agent this run can choose between, in precedence order.
@@ -541,6 +518,16 @@ fn resolve_initial_theme(
     }
 }
 
+/// Whether this launch *wants* a startup catalog refresh.
+///
+/// Deliberately ignorant of scripted-session policy. Whether live discovery is
+/// permitted at all gates four triggers — this sweep, opening `/model`, Ctrl+R,
+/// and `/model refresh` — and it is decided once in `event_loop`. Asking the
+/// same question in two modules is two chances to change only one of them.
+fn startup_refresh_requested(first_iteration: bool, auto_refresh: bool) -> bool {
+    first_iteration && auto_refresh
+}
+
 /// Fails rather than degrading: this runs before any subscriber exists, so a
 /// warning here would have nowhere to go, and a missing log directory means the
 /// whole session's diagnostics are silently lost — the one thing a user needs
@@ -579,8 +566,18 @@ pub(super) fn init_tracing(
 mod tests {
     use super::{
         AgentCatalog, CliConfig, CliState, EngineConfig, Path, Theme, ThemeCatalog, ThemeSelection,
-        initial_agent, resolve_initial_theme,
+        initial_agent, resolve_initial_theme, startup_refresh_requested,
     };
+
+    /// The scripted-session half of this rule moved to
+    /// `event_loop::live_model_discovery`, which gates every trigger rather
+    /// than this one. What is left here is the launch's own request.
+    #[test]
+    fn a_startup_refresh_is_requested_once_per_process_and_only_when_configured() {
+        assert!(startup_refresh_requested(true, true));
+        assert!(!startup_refresh_requested(false, true));
+        assert!(!startup_refresh_requested(true, false));
+    }
 
     fn engine_config(active: &str) -> EngineConfig {
         let toml = format!(

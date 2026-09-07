@@ -16,7 +16,7 @@ use crate::config::CliConfig;
 use crate::mock;
 use crate::theme::ThemeSelection;
 use crate::ui::agent_picker::AgentChoice;
-use crate::ui::command::builtin_registry;
+use crate::ui::command::builtin_registry_with_providers;
 use crate::ui::contract::{
     PromptDispatch, Reducer, SessionLaunch, TICK_INTERVAL, UiCommand, UiEffect, UiEvent, PlutoEvent,
 };
@@ -47,6 +47,8 @@ pub(super) struct RunAppArgs<'a> {
     pub(super) model: String,
     /// The configured model catalog (`[models]`), used to build `/model`.
     pub(super) models: std::collections::BTreeMap<String, ModelDescriptor>,
+    pub(super) configured_provider_names: Vec<String>,
+    pub(super) refresh_service: Option<pluto_engine::models::RefreshService>,
     pub(super) reasoning_effort: Option<pluto_engine::config::ReasoningEffort>,
     /// Whether host approval is being resolved automatically for this run.
     pub(super) auto_approve: bool,
@@ -68,10 +70,11 @@ pub(super) struct RunAppArgs<'a> {
     pub(super) cli_state: crate::state::CliState,
     /// Workspace root, the key `CliState` records the last agent against.
     pub(super) workspace: std::path::PathBuf,
-    /// The background model-catalog refresh, when the cache was stale enough
-    /// at launch to start one. Handed over so the session owns it rather than
-    /// leaving it detached; `None` when no refresh was needed.
-    pub(super) catalog_refresh: Option<tokio::task::JoinHandle<()>>,
+    /// Whether this is the first session in this process and automatic model
+    /// refresh is enabled. The service is cloned into the effect executor so
+    /// the startup request follows the same reporting and cancellation path as
+    /// picker and command refreshes.
+    pub(super) startup_refresh: bool,
     /// A fresh-session handoff's first user prompt. Resume never supplies one.
     pub(super) initial_prompt: Option<crate::ui::contract::PlanArtifact>,
     /// Resolved once by bootstrap and copied into the fresh screen.
@@ -111,6 +114,8 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         context_limit,
         model,
         models,
+        configured_provider_names,
+        refresh_service,
         agent,
         agents,
         providers,
@@ -120,15 +125,22 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         workspace,
         reasoning_effort,
         auto_approve,
-        catalog_refresh,
+        startup_refresh,
         initial_prompt,
         experiment_notices,
     } = args;
+    let mut configured_provider_names = configured_provider_names;
     let runner = Arc::clone(runtime_session.runner());
     let event_rx = runtime_session.take_event_rx()?;
 
     let mut state = UiState::new(Arc::new(
-        builtin_registry(&catalog, &models, &agents).map_err(|error| anyhow::anyhow!(error))?,
+        crate::ui::command::builtin_registry_with_providers(
+            &catalog,
+            &models,
+            &agents,
+            &configured_provider_names,
+        )
+        .map_err(|error| anyhow::anyhow!(error))?,
     ));
     state.apply_config(ConfigDefaults {
         layout: UiLayout::from_label(&cli_config.ui.layout),
@@ -150,6 +162,13 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     state.set_provider_catalog(providers);
     state.set_model(model);
     state.set_model_catalog(&models);
+    state.mark_model_listing(&models);
+    state.set_model_provider_names(configured_provider_names.clone());
+    // Decided once for the whole session and applied to every trigger: the
+    // flag below gates `/model` opening, Ctrl+R and `/model refresh`, and the
+    // same value gates the startup sweep further down.
+    let live_discovery = live_model_discovery(mock_mode.as_ref());
+    state.set_model_refresh_enabled(live_discovery);
     state.set_reasoning_effort(reasoning_effort);
     state.set_auto_approve(auto_approve);
     state.set_context_limit(context_limit);
@@ -234,7 +253,18 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         workspace,
         control_tx.clone(),
         runtime_session.task_registrar(),
+        refresh_service,
     );
+    if startup_refresh && live_discovery {
+        state.begin_model_refresh();
+        if let Some(service) = deps.refresh_service() {
+            deps.spawn_model_refresh(
+                service,
+                pluto_engine::models::RefreshScope::All,
+                pluto_engine::models::RefreshReason::Startup,
+            );
+        }
+    }
     let cancel_signal = runtime_session.cancel_signal();
     // No agent loop while unconfigured. `run_loop` validates the agent's
     // provider before receiving anything, so starting it here would emit
@@ -260,9 +290,6 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     runtime_session.own_task("event_bridge", bridge_task);
     let tick_task = spawn_tick_source(ui_tx.clone(), cancel_signal);
     runtime_session.own_task("tick_source", tick_task);
-    if let Some(refresh_task) = catalog_refresh {
-        runtime_session.own_task("catalog_refresh", refresh_task);
-    }
     if let Some(prompt) = initial_prompt {
         let text = prompt.markdown().to_string();
         let effects = state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::Prompt {
@@ -292,6 +319,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         );
         resize_frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut followup_recheck_at = None;
+        let mut pending_model_refresh: Option<pluto_engine::models::RefreshReport> = None;
 
         loop {
             let resize_deadline = host
@@ -299,7 +327,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                 .resize_deadline()
                 .map(tokio::time::Instant::from_std);
             let was_busy = state.screen().is_busy();
-            let (needs_draw, outcome, timer) = tokio::select! {
+            let (mut needs_draw, outcome, timer) = tokio::select! {
                 Some(Ok(event)) = terminal_events.next() => {
                     let (needs_draw, outcome) =
                         handle_terminal_event(event, &mut state, &deps, &mut host).await?;
@@ -321,8 +349,35 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                         &message,
                         UiMessage::Agent(AgentEvent::ModelSwitchAccepted { .. })
                     );
+                    let model_refresh = match &message {
+                        UiMessage::Command(UiCommand::ModelCatalogRefreshed(report)) => {
+                            report.outcomes.iter().any(|outcome| matches!(
+                                outcome.status, pluto_engine::models::ProviderRefreshStatus::Updated(_)
+                            )).then(|| report.clone())
+                        }
+                        UiMessage::Agent(_) | UiMessage::Command(_) | UiMessage::Tick => None,
+                    };
                     let (mut needs_draw, outcome) =
                         handle_ui_message(message, &mut state, &deps, &mut host).await?;
+                    if let Some(report) = model_refresh {
+                        if state.screen().is_busy() {
+                            pending_model_refresh = Some(report);
+                            state.note_session("Refresh complete; applying after this turn");
+                        } else {
+                            apply_model_refresh(ModelRefreshArgs {
+                                report,
+                                reloader: &reloader,
+                                runner: &runner,
+                                state: &mut state,
+                                theme_catalog: deps.theme_catalog(),
+                                agents: &agent_choices,
+                                configured_provider_names: &configured_provider_names,
+                                refresh_service: deps.refresh_service(),
+                            })
+                            .await;
+                        }
+                        needs_draw = true;
+                    }
                     if model_selected {
                         ensure_agent_loop(AgentLoopStart {
                             state: &state,
@@ -335,6 +390,16 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                         });
                     }
                     if provider_added {
+                        match deps.reconfigure_refresh().await {
+                            Ok(Some(names)) => {
+                                configured_provider_names = names;
+                                state.set_model_provider_names(configured_provider_names.clone());
+                            }
+                            Ok(None) => {}
+                            Err(error) => state.note_session(&format!(
+                                "Could not update model refresh providers: {error:#}"
+                            )),
+                        }
                         apply_provider_reload(ProviderReloadArgs {
                             reloader: &reloader,
                             runner: &runner,
@@ -346,6 +411,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                             control: &control_tx,
                             session_id,
                             mock_mode: mock_mode.clone(),
+                            configured_provider_names: &configured_provider_names,
                         }).await;
                         needs_draw = true;
                     }
@@ -386,6 +452,23 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                     resume_next = Some(launch.clone());
                     break;
                 }
+            }
+
+            if !state.screen().is_busy()
+                && let Some(report) = pending_model_refresh.take()
+            {
+                apply_model_refresh(ModelRefreshArgs {
+                    report,
+                    reloader: &reloader,
+                    runner: &runner,
+                    state: &mut state,
+                    theme_catalog: deps.theme_catalog(),
+                    agents: &agent_choices,
+                    configured_provider_names: &configured_provider_names,
+                    refresh_service: deps.refresh_service(),
+                })
+                .await;
+                needs_draw = true;
             }
 
             if was_busy && !state.screen().is_busy() {
@@ -468,7 +551,17 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     // rather than being torn down by whatever drops `runtime_session` next
     // (today, the end of this function — tomorrow, wherever a caller happens
     // to stop holding it).
+    // Refresh tasks own a second layer of provider futures inside the shared
+    // service. Cancel those before joining the runtime tasks so quitting does
+    // not wait for a detached provider deadline; the second pass below closes
+    // a race with an effect task that was already waking during shutdown.
+    if let Some(service) = deps.refresh_service() {
+        service.cancel_all().await;
+    }
     let shutdown_report = runtime_session.shutdown().await;
+    if let Some(service) = deps.refresh_service() {
+        service.cancel_all().await;
+    }
     if shutdown_report.all_clean() {
         tracing::debug!(
             tasks = shutdown_report.tasks.len(),
@@ -555,6 +648,22 @@ fn exit_epilogue(rows_below_cursor: u16, hint: Option<&str>) -> String {
     epilogue
 }
 
+/// Whether this session may dial provider catalogs at all.
+///
+/// `--mock` replaces the provider actor with scripted events and deliberately
+/// constructs no runtime providers, and its configured endpoint is usually a
+/// placeholder, so live discovery would turn a provider-free scripted session
+/// into a network failure. Four triggers depend on this — the startup sweep,
+/// opening `/model`, Ctrl+R in the picker, and `/model refresh` — and they read
+/// it from here rather than each re-deriving it from `mock_mode`.
+///
+/// `/provider add` is deliberately not gated: it enumerates only the provider
+/// the user just added, and refusing that would leave the provider configured
+/// with no catalog behind it.
+fn live_model_discovery(mock_mode: Option<&mock::MockMode>) -> bool {
+    mock_mode.is_none()
+}
+
 /// The parting line telling the user how to reopen this session, or `None` when
 /// there is nothing to reopen: a session that recorded no messages, or a mock
 /// run, whose store is thrown away with the process.
@@ -587,6 +696,72 @@ fn program_name() -> String {
         .unwrap_or_else(|| "pluto".to_string())
 }
 
+/// Everything a catalog publication touches. A struct because the operation
+/// spans the engine generation and the UI registry, and a ten-argument
+/// function hides which of them a change forgot.
+struct ModelRefreshArgs<'a> {
+    report: pluto_engine::models::RefreshReport,
+    reloader: &'a super::reload::ProviderReloader,
+    runner: &'a Arc<AgentRunner>,
+    state: &'a mut UiState,
+    theme_catalog: &'a ThemeCatalog,
+    agents: &'a [AgentChoice],
+    configured_provider_names: &'a [String],
+    refresh_service: Option<pluto_engine::models::RefreshService>,
+}
+
+/// Publish one catalog generation after validating both runtime and command
+/// registries. The report has already updated the cache; this step makes the
+/// successful result usable by the current session.
+async fn apply_model_refresh(args: ModelRefreshArgs<'_>) {
+    let ModelRefreshArgs {
+        report,
+        reloader,
+        runner,
+        state,
+        theme_catalog,
+        agents,
+        configured_provider_names,
+        refresh_service,
+    } = args;
+
+    if let Some(service) = refresh_service
+        && !service.generation_is_current(report.generation).await
+    {
+        state.note_session("Refresh result discarded because provider configuration changed");
+        return;
+    }
+
+    let prepared = match reloader.prepare_catalog(&report.cache).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            state.note_session(&format!(
+                "Could not apply refreshed model catalog: {error:#}"
+            ));
+            return;
+        }
+    };
+    // Keep cached rows for providers whose network discovery failed, but do
+    // not expose entries whose provider could not be constructed. This is the
+    // same eligibility boundary used at startup and by provider reload.
+    let models = super::onboarding::selectable(prepared.models.clone(), &prepared.failures);
+    let registry = match builtin_registry_with_providers(
+        theme_catalog,
+        &models,
+        agents,
+        configured_provider_names,
+    ) {
+        Ok(registry) => registry,
+        Err(error) => {
+            state.note_session(&format!("Could not apply refreshed model catalog: {error}"));
+            return;
+        }
+    };
+
+    reloader.publish(runner, prepared);
+    state.publish_model_catalog(Arc::new(registry), &models);
+}
+
 /// Everything `apply_provider_reload` touches. A struct because the operation
 /// spans the three layers a mid-session reload has to keep in step — the
 /// engine's registry, the UI's catalogs, and the actor loop — and a
@@ -604,6 +779,7 @@ struct ProviderReloadArgs<'a> {
     control: &'a mpsc::Sender<UiCommand>,
     session_id: &'a str,
     mock_mode: Option<mock::MockMode>,
+    configured_provider_names: &'a [String],
 }
 
 /// Adopt a provider added mid-session: rebuild the registry, hand the new
@@ -625,9 +801,10 @@ async fn apply_provider_reload(args: ProviderReloadArgs<'_>) {
         control,
         session_id,
         mock_mode,
+        configured_provider_names,
     } = args;
 
-    let outcome = match reloader.reload(runner).await {
+    let outcome = match reloader.prepare().await {
         Ok(outcome) => outcome,
         Err(error) => {
             state.note_session(&format!("Could not load the new provider: {error:#}"));
@@ -638,18 +815,21 @@ async fn apply_provider_reload(args: ProviderReloadArgs<'_>) {
         state.note_session(&super::onboarding::describe_failure(failure));
     }
     if !outcome.has_providers {
-        // Reached by a provider with no catalog to sync — lmstudio today. The
-        // section is written, but nothing named a model, so there is still
-        // nothing to select.
+        // An empty or ineligible catalog leaves setup available for correction.
         state.note_session(
-            "No models yet for that provider — list them under [models.*] in \
-             ~/.pluto/config.toml, then restart pluto.",
+            "No eligible models yet for that provider — use /model refresh or verify \
+             tool support in [models.*] in ~/.pluto/config.toml.",
         );
         return;
     }
 
-    let models = super::onboarding::selectable(outcome.models, &outcome.failures);
-    let registry = match builtin_registry(theme_catalog, &models, agents) {
+    let models = super::onboarding::selectable(outcome.models.clone(), &outcome.failures);
+    let registry = match builtin_registry_with_providers(
+        theme_catalog,
+        &models,
+        agents,
+        configured_provider_names,
+    ) {
         Ok(registry) => registry,
         Err(error) => {
             // The old registry stays in place: a session whose `/model` lists
@@ -659,6 +839,7 @@ async fn apply_provider_reload(args: ProviderReloadArgs<'_>) {
             return;
         }
     };
+    reloader.publish(runner, outcome);
     state.reload_providers(Arc::new(registry), &models);
 
     // Not started unconditionally: a reload that produced a working registry
@@ -813,7 +994,7 @@ async fn handle_terminal_event(
 ) -> Result<(bool, ExecutionOutcome)> {
     match translate_terminal_event(event) {
         Some(TerminalEvent::Input(input)) => {
-            let effects = state.reduce(input);
+            let effects = state.reduce(*input);
             execute_effects(effects, PromptDispatch::SubmitToRunner, state, deps, host)
                 .await
                 .map(|outcome| (true, outcome))
@@ -838,16 +1019,18 @@ async fn handle_terminal_event(
 /// character.
 #[derive(Debug, PartialEq)]
 enum TerminalEvent {
-    Input(UiEvent),
+    Input(Box<UiEvent>),
     Resize { width: u16, height: u16 },
 }
 
 fn translate_terminal_event(event: crossterm::event::Event) -> Option<TerminalEvent> {
     match event {
         crossterm::event::Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Press => {
-            translate_key(key).map(|key| TerminalEvent::Input(UiEvent::Key(key)))
+            translate_key(key).map(|key| TerminalEvent::Input(Box::new(UiEvent::Key(key))))
         }
-        crossterm::event::Event::Paste(text) => Some(TerminalEvent::Input(UiEvent::Paste(text))),
+        crossterm::event::Event::Paste(text) => {
+            Some(TerminalEvent::Input(Box::new(UiEvent::Paste(text))))
+        }
         crossterm::event::Event::Resize(width, height) => {
             Some(TerminalEvent::Resize { width, height })
         }
@@ -896,7 +1079,8 @@ async fn handle_ui_message(
                 | UiCommand::ResumePicker(_)
                 | UiCommand::PermissionsPicker(_)
                 | UiCommand::GrantRevoked(_)
-                | UiCommand::DiffScanned(_) => PromptDispatch::SubmitToRunner,
+                | UiCommand::DiffScanned(_)
+                | UiCommand::ModelCatalogRefreshed(_) => PromptDispatch::SubmitToRunner,
             };
             (
                 state.reduce(UiEvent::App(PlutoEvent::Command(command))),
@@ -1029,7 +1213,9 @@ mod tests {
 
         assert_eq!(
             translate_terminal_event(event),
-            Some(TerminalEvent::Input(UiEvent::Paste(pasted.to_string())))
+            Some(TerminalEvent::Input(Box::new(UiEvent::Paste(
+                pasted.to_string()
+            ))))
         );
     }
 

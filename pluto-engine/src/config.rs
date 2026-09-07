@@ -79,6 +79,32 @@ pub struct EngineConfig {
     pub runtime: Option<OpenAiRuntimeConfig>,
     #[serde(default)]
     pub context: ContextConfig,
+    /// Network policy for provider model discovery and optional metadata
+    /// enrichment. Both switches are explicit in the template but default on
+    /// for existing installations.
+    #[serde(default)]
+    pub model_catalog: ModelCatalogConfig,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ModelCatalogConfig {
+    #[serde(default = "default_true")]
+    pub auto_refresh: bool,
+    #[serde(default = "default_true")]
+    pub metadata_enrichment: bool,
+}
+
+impl Default for ModelCatalogConfig {
+    fn default() -> Self {
+        Self {
+            auto_refresh: true,
+            metadata_enrichment: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, Eq, PartialEq)]
@@ -119,6 +145,12 @@ pub struct ModelConfig {
     /// Maximum output tokens advertised by the serving endpoint.
     #[serde(default)]
     pub max_output_size: Option<u32>,
+    /// Upstream release date, separate from the local catalog refresh time.
+    #[serde(default)]
+    pub release_date: Option<String>,
+    /// Upstream last-update date, separate from the local catalog refresh time.
+    #[serde(default)]
+    pub last_updated: Option<String>,
     /// Capabilities exposed by the model catalog. Unknown capabilities are
     /// rejected so a typo cannot make an unsupported picker control appear.
     #[serde(default)]
@@ -141,9 +173,9 @@ pub struct ModelConfig {
     /// synced catalog does — see [`ModelDescriptor::from_config`].
     #[serde(default)]
     pub reasoning_style: Option<ReasoningStyle>,
-    /// Whether the model accepts a `tools` array. Absent means yes: a catalog
-    /// entry a person wrote by hand was, by construction, written to be used
-    /// by an agent.
+    /// Whether the model accepts a `tools` array. Absent means unknown. A
+    /// provider response or an explicit override must prove tool support
+    /// before this model can be registered for an agent turn.
     ///
     /// There is deliberately no `supports_parallel_tool_calls` beside this.
     /// OpenRouter advertises `parallel_tool_calls` for only 6 of its 342
@@ -153,6 +185,20 @@ pub struct ModelConfig {
     /// every session one tool call per turn.
     #[serde(default)]
     pub supports_tools: Option<bool>,
+}
+
+/// Evidence available for a model capability.
+///
+/// Provider catalogs often omit a capability entirely. That is different from
+/// an explicit negative answer: missing metadata must not become permission
+/// to send a request shape the endpoint may reject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityEvidence {
+    Supported,
+    Unsupported,
+    #[default]
+    Unknown,
 }
 
 /// Provider-neutral metadata exposed to frontends for model selection.
@@ -170,6 +216,8 @@ pub struct ModelDescriptor {
     pub support_efforts: Vec<ReasoningEffort>,
     pub max_context_size: Option<u32>,
     pub max_output_size: Option<u32>,
+    pub release_date: Option<String>,
+    pub last_updated: Option<String>,
     pub reasoning_key: Option<String>,
     /// Wire shape for the reasoning parameter. This is a *model* fact, not a
     /// provider one: the same endpoint serves models that want the nested
@@ -177,7 +225,7 @@ pub struct ModelDescriptor {
     /// `reasoning_effort` string, and picking by provider name is what made a
     /// mid-session switch answer 400.
     pub reasoning_style: ReasoningStyle,
-    pub supports_tools: bool,
+    pub tool_support: CapabilityEvidence,
 }
 
 impl ModelDescriptor {
@@ -196,26 +244,44 @@ impl ModelDescriptor {
             support_efforts: config.support_efforts.clone(),
             max_context_size: config.max_context_size,
             max_output_size: config.max_output_size,
+            release_date: config.release_date.clone(),
+            last_updated: config.last_updated.clone(),
             reasoning_key: config.reasoning_key.clone(),
             reasoning_style,
-            // Hand-written entries predate the capability fields, so their
-            // absence has to mean "what Pluto did before" rather than "no".
-            // Defaulting these to false would silently stop sending tools to
-            // every existing install's catalog.
-            supports_tools: config.supports_tools.unwrap_or(true),
+            tool_support: config
+                .supports_tools
+                .map_or(CapabilityEvidence::Unknown, |supported| {
+                    if supported {
+                        CapabilityEvidence::Supported
+                    } else {
+                        CapabilityEvidence::Unsupported
+                    }
+                }),
         }
     }
 
     pub fn supports_reasoning(&self) -> bool {
         self.reasoning_style != ReasoningStyle::None
+            && (!self.support_efforts.is_empty()
+                || self.capabilities.contains(&ModelCapability::AlwaysThinking))
+    }
+
+    /// Whether this model may be registered for an agent turn.
+    pub fn is_agent_eligible(&self) -> bool {
+        self.tool_support == CapabilityEvidence::Supported
+    }
+
+    pub fn tool_support_label(&self) -> &'static str {
+        match self.tool_support {
+            CapabilityEvidence::Supported => "Tool support confirmed",
+            CapabilityEvidence::Unsupported => "Tool support incompatible",
+            CapabilityEvidence::Unknown => "Tool support unknown",
+        }
     }
 }
 
-/// Hand-written rather than derived: a derived `Default` would zero
-/// `supports_tools`, and a model that is not sent tools cannot run an agent
-/// turn at all. The unknown case has to mean "what Pluto did before the
-/// catalog knew", which is the same choice [`ModelDescriptor::from_config`]
-/// makes for an entry that predates these fields.
+/// Missing evidence is deliberately unknown. A catalog entry must opt into
+/// agent use with explicit provider evidence or `supports_tools = true`.
 impl Default for ModelDescriptor {
     fn default() -> Self {
         Self {
@@ -227,9 +293,11 @@ impl Default for ModelDescriptor {
             support_efforts: Vec::new(),
             max_context_size: None,
             max_output_size: None,
+            release_date: None,
+            last_updated: None,
             reasoning_key: None,
             reasoning_style: ReasoningStyle::None,
-            supports_tools: true,
+            tool_support: CapabilityEvidence::Unknown,
         }
     }
 }
@@ -277,9 +345,19 @@ fn overlay(
         },
         max_context_size: written.max_context_size.or(cached.max_context_size),
         max_output_size: written.max_output_size.or(cached.max_output_size),
+        release_date: written.release_date.clone().or(cached.release_date),
+        last_updated: written.last_updated.clone().or(cached.last_updated),
         reasoning_key: written.reasoning_key.clone().or(cached.reasoning_key),
         reasoning_style: written.reasoning_style.unwrap_or(cached.reasoning_style),
-        supports_tools: written.supports_tools.unwrap_or(cached.supports_tools),
+        tool_support: written
+            .supports_tools
+            .map_or(cached.tool_support, |supported| {
+                if supported {
+                    CapabilityEvidence::Supported
+                } else {
+                    CapabilityEvidence::Unsupported
+                }
+            }),
     }
 }
 
@@ -500,6 +578,11 @@ pub struct EndpointConfig {
     pub api_key: Option<SecretString>,
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// Explicit models.dev provider id for custom endpoints. Built-in
+    /// providers use their stable mapping; custom endpoints never guess from
+    /// model names.
+    #[serde(default)]
+    pub metadata_provider: Option<String>,
 }
 
 impl Default for EndpointConfig {
@@ -510,6 +593,7 @@ impl Default for EndpointConfig {
             provider_type: default_provider_type(),
             api_key: None,
             api_key_env: None,
+            metadata_provider: None,
         }
     }
 }
@@ -722,9 +806,11 @@ impl EngineConfig {
                 support_efforts: Vec::new(),
                 max_context_size: None,
                 max_output_size: None,
+                release_date: None,
+                last_updated: None,
                 reasoning_key: None,
                 reasoning_style: ReasoningStyle::None,
-                supports_tools: true,
+                tool_support: CapabilityEvidence::Unknown,
             });
         }
         descriptors
@@ -922,7 +1008,8 @@ mod tests {
                         capabilities: vec![ModelCapability::ToolUse, ModelCapability::Thinking],
                         support_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
                         reasoning_style: ReasoningStyle::Nested,
-                        supports_tools: true,
+                        tool_support: CapabilityEvidence::Supported,
+                        ..CachedModel::default()
                     },
                 )]),
             );
@@ -989,6 +1076,49 @@ mod tests {
             let sonnet = &pinned.model_descriptors_with(&cache())[SONNET];
 
             assert_eq!(sonnet.max_context_size, Some(32_768));
+        }
+
+        #[test]
+        fn explicit_tool_overrides_distinguish_true_false_from_missing() {
+            let unknown = CachedModel {
+                tool_support: CapabilityEvidence::Unknown,
+                ..CachedModel::default()
+            };
+            let mut unknown_cache = ModelsFile::default();
+            unknown_cache.providers.insert(
+                "openrouter".to_string(),
+                BTreeMap::from([("unknown".to_string(), unknown)]),
+            );
+
+            let enabled = config(
+                r#"
+                [agent]
+                active_provider = "openrouter"
+                [providers.openrouter]
+                model = ""
+                [models."openrouter/unknown"]
+                supports_tools = true
+                "#,
+            );
+            assert_eq!(
+                enabled.model_descriptors_with(&unknown_cache)["openrouter/unknown"].tool_support,
+                CapabilityEvidence::Supported
+            );
+
+            let disabled = config(
+                r#"
+                [agent]
+                active_provider = "openrouter"
+                [providers.openrouter]
+                model = ""
+                [models."openrouter/unknown"]
+                supports_tools = false
+                "#,
+            );
+            assert_eq!(
+                disabled.model_descriptors_with(&unknown_cache)["openrouter/unknown"].tool_support,
+                CapabilityEvidence::Unsupported
+            );
         }
 
         /// An override that pins one field must not blank the rest — including
@@ -1058,7 +1188,7 @@ mod tests {
                 &hand_written.model_descriptors_with(&ModelsFile::default())["openrouter/custom"];
 
             assert_eq!(custom.reasoning_style, ReasoningStyle::Nested);
-            assert!(custom.supports_tools);
+            assert_eq!(custom.tool_support, CapabilityEvidence::Unknown);
         }
     }
 
@@ -1349,11 +1479,13 @@ mod tests {
                 support_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
                 max_context_size: Some(1_048_576),
                 max_output_size: Some(32_768),
+                release_date: None,
+                last_updated: None,
                 reasoning_key: Some("reasoning_details".into()),
                 // A custom provider that declares thinking gets the flat
                 // spelling: only openrouter is known to take the nested one.
                 reasoning_style: ReasoningStyle::Flat,
-                supports_tools: true,
+                tool_support: CapabilityEvidence::Unknown,
             }
         );
     }

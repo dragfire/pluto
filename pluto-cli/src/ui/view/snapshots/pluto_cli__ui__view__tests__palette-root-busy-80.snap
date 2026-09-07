@@ -16,6 +16,7 @@ SESSION
 CONFIGURE
   provider     manage providers  ▸
   theme        choose a theme  ▸
+  model        choose a model and save it as the default  ▸
   agent        queued until this turn ends  ⏸  ▸
   layout       choose a layout  ▸
   statusline   show or hide status-line segments  ▸

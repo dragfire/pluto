@@ -7,7 +7,7 @@
 pub(crate) mod builtins;
 pub(crate) mod dispatch;
 
-pub use builtins::builtin_registry;
+pub use builtins::{builtin_registry, builtin_registry_with_providers};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -24,6 +24,9 @@ pub const MODEL_SELECT_COMMAND: &str = "pluto.model.select";
 /// The second registered path for `/model save`; distinct from
 /// [`MODEL_SELECT_COMMAND`], which persists.
 pub const MODEL_SAVE_COMMAND: &str = "pluto.model.save";
+/// Force a provider catalog refresh. The optional argument is a configured
+/// provider name; no argument refreshes every configured endpoint.
+pub const MODEL_REFRESH_COMMAND: &str = "pluto.model.refresh";
 pub const AGENT_SELECT_COMMAND: &str = "pluto.agent.select";
 pub const PROVIDER_ADD_COMMAND: &str = "pluto.provider.add";
 pub const STATUSLINE_COMMAND: &str = "pluto.ui.statusline";
@@ -288,12 +291,17 @@ impl EnumSchema {
                 || entry.aliases().iter().any(|alias| alias.as_ref() == value)
         })
     }
+
+    pub(crate) fn canonical(&self, value: &str) -> Option<&str> {
+        self.resolve(value).map(EnumValue::canonical)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArgumentSchema {
     None,
     Enum(EnumSchema),
+    OptionalEnum(EnumSchema),
     OptionalUnsigned {
         min: u64,
         max: Option<u64>,
@@ -401,7 +409,10 @@ impl CommandDescriptor {
         self.palette_group
     }
     pub fn palette_affordance(&self) -> PaletteAffordance {
-        if matches!(&self.schema, ArgumentSchema::Enum(_)) {
+        if matches!(
+            &self.schema,
+            ArgumentSchema::Enum(_) | ArgumentSchema::OptionalEnum(_)
+        ) {
             PaletteAffordance::Open
         } else {
             self.palette_affordance
@@ -793,8 +804,9 @@ impl CommandRegistry {
         let Some(descriptor) = self.command(command) else {
             return Vec::new();
         };
-        let ArgumentSchema::Enum(schema) = descriptor.schema() else {
-            return Vec::new();
+        let schema = match descriptor.schema() {
+            ArgumentSchema::Enum(schema) | ArgumentSchema::OptionalEnum(schema) => schema,
+            _ => return Vec::new(),
         };
         schema
             .values()
@@ -991,6 +1003,19 @@ pub fn parse(
             };
             vec![ParsedArgument::Enum(Arc::from(value.canonical()))]
         }
+        ArgumentSchema::OptionalEnum(schema) => {
+            if args.is_empty() {
+                Vec::new()
+            } else {
+                if args.len() > 1 {
+                    return Err(CommandParseError::ExtraArguments);
+                }
+                let Some(value) = schema.resolve(args[0]) else {
+                    return Err(CommandParseError::InvalidArgument(args[0].to_string()));
+                };
+                vec![ParsedArgument::Enum(Arc::from(value.canonical()))]
+            }
+        }
         ArgumentSchema::OptionalUnsigned { min, max } => {
             if args.is_empty() {
                 Vec::new()
@@ -1162,6 +1187,7 @@ mod tests {
             vec![
                 CompletionItem::Command(CommandId::new(DIFF_COMMAND).unwrap()),
                 CompletionItem::Group(GroupId::new("pluto.provider").unwrap()),
+                CompletionItem::Command(CommandId::new(MODEL_SELECT_COMMAND).unwrap()),
                 CompletionItem::Command(CommandId::new(EXPAND_COMMAND).unwrap()),
             ]
         );
@@ -1176,7 +1202,7 @@ mod tests {
     #[test]
     fn builtins_are_catalog_backed_and_deterministic() {
         let registry = test_registry();
-        assert_eq!(registry.commands().len(), 14);
+        assert_eq!(registry.commands().len(), 16);
         assert_eq!(registry.commands()[0].path().display(), "/theme");
         let theme = registry.command_by_str(THEME_SELECT_COMMAND).unwrap();
         let ArgumentSchema::Enum(values) = theme.schema() else {
@@ -1229,6 +1255,7 @@ mod tests {
                 max_context_size: Some(200_000),
                 max_output_size: None,
                 reasoning_key: None,
+                tool_support: pluto_engine::config::CapabilityEvidence::Supported,
                 ..Default::default()
             },
         );
@@ -1244,6 +1271,7 @@ mod tests {
                 max_context_size: Some(262_144),
                 max_output_size: None,
                 reasoning_key: None,
+                tool_support: pluto_engine::config::CapabilityEvidence::Supported,
                 ..Default::default()
             },
         );
@@ -1257,8 +1285,8 @@ mod tests {
         // Models appear in catalog order (already `provider/model`-sorted), so
         // same-provider ids are adjacent instead of interleaved.
         let command = registry.command_by_str(MODEL_SELECT_COMMAND).unwrap();
-        let ArgumentSchema::Enum(schema) = command.schema() else {
-            panic!("model command must be an enum");
+        let ArgumentSchema::OptionalEnum(schema) = command.schema() else {
+            panic!("model command must be an optional enum");
         };
         let ids: Vec<&str> = schema.values().iter().map(|v| v.canonical()).collect();
         assert_eq!(

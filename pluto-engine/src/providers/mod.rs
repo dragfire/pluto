@@ -352,19 +352,6 @@ impl ProviderKind {
         }
     }
 
-    /// Resolve this kind's credential, applying its anonymous fallback when
-    /// one exists.
-    ///
-    /// See [`resolve_credential`] for the order and why it is that order.
-    fn resolve_key(self, credentials: &Credentials) -> Result<SecretString> {
-        resolve_credential(
-            self.as_str(),
-            self.credential_env(),
-            credentials,
-            self.anonymous_fallback(),
-        )
-    }
-
     /// Build the provider instance for this kind from a bare
     /// `[providers.<kind>]` section: its endpoint override, its model, and the
     /// key it declared inline, if any.
@@ -380,13 +367,26 @@ impl ProviderKind {
         base_url: Option<&str>,
         model: String,
         configured_key: Option<&SecretString>,
+        configured_env: Option<&str>,
         credentials: &Credentials,
     ) -> Result<Arc<dyn LlmProvider>> {
         let descriptor = ModelDescriptor {
             wire_model: model,
+            // A model in a bare provider section is an explicit configured
+            // agent target. It has no catalog response to classify, so retain
+            // the historical runtime behavior for this path; discovered
+            // catalog entries are gated separately before registration.
+            tool_support: crate::config::CapabilityEvidence::Supported,
             ..ModelDescriptor::default()
         };
-        self.build_for_model(client, base_url, configured_key, &descriptor, credentials)
+        self.build_for_model(
+            client,
+            base_url,
+            configured_key,
+            configured_env,
+            &descriptor,
+            credentials,
+        )
     }
 
     pub(crate) fn build_for_model(
@@ -394,13 +394,18 @@ impl ProviderKind {
         client: &reqwest::Client,
         base_url: Option<&str>,
         configured_key: Option<&SecretString>,
+        configured_env: Option<&str>,
         descriptor: &ModelDescriptor,
         credentials: &Credentials,
     ) -> Result<Arc<dyn LlmProvider>> {
-        let key = configured_key
-            .cloned()
-            .map(Ok)
-            .unwrap_or_else(|| self.resolve_key(credentials))?;
+        let key = configured_key.cloned().map(Ok).unwrap_or_else(|| {
+            resolve_credential(
+                self.as_str(),
+                configured_env.unwrap_or_else(|| self.credential_env()),
+                credentials,
+                self.anonymous_fallback(),
+            )
+        })?;
         let base_url = base_url.unwrap_or_else(|| self.default_base_url());
         Ok(Arc::new(openai_compatible_for_model(
             client.clone(),
@@ -523,6 +528,15 @@ pub fn resolve_configured_endpoint(
             provider: model_id.to_string(),
             message: "model is not present in the configured catalog".to_string(),
         })?;
+    if !descriptor.is_agent_eligible() {
+        return Err(ProviderError::Configuration {
+            provider: model_id.to_string(),
+            message: format!(
+                "{}; agent tool calls require [models.{model_id:?}] supports_tools = true after verifying the endpoint",
+                descriptor.tool_support_label()
+            ),
+        });
+    }
     if descriptor.wire_model.is_empty() {
         return Err(ProviderError::Configuration {
             provider: model_id.to_string(),
@@ -539,7 +553,9 @@ pub fn resolve_configured_endpoint(
                 base_url: endpoint
                     .and_then(|config| config.base_url.clone())
                     .unwrap_or_else(|| kind.default_base_url().to_string()),
-                api_key_env: kind.credential_env().to_string(),
+                api_key_env: endpoint
+                    .and_then(|config| config.api_key_env.clone())
+                    .unwrap_or_else(|| kind.credential_env().to_string()),
             })
         }
         EndpointKind::Retired(provider) => Err(ProviderError::Unsupported {
@@ -650,7 +666,7 @@ pub fn openai_compatible_for_model(
     )
     .with_reasoning_key(descriptor.reasoning_key.clone())
     .with_reasoning_style(descriptor.reasoning_style)
-    .with_tool_support(descriptor.supports_tools)
+    .with_tool_support(descriptor.is_agent_eligible())
 }
 
 /// The `[providers.<kind>]` section matching a [`ProviderKind`], if the
@@ -668,7 +684,7 @@ fn endpoint_config(config: &ProvidersConfig, kind: ProviderKind) -> Option<&Endp
 /// compile error at every site that has an opinion about it, rather than a
 /// string comparison someone forgets to add in one of three places.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EndpointKind<'a> {
+pub(crate) enum EndpointKind<'a> {
     /// A closed built-in: base URL, credential variable and anonymous
     /// fallback all come from the kind.
     BuiltIn(ProviderKind),
@@ -685,7 +701,7 @@ enum EndpointKind<'a> {
 /// The single place a `[providers.<name>]` key becomes a typed thing.
 ///
 /// The retired list lives here and nowhere else.
-fn classify_endpoint(name: &str) -> EndpointKind<'_> {
+pub(crate) fn classify_endpoint(name: &str) -> EndpointKind<'_> {
     if let Ok(kind) = ProviderKind::try_from(name) {
         return EndpointKind::BuiltIn(kind);
     }
@@ -862,6 +878,13 @@ fn register_additional_catalog(
             continue;
         }
         for (id, descriptor) in entries {
+            // Unknown and explicitly unsupported entries stay visible in the
+            // catalog, but cannot become a runtime agent provider until an
+            // adapter or an explicit `[models.*] supports_tools = true`
+            // override proves that the request shape is accepted.
+            if !descriptor.is_agent_eligible() {
+                continue;
+            }
             let provider = openai_compatible_for_model(
                 client.clone(),
                 base_url,
@@ -895,6 +918,12 @@ fn register_catalog(
     failures: &mut Vec<ProviderFailure>,
 ) {
     for (id, entry) in models {
+        // Eligibility is shared with completion and picker selection. Keeping
+        // this guard at the registry boundary prevents a direct command from
+        // bypassing the UI's disabled state.
+        if !entry.is_agent_eligible() {
+            continue;
+        }
         let kind = match classify_endpoint(&entry.provider) {
             EndpointKind::BuiltIn(kind) => kind,
             // Reported with its own message rather than through the generic
@@ -936,7 +965,15 @@ fn register_catalog(
         let endpoint = endpoint_config(config, kind);
         let base_url = endpoint.and_then(|cfg| cfg.base_url.as_deref());
         let configured_key = endpoint.and_then(|cfg| cfg.api_key.as_ref());
-        match kind.build_for_model(client, base_url, configured_key, entry, credentials) {
+        let configured_env = endpoint.and_then(|cfg| cfg.api_key_env.as_deref());
+        match kind.build_for_model(
+            client,
+            base_url,
+            configured_key,
+            configured_env,
+            entry,
+            credentials,
+        ) {
             Ok(provider) => registry.register(id.clone(), provider),
             Err(error) => failures.push(ProviderFailure::new(id, &error)),
         }
@@ -992,6 +1029,7 @@ pub async fn build_registry(
             endpoint.base_url.as_deref(),
             endpoint.model.clone(),
             endpoint.api_key.as_ref(),
+            endpoint.api_key_env.as_deref(),
             credentials,
         ) {
             Ok(provider) => registry.add(provider),
@@ -1125,6 +1163,7 @@ mod catalog_tests {
                         id: (*id).to_string(),
                         provider: (*provider).to_string(),
                         wire_model: (*model).to_string(),
+                        tool_support: crate::config::CapabilityEvidence::Supported,
                         ..Default::default()
                     },
                 )
@@ -1281,6 +1320,33 @@ mod catalog_tests {
             "unexpected error: {error}"
         );
         assert!(error.to_string().contains("missing/model"));
+    }
+
+    #[test]
+    fn configured_endpoint_resolution_rejects_unknown_tool_support() {
+        let mut config = crate::config::EngineConfig::default();
+        config.providers.insert(
+            "proxy",
+            EndpointConfig {
+                base_url: Some("https://proxy.example/v1".to_string()),
+                api_key_env: Some("PROXY_TOKEN".to_string()),
+                ..Default::default()
+            },
+        );
+        let models = BTreeMap::from([(
+            "proxy/model".to_string(),
+            ModelDescriptor {
+                id: "proxy/model".to_string(),
+                provider: "proxy".to_string(),
+                wire_model: "wire-model".to_string(),
+                ..Default::default()
+            },
+        )]);
+
+        let error = resolve_configured_endpoint(&config, &models, "proxy/model")
+            .expect_err("unknown tool support must not enter an agent runtime");
+
+        assert!(error.to_string().contains("supports_tools = true"));
     }
 
     /// One classification, three consumers. Before this, the registry
@@ -1529,6 +1595,7 @@ mod usable_registry_tests {
                 Some(server.uri().as_str()),
                 "shared-model".to_string(),
                 None,
+                None,
                 &Credentials::default(),
             )
             .unwrap();
@@ -1542,6 +1609,7 @@ mod usable_registry_tests {
                 id: "catalog/entry".to_string(),
                 provider: "lmstudio".to_string(),
                 wire_model: "shared-model".to_string(),
+                tool_support: crate::config::CapabilityEvidence::Supported,
                 ..Default::default()
             },
         );
@@ -1594,6 +1662,7 @@ mod usable_registry_tests {
                 id: "dragfire/gpt-5.4".to_string(),
                 provider: "dragfire".to_string(),
                 wire_model: "gpt-5.4".to_string(),
+                tool_support: crate::config::CapabilityEvidence::Supported,
                 ..Default::default()
             },
         )]);

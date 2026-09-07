@@ -336,9 +336,35 @@ Three files live in `~/.pluto`, and only the first is hand-authored:
 | --- | --- | --- |
 | `config.toml` | the user | providers, catalog overrides, defaults, agents |
 | `state.toml` | Pluto | model/agent MRU, last agent per workspace |
-| `models.toml` | Pluto | the synced provider catalog, written by `pluto models sync` |
+| `models.toml` | Pluto | provider discovery cache shared by startup, the TUI, provider setup, and `pluto models sync` |
 
-`models.toml` holds what a provider says it serves — context and output sizes, capabilities, reasoning style — keyed provider → upstream model id. `EngineConfig::model_descriptors_with` is the single merge point: synced entries first, then `[models.*]` overlaid field by field, then each provider's bare model. The picker, the provider registry, and the context meter all read that one map. Both machine-written files are safe to delete; neither is preserved through a `config.toml` write, which is why they are not folded into it — the preference writer is not format-preserving.
+`models.toml` holds what a provider says it serves — context and output sizes, capabilities, reasoning style, and independent successful-check timestamps — keyed provider → upstream model id. The shared refresh service performs provider discovery, exact models.dev enrichment, retry cooldown, bounded concurrency, and lock-protected read–merge–write updates. `EngineConfig::model_descriptors_with` is the single merge point: discovered entries first, then `[models.*]` overlaid field by field, then each provider's bare model. The picker, the provider registry, and the context meter all read that one map. Both machine-written files are safe to delete; neither is preserved through a `config.toml` write, which is why they are not folded into it — the preference writer is not format-preserving.
+
+### Live catalog publication
+
+The engine's `models` module owns discovery contracts, provider adapters, exact
+metadata enrichment, eligibility, cache merging, and `RefreshService`. Adapters
+keep their response types private. Runtime endpoint classification and credential
+resolution are shared with discovery. Provider failures are independent outcomes;
+a valid but incomplete enumeration can add or update rows without authorizing
+removals. Models.dev never establishes endpoint availability and cannot supply an
+unknown local instance's runtime context limit.
+
+The CLI owns the cache path, refresh tasks, commands, and rendering. Startup and
+picker opening request stale checks; explicit refresh bypasses provider freshness.
+There is no catalog polling timer. A dedicated lock serializes request reservation
+and atomic cache merges, while network requests run outside it. Per-provider
+request order rejects older completions, and endpoint generations reject results
+from replaced configurations. A failed cache write leaves valid session results
+usable.
+
+Publication prepares the runtime registry, resolver, command registry, and picker
+from the same catalog before replacing live state. A busy agent defers publication
+until its turn finishes, then the event loop repaints the picker. Skipped checks do
+not replace pending successful updates. The active selection retains its provider
+binding and context budget independently from the published catalog until an
+explicit model switch. Refresh neither changes the saved default nor triggers
+onboarding. Closing the picker leaves refresh running; quitting aborts its tasks.
 
 ## What this document does not claim
 

@@ -3396,7 +3396,9 @@ fn picker_palette_lines(screen: &Screen, width: u16) -> String {
 }
 
 fn model_picker_fixture() -> Screen {
-    use pluto_engine::config::{ModelCapability, ModelDescriptor, ReasoningEffort};
+    use pluto_engine::config::{
+        CapabilityEvidence, ModelCapability, ModelDescriptor, ReasoningEffort,
+    };
 
     let mut screen = Screen::new();
     let models = std::collections::BTreeMap::from([
@@ -3409,6 +3411,8 @@ fn model_picker_fixture() -> Screen {
                 display_name: Some("Atlas".to_string()),
                 capabilities: vec![ModelCapability::Thinking],
                 support_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
+                reasoning_style: pluto_engine::config::ReasoningStyle::Flat,
+                tool_support: CapabilityEvidence::Supported,
                 ..Default::default()
             },
         ),
@@ -3419,6 +3423,7 @@ fn model_picker_fixture() -> Screen {
                 provider: "openrouter".to_string(),
                 wire_model: "compact".to_string(),
                 display_name: Some("Compact".to_string()),
+                tool_support: CapabilityEvidence::Supported,
                 ..Default::default()
             },
         ),

@@ -3,6 +3,7 @@
 
 use crate::ui::components::{RegionView, ViewContext};
 use crate::ui::screen::StatusLine;
+use unicode_width::UnicodeWidthStr;
 use pluto_tui::render::{Region, Span};
 use pluto_tui::text::{styled, wrap_styled};
 
@@ -30,13 +31,19 @@ impl RegionView for StatusView {
         // stripped so the line never *opens* with whitespace. `wrap_styled`
         // keeps every remaining byte when it wraps, so the borders stay
         // preserved too.
-        let mut parts = screen
+        let mut segments = screen
             .statusline_order()
             .filter(|status| {
                 (screen.layout().shows_status() || *status == StatusLine::Approval)
                     && screen.statusline_visible(*status)
             })
-            .flat_map(|status| status.parts(screen, theme))
+            .map(|status| (status, status.parts(screen, theme)))
+            .filter(|(_, spans)| !spans.is_empty())
+            .collect::<Vec<_>>();
+        fit_model_segment(&mut segments, screen, theme, ctx.width as usize);
+        let mut parts = segments
+            .into_iter()
+            .flat_map(|(_, spans)| spans)
             .collect::<Vec<_>>();
         if let Some(first) = parts.first_mut() {
             *first = trim_leading_separator(first);
@@ -51,6 +58,90 @@ impl RegionView for StatusView {
 /// of every segment. A spaced middot reads as a separator rather than as part
 /// of either neighbor's text, which a bare multi-space gap cannot promise.
 const GAP: &str = " \u{b7} ";
+
+/// Ink one model id: the qualifying path muted, the name that distinguishes it
+/// in `foreground`.
+///
+/// Split on the last `/` rather than the first. A selectable id is
+/// `provider/wire-model`, and the wire model routinely carries its own vendor
+/// path (`inclusionai/ling-3.0-flash-sante:free`), so counting from the left
+/// would emphasize a different component depending on the provider.
+fn model_spans(model: &str, theme: &pluto_tui::theme::Theme) -> Vec<Span> {
+    match model.rfind('/') {
+        Some(cut) => vec![
+            styled(&format!("{GAP}{}", &model[..=cut]), theme.muted),
+            styled(&model[cut + 1..], theme.foreground),
+        ],
+        None => vec![styled(&format!("{GAP}{model}"), theme.foreground)],
+    }
+}
+
+/// Shorten the model segment until the status line fits on one row.
+///
+/// The model id is the only elastic segment: every other one is already a
+/// handful of columns whose value cannot be abbreviated without losing it.
+/// Components are dropped from the *left*, most general first, because the
+/// provider is a session-long fact the user chose and the trailing name is the
+/// one thing that distinguishes this model from the next. A full id returns
+/// the moment the terminal is wide enough again — nothing here is sticky.
+fn fit_model_segment(
+    segments: &mut [(StatusLine, Vec<Span>)],
+    screen: &crate::ui::screen::Screen,
+    theme: &pluto_tui::theme::Theme,
+    width: usize,
+) {
+    let Some(index) = segments
+        .iter()
+        .position(|(status, _)| *status == StatusLine::Model)
+    else {
+        return;
+    };
+    let total = segments
+        .iter()
+        .flat_map(|(_, spans)| spans)
+        .map(|span| UnicodeWidthStr::width(span.text()))
+        .sum::<usize>();
+    // Exactly one leading separator is stripped after this runs, so the line
+    // is three columns narrower than the segments measure. Ignoring that would
+    // elide a model that would have fit.
+    let total = total.saturating_sub(UnicodeWidthStr::width(GAP));
+    if total <= width {
+        return;
+    }
+    let model_width = segments[index]
+        .1
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.text()))
+        .sum::<usize>();
+    // What the rest of the line leaves, minus the separator this segment
+    // carries. Saturating: on a terminal too narrow for the other segments
+    // alone there is nothing to give, and the model shrinks to its minimum
+    // rather than underflowing into an enormous budget.
+    let budget = width
+        .saturating_sub(total - model_width)
+        .saturating_sub(UnicodeWidthStr::width(GAP));
+    segments[index].1 = model_spans(elide_model(screen.model(), budget), theme);
+}
+
+/// Drop leading `/`-separated components while the id overruns `budget`,
+/// keeping at least the final one.
+///
+/// The final component is a floor, never truncated. Two things argued for
+/// cutting into it and both were wrong: a budget can collapse to zero on a
+/// narrow terminal, which erased the model and left a separator pointing at
+/// nothing; and `ling-3.0-fl…:free` does not identify a model any better than
+/// wrapping does. The status line has always wrapped when it must, and
+/// wrapping costs a row while losing nothing.
+fn elide_model(model: &str, budget: usize) -> &str {
+    let mut remainder = model;
+    while UnicodeWidthStr::width(remainder) > budget {
+        match remainder.find('/') {
+            Some(cut) => remainder = &remainder[cut + 1..],
+            None => return remainder,
+        }
+    }
+    remainder
+}
 
 /// Drop exactly one leading [`GAP`] from a span, leaving anything else alone.
 ///
@@ -114,9 +205,13 @@ impl StatusLine {
                 styled(&compact(screen.output_tokens()), theme.foreground),
             ],
             // The model id names itself; a `model` label in front of it only
-            // repeated what the value already says.
+            // repeated what the value already says. What the id does need is
+            // emphasis: `openrouter/inclusionai/ling-3.0-flash-sante:free` is
+            // 47 columns of which only the last segment identifies the model,
+            // so the qualifying path is inked as structure and the name as a
+            // value — the same two-tone rule the counters follow.
             Self::Model if screen.model().is_empty() => Vec::new(),
-            Self::Model => vec![styled(&format!("{GAP}{}", screen.model()), theme.muted)],
+            Self::Model => model_spans(screen.model(), theme),
             Self::Approval if !screen.auto_approve => Vec::new(),
             Self::Approval => vec![styled(&format!("{GAP}auto"), theme.status)],
         }
@@ -170,7 +265,78 @@ fn compact(count: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::compact;
+    use super::{GAP, compact, elide_model, model_spans};
+    use pluto_tui::render::Span;
+    use pluto_tui::theme::Theme;
+
+    /// The id that prompted this: 48 columns, of which the last 25 identify
+    /// the model. Every budget below is a component's exact fitting width or
+    /// one column under it, so an off-by-one in the loop's comparison changes
+    /// an answer rather than surviving on slack.
+    const LONG: &str = "openrouter/inclusionai/ling-3.0-flash-sante:free";
+    const VENDORED: &str = "inclusionai/ling-3.0-flash-sante:free";
+    const LEAF: &str = "ling-3.0-flash-sante:free";
+
+    #[test]
+    fn a_model_id_keeps_every_component_that_fits() {
+        assert_eq!(elide_model(LONG, 48), LONG);
+        assert_eq!(elide_model(LONG, 100), LONG);
+    }
+
+    #[test]
+    fn components_are_dropped_from_the_left_one_at_a_time() {
+        assert_eq!(elide_model(LONG, 47), VENDORED);
+        assert_eq!(elide_model(LONG, 37), VENDORED);
+        assert_eq!(elide_model(LONG, 36), LEAF);
+        assert_eq!(elide_model(LONG, 25), LEAF);
+    }
+
+    /// The floor. A budget under the leaf's own width leaves the leaf intact
+    /// and lets the line wrap, because a truncated leaf identifies nothing and
+    /// a zero budget once erased the segment entirely.
+    #[test]
+    fn the_final_component_is_never_cut() {
+        assert_eq!(elide_model(LONG, 24), LEAF);
+        assert_eq!(elide_model(LONG, 1), LEAF);
+        assert_eq!(elide_model(LONG, 0), LEAF);
+    }
+
+    #[test]
+    fn an_id_with_no_components_to_drop_is_returned_whole() {
+        assert_eq!(elide_model("mock", 0), "mock");
+        assert_eq!(elide_model("mock", 10), "mock");
+    }
+
+    /// The emphasis is invisible to every plain-text assertion in the suite,
+    /// so it is checked here or nowhere. The name carries `foreground` and the
+    /// path that qualifies it carries `muted` — split at the *last* separator,
+    /// because the wire model brings its own vendor path and splitting from
+    /// the left would emphasize `inclusionai` for one provider and the model
+    /// name for another.
+    #[test]
+    fn a_model_id_inks_its_name_and_mutes_the_path_before_it() {
+        let theme = Theme::dark();
+        let spans = model_spans(LONG, &theme);
+        let ink = |span: &Span| match span {
+            Span::Styled { style, .. } => style.foreground,
+            Span::Plain(_) | Span::RawAnsi(_) => None,
+        };
+
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].text(), format!("{GAP}openrouter/inclusionai/"));
+        assert_eq!(ink(&spans[0]), Some(theme.muted));
+        assert_eq!(spans[1].text(), LEAF);
+        assert_eq!(ink(&spans[1]), Some(theme.foreground));
+    }
+
+    /// An id with nothing to qualify it is all name.
+    #[test]
+    fn a_bare_id_is_all_foreground() {
+        let theme = Theme::dark();
+        let spans = model_spans("mock", &theme);
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].text().ends_with("mock"));
+    }
 
     #[test]
     fn compact_leaves_small_counts_exact() {

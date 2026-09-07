@@ -15,9 +15,10 @@ use crate::ui::command::{
     ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, COMPACT_COMMAND,
     CommandDescriptor, CommandId, CommandOrigin, CommandPath, CommandRegistry,
     CommandRegistryBuilder, DIFF_COMMAND, EXPAND_COMMAND, EnumSchema, EnumValue, GroupDescriptor,
-    GroupId, LAYOUT_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND,
-    PROVIDER_ADD_COMMAND, PaletteAffordance, PaletteGroup, PaletteRisk, QUIT_COMMAND,
-    RESUME_COMMAND, RegistryError, STATUSLINE_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
+    GroupId, LAYOUT_COMMAND, MODEL_REFRESH_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND,
+    PERMISSIONS_COMMAND, PROVIDER_ADD_COMMAND, PaletteAffordance, PaletteGroup, PaletteRisk,
+    QUIT_COMMAND, RESUME_COMMAND, RegistryError, STATUSLINE_COMMAND, THEME_SELECT_COMMAND,
+    YOLO_COMMAND,
 };
 
 /// Theme entries, dark group first.
@@ -58,10 +59,23 @@ fn theme_values(catalog: &ThemeCatalog) -> Vec<EnumValue> {
 /// grouped by provider prefix — the "flat id list, grouped in place".
 fn model_values(models: &BTreeMap<String, ModelDescriptor>) -> Vec<EnumValue> {
     models
-        .keys()
-        .map(String::as_str)
+        .iter()
+        .filter(|(_, model)| model.is_agent_eligible())
+        .map(|(id, _)| id.as_str())
         .map(EnumValue::plain)
         .collect()
+}
+
+fn provider_values(
+    models: &BTreeMap<String, ModelDescriptor>,
+    configured: &[String],
+) -> Vec<EnumValue> {
+    let mut names = configured
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    names.extend(models.values().map(|model| model.provider.clone()));
+    names.into_iter().map(EnumValue::plain).collect()
 }
 
 /// Description as the display text, so `/agent ` reads as a menu rather than a
@@ -95,6 +109,15 @@ pub fn builtin_registry(
     models: &BTreeMap<String, ModelDescriptor>,
     agents: &[AgentChoice],
 ) -> Result<CommandRegistry, RegistryError> {
+    builtin_registry_with_providers(catalog, models, agents, &[])
+}
+
+pub fn builtin_registry_with_providers(
+    catalog: &ThemeCatalog,
+    models: &BTreeMap<String, ModelDescriptor>,
+    agents: &[AgentChoice],
+    configured_providers: &[String],
+) -> Result<CommandRegistry, RegistryError> {
     let command = |id, path: &[&str], summary, schema| {
         CommandDescriptor::new(
             CommandId::new(id)?,
@@ -111,10 +134,6 @@ pub fn builtin_registry(
     let safety = |descriptor| grouped(descriptor, PaletteGroup::Safety);
     let mut builder = CommandRegistryBuilder::new();
 
-    // Catalog-backed commands are registered only when their catalog has
-    // something to offer. A `/model` in the palette that cannot resolve any
-    // argument is worse than no `/model`: it looks like a broken command rather
-    // than an unconfigured install.
     let themes = theme_values(catalog);
     if !themes.is_empty() {
         builder.register_command(grouped(
@@ -127,17 +146,17 @@ pub fn builtin_registry(
             PaletteGroup::Configure,
         ));
     }
-    let models = model_values(models);
-    if !models.is_empty() {
-        builder.register_command(grouped(
-            command(
-                MODEL_SELECT_COMMAND,
-                &["model"],
-                "choose a model and save it as the default",
-                ArgumentSchema::Enum(EnumSchema::new(models.clone())),
-            )?,
-            PaletteGroup::Configure,
-        ));
+    let model_values = model_values(models);
+    builder.register_command(grouped(
+        command(
+            MODEL_SELECT_COMMAND,
+            &["model"],
+            "choose a model and save it as the default",
+            ArgumentSchema::OptionalEnum(EnumSchema::new(model_values.clone())),
+        )?,
+        PaletteGroup::Configure,
+    ));
+    if !model_values.is_empty() {
         // Session-only scope is a separate command rather than a flag on the
         // first: the argument schema holds exactly one enum value, and
         // widening it to carry trailing flags would change parsing for every
@@ -148,11 +167,23 @@ pub fn builtin_registry(
                 MODEL_SAVE_COMMAND,
                 &["model", "save"],
                 "choose a model for this session only",
-                ArgumentSchema::Enum(EnumSchema::new(models)),
+                ArgumentSchema::Enum(EnumSchema::new(model_values.clone())),
             )?,
             PaletteGroup::Configure,
         ));
     }
+    builder.register_command(grouped(
+        command(
+            MODEL_REFRESH_COMMAND,
+            &["model", "refresh"],
+            "refresh model catalogs",
+            ArgumentSchema::OptionalEnum(EnumSchema::new(provider_values(
+                models,
+                configured_providers,
+            ))),
+        )?,
+        PaletteGroup::Configure,
+    ));
     let agents = agent_values(agents);
     if !agents.is_empty() {
         builder.register_command(grouped(

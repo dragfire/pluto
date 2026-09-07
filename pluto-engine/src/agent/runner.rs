@@ -117,6 +117,8 @@ pub type SpecResolver = Arc<dyn Fn(&AgentSelection) -> Result<Arc<dyn Agent>> + 
 struct Active {
     selection: AgentSelection,
     spec: Arc<dyn Agent>,
+    // Catalog publication must not change the active transport or its limits.
+    provider: Option<Arc<dyn crate::providers::LlmProvider>>,
 }
 
 /// Registry and resolver share a generation. Readers retain the snapshot while
@@ -365,6 +367,7 @@ impl AgentRunner {
     ) -> Self {
         let selection = AgentSelection::new(spec.name(), spec.provider_id());
         let workspace = WorkspaceKey::new(&execution_context.workspace_root);
+        let provider = llm_providers.get(spec.provider_id());
         Self {
             history_store,
             providers: RwLock::new(Arc::new(ProviderSnapshot {
@@ -375,7 +378,11 @@ impl AgentRunner {
             execution_context,
             event_tx,
             input_tx,
-            active: RwLock::new(Active { selection, spec }),
+            active: RwLock::new(Active {
+                selection,
+                spec,
+                provider,
+            }),
             reasoning_effort: RwLock::new(None),
             session_grants: RwLock::new(Vec::new()),
             workspace_grants: RwLock::new(Vec::new()),
@@ -500,6 +507,13 @@ impl AgentRunner {
     /// The registry, under a read lock. Cloned `Arc`s outlive the guard, so a
     /// live request is never holding the lock while it streams.
     fn provider_for(&self, id: &str) -> Option<Arc<dyn crate::providers::LlmProvider>> {
+        let active = self
+            .active
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.spec.provider_id() == id {
+            return active.provider.clone();
+        }
         self.providers
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -530,7 +544,7 @@ impl AgentRunner {
     /// Separate from [`apply`] so a caller can reject a bad target at the moment
     /// the user asks, rather than at some later boundary where the error has no
     /// obvious cause.
-    fn resolve(&self, selection: &AgentSelection) -> Result<Arc<dyn Agent>> {
+    fn resolve(&self, selection: &AgentSelection) -> Result<Active> {
         let snapshot = self
             .providers
             .read()
@@ -540,14 +554,18 @@ impl AgentRunner {
             "agent switching disabled".to_string(),
         ))?;
         let spec = resolver(selection)?;
-        if snapshot.registry.get(spec.provider_id()).is_none() {
-            return Err(AgentError::Configuration(format!(
+        let provider = snapshot.registry.get(spec.provider_id()).ok_or_else(|| {
+            AgentError::Configuration(format!(
                 "unknown provider for model '{}': {}",
                 selection.model,
                 spec.provider_id()
-            )));
-        }
-        Ok(spec)
+            ))
+        })?;
+        Ok(Active {
+            selection: selection.clone(),
+            spec,
+            provider: Some(provider),
+        })
     }
 
     /// Hot-swap the live selection, taking effect on the next LLM call.
@@ -556,7 +574,7 @@ impl AgentRunner {
     /// both funnel here so validation, logging, and the paired update of
     /// selection and spec cannot diverge between the two.
     async fn apply(&self, selection: AgentSelection) -> Result<()> {
-        let spec = self.resolve(&selection)?;
+        let active = self.resolve(&selection)?;
         tracing::info!(
             agent = %selection.agent,
             model = %selection.model,
@@ -565,7 +583,7 @@ impl AgentRunner {
         *self
             .active
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Active { selection, spec };
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = active;
         Ok(())
     }
 
@@ -593,7 +611,7 @@ impl AgentRunner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.capability_snapshot(active.spec.as_ref())
         };
-        let after = self.capability_snapshot(target.as_ref());
+        let after = self.capability_snapshot(target.spec.as_ref());
         if before.agent != after.agent {
             self.history_store
                 .save_agent_transition(session_id, AgentTransition::new(before, after))
@@ -602,10 +620,7 @@ impl AgentRunner {
         *self
             .active
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Active {
-            selection,
-            spec: target,
-        };
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = target;
         Ok(())
     }
 

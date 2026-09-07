@@ -5,6 +5,7 @@
 //! *what* is guarded, while the sweep records *how*.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::rc::Rc;
 
@@ -313,7 +314,7 @@ fn cancelling_file_argument_assembly_clears_the_preparation_receipt() {
 fn palette_group_headers_do_not_shift_reducer_selection() {
     let mut state = UiState::new(test_registry());
     state.screen_mut().set_input("/");
-    for _ in 0..12 {
+    for _ in 0..13 {
         state.reduce(UiEvent::Key(Key::Down));
     }
 
@@ -446,7 +447,7 @@ fn unified_palette_keeps_selection_and_second_stage_glyphs_distinct() {
 /// shared title under the experiment gate.
 #[test]
 fn picker_chrome_never_reaches_the_wrap_pending_column() {
-    use pluto_engine::config::ModelDescriptor;
+    use pluto_engine::config::{CapabilityEvidence, ModelDescriptor};
 
     let mut permissions = Screen::new();
     permissions.open_permissions_picker(vec![crate::ui::permissions_picker::GrantChoice::new(
@@ -467,6 +468,7 @@ fn picker_chrome_never_reaches_the_wrap_pending_column() {
             provider: "narrow".to_string(),
             wire_model: "model".to_string(),
             display_name: Some("Narrow model".to_string()),
+            tool_support: CapabilityEvidence::Supported,
             ..Default::default()
         },
     )]);
@@ -482,7 +484,7 @@ fn picker_chrome_never_reaches_the_wrap_pending_column() {
 /// is a live region; both renderers must satisfy the same width invariant.
 #[test]
 fn legacy_model_picker_title_never_reaches_the_wrap_pending_column() {
-    use pluto_engine::config::ModelDescriptor;
+    use pluto_engine::config::{CapabilityEvidence, ModelDescriptor};
 
     let mut model = Screen::new();
     let models = std::collections::BTreeMap::from([(
@@ -492,6 +494,7 @@ fn legacy_model_picker_title_never_reaches_the_wrap_pending_column() {
             provider: "legacy".to_string(),
             wire_model: "narrow-model".to_string(),
             display_name: Some("Legacy narrow model".to_string()),
+            tool_support: CapabilityEvidence::Supported,
             ..Default::default()
         },
     )]);
@@ -2936,5 +2939,494 @@ fn state_band_singular_approval_uses_a_singular_verb() {
             .iter()
             .any(|line| line.contains("1 call need approval")),
         "dedicated approval surface retained the plural form: {approval:#?}"
+    );
+}
+
+/// The freshness text shares the provider-tab row, so its width arithmetic
+/// decides whether that row reaches the wrap-pending final column — the
+/// property the sweep exists to protect. Narrow terminals must drop the
+/// freshness rather than wrap or truncate the tabs it sits beside.
+#[test]
+fn model_picker_tab_row_yields_its_freshness_before_it_overruns() {
+    let mut screen = Screen::new();
+    let mut cache = pluto_engine::models::ModelsFile::default();
+    publish_refresh(
+        &mut screen,
+        &mut cache,
+        "acme",
+        vec![("atlas".into(), tool_model(1))],
+        None,
+    );
+    for width in 10u16..=120 {
+        screen.open_model_picker();
+        assert_frame_fits_terminal(&screen, width);
+        screen.handle_overlay_key(Key::Tab);
+        assert_frame_fits_terminal(&screen, width);
+
+        // The gap only binds at the single width where the tabs and the
+        // freshness fit end to end and nothing else, so it has to be asserted
+        // across the range rather than at one comfortable width.
+        let content = inline_content_width(width).expect("width strategy starts at 10");
+        for row in view::layout(&screen, content, 24, &Theme::dark())
+            .lines
+            .iter()
+            .map(|line| line.plain_text())
+            .filter(|row| row.contains(" acme ") && row.contains("just now"))
+        {
+            assert!(
+                row.contains("  just now"),
+                "the freshness ran into the tabs beside it at width {width}: {row:?}"
+            );
+        }
+    }
+
+    // Wide enough for the tabs and the freshness together: both are present.
+    screen.open_model_picker();
+    screen.handle_overlay_key(Key::Tab);
+    let wide = view::layout(&screen, 79, 24, &Theme::dark())
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        wide.iter()
+            .any(|row| row.contains(" acme ") && row.contains("^R refresh")),
+        "the freshness did not share the tab row when it fit: {wide:#?}"
+    );
+
+    // Too narrow for both: the tabs are the control and keep the row.
+    let narrow = view::layout(&screen, 20, 24, &Theme::dark())
+        .lines
+        .iter()
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+    assert!(
+        narrow.iter().any(|row| row.contains("acme")),
+        "the provider tabs were dropped instead of the freshness: {narrow:#?}"
+    );
+    assert!(
+        !narrow.iter().any(|row| row.contains("^R")),
+        "the freshness was kept on a row with no space for it: {narrow:#?}"
+    );
+}
+
+/// The picker rows for a screen, as plain text.
+fn model_picker_rows(screen: &Screen) -> Vec<String> {
+    view::layout(screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::Palette)
+        .map(|line| line.plain_text())
+        .collect()
+}
+
+/// Publish one real refresh outcome for `provider`, merged by the engine.
+///
+/// The summary is produced by `apply_discovery`, not written by hand: the
+/// picker looks changed models up by *selectable* id, and a test that invented
+/// its own ids would keep passing if the engine started emitting bare upstream
+/// ids again.
+///
+/// A failing refresh merges nothing, exactly as production does: the models on
+/// screen and the timestamp dating them both belong to the last enumeration
+/// that succeeded.
+/// A synced provider id is three components and routinely near 50 columns
+/// (`openrouter/inclusionai/ling-3.0-flash-sante:free`), which pushed the
+/// status line onto a second row on an 80-column terminal — spending a row to
+/// restate a provider the user chose once. The line must fit, and what it
+/// keeps must be the part that names the model.
+///
+/// A unit test over the elision ladder cannot see this: the segment's budget
+/// is whatever the *other* segments leave, and that arithmetic is the half
+/// that was wrong first. This drives the real view.
+#[test]
+fn a_long_model_id_does_not_push_the_status_line_onto_a_second_row() {
+    const FULL: &str = "openrouter/inclusionai/ling-3.0-flash-sante:free";
+    const LEAF: &str = "ling-3.0-flash-sante:free";
+
+    let status_rows = |model: &str, width: u16| {
+        let mut screen = Screen::new();
+        screen.start_session("s-1", "tip");
+        screen.set_model(model.to_string());
+        view::layout(&screen, width, 24, &Theme::dark())
+            .lines
+            .iter()
+            .filter(|line| line.region == pluto_tui::render::Region::Status)
+            .map(|line| line.plain_text())
+            .collect::<Vec<_>>()
+    };
+
+    // The budget is whatever the other segments leave, so the width where one
+    // more component stops fitting is a single column somewhere in this range.
+    // Checking one comfortable width proves nothing: an arithmetic slip of a
+    // few columns — forgetting the separator this segment carries, say —
+    // survives every width except the two or three it actually changes.
+    for width in 40u16..=120 {
+        let rows = status_rows(FULL, width);
+        // The oracle computes itself: eliding must leave the line no worse
+        // than typing the short name by hand would have.
+        let floor = status_rows(LEAF, width);
+        if floor.len() == 1 {
+            assert_eq!(
+                rows.len(),
+                1,
+                "width {width}: the status line wrapped where the model's own \
+                 name would have fit: {rows:#?}"
+            );
+        }
+        for row in &rows {
+            assert!(
+                UnicodeWidthStr::width(row.as_str()) <= width as usize,
+                "width {width}: the status row overran the terminal: {row:?}"
+            );
+        }
+        assert!(
+            rows.iter().any(|row| row.contains(LEAF)),
+            "width {width}: the model's own name was not what survived: {rows:#?}"
+        );
+    }
+
+    // At the width that prompted this, the provider is what goes.
+    let row = status_rows(FULL, 79).join("\n");
+    assert!(
+        !row.contains("openrouter/"),
+        "the provider prefix was kept at a width that could not afford it: {row:?}"
+    );
+}
+
+/// The other direction: elision is a response to the width available, not a
+/// permanent shortening. A terminal with room shows the whole id.
+#[test]
+fn a_wide_terminal_keeps_the_whole_model_id() {
+    let mut screen = Screen::new();
+    screen.start_session("s-1", "tip");
+    screen.set_model("openrouter/inclusionai/ling-3.0-flash-sante:free".to_string());
+
+    let status = view::layout(&screen, 120, 24, &Theme::dark())
+        .lines
+        .iter()
+        .filter(|line| line.region == pluto_tui::render::Region::Status)
+        .map(|line| line.plain_text())
+        .collect::<Vec<_>>();
+
+    assert_eq!(status.len(), 1, "{status:#?}");
+    assert!(
+        status[0].contains("openrouter/inclusionai/ling-3.0-flash-sante:free"),
+        "a wide terminal shortened an id that fit: {:?}",
+        status[0]
+    );
+}
+
+/// The transcript rows of a screen, as plain text.
+fn transcript_rows(screen: &Screen) -> Vec<String> {
+    view::layout(screen, 80, 24, &Theme::dark())
+        .lines
+        .iter()
+        .filter(|line| line.region != pluto_tui::render::Region::Palette)
+        .map(|line| line.plain_text())
+        .collect()
+}
+
+/// The startup sweep dials *every* configured provider, so one placeholder
+/// endpoint — a local mock server that is not running, say — opened every
+/// launch with `refresh failed … no cached models remain`, about a provider
+/// the session was never going to use. Nobody asked for that refresh, so its
+/// result does not belong in the transcript; the picker still carries it.
+#[test]
+fn an_unrequested_refresh_failure_stays_out_of_the_transcript() {
+    let mut screen = Screen::new();
+    screen.start_session("s-1", "tip");
+    // A configured provider gets a picker tab whether or not it ever
+    // enumerated — which is the whole case here.
+    screen.set_model_provider_names(vec!["mock".to_string()]);
+    let mut cache = pluto_engine::models::ModelsFile::default();
+    publish_startup_refresh(
+        &mut screen,
+        &mut cache,
+        "mock",
+        Vec::new(),
+        Some("could not reach the mock model catalog (network failure)"),
+    );
+
+    let transcript = transcript_rows(&screen).join("\n");
+    assert!(
+        !transcript.contains("refresh failed") && !transcript.contains("mock"),
+        "a startup sweep narrated a failure nobody asked for: {transcript:?}"
+    );
+
+    // The fact is not lost — it is reported where the question is asked.
+    screen.open_model_picker();
+    let picker = model_picker_rows(&screen).join("\n");
+    assert!(
+        picker.contains("mock !") && picker.contains("could not reach the mock model catalog"),
+        "the failure was dropped instead of moved: {picker:?}"
+    );
+}
+
+/// The other half of the same rule: a refresh the user pressed a key for still
+/// reports into the transcript, because they are not necessarily looking at the
+/// picker when it lands.
+#[test]
+fn a_requested_refresh_failure_is_still_narrated() {
+    let mut screen = Screen::new();
+    screen.start_session("s-1", "tip");
+    let mut cache = pluto_engine::models::ModelsFile::default();
+    publish_refresh(
+        &mut screen,
+        &mut cache,
+        "mock",
+        Vec::new(),
+        Some("could not reach the mock model catalog (network failure)"),
+    );
+
+    let transcript = transcript_rows(&screen).join("\n");
+    assert!(
+        transcript.contains("mock: refresh failed"),
+        "a refresh the user asked for went unreported: {transcript:?}"
+    );
+}
+
+/// A refresh the user asked for, by pressing Ctrl+R in the picker.
+fn publish_refresh(
+    screen: &mut Screen,
+    cache: &mut pluto_engine::models::ModelsFile,
+    provider: &str,
+    models: Vec<(String, pluto_engine::models::CachedModel)>,
+    failure: Option<&str>,
+) {
+    publish_refresh_for_reason(
+        screen,
+        cache,
+        provider,
+        models,
+        failure,
+        pluto_engine::models::RefreshReason::PickerAction,
+    );
+}
+
+/// The sweep that runs at launch across every configured provider, which no
+/// one asked for.
+fn publish_startup_refresh(
+    screen: &mut Screen,
+    cache: &mut pluto_engine::models::ModelsFile,
+    provider: &str,
+    models: Vec<(String, pluto_engine::models::CachedModel)>,
+    failure: Option<&str>,
+) {
+    publish_refresh_for_reason(
+        screen,
+        cache,
+        provider,
+        models,
+        failure,
+        pluto_engine::models::RefreshReason::Startup,
+    );
+}
+
+fn publish_refresh_for_reason(
+    screen: &mut Screen,
+    cache: &mut pluto_engine::models::ModelsFile,
+    provider: &str,
+    models: Vec<(String, pluto_engine::models::CachedModel)>,
+    failure: Option<&str>,
+    reason: pluto_engine::models::RefreshReason,
+) {
+    let status = match failure {
+        Some(reason) => pluto_engine::models::ProviderRefreshStatus::Failed {
+            kind: pluto_engine::models::ProviderFailureKind::Provider,
+            reason: reason.to_string(),
+            cached_models: cache.providers.get(provider).map_or(0, BTreeMap::len),
+        },
+        None => pluto_engine::models::ProviderRefreshStatus::Updated(
+            pluto_engine::models::apply_sync(cache, provider, models),
+        ),
+    };
+    let catalog = cache
+        .descriptors()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    screen.set_model_catalog(&catalog);
+    screen.note_model_refresh(&pluto_engine::models::RefreshReport {
+        cache: cache.clone(),
+        outcomes: vec![pluto_engine::models::ProviderOutcome {
+            provider: provider.to_string(),
+            status,
+            issues: Vec::new(),
+        }],
+        metadata: pluto_engine::models::MetadataStatus::Fresh,
+        cache_write: pluto_engine::models::CacheWriteStatus::Saved,
+        generation: 0,
+        reason,
+    });
+}
+
+fn tool_model(context: u32) -> pluto_engine::models::CachedModel {
+    pluto_engine::models::CachedModel {
+        max_context_size: Some(context),
+        ..pluto_engine::models::CachedModel::default()
+    }
+}
+
+/// The picker stored the *sentence* "Updated just now" and replayed it into
+/// every later open, so a catalog synced hours ago still claimed to be current
+/// — and the claim got louder the more stale it was. The age must be derived
+/// from the enumeration timestamp at the moment it is read.
+#[test]
+fn model_picker_ages_the_catalog_instead_of_replaying_just_now() {
+    let mut screen = Screen::new();
+    let mut cache = pluto_engine::models::ModelsFile::default();
+    publish_refresh(
+        &mut screen,
+        &mut cache,
+        "acme",
+        vec![("atlas".into(), tool_model(1))],
+        None,
+    );
+    screen.open_model_picker();
+    // Tab off "All" onto the provider whose freshness is in question.
+    screen.handle_overlay_key(Key::Tab);
+
+    let fresh = model_picker_rows(&screen).join("\n");
+    assert!(
+        fresh.contains("just now"),
+        "a refresh that just landed did not read as current: {fresh:?}"
+    );
+
+    // Two minutes pass and the picker is reopened, exactly as it would be on
+    // the next `/model`.
+    screen.observe_now(screen.now_unix() + 125);
+    screen.open_model_picker();
+    screen.handle_overlay_key(Key::Tab);
+
+    let later = model_picker_rows(&screen).join("\n");
+    assert!(
+        later.contains("2m ago"),
+        "the catalog age did not advance with the clock: {later:?}"
+    );
+    assert!(
+        !later.contains("just now") && !later.contains("Updated just now"),
+        "a stale catalog still claimed to be current: {later:?}"
+    );
+}
+
+/// A refresh that changed nothing used to spend a permanent line saying
+/// `0 added, 0 changed, 0 removed`, directly under a fixed key hint it was
+/// indistinguishable from. Silence is the correct report.
+#[test]
+fn model_picker_reports_nothing_when_a_refresh_changed_nothing() {
+    let mut screen = Screen::new();
+    let mut cache = pluto_engine::models::ModelsFile::default();
+    let models = vec![("atlas".to_string(), tool_model(1))];
+    publish_refresh(&mut screen, &mut cache, "acme", models.clone(), None);
+    // The second refresh finds the same catalog: nothing added, changed, or
+    // removed.
+    publish_refresh(&mut screen, &mut cache, "acme", models, None);
+    screen.open_model_picker();
+
+    let rows = model_picker_rows(&screen);
+    let rendered = rows.join("\n");
+    assert!(
+        !rendered.contains("0 added") && !rendered.contains("removed"),
+        "an empty delta was still narrated: {rendered:?}"
+    );
+    assert!(
+        !rendered.contains("NEW") && !rendered.contains("CHANGED"),
+        "an unchanged catalog annotated its rows: {rendered:?}"
+    );
+    // Asserting the absence of particular words cannot see a line whose
+    // wording nobody predicted, and the line this replaced was two rows of
+    // exactly that kind. Assert the geometry instead: the model rows begin
+    // immediately under the tabs, so a quiet refresh has spent no row at all.
+    let tabs = rows
+        .iter()
+        .position(|row| row.contains(" All "))
+        .unwrap_or_else(|| panic!("the provider tabs are missing: {rows:#?}"));
+    let first_model = rows
+        .iter()
+        .position(|row| row.contains("atlas"))
+        .unwrap_or_else(|| panic!("the model rows are missing: {rows:#?}"));
+    assert_eq!(
+        first_model,
+        tabs + 1,
+        "a refresh that changed nothing still spent a row: {rows:#?}"
+    );
+}
+
+/// The delta was reported as counts on a line of its own, which named nothing
+/// the reader could select. It belongs on the rows the refresh produced — and
+/// only on those rows.
+#[test]
+fn model_picker_marks_only_the_models_a_refresh_produced() {
+    let mut screen = Screen::new();
+    let mut cache = pluto_engine::models::ModelsFile::default();
+    publish_refresh(
+        &mut screen,
+        &mut cache,
+        "acme",
+        vec![("atlas".into(), tool_model(1))],
+        None,
+    );
+    publish_refresh(
+        &mut screen,
+        &mut cache,
+        "acme",
+        vec![
+            ("atlas".into(), tool_model(1)),
+            ("nova".into(), tool_model(2)),
+        ],
+        None,
+    );
+    screen.open_model_picker();
+
+    let rows = model_picker_rows(&screen);
+    let nova = rows
+        .iter()
+        .find(|row| row.contains("nova"))
+        .unwrap_or_else(|| panic!("the added model is missing from the picker: {rows:#?}"));
+    assert!(
+        nova.contains("NEW"),
+        "the added model was not marked: {nova:?}"
+    );
+    let atlas = rows
+        .iter()
+        .find(|row| row.contains("atlas"))
+        .unwrap_or_else(|| panic!("the untouched model is missing: {rows:#?}"));
+    assert!(
+        !atlas.contains("NEW") && !atlas.contains("CHANGED"),
+        "an untouched model was marked as changed: {atlas:?}"
+    );
+}
+
+/// A failed provider was one clause inside a run-on status sentence joined by
+/// the same separator its own fields used. It has to be visible on the tab it
+/// belongs to, and it must say what survived.
+#[test]
+fn model_picker_marks_a_failed_provider_and_says_what_survived() {
+    let mut screen = Screen::new();
+    let mut cache = pluto_engine::models::ModelsFile::default();
+    publish_refresh(
+        &mut screen,
+        &mut cache,
+        "acme",
+        vec![("atlas".into(), tool_model(1))],
+        None,
+    );
+    publish_refresh(
+        &mut screen,
+        &mut cache,
+        "acme",
+        vec![("atlas".into(), tool_model(1))],
+        Some("401 Unauthorized"),
+    );
+    screen.open_model_picker();
+
+    let rows = model_picker_rows(&screen);
+    let rendered = rows.join("\n");
+    assert!(
+        rows.iter().any(|row| row.contains("acme !")),
+        "the failed provider's tab was not marked: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("401 Unauthorized") && rendered.contains("1 cached model still listed"),
+        "the failure did not say what survived it: {rendered:?}"
     );
 }

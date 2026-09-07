@@ -12,7 +12,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use pluto_engine::config::EngineConfig;
 use pluto_engine::credentials::{self, Credentials, SecretString};
-use pluto_engine::models::{CredentialCheck, ModelSource, apply_sync, source_for};
+use pluto_engine::models::{
+    CacheWriteStatus, CredentialCheck, ProviderRefreshStatus, RefreshReason, RefreshScope,
+    RefreshService, source_for,
+};
 
 use crate::config::{
     ensure_config_file,
@@ -34,8 +37,9 @@ pub struct ProviderChoice {
     /// Whether this endpoint authenticates. A local server does not, and
     /// asking for a key it will ignore is a confusing first question.
     pub needs_key: bool,
-    /// Whether a catalog can be synced from it. LM Studio remains manually
-    /// configured because its local catalog does not carry agent capabilities.
+    /// Whether this endpoint participates in discovery. Every configured
+    /// transport does; an unsupported `/models` response is retained as an
+    /// explicit refresh outcome rather than hidden behind setup metadata.
     pub syncable: bool,
 }
 
@@ -59,7 +63,7 @@ pub const BUILT_IN_PROVIDERS: [ProviderChoice; 3] = [
         description: "A local LM Studio server",
         base_url: "http://localhost:1234/v1",
         needs_key: false,
-        syncable: false,
+        syncable: true,
     },
 ];
 
@@ -108,6 +112,9 @@ pub struct SetupOutcome {
     pub credential: CredentialCheck,
     /// `None` when the provider has no catalog to sync.
     pub synced_models: Option<usize>,
+    /// Discovery can be unsupported while the endpoint itself is valid. Keep
+    /// that distinction visible so setup never implies a catalog exists.
+    pub discovery_note: Option<String>,
 }
 
 /// The three machine-owned files provider setup updates.
@@ -157,7 +164,7 @@ async fn add_at(setup: ProviderSetup, paths: ProviderPaths) -> Result<SetupOutco
         setup.name.clone(),
         setup.base_url.clone(),
         setup.api_key.clone(),
-    );
+    )?;
     let syncable = built_in(&setup.name).is_none_or(|choice| choice.syncable);
 
     let credential = tokio::time::timeout(SETUP_TIMEOUT, source.verify_credential())
@@ -171,14 +178,29 @@ async fn add_at(setup: ProviderSetup, paths: ProviderPaths) -> Result<SetupOutco
         );
     }
     // For sources without a separate credential endpoint, the catalog request
-    // is the credential check. Fetch before touching either durable provider
+    // is the credential check. Probe before touching either durable provider
     // file so an OpenCode 401 cannot leave a credential and endpoint that the
-    // next launch will try to use.
-    let fetched_models = if syncable {
-        Some(fetch_new_provider(&*source).await?)
-    } else {
-        None
-    };
+    // next launch will try to use. A 404/405 is a supported configuration with
+    // unsupported discovery, so that result is allowed to continue.
+    if syncable {
+        let probe = tokio::time::timeout(SETUP_TIMEOUT, source.discover())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "{} did not send its model catalog within {SETUP_TIMEOUT:?}",
+                    source.provider()
+                )
+            })?;
+        if let Err(error) = probe
+            && !matches!(
+                error,
+                pluto_engine::models::ModelSourceError::Unsupported { .. }
+            )
+        {
+            return Err(anyhow::Error::new(error))
+                .with_context(|| format!("checking the {} catalog", source.provider()));
+        }
+    }
 
     // The key first: a config section naming a provider whose credential was
     // never stored is the more confusing of the two halves to be left with.
@@ -198,16 +220,58 @@ async fn add_at(setup: ProviderSetup, paths: ProviderPaths) -> Result<SetupOutco
         },
     )?;
 
-    let synced_models = if let Some(fetched) = fetched_models {
-        Some(store_new_provider(&*source, &paths.models, fetched)?)
-    } else {
-        None
+    let config = EngineConfig::load(&paths.config)
+        .with_context(|| format!("loading {}", paths.config.display()))?;
+    let stored_credentials = credentials::load(&paths.credentials);
+    let service = RefreshService::from_config(
+        paths.models.clone(),
+        &config,
+        &stored_credentials,
+        reqwest::Client::new(),
+    );
+    let report = service
+        .refresh(
+            RefreshScope::Provider(setup.name.clone().into()),
+            RefreshReason::ProviderSetup,
+        )
+        .await;
+    let outcome = report.provider(&setup.name);
+    let (synced_models, discovery_note) = match outcome.map(|outcome| &outcome.status) {
+        Some(ProviderRefreshStatus::Updated(summary)) => (Some(summary.total()), None),
+        Some(ProviderRefreshStatus::Failed { kind, reason, .. })
+            if *kind == pluto_engine::models::ProviderFailureKind::Unsupported =>
+        {
+            (None, Some(reason.clone()))
+        }
+        Some(ProviderRefreshStatus::Failed { reason, .. }) => {
+            bail!(
+                "{} was added, but model discovery failed: {reason}",
+                setup.name
+            )
+        }
+        Some(ProviderRefreshStatus::Superseded { .. }) => (
+            None,
+            Some("refresh superseded by a newer request".to_string()),
+        ),
+        Some(
+            ProviderRefreshStatus::SkippedFresh
+            | ProviderRefreshStatus::SkippedDisabled
+            | ProviderRefreshStatus::RetryCoolingDown,
+        ) => (None, None),
+        None => (None, Some("no refresh outcome was returned".to_string())),
     };
+    if let CacheWriteStatus::SessionOnly(reason) = report.cache_write {
+        bail!(
+            "{} was added, but the model catalog could not be saved: {reason}",
+            setup.name
+        );
+    }
 
     Ok(SetupOutcome {
         name: setup.name,
         credential,
         synced_models,
+        discovery_note,
     })
 }
 
@@ -227,35 +291,6 @@ fn ensure_not_configured(name: &str, path: &std::path::Path) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// Fetch the new provider's catalog before setup writes any provider state.
-async fn fetch_new_provider(
-    source: &dyn ModelSource,
-) -> Result<Vec<(String, pluto_engine::models::CachedModel)>> {
-    let fetched = tokio::time::timeout(SETUP_TIMEOUT, source.fetch())
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "{} did not send its catalog within {SETUP_TIMEOUT:?}",
-                source.provider()
-            )
-        })?
-        .with_context(|| format!("syncing the {} catalog", source.provider()))?;
-    Ok(fetched)
-}
-
-/// Merge a previously fetched catalog into `models.toml`.
-fn store_new_provider(
-    source: &dyn ModelSource,
-    path: &std::path::Path,
-    fetched: Vec<(String, pluto_engine::models::CachedModel)>,
-) -> Result<usize> {
-    let mut cache = pluto_engine::models::load(path);
-    let summary = apply_sync(&mut cache, source.provider(), fetched);
-    pluto_engine::models::store(path, &cache)
-        .with_context(|| format!("writing {}", path.display()))?;
-    Ok(summary.total())
 }
 
 pub async fn run(args: &[String]) -> i32 {
@@ -434,7 +469,10 @@ fn report(outcome: &SetupOutcome) {
             outcome.name
         ),
     }
-    println!("added to ~/.pluto/config.toml — restart pluto to use it");
+    if let Some(note) = &outcome.discovery_note {
+        println!("{}: discovery unavailable ({note})", outcome.name);
+    }
+    println!("added to ~/.pluto/config.toml");
 }
 
 fn list_command() -> Result<()> {
@@ -497,7 +535,7 @@ pub const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pluto_engine::models::{CachedModel, ModelsFile};
+    use pluto_engine::models::{CachedModel, ModelsFile, apply_sync};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -512,8 +550,8 @@ mod tests {
             Some(true)
         );
         assert_eq!(
-            built_in("lmstudio").map(|choice| choice.needs_key),
-            Some(false)
+            built_in("lmstudio").map(|choice| (choice.needs_key, choice.syncable)),
+            Some((false, true))
         );
         assert!(built_in("nope").is_none());
     }

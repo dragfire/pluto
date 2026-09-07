@@ -1,8 +1,8 @@
 ---
 source: pluto-cli/src/ui/view/tests.rs
-assertion_line: 2987
 expression: "picker_palette_lines(&busy_palette, 80)"
 ---
+
 ────────────────────────────────────────────────────────────────────────────────
 Command palette (type to search)
 ↑↓ navigate • →/Enter open • ← back • Tab complete • Esc cancel
@@ -15,6 +15,7 @@ SESSION
 CONFIGURE
   provider     manage providers  ▸
   theme        choose a theme  ▸
+  model        choose a model and save it as the default  ▸
   agent        queued until this turn ends  ⏸  ▸
   layout       choose a layout  ▸
   statusline   show or hide status-line segments  ▸

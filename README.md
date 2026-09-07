@@ -39,7 +39,8 @@ pluto --mock
 ```
 
 To use a real model, add a provider. Pluto prompts for the key with echo
-disabled, verifies it before storing anything, and syncs the model catalog:
+disabled, verifies it before storing anything, and refreshes the machine-owned
+model catalog:
 
 ```bash
 pluto providers add openrouter
@@ -47,6 +48,8 @@ pluto
 ```
 
 That is the whole setup. `~/.pluto/config.toml` is created on first launch;
+discovered models are cached in `~/.pluto/models.toml`, while hand-written
+`[models.*]` entries remain configuration overrides.
 keys go in `~/.pluto/credentials.toml` and are **never** written to
 `config.toml`. An environment variable — `OPENROUTER_API_KEY`,
 `OPENCODE_API_KEY`, or a custom `api_key_env` — outranks the stored key, so a

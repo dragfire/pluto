@@ -8,7 +8,7 @@
 //! Agent-event transitions live in [`agent`]; everything else — composer,
 //! palette, transcript, modals, session — is here.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use crate::ui::command::{
@@ -27,12 +27,13 @@ use pluto_engine::agent::{
 };
 use pluto_engine::config::{ModelDescriptor, ReasoningEffort};
 use pluto_engine::history::{HistoryEntry, Message as StoredMessage, Role, ToolOutcome};
+use pluto_engine::models::{ProviderRefreshStatus, RefreshReport};
 use pluto_engine::tools::{DiffError, DiffOutcome, PlanReport};
 
 use crate::ui::agent_picker::{AgentChoice, AgentPickerState};
 use crate::ui::contract::{Key, PlanHandoffChoice, SessionLaunch, TICK_INTERVAL, UiEffect};
 use crate::ui::modal::{Modal, ModalStack};
-use crate::ui::model_picker::{ModelChoice, ModelPickerState};
+use crate::ui::model_picker::{ModelChoice, ModelPickerState, ProviderFreshness, RefreshSnapshot};
 use crate::ui::overlay::{OverlayAction, OverlayState};
 use crate::ui::permissions_picker::{GrantChoice, PermissionsPickerState};
 use crate::ui::plan::PlanHandoffState;
@@ -1187,6 +1188,17 @@ pub struct Screen {
     /// It is display-only state; the engine owns the actual policy decision.
     pub(crate) auto_approve: bool,
     model_choices: Vec<ModelChoice>,
+    model_provider_names: Vec<String>,
+    model_refresh_enabled: bool,
+    model_refreshing: bool,
+    model_refresh: RefreshSnapshot,
+    /// Wall clock, in Unix seconds, as of the last tick. Model freshness is a
+    /// wall-clock fact — the cache records when a provider was enumerated,
+    /// across launches — so it cannot be derived from `tick`, which counts
+    /// animation frames and only advances while busy. Held here rather than
+    /// read in the view so a golden renders one fixed instant.
+    now_unix: u64,
+    model_no_longer_listed: bool,
     /// The durable session this runtime is bound to, anchored by the header.
     /// Empty before `start_session`. Used to mark the current row in the
     /// `/resume` picker and to omit the current session when listing resumes.
@@ -1289,6 +1301,77 @@ impl Default for Screen {
     }
 }
 
+/// The wall clock, in Unix seconds, in the same domain the model cache stamps
+/// its provider timestamps in. A clock before the epoch is not representable
+/// as an age, so it reads as zero rather than panicking on the conversion.
+pub(crate) fn wall_clock_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// Reduce one report to the facts the picker renders.
+///
+/// Every provider in the cache gets an entry, not only the ones this refresh
+/// touched: a picker tab for a provider that was skipped as fresh, or that has
+/// never been enumerated, still has to say something truthful about its age,
+/// and it can only do that from a timestamp it was given.
+fn refresh_snapshot(report: &RefreshReport) -> RefreshSnapshot {
+    let mut providers = report
+        .cache
+        .providers
+        .keys()
+        .chain(report.cache.provider_checked_at.keys())
+        .map(|provider| {
+            (
+                provider.clone(),
+                ProviderFreshness::new(report.cache.provider_checked_at.get(provider).copied()),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut added = BTreeSet::new();
+    let mut updated = BTreeSet::new();
+    let mut removed = 0;
+    let mut rejected = 0;
+    for outcome in &report.outcomes {
+        let freshness = providers
+            .entry(outcome.provider.clone())
+            .or_insert_with(|| {
+                ProviderFreshness::new(
+                    report
+                        .cache
+                        .provider_checked_at
+                        .get(&outcome.provider)
+                        .copied(),
+                )
+            })
+            .clone();
+        let freshness = match &outcome.status {
+            ProviderRefreshStatus::Updated(summary) => {
+                added.extend(summary.added.iter().cloned());
+                updated.extend(summary.updated.iter().cloned());
+                removed += summary.removed.len();
+                rejected += summary.rejected;
+                freshness
+            }
+            ProviderRefreshStatus::Failed {
+                reason,
+                cached_models,
+                ..
+            } => freshness.failed(reason.clone(), *cached_models),
+            // A supersession is not a failure the user can act on: a newer
+            // request for the same provider is already in flight, and its
+            // outcome is what the picker will report.
+            ProviderRefreshStatus::Superseded { .. }
+            | ProviderRefreshStatus::SkippedFresh
+            | ProviderRefreshStatus::SkippedDisabled
+            | ProviderRefreshStatus::RetryCoolingDown => freshness,
+        };
+        providers.insert(outcome.provider.clone(), freshness);
+    }
+    RefreshSnapshot::new(providers, added, updated, removed, rejected)
+}
+
 impl Screen {
     /// Advance the animation clock to an observed tick (also used by profilers).
     pub fn set_tick(&mut self, tick: usize) {
@@ -1363,6 +1446,12 @@ impl Screen {
             reasoning_effort: None,
             auto_approve: false,
             model_choices: Vec::new(),
+            model_provider_names: Vec::new(),
+            model_refresh_enabled: true,
+            model_refreshing: false,
+            model_refresh: RefreshSnapshot::default(),
+            now_unix: wall_clock_unix(),
+            model_no_longer_listed: false,
             session_id: String::new(),
             modals: ModalStack::default(),
             pending_model_switch: None,
@@ -1406,6 +1495,81 @@ impl Screen {
     /// the config, and reported here, which owns the transcript.
     pub fn note_session(&mut self, message: &str) {
         self.cement_session_update(message.to_string());
+    }
+
+    /// Record what a refresh established, and narrate it only if it was asked
+    /// for.
+    ///
+    /// The facts always land: the picker dates its catalog from them and marks
+    /// the providers that failed. The *transcript* is reserved for refreshes
+    /// the user initiated, because a startup sweep touches every configured
+    /// provider — including ones this session will never use — and an
+    /// unreachable placeholder endpoint would open every launch with an error
+    /// nobody asked about. `RefreshReason::is_explicit` already draws that
+    /// line: a picker-open sweep also stays quiet, since its result is on
+    /// screen in the picker that triggered it.
+    pub fn note_model_refresh(&mut self, report: &RefreshReport) {
+        self.model_refreshing = false;
+        self.model_refresh = refresh_snapshot(report);
+        if let Some(picker) = self
+            .modals
+            .overlay_mut()
+            .and_then(OverlayState::model_picker_mut)
+        {
+            picker.set_refreshing(false);
+            picker.set_refresh(self.model_refresh.clone());
+        }
+        if !report.reason.is_explicit() {
+            return;
+        }
+        for outcome in &report.outcomes {
+            let message = match &outcome.status {
+                ProviderRefreshStatus::Updated(summary) => format!(
+                    "{}: Updated just now · {} added, {} changed, {} removed{}",
+                    outcome.provider,
+                    summary.added.len(),
+                    summary.updated.len(),
+                    summary.removed.len(),
+                    if summary.rejected == 0 {
+                        String::new()
+                    } else {
+                        format!(", {} rejected", summary.rejected)
+                    }
+                ),
+                ProviderRefreshStatus::Failed {
+                    reason,
+                    cached_models,
+                    ..
+                } => format!(
+                    "{}: refresh failed: {reason}{}",
+                    outcome.provider,
+                    if *cached_models == 0 {
+                        "; no cached models remain".to_string()
+                    } else {
+                        format!("; {cached_models} cached models remain available")
+                    }
+                ),
+                ProviderRefreshStatus::Superseded { .. } => format!(
+                    "{}: refresh superseded by a newer request",
+                    outcome.provider
+                ),
+                ProviderRefreshStatus::SkippedFresh
+                | ProviderRefreshStatus::SkippedDisabled
+                | ProviderRefreshStatus::RetryCoolingDown => continue,
+            };
+            self.cement_session_update(message);
+            for issue in &outcome.issues {
+                self.cement_session_update(format!("{}: {issue}", outcome.provider));
+            }
+        }
+        if let pluto_engine::models::CacheWriteStatus::SessionOnly(reason) = &report.cache_write {
+            self.cement_session_update(format!(
+                "Model catalog updated for this session; could not save: {reason}"
+            ));
+        }
+        if let pluto_engine::models::MetadataStatus::Degraded(reason) = &report.metadata {
+            self.cement_session_update(format!("Model metadata enrichment degraded: {reason}"));
+        }
     }
 
     /// Render `/diff`: turn the engine's per-path outcomes into cemented
@@ -2503,7 +2667,10 @@ impl Screen {
                 let descriptor = registry
                     .command(&command)
                     .expect("completion command exists");
-                if matches!(descriptor.schema(), ArgumentSchema::Enum(_)) {
+                if matches!(
+                    descriptor.schema(),
+                    ArgumentSchema::Enum(_) | ArgumentSchema::OptionalEnum(_)
+                ) {
                     self.prompt_history.reset_browsing();
                     self.input = format!("{} ", descriptor.path().display());
                     self.palette = Some(PaletteState {
@@ -2595,8 +2762,10 @@ impl Screen {
                 command.path().starts_with(&words[..length])
                     && command.path().segment_count() == length
             }) {
-                if matches!(command.schema(), ArgumentSchema::Enum(_))
-                    && (trailing_space || words.len() > length)
+                if matches!(
+                    command.schema(),
+                    ArgumentSchema::Enum(_) | ArgumentSchema::OptionalEnum(_)
+                ) && (trailing_space || words.len() > length)
                 {
                     desired_path = command.path().clone();
                     argument_command = Some(command.id().clone());
@@ -2826,6 +2995,7 @@ impl Screen {
     /// as `default_model`.
     pub fn set_model(&mut self, id: String) {
         self.model = id;
+        self.model_no_longer_listed = false;
     }
 
     pub fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>) {
@@ -2837,7 +3007,62 @@ impl Screen {
     }
 
     pub fn set_model_catalog(&mut self, models: &BTreeMap<String, ModelDescriptor>) {
-        self.model_choices = models.values().map(ModelChoice::from_descriptor).collect();
+        let choices: Vec<ModelChoice> = models.values().map(ModelChoice::from_descriptor).collect();
+        self.model_choices = choices.clone();
+        if let Some(picker) = self
+            .modals
+            .overlay_mut()
+            .and_then(OverlayState::model_picker_mut)
+        {
+            picker.replace_models(choices, self.model_provider_names.clone());
+        }
+    }
+
+    pub fn set_model_provider_names(&mut self, providers: Vec<String>) {
+        self.model_provider_names = providers;
+        if let Some(picker) = self
+            .modals
+            .overlay_mut()
+            .and_then(OverlayState::model_picker_mut)
+        {
+            picker.replace_models(
+                self.model_choices.clone(),
+                self.model_provider_names.clone(),
+            );
+        }
+    }
+
+    pub fn set_model_refresh_enabled(&mut self, enabled: bool) {
+        self.model_refresh_enabled = enabled;
+        if !enabled {
+            self.model_refreshing = false;
+        }
+    }
+
+    pub(crate) fn model_refresh_enabled(&self) -> bool {
+        self.model_refresh_enabled
+    }
+
+    pub fn begin_model_refresh(&mut self) {
+        if !self.model_refresh_enabled {
+            return;
+        }
+        self.model_refreshing = true;
+        if let Some(picker) = self
+            .modals
+            .overlay_mut()
+            .and_then(OverlayState::model_picker_mut)
+        {
+            picker.set_refreshing(true);
+        }
+    }
+
+    pub fn model_no_longer_listed(&self) -> bool {
+        self.model_no_longer_listed
+    }
+
+    pub fn mark_model_listing(&mut self, models: &BTreeMap<String, ModelDescriptor>) {
+        self.model_no_longer_listed = !self.model.is_empty() && !models.contains_key(&self.model);
     }
 
     pub fn open_model_picker(&mut self) {
@@ -2848,16 +3073,36 @@ impl Screen {
         self.prompt_history.reset_browsing();
         self.input.clear();
         self.command_error = None;
-        self.modals
-            .set_overlay(OverlayState::model_picker(ModelPickerState::new(
+        self.modals.set_overlay(OverlayState::model_picker(
+            ModelPickerState::with_provider_names(
                 self.model_choices.clone(),
+                self.model_provider_names.clone(),
                 &self.model,
                 self.reasoning_effort,
-            )));
+            ),
+        ));
+        if let Some(picker) = self
+            .modals
+            .overlay_mut()
+            .and_then(OverlayState::model_picker_mut)
+        {
+            picker.set_refreshing(self.model_refreshing);
+            picker.set_refresh(self.model_refresh.clone());
+        }
     }
 
     pub fn model_picker(&self) -> Option<&ModelPickerState> {
         self.modals.overlay()?.model_picker_ref()
+    }
+
+    /// The clock the picker measures catalog freshness against. Advanced from
+    /// the tick loop so one frame renders one instant.
+    pub(crate) fn now_unix(&self) -> u64 {
+        self.now_unix
+    }
+
+    pub(crate) fn observe_now(&mut self, now_unix: u64) {
+        self.now_unix = now_unix;
     }
 
     pub fn open_provider_setup(&mut self) {
@@ -3102,6 +3347,15 @@ impl Screen {
     }
 
     fn handle_overlay_effect(&mut self, effect: UiEffect) -> Option<UiEffect> {
+        if let UiEffect::ModelSelectionRejected { id, reason } = &effect {
+            let target = if id.is_empty() {
+                "the current model filter".to_string()
+            } else {
+                format!("model {id:?}")
+            };
+            self.cement_session_update(format!("Cannot select {target}: {reason}"));
+            return None;
+        }
         let UiEffect::PlanHandoff { choice, artifact } = effect else {
             return self.prepare_overlay_effect(effect);
         };
@@ -3128,6 +3382,12 @@ impl Screen {
     }
 
     fn prepare_overlay_effect(&mut self, effect: UiEffect) -> Option<UiEffect> {
+        if matches!(&effect, UiEffect::RefreshModels { .. }) && !self.model_refresh_enabled {
+            return None;
+        }
+        if matches!(&effect, UiEffect::RefreshModels { .. }) {
+            self.begin_model_refresh();
+        }
         if let UiEffect::RequestAgentSwitch { name, persist } = &effect {
             // One request in flight at a time, so a burst of Shift+Tab presses
             // cannot leave the screen holding an intent for an agent the engine
@@ -4343,7 +4603,7 @@ mod tests {
         let registry = test_registry();
         let mut screen = Screen::new();
         screen.push_char_with_registry('/', &registry);
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 14);
+        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 15);
         // Drill in by name: the grouped root selects the first *available*
         // row, which is not the group this test is about.
         for character in "provider".chars() {

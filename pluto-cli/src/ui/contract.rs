@@ -103,6 +103,9 @@ pub enum UiCommand {
     /// mutation blocks per changed path, or a muted notice when there is
     /// nothing to show.
     DiffScanned(Vec<pluto_engine::tools::DiffOutcome>),
+    /// A background model refresh completed. The event loop validates and
+    /// publishes the resulting catalog at its safe turn boundary.
+    ModelCatalogRefreshed(pluto_engine::models::RefreshReport),
 }
 
 /// Whether the bridge already dispatched a `Prompt` to the agent runner and
@@ -158,6 +161,18 @@ pub enum UiEffect {
         id: String,
         reasoning_effort: Option<pluto_engine::config::ReasoningEffort>,
         persist: bool,
+    },
+    /// Force provider discovery. The refresh service performs the network
+    /// work; the reducer only carries the typed scope and reason.
+    RefreshModels {
+        scope: pluto_engine::models::RefreshScope,
+        reason: pluto_engine::models::RefreshReason,
+    },
+    /// Keep the picker open when a disabled catalog row is activated, while
+    /// showing the precise config override needed to make it eligible.
+    ModelSelectionRejected {
+        id: String,
+        reason: String,
     },
     /// Request a live agent switch. Like the model switch, the reducer commits
     /// nothing until the engine acknowledges — and the engine may answer

@@ -1,11 +1,16 @@
 //! Stable benchmark workloads for renderer profiling tools.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pluto_engine::agent::{
     AgentEvent, ApprovalCall, BudgetKind, BudgetUsage, ToolBatchCall, ToolStatus,
 };
 use pluto_engine::config::ModelDescriptor;
+use pluto_engine::models::{
+    CacheWriteStatus, MetadataStatus, ModelsFile, ProviderOutcome, ProviderRefreshStatus,
+    RefreshReason, RefreshReport, SyncSummary,
+};
 use pluto_engine::tools::ApprovalReason;
 
 use crate::ui::command::{CommandRegistry, builtin_registry};
@@ -142,6 +147,10 @@ pub enum Workload {
     /// row, and footer allocations, and repainting through the production
     /// frame pipeline.
     ModelPicker,
+    /// A large open model picker while a refresh marks the overlay as loading
+    /// and replaces the catalog. This keeps refresh-specific redraw and
+    /// selection reconciliation in profiling workloads.
+    ModelPickerRefresh,
     /// Provider selection followed by masked key entry in the onboarding
     /// overlay. This covers the new modal's own input buffer and its live
     /// redraw path without ever putting a credential in the composer.
@@ -175,6 +184,100 @@ pub enum Workload {
     /// (`CallTarget::elided`, per rendered row). `ToolOutput` covers the same
     /// renderer with a short command, so the pair isolates what the cut costs.
     LongCommand,
+}
+
+fn bench_model_catalog(generation: usize) -> BTreeMap<String, ModelDescriptor> {
+    const MODELS: usize = 342;
+    const VENDORS: usize = 12;
+    let providers = ["openrouter", "opencode", "lmstudio"];
+    let retained = if generation == 0 { MODELS } else { MODELS - 1 };
+    let mut models = (0..retained)
+        .map(|index| {
+            let provider = providers[index % providers.len()];
+            let wire_model = format!("vendor-{:02}/model-{index:03}", index % VENDORS);
+            let id = format!("{provider}/{wire_model}");
+            (
+                id.clone(),
+                ModelDescriptor {
+                    id,
+                    provider: provider.into(),
+                    wire_model,
+                    display_name: Some(format!(
+                        "Vendor {:02}: Model {index:03} (catalog {generation})",
+                        index % VENDORS
+                    )),
+                    max_context_size: Some(128_000),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    if generation > 0 {
+        let id = "openrouter/refresh/new-model".to_string();
+        models.insert(
+            id.clone(),
+            ModelDescriptor {
+                id,
+                provider: "openrouter".to_string(),
+                wire_model: "refresh/new-model".to_string(),
+                display_name: Some("Refresh-added model".to_string()),
+                max_context_size: Some(128_000),
+                ..Default::default()
+            },
+        );
+    }
+    models
+}
+
+/// The report a completed Ctrl+R publishes for [`bench_model_catalog`].
+///
+/// The picker now annotates the rows a refresh produced and dates the catalog
+/// from the provider timestamps, so a workload that only swapped the catalog
+/// stopped covering what a post-refresh frame actually does: a delta lookup per
+/// visible row, and the tab-row freshness measured against the clock.
+fn bench_refresh_report(catalog: &BTreeMap<String, ModelDescriptor>) -> RefreshReport {
+    let providers = ["openrouter", "opencode", "lmstudio"];
+    let checked_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+        .saturating_sub(300);
+    let mut cache = ModelsFile::default();
+    for provider in providers {
+        cache
+            .provider_checked_at
+            .insert(provider.to_string(), checked_at);
+        cache.providers.entry(provider.to_string()).or_default();
+    }
+    // A real refresh restates the whole catalog: every id it re-observed is a
+    // set member the visible rows are looked up against.
+    let mut summary = SyncSummary {
+        complete: true,
+        ..SyncSummary::default()
+    };
+    for id in catalog.keys() {
+        if id.ends_with("refresh/new-model") {
+            summary.added.insert(id.clone());
+        } else {
+            summary.updated.insert(id.clone());
+        }
+    }
+    RefreshReport {
+        cache,
+        outcomes: providers
+            .iter()
+            .map(|provider| ProviderOutcome {
+                provider: (*provider).to_string(),
+                status: ProviderRefreshStatus::Updated(summary.clone()),
+                issues: Vec::new(),
+            })
+            .collect(),
+        metadata: MetadataStatus::Fresh,
+        cache_write: CacheWriteStatus::Saved,
+        generation: 0,
+        // The workload models a completed Ctrl+R, which is the case that also
+        // cements transcript rows; an automatic sweep would measure less.
+        reason: RefreshReason::PickerAction,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -591,41 +694,21 @@ impl RenderCase {
                     });
                 }
             }
-            Workload::ModelPicker => {
+            Workload::ModelPicker | Workload::ModelPickerRefresh => {
                 // Sized and shaped like a synced catalog, not a hand-written
-                // one. `pluto models sync` returns 342 tool-capable models
+                // one. `pluto models sync` returns 342 discovered models
                 // from OpenRouter alone, under ids of the form
                 // `provider/vendor/model` — an order of magnitude past the 32
                 // flat ids this used to build, across every path the picker
                 // runs per keystroke: provider tabs, search filtering, and the
                 // visible window.
-                const MODELS: usize = 342;
-                const VENDORS: usize = 12;
-                let providers = ["openrouter", "opencode", "lmstudio"];
-                let models = (0..MODELS)
-                    .map(|index| {
-                        let provider = providers[index % providers.len()];
-                        let wire_model = format!("vendor-{:02}/model-{index:03}", index % VENDORS);
-                        let id = format!("{provider}/{wire_model}");
-                        (
-                            id.clone(),
-                            ModelDescriptor {
-                                id,
-                                provider: provider.into(),
-                                wire_model,
-                                display_name: Some(format!(
-                                    "Vendor {:02}: Model {index:03}",
-                                    index % VENDORS
-                                )),
-                                max_context_size: Some(128_000),
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .collect();
+                let models = bench_model_catalog(0);
                 screen.set_model("openrouter/vendor-00/model-000".into());
                 screen.set_model_catalog(&models);
                 screen.open_model_picker();
+                if workload == Workload::ModelPickerRefresh {
+                    screen.begin_model_refresh();
+                }
             }
             Workload::AgentPicker => {
                 screen.set_agent_catalog(bench_agents());
@@ -811,8 +894,20 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
     driver
         .render(&frame, &previous)
         .expect("virtual frame driver");
-    if matches!(case.workload, Workload::ModelPicker) {
+    if matches!(
+        case.workload,
+        Workload::ModelPicker | Workload::ModelPickerRefresh
+    ) {
         let mut previous_overlay = frame.clone();
+        if case.workload == Workload::ModelPickerRefresh {
+            // The first redraw observes the loading state and changed catalog
+            // together, which is the expensive path after refresh completion
+            // while the picker remains open.
+            let catalog = bench_model_catalog(1);
+            case.screen.set_model_catalog(&catalog);
+            case.screen
+                .note_model_refresh(&bench_refresh_report(&catalog));
+        }
         for character in "model".chars() {
             let _ = case
                 .screen
@@ -1336,6 +1431,18 @@ mod tests {
         let registry = benchmark_registry();
         let rows = new_end_to_end(RenderCase::new(
             Workload::ModelPicker,
+            UiLayout::Transcript,
+            Size::new(120, 40),
+            Arc::clone(&registry),
+        ));
+        assert!(rows > 0);
+    }
+
+    #[test]
+    fn model_picker_refresh_workload_exercises_large_catalog_replacement() {
+        let registry = benchmark_registry();
+        let rows = new_end_to_end(RenderCase::new(
+            Workload::ModelPickerRefresh,
             UiLayout::Transcript,
             Size::new(120, 40),
             Arc::clone(&registry),

@@ -5,9 +5,9 @@ use std::fmt;
 use super::{
     ACTIVITY_COMMAND, AGENT_SELECT_COMMAND, CLEAR_COMMAND, COMPACT_COMMAND, CommandId,
     CommandInvocation, CommandOrigin, CommandRegistry, CompletionItem, DIFF_COMMAND,
-    EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND,
-    PROVIDER_ADD_COMMAND, ParsedArgument, QUIT_COMMAND, RESUME_COMMAND, THEME_SELECT_COMMAND,
-    YOLO_COMMAND,
+    EXPAND_COMMAND, LAYOUT_COMMAND, MODEL_REFRESH_COMMAND, MODEL_SAVE_COMMAND,
+    MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, QUIT_COMMAND,
+    RESUME_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
 use crate::ui::contract::UiEffect;
 use crate::ui::screen::{ActivityDetail, Screen, UiLayout};
@@ -34,6 +34,19 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
             }
             CompletionItem::Command(command) => {
                 if screen.palette_enter_with_registry(registry) {
+                    if command.as_str() == MODEL_SELECT_COMMAND {
+                        return dispatch(
+                            registry,
+                            screen,
+                            CommandInvocation::new(command, Vec::new()),
+                        )
+                        .unwrap_or_else(|error| {
+                            screen.set_command_error(super::CommandParseError::InvalidArgument(
+                                error.to_string(),
+                            ));
+                            Vec::new()
+                        });
+                    }
                     return Vec::new();
                 }
                 return dispatch(
@@ -112,6 +125,8 @@ enum DispatchPlan {
     Expand(Option<usize>),
     Quit,
     Model { id: String, persist: bool },
+    ModelPicker,
+    RefreshModels(pluto_engine::models::RefreshScope),
     Agent(String),
     ProviderAdd,
     Resume,
@@ -147,12 +162,43 @@ fn one_value<'a>(
     Ok(value)
 }
 
+fn optional_value<'a>(
+    invocation: &'a CommandInvocation,
+    mismatch: &str,
+) -> Result<Option<&'a str>, DispatchError> {
+    match invocation.arguments() {
+        [] => Ok(None),
+        [ParsedArgument::Enum(value)] => Ok(Some(value)),
+        _ => Err(DispatchError::InvalidInvocation(mismatch.into())),
+    }
+}
+
 fn no_arguments(invocation: &CommandInvocation, mismatch: &str) -> Result<(), DispatchError> {
     if invocation.arguments().is_empty() {
         Ok(())
     } else {
         Err(DispatchError::InvalidInvocation(mismatch.into()))
     }
+}
+
+fn registered_model_value(
+    registry: &CommandRegistry,
+    invocation: &CommandInvocation,
+    mismatch: &str,
+) -> Result<String, DispatchError> {
+    let value = one_value(invocation, mismatch)?;
+    let descriptor = registry
+        .command(invocation.command())
+        .ok_or_else(|| DispatchError::UnknownCommand(invocation.command().clone()))?;
+    let valid = match descriptor.schema() {
+        super::ArgumentSchema::Enum(schema) | super::ArgumentSchema::OptionalEnum(schema) => {
+            schema.canonical(value)
+        }
+        _ => None,
+    };
+    valid
+        .map(str::to_string)
+        .ok_or_else(|| DispatchError::InvalidInvocation(value.to_string()))
 }
 
 pub(crate) fn dispatch(
@@ -199,14 +245,33 @@ pub(crate) fn dispatch(
             no_arguments(&invocation, "quit accepts no arguments")?;
             DispatchPlan::Quit
         }
-        id @ (MODEL_SELECT_COMMAND | MODEL_SAVE_COMMAND) => DispatchPlan::Model {
-            id: one_value(&invocation, "model requires one value")?.to_string(),
-            // `/model save` is a second registered path rather than a flag, so
-            // persistence is settled by which one was invoked. `/model`
-            // persists the switch as the new default; `/model save` applies it
-            // for this session only.
-            persist: id != MODEL_SAVE_COMMAND,
+        MODEL_SELECT_COMMAND => match invocation.arguments() {
+            [] => DispatchPlan::ModelPicker,
+            [_] => DispatchPlan::Model {
+                id: registered_model_value(registry, &invocation, "model requires one value")?,
+                persist: true,
+            },
+            _ => {
+                return Err(DispatchError::InvalidInvocation(
+                    "model requires one value".into(),
+                ));
+            }
         },
+        MODEL_SAVE_COMMAND => DispatchPlan::Model {
+            id: registered_model_value(registry, &invocation, "model save requires one value")?,
+            persist: false,
+        },
+        MODEL_REFRESH_COMMAND => {
+            let provider = optional_value(&invocation, "model refresh accepts one provider")?;
+            DispatchPlan::RefreshModels(provider.map_or(
+                pluto_engine::models::RefreshScope::All,
+                |provider| {
+                    pluto_engine::models::RefreshScope::Provider(
+                        pluto_engine::models::ProviderId::from(provider),
+                    )
+                },
+            ))
+        }
         AGENT_SELECT_COMMAND => {
             DispatchPlan::Agent(one_value(&invocation, "agent requires one value")?.to_string())
         }
@@ -295,6 +360,28 @@ pub(crate) fn dispatch(
                 .into_iter()
                 .collect()
         }
+        DispatchPlan::ModelPicker => {
+            screen.open_model_picker();
+            if !screen.model_refresh_enabled() {
+                return Ok(Vec::new());
+            }
+            screen.begin_model_refresh();
+            vec![UiEffect::RefreshModels {
+                scope: pluto_engine::models::RefreshScope::All,
+                reason: pluto_engine::models::RefreshReason::PickerOpen,
+            }]
+        }
+        DispatchPlan::RefreshModels(scope) => {
+            screen.clear_input_and_dismiss();
+            if !screen.model_refresh_enabled() {
+                return Ok(Vec::new());
+            }
+            screen.begin_model_refresh();
+            vec![UiEffect::RefreshModels {
+                scope,
+                reason: pluto_engine::models::RefreshReason::Command,
+            }]
+        }
         DispatchPlan::Agent(name) => {
             screen.clear_input_and_dismiss();
             // Same rule as the model switch: the engine acknowledges before the
@@ -371,8 +458,8 @@ mod tests {
     use crate::ui::command::{
         AGENT_SELECT_COMMAND, ArgumentSchema, CLEAR_COMMAND, CommandDescriptor, CommandId,
         CommandInvocation, CommandOrigin, CommandPath, CommandRegistryBuilder, DIFF_COMMAND,
-        MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument,
-        RESUME_COMMAND, YOLO_COMMAND, builtin_registry, test_registry,
+        MODEL_REFRESH_COMMAND, MODEL_SAVE_COMMAND, MODEL_SELECT_COMMAND, PROVIDER_ADD_COMMAND,
+        ParsedArgument, RESUME_COMMAND, YOLO_COMMAND, builtin_registry, test_registry,
     };
     use crate::ui::contract::UiEffect;
     use crate::ui::provider_setup::ProviderOption;
@@ -544,6 +631,7 @@ mod tests {
                 max_context_size: Some(200_000),
                 max_output_size: None,
                 reasoning_key: None,
+                tool_support: pluto_engine::config::CapabilityEvidence::Supported,
                 ..Default::default()
             },
         );
@@ -599,6 +687,29 @@ mod tests {
                 persist: false,
             }]
         );
+    }
+
+    #[test]
+    fn dispatch_model_refresh_clears_the_command_and_refreshes_all_providers() {
+        let registry = test_registry();
+        let mut screen = Screen::new();
+        screen.set_input("/model refresh".to_string());
+
+        let effects = dispatch(
+            &registry,
+            &mut screen,
+            CommandInvocation::new(CommandId::new(MODEL_REFRESH_COMMAND).unwrap(), Vec::new()),
+        )
+        .expect("model refresh dispatch");
+
+        assert_eq!(
+            effects,
+            vec![UiEffect::RefreshModels {
+                scope: pluto_engine::models::RefreshScope::All,
+                reason: pluto_engine::models::RefreshReason::Command,
+            }]
+        );
+        assert!(screen.input_chars().is_empty());
     }
 
     #[test]

@@ -1,28 +1,23 @@
-//! `pluto models` — inspect and refresh the synced model catalog.
-//!
-//! The catalog used to be hand-maintained in `config.toml`, which meant every
-//! context size, output limit and capability flag was a value someone typed
-//! once and never checked again. These subcommands are how it stops being
-//! hand-maintained: `sync` asks the provider, `list` shows the merged result
-//! and says which entries a config override is holding.
+//! Shared model-catalog commands and the CLI's refresh-service construction.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use pluto_engine::config::{EngineConfig, ModelDescriptor};
-use pluto_engine::credentials::SecretString;
-use pluto_engine::models::{ModelSource, ModelsFile, SyncSummary, apply_sync, source_for};
+use pluto_engine::credentials::{self, Credentials};
+use pluto_engine::models::{
+    CacheWriteStatus, HOSTED_STALE_AFTER, MetadataStatus, ProviderFailureKind,
+    ProviderRefreshStatus, RefreshReason, RefreshScope, RefreshService,
+};
 
 use crate::config::ensure_config_file;
-use crate::paths::{config_path, models_path};
+use crate::paths::{config_path, credentials_path, models_path};
 
-/// How old a cache may be before the TUI refreshes it in the background.
-///
-/// A week, not a day: provider catalogs move slowly, and the cost of being
-/// stale is a missing new model, while the cost of refreshing eagerly is a
-/// network request on someone's every launch.
-pub const STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Kept as the public hosted freshness name for callers and tests that used
+/// the old runtime constant. LM Studio uses the engine's 60-second window.
+pub const STALE_AFTER: Duration = HOSTED_STALE_AFTER;
 
 pub async fn run(args: &[String]) -> i32 {
     let result = match args.first().map(String::as_str) {
@@ -56,40 +51,93 @@ async fn sync_command(args: &[String]) -> Result<()> {
     let requested = provider_arg(args)?;
     let config = load_config()?;
     let path = models_path()?;
-    let mut cache = pluto_engine::models::load(&path);
-
-    let sources = sources(&config, requested.as_deref())?;
-    let mut synced = 0usize;
-    for source in &sources {
-        let fetched = source
-            .fetch()
-            .await
-            .with_context(|| format!("syncing {}", source.provider()))?;
-        let summary = apply_sync(&mut cache, source.provider(), fetched);
-        report(source.provider(), &summary);
-        synced += 1;
+    let credentials = credentials::load(credentials_path()?);
+    let service = RefreshService::from_config(
+        path.clone(),
+        &config,
+        &credentials,
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .context("building the model discovery client")?,
+    );
+    let scope = requested.as_deref().map_or(RefreshScope::All, |provider| {
+        RefreshScope::Provider(provider.into())
+    });
+    let report = service.refresh(scope, RefreshReason::Command).await;
+    for outcome in &report.outcomes {
+        report_outcome(outcome);
     }
-    if synced == 0 {
-        // Not an error: an install with no configured provider has nothing to
-        // sync, and saying so beats writing an empty file in silence.
+    if let MetadataStatus::Degraded(reason) = &report.metadata {
+        println!("warning: metadata enrichment degraded: {reason}");
+    }
+    if report.outcomes.is_empty() {
         println!("no providers configured to sync; add a [providers.*] section to your config");
         return Ok(());
     }
-
-    pluto_engine::models::store(&path, &cache)
-        .with_context(|| format!("writing {}", path.display()))?;
+    if let CacheWriteStatus::SessionOnly(reason) = &report.cache_write {
+        bail!(
+            "model refresh completed but could not save {}: {reason}",
+            path.display()
+        );
+    }
+    if report.failed() {
+        bail!("one or more requested providers failed to refresh");
+    }
     println!("wrote {}", path.display());
     Ok(())
 }
 
-fn report(provider: &str, summary: &SyncSummary) {
-    println!(
-        "{provider}: {} models ({} added, {} updated, {} removed)",
-        summary.total(),
-        summary.added,
-        summary.updated,
-        summary.removed
-    );
+fn report_outcome(outcome: &pluto_engine::models::ProviderOutcome) {
+    match &outcome.status {
+        ProviderRefreshStatus::Updated(summary) => println!(
+            "{}: Updated just now · {} added, {} changed, {} removed{}",
+            outcome.provider,
+            summary.added.len(),
+            summary.updated.len(),
+            summary.removed.len(),
+            if summary.rejected == 0 {
+                String::new()
+            } else {
+                format!(", {} rejected", summary.rejected)
+            }
+        ),
+        ProviderRefreshStatus::SkippedFresh => {
+            println!("{}: already fresh", outcome.provider)
+        }
+        ProviderRefreshStatus::SkippedDisabled => {
+            println!("{}: automatic refresh disabled", outcome.provider)
+        }
+        ProviderRefreshStatus::RetryCoolingDown => {
+            println!("{}: automatic retry cooling down", outcome.provider)
+        }
+        ProviderRefreshStatus::Failed {
+            kind,
+            reason,
+            cached_models,
+        } => println!(
+            "{}: {}: {reason}{}",
+            outcome.provider,
+            match kind {
+                ProviderFailureKind::Unsupported => "discovery unsupported",
+                ProviderFailureKind::Configuration => "configuration failed",
+                ProviderFailureKind::Provider => "refresh failed",
+                ProviderFailureKind::Superseded => "refresh superseded",
+            },
+            if *cached_models == 0 {
+                "; no cached models remain".to_string()
+            } else {
+                format!("; {cached_models} cached models remain available")
+            }
+        ),
+        ProviderRefreshStatus::Superseded { cached_models } => println!(
+            "{}: refresh superseded by a newer request; {cached_models} cached models remain",
+            outcome.provider
+        ),
+    }
+    for issue in &outcome.issues {
+        println!("  warning: {issue}");
+    }
 }
 
 fn list_command(args: &[String]) -> Result<()> {
@@ -99,7 +147,7 @@ fn list_command(args: &[String]) -> Result<()> {
     let descriptors = config.model_descriptors_with(&cache);
 
     if let Some(age) = cache.age() {
-        println!("catalog synced {} ago", humanize(age));
+        println!("catalog written {} ago", humanize(age));
     } else {
         println!("catalog has never been synced; run `pluto models sync`");
     }
@@ -121,9 +169,6 @@ fn list_command(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// One catalog line. The `*` marks an id a `[models.*]` entry overrides, so a
-/// value that looks wrong can be traced to the config that pinned it rather
-/// than blamed on the sync.
 fn describe(
     id: &str,
     descriptor: &ModelDescriptor,
@@ -138,7 +183,10 @@ fn describe(
     } else {
         "--------"
     };
-    format!("{pinned} {id:<52} {context:>7}  {reasoning}")
+    format!(
+        "{pinned} {id:<52} {context:>7}  {reasoning}  {}",
+        descriptor.tool_support_label()
+    )
 }
 
 fn humanize(age: Duration) -> String {
@@ -156,86 +204,23 @@ fn load_config() -> Result<EngineConfig> {
     EngineConfig::load(&path).with_context(|| format!("loading {}", path.display()))
 }
 
-/// Every configured provider with a supported remote catalog.
-///
-/// Only endpoints the config actually declares: the cache is keyed by provider
-/// and a model is only selectable once its endpoint exists, so syncing one the
-/// user has not configured would write entries nothing can dial.
-fn sources(config: &EngineConfig, requested: Option<&str>) -> Result<Vec<Box<dyn ModelSource>>> {
-    let client = reqwest::Client::new();
-    let mut sources: Vec<Box<dyn ModelSource>> = Vec::new();
-
-    // OpenRouter and OpenCode expose model catalogs. LM Studio remains
-    // hand-configured because its local model list does not carry the
-    // capability metadata an agent needs.
-    for (name, endpoint) in config.providers.iter() {
-        if requested.is_some_and(|requested| requested != name)
-            || (requested.is_none() && !matches!(name, "openrouter" | "opencode"))
-        {
-            continue;
-        }
-        let base_url = endpoint.base_url.clone().or_else(|| match name {
-            "openrouter" => Some("https://openrouter.ai/api/v1".to_string()),
-            "opencode" => Some("https://opencode.ai/zen/v1".to_string()),
-            _ => None,
-        });
-        let Some(base_url) = base_url else {
-            continue;
-        };
-        let api_key = endpoint.api_key.clone().or_else(|| {
-            let environment = match name {
-                "openrouter" => Some("OPENROUTER_API_KEY"),
-                "opencode" => Some("OPENCODE_API_KEY"),
-                _ => endpoint.api_key_env.as_deref(),
-            }?;
-            std::env::var(environment).ok().map(SecretString::from)
-        });
-        sources.push(source_for(client.clone(), name, base_url, api_key));
-    }
-
-    if let Some(name) = requested
-        && sources.is_empty()
-    {
-        bail!(
-            "cannot sync {name:?}: no model source is implemented for it, or it is not configured"
-        );
-    }
-    Ok(sources)
-}
-
-/// Refresh a stale cache without blocking anything.
-///
-/// Returns the models file when it actually changed, so the caller can swap
-/// the catalog in. Every failure is a warning: a model list that is a week old
-/// is not a reason to interrupt a session, and the user has `pluto models
-/// sync` for the case where they want the error.
-pub async fn refresh_if_stale(config: &EngineConfig) -> Option<ModelsFile> {
-    let path = models_path().ok()?;
-    let mut cache = pluto_engine::models::load(&path);
-    if !cache.is_stale(STALE_AFTER) {
-        return None;
-    }
-    let sources = sources(config, None).ok()?;
-    let mut changed = false;
-    for source in &sources {
-        match source.fetch().await {
-            Ok(fetched) => {
-                apply_sync(&mut cache, source.provider(), fetched);
-                changed = true;
-            }
-            Err(error) => {
-                tracing::warn!(provider = source.provider(), %error, "model catalog refresh failed")
-            }
-        }
-    }
-    if !changed {
-        return None;
-    }
-    if let Err(error) = pluto_engine::models::store(&path, &cache) {
-        tracing::warn!(path = %path.display(), %error, "could not write the refreshed model cache");
-        return None;
-    }
-    Some(cache)
+/// Construct one service with the same stored-credential resolution used by
+/// runtime provider construction. Kept public for bootstrap and tests.
+pub fn refresh_service(
+    config: &EngineConfig,
+    cache_path: impl AsRef<Path>,
+    credentials: &Credentials,
+) -> Result<RefreshService> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .context("building the model discovery client")?;
+    Ok(RefreshService::from_config(
+        cache_path.as_ref().to_path_buf(),
+        config,
+        credentials,
+        client,
+    ))
 }
 
 #[cfg(test)]
@@ -253,8 +238,6 @@ mod tests {
         assert!(provider_arg(&["--provider".into()]).is_err());
     }
 
-    /// The pin marker is the whole point of `list`: it says whether a value
-    /// came from the provider or from the user's own override.
     #[test]
     fn overridden_entries_are_marked() {
         let overrides = BTreeMap::from([("openrouter/pinned".to_string(), ())]);
@@ -262,10 +245,8 @@ mod tests {
             max_context_size: Some(200_000),
             ..Default::default()
         };
-
         let pinned = describe("openrouter/pinned", &descriptor, &overrides);
         let plain = describe("openrouter/plain", &descriptor, &overrides);
-
         assert!(pinned.starts_with('*'), "{pinned}");
         assert!(plain.starts_with(' '), "{plain}");
         assert!(pinned.contains("200k"), "{pinned}");
@@ -278,7 +259,6 @@ mod tests {
             &ModelDescriptor::default(),
             &BTreeMap::<String, ()>::new(),
         );
-
         assert!(line.contains('?'), "{line}");
     }
 

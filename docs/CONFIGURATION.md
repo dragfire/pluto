@@ -28,7 +28,7 @@ serves many models, and the model id is what `default_model` selects.
 default_model = "openrouter/anthropic/claude-sonnet-4.5"
 
 [providers.openrouter]
-model = ""                  # empty: the models come from [models.*] or a synced catalog
+model = ""                  # empty: the models come from [models.*] or models.toml
 base_url = "https://openrouter.ai/api/v1"
 
 [models."local/small"]      # a hand-written entry
@@ -38,12 +38,14 @@ max_context_size = 123456
 ```
 
 Three providers are built in and know their own base URL and credential
-variable: `openrouter` and `opencode` (both need a key and sync their model
-catalogs), and `lmstudio` (a local server, no key). LM Studio models still
-belong under `[models.*]` because its local catalog does not provide the
-capability metadata Pluto needs for agent models.
-Any other name is a custom endpoint and must carry its own `base_url`, plus
-`api_key_env` naming the variable holding its key.
+variable: `openrouter` and `opencode` (both need a key and expose model
+catalogs), and `lmstudio` (a local server, no key). LM Studio discovery uses
+its compatible `/v1/models` endpoint and optionally enriches exact entries
+from `/api/v1/models`; an unavailable native endpoint does not remove valid
+compatible results. Any other name is a custom OpenAI-compatible endpoint and
+must carry its own `base_url`, plus `api_key_env` naming the variable holding
+its key. A custom endpoint may set `metadata_provider` to an exact models.dev
+provider id; Pluto never guesses one from a model name or URL.
 
 **Credentials are never written to this file.** `/provider add` stores them in
 `~/.pluto/credentials.toml`; a key may also come from the environment, which
@@ -109,9 +111,40 @@ Beyond `provider` and `model` (both required for a hand-written entry):
 | `capabilities` | any of `image_in`, `video_in`, `audio_in`, `thinking`, `always_thinking`, `tool_use` | `[]` |
 | `support_efforts` | reasoning-effort names | `[]` |
 | `display_name` | picker label | the model id |
-| `supports_tools` | boolean | `true` |
+| `supports_tools` | boolean | unknown; `true` explicitly enables agent tools |
 | `reasoning_style` | `none`, `nested`, `flat` | `none` |
 | `reasoning_key` | provider-specific payload key | unset |
+
+## `[model_catalog]`
+
+Discovery is availability information from the configured provider endpoint.
+The machine-owned `~/.pluto/models.toml` cache is updated by `pluto models sync`,
+startup checks, picker refreshes, and provider setup. `[models.*]` remains the
+hand-written override layer and is merged field by field over the cache.
+
+| Key | Values | Default |
+|---|---|---|
+| `auto_refresh` | boolean | `true` |
+| `metadata_enrichment` | boolean | `true` |
+
+Hosted and custom catalogs become stale after 24 hours; LM Studio catalogs
+become stale after 60 seconds. Automatic failures wait five minutes before
+retrying. `Ctrl+R` in the picker and `/model refresh [provider]` always force a
+refresh. `Ctrl+R` targets the current provider filter; “All” targets every
+configured provider. `/model refresh <provider>` and
+`pluto models sync --provider <provider>` target one endpoint. Provider freshness
+and the 24-hour models.dev cache freshness are tracked separately.
+
+Checks run at startup and picker opening, without recurring polling. Cached rows
+appear immediately; closing the picker does not cancel refresh. Results become
+selectable in the current session after the active turn finishes. Refresh never
+changes the active model or saved default. CLI sync saves successful providers
+and exits nonzero if any requested provider fails.
+
+Unknown tool support keeps a model visible but prevents agent selection until
+the matching `[models.<id>]` entry explicitly sets `supports_tools = true`.
+Explicit `false` remains incompatible. Discovery failures retain cached rows
+and report the reason.
 
 ## `[theme]`
 

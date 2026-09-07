@@ -110,6 +110,15 @@ fn prompt_history_case() -> RenderCase {
     )
 }
 
+fn model_picker_refresh_case() -> RenderCase {
+    RenderCase::new(
+        Workload::ModelPickerRefresh,
+        UiLayout::Transcript,
+        Size::new(120, 40),
+        registry(),
+    )
+}
+
 #[library_benchmark]
 #[bench::markdown(markdown_case())]
 #[bench::busy_phases(busy_phases_case())]
@@ -122,6 +131,7 @@ fn prompt_history_case() -> RenderCase {
 #[bench::palette_search(palette_search_case())]
 #[bench::bracketed_paste(bracketed_paste_case())]
 #[bench::prompt_history(prompt_history_case())]
+#[bench::model_picker_refresh(model_picker_refresh_case())]
 fn new(case: RenderCase) -> usize {
     black_box(new_end_to_end(black_box(case)))
 }

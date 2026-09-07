@@ -41,16 +41,22 @@ impl IsolatedHome {
         Self::with_config(
             r#"default_model = "mock/mock"
 
+[model_catalog]
+auto_refresh = false
+metadata_enrichment = false
+
 [agent]
 active_provider = "mock"
 
 [models."mock/mock"]
 max_context_size = 200000
+supports_tools = true
 model = "mock"
 provider = "mock"
 
 [models."mock/alternate"]
 max_context_size = 200000
+supports_tools = true
 model = "alternate"
 provider = "mock"
 
@@ -67,11 +73,16 @@ type = "openai"
         Self::with_config(&format!(
             r#"default_model = "test/test-model"
 
+[model_catalog]
+auto_refresh = false
+metadata_enrichment = false
+
 [agent]
 active_provider = "test"
 
 [models."test/test-model"]
 max_context_size = 200000
+supports_tools = true
 model = "test-model"
 provider = "test"
 
@@ -81,6 +92,7 @@ provider = "test"
 # rejected before scope is ever decided.
 [models."test/other-model"]
 max_context_size = 200000
+supports_tools = true
 model = "other-model"
 provider = "test"
 
@@ -103,6 +115,10 @@ type = "openai"
         Self::with_config(&format!(
             r#"default_model = "test/test-model"
 
+[model_catalog]
+auto_refresh = false
+metadata_enrichment = false
+
 [agent]
 active = "capped"
 active_provider = "test"
@@ -117,6 +133,7 @@ max_model_requests = {max_model_requests}
 
 [models."test/test-model"]
 max_context_size = 200000
+supports_tools = true
 model = "test-model"
 provider = "test"
 
@@ -137,7 +154,11 @@ type = "openai"
     /// different sentences, and the wrong one is worse than none.
     pub fn with_an_unusable_provider() -> Self {
         Self::with_config(
-            r#"[agent]
+            r#"[model_catalog]
+auto_refresh = false
+metadata_enrichment = false
+
+[agent]
 active = "build"
 active_provider = ""
 
@@ -166,7 +187,11 @@ api_key = "test-key"
     /// does not call one.
     pub fn without_a_selected_model() -> Self {
         Self::with_config(
-            r#"[agent]
+            r#"[model_catalog]
+auto_refresh = false
+metadata_enrichment = false
+
+[agent]
 active = "build"
 active_provider = ""
 
@@ -180,11 +205,12 @@ type = "openai"
 provider = "test"
 model = "model-a"
 max_context_size = 200000
+supports_tools = true
 "#,
         )
     }
 
-    fn with_config(config: &str) -> Self {
+    pub fn with_config(config: &str) -> Self {
         let root = tempfile::tempdir().expect("create isolated home");
         let pluto = root.path().join(".pluto");
         std::fs::create_dir_all(&pluto).expect("create isolated ~/.pluto");
@@ -438,7 +464,7 @@ impl TmuxSession {
     pub fn send_ctrl_c(&self) -> Result<(), String> {
         self.send_key("C-c")
     }
-    fn send_key(&self, key: &str) -> Result<(), String> {
+    pub fn send_key(&self, key: &str) -> Result<(), String> {
         self.run_checked(&["send-keys", "-t", &self.pane, key])
             .map(|_| ())
     }

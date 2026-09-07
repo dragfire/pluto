@@ -1101,6 +1101,7 @@ api_key_env = "PLUTO_CONFIGURED_PROVIDER_KEY"
 [models."acme/catalog-model"]
 provider = "acme"
 model = "wire-model"
+supports_tools = true
 
 [runtime]
 provider_id = "stale-provider"

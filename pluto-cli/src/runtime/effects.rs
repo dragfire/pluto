@@ -3,14 +3,17 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use pluto_engine::agent::AgentRunner;
+use pluto_engine::config::EngineConfig;
+use pluto_engine::credentials;
 use pluto_engine::history::WorkspaceKey;
+use pluto_engine::models::{RefreshReason, RefreshScope, RefreshService};
 use pluto_engine::tools::ApprovalPolicy;
 
 use super::home_relative;
 use super::renderer::ActiveRenderer;
 use super::session::TaskRegistrar;
 use crate::config::{CliConfig, StatusLinePreferences};
-use crate::paths::{config_path, state_path};
+use crate::paths::{config_path, credentials_path, state_path};
 use crate::state::CliState;
 use crate::theme::ThemeSelection;
 use crate::ui::contract::SessionLaunch;
@@ -45,9 +48,27 @@ pub(super) struct EffectDeps {
     /// Where an effect hands a task it spawned, so the session owns it and
     /// shutdown can account for it.
     tasks: TaskRegistrar,
+    refresh: Option<RefreshService>,
 }
 
 impl EffectDeps {
+    pub(super) fn refresh_service(&self) -> Option<RefreshService> {
+        self.refresh.clone()
+    }
+
+    pub(super) async fn reconfigure_refresh(&self) -> Result<Option<Vec<String>>> {
+        let Some(service) = self.refresh.clone() else {
+            return Ok(None);
+        };
+        let config_path = config_path()?;
+        let config = EngineConfig::load(&config_path)?;
+        let credentials = credentials::load(credentials_path()?);
+        let names = service
+            .reconfigure(&config, &credentials, reqwest::Client::new())
+            .await;
+        Ok(Some(names))
+    }
+
     /// The theme catalog these dependencies own.
     ///
     /// Rebuilding the command registry after a provider reload needs the same
@@ -64,6 +85,7 @@ impl EffectDeps {
         workspace: impl Into<PathBuf>,
         control: tokio::sync::mpsc::Sender<crate::ui::contract::UiCommand>,
         tasks: TaskRegistrar,
+        refresh: Option<RefreshService>,
     ) -> Self {
         Self {
             runner,
@@ -72,6 +94,7 @@ impl EffectDeps {
             workspace: workspace.into(),
             control,
             tasks,
+            refresh,
         }
     }
     pub(super) async fn execute(
@@ -140,6 +163,15 @@ impl EffectDeps {
                     .await?;
                 ExecutionOutcome::Continue
             }
+            UiEffect::RefreshModels { scope, reason } => {
+                if let Some(service) = self.refresh.clone() {
+                    self.spawn_model_refresh(service, scope, reason);
+                } else {
+                    tracing::warn!("model refresh requested without a refresh service");
+                }
+                ExecutionOutcome::Continue
+            }
+            UiEffect::ModelSelectionRejected { .. } => ExecutionOutcome::Continue,
             UiEffect::RequestAgentSwitch { name, persist } => {
                 // Same shape as the model switch: ask, and let the engine's
                 // acknowledgement decide what the screen commits. The MRU is
@@ -377,6 +409,24 @@ impl EffectDeps {
         });
     }
 
+    pub(super) fn spawn_model_refresh(
+        &self,
+        service: RefreshService,
+        scope: RefreshScope,
+        reason: RefreshReason,
+    ) {
+        let control = self.control.clone();
+        self.spawn("model_refresh", async move {
+            let report = service.refresh(scope, reason).await;
+            deliver(
+                &control,
+                crate::ui::contract::UiCommand::ModelCatalogRefreshed(report),
+                "model catalog refresh",
+            )
+            .await;
+        });
+    }
+
     /// Spawn background work and hand the task to the session.
     ///
     /// Registered rather than detached: `/provider add` writes
@@ -457,7 +507,13 @@ fn describe_setup(outcome: &crate::runtime::providers::SetupOutcome) -> String {
         Some(count) => format!(", synced {count} models"),
         None => String::new(),
     };
-    format!("Added provider {}{models}", outcome.name)
+    let note = outcome
+        .discovery_note
+        .as_deref()
+        .map_or(String::new(), |note| {
+            format!("; discovery unavailable ({note})")
+        });
+    format!("Added provider {}{models}{note}", outcome.name)
 }
 
 fn persist_ui_config(screen: &Screen, selection: &ThemeSelection, cli_state: &CliState) {
@@ -626,6 +682,7 @@ mod tests {
             workspace.path(),
             control_tx,
             TaskRegistrar::for_test(task_tx),
+            None,
         );
 
         deps.spawn_session_listing();

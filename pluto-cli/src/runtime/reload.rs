@@ -31,17 +31,15 @@ pub(super) struct ReloadPaths {
     pub(super) credentials: PathBuf,
 }
 
-/// What a reload produced: the catalog the pickers now select from, and any
-/// provider that still could not be built.
-#[derive(Debug)]
-pub(super) struct ReloadOutcome {
+/// A fully built runtime generation that has not been published yet.
+///
+/// Keeping the registry and resolver together until the host has also built
+/// its command registry lets a refresh fail before any live state is swapped.
+pub(super) struct PreparedReload {
     pub(super) models: BTreeMap<String, ModelDescriptor>,
     pub(super) failures: Vec<ProviderFailure>,
-    /// Whether anything can be dialed after the reload. A reload can leave the
-    /// session unusable — a key accepted by the provider's own check can still
-    /// be missing by the time the registry reads it — and that must not be
-    /// reported as success.
     pub(super) has_providers: bool,
+    runtime: runtime::ProviderReload,
 }
 
 /// The session-scoped inputs a reload needs that are not re-read from disk.
@@ -87,17 +85,23 @@ impl ProviderReloader {
         }
     }
 
-    /// Re-read the config, credentials and model cache, rebuild the provider
-    /// registry, and swap it into the live runner.
-    ///
-    /// The config is re-read rather than mutated in memory: `/provider add`
-    /// appends to the file, and the file is the thing the next launch will
-    /// read, so reloading from anything else could produce a session that
-    /// behaves differently from the one a restart would give.
-    pub(super) async fn reload(&self, runner: &Arc<AgentRunner>) -> Result<ReloadOutcome> {
+    /// Prepare provider setup from the latest local catalog before the host
+    /// validates its command registry and publishes either generation.
+    pub(super) async fn prepare(&self) -> Result<PreparedReload> {
+        let cache = pluto_engine::models::load(&self.paths.models);
+        self.prepare_catalog(&cache).await
+    }
+
+    /// Build a runtime generation from an already merged catalog. Network
+    /// discovery happens before this method; this step only reads local state
+    /// and constructs providers and their resolver.
+    pub(super) async fn prepare_catalog(
+        &self,
+        cache: &pluto_engine::models::ModelsFile,
+    ) -> Result<PreparedReload> {
         let config = EngineConfig::load(&self.paths.config)
             .with_context(|| format!("re-reading {}", self.paths.config.display()))?;
-        let models = config.model_descriptors_with(&pluto_engine::models::load(&self.paths.models));
+        let models = config.model_descriptors_with(cache);
         let credentials = pluto_engine::credentials::load(&self.paths.credentials);
 
         let reload = runtime::reload_providers(
@@ -110,13 +114,19 @@ impl ProviderReloader {
         )
         .await;
         let has_providers = !reload.registry.is_empty();
-        runner.reload_providers(reload.registry, reload.resolver);
-
-        Ok(ReloadOutcome {
+        let failures = reload.failures.clone();
+        Ok(PreparedReload {
             models,
-            failures: reload.failures,
+            failures,
             has_providers,
+            runtime: reload,
         })
+    }
+
+    /// Publish a prepared generation after all host-side validation has
+    /// succeeded.
+    pub(super) fn publish(&self, runner: &Arc<AgentRunner>, prepared: PreparedReload) {
+        runner.reload_providers(prepared.runtime.registry, prepared.runtime.resolver);
     }
 }
 
@@ -197,7 +207,7 @@ mod tests {
             200_000,
             paths,
         );
-        let outcome = reloader.reload(&runner).await.expect("reload");
+        let outcome = reloader.prepare().await.expect("prepare");
 
         assert!(outcome.has_providers);
         assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
@@ -206,6 +216,7 @@ mod tests {
             "the bare model must reach the picker: {:?}",
             outcome.models.keys().collect::<Vec<_>>()
         );
+        reloader.publish(&runner, outcome);
         runner
             .set_model("lmstudio")
             .await
@@ -241,11 +252,12 @@ mod tests {
             200_000,
             paths,
         );
-        let outcome = reloader.reload(&runner).await.expect("reload");
+        let outcome = reloader.prepare().await.expect("prepare");
 
         assert!(!outcome.has_providers);
         let failure = outcome.failures.first().expect("the reason is kept");
         assert_eq!(failure.name, "broken");
         assert!(failure.reason.contains("missing base_url"), "{failure:?}");
+        reloader.publish(&runner, outcome);
     }
 }

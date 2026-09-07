@@ -14,6 +14,7 @@ expression: "text.join(\"\\n\")"
 [38;2;131;130;121mCONFIGURE[39m
 [38;2;220;215;186m  provider     [39m[38;2;131;130;121mmanage providers  ▸[39m
 [38;2;220;215;186m  theme        [39m[38;2;131;130;121mchoose a theme  ▸[39m
+[38;2;220;215;186m  model        [39m[38;2;131;130;121mchoose a model and save it as the default  ▸[39m
 [38;2;220;215;186m  agent        [39m[38;2;131;130;121mchoose an agent  ▸[39m
 [38;2;220;215;186m  layout       [39m[38;2;131;130;121mchoose a layout  ▸[39m
 [38;2;220;215;186m  statusline   [39m[38;2;131;130;121mshow or hide status-line segments  ▸[39m

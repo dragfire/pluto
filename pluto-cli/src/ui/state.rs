@@ -128,6 +128,22 @@ impl UiState {
         self.model.set_model_catalog(models);
     }
 
+    pub fn mark_model_listing(&mut self, models: &BTreeMap<String, ModelDescriptor>) {
+        self.model.mark_model_listing(models);
+    }
+
+    pub fn set_model_provider_names(&mut self, providers: Vec<String>) {
+        self.model.set_model_provider_names(providers);
+    }
+
+    pub fn set_model_refresh_enabled(&mut self, enabled: bool) {
+        self.model.set_model_refresh_enabled(enabled);
+    }
+
+    pub fn begin_model_refresh(&mut self) {
+        self.model.begin_model_refresh();
+    }
+
     /// Cement session identity after bootstrap preferences and before resume.
     pub fn start_session(&mut self, session_id: &str) -> anyhow::Result<()> {
         let tips = HeaderTips::bundled().map_err(anyhow::Error::msg)?;
@@ -167,7 +183,22 @@ impl UiState {
     ) {
         self.registry = registry;
         self.model.set_model_catalog(models);
+        self.model.mark_model_listing(models);
         self.model.finish_provider_onboarding();
+    }
+
+    /// Publish a catalog refresh without changing onboarding state. Automatic
+    /// discovery may complete while a provider form or model picker is open;
+    /// refreshing must update its rows without opening another modal or
+    /// clearing a prompt block chosen by the current session.
+    pub fn publish_model_catalog(
+        &mut self,
+        registry: Arc<CommandRegistry>,
+        models: &BTreeMap<String, ModelDescriptor>,
+    ) {
+        self.registry = registry;
+        self.model.set_model_catalog(models);
+        self.model.mark_model_listing(models);
     }
 
     /// Seed a resumed session's transcript onto a fresh model. Like
@@ -275,6 +306,13 @@ impl UiState {
             }
             UiEvent::Tick => {
                 self.model.expire_exit_confirmation(now);
+                // Two clocks, deliberately. `now` is monotonic and answers
+                // "has this deadline passed"; catalog freshness is a
+                // wall-clock age carried across launches in `models.toml`,
+                // which a monotonic instant cannot express. Advancing it here
+                // keeps every frame reading one instant instead of each row
+                // sampling its own.
+                self.model.observe_now(crate::ui::screen::wall_clock_unix());
                 if self.model.is_busy() {
                     self.model.tick();
                 }
@@ -478,6 +516,10 @@ impl UiState {
                 self.model.cement_session_diff(outcomes);
                 Vec::new()
             }
+            UiCommand::ModelCatalogRefreshed(report) => {
+                self.model.note_model_refresh(&report);
+                Vec::new()
+            }
             UiCommand::Quit => vec![UiEffect::Quit],
         }
     }
@@ -564,7 +606,9 @@ mod tests {
     use pluto_engine::agent::{
         AgentEvent, ApprovalCall, ApprovalDecision, SteerRejection, ToolStatus,
     };
-    use pluto_engine::config::{ModelCapability, ModelDescriptor, ReasoningEffort};
+    use pluto_engine::config::{
+        CapabilityEvidence, ModelCapability, ModelDescriptor, ReasoningEffort,
+    };
     use pluto_engine::tools::ApprovalReason;
     use pluto_tui::theme::Theme;
 
@@ -1266,6 +1310,7 @@ mod tests {
                 id: "provider/model".to_string(),
                 provider: "provider".to_string(),
                 wire_model: "model".to_string(),
+                tool_support: CapabilityEvidence::Supported,
                 ..Default::default()
             },
         )]);
@@ -1615,6 +1660,8 @@ mod tests {
                     max_context_size: None,
                     max_output_size: None,
                     reasoning_key: None,
+                    reasoning_style: pluto_engine::config::ReasoningStyle::Flat,
+                    tool_support: CapabilityEvidence::Supported,
                     ..Default::default()
                 },
             ),
@@ -1630,6 +1677,7 @@ mod tests {
                     max_context_size: None,
                     max_output_size: None,
                     reasoning_key: None,
+                    tool_support: CapabilityEvidence::Supported,
                     ..Default::default()
                 },
             ),
@@ -1674,6 +1722,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn published_catalog_marks_an_unavailable_default_without_switching_it() {
+        let registry = test_registry();
+        let mut state = UiState::new(registry.clone());
+        state.set_model("provider/missing".to_string());
+        let models = std::collections::BTreeMap::from([(
+            "provider/available".to_string(),
+            ModelDescriptor {
+                id: "provider/available".to_string(),
+                provider: "provider".to_string(),
+                wire_model: "available".to_string(),
+                tool_support: pluto_engine::config::CapabilityEvidence::Supported,
+                ..Default::default()
+            },
+        )]);
+
+        state.publish_model_catalog(registry, &models);
+
+        assert_eq!(state.screen().model(), "provider/missing");
+        assert!(state.screen().model_no_longer_listed());
+    }
+
     /// Alt+S is the explicit session-only scope: it applies the highlighted
     /// model without persisting it as the default.
     #[test]
@@ -1686,6 +1756,7 @@ mod tests {
                 provider: "acme".to_string(),
                 wire_model: "atlas".to_string(),
                 display_name: Some("Atlas".to_string()),
+                tool_support: CapabilityEvidence::Supported,
                 ..Default::default()
             },
         )]);
@@ -1730,6 +1801,7 @@ mod tests {
                 provider: "acme".to_string(),
                 wire_model: "atlas".to_string(),
                 display_name: Some("Atlas".to_string()),
+                tool_support: CapabilityEvidence::Supported,
                 ..Default::default()
             },
         )]);
@@ -2304,7 +2376,7 @@ mod tests {
     fn palette_root_selection_crosses_a_header_and_dispatches_the_selected_command() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("/");
-        for _ in 0..12 {
+        for _ in 0..13 {
             state.reduce(UiEvent::Key(Key::Down));
         }
 

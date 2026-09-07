@@ -161,7 +161,7 @@ macro_rules! overlay_accessors {
 }
 
 overlay_accessors! {
-    ModelPicker       => ModelPickerState       { model_picker_ref },
+    ModelPicker       => ModelPickerState       { model_picker_ref, mut model_picker_mut },
     AgentPicker       => AgentPickerState       { agent_picker_ref },
     ProviderSetup     => ProviderSetupState     { provider_setup_ref, mut provider_setup_mut },
     SessionPicker     => SessionPickerState     { session_picker_ref },
@@ -239,14 +239,24 @@ impl OverlayState {
                 // before the screen or persisted preferences move, and the
                 // preference writer rewrites `config.toml` wholesale, so a
                 // session-only choice keeps the hand-authored file untouched.
-                Key::Enter => picker
-                    .selection(true)
-                    .map(model_switch_action)
-                    .unwrap_or(OverlayAction::Noop),
-                Key::Alt('s') | Key::Alt('S') => picker
-                    .selection(false)
-                    .map(model_switch_action)
-                    .unwrap_or(OverlayAction::Noop),
+                Key::Enter => match picker.selection_result(true) {
+                    Ok(selection) => model_switch_action(selection),
+                    Err(error) => OverlayAction::Emit(UiEffect::ModelSelectionRejected {
+                        id: error.id,
+                        reason: error.reason,
+                    }),
+                },
+                Key::Alt('s') | Key::Alt('S') => match picker.selection_result(false) {
+                    Ok(selection) => model_switch_action(selection),
+                    Err(error) => OverlayAction::Emit(UiEffect::ModelSelectionRejected {
+                        id: error.id,
+                        reason: error.reason,
+                    }),
+                },
+                Key::Ctrl('r') | Key::Ctrl('R') => OverlayAction::Emit(UiEffect::RefreshModels {
+                    scope: picker.refresh_scope(),
+                    reason: pluto_engine::models::RefreshReason::PickerAction,
+                }),
                 Key::Ctrl(_)
                 | Key::ShiftUp
                 | Key::ShiftDown
@@ -434,7 +444,7 @@ fn model_switch_action(selection: crate::ui::model_picker::ModelSelection) -> Ov
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pluto_engine::config::ModelDescriptor;
+    use pluto_engine::config::{CapabilityEvidence, ModelDescriptor};
 
     fn descriptor(id: &str, provider: &str) -> ModelDescriptor {
         ModelDescriptor {
@@ -447,6 +457,7 @@ mod tests {
             max_context_size: None,
             max_output_size: None,
             reasoning_key: None,
+            tool_support: CapabilityEvidence::Supported,
             ..Default::default()
         }
     }
@@ -514,6 +525,44 @@ mod tests {
 
         let picker = overlay.model_picker_ref().expect("model picker");
         assert_eq!(picker.providers()[picker.provider_index()], "opencode");
+    }
+
+    #[test]
+    fn ctrl_r_refreshes_the_visible_provider_without_closing_the_picker() {
+        let models = [
+            descriptor("opencode/model", "opencode"),
+            descriptor("openrouter/model", "openrouter"),
+        ]
+        .iter()
+        .map(crate::ui::model_picker::ModelChoice::from_descriptor)
+        .collect();
+        let mut overlay = OverlayState::model_picker(ModelPickerState::with_provider_names(
+            models,
+            vec!["custom".to_string()],
+            "",
+            None,
+        ));
+
+        assert_eq!(
+            overlay.handle_key(Key::Ctrl('r')),
+            OverlayAction::Emit(UiEffect::RefreshModels {
+                scope: pluto_engine::models::RefreshScope::All,
+                reason: pluto_engine::models::RefreshReason::PickerAction,
+            })
+        );
+        assert!(overlay.model_picker_ref().is_some());
+
+        assert_eq!(overlay.handle_key(Key::Tab), OverlayAction::Noop);
+        assert_eq!(
+            overlay.handle_key(Key::Ctrl('R')),
+            OverlayAction::Emit(UiEffect::RefreshModels {
+                scope: pluto_engine::models::RefreshScope::Provider(
+                    pluto_engine::models::ProviderId::from("custom"),
+                ),
+                reason: pluto_engine::models::RefreshReason::PickerAction,
+            })
+        );
+        assert!(overlay.model_picker_ref().is_some());
     }
 
     #[test]

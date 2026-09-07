@@ -40,7 +40,8 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Pluto configuration.
 # Full reference: docs/CONFIGURATION.md. Print a fresh copy of this template
 # with `pluto config default`.
 
-# Model to start on, as "<provider>/<model>" from the [models] catalog below.
+# Model to start on, as "<provider>/<model>" from the discovered catalog in
+# ~/.pluto/models.toml or a hand-written [models] override below.
 # Pick one in the TUI with /model (Enter persists here, Alt+S is session-only).
 # Unset: the picker opens until a model is chosen.
 # default_model = "openrouter/ling-tiny-free"  # example
@@ -74,8 +75,10 @@ active_provider = ""
 # model = ""                           # optional fallback model id
 [providers]
 
-# The model catalog: what appears in /model. `pluto models sync` fills this in
-# from your providers; hand entries are fine too.
+# Hand-written model overrides. Discovery writes the machine-owned catalog at
+# ~/.pluto/models.toml; `pluto models sync` never rewrites this section.
+# These entries win field by field over discovered facts, so use them for
+# deliberate corrections or an explicit capability override.
 #
 # [models."openrouter/ling-tiny-free"]  # example entry
 # provider = "openrouter"
@@ -85,6 +88,14 @@ active_provider = ""
 #                                      # Any of: image_in, video_in, audio_in,
 #                                      # thinking, always_thinking, tool_use
 # support_efforts = ["low", "high"]    # example; default is none declared
+# supports_tools = true                 # explicit override; absent = unknown
+
+[model_catalog]
+# Check stale providers at startup and when /model opens. Explicit refreshes
+# still work when automatic refresh is disabled.
+# auto_refresh = true
+# Fill missing facts from exact provider/model matches in models.dev.
+# metadata_enrichment = true
 
 [tools]
 # Limits for tool calls made by the agent. Values shown are the defaults.

@@ -40,6 +40,7 @@ active_provider = "mock"
 
 [models."mock/mock"]
 max_context_size = 200000
+supports_tools = true
 model = "mock"
 provider = "mock"
 
