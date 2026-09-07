@@ -13,7 +13,7 @@ use pluto_engine::agent::AgentEvent;
 pub use pluto_tui::contract::{Key, Reducer};
 
 use crate::ui::permissions_picker::GrantChoice;
-use crate::ui::screen::UiLayout;
+use crate::ui::screen::statusline::UiLayout;
 use crate::ui::session_picker::SessionChoice;
 
 /// Below this width, the phased live block keeps only its glyph/clock identity

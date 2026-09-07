@@ -5,8 +5,9 @@ use crate::ui::components::picker::{
     render_unified_remaining, render_unified_row,
 };
 use crate::ui::components::{RegionView, ViewContext};
-use crate::ui::model_picker::{ModelPickerState, RefreshSnapshot, RowChange};
+use crate::ui::model_picker::ModelPickerState;
 use crate::ui::screen::Screen;
+use crate::ui::screen::model_refresh::{RefreshSnapshot, RowChange};
 use unicode_width::UnicodeWidthStr;
 use pluto_tui::render::{Attributes, Region, Span};
 use pluto_tui::text::{styled, truncate_plain};
@@ -26,7 +27,13 @@ pub struct ModelPickerView;
 
 impl RegionView for ModelPickerView {
     fn render(&self, ctx: &mut ViewContext) {
-        let Some(picker) = ctx.env.screen.model_picker() else {
+        let Some(picker) = ctx
+            .env
+            .screen
+            .modals()
+            .overlay()
+            .and_then(crate::ui::overlay::OverlayState::model_picker_ref)
+        else {
             return;
         };
         let width = ctx.width as usize;
@@ -92,13 +99,13 @@ impl RegionView for ModelPickerView {
                 None,
             );
         }
-        if ctx.env.screen.model_no_longer_listed() {
+        if ctx.env.screen.model_refresh().no_longer_listed() {
             ctx.push_plain(
                 Region::Palette,
                 truncate_plain(
                     &format!(
                         "  Current model {} · No longer listed; existing session binding retained",
-                        ctx.env.screen.model()
+                        ctx.env.screen.selection().model()
                     ),
                     width,
                 ),
@@ -120,7 +127,7 @@ impl RegionView for ModelPickerView {
             for index in indices {
                 let model = &picker.models()[index];
                 let selected = picker.is_selected_model(index);
-                let current = model.id == ctx.env.screen.model();
+                let current = model.id == ctx.env.screen.selection().model();
                 let current_marker = if current { " ← current" } else { "" };
                 // The refresh delta annotates the rows it produced instead of
                 // being summed into "3 added" on a line of its own: a count is
@@ -206,7 +213,7 @@ fn refresh_status(picker: &ModelPickerState, screen: &Screen) -> String {
         Some(freshness) if freshness.failure().is_some() => "^R retry",
         _ => "^R refresh",
     };
-    match freshness.and_then(|freshness| freshness.age_secs(screen.now_unix())) {
+    match freshness.and_then(|freshness| freshness.age_secs(screen.model_refresh().now_unix())) {
         Some(age) => format!("{} · {key}", format_age(age)),
         None => format!("never refreshed · {key}"),
     }

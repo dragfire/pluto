@@ -1,0 +1,685 @@
+//! Content and policy-independent vocabulary owned by the transcript.
+//!
+//! These types are shared by transcript transitions and the renderer, but do
+//! not know about the screen coordinator. Keeping them here prevents the
+//! state owner from becoming a dependency of its own content model.
+
+use std::time::Duration;
+
+use crate::ui::contract::TICK_INTERVAL;
+use crate::ui::toolview::{self, is_truncated};
+use pluto_engine::agent::{BudgetKind, BudgetUsage, ToolStatus};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveContent {
+    Empty,
+    Spinner {
+        label: String,
+        detail: Option<SpinnerDetail>,
+    },
+    /// A provider has named a file-mutation tool but has not yet completed its
+    /// arguments, so it cannot be approved or executed. Volatile only: this
+    /// must never become transcript history.
+    ToolCallPreparation(PreparingCall),
+    Markdown(String),
+    Reasoning(ReasoningState),
+    /// A compact record of reasoning that was collapsed when answer tokens
+    /// arrived. Keeping it cemented avoids rendering the same thought both as
+    /// a full live window and as a receipt.
+    ThoughtReceipt(Duration),
+    /// Volatile compact activity. The complete call chronology remains in the
+    /// value so a receipt can be expanded without consulting the engine.
+    Activity(ActivityState),
+    /// A settled compact activity receipt. It is append-only like every other
+    /// cemented transcript item; expansion adds a new companion item.
+    ActivityReceipt(ActivityState),
+    ActivityExpanded(ActivityState),
+    ToolComplete {
+        name: String,
+        args: String,
+        output: String,
+        status: ToolStatus,
+    },
+    /// A user-requested full re-render of a previously truncated tool's output
+    /// (see `Screen::expand_latest` / `Screen::expand_tool`). Always
+    /// cemented as a NEW item — the truncated `ToolComplete` original is never
+    /// mutated. Its body renders in both layouts (explicit override of zen's
+    /// summary-only rule). No `status`: the `↳` header is neutral; the
+    /// original summary line already carries ✓/✗.
+    ToolExpanded {
+        name: String,
+        args: String,
+        output: String,
+    },
+    /// A user-requested full re-render of a reasoning block that the scrolling
+    /// window clipped (see `Screen::expand_latest`). Cemented as a NEW item
+    /// beneath the window, showing the thought from its beginning. Like
+    /// `ToolExpanded` it renders in both layouts — an explicit request beats
+    /// zen's "no reasoning" rule.
+    ReasoningExpanded(String),
+    /// Three or more successful calls to the same groupable tool, dispatched in
+    /// one batch and cemented as a single block instead of one block each (see
+    /// `Screen::flush_batch`). Never live: a group only exists once its whole
+    /// batch has settled, so it is built at cement time and never revised.
+    ///
+    /// A distinct variant rather than a `ToolComplete` with a synthetic output,
+    /// because `toolview`'s `tool_view`/`is_truncated` are keyed on
+    /// `(name, output)` and would have to parse a fabricated payload — and
+    /// because it keeps "a group exists only where a batch existed" structural,
+    /// so `restore` cannot invent one.
+    ToolGroup {
+        name: String,
+        /// At least `toolview::GROUP_MIN` members, in dispatch order.
+        members: Vec<ToolGroupMember>,
+    },
+    /// The expansion companion for a `ToolGroup` — same append-only contract as
+    /// [`LiveContent::ToolExpanded`]: a NEW cemented item, original untouched.
+    ToolGroupExpanded {
+        name: String,
+        members: Vec<ToolGroupMember>,
+    },
+    Error(String),
+    /// The result of rejecting a tool call, kept live until the agent emits
+    /// the next durable event so the composer can show the compact feedback
+    /// prompt without turning the rejection into ordinary transcript text.
+    ApprovalRejected {
+        name: String,
+        args: String,
+    },
+    /// A prompt turn that stopped because one budget dimension ran out.
+    ///
+    /// Structured, not pre-formatted: a block needs the dimension, the numbers,
+    /// and the recovery line as separate fields, and `LiveContent::Notice`
+    /// cannot carry them. Keeping the payload typed is also what keeps the
+    /// words out of `screen::agent` — the module that decides a turn stopped
+    /// must not own how that is said.
+    ///
+    /// Only reachable with the `terminal-blocks` experiment on; with it off,
+    /// `Screen::on_budget_exhausted` still cements the shipped `Notice`.
+    BudgetExhausted {
+        kind: BudgetKind,
+        limit: u64,
+        usage: BudgetUsage,
+    },
+    /// A durable turn-status remark, such as an empty provider response or an
+    /// explicit interruption. Rendered in [`Theme::muted`], not as an error.
+    /// Unlike `Error`, which lives in the live region, this cements on arrival
+    /// so the explanation cannot vanish when the composer is restored.
+    Notice(String),
+    Echo(String),
+    /// The durable first record of a terminal session. It is cemented before
+    /// resumed history so resize replay can retain identity and orientation.
+    SessionHeader {
+        session_id: String,
+        model: String,
+        tip: String,
+    },
+    /// A compact, append-only notification for a session preference change.
+    SessionUpdate(String),
+}
+
+/// Provider/model context attached only to the in-flight LLM spinner. Elapsed
+/// time belongs to `Screen`: the same detail can survive a transition back to
+/// the spinner, while the clock must be derived from the current render tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpinnerDetail {
+    pub provider: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityCall {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) args: String,
+    pub(crate) output: String,
+    pub(crate) status: Option<ToolStatus>,
+    /// The workspace the call ran under, so its row can drop the prefix every
+    /// path in the session shares. Carried per call rather than read at render
+    /// time because a restored session's rows belong to whatever workspace
+    /// they were made in, which need not be the current one.
+    pub(crate) workspace_root: Option<std::sync::Arc<std::path::Path>>,
+}
+
+impl ActivityCall {
+    /// Whether this call renders a row of its own.
+    ///
+    /// `update_plan` does not while it is in flight or once it has succeeded:
+    /// the live task panel is its rendering, and a row would restate a list the
+    /// reader can already see. A failed or cancelled one does — the panel did
+    /// not update, so the row is the only report of it.
+    pub(crate) fn is_rail_visible(&self) -> bool {
+        !is_hidden_task_update(&self.name, self.status)
+    }
+}
+
+/// Keyed on `(name, status)` alone, deliberately.
+///
+/// This runs for every call, at three sites, on every repaint — the fold, the
+/// rail's visible count, and the receipt. An earlier version also deserialized
+/// the output to confirm it was a well-formed report, which put a `PlanReport`
+/// parse and its allocations on the 80ms repaint path once per call per site.
+/// The parse bought only the case of a *successful* call whose output is not a
+/// report, which the engine cannot produce — `update_plan` returns a serialized
+/// `PlanReport` or an error — and which `Screen::accept_task_list` already
+/// warns about if a foreign transcript ever supplies one.
+///
+/// Deriving rather than storing keeps a restored session classifying old calls
+/// exactly as this one does.
+pub(crate) fn is_hidden_task_update(name: &str, status: Option<ToolStatus>) -> bool {
+    toolview::KnownTool::parse(name) == Some(toolview::KnownTool::UpdatePlan)
+        && match status {
+            None | Some(ToolStatus::Ok) => true,
+            Some(ToolStatus::Err | ToolStatus::Cancelled) => false,
+        }
+}
+
+/// A safe-to-render phase before a tool call has complete arguments or may be
+/// dispatched. This is intentionally closed: adding another pre-execution
+/// status must choose its own rendering and lifecycle rather than reusing the
+/// file-mutation wording by accident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCallPreparation {
+    FileMutation,
+}
+
+/// One in-flight tool call whose arguments are still streaming.
+///
+/// The class stays closed above and remains what chooses the wording; this
+/// carries the volatile numbers beside it. `started_tick` lives in the payload
+/// rather than on `Screen` so the meter measures *this* preparation: the turn
+/// clock and the phase clock both include whatever reasoning preceded the call,
+/// and a second call in the same batch needs its own zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparingCall {
+    pub(crate) class: ToolCallPreparation,
+    /// The wire name assembled so far. May be partial, and is classified by
+    /// the renderer — the screen never turns it into words itself.
+    pub(crate) tool: String,
+    /// Bytes of argument JSON received so far. Never the arguments.
+    pub(crate) args_bytes: usize,
+    /// Turn-relative tick at which this preparation opened.
+    pub(crate) started_tick: usize,
+}
+
+impl PreparingCall {
+    pub(in crate::ui) fn new(
+        class: ToolCallPreparation,
+        tool: String,
+        args_bytes: usize,
+        started_tick: usize,
+    ) -> Self {
+        Self {
+            class,
+            tool,
+            args_bytes,
+            started_tick,
+        }
+    }
+
+    /// Fold a fresh draft for the same tool into an open preparation, keeping
+    /// its original start. A different tool is a new call and must reset the
+    /// clock, so this reports whether it absorbed the update.
+    pub(in crate::ui) fn absorb(&mut self, tool: &str, args_bytes: usize) -> bool {
+        if self.tool != tool {
+            return false;
+        }
+        // The provider re-sends a growing prefix, but a heartbeat can also
+        // arrive out of order behind a retry; never let the meter run backwards.
+        self.args_bytes = self.args_bytes.max(args_bytes);
+        true
+    }
+
+    /// How long this preparation has been open, given the current turn tick.
+    pub(crate) fn elapsed(&self, tick: usize) -> Duration {
+        TICK_INTERVAL.saturating_mul(
+            u32::try_from(tick.saturating_sub(self.started_tick)).unwrap_or(u32::MAX),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityState {
+    pub(crate) reasoning: ReasoningState,
+    pub(crate) calls: Vec<ActivityCall>,
+    /// A safe, bounded status for a file tool whose arguments are still
+    /// streaming. It is cleared before the real call enters `calls` and is
+    /// deliberately excluded from `has_content`, so it can never cement as a
+    /// fictional tool result.
+    pub(crate) preparing: Option<PreparingCall>,
+    /// The first complete reasoning sentence is stable for the whole segment.
+    /// The reasoning state remains mutable because verbose expansion shows its
+    /// latest sentence, but the compact rail must not churn while tools run.
+    pub(crate) heading: Option<String>,
+}
+
+impl ActivityState {
+    pub(in crate::ui) fn new() -> Self {
+        Self {
+            reasoning: ReasoningState::new(String::new()),
+            calls: Vec::new(),
+            preparing: None,
+            heading: None,
+        }
+    }
+
+    /// A rail reopened after its predecessor cemented at a batch boundary.
+    /// It inherits the heading so the reader sees one continuing task, but not
+    /// the reasoning, which now belongs to the cemented receipt.
+    pub(in crate::ui) fn resumed(heading: Option<String>) -> Self {
+        Self {
+            reasoning: ReasoningState::new(String::new()),
+            calls: Vec::new(),
+            preparing: None,
+            heading,
+        }
+    }
+
+    pub(crate) fn push_reasoning(&mut self, chunk: &str) {
+        self.reasoning.push_str(chunk);
+        if self.heading.is_none() {
+            self.heading = first_complete_headline(self.reasoning.text());
+        }
+    }
+
+    /// Whether the compact record has received provider reasoning. Renderers
+    /// use this phase fact without copying the reasoning body into status
+    /// chrome, where it would defeat compact activity's disclosure policy.
+    pub(crate) fn has_reasoning(&self) -> bool {
+        !self.reasoning.text().trim().is_empty()
+    }
+
+    pub(in crate::ui) fn has_content(&self) -> bool {
+        self.has_reasoning() || self.calls.iter().any(ActivityCall::is_rail_visible)
+    }
+}
+
+/// Compact activity is independent from the transcript/zen chrome grammar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ActivityDetail {
+    #[default]
+    Compact,
+    Verbose,
+}
+
+impl ActivityDetail {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Verbose => "verbose",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "compact" => Some(Self::Compact),
+            "verbose" => Some(Self::Verbose),
+            _ => None,
+        }
+    }
+}
+
+/// One call folded into a [`LiveContent::ToolGroup`]. No `status`: only
+/// successful calls are ever grouped, so a group's marker is unconditionally ✓
+/// and a failure always keeps its own row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolGroupMember {
+    pub(crate) args: String,
+    pub(crate) output: String,
+}
+
+/// Incrementally derived presentation state for an unstructured reasoning
+/// stream. The parser advances only when chunks arrive; ordinary render ticks
+/// read the cached headline without rescanning the full thought.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasoningState {
+    text: String,
+    headline: Option<String>,
+    scan_position: usize,
+    candidate_start: usize,
+}
+
+impl ReasoningState {
+    pub(crate) fn new(chunk: String) -> Self {
+        let mut state = Self {
+            text: String::new(),
+            headline: None,
+            scan_position: 0,
+            candidate_start: 0,
+        };
+        state.push_str(&chunk);
+        state
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn headline(&self) -> Option<&str> {
+        self.headline.as_deref()
+    }
+
+    pub(crate) fn push_str(&mut self, chunk: &str) {
+        self.text.push_str(chunk);
+        while self.scan_position < self.text.len() {
+            let current = self.text[self.scan_position..]
+                .chars()
+                .next()
+                .expect("scan position is a character boundary");
+            let next = self.scan_position + current.len_utf8();
+
+            if current == '\n' {
+                self.commit(self.candidate_start, self.scan_position);
+                self.candidate_start = next;
+            } else if current.is_whitespace() {
+                let candidate = self.text[self.candidate_start..self.scan_position].trim_end();
+                if matches!(candidate.chars().next_back(), Some('.' | '!' | '?')) {
+                    self.commit(self.candidate_start, self.scan_position);
+                    self.candidate_start = next;
+                }
+            }
+            self.scan_position = next;
+        }
+    }
+
+    fn commit(&mut self, start: usize, end: usize) {
+        let normalized = normalize_headline(&self.text[start..end]);
+        if !normalized.is_empty() {
+            self.headline = Some(normalized);
+        }
+    }
+}
+
+impl From<String> for ReasoningState {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for ReasoningState {
+    fn from(value: &str) -> Self {
+        Self::new(value.to_string())
+    }
+}
+
+fn normalize_headline(source: &str) -> String {
+    let normalized = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut headline = normalized.as_str();
+    while let Some((marker, rest)) = headline.split_once(' ') {
+        let markdown_marker = marker.chars().all(|character| character == '#')
+            || matches!(marker, "-" | "*" | "+" | ">");
+        if !markdown_marker {
+            break;
+        }
+        headline = rest.trim_start();
+    }
+    headline.to_string()
+}
+
+/// Find the first sentence boundary in the accumulated reasoning. The verbose
+/// reasoning state intentionally keeps its latest headline, so the compact
+/// segment needs this small forward-only view to avoid losing the first
+/// sentence when one provider chunk contains several.
+pub(crate) fn first_complete_headline(text: &str) -> Option<String> {
+    let mut candidate_start = 0;
+    for (index, character) in text.char_indices() {
+        if character == '\n' {
+            let candidate = normalize_headline(&text[candidate_start..index]);
+            if is_work_headline(&candidate) {
+                return Some(candidate);
+            }
+            candidate_start = index + character.len_utf8();
+        } else if character.is_whitespace() {
+            let candidate = text[candidate_start..index].trim_end();
+            if matches!(candidate.chars().next_back(), Some('.' | '!' | '?')) {
+                candidate_start = index + character.len_utf8();
+                let normalized = normalize_headline(candidate);
+                if is_work_headline(&normalized) {
+                    return Some(normalized);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether a reasoning sentence describes the *work* rather than the request.
+///
+/// Models routinely open by narrating the prompt back — "The user is asking me
+/// to solve fibonacci in typescript." — and because the heading is pinned for
+/// the whole segment, such a sentence would sit above the rail restating what
+/// was already typed one line above it. Skipping these lets the pin land on the
+/// first sentence that says something the user does not already know.
+fn is_work_headline(candidate: &str) -> bool {
+    // The sentence splitter breaks on `. `, which a period inside a quoted
+    // string also matches, so a rejected sentence can be followed by a
+    // fragment of itself — `fix that".` from a model quoting the prompt back.
+    // A heading has to look like a sentence someone wrote: it starts with a
+    // capital and says more than one word. This also drops bare
+    // acknowledgements such as `Good.`, which are sentences but not headings.
+    let mut characters = candidate.chars();
+    if !characters
+        .next()
+        .is_some_and(|character| character.is_uppercase())
+    {
+        return false;
+    }
+    if candidate.split_whitespace().count() < 2 {
+        return false;
+    }
+    const REQUEST_OPENERS: [&str; 6] = [
+        "the user ",
+        "user is ",
+        "user wants ",
+        "the request ",
+        "they want ",
+        "they are asking ",
+    ];
+    let lowered = candidate.to_lowercase();
+    !REQUEST_OPENERS
+        .iter()
+        .any(|opener| lowered.starts_with(opener))
+}
+
+impl LiveContent {
+    /// Whether this block shows less than it holds, and so carries a `#n`
+    /// ordinal and an expand hint. The single definition used by `/expand`
+    /// selection, ordinal numbering, and the renderer.
+    ///
+    /// Three ways to hold back content: a completed tool whose body exceeds its
+    /// render budget, one whose headline elided a long target (a `bash` command
+    /// past `toolview::MAX_TARGET_COLUMNS`), and a group, which hides the bodies
+    /// of every call it folded. A group needs no predicate — it is never smaller
+    /// than `toolview::GROUP_MIN`, so it always hides at least three outputs.
+    ///
+    /// Both tool routes are width-free, which is the invariant that keeps
+    /// `/expand <n>` numbering stable across a resize.
+    pub(crate) fn is_expandable_tool(&self) -> bool {
+        match self {
+            LiveContent::ToolComplete {
+                name, args, output, ..
+            } => is_truncated(name, args, output),
+            LiveContent::ToolGroup { .. } => true,
+            LiveContent::ActivityReceipt(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether this is a reasoning block the 3-row window can clip, and so a
+    /// candidate for `ctrl+o`. The renderer's window is width-dependent and the
+    /// model is width-free, so this asks the width-free question the model can
+    /// answer soundly: does the text overflow the window even at the narrowest
+    /// width a transcript renders at? Wrapping only ever produces fewer rows as
+    /// the terminal widens, so a `false` here means "never clipped, at any
+    /// width" — never a thought silently stuck behind a key that does nothing.
+    pub(crate) fn is_clippable_reasoning(&self) -> bool {
+        match self {
+            LiveContent::Reasoning(reasoning) => {
+                super::policy::reasoning_may_clip(reasoning.text())
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The expansion companion for a clipped block, or `None` for a block that
+/// shows everything it holds. Shared by `ctrl+o` and `/expand <n>` so the two
+/// entry points cannot disagree about what expanding something produces.
+pub(crate) fn expansion_of(content: &LiveContent) -> Option<LiveContent> {
+    match content {
+        LiveContent::ToolComplete {
+            name, args, output, ..
+        } => Some(LiveContent::ToolExpanded {
+            name: name.clone(),
+            args: args.clone(),
+            output: output.clone(),
+        }),
+        LiveContent::ToolGroup { name, members } => Some(LiveContent::ToolGroupExpanded {
+            name: name.clone(),
+            members: members.clone(),
+        }),
+        LiveContent::Reasoning(reasoning) => {
+            Some(LiveContent::ReasoningExpanded(reasoning.text().to_string()))
+        }
+        LiveContent::ActivityReceipt(activity) => {
+            Some(LiveContent::ActivityExpanded(activity.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Where a cemented block sits in its turn's rail — the `╭─ │ ╰` gutter that
+/// ties one `AgentEvent::ToolBatch` roster together.
+///
+/// `None` for anything that stands on its own: a lone call, streamed text, an
+/// expansion companion, a restored transcript. A rail exists only where a batch
+/// cemented two or more blocks at once, which is also the only moment the whole
+/// roster is known (see `Screen::flush_batch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rail {
+    /// The first block, under a `╭─ {calls} calls` header. Counts *calls*, not
+    /// blocks: a turn that read four files and searched twice says `6 calls`
+    /// however many of those collapsed into a group.
+    Opening {
+        calls: usize,
+    },
+    Inside,
+    Closing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CementedItem {
+    pub(crate) id: u64,
+    pub(crate) content: LiveContent,
+    /// Set only by `flush_batch`; see [`Rail`].
+    pub(crate) rail: Option<Rail>,
+}
+
+impl CementedItem {
+    /// A block with no turn rail — everything but a multi-block batch.
+    pub(crate) fn new(id: u64, content: LiveContent) -> Self {
+        Self {
+            id,
+            content,
+            rail: None,
+        }
+    }
+
+    /// Whether this block continues the rail its predecessor opened, and so
+    /// must not be pushed away from it by the usual one-row block separator.
+    pub(crate) fn continues_rail(&self) -> bool {
+        matches!(self.rail, Some(Rail::Inside | Rail::Closing))
+    }
+}
+
+/// Byte offset of the last point in `markdown` that can be cut without
+/// changing how either side renders, or `None` when there is no such point.
+///
+/// Only a blank line qualifies, and only when it is outside a fenced code block
+/// and the content resuming after it does not open a list. A blank line inside
+/// a fence is ordinary code; a blank line before a list item may be separating
+/// the items of one loose list, and cutting there restarts its numbering.
+///
+/// A trailing blank line is never a boundary: the stream has not yet shown what
+/// follows it, and that could be the header of a table whose body would then
+/// land on the other side of the cut.
+pub(crate) fn paragraph_boundary(markdown: &str) -> Option<usize> {
+    let mut fenced = false;
+    let mut boundary = None;
+    let mut candidate = None;
+    let mut offset = 0usize;
+    for line in markdown.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            candidate = None;
+        } else if trimmed.is_empty() {
+            if !fenced {
+                // Later blank lines supersede earlier ones: cut as late as
+                // possible so the live tail stays small.
+                candidate = Some(offset + line.len());
+            }
+        } else if let Some(at) = candidate.take() {
+            // The first content after a blank line is what decides whether that
+            // blank line was safe to cut at.
+            if !opens_list_item(trimmed) {
+                boundary = Some(at);
+            }
+        }
+        offset += line.len();
+    }
+    boundary
+}
+
+/// Whether `line` opens a bulleted or numbered list item.
+fn opens_list_item(line: &str) -> bool {
+    if ["- ", "* ", "+ "].iter().any(|dash| line.starts_with(dash)) {
+        return true;
+    }
+    line.split_once(". ").is_some_and(|(ordinal, _)| {
+        !ordinal.is_empty() && ordinal.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+/// A dispatched tool call that has not resolved yet.
+///
+/// Keyed by the engine's call id, because `spawn_tool_task` runs calls
+/// concurrently. A single in-flight slot cannot represent that: a second
+/// dispatch orphaned the first as a spinner row that never resolved, the first result
+/// was cemented under the second call's name and arguments, and the second
+/// result — finding nothing to pair with — was discarded silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunningTool {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) args: String,
+    /// Dispatch ordinal, so a held batch can cement in the order the model
+    /// asked for rather than the order the calls happened to finish in.
+    pub(crate) seq: u64,
+}
+
+/// A call that has resolved but is being held until its batch closes.
+///
+/// Cement is written to scrollback once and never revised, so a group cannot be
+/// assembled from rows already written: every result of a groupable batch waits
+/// here until the roster is complete and `flush_batch` can decide what collapses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SettledTool {
+    pub(crate) seq: u64,
+    pub(crate) name: String,
+    pub(crate) args: String,
+    pub(crate) output: String,
+    pub(crate) status: ToolStatus,
+    /// Cleared when the result could not be paired with its dispatch, which
+    /// keeps it out of any group — a call whose arguments are unknown cannot
+    /// contribute a target to a group's summary line.
+    pub(crate) groupable: bool,
+}
+
+/// One row of the in-flight tool display: either a single call, or a collapsed
+/// count of calls to the same tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LiveToolRow {
+    Individual { name: String, args: String },
+    Group { name: String, count: usize },
+}

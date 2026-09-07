@@ -1,11 +1,28 @@
-//! `Palette` — the open slash-command palette and the last command parse
-//! error. The invariant "open iff input starts with `/`" is reconciled
-//! centrally by `Screen::refresh_palette`, so the palette never carries its
-//! own stale view of what was typed.
+//! Slash-command completion owned by the composer.
+//!
+//! Input text and palette state are one invariant: editing a slash command
+//! must update the candidates, and recalling or completing text must update the
+//! palette. Keeping this implementation below `Composer` prevents a second
+//! mutable owner from drifting away from the input buffer.
 
 use crate::ui::command::{CommandParseError, CommandRegistry, CompletionItem};
+use crate::ui::screen::statusline::StatusLine;
 
-use super::{PaletteState, StatusLine};
+/// Cursor state for the open slash-command palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteState {
+    /// Path of groups (or the command path while selecting an enum value).
+    pub path: crate::ui::command::CommandPath,
+    /// Index into the current filtered candidate list.
+    pub selected: usize,
+    /// Stable row identity retained across filtering and refreshes.
+    pub selected_key: Option<CompletionItem>,
+    /// Command whose enum values are currently being completed.
+    pub argument_command: Option<crate::ui::command::CommandId>,
+    /// True when Esc explicitly hid the palette for the current input.
+    pub dismissed: bool,
+    pub statusline_editor: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Palette {
@@ -108,12 +125,6 @@ impl Palette {
 
     /// Move the palette selection by `delta`, wrapping at both ends. No-op when
     /// the palette is closed or nothing matches.
-    ///
-    /// The current index is read out before the mutable borrow is taken: the
-    /// candidate list is derived from `&self`, which is why this was previously
-    /// written as an `is_none` check followed by two `expect("guarded above")`
-    /// re-assertions of it. Binding the value instead of the palette lets the
-    /// borrows stay disjoint without either.
     pub(crate) fn step(&mut self, registry: &CommandRegistry, input: &str, delta: isize) {
         if self.is_statusline_editor() {
             self.move_selection(delta);

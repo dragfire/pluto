@@ -20,7 +20,10 @@ use crate::ui::components::palette::PaletteBehavior;
 use crate::ui::contract::{Effects, Key, Reducer, UiCommand, UiEffect, UiEvent, PlutoEvent};
 use crate::ui::header_tips::HeaderTips;
 use crate::ui::modal::Modal;
-use crate::ui::screen::{ActivityDetail, ApprovalAction, Screen, StatusLineConfig, UiLayout};
+use crate::ui::modal::approval::ApprovalAction;
+use crate::ui::screen::statusline::{StatusLineConfig, UiLayout};
+use crate::ui::screen::{Screen, selection::ModelSwitchError};
+use crate::ui::transcript::ActivityDetail;
 use crate::ui::view;
 use pluto_tui::frame::EmissionState;
 use pluto_tui::geometry::inline_content_width;
@@ -78,7 +81,8 @@ impl UiState {
             self.model.set_layout(layout);
         }
         self.model
-            .set_statusline(StatusLineConfig::from_labels_with_order(
+            .statusline_state_mut()
+            .set_config(StatusLineConfig::from_labels_with_order(
                 defaults.statusline,
                 defaults.statusline_order,
             ));
@@ -90,24 +94,24 @@ impl UiState {
     /// Apply the resolved context-window size to the meter. Bootstrap-time,
     /// like `apply_config`.
     pub fn set_context_limit(&mut self, tokens: u32) {
-        self.model.set_context_limit(tokens);
+        self.model.tokens_mut().set_context_limit(tokens);
     }
 
     /// Record the active agent name. Bootstrap-time write; every later change
     /// goes through `AgentEvent::AgentSwitchAccepted`.
     pub fn set_agent(&mut self, name: String) {
-        self.model.set_agent(name);
+        self.model.selection_mut().set_agent(name);
     }
 
     pub fn set_agent_catalog(&mut self, agents: Vec<crate::ui::agent_picker::AgentChoice>) {
-        self.model.set_agent_catalog(agents);
+        self.model.selection_mut().set_agent_catalog(agents);
     }
 
     pub fn set_provider_catalog(
         &mut self,
         providers: Vec<crate::ui::provider_setup::ProviderOption>,
     ) {
-        self.model.set_provider_catalog(providers);
+        self.model.selection_mut().set_provider_catalog(providers);
     }
 
     /// Record the active model id (status line + `default_model` persistence).
@@ -117,7 +121,7 @@ impl UiState {
     }
 
     pub fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>) {
-        self.model.set_reasoning_effort(effort);
+        self.model.selection_mut().set_reasoning_effort(effort);
     }
 
     pub fn set_auto_approve(&mut self, enabled: bool) {
@@ -129,7 +133,11 @@ impl UiState {
     }
 
     pub fn mark_model_listing(&mut self, models: &BTreeMap<String, ModelDescriptor>) {
-        self.model.mark_model_listing(models);
+        let listed = {
+            let model = self.model.selection().model();
+            model.is_empty() || models.contains_key(model)
+        };
+        self.model.model_refresh_mut().mark_listing(listed);
     }
 
     pub fn set_model_provider_names(&mut self, providers: Vec<String>) {
@@ -137,7 +145,7 @@ impl UiState {
     }
 
     pub fn set_model_refresh_enabled(&mut self, enabled: bool) {
-        self.model.set_model_refresh_enabled(enabled);
+        self.model.model_refresh_mut().set_enabled(enabled);
     }
 
     pub fn begin_model_refresh(&mut self) {
@@ -155,7 +163,7 @@ impl UiState {
     /// Cement a bootstrap-time line under the session header — what the
     /// provider registry found, and what it could not build.
     pub fn note_session(&mut self, message: &str) {
-        self.model.note_session(message);
+        self.model.cement_session_update(message.to_string());
     }
 
     /// Start the session unconfigured: refuse prompts and open the provider
@@ -183,7 +191,11 @@ impl UiState {
     ) {
         self.registry = registry;
         self.model.set_model_catalog(models);
-        self.model.mark_model_listing(models);
+        let listed = {
+            let model = self.model.selection().model();
+            model.is_empty() || models.contains_key(model)
+        };
+        self.model.model_refresh_mut().mark_listing(listed);
         self.model.finish_provider_onboarding();
     }
 
@@ -198,7 +210,11 @@ impl UiState {
     ) {
         self.registry = registry;
         self.model.set_model_catalog(models);
-        self.model.mark_model_listing(models);
+        let listed = {
+            let model = self.model.selection().model();
+            model.is_empty() || models.contains_key(model)
+        };
+        self.model.model_refresh_mut().mark_listing(listed);
     }
 
     /// Seed a resumed session's transcript onto a fresh model. Like
@@ -297,7 +313,7 @@ impl UiState {
         let effects = match event {
             UiEvent::Key(key) => self.reduce_key(key, now),
             UiEvent::Paste(text) => {
-                self.model.clear_exit_confirmation();
+                self.model.composer_mut().clear_exit_confirmation();
                 self.reduce_paste(text)
             }
             UiEvent::Resize { width, height } => {
@@ -305,7 +321,7 @@ impl UiState {
                 Vec::new()
             }
             UiEvent::Tick => {
-                self.model.expire_exit_confirmation(now);
+                self.model.composer_mut().expire_exit_confirmation(now);
                 // Two clocks, deliberately. `now` is monotonic and answers
                 // "has this deadline passed"; catalog freshness is a
                 // wall-clock age carried across launches in `models.toml`,
@@ -313,8 +329,9 @@ impl UiState {
                 // keeps every frame reading one instant instead of each row
                 // sampling its own.
                 self.model
+                    .model_refresh_mut()
                     .observe_now(crate::ui::screen::model_refresh::wall_clock_unix());
-                if self.model.is_busy() {
+                if self.model.turn().is_busy() {
                     self.model.tick();
                 }
                 Vec::new()
@@ -326,7 +343,7 @@ impl UiState {
             .iter()
             .any(|effect| matches!(effect, UiEffect::Quit | UiEffect::LaunchSession(_)))
         {
-            self.model.cement_task_list_on_exit();
+            self.model.cement_task_list();
         }
         effects
     }
@@ -338,11 +355,12 @@ impl UiState {
     /// order (input first, then palette).
     fn reduce_key(&mut self, key: Key, now: Instant) -> Effects {
         if key == Key::Ctrl('c') {
-            if self.model.exit_confirmation_active(now) {
-                self.model.clear_exit_confirmation();
+            if self.model.composer().exit_confirmation_active(now) {
+                self.model.composer_mut().clear_exit_confirmation();
                 return vec![UiEffect::Quit];
             }
             self.model
+                .composer_mut()
                 .arm_exit_confirmation(now + EXIT_CONFIRMATION_WINDOW);
             return Vec::new();
         }
@@ -350,32 +368,45 @@ impl UiState {
         // A double press is a deliberate gesture. Any other user key cancels
         // the armed exit, while asynchronous agent/timer/resize traffic does
         // not make the gesture unreliable under a busy stream.
-        self.model.clear_exit_confirmation();
+        self.model.composer_mut().clear_exit_confirmation();
 
         // One precedence, shared with the renderer: keys go to whatever
         // `ui::modal` says is in front. Asking `overlay()` and `approval()` in
         // sequence here is what let this routing disagree with `view::layout`,
         // delivering Enter to a picker the user could not see.
-        match self.model.active_modal() {
+        match self.model.modals().top() {
             Some(Modal::Overlay(_)) => return self.model.handle_overlay_key(key),
             Some(Modal::Approval(_)) => {
                 match key {
-                    Key::Up => self.model.move_approval(-1),
-                    Key::Down => self.model.move_approval(1),
+                    Key::Up => {
+                        if let Some(approval) = self.model.modals_mut().approval_mut() {
+                            approval.move_selection(-1);
+                        }
+                    }
+                    Key::Down => {
+                        if let Some(approval) = self.model.modals_mut().approval_mut() {
+                            approval.move_selection(1);
+                        }
+                    }
                     Key::Enter | Key::Char('y') | Key::Char('Y') => {
                         if matches!(key, Key::Char('y') | Key::Char('Y')) {
-                            self.model
-                                .select_approval(ApprovalAction::AllowOnce.index());
+                            if let Some(approval) = self.model.modals_mut().approval_mut() {
+                                approval.select(ApprovalAction::AllowOnce.index());
+                            }
                         }
                         return confirm_approval(&mut self.model);
                     }
                     Key::Esc | Key::Char('n') | Key::Char('N') => {
-                        self.model.select_approval(ApprovalAction::Reject.index());
+                        if let Some(approval) = self.model.modals_mut().approval_mut() {
+                            approval.select(ApprovalAction::Reject.index());
+                        }
                         return confirm_approval(&mut self.model);
                     }
                     Key::Char(character @ '1'..='4') => {
                         let index = character as usize - '1' as usize;
-                        self.model.select_approval(index);
+                        if let Some(approval) = self.model.modals_mut().approval_mut() {
+                            approval.select(index);
+                        }
                         return confirm_approval(&mut self.model);
                     }
                     Key::Char(_)
@@ -402,18 +433,18 @@ impl UiState {
             }
             None => {}
         }
-        if self.model.statusline_editor() {
+        if self.model.composer().statusline_editor() {
             return PaletteBehavior.handle(key, &mut self.model, &self.registry);
         }
-        if key == Key::Enter && self.model.input_chars() == "/statusline" {
+        if key == Key::Enter && self.model.composer().text() == "/statusline" {
             self.model.open_statusline_editor();
             return Vec::new();
         }
         match key {
-            Key::Esc if !self.model.palette_visible() => {
-                if self.model.is_cancelling() {
+            Key::Esc if !self.model.composer().palette_visible() => {
+                if self.model.turn().is_cancelling() {
                     Vec::new()
-                } else if self.model.is_busy() {
+                } else if self.model.turn().is_busy() {
                     self.model.begin_cancel();
                     vec![UiEffect::CancelAgent]
                 } else {
@@ -424,9 +455,22 @@ impl UiState {
             // below the overlay, approval, and statusline-editor guards above,
             // so BackTab inside the model picker still cycles providers and
             // BackTab at an approval prompt is still swallowed.
-            Key::BackTab => self.model.cycle_agent().into_iter().collect(),
+            Key::BackTab => self
+                .model
+                .selection()
+                .next_agent()
+                .and_then(|name| {
+                    self.model
+                        .prepare_overlay_effect(UiEffect::RequestAgentSwitch {
+                            name,
+                            persist: true,
+                        })
+                })
+                .into_iter()
+                .collect(),
             Key::Ctrl('l') => {
-                self.model.cycle_layout();
+                let layout = self.model.statusline_state().layout().cycle();
+                self.model.set_layout(layout);
                 vec![UiEffect::PersistPreferences]
             }
             Key::Ctrl('o') => {
@@ -439,7 +483,7 @@ impl UiState {
                 // Selecting a non-argument palette command can open a nested
                 // editor. Do not feed the opening key back into that editor;
                 // otherwise Enter opens and immediately submits it.
-                if self.model.statusline_editor() {
+                if self.model.composer().statusline_editor() {
                     return effects;
                 }
                 effects.extend(PaletteBehavior.handle(key, &mut self.model, &self.registry));
@@ -449,7 +493,7 @@ impl UiState {
     }
 
     fn reduce_paste(&mut self, text: String) -> Effects {
-        if matches!(self.model.active_modal(), Some(Modal::Overlay(_))) {
+        if matches!(self.model.modals().top(), Some(Modal::Overlay(_))) {
             // Bracketed paste arrives as one event rather than a stream of
             // `Key::Char`s. Route it through the active overlay or a pasted
             // credential would fall through to the composer and be cemented
@@ -459,18 +503,29 @@ impl UiState {
                 .flat_map(|character| self.model.handle_overlay_key(Key::Char(character)))
                 .collect();
         }
-        self.model.set_input_with_registry(
-            format!("{}{text}", self.model.input_chars()),
-            &self.registry,
+        let input = format!("{}{}", self.model.composer().text(), text);
+        let facts = crate::ui::command::availability::AvailabilityFacts::new(
+            self.model.turn().is_busy(),
+            self.model.turn().is_cancelling(),
         );
+        self.model
+            .composer_mut()
+            .set_input_with_registry(input, &self.registry, facts);
         Vec::new()
     }
 
     fn reduce_command(&mut self, command: UiCommand) -> Effects {
         match command {
             UiCommand::Prompt { text, .. } => {
-                self.model
-                    .set_input_with_registry(text.clone(), &self.registry);
+                let facts = crate::ui::command::availability::AvailabilityFacts::new(
+                    self.model.turn().is_busy(),
+                    self.model.turn().is_cancelling(),
+                );
+                self.model.composer_mut().set_input_with_registry(
+                    text.clone(),
+                    &self.registry,
+                    facts,
+                );
                 // Same effects as the direct submit path so the controller can
                 // centralize `runner.prompt`; the executor consults
                 // `PromptDispatch` to avoid double-submitting when the driver
@@ -484,7 +539,7 @@ impl UiState {
                 // The driver already cancelled the runner (mock pre-cancels);
                 // the UI only reconciles its model — no `CancelAgent` effect, or
                 // the executor would double-cancel.
-                self.model.cancel();
+                self.model.on_prompt_turn_cancelled();
                 Vec::new()
             }
             UiCommand::ProviderSetupFinished(result) => {
@@ -508,7 +563,7 @@ impl UiState {
                 // Only now does the row go. Dropping it optimistically on the
                 // keystroke would show a grant as revoked that the store still
                 // holds, and the next session would honor it.
-                self.model.on_grant_revoked(&id);
+                self.model.modals_mut().revoke_grant(&id);
                 Vec::new()
             }
             UiCommand::DiffScanned(outcomes) => {
@@ -543,14 +598,55 @@ fn reduce_agent(model: &mut Screen, event: AgentEvent) -> Effects {
             reasoning_effort,
             context_tokens,
         } => {
-            model.set_context_limit(context_tokens);
-            model
-                .accept_model_switch(id, reasoning_effort)
-                .into_iter()
-                .collect()
+            model.tokens_mut().set_context_limit(context_tokens);
+            match model
+                .selection_mut()
+                .accept_model_switch(id.clone(), reasoning_effort)
+            {
+                Ok(commit) => {
+                    model.model_refresh_mut().clear_no_longer_listed();
+                    // A session held open for want of a selection is now
+                    // complete: the engine accepted a model resolved through
+                    // the registry, which is the condition the block waited
+                    // on.
+                    if model.composer().block()
+                        == Some(crate::ui::screen::composer::PromptBlock::NoModel)
+                    {
+                        model.composer_mut().set_block(None);
+                    }
+                    model.cement_session_metadata_update(commit.persist);
+                    commit
+                        .persist
+                        .then_some(UiEffect::PersistPreferences)
+                        .into_iter()
+                        .collect()
+                }
+                Err(ModelSwitchError::MissingPending { id }) => {
+                    tracing::warn!(model = %id, "ignored model switch acknowledgement without a pending request");
+                    Vec::new()
+                }
+                Err(ModelSwitchError::Mismatched {
+                    requested,
+                    received,
+                }) => {
+                    tracing::warn!(%requested, accepted = %received, "ignored mismatched model switch acknowledgement");
+                    Vec::new()
+                }
+            }
         }
         AgentEvent::ModelSwitchRejected { id, reason } => {
-            model.reject_model_switch(&id, reason);
+            match model.selection_mut().reject_model_switch(&id) {
+                Ok(()) => model.cement_model_switch_rejection(&id, &reason),
+                Err(ModelSwitchError::MissingPending { id }) => {
+                    tracing::warn!(model = %id, "ignored model switch rejection without a pending request");
+                }
+                Err(ModelSwitchError::Mismatched {
+                    requested,
+                    received,
+                }) => {
+                    tracing::warn!(%requested, rejected = %received, "ignored mismatched model switch rejection");
+                }
+            }
             Vec::new()
         }
         AgentEvent::AgentSwitchAccepted { agent } => {
@@ -601,8 +697,10 @@ mod tests {
     use crate::ui::contract::{
         Key, PromptDispatch, Reducer, SessionLaunch, UiCommand, UiEffect, UiEvent, PlutoEvent,
     };
+    use crate::ui::modal::approval::ApprovalAction;
+    use crate::ui::screen::statusline::StatusLine;
     use crate::ui::screen::test_api::ScreenTestExt;
-    use crate::ui::screen::{ApprovalAction, CementedItem, LiveContent, StatusLine};
+    use crate::ui::transcript::{CementedItem, LiveContent};
     use crate::ui::view;
     use std::time::Duration;
     use pluto_engine::agent::{
@@ -644,7 +742,7 @@ mod tests {
         )));
 
         assert!(state.screen().approval().is_some());
-        assert_eq!(state.screen().live(), &LiveContent::Empty);
+        assert_eq!(state.screen().transcript().live(), &LiveContent::Empty);
         assert!(state.reduce(UiEvent::Key(Key::Char('x'))).is_empty());
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Char('y'))),
@@ -697,7 +795,7 @@ mod tests {
                 )))
                 .is_empty()
         );
-        assert_eq!(state.screen().agent(), "plan");
+        assert_eq!(state.screen().selection().agent(), "plan");
         assert!(state.screen().plan_handoff().is_none());
     }
 
@@ -723,7 +821,7 @@ mod tests {
             initial_prompt.markdown(),
             "## Implementation Plan\n\n1. **Edit** src/lib.rs.\n\n- Verify the change."
         );
-        assert_eq!(state.screen().agent(), "plan");
+        assert_eq!(state.screen().selection().agent(), "plan");
         assert!(state.screen().plan_handoff().is_none());
     }
 
@@ -733,8 +831,8 @@ mod tests {
         state.reduce(UiEvent::Key(Key::Char('3')));
 
         assert!(state.screen().plan_handoff().is_none());
-        assert_eq!(state.screen().input_chars(), "");
-        assert!(state.screen().cemented().iter().any(|item| matches!(
+        assert_eq!(state.screen().composer().text(), "");
+        assert!(state.screen().transcript().cemented().iter().any(|item| matches!(
             &item.content,
             LiveContent::Notice(message) if message == "What would you like to change in the plan?"
         )));
@@ -742,7 +840,7 @@ mod tests {
             state.reduce(UiEvent::Key(Key::Char('r'))),
             Vec::<UiEffect>::new()
         );
-        assert_eq!(state.screen().input_chars(), "r");
+        assert_eq!(state.screen().composer().text(), "r");
     }
 
     #[test]
@@ -750,7 +848,7 @@ mod tests {
         let mut state = state_with_completed_plan();
         assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
         assert!(state.screen().plan_handoff().is_none());
-        assert_eq!(state.screen().input_chars(), "");
+        assert_eq!(state.screen().composer().text(), "");
     }
 
     #[test]
@@ -780,15 +878,29 @@ mod tests {
         )));
 
         assert!(state.screen().plan_handoff().is_none());
-        assert!(state.screen().cemented().iter().any(|item| matches!(
-            &item.content,
-            LiveContent::Markdown(message)
-                if message == "## Summary\n\nThe plan is still being considered."
-        )));
-        assert!(!state.screen().cemented().iter().any(|item| matches!(
-            &item.content,
-            LiveContent::Notice(message) if message.contains("not finalized")
-        )));
+        assert!(
+            state
+                .screen()
+                .transcript()
+                .cemented()
+                .iter()
+                .any(|item| matches!(
+                    &item.content,
+                    LiveContent::Markdown(message)
+                        if message == "## Summary\n\nThe plan is still being considered."
+                ))
+        );
+        assert!(
+            !state
+                .screen()
+                .transcript()
+                .cemented()
+                .iter()
+                .any(|item| matches!(
+                    &item.content,
+                    LiveContent::Notice(message) if message.contains("not finalized")
+                ))
+        );
     }
 
     /// The name claims the prompt *explains*, so the body has to read the
@@ -1155,7 +1267,7 @@ mod tests {
         );
         assert_eq!(state.screen().pending_approval(), None);
         assert!(matches!(
-            state.screen().live(),
+            state.screen().transcript().live(),
             LiveContent::ApprovalRejected { .. }
         ));
     }
@@ -1166,8 +1278,8 @@ mod tests {
         state.screen_mut().set_input("hello");
         let effects = state.reduce(UiEvent::Key(Key::Enter));
         assert_eq!(effects, vec![UiEffect::SubmitPrompt("hello".to_string())]);
-        assert_eq!(state.screen().input_chars(), ""); // submit clears the buffer
-        assert!(state.screen().is_busy());
+        assert_eq!(state.screen().composer().text(), ""); // submit clears the buffer
+        assert!(state.screen().turn().is_busy());
     }
 
     #[test]
@@ -1186,7 +1298,7 @@ mod tests {
             vec![UiEffect::SubmitPrompt("hello".to_string())]
         );
         assert!(matches!(
-            state.screen().live(),
+            state.screen().transcript().live(),
             LiveContent::Spinner {
                 detail: Some(detail),
                 ..
@@ -1196,12 +1308,15 @@ mod tests {
         // The connection/tool portion of the turn is deliberately much older
         // than the reasoning window. The band reports the turn's own age; the
         // durable receipt must measure only the reasoning window.
-        state.screen_mut().set_tick(2_250);
+        state.screen_mut().turn_mut().set_tick(2_250);
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ReasoningChunk(
             "Inspecting the workspace.".into(),
         ))));
-        assert!(matches!(state.screen().live(), LiveContent::Reasoning(_)));
-        state.screen_mut().set_tick(2_262);
+        assert!(matches!(
+            state.screen().transcript().live(),
+            LiveContent::Reasoning(_)
+        ));
+        state.screen_mut().turn_mut().set_tick(2_262);
         let frame = view::layout(state.screen(), 80, 24, &Theme::dark());
         assert!(
             frame
@@ -1219,14 +1334,25 @@ mod tests {
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
             "The answer is ready.".into(),
         ))));
-        assert!(matches!(state.screen().live(), LiveContent::Markdown(_)));
-        assert!(state.screen().cemented().iter().any(|item| matches!(
-            &item.content,
-            LiveContent::ThoughtReceipt(elapsed) if *elapsed == Duration::from_millis(960)
-        )));
+        assert!(matches!(
+            state.screen().transcript().live(),
+            LiveContent::Markdown(_)
+        ));
+        assert!(
+            state
+                .screen()
+                .transcript()
+                .cemented()
+                .iter()
+                .any(|item| matches!(
+                    &item.content,
+                    LiveContent::ThoughtReceipt(elapsed) if *elapsed == Duration::from_millis(960)
+                ))
+        );
         assert!(
             !state
                 .screen()
+                .transcript()
                 .cemented()
                 .iter()
                 .any(|item| matches!(&item.content, LiveContent::Reasoning(_)))
@@ -1247,17 +1373,18 @@ mod tests {
 
         state.screen_mut().set_input("hello");
         assert_eq!(state.reduce(UiEvent::Key(Key::Enter)), Vec::new());
-        assert_eq!(state.screen().input_chars(), "hello");
-        assert!(!state.screen().is_busy());
+        assert_eq!(state.screen().composer().text(), "hello");
+        assert!(!state.screen().turn().is_busy());
 
         let refusals = |state: &UiState| {
             state
                 .screen()
+                .transcript()
                 .cemented()
                 .iter()
                 .filter(|item| {
                     matches!(&item.content, LiveContent::SessionUpdate(message)
-                        if message == crate::ui::screen::ONBOARDING_PROMPT_REFUSED)
+                        if message == crate::ui::screen::composer::PromptBlock::NoProvider.refusal())
                 })
                 .count()
         };
@@ -1280,7 +1407,7 @@ mod tests {
         state.begin_provider_onboarding();
 
         assert!(state.screen().provider_setup().is_some());
-        assert!(state.screen().cemented().iter().any(|item| {
+        assert!(state.screen().transcript().cemented().iter().any(|item| {
             matches!(&item.content, LiveContent::SessionUpdate(message)
                 if message == "No model provider yet")
         }));
@@ -1303,7 +1430,7 @@ mod tests {
         state.begin_provider_onboarding();
         assert_eq!(
             state.screen().prompt_block(),
-            Some(crate::ui::screen::PromptBlock::NoProvider)
+            Some(crate::ui::screen::composer::PromptBlock::NoProvider)
         );
 
         let models = std::collections::BTreeMap::from([(
@@ -1320,7 +1447,7 @@ mod tests {
 
         assert_eq!(
             state.screen().prompt_block(),
-            Some(crate::ui::screen::PromptBlock::NoModel),
+            Some(crate::ui::screen::composer::PromptBlock::NoModel),
             "a reload with nothing selected must not report the session ready"
         );
 
@@ -1357,8 +1484,8 @@ mod tests {
             };
             ids.push(request.id.clone());
         }
-        assert_eq!(state.screen().pending_steers().count(), 2);
-        assert!(state.screen().input_chars().is_empty());
+        assert_eq!(state.screen().composer().steers().count(), 2);
+        assert!(state.screen().composer().text().is_empty());
 
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::SteerRejected {
             id: ids[0].clone(),
@@ -1368,8 +1495,11 @@ mod tests {
             id: ids[1].clone(),
             reason: SteerRejection::PromptTurnCancelled,
         })));
-        assert_eq!(state.screen().input_chars(), "first steer\n\nsecond steer");
-        assert_eq!(state.screen().pending_steers().count(), 0);
+        assert_eq!(
+            state.screen().composer().text(),
+            "first steer\n\nsecond steer"
+        );
+        assert_eq!(state.screen().composer().steers().count(), 0);
     }
 
     #[test]
@@ -1384,7 +1514,7 @@ mod tests {
         };
         let id = request.id.clone();
 
-        assert!(!state.screen().cemented().iter().any(
+        assert!(!state.screen().transcript().cemented().iter().any(
             |item| matches!(&item.content, LiveContent::Echo(text) if text == "focus the parser")
         ));
         let pending =
@@ -1403,18 +1533,20 @@ mod tests {
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::SteerApplied {
             id,
         })));
-        assert_eq!(state.screen().pending_steers().count(), 0);
-        assert!(state.screen().cemented().iter().any(
+        assert_eq!(state.screen().composer().steers().count(), 0);
+        assert!(state.screen().transcript().cemented().iter().any(
             |item| matches!(&item.content, LiveContent::Echo(text) if text == "focus the parser")
         ));
         let answer = state
             .screen()
+            .transcript()
             .cemented()
             .iter()
             .position(|item| matches!(&item.content, LiveContent::Markdown(text) if text == "current answer"))
             .unwrap();
         let steer = state
             .screen()
+            .transcript()
             .cemented()
             .iter()
             .position(|item| matches!(&item.content, LiveContent::Echo(text) if text == "focus the parser"))
@@ -1439,10 +1571,10 @@ mod tests {
         let effects = state.reduce(UiEvent::Key(Key::Esc));
         assert_eq!(effects, vec![UiEffect::CancelAgent]);
         assert!(
-            state.screen().is_busy(),
+            state.screen().turn().is_busy(),
             "cancelling must still read as busy, not idle"
         );
-        assert!(state.screen().is_cancelling());
+        assert!(state.screen().turn().is_cancelling());
     }
 
     #[test]
@@ -1463,7 +1595,7 @@ mod tests {
             args: "sleep 30".into(),
         })));
         state.reduce(UiEvent::Key(Key::Esc));
-        assert!(state.screen().is_cancelling());
+        assert!(state.screen().turn().is_cancelling());
 
         state
             .screen_mut()
@@ -1475,11 +1607,11 @@ mod tests {
             "no SubmitPrompt effect must be emitted while cancelling"
         );
         assert_eq!(
-            state.screen().input_chars(),
+            state.screen().composer().text(),
             "second, typed while cancelling",
             "the composer must not silently clear text it refused to submit"
         );
-        assert!(state.screen().is_cancelling());
+        assert!(state.screen().turn().is_cancelling());
     }
 
     #[test]
@@ -1490,13 +1622,13 @@ mod tests {
         state.screen_mut().set_input("x");
         state.screen_mut().submit_input();
         state.reduce(UiEvent::Key(Key::Esc));
-        assert!(state.screen().is_cancelling());
+        assert!(state.screen().turn().is_cancelling());
 
         state.reduce(UiEvent::App(PlutoEvent::Agent(
             AgentEvent::PromptTurnCancelled,
         )));
-        assert!(!state.screen().is_busy());
-        assert!(!state.screen().is_cancelling());
+        assert!(!state.screen().turn().is_busy());
+        assert!(!state.screen().turn().is_cancelling());
 
         state.screen_mut().set_input("retry");
         let effects = state.reduce(UiEvent::Key(Key::Enter));
@@ -1515,13 +1647,13 @@ mod tests {
         state.screen_mut().set_input("x");
         state.screen_mut().submit_input();
         state.reduce(UiEvent::Key(Key::Esc));
-        assert!(state.screen().is_cancelling());
+        assert!(state.screen().turn().is_cancelling());
 
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::TextChunk(
             "tail end".to_string(),
         ))));
         assert!(
-            state.screen().is_cancelling(),
+            state.screen().turn().is_cancelling(),
             "a stray in-flight chunk must not downgrade Cancelling to Busy"
         );
         state.reduce(UiEvent::App(PlutoEvent::Agent(AgentEvent::ToolResult {
@@ -1531,7 +1663,7 @@ mod tests {
             status: ToolStatus::Cancelled,
         })));
         assert!(matches!(
-            &state.screen().live(),
+            &state.screen().transcript().live(),
             LiveContent::Spinner { label, .. } if label == "Cancelling"
         ));
 
@@ -1555,7 +1687,7 @@ mod tests {
             state.reduce(UiEvent::Key(Key::Esc)).is_empty(),
             "a second Escape before PromptTurnCancelled must not re-emit CancelAgent"
         );
-        assert!(state.screen().is_cancelling());
+        assert!(state.screen().turn().is_cancelling());
     }
 
     #[test]
@@ -1567,7 +1699,7 @@ mod tests {
                 .reduce_at(UiEvent::Key(Key::Ctrl('c')), now)
                 .is_empty()
         );
-        assert!(state.screen().exit_confirmation_visible());
+        assert!(state.screen().composer().exit_confirmation_visible());
         assert_eq!(
             state.reduce_at(
                 UiEvent::Key(Key::Ctrl('c')),
@@ -1575,7 +1707,7 @@ mod tests {
             ),
             vec![UiEffect::Quit]
         );
-        assert!(!state.screen().exit_confirmation_visible());
+        assert!(!state.screen().composer().exit_confirmation_visible());
     }
 
     #[test]
@@ -1584,7 +1716,7 @@ mod tests {
         let now = std::time::Instant::now();
         state.reduce_at(UiEvent::Key(Key::Ctrl('c')), now);
         state.reduce_at(UiEvent::Tick, now + super::EXIT_CONFIRMATION_WINDOW);
-        assert!(!state.screen().exit_confirmation_visible());
+        assert!(!state.screen().composer().exit_confirmation_visible());
         assert!(
             state
                 .reduce_at(
@@ -1593,7 +1725,7 @@ mod tests {
                 )
                 .is_empty()
         );
-        assert!(state.screen().exit_confirmation_visible());
+        assert!(state.screen().composer().exit_confirmation_visible());
     }
 
     #[test]
@@ -1610,13 +1742,13 @@ mod tests {
             })),
             now,
         );
-        assert!(state.screen().exit_confirmation_visible());
+        assert!(state.screen().composer().exit_confirmation_visible());
 
         state.reduce_at(UiEvent::Key(Key::Char('x')), now);
-        assert!(!state.screen().exit_confirmation_visible());
+        assert!(!state.screen().composer().exit_confirmation_visible());
         state.reduce_at(UiEvent::Key(Key::Ctrl('c')), now);
         state.reduce_at(UiEvent::Paste("paste".into()), now);
-        assert!(!state.screen().exit_confirmation_visible());
+        assert!(!state.screen().composer().exit_confirmation_visible());
     }
 
     #[test]
@@ -1626,8 +1758,8 @@ mod tests {
         state.screen_mut().submit_input();
 
         assert!(state.reduce(UiEvent::Key(Key::Ctrl('c'))).is_empty());
-        assert!(state.screen().is_busy());
-        assert!(!state.screen().is_cancelling());
+        assert!(state.screen().turn().is_busy());
+        assert!(!state.screen().turn().is_cancelling());
     }
 
     #[test]
@@ -1717,9 +1849,9 @@ mod tests {
             ))),
             vec![UiEffect::PersistPreferences]
         );
-        assert_eq!(state.screen().model(), "dragfire/gpt-5.4");
+        assert_eq!(state.screen().selection().model(), "dragfire/gpt-5.4");
         assert_eq!(
-            state.screen().reasoning_effort(),
+            state.screen().selection().reasoning_effort(),
             Some(ReasoningEffort::Xhigh)
         );
     }
@@ -1742,8 +1874,8 @@ mod tests {
 
         state.publish_model_catalog(registry, &models);
 
-        assert_eq!(state.screen().model(), "provider/missing");
-        assert!(state.screen().model_no_longer_listed());
+        assert_eq!(state.screen().selection().model(), "provider/missing");
+        assert!(state.screen().model_refresh().no_longer_listed());
     }
 
     /// Alt+S is the explicit session-only scope: it applies the highlighted
@@ -1906,7 +2038,7 @@ mod tests {
             Some("n")
         );
         assert!(
-            state.screen().input_chars().is_empty(),
+            state.screen().composer().text().is_empty(),
             "the key never reached the composer"
         );
     }
@@ -1961,14 +2093,14 @@ mod tests {
         ]);
         state.screen_mut().open_provider_setup();
 
-        assert!(state.screen().input_chars().is_empty());
+        assert!(state.screen().composer().text().is_empty());
         assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
         assert!(
             state
                 .reduce(UiEvent::Paste("sk-or-test".to_string()))
                 .is_empty()
         );
-        assert!(state.screen().input_chars().is_empty());
+        assert!(state.screen().composer().text().is_empty());
         assert_eq!(
             state
                 .screen()
@@ -2014,7 +2146,7 @@ mod tests {
         let pasted = "const first = 1;\nconst second = 2;\nsecond + first";
 
         assert!(state.reduce(UiEvent::Paste(pasted.to_string())).is_empty());
-        assert_eq!(state.screen().input_chars(), pasted);
+        assert_eq!(state.screen().composer().text(), pasted);
     }
 
     #[test]
@@ -2024,7 +2156,7 @@ mod tests {
 
         assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
         assert!(state.screen().overlay().is_none());
-        assert!(state.screen().input_chars().is_empty());
+        assert!(state.screen().composer().text().is_empty());
     }
 
     #[test]
@@ -2036,17 +2168,17 @@ mod tests {
             .screen_mut()
             .set_input_with_registry("/theme", &test_registry());
 
-        assert!(state.screen().palette_visible());
+        assert!(state.screen().composer().palette_visible());
         assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
-        assert!(!state.screen().palette_visible());
-        assert!(state.screen().is_busy());
-        assert!(!state.screen().is_cancelling());
+        assert!(!state.screen().composer().palette_visible());
+        assert!(state.screen().turn().is_busy());
+        assert!(!state.screen().turn().is_cancelling());
 
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Esc)),
             vec![UiEffect::CancelAgent]
         );
-        assert!(state.screen().is_cancelling());
+        assert!(state.screen().turn().is_cancelling());
     }
 
     #[test]
@@ -2057,9 +2189,9 @@ mod tests {
             .set_input_with_registry("/theme", &test_registry());
 
         assert!(state.reduce(UiEvent::Key(Key::Ctrl('c'))).is_empty());
-        assert!(state.screen().palette_visible());
-        assert_eq!(state.screen().input_chars(), "/theme");
-        assert!(state.screen().exit_confirmation_visible());
+        assert!(state.screen().composer().palette_visible());
+        assert_eq!(state.screen().composer().text(), "/theme");
+        assert!(state.screen().composer().exit_confirmation_visible());
     }
 
     #[test]
@@ -2116,7 +2248,7 @@ mod tests {
 
         assert!(first.is_some());
         assert!(second.is_none());
-        assert_eq!(state.screen().model(), "");
+        assert_eq!(state.screen().selection().model(), "");
         assert_eq!(
             state
                 .screen()
@@ -2156,7 +2288,7 @@ mod tests {
                 .map(|intent| intent.id.as_str()),
             Some("provider/requested")
         );
-        assert!(state.screen().cemented().is_empty());
+        assert!(state.screen().transcript().cemented().is_empty());
     }
 
     #[test]
@@ -2177,8 +2309,8 @@ mod tests {
         )));
 
         assert_eq!(effects, vec![UiEffect::PersistPreferences]);
-        assert_eq!(state.screen().model(), "provider/accepted");
-        assert!(state.screen().cemented().iter().any(|item| {
+        assert_eq!(state.screen().selection().model(), "provider/accepted");
+        assert!(state.screen().transcript().cemented().iter().any(|item| {
             matches!(
                 &item.content,
                 LiveContent::SessionUpdate(message)
@@ -2208,8 +2340,8 @@ mod tests {
         )));
 
         assert!(effects.is_empty(), "{effects:?}");
-        assert_eq!(state.screen().model(), "provider/accepted");
-        assert!(state.screen().cemented().iter().any(|item| {
+        assert_eq!(state.screen().selection().model(), "provider/accepted");
+        assert!(state.screen().transcript().cemented().iter().any(|item| {
             matches!(
                 &item.content,
                 LiveContent::SessionUpdate(message)
@@ -2234,8 +2366,8 @@ mod tests {
         )));
 
         assert!(effects.is_empty());
-        assert_eq!(state.screen().model(), "provider/initial");
-        assert!(state.screen().cemented().iter().any(|item| {
+        assert_eq!(state.screen().selection().model(), "provider/initial");
+        assert!(state.screen().transcript().cemented().iter().any(|item| {
             matches!(
                 &item.content,
                 LiveContent::Notice(message)
@@ -2260,8 +2392,8 @@ mod tests {
             },
         )));
 
-        assert!(state.screen().is_busy());
-        assert!(state.screen().cemented().iter().any(|item| {
+        assert!(state.screen().turn().is_busy());
+        assert!(state.screen().transcript().cemented().iter().any(|item| {
             matches!(&item.content, LiveContent::Notice(message) if message.contains("rejected"))
         }));
     }
@@ -2287,41 +2419,42 @@ mod tests {
         let effects = state.reduce(UiEvent::Key(Key::Enter));
 
         assert_eq!(effects, vec![UiEffect::ClearTranscript]);
-        assert_eq!(state.screen().cemented().len(), 1);
+        assert_eq!(state.screen().transcript().cemented().len(), 1);
         assert!(matches!(
-            state.screen().cemented()[0].content,
+            state.screen().transcript().cemented()[0].content,
             LiveContent::SessionHeader { .. }
         ));
         assert_eq!(
-            state.screen().model(),
+            state.screen().selection().model(),
             "opencode/deepseek-v4-flash-free",
             "the model survives the clear"
         );
-        assert!(state.screen().input_chars().is_empty());
+        assert!(state.screen().composer().text().is_empty());
     }
 
     #[test]
     fn palette_keys_navigate_without_unrelated_effects() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("/");
-        assert!(state.screen().palette().is_some());
+        assert!(state.screen().composer().palette().is_some());
         // The grouped root opens on the first *available* row, which is a
         // leaf. Right opens groups only, so it must be inert here — drill in
         // by name instead.
         assert!(state.reduce(UiEvent::Key(Key::Right)).is_empty());
-        assert_eq!(state.screen().input_chars(), "/");
+        assert_eq!(state.screen().composer().text(), "/");
         for character in "provider".chars() {
             state.reduce(UiEvent::Key(Key::Char(character)));
         }
         assert!(state.reduce(UiEvent::Key(Key::Right)).is_empty());
-        assert_eq!(state.screen().input_chars(), "/provider ");
+        assert_eq!(state.screen().composer().text(), "/provider ");
         assert!(state.reduce(UiEvent::Key(Key::Left)).is_empty());
-        assert_eq!(state.screen().input_chars(), "/");
+        assert_eq!(state.screen().composer().text(), "/");
         assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
-        assert_eq!(state.screen().input_chars(), "/");
+        assert_eq!(state.screen().composer().text(), "/");
         assert!(
             state
                 .screen()
+                .composer()
                 .palette()
                 .is_some_and(|palette| palette.dismissed)
         );
@@ -2336,7 +2469,14 @@ mod tests {
     /// which is how it was found.
     #[test]
     fn palette_selection_wraps_at_both_ends() {
-        let selected = |state: &UiState| state.screen().palette().expect("palette open").selected;
+        let selected = |state: &UiState| {
+            state
+                .screen()
+                .composer()
+                .palette()
+                .expect("palette open")
+                .selected
+        };
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("/");
         let last = state.screen().palette_candidates().len() - 1;
@@ -2362,12 +2502,46 @@ mod tests {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("/provider");
         assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
-        assert_eq!(state.screen().input_chars(), "/provider ");
+        assert_eq!(state.screen().composer().text(), "/provider ");
         let mut leaf_state = UiState::new(test_registry());
         leaf_state.screen_mut().set_input("/theme ");
         let effects = leaf_state.reduce(UiEvent::Key(Key::Enter));
         assert_eq!(effects.len(), 2);
-        assert_eq!(leaf_state.screen().input_chars(), "");
+        assert_eq!(leaf_state.screen().composer().text(), "");
+    }
+
+    #[test]
+    fn picker_commands_open_their_picker_on_enter_before_enum_completion() {
+        for (command, agent) in [("/agent", true), ("/model", false)] {
+            let mut state = UiState::new(test_registry());
+            for character in command.chars() {
+                state.reduce(UiEvent::Key(Key::Char(character)));
+            }
+
+            state.reduce(UiEvent::Key(Key::Enter));
+
+            let overlay = state.screen().overlay().expect("picker overlay");
+            assert_eq!(overlay.agent_picker_ref().is_some(), agent, "{command}");
+            assert_eq!(overlay.model_picker_ref().is_some(), !agent, "{command}");
+            assert!(state.screen().composer().palette().is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn picker_commands_open_their_picker_on_right_before_enum_completion() {
+        for (command, agent) in [("/agent", true), ("/model", false)] {
+            let mut state = UiState::new(test_registry());
+            for character in command.chars() {
+                state.reduce(UiEvent::Key(Key::Char(character)));
+            }
+
+            state.reduce(UiEvent::Key(Key::Right));
+
+            let overlay = state.screen().overlay().expect("picker overlay");
+            assert_eq!(overlay.agent_picker_ref().is_some(), agent, "{command}");
+            assert_eq!(overlay.model_picker_ref().is_some(), !agent, "{command}");
+            assert!(state.screen().composer().palette().is_none(), "{command}");
+        }
     }
 
     /// Headers are presentation-only. Four selectable session entries and
@@ -2396,7 +2570,14 @@ mod tests {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_input("/t");
 
-        let selected = |state: &UiState| state.screen().palette().expect("palette open").selected;
+        let selected = |state: &UiState| {
+            state
+                .screen()
+                .composer()
+                .palette()
+                .expect("palette open")
+                .selected
+        };
         assert_eq!(selected(&state), 1);
         assert!(matches!(
             state.screen().palette_candidates().get(selected(&state)),
@@ -2426,7 +2607,10 @@ mod tests {
         state.screen_mut().set_input("/");
 
         assert!(matches!(
-            state.screen().palette_selected_item(state.registry()),
+            state
+                .screen()
+                .composer()
+                .palette_selected_item(state.registry()),
             Some(CompletionItem::Command(id)) if id.as_str() == DIFF_COMMAND
         ));
     }
@@ -2462,7 +2646,7 @@ mod tests {
 
         state.screen_mut().set_input("/clear");
         assert!(state.reduce(UiEvent::Key(Key::Enter)).is_empty());
-        assert_eq!(state.screen().input_chars(), "/clear");
+        assert_eq!(state.screen().composer().text(), "/clear");
 
         state.screen_mut().set_input("/agent plan");
         assert_eq!(
@@ -2489,8 +2673,8 @@ mod tests {
             state.reduce(UiEvent::Key(Key::Enter)),
             vec![UiEffect::SubmitPrompt("/retry".to_string())]
         );
-        assert!(state.screen().is_busy());
-        assert_eq!(state.screen().input_chars(), "");
+        assert!(state.screen().turn().is_busy());
+        assert_eq!(state.screen().composer().text(), "");
     }
 
     #[test]
@@ -2500,13 +2684,13 @@ mod tests {
             state.reduce(UiEvent::Key(key));
         }
         state.reduce(UiEvent::Key(Key::Enter));
-        assert!(state.screen().statusline_editor());
+        assert!(state.screen().composer().statusline_editor());
 
         assert!(state.reduce(UiEvent::Key(Key::Char(' '))).is_empty());
         assert!(
             !state
                 .screen()
-                .statusline_visible(crate::ui::screen::StatusLine::Agent)
+                .statusline_visible(crate::ui::screen::statusline::StatusLine::Agent)
         );
         assert_eq!(
             state.reduce(UiEvent::Key(Key::Enter)),
@@ -2515,9 +2699,9 @@ mod tests {
         assert!(
             !state
                 .screen()
-                .statusline_visible(crate::ui::screen::StatusLine::Agent)
+                .statusline_visible(crate::ui::screen::statusline::StatusLine::Agent)
         );
-        assert!(state.screen().input_chars().is_empty());
+        assert!(state.screen().composer().text().is_empty());
     }
 
     #[test]
@@ -2530,8 +2714,8 @@ mod tests {
             state.reduce(UiEvent::Key(Key::Char(character)));
         }
         state.reduce(UiEvent::Key(Key::Enter));
-        assert!(state.screen().statusline_editor());
-        assert_eq!(state.screen().input_chars(), "/statusline ");
+        assert!(state.screen().composer().statusline_editor());
+        assert_eq!(state.screen().composer().text(), "/statusline ");
     }
 
     #[test]
@@ -2546,7 +2730,9 @@ mod tests {
         assert_eq!(
             state
                 .screen()
-                .statusline_order()
+                .statusline_state()
+                .effective()
+                .order()
                 .map(StatusLine::label)
                 .collect::<Vec<_>>(),
             vec![
@@ -2558,7 +2744,9 @@ mod tests {
         assert_eq!(
             state
                 .screen()
-                .statusline_order()
+                .statusline_state()
+                .effective()
+                .order()
                 .map(StatusLine::label)
                 .collect::<Vec<_>>(),
             vec![
@@ -2577,13 +2765,13 @@ mod tests {
         state.reduce(UiEvent::Key(Key::Enter));
         state.reduce(UiEvent::Key(Key::Char(' ')));
         assert!(state.reduce(UiEvent::Key(Key::Esc)).is_empty());
-        assert!(!state.screen().statusline_editor());
-        assert!(state.screen().palette().is_none());
-        assert!(state.screen().input_chars().is_empty());
+        assert!(!state.screen().composer().statusline_editor());
+        assert!(state.screen().composer().palette().is_none());
+        assert!(state.screen().composer().text().is_empty());
         assert!(
             state
                 .screen()
-                .statusline_visible(crate::ui::screen::StatusLine::Agent)
+                .statusline_visible(crate::ui::screen::statusline::StatusLine::Agent)
         );
     }
 
@@ -2601,7 +2789,7 @@ mod tests {
             output: "x".to_string(),
             status: ToolStatus::Ok,
         })));
-        assert!(state.screen().is_busy());
+        assert!(state.screen().turn().is_busy());
     }
 
     #[test]
@@ -2620,10 +2808,13 @@ mod tests {
         state
             .screen_mut()
             .on_text_chunk("preview remains live".repeat(20));
-        let before = state.screen().cemented().len();
+        let before = state.screen().transcript().cemented().len();
         let _ = state.preview_frame(&Theme::dark(), 12, 2);
-        assert_eq!(state.screen().cemented().len(), before);
-        assert!(matches!(state.screen().live(), LiveContent::Markdown(_)));
+        assert_eq!(state.screen().transcript().cemented().len(), before);
+        assert!(matches!(
+            state.screen().transcript().live(),
+            LiveContent::Markdown(_)
+        ));
     }
 
     #[test]
@@ -2659,10 +2850,17 @@ mod tests {
             state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::Quit))),
             vec![UiEffect::Quit]
         );
-        assert!(state.screen().cemented().iter().any(|item| matches!(
-            &item.content,
-            LiveContent::ToolComplete { name, .. } if name == "update_plan"
-        )));
+        assert!(
+            state
+                .screen()
+                .transcript()
+                .cemented()
+                .iter()
+                .any(|item| matches!(
+                    &item.content,
+                    LiveContent::ToolComplete { name, .. } if name == "update_plan"
+                ))
+        );
     }
 
     #[test]
@@ -2684,13 +2882,16 @@ mod tests {
             vec![UiEffect::SubmitPrompt("hello".to_string())]
         );
         // Both paths leave identical UI state: input cleared, busy.
-        assert_eq!(bridged.screen().input_chars(), "");
-        assert!(bridged.screen().is_busy());
+        assert_eq!(bridged.screen().composer().text(), "");
+        assert!(bridged.screen().turn().is_busy());
         assert_eq!(
-            direct.screen().input_chars(),
-            bridged.screen().input_chars()
+            direct.screen().composer().text(),
+            bridged.screen().composer().text()
         );
-        assert_eq!(direct.screen().is_busy(), bridged.screen().is_busy());
+        assert_eq!(
+            direct.screen().turn().is_busy(),
+            bridged.screen().turn().is_busy()
+        );
     }
 
     #[test]
@@ -2707,7 +2908,7 @@ mod tests {
                 dispatch,
             })));
             assert_eq!(effects, vec![UiEffect::SubmitPrompt("x".to_string())]);
-            assert!(state.screen().is_busy());
+            assert!(state.screen().turn().is_busy());
         }
     }
 
@@ -2725,8 +2926,8 @@ mod tests {
             dispatch: PromptDispatch::AlreadySubmitted,
         })));
         assert!(effects.is_empty());
-        assert!(!state.screen().is_busy());
-        assert_eq!(state.screen().input_chars(), "");
+        assert!(!state.screen().turn().is_busy());
+        assert_eq!(state.screen().composer().text(), "");
     }
 
     #[test]
@@ -2738,7 +2939,7 @@ mod tests {
         state.screen_mut().submit_input();
         let effects = state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::Cancel)));
         assert!(effects.is_empty());
-        assert!(!state.screen().is_busy());
+        assert!(!state.screen().turn().is_busy());
     }
 
     /// `/diff` reaches the model only as `DiffScanned`; the reducer cements a
@@ -2782,7 +2983,7 @@ mod tests {
         empty.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::DiffScanned(
             Vec::new(),
         ))));
-        assert!(empty.screen().cemented().iter().any(|item| {
+        assert!(empty.screen().transcript().cemented().iter().any(|item| {
             matches!(&item.content, LiveContent::Notice(message)
                 if message == "No workspace changes this session.")
         }));

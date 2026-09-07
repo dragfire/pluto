@@ -9,20 +9,26 @@ use super::{
     MODEL_SELECT_COMMAND, PERMISSIONS_COMMAND, PROVIDER_ADD_COMMAND, ParsedArgument, QUIT_COMMAND,
     RESUME_COMMAND, THEME_SELECT_COMMAND, YOLO_COMMAND,
 };
+use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::contract::UiEffect;
-use crate::ui::screen::{ActivityDetail, Screen, UiLayout};
+use crate::ui::screen::Screen;
+use crate::ui::screen::statusline::UiLayout;
+use crate::ui::transcript::ActivityDetail;
 use pluto_engine::config::CompactionMode;
 
 /// Submit the composer contents, resolving an active palette selection before
 /// parsing raw slash-command input.
 pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiEffect> {
-    if screen.input_chars() == "/statusline" {
+    if screen.composer().text() == "/statusline" {
         screen.open_statusline_editor();
         return Vec::new();
     }
-    if let Some(item) = screen.palette_selected_item(registry) {
+    let facts = AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
+    if let Some(item) = screen.composer().palette_selected_item(registry) {
         if matches!(
-            screen.palette_item_availability(registry, &item),
+            screen
+                .composer()
+                .palette_item_availability(registry, &item, facts),
             crate::ui::command::CommandAvailability::Refused(_)
         ) {
             return Vec::new();
@@ -41,9 +47,9 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
                             CommandInvocation::new(command, Vec::new()),
                         )
                         .unwrap_or_else(|error| {
-                            screen.set_command_error(super::CommandParseError::InvalidArgument(
-                                error.to_string(),
-                            ));
+                            screen.composer_mut().set_command_error(
+                                super::CommandParseError::InvalidArgument(error.to_string()),
+                            );
                             Vec::new()
                         });
                     }
@@ -55,9 +61,9 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
                     CommandInvocation::new(command, Vec::new()),
                 )
                 .unwrap_or_else(|error| {
-                    screen.set_command_error(super::CommandParseError::InvalidArgument(
-                        error.to_string(),
-                    ));
+                    screen.composer_mut().set_command_error(
+                        super::CommandParseError::InvalidArgument(error.to_string()),
+                    );
                     Vec::new()
                 });
             }
@@ -65,9 +71,12 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
                 let descriptor = registry
                     .command(&command)
                     .expect("completion command exists");
-                screen.set_input_with_registry(
+                let facts =
+                    AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
+                screen.composer_mut().set_input_with_registry(
                     format!("{} {}", descriptor.path().display(), value),
                     registry,
+                    facts,
                 );
             }
         }
@@ -77,21 +86,21 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
     // prompt text. The palette says this is what Enter will do; keeping the
     // transition here, at the real reducer entry point, makes that promise
     // true instead of leaving the user with a command-parse error.
-    if screen.palette_root_no_match(registry) {
+    if screen.composer().palette_root_no_match(registry) {
         return screen
             .submit_input()
             .map_or_else(Vec::new, |input| vec![UiEffect::SubmitPrompt(input)]);
     }
 
-    if !screen.input_chars().starts_with('/') {
+    if !screen.composer().text().starts_with('/') {
         // Refused before `submit_input`, so the prompt is never cemented or
         // persisted: there is no turn behind it, and the engine would answer
         // it with `unknown provider` rather than with anything useful.
-        if let Some(block) = screen.prompt_block() {
+        if let Some(block) = screen.composer().block() {
             screen.refuse_blocked_prompt(block);
             return Vec::new();
         }
-        if screen.is_busy() {
+        if screen.turn().is_busy() {
             return screen
                 .submit_steer()
                 .map_or_else(Vec::new, |request| vec![UiEffect::SubmitSteer(request)]);
@@ -100,13 +109,15 @@ pub(crate) fn submit(screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiE
             .submit_input()
             .map_or_else(Vec::new, |input| vec![UiEffect::SubmitPrompt(input)]);
     }
-    match super::parse(registry, screen.input_chars()) {
+    match super::parse(registry, screen.composer().text()) {
         Ok(invocation) => dispatch(registry, screen, invocation).unwrap_or_else(|error| {
-            screen.set_command_error(super::CommandParseError::InvalidArgument(error.to_string()));
+            screen
+                .composer_mut()
+                .set_command_error(super::CommandParseError::InvalidArgument(error.to_string()));
             Vec::new()
         }),
         Err(error) => {
-            screen.set_command_error(error);
+            screen.composer_mut().set_command_error(error);
             Vec::new()
         }
     }
@@ -324,7 +335,7 @@ pub(crate) fn dispatch(
 
     let effects = match plan {
         DispatchPlan::Layout(layout) => {
-            screen.clear_input_and_dismiss();
+            screen.composer_mut().clear_input_and_dismiss();
             if screen.set_layout(layout) {
                 vec![UiEffect::SetLayout(layout), UiEffect::PersistPreferences]
             } else {
@@ -332,11 +343,11 @@ pub(crate) fn dispatch(
             }
         }
         DispatchPlan::Theme(slug) => {
-            screen.clear_input_and_dismiss();
+            screen.composer_mut().clear_input_and_dismiss();
             vec![UiEffect::SetTheme { slug }, UiEffect::PersistPreferences]
         }
         DispatchPlan::Expand(ordinal) => {
-            screen.clear_input_and_dismiss();
+            screen.composer_mut().clear_input_and_dismiss();
             match ordinal {
                 Some(value) => screen.expand_tool(value),
                 None => screen.expand_latest(),
@@ -344,11 +355,11 @@ pub(crate) fn dispatch(
             Vec::new()
         }
         DispatchPlan::Quit => {
-            screen.clear_input_and_dismiss();
+            screen.composer_mut().clear_input_and_dismiss();
             vec![UiEffect::Quit]
         }
         DispatchPlan::Model { id, persist } => {
-            screen.clear_input_and_dismiss();
+            screen.composer_mut().clear_input_and_dismiss();
             // The engine must accept the switch before the screen or persisted
             // preferences can move. Its acknowledgement returns through the
             // agent event channel and is reduced as the commit event.
@@ -356,13 +367,17 @@ pub(crate) fn dispatch(
             // `/model` persists the switch as the new default; `/model save`
             // is session-only. See the picker's key handling in `ui::overlay`.
             screen
-                .request_model_switch(id, None, persist)
+                .prepare_overlay_effect(UiEffect::RequestModelSwitch {
+                    id,
+                    reasoning_effort: None,
+                    persist,
+                })
                 .into_iter()
                 .collect()
         }
         DispatchPlan::ModelPicker => {
             screen.open_model_picker();
-            if !screen.model_refresh_enabled() {
+            if !screen.model_refresh().enabled() {
                 return Ok(Vec::new());
             }
             screen.begin_model_refresh();
@@ -372,8 +387,8 @@ pub(crate) fn dispatch(
             }]
         }
         DispatchPlan::RefreshModels(scope) => {
-            screen.clear_input_and_dismiss();
-            if !screen.model_refresh_enabled() {
+            screen.composer_mut().clear_input_and_dismiss();
+            if !screen.model_refresh().enabled() {
                 return Ok(Vec::new());
             }
             screen.begin_model_refresh();
@@ -383,11 +398,14 @@ pub(crate) fn dispatch(
             }]
         }
         DispatchPlan::Agent(name) => {
-            screen.clear_input_and_dismiss();
+            screen.composer_mut().clear_input_and_dismiss();
             // Same rule as the model switch: the engine acknowledges before the
             // screen moves. It may answer "queued" rather than "accepted".
             screen
-                .request_agent_switch(name, true)
+                .prepare_overlay_effect(UiEffect::RequestAgentSwitch {
+                    name,
+                    persist: true,
+                })
                 .into_iter()
                 .collect()
         }
@@ -399,11 +417,11 @@ pub(crate) fn dispatch(
             // The picker opens once the runtime reports the stored sessions
             // (an async read the reducer cannot perform), so the composer and
             // palette are dismissed here and the overlay lands on the result.
-            screen.clear_input_and_dismiss();
+            screen.composer_mut().clear_input_and_dismiss();
             vec![UiEffect::OpenResumePicker]
         }
         DispatchPlan::Diff(path) => {
-            screen.clear_input_and_dismiss();
+            screen.composer_mut().clear_input_and_dismiss();
             // The /diff blocks are rendered by the runtime from the engine's
             // change ledger; dispatch only asks, and the blocks arrive as
             // `UiCommand::DiffScanned`.
@@ -412,23 +430,23 @@ pub(crate) fn dispatch(
         DispatchPlan::Permissions => {
             // Same split as `/resume`: the grant list is an async store read,
             // so the overlay opens on the runtime's answer.
-            screen.clear_input_and_dismiss();
+            screen.composer_mut().clear_input_and_dismiss();
             vec![UiEffect::OpenPermissionsPicker]
         }
         DispatchPlan::Clear => {
-            screen.clear_input_and_dismiss();
+            screen.composer_mut().clear_input_and_dismiss();
             // The reducer drops the transcript but keeps the session header;
             // the runtime's `ClearTranscript` effect replays only what remains.
             screen.clear_transcript();
             vec![UiEffect::ClearTranscript]
         }
         DispatchPlan::Yolo => {
-            screen.clear_input_and_dismiss();
+            screen.composer_mut().clear_input_and_dismiss();
             let enabled = screen.toggle_auto_approve();
             vec![UiEffect::SetAutoApprove(enabled)]
         }
         DispatchPlan::Activity(detail) => {
-            screen.clear_input_and_dismiss();
+            screen.composer_mut().clear_input_and_dismiss();
             screen
                 .set_activity_detail(detail)
                 .then_some(UiEffect::PersistPreferences)
@@ -436,7 +454,7 @@ pub(crate) fn dispatch(
                 .collect()
         }
         DispatchPlan::Compact(mode) => {
-            screen.clear_input_and_dismiss();
+            screen.composer_mut().clear_input_and_dismiss();
             let label = match mode {
                 CompactionMode::Auto => "auto",
                 CompactionMode::Off => "off",
@@ -463,8 +481,9 @@ mod tests {
     };
     use crate::ui::contract::UiEffect;
     use crate::ui::provider_setup::ProviderOption;
+    use crate::ui::screen::Screen;
     use crate::ui::screen::test_api::ScreenTestExt;
-    use crate::ui::screen::{CementedItem, LiveContent, Screen};
+    use crate::ui::transcript::{CementedItem, LiveContent};
     use pluto_tui::theme::ThemeCatalog;
 
     /// `/agent <name>` must behave exactly like `/model`: ask the engine, and
@@ -491,7 +510,7 @@ mod tests {
                 persist: true
             }]
         );
-        assert_eq!(screen.agent(), "build");
+        assert_eq!(screen.selection().agent(), "build");
     }
 
     #[test]
@@ -529,8 +548,11 @@ mod tests {
         .expect("provider dispatch");
 
         assert!(effects.is_empty());
-        assert!(screen.provider_setup().is_some());
-        assert!(screen.input_chars().is_empty());
+        assert!(matches!(
+            screen.modals().overlay(),
+            Some(crate::ui::overlay::OverlayState::ProviderSetup(_))
+        ));
+        assert!(screen.composer().text().is_empty());
     }
 
     /// `/resume` opens the async session picker and consumes the composer.
@@ -550,7 +572,7 @@ mod tests {
         .expect("resume dispatch");
 
         assert_eq!(effects, vec![UiEffect::OpenResumePicker]);
-        assert!(screen.input_chars().is_empty());
+        assert!(screen.composer().text().is_empty());
     }
 
     #[test]
@@ -570,7 +592,7 @@ mod tests {
             ),
             Err(DispatchError::InvalidInvocation(_))
         ));
-        assert_eq!(screen.input_chars(), "/resume extra");
+        assert_eq!(screen.composer().text(), "/resume extra");
     }
 
     /// `/diff` is a pure effect emission: clear the composer and ask the
@@ -590,7 +612,7 @@ mod tests {
         .expect("diff dispatch");
         assert_eq!(effects, vec![UiEffect::Diff { path: None }]);
         assert!(
-            screen.input_chars().is_empty(),
+            screen.composer().text().is_empty(),
             "the command line is consumed"
         );
 
@@ -658,10 +680,10 @@ mod tests {
             }]
         );
         assert!(
-            screen.model().is_empty(),
+            screen.selection().model().is_empty(),
             "the request is not an optimistic commit"
         );
-        assert!(screen.input_chars().is_empty());
+        assert!(screen.composer().text().is_empty());
 
         // `/model save` is the same switch with the opposite scope. Asserted
         // beside its sibling so the pair cannot silently converge.
@@ -710,7 +732,7 @@ mod tests {
                 reason: pluto_engine::models::RefreshReason::Command,
             }]
         );
-        assert!(screen.input_chars().is_empty());
+        assert!(screen.composer().text().is_empty());
     }
 
     #[test]
@@ -724,7 +746,7 @@ mod tests {
             dispatch(&registry, &mut screen, invalid),
             Err(DispatchError::InvalidInvocation(_))
         ));
-        assert_eq!(screen.input_chars(), "/layout");
+        assert_eq!(screen.composer().text(), "/layout");
 
         let descriptor = CommandDescriptor::new(
             CommandId::new("plugin.acme.run").unwrap(),
@@ -744,7 +766,7 @@ mod tests {
             dispatch(&plugin_registry, &mut screen, invocation),
             Err(DispatchError::UnsupportedOrigin(_))
         ));
-        assert_eq!(screen.input_chars(), "/run");
+        assert_eq!(screen.composer().text(), "/run");
     }
 
     #[test]
@@ -783,21 +805,21 @@ mod tests {
 
         assert_eq!(effects, vec![UiEffect::ClearTranscript]);
         assert_eq!(
-            screen.cemented().len(),
+            screen.transcript().cemented().len(),
             1,
             "only the session header survives"
         );
         assert!(matches!(
-            screen.cemented()[0].content,
+            screen.transcript().cemented()[0].content,
             LiveContent::SessionHeader { .. }
         ));
         assert_eq!(
-            screen.model(),
+            screen.selection().model(),
             "opencode/deepseek-v4-flash-free",
             "the model is preserved"
         );
         assert!(
-            screen.input_chars().is_empty(),
+            screen.composer().text().is_empty(),
             "the command line is consumed"
         );
     }
@@ -815,8 +837,8 @@ mod tests {
             dispatch(&registry, &mut screen, invocation),
             Err(DispatchError::InvalidInvocation(_))
         ));
-        assert_eq!(screen.input_chars(), "/clear extra");
-        assert!(screen.cemented().is_empty());
+        assert_eq!(screen.composer().text(), "/clear extra");
+        assert!(screen.transcript().cemented().is_empty());
     }
 
     #[test]
@@ -834,12 +856,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(effects, vec![UiEffect::SetAutoApprove(true)]);
-        assert!(screen.auto_approve);
-        assert!(screen.input_chars().is_empty());
-        assert!(screen.cemented().iter().any(|item| {
+        assert!(screen.auto_approve());
+        assert!(screen.composer().text().is_empty());
+        assert!(screen.transcript().cemented().iter().any(|item| {
             matches!(
                 &item.content,
-                crate::ui::screen::LiveContent::SessionUpdate(message)
+                crate::ui::transcript::LiveContent::SessionUpdate(message)
                     if message == "Automatic approvals enabled"
             )
         }));
@@ -853,11 +875,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(effects, vec![UiEffect::SetAutoApprove(false)]);
-        assert!(!screen.auto_approve);
-        assert!(screen.cemented().iter().any(|item| {
+        assert!(!screen.auto_approve());
+        assert!(screen.transcript().cemented().iter().any(|item| {
             matches!(
                 &item.content,
-                crate::ui::screen::LiveContent::SessionUpdate(message)
+                crate::ui::transcript::LiveContent::SessionUpdate(message)
                     if message == "Automatic approvals disabled"
             )
         }));
@@ -880,7 +902,7 @@ mod tests {
             ),
             Err(DispatchError::InvalidInvocation(_))
         ));
-        assert!(!screen.auto_approve);
-        assert_eq!(screen.input_chars(), "/yolo extra");
+        assert!(!screen.auto_approve());
+        assert_eq!(screen.composer().text(), "/yolo extra");
     }
 }

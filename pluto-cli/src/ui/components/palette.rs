@@ -2,6 +2,7 @@
 
 use unicode_width::UnicodeWidthStr;
 
+use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::command::{
     ArgumentSchema, CommandAvailability, CommandRegistry, CompletionItem, PaletteAffordance,
     PaletteGroup, PaletteRisk,
@@ -27,6 +28,7 @@ impl RegionView for PaletteView {
         let unified = ctx
             .env
             .screen
+            .composer()
             .palette()
             .is_some_and(|palette| !palette.dismissed && !palette.statusline_editor);
         if unified {
@@ -60,11 +62,15 @@ impl RegionView for PaletteView {
 fn render_unified_palette(ctx: &mut ViewContext) {
     let screen = ctx.env.screen;
     let registry = ctx.env.registry;
-    let Some(palette) = screen.palette() else {
+    let Some(palette) = screen.composer().palette() else {
         return;
     };
     let width = ctx.width as usize;
-    let query = screen.input_chars().strip_prefix('/').unwrap_or_default();
+    let query = screen
+        .composer()
+        .text()
+        .strip_prefix('/')
+        .unwrap_or_default();
     render_unified_header(
         ctx,
         "Command palette ",
@@ -72,7 +78,7 @@ fn render_unified_palette(ctx: &mut ViewContext) {
         PickerLegend::new("→/Enter open").after_enter("← back • Tab complete"),
     );
 
-    if let Some(error) = screen.command_error() {
+    if let Some(error) = screen.composer().command_error() {
         ctx.push_line(palette_message(
             &format!("  error: {error}"),
             width,
@@ -80,7 +86,7 @@ fn render_unified_palette(ctx: &mut ViewContext) {
         ));
     }
 
-    let candidates = screen.palette_candidates_with_registry(registry);
+    let candidates = screen.composer().palette_candidates(registry);
     if candidates.is_empty() {
         ctx.push_line(palette_message(
             "  no matching command",
@@ -89,12 +95,15 @@ fn render_unified_palette(ctx: &mut ViewContext) {
         ));
         if palette.path.is_root() && palette.argument_command.is_none() {
             ctx.push_line(palette_message(
-                &format!("  ↵ sends {:?} to the model as text", screen.input_chars()),
+                &format!(
+                    "  ↵ sends {:?} to the model as text",
+                    screen.composer().text()
+                ),
                 width,
                 ctx.theme.muted,
             ));
             let near_misses = registry
-                .palette_near_misses(&palette.path, screen.palette_prefix(), 3)
+                .palette_near_misses(&palette.path, screen.composer().palette_prefix(), 3)
                 .into_iter()
                 .map(|item| item_name(registry, &item))
                 .collect::<Vec<_>>();
@@ -115,7 +124,8 @@ fn render_unified_palette(ctx: &mut ViewContext) {
         .map(|item| UnicodeWidthStr::width(item_name(registry, item).as_str()))
         .max()
         .unwrap_or(0);
-    let prefix = screen.palette_prefix();
+    let prefix = screen.composer().palette_prefix();
+    let facts = AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
     if palette.argument_command.is_none() {
         // Candidate indices belong to the reducer's ranked list. The group
         // headings below are renderer-only, so inserting them cannot change
@@ -143,7 +153,9 @@ fn render_unified_palette(ctx: &mut ViewContext) {
                     name_width,
                     width,
                     theme: ctx.theme,
-                    availability: screen.palette_item_availability(registry, item),
+                    availability: screen
+                        .composer()
+                        .palette_item_availability(registry, item, facts),
                 }));
             }
         }
@@ -161,7 +173,9 @@ fn render_unified_palette(ctx: &mut ViewContext) {
                 name_width,
                 width,
                 theme: ctx.theme,
-                availability: screen.palette_item_availability(registry, item),
+                availability: screen
+                    .composer()
+                    .palette_item_availability(registry, item, facts),
             }));
         }
     }
@@ -184,7 +198,7 @@ fn section_group(registry: &CommandRegistry, item: &CompletionItem) -> PaletteGr
 /// it is a different input grammar — toggles and reordering, not selection
 /// — and was deliberately left out of the unified picker family.
 fn render_statusline_editor(screen: &Screen, width: u16, theme: &Theme) -> Vec<RenderLine> {
-    let Some(palette) = screen.palette() else {
+    let Some(palette) = screen.composer().palette() else {
         return Vec::new();
     };
     if palette.dismissed || !palette.statusline_editor {
@@ -192,7 +206,9 @@ fn render_statusline_editor(screen: &Screen, width: u16, theme: &Theme) -> Vec<R
     }
     let max_width = width as usize;
     let mut lines = screen
-        .statusline_order()
+        .statusline_state()
+        .effective()
+        .order()
         .enumerate()
         .map(|(index, status)| {
             let marker = if index == palette.selected {
@@ -200,7 +216,10 @@ fn render_statusline_editor(screen: &Screen, width: u16, theme: &Theme) -> Vec<R
             } else {
                 " "
             };
-            let check = if screen.statusline_visible(status) {
+            let check = if screen
+                .statusline_state()
+                .is_visible(status, screen.auto_approve())
+            {
                 "x"
             } else {
                 " "
@@ -401,19 +420,27 @@ impl Behavior for PaletteBehavior {
 
     fn handle(&self, key: Key, screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiEffect> {
         match key {
-            Key::Up => screen.palette_up_with_registry(registry),
-            Key::Down => screen.palette_down_with_registry(registry),
-            Key::ShiftUp if screen.statusline_editor() => screen.statusline_reorder(-1),
-            Key::ShiftDown if screen.statusline_editor() => screen.statusline_reorder(1),
-            Key::Esc if screen.statusline_editor() => screen.statusline_cancel(),
+            Key::Up => screen.composer_mut().palette_step(registry, -1),
+            Key::Down => screen.composer_mut().palette_step(registry, 1),
+            Key::ShiftUp if screen.composer().statusline_editor() => screen.statusline_reorder(-1),
+            Key::ShiftDown if screen.composer().statusline_editor() => screen.statusline_reorder(1),
+            Key::Esc if screen.composer().statusline_editor() => screen.statusline_cancel(),
             Key::Esc => screen.palette_dismiss(),
-            Key::Char(' ') if screen.statusline_editor() => screen.statusline_toggle(),
-            Key::Enter if screen.statusline_editor() => {
+            Key::Char(' ') if screen.composer().statusline_editor() => {
+                let selected = screen
+                    .composer()
+                    .palette()
+                    .map_or(0, |palette| palette.selected);
+                screen.statusline_state_mut().toggle_at(selected);
+            }
+            Key::Enter if screen.composer().statusline_editor() => {
                 screen.statusline_commit();
                 return vec![UiEffect::PersistPreferences];
             }
             Key::Left => {
-                screen.palette_left_with_registry(registry);
+                let facts =
+                    AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
+                screen.composer_mut().palette_left(registry, facts);
             }
             Key::Right => {
                 screen.palette_enter_with_registry(registry);
@@ -442,21 +469,30 @@ impl Behavior for PaletteBehavior {
 }
 
 fn complete(screen: &mut Screen, registry: &CommandRegistry) {
-    match screen.palette_selected_item(registry) {
+    match screen.composer().palette_selected_item(registry) {
         Some(CompletionItem::Command(command)) => {
             let descriptor = registry
                 .command(&command)
                 .expect("completion command exists");
-            screen.set_input_with_registry(format!("{} ", descriptor.path().display()), registry);
+            let facts =
+                AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
+            screen.composer_mut().set_input_with_registry(
+                format!("{} ", descriptor.path().display()),
+                registry,
+                facts,
+            );
             screen.palette_dismiss();
         }
         Some(CompletionItem::ArgumentValue { command, value }) => {
             let descriptor = registry
                 .command(&command)
                 .expect("completion command exists");
-            screen.set_input_with_registry(
+            let facts =
+                AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
+            screen.composer_mut().set_input_with_registry(
                 format!("{} {}", descriptor.path().display(), value),
                 registry,
+                facts,
             );
             screen.palette_dismiss();
         }

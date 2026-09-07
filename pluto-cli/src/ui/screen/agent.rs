@@ -3,25 +3,16 @@
 //! Keeping these transitions separate from the composer and presentation state
 //! makes the stream/tool lifecycle explicit without broadening `Screen`'s API.
 
-use pluto_engine::agent::{
-    AgentEvent, BudgetKind, BudgetUsage, BudgetWarning, ToolBatchCall, ToolStatus,
-};
+use pluto_engine::agent::{AgentEvent, ToolBatchCall, ToolStatus};
 
 use crate::ui::plan::{PlanExtractError, extract_plan_artifact};
 use crate::ui::toolview;
 
-use super::{ActivityDetail, ActivityState, BusyState, LiveContent, Screen, ToolCallPreparation};
+use super::Screen;
+use crate::ui::modal::approval::ApprovalState;
+use crate::ui::transcript::{ActivityDetail, ActivityState, LiveContent, ToolCallPreparation};
 
 impl Screen {
-    /// Immediate cancel: preserve whatever the turn already produced, record
-    /// the interruption, and go straight to `Idle`. Used by the mock/fixture bridge (`UiCommand::Cancel`),
-    /// which reconciles a driver that has already cancelled its (synthetic,
-    /// single-threaded) runner — there is no live background task racing this
-    /// call, so there is nothing to wait for.
-    pub fn cancel(&mut self) {
-        self.on_prompt_turn_cancelled();
-    }
-
     /// Escape against a real, still-running engine: request cancellation
     /// without declaring the turn over. The composer stays locked
     /// (`Screen::is_cancelling`) until `AgentEvent::PromptTurnCancelled` confirms
@@ -45,20 +36,7 @@ impl Screen {
                     detail: None,
                 });
         }
-        self.busy = BusyState::Cancelling;
-    }
-
-    /// Report activity from the live turn (`Busy`), without downgrading a
-    /// `Cancelling` composer back to plain `Busy`. Once Escape has been
-    /// pressed, the old task's stray in-flight events (a text chunk already
-    /// queued before the cancellation token landed, a tool result racing the
-    /// abort) must not make the composer look re-armed — only
-    /// `AgentEvent::PromptTurnCancelled` (via `on_prompt_turn_complete`) may clear
-    /// `Cancelling`.
-    fn mark_busy(&mut self) {
-        if !matches!(self.busy, BusyState::Cancelling) {
-            self.busy = BusyState::Busy;
-        }
+        self.turn.begin_cancelling();
     }
 
     pub fn on_event(&mut self, event: AgentEvent) {
@@ -80,7 +58,7 @@ impl Screen {
                         .cement_and_replace_live(LiveContent::Activity(ActivityState::new()));
                 }
                 self.modals
-                    .set_approval(super::ApprovalState::new(request_id, calls));
+                    .set_approval(ApprovalState::new(request_id, calls));
             }
             AgentEvent::ToolBatch { calls } => self.on_tool_batch(&calls),
             AgentEvent::ToolStarted { id, name, args } => self.on_tool_started(id, name, args),
@@ -100,9 +78,28 @@ impl Screen {
                 // `#[allow(dead_code)]` until it was deleted unused.
                 cached_input_tokens: _,
                 cache_write_tokens: _,
-            } => self.on_usage(input_tokens, output_tokens),
+            } => self.tokens.record_usage(input_tokens, output_tokens),
             AgentEvent::PromptTurnComplete { response } => {
-                self.on_prompt_turn_complete_with_response(response)
+                self.on_prompt_turn_complete();
+                if self.selection.agent() == "plan" {
+                    // The plan agent is also a conversational agent. Only a
+                    // response that explicitly contains a valid final
+                    // artifact opens the handoff; an ordinary discussion
+                    // response has already been rendered and should end like
+                    // any other completed turn.
+                    match extract_plan_artifact(&response) {
+                        Ok(artifact) => self.open_plan_handoff(artifact),
+                        Err(PlanExtractError::NoPlanSection) => {}
+                        // The model ended on a plan and the artifact was
+                        // rejected. Say so: silence looks exactly like a
+                        // handoff modal that failed to open.
+                        Err(error) => self.transcript.cement(LiveContent::Notice(
+                            format!(
+                                "Plan handoff unavailable: {error}. Ask for the plan again as a final \"## Implementation Plan\" section."
+                            ),
+                        )),
+                    }
+                }
             }
             AgentEvent::PromptTurnCancelled => self.on_prompt_turn_cancelled(),
             AgentEvent::SteerQueued { .. } => {}
@@ -117,9 +114,11 @@ impl Screen {
             | AgentEvent::AgentSwitchQueued { .. }
             | AgentEvent::AgentSwitchRejected { .. } => {}
             AgentEvent::BudgetExhausted { kind, limit, usage } => {
-                self.on_budget_exhausted(kind, limit, &usage)
+                self.cement_terminal(LiveContent::BudgetExhausted { kind, limit, usage })
             }
-            AgentEvent::BudgetWarning(warning) => self.on_budget_warning(warning),
+            AgentEvent::BudgetWarning(warning) => self
+                .transcript
+                .cement(LiveContent::Notice(warning.message().to_string())),
             AgentEvent::Error(message) => self.on_error(message),
             AgentEvent::Notice(message) => self.on_notice(message),
         }
@@ -136,50 +135,50 @@ impl Screen {
         // drops it), so collapsing on it would cement a receipt and end the
         // reasoning window with no answer text behind it.
         if has_text {
-            let elapsed = self.reasoning_elapsed();
+            let elapsed = self.turn.reasoning_elapsed();
             if self.transcript.collapse_reasoning_to_receipt(elapsed) {
-                self.reasoning_started_tick = None;
+                self.turn.clear_reasoning_started();
             }
         }
         self.transcript.push_text(chunk);
         if has_text {
-            self.reasoning_started_tick = None;
-            self.selection.note_model_update(self.tick);
+            self.turn.clear_reasoning_started();
+            self.turn.note_model_update();
         }
-        self.mark_busy();
+        self.turn.mark_busy();
     }
 
     pub fn on_reasoning_chunk(&mut self, chunk: String) {
         let has_reasoning = !chunk.trim().is_empty();
         let opened_reasoning = self.transcript.push_reasoning(chunk);
-        if opened_reasoning || (has_reasoning && self.reasoning_started_tick.is_none()) {
-            self.reasoning_started_tick = Some(self.tick);
+        if opened_reasoning || (has_reasoning && self.turn.reasoning_started().is_none()) {
+            self.turn.set_reasoning_started();
         }
         if has_reasoning {
-            self.selection.note_model_update(self.tick);
+            self.turn.note_model_update();
         }
-        self.mark_busy();
+        self.turn.mark_busy();
     }
 
     /// Record hidden tool-argument traffic as a provider update, and only
     /// render the safe file-mutation wording while the phased-live experiment
     /// is enabled. A partial call never reaches the execution bookkeeping.
     pub fn on_tool_call_preparing(&mut self, name: String, args_bytes: usize) {
-        if matches!(self.busy, BusyState::Cancelling) {
+        if self.turn.is_cancelling() {
             return;
         }
         // Hidden argument traffic is provider activity regardless of which
         // experiments are on: without this tick the state band declares
         // "Still thinking" mid-stream while a long tool call is arriving.
         // Only the rendered wording is gated.
-        self.selection.note_model_update(self.tick);
-        self.mark_busy();
+        self.turn.note_model_update();
+        self.turn.mark_busy();
         if toolview::is_file_mutation_tool(&name) {
             self.transcript.on_tool_call_preparing(
                 ToolCallPreparation::FileMutation,
                 name,
                 args_bytes,
-                self.tick,
+                self.turn.tick(),
             );
         }
     }
@@ -189,12 +188,12 @@ impl Screen {
     /// the complete roster is known.
     pub fn on_tool_batch(&mut self, calls: &[ToolBatchCall]) {
         self.transcript.open_batch(calls);
-        self.mark_busy();
+        self.turn.mark_busy();
     }
 
     pub fn on_tool_started(&mut self, id: String, name: String, args: String) {
         self.transcript.on_tool_started(id, name, args);
-        self.mark_busy();
+        self.turn.mark_busy();
     }
 
     /// Resolve a dispatch by its engine id, retaining its original name and
@@ -208,7 +207,7 @@ impl Screen {
             && toolview::KnownTool::parse(&name) == Some(toolview::KnownTool::UpdatePlan))
         .then(|| serde_json::from_str(&output))
         .transpose();
-        let cancelling = matches!(self.busy, BusyState::Cancelling);
+        let cancelling = self.turn.is_cancelling();
         self.transcript
             .on_tool_result(id, name, output, status, cancelling);
         match task_report {
@@ -219,54 +218,21 @@ impl Screen {
             }
         }
         self.settle_task_list_if_ready();
-        self.mark_busy();
-    }
-
-    pub fn on_model_switch_rejected(&mut self, message: String) {
-        self.transcript.cement(LiveContent::Notice(message));
+        self.turn.mark_busy();
     }
 
     pub fn on_prompt_turn_complete(&mut self) {
         self.transcript.end_turn();
         self.settle_task_list_if_ready();
-        self.reasoning_started_tick = None;
-        self.selection.clear_model_update();
-        self.busy = BusyState::Idle;
+        self.turn.finish_turn();
         self.modals.close_approval();
-    }
-
-    fn on_prompt_turn_complete_with_response(&mut self, response: String) {
-        self.on_prompt_turn_complete();
-        if self.selection.agent() != "plan" {
-            return;
-        }
-        // The plan agent is also a conversational agent. Only a response that
-        // explicitly contains a valid final artifact opens the handoff; an
-        // ordinary discussion response has already been rendered and should
-        // end like any other completed turn.
-        match extract_plan_artifact(&response) {
-            Ok(artifact) => self.open_plan_handoff(artifact),
-            // An ordinary discussion response has already been rendered and
-            // ends like any other completed turn.
-            Err(PlanExtractError::NoPlanSection) => {}
-            // The model ended on a plan and the artifact was rejected. Say so:
-            // silence here looks exactly like a handoff modal that failed to
-            // open, and the reason is only recoverable from the session store.
-            Err(error) => self
-                .transcript
-                .cement(LiveContent::Notice(format!(
-                    "Plan handoff unavailable: {error}. Ask for the plan again as a final \"## Implementation Plan\" section."
-                ))),
-        }
     }
 
     pub fn on_prompt_turn_cancelled(&mut self) {
         self.transcript.end_turn();
         self.transcript
             .cement(LiveContent::Notice("Interrupted by user".to_string()));
-        self.reasoning_started_tick = None;
-        self.selection.clear_model_update();
-        self.busy = BusyState::Idle;
+        self.turn.finish_turn();
         self.modals.close_approval();
     }
 
@@ -297,40 +263,7 @@ impl Screen {
         self.transcript.settle_and_cement();
         self.transcript.cement(content);
         self.transcript.end_turn_dispatch();
-        self.reasoning_started_tick = None;
-        self.selection.clear_model_update();
-        self.busy = BusyState::Idle;
+        self.turn.finish_turn();
         self.modals.close_approval();
-    }
-
-    /// The prompt turn used up a budget dimension and stopped.
-    ///
-    /// Rendered as a notice, not an error: nothing failed, and colouring it red
-    /// would tell the user to go looking for a problem that does not exist.
-    /// Routed through `on_notice` so it clears exactly the in-flight state a
-    /// turn ending normally clears — a tool row left rendering as running under
-    /// a stopped prompt turn is the failure mode this shares with every other
-    /// terminal event.
-    pub fn on_budget_exhausted(&mut self, kind: BudgetKind, limit: u64, usage: &BudgetUsage) {
-        // Routed through `cement_terminal` like every other terminal event, so
-        // an aborted tool call cannot keep rendering as running under a
-        // stopped turn.
-        self.cement_terminal(LiveContent::BudgetExhausted {
-            kind,
-            limit,
-            usage: *usage,
-        });
-    }
-
-    /// Nonterminal, so it deliberately does *not* go through `on_notice`: the
-    /// prompt turn is still running, and clearing busy state here would leave the
-    /// composer editable while the engine is still working.
-    pub fn on_budget_warning(&mut self, warning: BudgetWarning) {
-        self.transcript
-            .cement(LiveContent::Notice(warning.message().to_string()));
-    }
-
-    pub fn on_usage(&mut self, input_tokens: u64, output_tokens: u64) {
-        self.tokens.record_usage(input_tokens, output_tokens);
     }
 }

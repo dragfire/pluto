@@ -9,7 +9,7 @@ pub struct ExitConfirmationView;
 
 impl RegionView for ExitConfirmationView {
     fn render(&self, ctx: &mut ViewContext) {
-        if !ctx.env.screen.exit_confirmation_visible() {
+        if !ctx.env.screen.composer().exit_confirmation_visible() {
             return;
         }
         for row in wrap_styled(

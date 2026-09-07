@@ -6,6 +6,7 @@ pub(crate) const MAX_TASK_ROWS: usize = 8;
 pub(crate) struct TaskListState {
     report: PlanReport,
     cemented: bool,
+    clear_pending: bool,
 }
 
 impl TaskListState {
@@ -13,6 +14,19 @@ impl TaskListState {
         Self {
             report,
             cemented: false,
+            clear_pending: false,
+        }
+    }
+
+    pub(crate) fn pending_clear() -> Self {
+        Self {
+            report: PlanReport {
+                done: 0,
+                total: 0,
+                items: Vec::new(),
+            },
+            cemented: false,
+            clear_pending: true,
         }
     }
 
@@ -33,12 +47,27 @@ impl TaskListState {
                 .all(|item| item.status == PlanStatus::Done)
     }
 
+    pub(crate) fn request_clear(&mut self) {
+        self.clear_pending = true;
+    }
+
+    pub(crate) fn clear_pending(&self) -> bool {
+        self.clear_pending
+    }
+
     pub(crate) fn mark_cemented(&mut self) -> bool {
         if self.cemented || self.report.items.is_empty() {
             return false;
         }
         self.cemented = true;
         true
+    }
+
+    pub(crate) fn take_cement_payload(&mut self) -> Result<Option<String>, serde_json::Error> {
+        if !self.mark_cemented() {
+            return Ok(None);
+        }
+        serde_json::to_string(&self.report).map(Some)
     }
 
     pub(crate) fn visible_indices(&self, max_items: usize) -> Vec<usize> {

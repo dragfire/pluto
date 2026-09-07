@@ -7,13 +7,14 @@ mod header;
 mod render;
 
 pub(crate) use render::{
-    LiveRenderLiveness, is_promoted_call, reasoning_may_clip, render_cemented_block,
-    render_item_with_policy, render_item_with_policy_for_activity_rail,
+    LiveRenderLiveness, render_cemented_block, render_item_with_policy,
+    render_item_with_policy_for_activity_rail,
 };
 #[cfg(test)]
 pub(crate) use render::{render_cemented_item, render_item, render_tool};
 
 use crate::ui::components::{RegionView, TranscriptHints, ViewContext};
+use crate::ui::transcript::LiveContent;
 use pluto_tui::render::Region;
 
 use self::render::render_running;
@@ -31,7 +32,7 @@ impl RegionView<TranscriptHints> for TranscriptView {
         // also the numbering `/expand <n>` uses — see render_tool).
         let mut truncated_seen = 0usize;
         let mut preceding_block_id = None;
-        for item in ctx.env.screen.cemented() {
+        for item in ctx.env.screen.transcript().cemented() {
             let truncated_ordinal = item.content.is_expandable_tool().then(|| {
                 truncated_seen += 1;
                 truncated_seen
@@ -39,9 +40,9 @@ impl RegionView<TranscriptHints> for TranscriptView {
             let spans = render_cemented_block(
                 item,
                 ctx.width,
-                ctx.env.screen.tick_count(),
+                ctx.env.screen.turn().tick(),
                 ctx.theme,
-                ctx.env.screen.layout(),
+                ctx.env.screen.statusline_state().layout(),
                 truncated_ordinal,
             );
             if spans.is_empty() {
@@ -66,7 +67,13 @@ impl TranscriptView {
     /// Render only volatile transcript content. Resize previews use this path
     /// so their cost and model access are independent of transcript length.
     pub(crate) fn render_live_only(ctx: &mut ViewContext) -> TranscriptHints {
-        let preceding = ctx.env.screen.cemented().last().map(|item| item.id);
+        let preceding = ctx
+            .env
+            .screen
+            .transcript()
+            .cemented()
+            .last()
+            .map(|item| item.id);
         Self::render_live(ctx, preceding, false)
     }
 
@@ -83,78 +90,77 @@ impl TranscriptView {
     ) -> TranscriptHints {
         let mut hints = TranscriptHints::default();
         let liveness = LiveRenderLiveness::new(
-            ctx.env.screen.live_elapsed(),
-            ctx.env.screen.model_update_age(),
+            ctx.env.screen.transcript().live_elapsed(
+                ctx.env.screen.turn().elapsed(),
+                ctx.env.screen.turn().reasoning_elapsed(),
+            ),
+            ctx.env.screen.turn().model_update_age(),
         );
         let mut live_spans = render_running(
             ctx.env.screen,
             ctx.width,
-            ctx.env.screen.tick_count(),
+            ctx.env.screen.turn().tick(),
             ctx.theme,
         );
         let has_activity_live = !live_spans.is_empty();
-        let mut activity_detail = match ctx.env.screen.live() {
-            crate::ui::screen::LiveContent::ToolCallPreparation(_)
-            | crate::ui::screen::LiveContent::Markdown(_)
-            | crate::ui::screen::LiveContent::Error(_)
-            | crate::ui::screen::LiveContent::BudgetExhausted { .. }
-            | crate::ui::screen::LiveContent::ApprovalRejected { .. }
-            | crate::ui::screen::LiveContent::Notice(_)
-            | crate::ui::screen::LiveContent::Echo(_)
-            | crate::ui::screen::LiveContent::ThoughtReceipt(_)
-            | crate::ui::screen::LiveContent::ActivityReceipt(_)
-            | crate::ui::screen::LiveContent::ActivityExpanded(_)
-            | crate::ui::screen::LiveContent::ReasoningExpanded(_) => {
-                render_item_with_policy_for_activity_rail(
-                    ctx.env.screen.live(),
-                    ctx.width,
-                    ctx.env.screen.tick_count(),
-                    liveness,
-                    ctx.theme,
-                    ctx.env.screen.layout(),
-                )
-            }
+        let mut activity_detail = match ctx.env.screen.transcript().live() {
+            LiveContent::ToolCallPreparation(_)
+            | LiveContent::Markdown(_)
+            | LiveContent::Error(_)
+            | LiveContent::BudgetExhausted { .. }
+            | LiveContent::ApprovalRejected { .. }
+            | LiveContent::Notice(_)
+            | LiveContent::Echo(_)
+            | LiveContent::ThoughtReceipt(_)
+            | LiveContent::ActivityReceipt(_)
+            | LiveContent::ActivityExpanded(_)
+            | LiveContent::ReasoningExpanded(_) => render_item_with_policy_for_activity_rail(
+                ctx.env.screen.transcript().live(),
+                ctx.width,
+                ctx.env.screen.turn().tick(),
+                liveness,
+                ctx.theme,
+                ctx.env.screen.statusline_state().layout(),
+            ),
             // The state band already reports this model phase. A generic
             // `Working…` rail row adds no activity detail and makes the two
             // surfaces announce the same fact with different words. Keep a
             // pinned reasoning headline when one exists, but hide the
             // incomplete/empty fallback here.
-            crate::ui::screen::LiveContent::Activity(activity)
+            LiveContent::Activity(activity)
                 if activity.calls.is_empty()
                     && activity.preparing.is_none()
                     && activity.heading.is_none() =>
             {
                 Vec::new()
             }
-            crate::ui::screen::LiveContent::Activity(_) => {
-                render_item_with_policy_for_activity_rail(
-                    ctx.env.screen.live(),
-                    ctx.width,
-                    ctx.env.screen.tick_count(),
-                    liveness,
-                    ctx.theme,
-                    ctx.env.screen.layout(),
-                )
-            }
-            crate::ui::screen::LiveContent::Empty
-            | crate::ui::screen::LiveContent::Spinner { .. }
-            | crate::ui::screen::LiveContent::Reasoning(_)
-            | crate::ui::screen::LiveContent::ToolComplete { .. }
-            | crate::ui::screen::LiveContent::ToolExpanded { .. }
-            | crate::ui::screen::LiveContent::ToolGroup { .. }
-            | crate::ui::screen::LiveContent::ToolGroupExpanded { .. }
-            | crate::ui::screen::LiveContent::SessionHeader { .. }
-            | crate::ui::screen::LiveContent::SessionUpdate(_) => Vec::new(),
+            LiveContent::Activity(_) => render_item_with_policy_for_activity_rail(
+                ctx.env.screen.transcript().live(),
+                ctx.width,
+                ctx.env.screen.turn().tick(),
+                liveness,
+                ctx.theme,
+                ctx.env.screen.statusline_state().layout(),
+            ),
+            LiveContent::Empty
+            | LiveContent::Spinner { .. }
+            | LiveContent::Reasoning(_)
+            | LiveContent::ToolComplete { .. }
+            | LiveContent::ToolExpanded { .. }
+            | LiveContent::ToolGroup { .. }
+            | LiveContent::ToolGroupExpanded { .. }
+            | LiveContent::SessionHeader { .. }
+            | LiveContent::SessionUpdate(_) => Vec::new(),
         };
         let has_activity_detail = !activity_detail.is_empty();
         live_spans.append(&mut activity_detail);
         let is_activity_live = has_activity_live
             || matches!(
-                ctx.env.screen.live(),
-                crate::ui::screen::LiveContent::ToolCallPreparation(_)
-                    | crate::ui::screen::LiveContent::Activity(_)
-                    | crate::ui::screen::LiveContent::ActivityReceipt(_)
-                    | crate::ui::screen::LiveContent::ActivityExpanded(_)
+                ctx.env.screen.transcript().live(),
+                LiveContent::ToolCallPreparation(_)
+                    | LiveContent::Activity(_)
+                    | LiveContent::ActivityReceipt(_)
+                    | LiveContent::ActivityExpanded(_)
             );
         hints.live_activity = is_activity_live && (has_activity_live || has_activity_detail);
         if !live_spans.is_empty()

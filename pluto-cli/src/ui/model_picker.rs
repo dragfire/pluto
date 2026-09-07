@@ -1,6 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use pluto_engine::config::{CapabilityEvidence, ModelCapability, ModelDescriptor, ReasoningEffort};
+
+use crate::ui::screen::model_refresh::RefreshSnapshot;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelChoice {
@@ -100,123 +102,6 @@ pub struct ModelSelection {
 pub struct ModelSelectionError {
     pub id: String,
     pub reason: String,
-}
-
-/// How the last refresh changed one model that is still listed. A removal has
-/// no row to annotate, so it is not a variant here — it is reported as a count
-/// in the picker's message line instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RowChange {
-    Added,
-    Changed,
-}
-
-/// What the last refresh established about one provider.
-///
-/// `checked_at` is the last *successful* enumeration, which is why a failure
-/// does not clear it: the models on screen came from that enumeration, and
-/// blanking the age would claim they have no provenance. The failure sits
-/// beside the age rather than replacing it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProviderFreshness {
-    checked_at: Option<u64>,
-    failure: Option<String>,
-    cached_models: usize,
-}
-
-impl ProviderFreshness {
-    pub fn new(checked_at: Option<u64>) -> Self {
-        Self {
-            checked_at,
-            failure: None,
-            cached_models: 0,
-        }
-    }
-
-    pub fn failed(mut self, reason: impl Into<String>, cached_models: usize) -> Self {
-        self.failure = Some(reason.into());
-        self.cached_models = cached_models;
-        self
-    }
-
-    pub fn failure(&self) -> Option<&str> {
-        self.failure.as_deref()
-    }
-
-    pub fn cached_models(&self) -> usize {
-        self.cached_models
-    }
-
-    /// Seconds since this provider was last enumerated, against a clock the
-    /// caller supplies. A clock that moved backwards saturates to zero rather
-    /// than reporting a negative age as an enormous one.
-    pub fn age_secs(&self, now_unix: u64) -> Option<u64> {
-        self.checked_at
-            .map(|checked| now_unix.saturating_sub(checked))
-    }
-}
-
-/// The facts the last refresh produced, in the picker's own vocabulary.
-///
-/// Deliberately not a rendered string. The previous design stored the finished
-/// sentence "Updated just now", which the picker then replayed on every later
-/// open — the wording outlived the moment that made it true. Storing the
-/// timestamp instead makes the age a function of when it is read.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RefreshSnapshot {
-    providers: BTreeMap<String, ProviderFreshness>,
-    added: BTreeSet<String>,
-    updated: BTreeSet<String>,
-    removed: usize,
-    rejected: usize,
-}
-
-impl RefreshSnapshot {
-    pub fn new(
-        providers: BTreeMap<String, ProviderFreshness>,
-        added: BTreeSet<String>,
-        updated: BTreeSet<String>,
-        removed: usize,
-        rejected: usize,
-    ) -> Self {
-        Self {
-            providers,
-            added,
-            updated,
-            removed,
-            rejected,
-        }
-    }
-
-    pub fn provider(&self, provider: &str) -> Option<&ProviderFreshness> {
-        self.providers.get(provider)
-    }
-
-    /// Providers whose last refresh failed, in name order.
-    pub fn failures(&self) -> impl Iterator<Item = (&str, &ProviderFreshness)> {
-        self.providers
-            .iter()
-            .filter(|(_, freshness)| freshness.failure.is_some())
-            .map(|(name, freshness)| (name.as_str(), freshness))
-    }
-
-    pub fn change(&self, model_id: &str) -> Option<RowChange> {
-        if self.added.contains(model_id) {
-            Some(RowChange::Added)
-        } else if self.updated.contains(model_id) {
-            Some(RowChange::Changed)
-        } else {
-            None
-        }
-    }
-
-    pub fn removed(&self) -> usize {
-        self.removed
-    }
-
-    pub fn rejected(&self) -> usize {
-        self.rejected
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

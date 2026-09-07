@@ -3,10 +3,12 @@
 use unicode_width::UnicodeWidthStr;
 
 use crate::ui::command::CommandRegistry;
+use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::command::dispatch::submit;
 use crate::ui::components::{Behavior, RegionView, ViewContext};
 use crate::ui::contract::{Key, UiEffect};
-use crate::ui::screen::{Screen, UiLayout};
+use crate::ui::screen::Screen;
+use crate::ui::screen::statusline::UiLayout;
 use pluto_tui::render::{Region, Span};
 use pluto_tui::text::{styled, styled_bold, truncate_plain, wrap_text};
 use pluto_tui::theme::Theme;
@@ -17,9 +19,13 @@ pub struct InputView;
 impl RegionView for InputView {
     fn render(&self, ctx: &mut ViewContext) {
         render_pending_steers(ctx);
-        let layout = ctx.env.screen.layout();
-        let (input_lines, caret_column) =
-            render_input_box(ctx.env.screen.input_chars(), ctx.width, ctx.theme, layout);
+        let layout = ctx.env.screen.statusline_state().layout();
+        let (input_lines, caret_column) = render_input_box(
+            ctx.env.screen.composer().text(),
+            ctx.width,
+            ctx.theme,
+            layout,
+        );
         let input_len = input_lines.len();
         for (index, row) in input_lines.into_iter().enumerate() {
             let boxed = layout.shows_input_chrome();
@@ -35,7 +41,13 @@ impl RegionView for InputView {
 }
 
 fn render_pending_steers(ctx: &mut ViewContext) {
-    let pending = ctx.env.screen.pending_steers().cloned().collect::<Vec<_>>();
+    let pending = ctx
+        .env
+        .screen
+        .composer()
+        .steers()
+        .cloned()
+        .collect::<Vec<_>>();
     for steer in &pending {
         let wrapped = wrap_text(
             &format!("{} {}", crate::ui::PROMPT_MARKER, steer.text),
@@ -72,7 +84,7 @@ fn render_pending_steers(ctx: &mut ViewContext) {
             );
         }
     }
-    if let Some(notice) = ctx.env.screen.steer_notice() {
+    if let Some(notice) = ctx.env.screen.composer().steer_notice() {
         for row in wrap_text(notice, ctx.width) {
             ctx.push(
                 Region::InputContent,
@@ -170,11 +182,19 @@ impl Behavior for InputBehavior {
     fn handle(&self, key: Key, screen: &mut Screen, registry: &CommandRegistry) -> Vec<UiEffect> {
         match key {
             Key::Char(character) => {
-                screen.push_char_with_registry(character, registry);
+                let facts =
+                    AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
+                screen
+                    .composer_mut()
+                    .push_char_with_registry(character, registry, facts);
                 Vec::new()
             }
             Key::Backspace => {
-                screen.pop_char_with_registry(registry);
+                let facts =
+                    AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
+                screen
+                    .composer_mut()
+                    .pop_char_with_registry(registry, facts);
                 Vec::new()
             }
             Key::Enter => submit(screen, registry),
@@ -184,12 +204,28 @@ impl Behavior for InputBehavior {
             // navigation key would also rewrite the composer. Overlays,
             // approvals, and the statusline editor never reach here — the key
             // router handles them earlier.
-            Key::Up if !screen.palette_visible() => {
-                screen.history_previous_with_registry(registry);
+            Key::Up if !screen.composer().palette_visible() => {
+                if let Some(entry) = screen.composer_mut().history_up() {
+                    let facts = AvailabilityFacts::new(
+                        screen.turn().is_busy(),
+                        screen.turn().is_cancelling(),
+                    );
+                    screen
+                        .composer_mut()
+                        .set_input_with_registry(entry, registry, facts);
+                }
                 Vec::new()
             }
-            Key::Down if !screen.palette_visible() => {
-                screen.history_next_with_registry(registry);
+            Key::Down if !screen.composer().palette_visible() => {
+                if let Some(entry) = screen.composer_mut().history_down() {
+                    let facts = AvailabilityFacts::new(
+                        screen.turn().is_busy(),
+                        screen.turn().is_cancelling(),
+                    );
+                    screen
+                        .composer_mut()
+                        .set_input_with_registry(entry, registry, facts);
+                }
                 Vec::new()
             }
             Key::Esc
@@ -218,6 +254,7 @@ impl Behavior for InputBehavior {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::command::availability::AvailabilityFacts;
     use crate::ui::command::{
         ArgumentSchema, CommandDescriptor, CommandId, CommandOrigin, CommandParseError,
         CommandPath, CommandRegistryBuilder, GroupDescriptor, GroupId, parse, test_registry,
@@ -240,14 +277,14 @@ mod tests {
                 assert_eq!(effects, vec![UiEffect::Quit]);
             }
         }
-        assert!(state.screen().input_chars().is_empty());
+        assert!(state.screen().composer().text().is_empty());
 
         let mut state = UiState::new(registry);
         for key in [Key::Char('/'), Key::Char('e'), Key::Char('x'), Key::Enter] {
             let effects = state.reduce(UiEvent::Key(key));
             assert!(!effects.contains(&UiEffect::SubmitPrompt(String::new())));
         }
-        assert!(state.screen().input_chars().is_empty());
+        assert!(state.screen().composer().text().is_empty());
     }
 
     /// The full reducer key path, not just `Screen` methods: typed characters,
@@ -268,14 +305,14 @@ mod tests {
         }
 
         state.reduce(UiEvent::Key(Key::Up));
-        assert_eq!(state.screen().input_chars(), "b");
+        assert_eq!(state.screen().composer().text(), "b");
         state.reduce(UiEvent::Key(Key::Up));
-        assert_eq!(state.screen().input_chars(), "a");
+        assert_eq!(state.screen().composer().text(), "a");
         state.reduce(UiEvent::Key(Key::Down));
-        assert_eq!(state.screen().input_chars(), "b");
+        assert_eq!(state.screen().composer().text(), "b");
         // Past the newest entry the draft typed before browsing returns.
         state.reduce(UiEvent::Key(Key::Down));
-        assert_eq!(state.screen().input_chars(), "wip");
+        assert_eq!(state.screen().composer().text(), "wip");
     }
 
     /// Regression: `InputBehavior` runs before `PaletteBehavior` in
@@ -299,6 +336,7 @@ mod tests {
         assert!(
             state
                 .screen()
+                .composer()
                 .palette()
                 .is_some_and(|palette| !palette.dismissed)
         );
@@ -307,13 +345,14 @@ mod tests {
         assert!(
             state
                 .screen()
+                .composer()
                 .palette()
                 .is_some_and(|palette| !palette.dismissed),
             "palette navigation must keep the palette open"
         );
         state.reduce(UiEvent::Key(Key::Down));
         assert_eq!(
-            state.screen().input_chars(),
+            state.screen().composer().text(),
             "/t",
             "palette Up/Down must not rewrite the composer with recalled history"
         );
@@ -321,7 +360,7 @@ mod tests {
         // Once dismissed, Up is history recall again.
         state.reduce(UiEvent::Key(Key::Esc));
         state.reduce(UiEvent::Key(Key::Up));
-        assert_eq!(state.screen().input_chars(), "how do i parse");
+        assert_eq!(state.screen().composer().text(), "how do i parse");
     }
 
     #[test]
@@ -341,7 +380,7 @@ mod tests {
         )));
 
         state.reduce(UiEvent::Key(Key::Up));
-        assert_eq!(state.screen().input_chars(), "b");
+        assert_eq!(state.screen().composer().text(), "b");
 
         // Use the command entry path, including its input clearing, rather
         // than invoking the Screen reset directly. The next Up must start at
@@ -351,10 +390,10 @@ mod tests {
             state.reduce(UiEvent::Key(Key::Char(character)));
         }
         state.reduce(UiEvent::Key(Key::Enter));
-        assert!(state.screen().input_chars().is_empty());
+        assert!(state.screen().composer().text().is_empty());
 
         state.reduce(UiEvent::Key(Key::Up));
-        assert_eq!(state.screen().input_chars(), "b");
+        assert_eq!(state.screen().composer().text(), "b");
     }
 
     #[test]
@@ -364,10 +403,11 @@ mod tests {
         for key in [Key::Char('/'), Key::Char('t'), Key::Tab] {
             state.reduce(UiEvent::Key(key));
         }
-        assert_eq!(state.screen().input_chars(), "/theme ");
+        assert_eq!(state.screen().composer().text(), "/theme ");
         assert!(
             state
                 .screen()
+                .composer()
                 .palette()
                 .is_some_and(|palette| palette.dismissed)
         );
@@ -383,20 +423,22 @@ mod tests {
             state.reduce(UiEvent::Key(Key::Char(character)));
         }
         state.reduce(UiEvent::Key(Key::Enter));
-        assert_eq!(state.screen().input_chars(), "/theme nosuchtheme");
-        assert!(state.screen().command_error().is_some());
+        assert_eq!(state.screen().composer().text(), "/theme nosuchtheme");
+        assert!(state.screen().composer().command_error().is_some());
         state.reduce(UiEvent::Key(Key::Esc));
         assert!(
             state
                 .screen()
+                .composer()
                 .palette()
                 .is_some_and(|palette| palette.dismissed)
         );
         state.reduce(UiEvent::Key(Key::Char('w')));
-        assert!(state.screen().command_error().is_none());
+        assert!(state.screen().composer().command_error().is_none());
         assert!(
             state
                 .screen()
+                .composer()
                 .palette()
                 .is_some_and(|palette| !palette.dismissed)
         );
@@ -406,8 +448,13 @@ mod tests {
     fn command_error_renders_above_palette_footer() {
         let registry = test_registry();
         let mut screen = Screen::new();
-        screen.set_input_with_registry("/unknown", &registry);
-        screen.set_command_error(CommandParseError::UnknownCommand("unknown".into()));
+        let facts = AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
+        screen
+            .composer_mut()
+            .set_input_with_registry("/unknown", &registry, facts);
+        screen
+            .composer_mut()
+            .set_command_error(CommandParseError::UnknownCommand("unknown".into()));
         let frame = layout_with_registry(&screen, 80, 24, &Theme::dark(), &registry);
         let error = frame
             .lines
@@ -459,12 +506,15 @@ mod tests {
             .build()
             .unwrap();
         let mut screen = Screen::new();
-        screen.push_char_with_registry('/', &registry);
+        let facts = AvailabilityFacts::new(false, false);
+        screen
+            .composer_mut()
+            .push_char_with_registry('/', &registry, facts);
         assert!(screen.palette_enter_with_registry(&registry));
         assert!(screen.palette_enter_with_registry(&registry));
-        assert_eq!(screen.input_chars(), "/plugin git ");
-        assert_eq!(screen.palette_candidates_with_registry(&registry).len(), 1);
-        assert!(screen.input_chars().split_whitespace().count() < 3);
+        assert_eq!(screen.composer().text(), "/plugin git ");
+        assert_eq!(screen.composer().palette_candidates(&registry).len(), 1);
+        assert!(screen.composer().text().split_whitespace().count() < 3);
         let parsed = parse(&registry, "/plugin git commit").unwrap();
         assert_eq!(parsed.command().as_str(), "pluto.test.commit");
     }

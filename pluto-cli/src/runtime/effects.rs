@@ -20,7 +20,7 @@ use crate::ui::contract::SessionLaunch;
 use crate::ui::contract::{PromptDispatch, UiEffect};
 use crate::ui::permissions_picker::GrantChoice;
 use crate::ui::screen::Screen;
-use crate::ui::screen::StatusLine;
+use crate::ui::screen::statusline::StatusLine;
 use crate::ui::session_picker::SessionChoice;
 use std::time::SystemTime;
 use pluto_engine::tools::{ApprovalReason, GrantKey, GrantScope};
@@ -535,19 +535,24 @@ fn persist_ui_config(screen: &Screen, selection: &ThemeSelection, cli_state: &Cl
         tracing::warn!("config path is not valid UTF-8; skipping UI config persist");
         return;
     };
-    let statusline = screen.statusline().labels().collect::<Vec<_>>();
+    let statusline = screen
+        .statusline_state()
+        .config()
+        .labels()
+        .collect::<Vec<_>>();
     let statusline_order = screen
-        .statusline()
+        .statusline_state()
+        .config()
         .order()
         .map(StatusLine::label)
         .collect::<Vec<_>>();
     if let Err(error) = CliConfig::persist_ui_with_statusline_ordered(
         config_path,
-        (!screen.agent().is_empty()).then_some(screen.agent()),
-        screen.layout().label(),
+        (!screen.selection().agent().is_empty()).then_some(screen.selection().agent()),
+        screen.statusline_state().layout().label(),
         theme_name,
-        (!screen.model().is_empty()).then_some(screen.model()),
-        screen.reasoning_effort(),
+        (!screen.selection().model().is_empty()).then_some(screen.selection().model()),
+        screen.selection().reasoning_effort(),
         Some(StatusLinePreferences {
             visible: &statusline,
             order: &statusline_order,
@@ -555,7 +560,8 @@ fn persist_ui_config(screen: &Screen, selection: &ThemeSelection, cli_state: &Cl
     ) {
         tracing::warn!(%error, "failed to persist UI config");
     }
-    if let Err(error) = CliConfig::persist_ui_activity_detail(config_path, screen.activity_detail())
+    if let Err(error) =
+        CliConfig::persist_ui_activity_detail(config_path, screen.transcript().activity_detail())
     {
         tracing::warn!(%error, "failed to persist activity detail");
     }

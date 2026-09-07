@@ -1,6 +1,7 @@
 //! Rendering for the `/provider add` setup overlay.
 
 use crate::ui::components::{RegionView, ViewContext};
+use crate::ui::overlay::OverlayState;
 use crate::ui::provider_setup::SetupStep;
 use pluto_tui::render::{Attributes, Region, RenderLine};
 use pluto_tui::text::{styled, truncate_plain};
@@ -10,7 +11,13 @@ pub struct ProviderSetupView;
 
 impl RegionView for ProviderSetupView {
     fn render(&self, ctx: &mut ViewContext) {
-        let Some(setup) = ctx.env.screen.provider_setup() else {
+        let Some(setup) = ctx
+            .env
+            .screen
+            .modals()
+            .overlay()
+            .and_then(OverlayState::provider_setup_ref)
+        else {
             return;
         };
         let width = ctx.width as usize;
@@ -38,7 +45,13 @@ impl RegionView for ProviderSetupView {
 }
 
 fn render_provider_list(ctx: &mut ViewContext) {
-    let Some(setup) = ctx.env.screen.provider_setup() else {
+    let Some(setup) = ctx
+        .env
+        .screen
+        .modals()
+        .overlay()
+        .and_then(OverlayState::provider_setup_ref)
+    else {
         return;
     };
     let width = ctx.width as usize;
@@ -93,7 +106,13 @@ fn render_provider_list(ctx: &mut ViewContext) {
 }
 
 fn render_key_entry(ctx: &mut ViewContext) {
-    let Some(setup) = ctx.env.screen.provider_setup() else {
+    let Some(setup) = ctx
+        .env
+        .screen
+        .modals()
+        .overlay()
+        .and_then(OverlayState::provider_setup_ref)
+    else {
         return;
     };
     let width = ctx.width as usize;
@@ -136,7 +155,13 @@ fn render_key_entry(ctx: &mut ViewContext) {
 }
 
 fn render_working(ctx: &mut ViewContext) {
-    let Some(setup) = ctx.env.screen.provider_setup() else {
+    let Some(setup) = ctx
+        .env
+        .screen
+        .modals()
+        .overlay()
+        .and_then(OverlayState::provider_setup_ref)
+    else {
         return;
     };
     let width = ctx.width as usize;

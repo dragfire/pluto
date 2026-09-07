@@ -1,21 +1,35 @@
 use crate::ui::command::CommandAvailability;
+use crate::ui::command::availability::{self, AvailabilityFacts};
 use crate::ui::components::picker::{
     PickerLegend, availability_marker, availability_reason, render_unified_footer,
     render_unified_header, render_unified_message, render_unified_remaining, render_unified_row,
 };
 use crate::ui::components::{RegionView, ViewContext};
 use crate::ui::filter_list::PAGE;
+use crate::ui::overlay::OverlayState;
 
 #[derive(Debug)]
 pub struct AgentPickerView;
 
 impl RegionView for AgentPickerView {
     fn render(&self, ctx: &mut ViewContext) {
-        let Some(picker) = ctx.env.screen.agent_picker() else {
+        let Some(picker) = ctx
+            .env
+            .screen
+            .modals()
+            .overlay()
+            .and_then(OverlayState::agent_picker_ref)
+        else {
             return;
         };
-        let active = &ctx.env.screen.agent();
-        let availability = ctx.env.screen.agent_picker_availability();
+        let active = &ctx.env.screen.selection().agent();
+        let availability = availability::classify(
+            crate::ui::command::AGENT_SELECT_COMMAND,
+            AvailabilityFacts::new(
+                ctx.env.screen.turn().is_busy(),
+                ctx.env.screen.turn().is_cancelling(),
+            ),
+        );
         render_unified_header(
             ctx,
             "Select an agent ",

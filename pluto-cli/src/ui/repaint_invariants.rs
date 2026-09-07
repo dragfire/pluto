@@ -16,8 +16,10 @@
 use proptest::prelude::*;
 use unicode_width::UnicodeWidthStr;
 
-use crate::ui::screen::{ActivityDetail, Screen, UiLayout};
+use crate::ui::screen::Screen;
+use crate::ui::screen::statusline::UiLayout;
 use crate::ui::test_utils::{Fixture, apply, norm, step_strategy};
+use crate::ui::transcript::ActivityDetail;
 use crate::ui::view;
 use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
@@ -95,13 +97,13 @@ proptest! {
             // mutation, not by a shipped bug: freezing `next_cement_id`
             // passed the whole sweep and all of `regression_seeds`.
             let mut highest: Option<u64> = None;
-            for item in screen.cemented() {
+            for item in screen.transcript().cemented() {
                 prop_assert!(
                     highest.is_none_or(|previous| item.id > previous),
                     "cement id {} does not exceed {:?} after {step:?}: {:?}",
                     item.id,
                     highest,
-                    screen.cemented().iter().map(|item| item.id).collect::<Vec<_>>()
+                    screen.transcript().cemented().iter().map(|item| item.id).collect::<Vec<_>>()
                 );
                 highest = Some(item.id);
             }

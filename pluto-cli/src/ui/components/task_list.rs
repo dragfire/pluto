@@ -51,7 +51,7 @@ impl TaskListView {
             if let Some(item) = current {
                 let text = format!(
                     "{} {} · {} of {} done",
-                    mark(item.status, ctx.env.screen.tick_count()),
+                    mark(item.status, ctx.env.screen.turn().tick()),
                     item.content,
                     report.done,
                     report.total
@@ -140,7 +140,7 @@ fn item_row(ctx: &ViewContext, item: &PlanItem) -> Row {
     );
     vec![
         styled(
-            &format!("{} ", mark(item.status, ctx.env.screen.tick_count())),
+            &format!("{} ", mark(item.status, ctx.env.screen.turn().tick())),
             marker_color,
         ),
         content,

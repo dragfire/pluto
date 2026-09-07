@@ -76,8 +76,9 @@ mod tests {
     use super::ScreenCompile;
     use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
 
+    use crate::ui::screen::Screen;
     use crate::ui::screen::test_api::ScreenTestExt;
-    use crate::ui::screen::{CementedItem, LiveContent, Screen};
+    use crate::ui::transcript::{CementedItem, LiveContent};
     use pluto_tui::geometry::Size;
     use pluto_tui::render::Region;
     use pluto_tui::theme::Theme;

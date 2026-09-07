@@ -22,8 +22,9 @@ use crate::ui::contract::{
 };
 use crate::ui::experiments::ExperimentNotice;
 use crate::ui::provider_setup::ProviderOption;
-use crate::ui::screen::{ActivityDetail, UiLayout};
+use crate::ui::screen::statusline::UiLayout;
 use crate::ui::state::{ConfigDefaults, UiState};
+use crate::ui::transcript::ActivityDetail;
 use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::RenderIntent;
 use pluto_tui::theme::{Theme, ThemeCatalog};
@@ -326,7 +327,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                 .renderer
                 .resize_deadline()
                 .map(tokio::time::Instant::from_std);
-            let was_busy = state.screen().is_busy();
+            let was_busy = state.screen().turn().is_busy();
             let (mut needs_draw, outcome, timer) = tokio::select! {
                 Some(Ok(event)) = terminal_events.next() => {
                     let (needs_draw, outcome) =
@@ -360,7 +361,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                     let (mut needs_draw, outcome) =
                         handle_ui_message(message, &mut state, &deps, &mut host).await?;
                     if let Some(report) = model_refresh {
-                        if state.screen().is_busy() {
+                        if state.screen().turn().is_busy() {
                             pending_model_refresh = Some(report);
                             state.note_session("Refresh complete; applying after this turn");
                         } else {
@@ -454,7 +455,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                 }
             }
 
-            if !state.screen().is_busy()
+            if !state.screen().turn().is_busy()
                 && let Some(report) = pending_model_refresh.take()
             {
                 apply_model_refresh(ModelRefreshArgs {
@@ -471,7 +472,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                 needs_draw = true;
             }
 
-            if was_busy && !state.screen().is_busy() {
+            if was_busy && !state.screen().turn().is_busy() {
                 host.renderer.on_stream_finished();
             }
             if needs_draw && host.renderer.resize_pending() {
@@ -495,7 +496,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                         host.renderer.observe_resize(
                             reported.0,
                             reported.1,
-                            state.screen().is_busy(),
+                            state.screen().turn().is_busy(),
                             std::time::Instant::now(),
                         );
                         continue;
@@ -529,7 +530,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
                         host.renderer.observe_resize(
                             reported.0,
                             reported.1,
-                            state.screen().is_busy(),
+                            state.screen().turn().is_busy(),
                             std::time::Instant::now(),
                         );
                     }
@@ -890,7 +891,7 @@ struct AgentLoopStart<'a> {
 /// decides whether a prompt may be *submitted*. "May submit" and "may run"
 /// must not be two different answers.
 fn ensure_agent_loop(start: AgentLoopStart<'_>) {
-    if start.state.screen().prompt_block().is_some() {
+    if start.state.screen().composer().block().is_some() {
         return;
     }
     let Some(input_rx) = start.deferred_input_rx.take() else {
@@ -1010,7 +1011,7 @@ async fn handle_terminal_event(
             host.renderer.observe_resize(
                 width,
                 height,
-                state.screen().is_busy(),
+                state.screen().turn().is_busy(),
                 std::time::Instant::now(),
             );
             Ok((true, ExecutionOutcome::Continue))
@@ -1095,7 +1096,8 @@ async fn handle_ui_message(
             )
         }
         UiMessage::Tick => {
-            let needs_draw = state.screen().is_busy() || state.screen().exit_confirmation_visible();
+            let needs_draw = state.screen().turn().is_busy()
+                || state.screen().composer().exit_confirmation_visible();
             let _ = state.reduce(UiEvent::Tick);
             (Vec::new(), PromptDispatch::SubmitToRunner, needs_draw)
         }

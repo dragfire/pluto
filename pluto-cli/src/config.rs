@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::ui::screen::ActivityDetail;
+use crate::ui::transcript::ActivityDetail;
 
 /// The smallest useful configuration, annotated for a first-time reader.
 ///
@@ -641,7 +641,7 @@ mod tests {
             .ui
             .statusline
             .expect("template shows the default statusline");
-        let all: Vec<String> = crate::ui::screen::StatusLine::ALL
+        let all: Vec<String> = crate::ui::screen::statusline::StatusLine::ALL
             .iter()
             .map(|status| status.label().to_string())
             .collect();

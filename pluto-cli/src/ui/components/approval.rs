@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::ui::components::{RegionView, ViewContext};
-use crate::ui::screen::{ApprovalAction, ApprovalState};
+use crate::ui::modal::approval::{ApprovalAction, ApprovalState};
 use pluto_tui::render::{Attributes, Region, RenderLine, Span};
 use pluto_tui::text::{styled, truncate_plain, wrap_styled};
 
@@ -12,7 +12,7 @@ pub struct ApprovalView;
 
 impl RegionView for ApprovalView {
     fn render(&self, ctx: &mut ViewContext) {
-        let Some(approval) = ctx.env.screen.approval() else {
+        let Some(approval) = ctx.env.screen.modals().approval() else {
             return;
         };
         render_approval(approval, ctx);

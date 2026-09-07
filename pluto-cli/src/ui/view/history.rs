@@ -3,7 +3,8 @@
 use crate::ui::components::transcript::{
     LiveRenderLiveness, render_cemented_block, render_item_with_policy,
 };
-use crate::ui::screen::{LiveContent, Screen};
+use crate::ui::screen::Screen;
+use crate::ui::transcript::LiveContent;
 use pluto_tui::frame::EmissionState;
 use pluto_tui::render::{Attributes, Span};
 use pluto_tui::theme::Theme;
@@ -21,21 +22,27 @@ pub fn render_history_tail(
     max_rows: Option<usize>,
 ) -> (Vec<RenderLine>, EmissionState, usize) {
     let truncated_total = screen
+        .transcript()
         .cemented()
         .iter()
         .filter(|item| item.content.is_expandable_tool())
         .count();
     // A live or held tool row needs the same separator as a rendered live
     // block, even when no tool remains in `running`.
-    let live_visible = !screen.running().is_empty()
+    let live_visible = !screen.transcript().running().is_empty()
         || screen.transcript().has_held_results()
         || !render_item_with_policy(
-            screen.live(),
+            screen.transcript().live(),
             width,
-            screen.tick_count(),
-            LiveRenderLiveness::new(screen.live_elapsed(), screen.model_update_age()),
+            screen.turn().tick(),
+            LiveRenderLiveness::new(
+                screen
+                    .transcript()
+                    .live_elapsed(screen.turn().elapsed(), screen.turn().reasoning_elapsed()),
+                screen.turn().model_update_age(),
+            ),
             theme,
-            screen.layout(),
+            screen.statusline_state().layout(),
         )
         .is_empty();
     let mut truncated_ordinal = truncated_total;
@@ -45,13 +52,19 @@ pub fn render_history_tail(
     let mut newer_visible = live_visible;
     let mut newer_continues_rail = false;
     let mut latest_rows = 0usize;
-    let latest_id = screen.cemented().iter().next_back().map(|item| item.id);
+    let latest_id = screen
+        .transcript()
+        .cemented()
+        .iter()
+        .next_back()
+        .map(|item| item.id);
     let initial_header = screen
+        .transcript()
         .cemented()
         .iter()
         .find(|item| matches!(item.content, LiveContent::SessionHeader { .. }));
 
-    for item in screen.cemented().iter().rev() {
+    for item in screen.transcript().cemented().iter().rev() {
         // The root header is orientation, not ordinary transcript tail. Replay
         // it once before the newest bounded suffix regardless of its age.
         if initial_header.is_some_and(|header| header.id == item.id) {
@@ -65,9 +78,9 @@ pub fn render_history_tail(
         let spans = render_cemented_block(
             item,
             width,
-            screen.tick_count(),
+            screen.turn().tick(),
             theme,
-            screen.layout(),
+            screen.statusline_state().layout(),
             ordinal,
         );
         formatted_items += 1;
@@ -108,9 +121,9 @@ pub fn render_history_tail(
         render_cemented_block(
             item,
             width,
-            screen.tick_count(),
+            screen.turn().tick(),
             theme,
-            screen.layout(),
+            screen.statusline_state().layout(),
             None,
         )
         .into_iter()

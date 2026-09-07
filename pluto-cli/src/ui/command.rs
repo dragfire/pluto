@@ -4,6 +4,7 @@
 //! same process-lifetime snapshot. Prompt submission and built-in command
 //! execution live in the crate-private controller/use-case layer.
 
+pub(crate) mod availability;
 pub(crate) mod builtins;
 pub(crate) mod dispatch;
 

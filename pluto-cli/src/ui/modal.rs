@@ -20,7 +20,8 @@
 //! branches that can drift apart.
 
 use crate::ui::overlay::OverlayState;
-use crate::ui::screen::ApprovalState;
+pub(crate) mod approval;
+use approval::ApprovalState;
 
 /// One modal, tagged by class.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +114,22 @@ impl ModalStack {
 
     pub(crate) fn close_approval(&mut self) {
         self.remove(Priority::Approval);
+    }
+
+    /// Remove a persisted permission row from the open permissions picker.
+    /// Closing the empty picker is part of the same modal invariant: an empty
+    /// surface would suggest that another grant can still be selected.
+    pub(crate) fn revoke_grant(&mut self, id: &str) {
+        let Some(picker) = self
+            .overlay_mut()
+            .and_then(OverlayState::permissions_picker_mut)
+        else {
+            return;
+        };
+        picker.remove(id);
+        if picker.is_empty() {
+            self.close_overlay();
+        }
     }
 
     pub(crate) fn take_approval(&mut self) -> Option<ApprovalState> {

@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use crate::ui::components::task_list::TaskListView;
 use crate::ui::components::{RegionView, ViewContext};
-use crate::ui::screen::{LiveContent, MODEL_UPDATE_QUIET_AFTER};
+use crate::ui::screen::MODEL_UPDATE_QUIET_AFTER;
+use crate::ui::transcript::LiveContent;
 use pluto_tui::geometry::str_width;
 use pluto_tui::markdown::Row;
 use pluto_tui::render::Region;
@@ -50,7 +51,7 @@ impl StateBandView {
     fn rows(ctx: &ViewContext) -> Vec<Row> {
         let screen = ctx.env.screen;
 
-        if screen.is_cancelling() {
+        if screen.turn().is_cancelling() {
             return ordinary_rows(
                 ctx,
                 &[
@@ -65,21 +66,26 @@ impl StateBandView {
         // Tool preparation, running calls, and settled receipts belong to the
         // activity rail. The band yields while a call is in flight so the same
         // tool name, spinner, count, and elapsed clock cannot appear twice.
-        if screen.live_tool_count() > 0 {
+        if screen.transcript().live_tool_count() > 0 {
             return Vec::new();
         }
 
-        match screen.live() {
+        match screen.transcript().live() {
             // A partial tool call has not executed yet, but it is still tool
             // activity and the rail already has the safe preparation wording.
-            LiveContent::ToolCallPreparation(_) if screen.is_busy() => Vec::new(),
-            LiveContent::Spinner { detail, .. } if screen.is_busy() => {
-                let update_age = screen.model_update_age().unwrap_or(screen.turn_elapsed());
+            LiveContent::ToolCallPreparation(_) if screen.turn().is_busy() => Vec::new(),
+            LiveContent::Spinner { detail, .. } if screen.turn().is_busy() => {
+                let update_age = screen
+                    .turn()
+                    .model_update_age()
+                    .unwrap_or(screen.turn().elapsed());
                 if update_age >= MODEL_UPDATE_QUIET_AFTER {
-                    return awaiting_rows(ctx, Some(update_age), screen.turn_elapsed());
+                    return awaiting_rows(ctx, Some(update_age), screen.turn().elapsed());
                 }
-                let detail = detail.clone().unwrap_or_else(|| screen.spinner_detail());
-                let elapsed = format_elapsed(screen.turn_elapsed());
+                let detail = detail
+                    .clone()
+                    .unwrap_or_else(|| screen.selection().spinner_detail());
+                let elapsed = format_elapsed(screen.turn().elapsed());
                 ordinary_rows(
                     ctx,
                     &[
@@ -94,26 +100,42 @@ impl StateBandView {
                     ctx.theme.status,
                 )
             }
-            LiveContent::Reasoning(_) if screen.is_busy() => {
-                reasoning_rows(ctx, screen.model_update_age(), screen.turn_elapsed())
-            }
-            LiveContent::Activity(activity) if screen.is_busy() && activity.preparing.is_some() => {
+            LiveContent::Reasoning(_) if screen.turn().is_busy() => reasoning_rows(
+                ctx,
+                screen.turn().model_update_age(),
+                screen.turn().elapsed(),
+            ),
+            LiveContent::Activity(activity)
+                if screen.turn().is_busy() && activity.preparing.is_some() =>
+            {
                 Vec::new()
             }
             // Compact activity retains provider reasoning behind its stable
             // headline. The rail shows the detail; the band reports only the
             // model phase and elapsed time.
-            LiveContent::Activity(activity) if screen.is_busy() && activity.has_reasoning() => {
-                reasoning_rows(ctx, screen.model_update_age(), screen.turn_elapsed())
+            LiveContent::Activity(activity)
+                if screen.turn().is_busy() && activity.has_reasoning() =>
+            {
+                reasoning_rows(
+                    ctx,
+                    screen.turn().model_update_age(),
+                    screen.turn().elapsed(),
+                )
             }
             // A compact rail may keep settled receipts live while the provider
             // resumes. The band may report that renewed model wait, but it does
             // not repeat the receipts themselves.
-            LiveContent::Activity(activity) if screen.is_busy() && !activity.calls.is_empty() => {
-                awaiting_rows(ctx, screen.model_update_age(), screen.turn_elapsed())
+            LiveContent::Activity(activity)
+                if screen.turn().is_busy() && !activity.calls.is_empty() =>
+            {
+                awaiting_rows(
+                    ctx,
+                    screen.turn().model_update_age(),
+                    screen.turn().elapsed(),
+                )
             }
-            LiveContent::Markdown(_) if screen.is_busy() => {
-                let elapsed = format_elapsed(screen.turn_elapsed());
+            LiveContent::Markdown(_) if screen.turn().is_busy() => {
+                let elapsed = format_elapsed(screen.turn().elapsed());
                 ordinary_rows(
                     ctx,
                     &[format!("◇ writing · {elapsed}"), format!("◇ {elapsed}")],
@@ -144,8 +166,12 @@ impl StateBandView {
             | LiveContent::Echo(_)
             | LiveContent::SessionHeader { .. }
             | LiveContent::SessionUpdate(_) => {
-                if screen.is_busy() {
-                    awaiting_rows(ctx, screen.model_update_age(), screen.turn_elapsed())
+                if screen.turn().is_busy() {
+                    awaiting_rows(
+                        ctx,
+                        screen.turn().model_update_age(),
+                        screen.turn().elapsed(),
+                    )
                 } else {
                     Vec::new()
                 }
@@ -205,7 +231,7 @@ fn ordinary_rows(
     color: crossterm::style::Color,
 ) -> Vec<Row> {
     let headline =
-        animate_activity_marker(ctx.env.screen.tick_count(), &fit_headline(ctx, headlines));
+        animate_activity_marker(ctx.env.screen.turn().tick(), &fit_headline(ctx, headlines));
     let headline = vec![styled(&headline, color)];
     vec![headline]
 }

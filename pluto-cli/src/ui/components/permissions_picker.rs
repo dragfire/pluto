@@ -12,13 +12,20 @@ use crate::ui::components::picker::{
 };
 use crate::ui::components::{RegionView, ViewContext};
 use crate::ui::filter_list::PAGE;
+use crate::ui::overlay::OverlayState;
 
 #[derive(Debug)]
 pub struct PermissionsPickerView;
 
 impl RegionView for PermissionsPickerView {
     fn render(&self, ctx: &mut ViewContext) {
-        let Some(picker) = ctx.env.screen.permissions_picker() else {
+        let Some(picker) = ctx
+            .env
+            .screen
+            .modals()
+            .overlay()
+            .and_then(OverlayState::permissions_picker_ref)
+        else {
             return;
         };
         render_unified_header(

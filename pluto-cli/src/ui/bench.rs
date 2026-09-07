@@ -13,11 +13,14 @@ use pluto_engine::models::{
 };
 use pluto_engine::tools::ApprovalReason;
 
+use crate::ui::command::availability::AvailabilityFacts;
 use crate::ui::command::{CommandRegistry, builtin_registry};
 use crate::ui::contract::{Key, Reducer, UiEvent, PlutoEvent};
 use crate::ui::provider_setup::ProviderOption;
-use crate::ui::screen::{ActivityDetail, Screen, UiLayout};
+use crate::ui::screen::Screen;
+use crate::ui::screen::statusline::UiLayout;
 use crate::ui::state::{ConfigDefaults, UiState};
+use crate::ui::transcript::ActivityDetail;
 use crate::ui::view;
 use pluto_tui::driver::FrameDriver;
 use pluto_tui::frame::{EmissionState, FrameCompiler, plan_scrollback};
@@ -25,6 +28,17 @@ use pluto_tui::geometry::{Position, Size, inline_content_width};
 use pluto_tui::render::{RenderFrame, RenderIntent};
 use pluto_tui::term::VirtualTerminal;
 use pluto_tui::theme::{Theme, ThemeCatalog};
+
+fn set_input_with_registry(
+    screen: &mut Screen,
+    input: impl Into<String>,
+    registry: &CommandRegistry,
+) {
+    let facts = AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
+    screen
+        .composer_mut()
+        .set_input_with_registry(input, registry, facts);
+}
 
 /// Build the process snapshot used by standalone benchmark binaries.
 ///
@@ -300,19 +314,23 @@ impl RenderCase {
         match workload {
             Workload::Keystroke => {
                 screen.on_text_chunk("A stable live answer above the input.".repeat(4));
-                screen.set_input_with_registry("hello worl".to_string(), &registry);
-                screen.push_char_with_registry('d', &registry);
+                set_input_with_registry(&mut screen, "hello worl".to_string(), &registry);
+                let facts =
+                    AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
+                screen
+                    .composer_mut()
+                    .push_char_with_registry('d', &registry, facts);
             }
             Workload::PaletteSearch => {
-                screen.set_input_with_registry("/t", &registry);
+                set_input_with_registry(&mut screen, "/t", &registry);
             }
             Workload::BracketedPaste => {
-                screen.set_input_with_registry(BRACKETED_PASTE_TEXT.to_string(), &registry);
+                set_input_with_registry(&mut screen, BRACKETED_PASTE_TEXT.to_string(), &registry);
             }
             Workload::PromptHistory => {}
             Workload::ExitConfirmation => {
-                screen.set_input_with_registry("/theme", &registry);
-                screen.arm_exit_confirmation(
+                set_input_with_registry(&mut screen, "/theme", &registry);
+                screen.composer_mut().arm_exit_confirmation(
                     std::time::Instant::now() + std::time::Duration::from_secs(60),
                 );
             }
@@ -320,7 +338,8 @@ impl RenderCase {
                 screen.on_text_chunk("A stable live answer above the input.".repeat(4));
                 // Explicit newlines and a long unbroken token: the two ways a
                 // composer grows past one row.
-                screen.set_input_with_registry(
+                set_input_with_registry(
+                    &mut screen,
                     concat!(
                         "rewrite the caret derivation so it follows the last row:\n",
                         "  - the composer owns the wrap\n",
@@ -330,13 +349,18 @@ impl RenderCase {
                     .to_string(),
                     &registry,
                 );
-                screen.push_char_with_registry('!', &registry);
+                let facts =
+                    AvailabilityFacts::new(screen.turn().is_busy(), screen.turn().is_cancelling());
+                screen
+                    .composer_mut()
+                    .push_char_with_registry('!', &registry, facts);
             }
             Workload::PendingSteers => {
-                screen.set_input_with_registry("initial operation", &registry);
+                set_input_with_registry(&mut screen, "initial operation", &registry);
                 screen.submit_input();
                 for index in 0..pluto_engine::agent::MAX_PENDING_STEERS {
-                    screen.set_input_with_registry(
+                    set_input_with_registry(
+                        &mut screen,
                         format!(
                             "pending steering message {index}: {}",
                             "production-sized guidance ".repeat(8)
@@ -345,10 +369,14 @@ impl RenderCase {
                     );
                     screen.submit_steer();
                 }
-                screen.set_input_with_registry("draft while the pending steers wait", &registry);
+                set_input_with_registry(
+                    &mut screen,
+                    "draft while the pending steers wait",
+                    &registry,
+                );
             }
             Workload::StreamingMarkdown => {
-                screen.set_input_with_registry("render markdown".to_string(), &registry);
+                set_input_with_registry(&mut screen, "render markdown".to_string(), &registry);
                 screen.submit_input();
                 screen.on_text_chunk(
                     "## Report\n\n| backend | latency |\n|---|---:|\n| sqlite | 90µs |\n"
@@ -358,30 +386,34 @@ impl RenderCase {
             }
             Workload::BusyPhases => {
                 screen.set_model("anthropic/claude-opus-5".into());
-                screen.set_input_with_registry("profile phased live rendering", &registry);
+                set_input_with_registry(&mut screen, "profile phased live rendering", &registry);
                 screen.submit_input();
-                screen.set_tick(163);
+                screen.turn_mut().set_tick(163);
                 screen.on_reasoning_chunk(
                     "Inspecting the workspace before composing the answer.\n".repeat(12),
                 );
-                screen.set_tick(175);
+                screen.turn_mut().set_tick(175);
             }
             Workload::FileToolPreparation => {
                 screen.set_activity_detail(ActivityDetail::Compact);
                 screen.set_model("anthropic/claude-opus-5".into());
-                screen.set_input_with_registry("profile a generated browser shell", &registry);
+                set_input_with_registry(
+                    &mut screen,
+                    "profile a generated browser shell",
+                    &registry,
+                );
                 screen.submit_input();
-                screen.set_tick(163);
+                screen.turn_mut().set_tick(163);
                 screen.on_event(AgentEvent::ToolCallPreparing {
                     name: "write_file".into(),
                     args_bytes: 1_742,
                 });
-                screen.set_tick(175);
+                screen.turn_mut().set_tick(175);
             }
             Workload::StateBand => {
                 screen.set_activity_detail(ActivityDetail::Compact);
                 screen.set_model("anthropic/claude-opus-5".into());
-                screen.set_input_with_registry("profile state-band rendering", &registry);
+                set_input_with_registry(&mut screen, "profile state-band rendering", &registry);
                 screen.submit_input();
                 screen.on_event(AgentEvent::ToolBatch {
                     calls: (0..5)
@@ -398,23 +430,23 @@ impl RenderCase {
                         args: format!(r#"{{"absolute_path":"src/module_{index}.rs"}}"#),
                     });
                 }
-                screen.set_input_with_registry("draft while the batch runs", &registry);
-                screen.set_tick(175);
+                set_input_with_registry(&mut screen, "draft while the batch runs", &registry);
+                screen.turn_mut().set_tick(175);
             }
             Workload::StateBandQuietModel => {
                 screen.set_activity_detail(ActivityDetail::Compact);
                 screen.set_model("anthropic/claude-opus-5".into());
-                screen.set_input_with_registry("profile a quiet model wait", &registry);
+                set_input_with_registry(&mut screen, "profile a quiet model wait", &registry);
                 screen.submit_input();
-                screen.set_tick(20_000);
+                screen.turn_mut().set_tick(20_000);
                 screen.on_event(AgentEvent::ReasoningChunk(
                     "Checking the next browser implementation step.".into(),
                 ));
-                screen.set_tick(20_225);
+                screen.turn_mut().set_tick(20_225);
             }
             Workload::TaskList => {
                 screen.set_activity_detail(ActivityDetail::Compact);
-                screen.set_input_with_registry("profile task-list rendering", &registry);
+                set_input_with_registry(&mut screen, "profile task-list rendering", &registry);
                 screen.submit_input();
                 screen.on_event(AgentEvent::ToolStarted {
                     id: "bench-task-list".into(),
@@ -437,26 +469,30 @@ impl RenderCase {
             }
             Workload::CompactActivityQuietModel => {
                 screen.set_activity_detail(ActivityDetail::Compact);
-                screen.set_input_with_registry("profile a quiet compact activity rail", &registry);
+                set_input_with_registry(
+                    &mut screen,
+                    "profile a quiet compact activity rail",
+                    &registry,
+                );
                 screen.submit_input();
-                screen.set_tick(20_000);
+                screen.turn_mut().set_tick(20_000);
                 screen.on_event(AgentEvent::ReasoningChunk(
                     "Checking the next browser implementation step.".into(),
                 ));
-                screen.set_tick(20_100);
+                screen.turn_mut().set_tick(20_100);
                 screen.on_event(AgentEvent::ToolStarted {
                     id: "bench-quiet-activity".into(),
                     name: "bash".into(),
                     args: r#"{"command":"node .smoketest/rc9-test.js"}"#.into(),
                 });
-                screen.set_tick(20_150);
+                screen.turn_mut().set_tick(20_150);
                 screen.on_event(AgentEvent::ToolResult {
                     id: "bench-quiet-activity".into(),
                     name: "bash".into(),
                     output: "ok".into(),
                     status: ToolStatus::Ok,
                 });
-                screen.set_tick(20_225);
+                screen.turn_mut().set_tick(20_225);
             }
             Workload::ToolOutput => {
                 screen.on_event(AgentEvent::ToolStarted {
@@ -503,7 +539,11 @@ impl RenderCase {
                 screen.on_event(AgentEvent::PromptTurnCancelled);
             }
             Workload::BudgetExhausted => {
-                screen.set_input_with_registry("audit every call site".to_string(), &registry);
+                set_input_with_registry(
+                    &mut screen,
+                    "audit every call site".to_string(),
+                    &registry,
+                );
                 screen.submit_input();
                 screen.on_event(AgentEvent::ToolStarted {
                     id: "search".into(),
@@ -545,14 +585,19 @@ impl RenderCase {
             }
             Workload::Resize => {
                 for index in 0..10_050 {
-                    screen.set_input_with_registry(
+                    set_input_with_registry(
+                        &mut screen,
                         format!("canonical resize history row {index}"),
                         &registry,
                     );
                     screen.submit_input();
                     screen.cement_live();
                 }
-                screen.set_input_with_registry("resize while streaming".to_string(), &registry);
+                set_input_with_registry(
+                    &mut screen,
+                    "resize while streaming".to_string(),
+                    &registry,
+                );
                 screen.submit_input();
                 // A completed first line ensures Resize exercises zen's cached
                 // one-row headline as well as transcript's full reasoning
@@ -571,8 +616,11 @@ impl RenderCase {
                 // so every consolidated frame hits the non-purge large-cement
                 // append path (`FrameDriver::render_explicit`) with the live
                 // block shrinking far below its streaming height.
-                screen
-                    .set_input_with_registry("benchmark tall answer turn 0".to_string(), &registry);
+                set_input_with_registry(
+                    &mut screen,
+                    "benchmark tall answer turn 0".to_string(),
+                    &registry,
+                );
                 screen.submit_input();
                 screen.on_text_chunk(tall_answer(0));
             }
@@ -663,7 +711,8 @@ impl RenderCase {
                 // body — so the repaint walks the same render paths a real
                 // transcript does, not a wall of plain text.
                 for turn in 0..THEME_SWITCH_TURNS {
-                    screen.set_input_with_registry(
+                    set_input_with_registry(
+                        &mut screen,
                         format!("theme switch history turn {turn}"),
                         &registry,
                     );
@@ -711,7 +760,7 @@ impl RenderCase {
                 }
             }
             Workload::AgentPicker => {
-                screen.set_agent_catalog(bench_agents());
+                screen.selection_mut().set_agent_catalog(bench_agents());
                 screen.open_agent_picker();
                 screen.handle_overlay_key(crate::ui::contract::Key::Char('r'));
             }
@@ -742,13 +791,13 @@ impl RenderCase {
                 screen.handle_overlay_key(crate::ui::contract::Key::Char('i'));
             }
             Workload::PlanHandoff => {
-                screen.set_agent("plan".to_string());
+                screen.selection_mut().set_agent("plan".to_string());
                 screen.on_event(AgentEvent::PromptTurnComplete {
                     response: "## Implementation Plan\n\n1. Update the runtime.\n".to_string(),
                 });
             }
             Workload::ProviderSetup => {
-                screen.set_provider_catalog(vec![
+                screen.selection_mut().set_provider_catalog(vec![
                     ProviderOption::new("openrouter", "OpenRouter models", true, false),
                     ProviderOption::new("opencode", "OpenCode Zen models", true, false),
                 ]);
@@ -861,10 +910,18 @@ pub fn plan(frame: &RenderFrame) -> usize {
 
 pub fn new_end_to_end(mut case: RenderCase) -> usize {
     if case.workload == Workload::BracketedPaste {
-        return new_bracketed_paste_cycle(case.registry, case.screen.layout(), case.size);
+        return new_bracketed_paste_cycle(
+            case.registry,
+            case.screen.statusline_state().layout(),
+            case.size,
+        );
     }
     if case.workload == Workload::PromptHistory {
-        return new_prompt_history_cycle(case.registry, case.screen.layout(), case.size);
+        return new_prompt_history_cycle(
+            case.registry,
+            case.screen.statusline_state().layout(),
+            case.size,
+        );
     }
     if case.workload == Workload::Resize {
         return new_resize_cycle(case);
@@ -978,11 +1035,13 @@ pub fn new_end_to_end(mut case: RenderCase) -> usize {
             crate::ui::contract::Key::Up,
             crate::ui::contract::Key::Down,
         ] {
-            case.screen.move_approval(match key {
-                crate::ui::contract::Key::Up => -1,
-                crate::ui::contract::Key::Down => 1,
-                _ => 0,
-            });
+            if let Some(approval) = case.screen.modals_mut().approval_mut() {
+                approval.move_selection(match key {
+                    crate::ui::contract::Key::Up => -1,
+                    crate::ui::contract::Key::Down => 1,
+                    _ => 0,
+                });
+            }
             let layout = view::layout_with_registry(
                 &case.screen,
                 content_width,
@@ -1402,7 +1461,8 @@ fn new_large_cement_append_cycle(mut case: RenderCase) -> usize {
                 .expect("virtual new large-cement append");
             previous = frame;
         }
-        case.screen.set_input_with_registry(
+        set_input_with_registry(
+            &mut case.screen,
             format!("benchmark tall answer turn {}", turn + 1),
             &case.registry,
         );
@@ -1417,8 +1477,10 @@ mod tests {
     use super::{RenderCase, Workload, benchmark_registry, new_end_to_end};
     use crate::ui::contract::PlutoEvent;
     use crate::ui::frame::ScreenCompile;
+    use crate::ui::screen::Screen;
+    use crate::ui::screen::statusline::UiLayout;
     use crate::ui::screen::test_api::ScreenTestExt;
-    use crate::ui::screen::{CementedItem, LiveContent, Screen, UiLayout};
+    use crate::ui::transcript::{CementedItem, LiveContent};
     use std::sync::Arc;
     use pluto_tui::driver::FrameDriver;
     use pluto_tui::frame::FrameCompiler;

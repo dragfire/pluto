@@ -20,16 +20,21 @@
 //! coupling is better as an explicit call next to `self.busy = …` than as two
 //! fields sharing a `self`.
 
+pub mod content;
+pub(crate) mod policy;
+pub(crate) mod replay;
+pub(crate) mod reports;
+
 use std::collections::{HashMap, HashSet};
 
 use pluto_engine::agent::{ToolBatchCall, ToolStatus};
 
-use super::components::transcript::is_promoted_call;
-use super::screen::{
+pub(crate) use self::content::{
     ActivityCall, ActivityDetail, ActivityState, CementedItem, LiveContent, LiveToolRow,
     PreparingCall, Rail, ReasoningState, RunningTool, SettledTool, SpinnerDetail,
     ToolCallPreparation, ToolGroupMember, expansion_of, paragraph_boundary,
 };
+use self::policy::is_promoted_call;
 use super::toolview::{GROUP_MIN, is_groupable};
 
 /// The transcript's state: cemented scrollback, the live region, and the
@@ -127,6 +132,21 @@ impl Transcript {
     /// The in-progress region: what the model is currently producing.
     pub fn live(&self) -> &LiveContent {
         &self.live
+    }
+
+    /// Choose the clock for the live item. The transcript owns the content
+    /// phase; the turn supplies the already-derived clock values so this
+    /// reader does not need to know about `Screen`.
+    pub(crate) fn live_elapsed(
+        &self,
+        turn_elapsed: std::time::Duration,
+        reasoning_elapsed: std::time::Duration,
+    ) -> std::time::Duration {
+        match self.live() {
+            LiveContent::Reasoning(_) => reasoning_elapsed,
+            LiveContent::Activity(activity) if activity.has_reasoning() => reasoning_elapsed,
+            _ => turn_elapsed,
+        }
     }
 
     /// Tool calls dispatched and not yet resolved, in dispatch order.
@@ -445,7 +465,7 @@ impl Transcript {
             return;
         }
         let mut settled = std::mem::take(&mut self.settled);
-        settled.retain(|tool| !super::screen::is_hidden_task_update(&tool.name, Some(tool.status)));
+        settled.retain(|tool| !content::is_hidden_task_update(&tool.name, Some(tool.status)));
         if settled.is_empty() {
             self.settle_live();
             return;
@@ -889,7 +909,7 @@ impl Transcript {
             Some(tool) => (tool.name, tool.args),
             None => (name, String::new()),
         };
-        if super::screen::is_hidden_task_update(&name, Some(status)) {
+        if content::is_hidden_task_update(&name, Some(status)) {
             self.settle_live();
             return;
         }

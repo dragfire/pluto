@@ -7,7 +7,7 @@ use pluto_cli::ui::bench::{
     RenderCase, Workload, benchmark_registry, compile, new_end_to_end, normalize,
     normalized_layout, plan,
 };
-use pluto_cli::ui::screen::UiLayout;
+use pluto_cli::ui::screen::statusline::UiLayout;
 use pluto_tui::geometry::Size;
 
 const CASES: [(Workload, &str); 32] = [

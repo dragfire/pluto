@@ -1,6 +1,7 @@
 //! Rendering for the completed built-in plan handoff modal.
 
 use crate::ui::components::{RegionView, ViewContext};
+use crate::ui::overlay::OverlayState;
 use pluto_tui::render::{Attributes, Region, RenderLine};
 use pluto_tui::text::{styled, truncate_plain};
 
@@ -9,7 +10,13 @@ pub struct PlanHandoffView;
 
 impl RegionView for PlanHandoffView {
     fn render(&self, ctx: &mut ViewContext) {
-        let Some(plan) = ctx.env.screen.plan_handoff() else {
+        let Some(plan) = ctx
+            .env
+            .screen
+            .modals()
+            .overlay()
+            .and_then(OverlayState::plan_handoff_ref)
+        else {
             return;
         };
         let width = ctx.width as usize;

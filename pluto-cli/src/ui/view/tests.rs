@@ -8,12 +8,13 @@ use super::{Frame, layout, render_history_tail};
 use crate::ui::command::test_registry;
 use crate::ui::components::transcript::{render_item, render_tool};
 use crate::ui::contract::Key;
+use crate::ui::modal::approval::ApprovalAction;
 use crate::ui::provider_setup::ProviderOption;
+use crate::ui::screen::Screen;
+use crate::ui::screen::statusline::{StatusLineConfig, UiLayout};
 use crate::ui::screen::test_api::ScreenTestExt;
-use crate::ui::screen::{
-    ActivityDetail, CementedItem, LiveContent, MAX_TOOL_BODY_LINES, Screen, StatusLineConfig,
-    ToolGroupMember, UiLayout,
-};
+use crate::ui::toolview::MAX_TOOL_BODY_LINES;
+use crate::ui::transcript::{ActivityDetail, CementedItem, LiveContent, ToolGroupMember};
 use crossterm::style::Color;
 use unicode_width::UnicodeWidthStr;
 use pluto_engine::agent::{
@@ -59,7 +60,7 @@ fn provider_key_entry_renders_only_the_mask() {
         .join("\n");
     assert!(text.contains("••••••••••"), "{text}");
     assert!(!text.contains("sk-or-test"), "{text}");
-    assert!(screen.input_chars().is_empty());
+    assert!(screen.composer().text().is_empty());
 }
 
 fn tool_item(id: u64, status: ToolStatus) -> CementedItem {
@@ -515,10 +516,12 @@ fn status_line_uses_a_uniform_gap_between_segments() {
 #[test]
 fn statusline_reorder_keeps_segment_gaps_consistent() {
     let mut screen = Screen::new();
-    screen.set_statusline(StatusLineConfig::from_labels_with_order(
-        Some(&["agent", "layout", "context", "input", "output", "model"].map(String::from)),
-        Some(&["layout", "agent", "context", "input", "output", "model"].map(String::from)),
-    ));
+    screen
+        .statusline_state_mut()
+        .set_config(StatusLineConfig::from_labels_with_order(
+            Some(&["agent", "layout", "context", "input", "output", "model"].map(String::from)),
+            Some(&["layout", "agent", "context", "input", "output", "model"].map(String::from)),
+        ));
     let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
     assert!(
         !status.starts_with(' '),
@@ -534,10 +537,12 @@ fn statusline_reorder_keeps_segment_gaps_consistent() {
 #[test]
 fn statusline_hide_agent_does_not_open_with_a_gap() {
     let mut screen = Screen::new();
-    screen.set_statusline(StatusLineConfig::from_labels_with_order(
-        Some(&["layout", "context", "input", "output", "model"].map(String::from)),
-        None,
-    ));
+    screen
+        .statusline_state_mut()
+        .set_config(StatusLineConfig::from_labels_with_order(
+            Some(&["layout", "context", "input", "output", "model"].map(String::from)),
+            None,
+        ));
     let status = lines_in(&layout(&screen, 80, 20, &Theme::dark()), Region::Status).join(" ");
     assert!(
         !status.starts_with(' '),
@@ -573,7 +578,7 @@ fn status_line_reports_the_active_model_when_set() {
 fn status_line_uses_per_segment_palette() {
     let mut screen = Screen::new();
     screen.set_context_tokens(100);
-    screen.set_input_tokens(42);
+    screen.tokens_mut().set_input_tokens(42);
     screen.set_output_tokens(7);
     screen.set_input("x".to_string());
     let theme = Theme::dark();
@@ -808,7 +813,7 @@ fn zen_headline_updates_only_at_boundaries_and_transcript_shows_full_reasoning()
     screen.on_reasoning_chunk("First sentence. Second".to_string());
 
     let headline = |screen: &Screen| {
-        render_item(screen.live(), 80, 0, &theme, UiLayout::Zen)
+        render_item(screen.transcript().live(), 80, 0, &theme, UiLayout::Zen)
             .iter()
             .map(|row| row_text(row))
             .collect::<Vec<_>>()
@@ -818,11 +823,17 @@ fn zen_headline_updates_only_at_boundaries_and_transcript_shows_full_reasoning()
     screen.on_reasoning_chunk(" sentence! ".to_string());
     assert_eq!(headline(&screen), vec!["∴ Second sentence!"]);
 
-    let transcript = render_item(screen.live(), 80, 0, &theme, UiLayout::Transcript)
-        .iter()
-        .map(|row| row_text(row))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let transcript = render_item(
+        screen.transcript().live(),
+        80,
+        0,
+        &theme,
+        UiLayout::Transcript,
+    )
+    .iter()
+    .map(|row| row_text(row))
+    .collect::<Vec<_>>()
+    .join(" ");
     assert!(
         transcript.contains("First sentence. Second sentence!"),
         "{transcript:?}"
@@ -996,7 +1007,7 @@ fn ansi_stripping_removes_sgr() {
 #[test]
 fn the_agent_defaults_to_build() {
     let screen = Screen::new();
-    assert_eq!(screen.agent(), "build");
+    assert_eq!(screen.selection().agent(), "build");
 }
 
 #[test]
@@ -1437,7 +1448,7 @@ fn an_in_flight_tool_row_animates_its_marker() {
 /// body budget — the diff *is* the result — so it never collapses.
 #[test]
 fn file_mutations_render_as_a_colored_diff() {
-    use crate::ui::screen::MAX_TOOL_BODY_LINES;
+    use crate::ui::toolview::MAX_TOOL_BODY_LINES;
     use pluto_tui::render::Span;
 
     let hunk = |lines: usize| {
@@ -1867,11 +1878,11 @@ fn phased_live_screen(
     if let Some(reasoning) = reasoning {
         // Leave a long connection/round-trip prefix in the turn clock, then
         // open the reasoning window shortly before the frame is captured.
-        screen.set_tick(tick.saturating_sub(12));
+        screen.turn_mut().set_tick(tick.saturating_sub(12));
         screen.on_reasoning_chunk(reasoning.to_string());
-        screen.set_tick(tick);
+        screen.turn_mut().set_tick(tick);
     } else {
-        screen.set_tick(tick);
+        screen.turn_mut().set_tick(tick);
     }
     if let Some(answer) = answer {
         screen.on_text_chunk(answer.to_string());
@@ -2039,12 +2050,15 @@ fn replayed_history_renders_the_fault_block_with_the_live_policy() {
 #[test]
 fn budget_stop_cements_a_structured_payload() {
     let screen = terminal_event_screen(UiLayout::Transcript, budget_exhausted_event());
-    let Some(LiveContent::BudgetExhausted { kind, limit, usage }) =
-        screen.cemented().last().map(|item| &item.content)
+    let Some(LiveContent::BudgetExhausted { kind, limit, usage }) = screen
+        .transcript()
+        .cemented()
+        .last()
+        .map(|item| &item.content)
     else {
         panic!(
             "expected a structured budget block, got {:?}",
-            screen.cemented().last()
+            screen.transcript().cemented().last()
         );
     };
     assert_eq!(*kind, BudgetKind::ModelRequests);
@@ -2074,14 +2088,14 @@ fn terminal_events_clear_the_turn_identically_on_both_paths() {
                 request_id: "req-1".to_string(),
                 calls: Vec::new(),
             });
-            assert!(screen.is_busy(), "{terminal:?}");
+            assert!(screen.turn().is_busy(), "{terminal:?}");
 
             screen.on_event(terminal.clone());
 
-            assert!(!screen.is_busy(), "{terminal:?}");
+            assert!(!screen.turn().is_busy(), "{terminal:?}");
             assert!(screen.approval().is_none(), "{terminal:?}");
             if matches!(terminal, AgentEvent::BudgetExhausted { .. }) {
-                assert!(screen.running().is_empty());
+                assert!(screen.transcript().running().is_empty());
                 let rendered = frame_text(&screen, 80).join("\n");
                 assert!(!rendered.contains("read_file"), "{rendered}");
             }
@@ -2202,7 +2216,7 @@ fn state_band_busy_screen(layout_kind: UiLayout) -> Screen {
     );
     // The state clock is turn-relative, just like the production repaint
     // driver. A nonzero value makes snapshots catch a missing elapsed suffix.
-    screen.set_tick(18);
+    screen.turn_mut().set_tick(18);
     screen
 }
 
@@ -2233,12 +2247,12 @@ fn state_band_executing_screen(layout_kind: UiLayout) -> Screen {
 fn state_band_reasoning_screen(layout_kind: UiLayout, quiet: bool) -> Screen {
     let mut screen = state_band_busy_screen(layout_kind);
     screen.set_activity_detail(ActivityDetail::Compact);
-    screen.set_tick(20_000);
+    screen.turn_mut().set_tick(20_000);
     screen.on_event(AgentEvent::ReasoningChunk(
         "Checking the browser global scope before the next smoke test. ".into(),
     ));
     if quiet {
-        screen.set_tick(20_225);
+        screen.turn_mut().set_tick(20_225);
     }
     screen
 }
@@ -2580,7 +2594,7 @@ fn state_band_approval_outranks_a_palette_draft() {
     let mut screen = state_band_busy_screen(UiLayout::Transcript);
     screen.set_input("/");
     assert!(
-        screen.palette().is_some(),
+        screen.composer().palette().is_some(),
         "slash draft did not open a palette"
     );
     screen.on_event(AgentEvent::ApprovalRequested {
@@ -2648,7 +2662,7 @@ fn state_band_bounds_every_variable_height_state_above_the_composer() {
 #[test]
 fn the_state_band_is_the_only_owner_of_the_turn_phase() {
     let phased = state_band_busy_screen(UiLayout::Transcript);
-    assert!(phased.layout().shows_status());
+    assert!(phased.statusline_state().layout().shows_status());
 
     let phased_frame = layout(&phased, 80, 24, &Theme::dark());
     let phased_rows = phased_frame
@@ -2779,7 +2793,8 @@ fn state_band_chrome_never_cements_streaming_markdown_early() {
     base.on_text_chunk("settled assistant paragraph after the tools.\n\n".to_string());
     base.on_text_chunk("in-progress model content".to_string());
     assert_eq!(
-        base.cemented()
+        base.transcript()
+            .cemented()
             .iter()
             .filter(|item| matches!(&item.content, LiveContent::ToolComplete { .. }))
             .count(),
@@ -2788,12 +2803,12 @@ fn state_band_chrome_never_cements_streaming_markdown_early() {
     );
     assert!(
         matches!(
-            base.live(),
+            base.transcript().live(),
             LiveContent::Markdown(markdown)
                 if markdown == "settled assistant paragraph after the tools.\n\nin-progress model content"
         ),
         "the fixture must leave a safe Markdown prefix before the active suffix: {:?}",
-        base.live()
+        base.transcript().live()
     );
 
     let mut off = base.clone();
@@ -2833,8 +2848,8 @@ fn state_band_chrome_never_cements_streaming_markdown_early() {
     let _ = super::normalize(&mut off, &Theme::dark(), 80, term_height);
     let _ = super::normalize(&mut on, &Theme::dark(), 80, term_height);
     assert_eq!(
-        on.cemented(),
-        off.cemented(),
+        on.transcript().cemented(),
+        off.transcript().cemented(),
         "state chrome changed the model transcript's cement boundary"
     );
     assert!(
@@ -2959,7 +2974,7 @@ fn golden_palette() {
         let frame = layout(&screen, 20, 40, &Theme::dark());
         let text: Vec<String> = frame.lines.iter().map(|l| l.plain_text()).collect();
         insta::assert_snapshot!(name, text.join("\n"));
-        assert_eq!(screen.input_chars(), &format!("/{group} "));
+        assert_eq!(screen.composer().text(), &format!("/{group} "));
     }
 
     for ui_layout in [UiLayout::Transcript, UiLayout::Zen] {
@@ -3028,7 +3043,9 @@ fn exit_confirmation_renders_without_replacing_palette_or_composer() {
         let mut screen = Screen::new();
         screen.set_layout(layout_kind);
         screen.set_input_with_registry("/theme", &test_registry());
-        screen.arm_exit_confirmation(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        screen
+            .composer_mut()
+            .arm_exit_confirmation(std::time::Instant::now() + std::time::Duration::from_secs(1));
 
         let text = layout(&screen, 80, 24, &Theme::dark())
             .lines
@@ -3047,7 +3064,7 @@ fn exit_confirmation_renders_with_overlay_and_approval() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     let mut overlay = Screen::new();
     overlay.open_model_picker();
-    overlay.arm_exit_confirmation(deadline);
+    overlay.composer_mut().arm_exit_confirmation(deadline);
     let overlay_text = layout(&overlay, 80, 24, &Theme::dark())
         .lines
         .iter()
@@ -3062,7 +3079,7 @@ fn exit_confirmation_renders_with_overlay_and_approval() {
         request_id: "exit-confirmation".into(),
         calls: vec![],
     });
-    approval.arm_exit_confirmation(deadline);
+    approval.composer_mut().arm_exit_confirmation(deadline);
     let approval_text = layout(&approval, 80, 24, &Theme::dark())
         .lines
         .iter()
@@ -3195,7 +3212,7 @@ fn golden_onboarding_states() {
         )]));
         screen.start_session("7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa", "stable tip");
         for notice in state.notices() {
-            screen.note_session(&notice);
+            screen.cement_session_update(notice);
         }
         screen
     }
@@ -3430,7 +3447,9 @@ fn model_picker_fixture() -> Screen {
         ),
     ]);
     screen.set_model("acme/atlas".to_string());
-    screen.set_reasoning_effort(Some(ReasoningEffort::High));
+    screen
+        .selection_mut()
+        .set_reasoning_effort(Some(ReasoningEffort::High));
     screen.set_model_catalog(&models);
     screen.open_model_picker();
     screen
@@ -3616,8 +3635,6 @@ fn unified_picker_reports_hidden_filtered_rows() {
         "the shared picker must expose rows beyond its visible page"
     );
 }
-
-use crate::ui::screen::ApprovalAction;
 
 fn approval_call(id: &str, command: &str, reason: ApprovalReason) -> ApprovalCall {
     ApprovalCall {

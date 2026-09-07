@@ -2,7 +2,7 @@
 //! Stateless view; no behavior.
 
 use crate::ui::components::{RegionView, ViewContext};
-use crate::ui::screen::StatusLine;
+use crate::ui::screen::statusline::StatusLine;
 use unicode_width::UnicodeWidthStr;
 use pluto_tui::render::{Region, Span};
 use pluto_tui::text::{styled, wrap_styled};
@@ -32,10 +32,15 @@ impl RegionView for StatusView {
         // keeps every remaining byte when it wraps, so the borders stay
         // preserved too.
         let mut segments = screen
-            .statusline_order()
+            .statusline_state()
+            .effective()
+            .order()
             .filter(|status| {
-                (screen.layout().shows_status() || *status == StatusLine::Approval)
-                    && screen.statusline_visible(*status)
+                (screen.statusline_state().layout().shows_status()
+                    || *status == StatusLine::Approval)
+                    && screen
+                        .statusline_state()
+                        .is_visible(*status, screen.auto_approve())
             })
             .map(|status| (status, status.parts(screen, theme)))
             .filter(|(_, spans)| !spans.is_empty())
@@ -120,7 +125,7 @@ fn fit_model_segment(
     let budget = width
         .saturating_sub(total - model_width)
         .saturating_sub(UnicodeWidthStr::width(GAP));
-    segments[index].1 = model_spans(elide_model(screen.model(), budget), theme);
+    segments[index].1 = model_spans(elide_model(screen.selection().model(), budget), theme);
 }
 
 /// Drop leading `/`-separated components while the id overruns `budget`,
@@ -173,24 +178,27 @@ impl StatusLine {
             // A queued switch renders inline (`[build →plan]`) rather than
             // waiting for the turn to end: the user pressed a key, and the
             // status line is where they look to see whether it registered.
-            Self::Agent => match screen.queued_agent() {
-                None => vec![styled(&format!("{GAP}[{}]", screen.agent()), theme.status)],
+            Self::Agent => match screen.selection().queued_agent() {
+                None => vec![styled(
+                    &format!("{GAP}[{}]", screen.selection().agent()),
+                    theme.status,
+                )],
                 Some(next) => vec![styled(
-                    &format!("{GAP}[{} \u{2192}{next}]", screen.agent()),
+                    &format!("{GAP}[{} \u{2192}{next}]", screen.selection().agent()),
                     theme.status,
                 )],
             },
             Self::Layout => {
                 vec![styled(
-                    &format!("{GAP}{}", screen.layout().label()),
+                    &format!("{GAP}{}", screen.statusline_state().layout().label()),
                     theme.muted,
                 )]
             }
             Self::Context => vec![
                 styled(GAP, theme.muted),
-                styled(&compact(screen.context_tokens()), theme.foreground),
+                styled(&compact(screen.tokens().context_tokens()), theme.foreground),
                 styled(
-                    &format!("/{}", compact(u64::from(screen.context_limit()))),
+                    &format!("/{}", compact(u64::from(screen.tokens().context_limit()))),
                     theme.muted,
                 ),
             ],
@@ -198,11 +206,11 @@ impl StatusLine {
             // three columns each on text the arrow says in one.
             Self::Input => vec![
                 styled(&format!("{GAP}\u{2191}"), theme.muted),
-                styled(&compact(screen.input_tokens()), theme.foreground),
+                styled(&compact(screen.tokens().input_tokens()), theme.foreground),
             ],
             Self::Output => vec![
                 styled(&format!("{GAP}\u{2193}"), theme.muted),
-                styled(&compact(screen.output_tokens()), theme.foreground),
+                styled(&compact(screen.tokens().output_tokens()), theme.foreground),
             ],
             // The model id names itself; a `model` label in front of it only
             // repeated what the value already says. What the id does need is
@@ -210,9 +218,9 @@ impl StatusLine {
             // 47 columns of which only the last segment identifies the model,
             // so the qualifying path is inked as structure and the name as a
             // value — the same two-tone rule the counters follow.
-            Self::Model if screen.model().is_empty() => Vec::new(),
-            Self::Model => model_spans(screen.model(), theme),
-            Self::Approval if !screen.auto_approve => Vec::new(),
+            Self::Model if screen.selection().model().is_empty() => Vec::new(),
+            Self::Model => model_spans(screen.selection().model(), theme),
+            Self::Approval if !screen.auto_approve() => Vec::new(),
             Self::Approval => vec![styled(&format!("{GAP}auto"), theme.status)],
         }
     }

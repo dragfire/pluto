@@ -17,7 +17,8 @@ use crate::ui::components::transcript::TranscriptView;
 use crate::ui::components::{RegionView, ViewContext, ViewEnv};
 use crate::ui::modal::Modal;
 use crate::ui::overlay::OverlayState;
-use crate::ui::screen::{LiveContent, Screen};
+use crate::ui::screen::Screen;
+use crate::ui::transcript::LiveContent;
 use pluto_tui::theme::Theme;
 use pluto_tui::view::FrameBuilder;
 
@@ -72,7 +73,7 @@ fn layout_impl(
 
     compose_live_tail(&mut ctx, screen, width, term_height, theme, registry, hints);
 
-    let overlay_visible = screen.overlay().is_some();
+    let overlay_visible = screen.modals().overlay().is_some();
 
     let has_live = ctx.lines.iter().any(|line| line.region == Region::Live);
     let transcript_live_height = ctx
@@ -108,7 +109,7 @@ fn compose_live_tail(
     // Keep modal precedence singular. Approval remains the existing dedicated
     // action surface; an ordinary overlay remains the front surface and
     // temporarily covers the band just as it covers other live chrome.
-    let (front_is_overlay, approval_is_front) = match screen.active_modal() {
+    let (front_is_overlay, approval_is_front) = match screen.modals().top() {
         Some(Modal::Approval(_)) => {
             ApprovalView.render(ctx);
             (true, true)
@@ -124,17 +125,24 @@ fn compose_live_tail(
     };
 
     let compact_session_update = matches!(
-        screen.cemented().last().map(|item| &item.content),
+        screen
+            .transcript()
+            .cemented()
+            .last()
+            .map(|item| &item.content),
         Some(LiveContent::SessionUpdate(_))
     );
     // A slash palette can remain behind a newly-arrived approval. It is not a
     // front surface in that state, so it must not suppress the band selected
     // by the same active-modal decision above.
-    let palette_visible =
-        !approval_is_front && screen.palette().is_some_and(|palette| !palette.dismissed);
-    let overlay_visible = screen.overlay().is_some();
+    let palette_visible = !approval_is_front
+        && screen
+            .composer()
+            .palette()
+            .is_some_and(|palette| !palette.dismissed);
+    let overlay_visible = screen.modals().overlay().is_some();
     let input_spacer = needs_input_spacer(
-        screen.layout().shows_input_chrome(),
+        screen.statusline_state().layout().shows_input_chrome(),
         hints.cement_live_separator,
         compact_session_update,
         palette_visible || overlay_visible,
@@ -263,7 +271,7 @@ fn render_input_tail(ctx: &mut ViewContext) {
     InputView.render(ctx);
     // Zen hides ordinary status metrics, but an automatic host-approval
     // indicator is a security boundary and must remain visible.
-    if ctx.env.screen.layout().shows_status() || ctx.env.screen.auto_approve {
+    if ctx.env.screen.statusline_state().layout().shows_status() || ctx.env.screen.auto_approve() {
         StatusView.render(ctx);
     }
     ExitConfirmationView.render(ctx);

@@ -12,7 +12,108 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pluto_engine::models::{ProviderRefreshStatus, RefreshReport};
 
-use crate::ui::model_picker::{ProviderFreshness, RefreshSnapshot};
+/// How the last refresh changed one model that is still listed. A removal has
+/// no row to annotate, so it is reported as a count in the picker's message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowChange {
+    Added,
+    Changed,
+}
+
+/// Provenance for one provider's visible model catalog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderFreshness {
+    checked_at: Option<u64>,
+    failure: Option<String>,
+    cached_models: usize,
+}
+
+impl ProviderFreshness {
+    pub fn new(checked_at: Option<u64>) -> Self {
+        Self {
+            checked_at,
+            failure: None,
+            cached_models: 0,
+        }
+    }
+
+    pub fn failed(mut self, reason: impl Into<String>, cached_models: usize) -> Self {
+        self.failure = Some(reason.into());
+        self.cached_models = cached_models;
+        self
+    }
+
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    pub fn cached_models(&self) -> usize {
+        self.cached_models
+    }
+
+    pub fn age_secs(&self, now_unix: u64) -> Option<u64> {
+        self.checked_at
+            .map(|checked| now_unix.saturating_sub(checked))
+    }
+}
+
+/// Facts produced by the last model refresh. Timestamps stay as data so the
+/// picker can render a fresh age whenever it is opened.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefreshSnapshot {
+    providers: BTreeMap<String, ProviderFreshness>,
+    added: BTreeSet<String>,
+    updated: BTreeSet<String>,
+    removed: usize,
+    rejected: usize,
+}
+
+impl RefreshSnapshot {
+    pub fn new(
+        providers: BTreeMap<String, ProviderFreshness>,
+        added: BTreeSet<String>,
+        updated: BTreeSet<String>,
+        removed: usize,
+        rejected: usize,
+    ) -> Self {
+        Self {
+            providers,
+            added,
+            updated,
+            removed,
+            rejected,
+        }
+    }
+
+    pub fn provider(&self, provider: &str) -> Option<&ProviderFreshness> {
+        self.providers.get(provider)
+    }
+
+    pub fn failures(&self) -> impl Iterator<Item = (&str, &ProviderFreshness)> {
+        self.providers
+            .iter()
+            .filter(|(_, freshness)| freshness.failure.is_some())
+            .map(|(name, freshness)| (name.as_str(), freshness))
+    }
+
+    pub fn change(&self, model_id: &str) -> Option<RowChange> {
+        if self.added.contains(model_id) {
+            Some(RowChange::Added)
+        } else if self.updated.contains(model_id) {
+            Some(RowChange::Changed)
+        } else {
+            None
+        }
+    }
+
+    pub fn removed(&self) -> usize {
+        self.removed
+    }
+
+    pub fn rejected(&self) -> usize {
+        self.rejected
+    }
+}
 
 /// The wall clock, in Unix seconds, in the same domain the model cache stamps
 /// its provider timestamps in. A clock before the epoch is not representable

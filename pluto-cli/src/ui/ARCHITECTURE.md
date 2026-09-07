@@ -117,14 +117,17 @@ composer.
 Component behavior is separate from rendering. `UiState::reduce` is the single
 dispatcher for `UiEvent`s and delegates transient key handling to behavior
 objects such as `InputBehavior` and `PaletteBehavior`. Behaviors mutate the
-centralized `Screen` through its methods and return `UiEffect`s; `main.rs`
-executes effects that touch the runner, database, preferences, theme, or
-process lifetime. This keeps component extraction from splitting ownership of
-input and palette invariants across multiple state owners. `InputBehavior`
-also maps Up/Down to session-scoped prompt recall
-(`Screen::history_previous_with_registry`/
-`history_next_with_registry`, guarded by `palette_visible` so an open palette
-keeps steering its own selection).
+owner state that `Screen` composes; a named `Screen` transition remains only
+when one interaction must update several owners, and each behavior returns
+`UiEffect`s for `main.rs` to execute against the runner, database, preferences,
+theme, or process lifetime. `Composer` owns the input/palette invariant and
+receives the current command registry plus turn facts at each edit, while
+`StatuslineState`, `Selection`, `ModalStack`, `TurnState`, `TokenMeter`,
+`ModelRefresh`, and `Transcript` keep their own fields private. This keeps
+views on borrowed reads and prevents component extraction from splitting
+invariants across state owners. `InputBehavior` maps Up/Down to
+session-scoped prompt recall through `Composer`, guarded by
+`palette_visible` so an open palette keeps steering its own selection.
 
 ## Encoding: from spans to terminal bytes
 

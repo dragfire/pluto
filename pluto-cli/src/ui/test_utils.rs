@@ -147,7 +147,11 @@ impl Fixture {
 
     fn is_in_flight(&self, screen: &Screen, id: u8) -> bool {
         let id = self.call_id(id);
-        screen.running().iter().any(|tool| tool.id == id)
+        screen
+            .transcript()
+            .running()
+            .iter()
+            .any(|tool| tool.id == id)
     }
 
     fn end_turn(&mut self) {
@@ -368,11 +372,23 @@ fn picker_steps_open_every_shared_picker_surface() {
             let mut fixture = Fixture::default();
             apply(&mut screen, &Step::OpenPicker(surface), 0, &mut fixture);
             match surface {
-                PickerSurface::Palette => assert!(screen.palette().is_some()),
-                PickerSurface::Model => assert!(screen.model_picker().is_some()),
-                PickerSurface::Agent => assert!(screen.agent_picker().is_some()),
-                PickerSurface::Session => assert!(screen.session_picker().is_some()),
-                PickerSurface::Permissions => assert!(screen.permissions_picker().is_some()),
+                PickerSurface::Palette => assert!(screen.composer().palette().is_some()),
+                PickerSurface::Model => assert!(matches!(
+                    screen.modals().overlay(),
+                    Some(crate::ui::overlay::OverlayState::ModelPicker(_))
+                )),
+                PickerSurface::Agent => assert!(matches!(
+                    screen.modals().overlay(),
+                    Some(crate::ui::overlay::OverlayState::AgentPicker(_))
+                )),
+                PickerSurface::Session => assert!(matches!(
+                    screen.modals().overlay(),
+                    Some(crate::ui::overlay::OverlayState::SessionPicker(_))
+                )),
+                PickerSurface::Permissions => assert!(matches!(
+                    screen.modals().overlay(),
+                    Some(crate::ui::overlay::OverlayState::PermissionsPicker(_))
+                )),
             }
         }
     }
