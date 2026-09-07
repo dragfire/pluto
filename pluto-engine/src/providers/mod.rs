@@ -457,23 +457,41 @@ fn provider_kind_is_configured(
 /// "configured" lists (bare vs. catalog) and unioning them — iterating the
 /// exhaustive kind list once means a new `ProviderKind` variant is
 /// automatically covered here the moment `provider_kind_is_configured`
-/// handles it, and the result can never contain a duplicate, since each kind
-/// appears in `PROVIDER_KINDS` exactly once.
+/// handles it.
+///
+/// A built-in kind contributes *both* its default variable and any
+/// `api_key_env` override its section declares. Authentication reads only one
+/// of the two — [`ProviderKind::build_for_model`] takes the override when it
+/// is present — but which one it reads depends on config that can be edited
+/// and reloaded mid-session, and hiding a credential variable the process
+/// does not currently read costs nothing. Hiding only the default is what let
+/// `api_key_env = "MY_TOKEN"` authenticate the engine while leaving `MY_TOKEN`
+/// readable by `bash`.
+///
+/// The result is sorted and deduplicated: two configured routes may name the
+/// same variable, and `bash` removes each name once regardless of order.
 pub fn credential_environment(
     config: &ProvidersConfig,
     models: &BTreeMap<String, ModelDescriptor>,
 ) -> Vec<String> {
-    let mut names = PROVIDER_KINDS
+    let mut names = std::collections::BTreeSet::new();
+    for kind in PROVIDER_KINDS
         .into_iter()
         .filter(|kind| provider_kind_is_configured(config, models, *kind))
-        .map(|kind| kind.credential_env().to_string())
-        .collect::<Vec<_>>();
+    {
+        names.insert(kind.credential_env().to_string());
+        if let Some(endpoint) = endpoint_config(config, kind)
+            && let Some(override_env) = &endpoint.api_key_env
+        {
+            names.insert(override_env.clone());
+        }
+    }
     // Custom endpoints only. A retired section's variable is deliberately not
     // hidden: this list exists so a tool cannot echo back a key *this process
     // authenticates with*, and nothing dials a retired provider. Stated
     // because the omission is otherwise indistinguishable from an oversight.
     names.extend(custom_endpoints(config).map(|(name, provider)| provider_key_env(name, provider)));
-    names
+    names.into_iter().collect()
 }
 
 /// Point an OpenAI-compatible base URL at its chat-completions endpoint, so a

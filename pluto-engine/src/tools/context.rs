@@ -1,5 +1,5 @@
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
@@ -26,7 +26,10 @@ pub struct ExecutionPolicy {
     command_timeout: Duration,
     max_output_bytes: usize,
     max_file_bytes: usize,
-    excluded_environment: Vec<String>,
+    /// Shared with every clone, like `approval`, because a provider added
+    /// mid-session starts reading a credential that the policy built at launch
+    /// does not hide. See [`Self::exclude_environment`].
+    excluded_environment: Arc<RwLock<BTreeSet<String>>>,
     sandbox: SandboxBackend,
     approval: Arc<RwLock<ApprovalPolicy>>,
 }
@@ -49,7 +52,7 @@ impl ExecutionPolicy {
             command_timeout,
             max_output_bytes,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
-            excluded_environment,
+            excluded_environment: Arc::new(RwLock::new(excluded_environment.into_iter().collect())),
             sandbox: SandboxBackend::Unavailable,
             approval: Arc::new(RwLock::new(ApprovalPolicy::Ask)),
         })
@@ -73,8 +76,35 @@ impl ExecutionPolicy {
         self.max_file_bytes
     }
 
-    pub fn excluded_environment(&self) -> &[String] {
-        &self.excluded_environment
+    /// The credential variables removed from every tool environment.
+    ///
+    /// Returns owned names rather than a slice: the set is shared and can grow
+    /// while a tool is being spawned, so a borrow would either hold the lock
+    /// across the spawn or hand out a stale view of it.
+    pub fn excluded_environment(&self) -> Vec<String> {
+        self.excluded_environment
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Hide additional credential variables from subsequent tool calls.
+    ///
+    /// Union only, deliberately: a name is never dropped. A reload can retire
+    /// a provider whose request is still streaming, and the credential that
+    /// request authenticates with must stay hidden until the process exits.
+    /// Growth is bounded by the number of providers a session configures.
+    ///
+    /// Publish this *before* the registry that reads the new credential, or
+    /// there is a window in which a provider is live and its variable is not
+    /// yet hidden.
+    pub fn exclude_environment(&self, names: impl IntoIterator<Item = String>) {
+        self.excluded_environment
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(names);
     }
 
     /// Select the boundary for sandboxed commands.
@@ -131,7 +161,7 @@ impl Default for ExecutionPolicy {
             command_timeout: Duration::from_secs(15),
             max_output_bytes: 4_096,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
-            excluded_environment: Vec::new(),
+            excluded_environment: Arc::new(RwLock::new(BTreeSet::new())),
             sandbox: SandboxBackend::Unavailable,
             approval: Arc::new(RwLock::new(ApprovalPolicy::Ask)),
         }

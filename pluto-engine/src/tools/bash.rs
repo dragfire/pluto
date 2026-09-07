@@ -898,6 +898,59 @@ mod tests {
         }
     }
 
+    /// R02. A built-in provider authenticating through `api_key_env` used to
+    /// leave that variable readable: the exclusion list was derived from the
+    /// provider kind's *default* name, while the provider read the override.
+    ///
+    /// The list comes from the real derivation rather than being written out
+    /// here — supplying the names would test only that `env_remove` works,
+    /// which the test above already covers.
+    #[tokio::test]
+    async fn an_overridden_provider_credential_is_removed_from_a_real_command() {
+        let workspace = tempfile::tempdir().unwrap();
+        let control = "PLUTO_BASH_CONTROL_TEST";
+        let overridden = "REVIEW_CUSTOM_TOKEN";
+        // SAFETY: unique test-only names avoid interference with other tests.
+        unsafe {
+            std::env::set_var(control, "control-visible");
+            std::env::set_var(overridden, "overridden-secret");
+        }
+        let config: crate::config::EngineConfig = toml::from_str(
+            r#"
+            [providers.openrouter]
+            model = "openrouter/free"
+            api_key_env = "REVIEW_CUSTOM_TOKEN"
+            "#,
+        )
+        .unwrap();
+        let excluded = crate::runtime::credential_environment(&config, &config.model_descriptors());
+
+        let context = ExecutionContext::with_policy(
+            workspace.path().to_path_buf(),
+            ExecutionPolicy::new(Duration::from_secs(10), 4_096, excluded).unwrap(),
+        );
+        let command = format!("printf '%s:%s' \"${control}\" \"${{{overridden}-unset}}\"");
+        let output = BashTool
+            .execute(
+                &serde_json::json!({"command": command, "execution": "host"}).to_string(),
+                &context,
+                ExecutionGrant::host_approved(),
+            )
+            .await
+            .unwrap()
+            .content;
+
+        unsafe {
+            std::env::remove_var(control);
+            std::env::remove_var(overridden);
+        }
+        assert!(
+            output.contains("control-visible:"),
+            "the command did not run, so the absence below proves nothing: {output}"
+        );
+        assert!(!output.contains("overridden-secret"), "{output}");
+    }
+
     /// End-to-end regression test: a real child process emitting far more
     /// stdout than the configured limit must still complete promptly with a
     /// truncated report, rather than the tool buffering the whole stream via

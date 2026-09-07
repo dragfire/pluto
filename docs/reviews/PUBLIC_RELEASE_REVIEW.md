@@ -160,6 +160,31 @@ request a sandboxed environment read; assert an ordinary control variable is
 visible and the secret is absent. Repeat after adding/reloading a provider
 without restarting. Cover built-in, custom, and web-search credentials.
 
+**Status: fixed.** `providers::credential_environment` now contributes both a
+built-in kind's default variable and any `api_key_env` override its section
+declares, sorted and deduplicated. `runtime::credential_environment` is the
+single derivation over providers *and* web search, used by `build` and by
+`reload_providers`; `ProviderReload` carries the result and
+`AgentRunner::reload_providers` applies it to the live policy before swapping
+the registry. `ExecutionPolicy`'s exclusion set is shared like `approval` and
+grows by union only, so a credential is never un-hidden while a request that
+uses it is still streaming.
+
+Guards run real child processes, not the policy accessor:
+`tools::bash::tests::an_overridden_provider_credential_is_removed_from_a_real_command`
+derives the list from a config through the production path, and
+`agent::runner::tests::reloading_providers_hides_the_new_credential_from_the_next_command`
+spawns a command before and after a reload. Both fail with their defect
+restored; the union half fails under an extend→replace mutation of
+`ExecutionPolicy::exclude_environment`.
+
+Not covered by an end-to-end binary run: `pluto run` builds its provider from
+`--base-url`/`--api-key-env` and never reads `[providers]`, so the
+config-driven override has no headless entry point to drive. The tests above
+cross the process boundary that the defect is observable at (a spawned shell),
+but the acceptance's "launch the real binary" remains unmet for the reload
+case.
+
 ### R03 — P1 — Untrusted content can issue terminal control commands
 
 **Evidence: reproduced encoding path.** CLI `ui/toolview.rs:815-823` wraps
