@@ -987,6 +987,23 @@ unintentionally.
 catalog entry point. Cover Unicode before the fence, a BOM, final newline
 presence/absence, and exact prompt content.
 
+**Status: fixed.** `split` iterates with `split_inclusive('\n')` instead of
+`lines`, so each piece carries its own terminator and the byte cursor is exact
+for LF and CRLF alike. The closing fence's terminator is consumed by the piece
+itself, which also removes the `strip_prefix('\n')` that silently emptied the
+body of a CRLF file. `line_offset` is gone with its only caller.
+
+Guards: `line_endings_do_not_change_what_is_parsed` loads LF, CRLF and mixed
+files through `parse` and asserts the same result;
+`split_returns_the_body_after_the_fence_for_either_line_ending` pins the exact
+frontmatter and body bytes for both endings, with and without a trailing
+newline, and for an empty body. Both fail with the `lines`-based scanner
+restored. The existing BOM test still covers that case.
+
+`parse` trims the body's ends before it becomes the prompt, so "byte for byte"
+holds at `split`, not at the spec; interior whitespace is covered by
+`the_body_keeps_its_interior_blank_lines`.
+
 ### R20 — P2 — One invalid discovered agent prevents use of every healthy agent
 
 **Evidence: source-confirmed.** `agent/catalog.rs:235-268`,

@@ -123,46 +123,37 @@ pub(super) fn parse(
 /// candidate, because the search stops at the first closing fence.
 fn split<'a>(path: &Path, contents: &'a str) -> Result<(&'a str, &'a str), AgentCatalogError> {
     let text = contents.strip_prefix('\u{feff}').unwrap_or(contents);
-    let mut lines = text.lines();
+    // `split_inclusive`, not `lines`: `lines` drops the terminator, so a
+    // cursor advanced by `line.len() + 1` is one byte short for every CRLF
+    // line and the closing fence is then located in the wrong place. Keeping
+    // the terminator on each piece makes the arithmetic exact for both
+    // endings, and `trim` still recognizes a fence followed by `\r`.
+    let mut pieces = text.split_inclusive('\n');
 
-    match lines.next().map(str::trim) {
-        Some(first) if first == FENCE => {}
-        _ => {
-            return Err(AgentCatalogError::MissingFrontmatter {
-                path: path.to_path_buf(),
-            });
-        }
-    }
+    let Some(open) = pieces.next().filter(|line| line.trim() == FENCE) else {
+        return Err(AgentCatalogError::MissingFrontmatter {
+            path: path.to_path_buf(),
+        });
+    };
 
     // Offsets rather than a re-join: the body must survive byte-for-byte,
     // including its blank lines, because it is a prompt and whitespace in a
     // prompt is authored.
-    let after_open = line_offset(text, 1);
+    let after_open = open.len();
     let mut cursor = after_open;
-    for line in lines {
-        if line.trim() == FENCE {
-            let body_start = cursor + line.len();
-            let body = text[body_start..].strip_prefix('\n').unwrap_or("");
-            return Ok((&text[after_open..cursor], body));
+    for piece in pieces {
+        if piece.trim() == FENCE {
+            // `piece` carries its own terminator, so this is already the first
+            // byte of the body.
+            let body_start = cursor + piece.len();
+            return Ok((&text[after_open..cursor], &text[body_start..]));
         }
-        cursor += line.len() + 1;
+        cursor += piece.len();
     }
 
     Err(AgentCatalogError::UnterminatedFrontmatter {
         path: path.to_path_buf(),
     })
-}
-
-/// Byte offset of the start of line `n` (0-indexed), clamped to the end.
-fn line_offset(text: &str, n: usize) -> usize {
-    let mut offset = 0;
-    for _ in 0..n {
-        match text[offset..].find('\n') {
-            Some(index) => offset += index + 1,
-            None => return text.len(),
-        }
-    }
-    offset
 }
 
 #[cfg(test)]
@@ -176,6 +167,68 @@ mod tests {
     fn parse_str(name: &str, contents: &str) -> Result<AgentDefinition, AgentCatalogError> {
         let path = PathBuf::from(format!("/agents/{name}.md"));
         parse(&path, contents, AgentSource::Markdown(path.clone()))
+    }
+
+    /// R19. `str::lines` drops a CRLF terminator entirely, so a cursor
+    /// advanced by `line.len() + 1` fell a byte behind per line and the
+    /// closing fence was located in the wrong place — a file saved by a
+    /// Windows editor could not be loaded at all, on any platform.
+    #[test]
+    fn line_endings_do_not_change_what_is_parsed() {
+        let unix = "+++\nname = \"agent\"\ndescription = \"d\"\n+++\nReview prompt.\n";
+        let windows = unix.replace('\n', "\r\n");
+        let mixed = "+++\r\nname = \"agent\"\ndescription = \"d\"\r\n+++\nReview prompt.\n";
+
+        for (label, contents) in [("lf", unix), ("crlf", windows.as_str()), ("mixed", mixed)] {
+            let parsed =
+                parse_str("agent", contents).unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(parsed.spec().name, "agent", "{label}");
+            assert_eq!(
+                parsed.spec().system_prompt.trim_end(),
+                "Review prompt.",
+                "{label}"
+            );
+        }
+    }
+
+    /// `split` returns the body bytes exactly, for either line ending — the
+    /// closing fence's own terminator is consumed and nothing else is. (What
+    /// `parse` then does is trim the ends; the interior is guarded by
+    /// `the_body_keeps_its_interior_blank_lines`.)
+    #[test]
+    fn split_returns_the_body_after_the_fence_for_either_line_ending() {
+        let path = PathBuf::from("/agents/a.md");
+        let cases = [
+            (
+                "lf",
+                "+++\nname = \"a\"\n+++\nbody\n\nmore\n",
+                "name = \"a\"\n",
+                "body\n\nmore\n",
+            ),
+            (
+                "crlf",
+                "+++\r\nname = \"a\"\r\n+++\r\nbody\r\n\r\nmore\r\n",
+                "name = \"a\"\r\n",
+                "body\r\n\r\nmore\r\n",
+            ),
+            (
+                "no trailing newline",
+                "+++\nname = \"a\"\n+++\nbody",
+                "name = \"a\"\n",
+                "body",
+            ),
+            (
+                "empty body",
+                "+++\nname = \"a\"\n+++\n",
+                "name = \"a\"\n",
+                "",
+            ),
+        ];
+
+        for (label, contents, frontmatter, body) in cases {
+            let split = split(&path, contents).unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(split, (frontmatter, body), "{label}");
+        }
     }
 
     #[test]
