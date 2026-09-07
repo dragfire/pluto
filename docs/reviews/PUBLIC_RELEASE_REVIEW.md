@@ -613,6 +613,28 @@ an explicit adapter policy, rather than treating every EOF as success.
 finish-without-sentinel compatibility, HTTP 200 HTML, and partial buffered text.
 Assert persisted partial content and terminal status, not just parser output.
 
+**Status: fixed.** Three changes. `stream_error_message` rejects an upstream
+`{"error": …}` frame before the chunk shape is applied — narrowly, an object
+with `error` and no `choices`, so a vendor extension on a real chunk is still
+a real chunk. `SseStreamParser` gains `on_eof`, making "what a closed
+connection means" an explicit adapter decision: the OpenAI adapter answers
+`Done` when a `finish_reason` was recorded (the endpoints that legitimately
+omit `[DONE]`) and a transport error otherwise, so EOF is no longer silently a
+completed turn. And an HTTP 200 whose content type is HTML is rejected with a
+message naming `base_url`.
+
+Guards are real HTTP through the real provider:
+`a_midstream_error_frame_fails_the_turn`,
+`a_stream_that_ends_without_finishing_is_not_a_completed_turn`,
+`a_finish_reason_without_the_done_sentinel_still_completes` (the compatibility
+half), and `an_html_page_is_rejected_rather_than_read_as_an_empty_answer`. The
+first two also assert the partial text still arrives, which the runner's error
+path persists. All three failing cases pass again with their defect restored.
+
+Content type is a denylist, not an allowlist: local servers are casual about
+the header, and `on_eof` already catches anything that produces no events.
+Usage accounting on an interrupted stream is unchanged — it rides `Done`.
+
 ### R12 — P2 — Provider input does not have enforceable byte limits
 
 **Evidence: source-confirmed.** `providers/openai.rs:373-390` buffers the whole

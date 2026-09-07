@@ -128,7 +128,51 @@ impl OpenAiParser {
     }
 }
 
+/// The message inside an upstream error frame, if this is one.
+///
+/// Deliberately narrow: an object with an `error` member and no `choices`. A
+/// chunk carrying both is an ordinary chunk with a vendor extension, and
+/// failing the turn on it would reject working providers.
+fn stream_error_message(data: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(data).ok()?;
+    let object = value.as_object()?;
+    if object.contains_key("choices") {
+        return None;
+    }
+    let error = object.get("error")?;
+    let message = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| error.to_string());
+    Some(format!(
+        "the provider reported an error mid-stream: {message}"
+    ))
+}
+
 impl SseStreamParser for OpenAiParser {
+    /// A closed connection is a completion only when the model already said
+    /// why it stopped.
+    ///
+    /// Some endpoints legitimately omit `[DONE]`; none omit `finish_reason`
+    /// as well. Without either, the stream was interrupted, and reporting it
+    /// as a finished turn made a dropped connection indistinguishable from a
+    /// short answer.
+    fn on_eof(&mut self) -> Result<Vec<StreamEvent>> {
+        let Some(stop_reason) = self.pending_stop.take() else {
+            return Err(ProviderError::TransportMessage {
+                provider: "openai-compatible".to_string(),
+                message: "the stream ended before the model finished responding".to_string(),
+            });
+        };
+        let mut events = self.think.flush();
+        events.push(StreamEvent::Done {
+            stop_reason,
+            usage: self.last_usage.take(),
+        });
+        Ok(events)
+    }
+
     fn parse_event(&mut self, event: eventsource_stream::Event) -> Result<Vec<StreamEvent>> {
         if event.data == "[DONE]" {
             tracing::debug!("Stream finished: [DONE]");
@@ -145,6 +189,15 @@ impl SseStreamParser for OpenAiParser {
         let data = event.data;
         if data.is_empty() {
             return Ok(vec![]);
+        }
+        // Before the chunk shape: every field of `StreamChunk` defaults, so an
+        // upstream `{"error": {...}}` frame decoded as an empty chunk, produced
+        // no events, and reached the caller as a successful empty answer.
+        if let Some(message) = stream_error_message(&data) {
+            return Err(ProviderError::Protocol {
+                provider: "openai-compatible".to_string(),
+                message,
+            });
         }
         let stream_chunk: StreamChunk =
             serde_json::from_str::<StreamChunk>(&data).map_err(|error| {
@@ -392,6 +445,27 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 });
             }
             return Err(rejection(self.name, status.as_u16(), &error_body));
+        }
+        // A 200 is not proof of a stream: a misdirected base URL, a captive
+        // portal, or a proxy error page answers 200 with HTML, which the SSE
+        // parser reads as zero events.
+        //
+        // Only HTML is rejected, not everything that is not
+        // `text/event-stream`: local OpenAI-compatible servers are casual
+        // about the header, and a stream that never finishes is already caught
+        // by `OpenAiParser::on_eof`. What this adds is a message naming the
+        // actual mistake.
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        if content_type.starts_with("text/html") || content_type.starts_with("application/xhtml") {
+            return Err(ProviderError::Protocol {
+                provider: self.name.to_string(),
+                message: format!("expected an event stream and got {content_type}; check base_url"),
+            });
         }
         Ok(stream_sse(
             response,

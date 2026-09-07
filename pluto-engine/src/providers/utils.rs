@@ -13,6 +13,9 @@ where
 {
     let stream = async_stream::stream! {
         let mut event_stream = response.bytes_stream().eventsource();
+        // Whether the stream ended by saying so. Falling off the end without
+        // it is a closed connection, which is not the same thing.
+        let mut terminated = false;
         while let Some(event_res) = event_stream.next().await {
             match event_res {
                 Ok(event) => match parser.parse_event(event) {
@@ -27,11 +30,13 @@ where
                             }
                         }
                         if stream_done {
+                            terminated = true;
                             break;
                         }
                     }
                     Err(e) => {
                         yield Err(e);
+                        terminated = true;
                         break;
                     }
                 },
@@ -40,8 +45,17 @@ where
                         provider: "openai-compatible".to_string(),
                         message: e.to_string(),
                     });
+                    terminated = true;
                     break;
                 }
+            }
+        }
+        if !terminated {
+            // The connection closed with nothing said about why. The adapter
+            // decides whether that is a completion it can vouch for.
+            match parser.on_eof() {
+                Ok(events) => for event in events { yield Ok(event); },
+                Err(error) => yield Err(error),
             }
         }
     };

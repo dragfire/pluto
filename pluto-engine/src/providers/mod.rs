@@ -234,6 +234,16 @@ pub type TokenStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
 
 pub trait SseStreamParser: Send + 'static {
     fn parse_event(&mut self, event: eventsource_stream::Event) -> Result<Vec<StreamEvent>>;
+
+    /// What a closed connection means, when the stream ended without a
+    /// terminal event.
+    ///
+    /// Transport EOF is not model completion, and treating it as one turned a
+    /// dropped connection into an empty successful answer. Each adapter
+    /// decides: an endpoint that legitimately omits `[DONE]` but did report a
+    /// finish reason can answer with a terminal event; anything else is an
+    /// interrupted stream and must say so.
+    fn on_eof(&mut self) -> Result<Vec<StreamEvent>>;
 }
 
 #[async_trait]
@@ -1487,6 +1497,108 @@ mod usable_registry_tests {
 
     use super::*;
     use crate::store::{Message, Role};
+
+    /// Drive a real HTTP response through the real provider and collect the
+    /// stream's outcome.
+    async fn stream_outcome(
+        content_type: &str,
+        body: &str,
+    ) -> (Vec<String>, std::result::Result<(), String>) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                // `set_body_raw`, not `set_body_string`: the latter sets its
+                // own `text/plain` content type and would silently discard the
+                // one under test.
+                ResponseTemplate::new(200).set_body_raw(body, content_type),
+            )
+            .mount(&server)
+            .await;
+        let provider = openai_compatible(
+            reqwest::Client::new(),
+            &format!("{}/chat/completions", server.uri()),
+            "model".to_string(),
+            SecretString::from("key"),
+            "test",
+        );
+
+        let mut text = Vec::new();
+        let stream = provider
+            .stream(&[], &[], LlmRequestOptions::default())
+            .await;
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => return (text, Err(error.to_string())),
+        };
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(StreamEvent::TextChunk(chunk)) => text.push(chunk),
+                Ok(_) => {}
+                Err(error) => return (text, Err(error.to_string())),
+            }
+        }
+        (text, Ok(()))
+    }
+
+    /// R11. Every field of `StreamChunk` defaults, so an upstream error frame
+    /// decoded as an empty chunk and the turn ended as a successful empty
+    /// answer.
+    #[tokio::test]
+    async fn a_midstream_error_frame_fails_the_turn() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n\
+             data: {\"error\":{\"message\":\"REVIEW_UPSTREAM_FAILURE\",\"code\":500}}\n\n",
+        )
+        .await;
+
+        let error = outcome.expect_err("an upstream error is not a completed turn");
+        assert!(error.contains("REVIEW_UPSTREAM_FAILURE"), "{error}");
+        // The text that did arrive is still delivered; the runner persists it
+        // on the error path.
+        assert_eq!(text, vec!["partial".to_string()]);
+    }
+
+    /// EOF is transport, not completion. Without a finish reason the stream
+    /// was interrupted and must say so.
+    #[tokio::test]
+    async fn a_stream_that_ends_without_finishing_is_not_a_completed_turn() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half an ans\"}}]}\n\n",
+        )
+        .await;
+
+        let error = outcome.expect_err("a truncated stream is not a completed turn");
+        assert!(error.contains("ended before the model finished"), "{error}");
+        assert_eq!(text, vec!["half an ans".to_string()]);
+    }
+
+    /// The compatibility half: an endpoint that reports `finish_reason` and
+    /// then closes without `[DONE]` has said why it stopped, so that is a
+    /// completion rather than an interruption.
+    #[tokio::test]
+    async fn a_finish_reason_without_the_done_sentinel_still_completes() {
+        let (text, outcome) = stream_outcome(
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+        )
+        .await;
+
+        outcome.expect("a reported finish reason is a completion");
+        assert_eq!(text, vec!["done".to_string()]);
+    }
+
+    /// A misdirected base URL answers 200 with HTML, which the SSE parser
+    /// reads as no events at all.
+    #[tokio::test]
+    async fn an_html_page_is_rejected_rather_than_read_as_an_empty_answer() {
+        let (_, outcome) = stream_outcome("text/html; charset=utf-8", "<html>hello</html>").await;
+
+        let error = outcome.expect_err("HTML is not a stream");
+        assert!(error.contains("check base_url"), "{error}");
+    }
 
     #[tokio::test]
     async fn every_provider_config_can_build_streams_without_panicking() {
