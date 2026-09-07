@@ -249,6 +249,16 @@ impl Headless {
         self.home.path().join(".pluto/credentials.toml")
     }
 
+    /// Write a file into the run's isolated `~/.pluto`.
+    pub fn with_home_file(self, relative: &str, contents: &str) -> Self {
+        let path = self.home.path().join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(path, contents).expect("write home file");
+        self
+    }
+
     pub fn with_file(self, relative: &str, contents: &str) -> Self {
         let path = self.workspace.path().join(relative);
         if let Some(parent) = path.parent() {

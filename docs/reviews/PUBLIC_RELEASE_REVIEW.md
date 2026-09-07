@@ -1026,6 +1026,30 @@ handling explicit and deterministic.
 unused file. The valid choices must remain usable and the corrupt path must be
 reported. Explicitly selecting the bad file must fail clearly.
 
+**Status: fixed.** `with_directory` collects `AgentLoadFailure` per file
+instead of propagating the first error, mirroring `ProviderFailure`.
+Startup logs each one and prints it to stderr, then carries on. `with_file`
+is unchanged and still fails hard: a file the user asked for cannot be
+silently skipped, because that would run a different agent than the one
+requested.
+
+This also changes two existing contracts deliberately: a reserved or duplicate
+name in the *discovered* directory is now a reported refusal rather than a
+fatal one. Which definition stays live is unchanged and still deterministic —
+the first inserted wins — and both tests were rewritten to assert that rather
+than deleted.
+
+Guards: `one_unloadable_file_does_not_discard_the_agents_beside_it` covers a
+malformed file and a reserved name together (the two failures come from
+different functions), `an_explicitly_requested_file_still_fails_loudly` covers
+the other half, and
+`tmux_interrupts::a_corrupt_agent_file_does_not_stop_the_session_starting`
+launches the real TUI with a corrupt and a healthy file in an isolated home.
+All fail with the propagating loader restored.
+
+The tmux test is the frontend one because `pluto run` never reads
+`~/.pluto/agents` at all — worth knowing, and separate from this finding.
+
 ### R21 — P2 — The virtual terminal is not a reliable Unicode oracle
 
 **Evidence: reproduced against the existing independent `vt100` dependency.**

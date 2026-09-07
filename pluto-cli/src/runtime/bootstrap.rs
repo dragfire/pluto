@@ -343,6 +343,17 @@ pub(super) fn load_agent_catalog(
         .context("failed to load [[agents]] from config.toml")?
         .with_directory(&agents_dir)
         .with_context(|| format!("failed to load agents from {}", agents_dir.display()))?;
+    // Discovered files fail individually. Editing an unused agent must not
+    // stop the default one launching, so each is reported and the rest stay
+    // usable — a requested one that is broken still fails below.
+    for failure in builder.failures() {
+        tracing::warn!(path = %failure.path.display(), reason = %failure.reason, "skipping an agent file");
+        eprintln!(
+            "pluto: skipping agent file {}: {}",
+            failure.path.display(),
+            failure.reason
+        );
+    }
     if let Some(path) = agent_file {
         builder = builder
             .with_file(path)

@@ -27,7 +27,8 @@ pub use budget::{
     DEFAULT_MAX_MODEL_SILENCE_SECS, PromptTurnBudget,
 };
 pub use catalog::{
-    AgentCatalog, AgentCatalogBuilder, AgentCatalogError, AgentDefinition, AgentSource,
+    AgentCatalog, AgentCatalogBuilder, AgentCatalogError, AgentDefinition, AgentLoadFailure,
+    AgentSource,
 };
 pub use fsm::transition;
 pub use protocol::{

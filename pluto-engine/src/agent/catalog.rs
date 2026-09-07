@@ -190,6 +190,19 @@ impl AgentCatalog {
 pub struct AgentCatalogBuilder {
     entries: Vec<AgentDefinition>,
     by_name: HashMap<String, usize>,
+    failures: Vec<AgentLoadFailure>,
+}
+
+/// One discovered agent file that could not be loaded, and why.
+///
+/// Mirrors `ProviderFailure`: a configurable entry that is unusable is
+/// reported beside the usable ones rather than replacing them. `reason` is
+/// already rendered — it names the file and what is wrong with it, which is
+/// the whole remedy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLoadFailure {
+    pub path: PathBuf,
+    pub reason: String,
 }
 
 impl AgentCatalogBuilder {
@@ -262,7 +275,21 @@ impl AgentCatalogBuilder {
 
         for path in paths {
             let source = AgentSource::Markdown(path.clone());
-            self.insert(load(&path, source)?)?;
+            // Per file, collected rather than propagated: this directory is
+            // *discovered*, so one file being edited must not make every other
+            // agent — including the built-ins already inserted — unavailable.
+            // An explicitly requested file is a different contract; see
+            // `with_file`.
+            match load(&path, source).and_then(|definition| {
+                self.insert(definition)?;
+                Ok(())
+            }) {
+                Ok(()) => {}
+                Err(error) => self.failures.push(AgentLoadFailure {
+                    path,
+                    reason: error.to_string(),
+                }),
+            }
         }
         Ok(self)
     }
@@ -289,6 +316,11 @@ impl AgentCatalogBuilder {
         }
         self.insert_unchecked(definition);
         Ok(self)
+    }
+
+    /// The discovered files that could not be loaded, in directory order.
+    pub fn failures(&self) -> &[AgentLoadFailure] {
+        &self.failures
     }
 
     pub fn build(self) -> AgentCatalog {
@@ -356,6 +388,69 @@ mod tests {
         std::fs::write(dir.join(name), body).expect("write agent file");
     }
 
+    /// R20. Discovery propagated the first per-file error, so editing one
+    /// unused agent file made every other agent — the built-ins included —
+    /// unavailable, and the session would not start.
+    #[test]
+    fn one_unloadable_file_does_not_discard_the_agents_beside_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("healthy.md"),
+            "+++\nname = \"healthy\"\ndescription = \"d\"\n+++\nPrompt.\n",
+        )
+        .expect("write");
+        std::fs::write(dir.path().join("broken.md"), "no frontmatter here\n").expect("write");
+        // A reserved name is the other per-file refusal, and it comes from
+        // `insert` rather than `load` — both have to be collected.
+        std::fs::write(
+            dir.path().join("reserved.md"),
+            "+++\nname = \"build\"\ndescription = \"d\"\n+++\nPrompt.\n",
+        )
+        .expect("write");
+
+        let builder = AgentCatalog::builder()
+            .with_builtins()
+            .with_directory(dir.path())
+            .expect("a directory of mixed files still loads");
+
+        let failed: Vec<_> = builder
+            .failures()
+            .iter()
+            .map(|failure| {
+                failure
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(failed, vec!["broken.md", "reserved.md"]);
+        let catalog = builder.build();
+        assert!(
+            catalog.get("healthy").is_some(),
+            "the valid file was discarded"
+        );
+        assert!(catalog.get("build").is_some(), "a built-in was discarded");
+    }
+
+    /// The other half of the contract: a file the user *asked* for is a hard
+    /// failure, because silently ignoring it would run a different agent than
+    /// the one requested.
+    #[test]
+    fn an_explicitly_requested_file_still_fails_loudly() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("requested.md");
+        std::fs::write(&path, "no frontmatter here\n").expect("write");
+
+        let outcome = AgentCatalog::builder().with_builtins().with_file(&path);
+
+        assert!(matches!(
+            outcome,
+            Err(AgentCatalogError::MissingFrontmatter { .. })
+        ));
+    }
+
     #[test]
     fn built_ins_lead_the_catalog_in_a_stable_order() {
         let catalog = AgentCatalog::builder().with_builtins().build();
@@ -397,25 +492,46 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         write(dir.path(), "plan.md", "+++\n+++\nMine.\n");
 
-        let error = AgentCatalog::builder()
+        let builder = AgentCatalog::builder()
             .with_builtins()
             .with_directory(dir.path())
-            .expect_err("reserved name must be rejected");
-        assert!(matches!(error, AgentCatalogError::ReservedName { .. }));
+            .expect("a rejected file is reported, not fatal");
+
+        // Refused and reported, rather than refused and fatal: it is one file
+        // in a discovered directory (R20). The built-in it tried to take the
+        // name of is the thing that must survive.
+        let failure = builder.failures().first().expect("the file is reported");
+        assert!(failure.reason.contains("reserved"), "{failure:?}");
+        assert_eq!(failure.path, dir.path().join("plan.md"));
+        let catalog = builder.build();
+        assert!(matches!(
+            catalog.get("plan").expect("the built-in survives").source(),
+            AgentSource::BuiltIn
+        ));
     }
 
     #[test]
-    fn the_same_name_from_config_and_markdown_is_a_hard_error() {
+    fn the_same_name_from_config_and_markdown_is_refused_and_reported() {
         let dir = tempfile::tempdir().expect("tempdir");
         write(dir.path(), "reviewer.md", "+++\n+++\nMine.\n");
 
-        let error = AgentCatalog::builder()
+        let builder = AgentCatalog::builder()
             .with_builtins()
             .with_config_agents(&[spec("reviewer", "openrouter")])
             .expect("config agents")
             .with_directory(dir.path())
-            .expect_err("duplicate must be rejected");
-        assert!(matches!(error, AgentCatalogError::DuplicateName { .. }));
+            .expect("a duplicate file is reported, not fatal");
+
+        // The first definition wins and the second is named, so which one is
+        // live stays deterministic — the config entry, because it was
+        // inserted first.
+        let failure = builder.failures().first().expect("the file is reported");
+        assert!(failure.reason.contains("reviewer"), "{failure:?}");
+        let catalog = builder.build();
+        assert!(matches!(
+            catalog.get("reviewer").expect("one survives").source(),
+            AgentSource::Config
+        ));
     }
 
     /// `--agent-file` is the one source allowed to win, because naming a file
