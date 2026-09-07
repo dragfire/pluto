@@ -6,9 +6,37 @@ Reviewed on 2026-09-06 at commit `2c41103c8886a58d0bb5bafe6bd0925de121eb50`.
 Line references describe that commit. Use the named symbols to relocate them
 after subsequent changes.
 
-Findings were open as written; each one now carries a **Status** line. A
-finding is marked fixed only with the change that fixed it and the evidence
-that it stays fixed. Anything without a Status line is still open.
+Findings were open as written; each one now carries a **Status** line naming
+the commit that closed it and the evidence that it stays closed. A finding is
+marked fixed only when a test drives the boundary the defect crosses and that
+test was observed to fail against the defect.
+
+**Remediation pass, 2026-09-07** — 22 of 24 findings fixed, in order:
+
+| Finding | Commit | Finding | Commit |
+| --- | --- | --- | --- |
+| R01 | `4ec1eb9` | R13 | `adec3d5` |
+| R02 | `caa20c8` | R14 | `233ee7f` |
+| R03 | `fbbd273` | R15 | `4aeaf30` |
+| R04 | `af45406` (macOS) | R16 | `f93aeca` |
+| R05 | deferred | R17 | `baadab9` |
+| R06 | `c720099` | R18 | `c5a388a` |
+| R07 | `2c6db42` | R19 | `c48f88d` |
+| R08 | `8dc4b5d` | R20 | `e6afa91` |
+| R09 | `374089a` | R21 | `8a016eb` |
+| R10 | `e0e1dc3` (partial) | R22 | `8e5144a` |
+| R11 | `f0e6ddb` | R23 | `33b1eee` |
+| R12 | `0ced2bc` | R24 | `086a9a3` |
+
+Two are not closed and say so in place: **R05** (Linux bubblewrap isolation)
+was deferred rather than written blind, because its own bar is a working
+Linux containment test and no Linux machine was available; **R10**'s two
+smaller items are done but the check/use race itself remains, which needs
+`openat`-anchored operations or OS confinement for the filesystem tools.
+
+Adding Unicode to the repaint sweep for R21 found a defect none of the 24
+described: width measured per character let a frame row reach the terminal's
+final column. It is fixed with the rest and recorded under R21.
 
 Scope: `pluto-engine`, `pluto-cli`, and `pluto-tui`, plus their shared build,
 CI, installation, and release configuration. `pluto-acp`, `repomap`, and
@@ -16,12 +44,19 @@ CI, installation, and release configuration. `pluto-acp`, `repomap`, and
 source review with selected adversarial probes, not an exhaustive security
 audit, a complete Git-history secret scan, or certification of every platform.
 
-**Verdict: this is a substantial development project, but I would not describe
-this snapshot as production grade.** The release blockers are concrete trust,
-credential, terminal-output, and cancellation defects. More abstraction or
-more passing snapshots will not resolve them. Public development can be
-appropriate, but address the security findings before recommending ordinary
-users run it against sensitive workspaces.
+**Verdict as written: this is a substantial development project, but I would
+not describe this snapshot as production grade.** The release blockers are
+concrete trust, credential, terminal-output, and cancellation defects. More
+abstraction or more passing snapshots will not resolve them. Public
+development can be appropriate, but address the security findings before
+recommending ordinary users run it against sensitive workspaces.
+
+*After the remediation pass:* every P1 in that sentence is closed except the
+Linux half of the sandbox story (R05) and the filesystem check/use race (R10).
+Neither is a macOS regression — R05 was never verified in the first place, and
+R10 is unchanged rather than worsened — but both are unfinished, and a fresh
+review, not this one's own report, is what should decide whether the verdict
+has moved.
 
 There are useful foundations to preserve: provider-neutral agent events,
 typed provider classification and per-provider construction failures, a pure
@@ -65,7 +100,8 @@ it outside the outer sandbox succeeded and produced the R04 results. The final
 probe put its fake home outside `/private/tmp`, ensuring the cache write
 allowance, rather than the general temporary-directory allowance, was tested.
 
-Not run: Linux bubblewrap integration, a build on the advertised Rust 1.85,
+Not run *for the original review*: Linux bubblewrap integration, a build on
+the advertised Rust 1.85,
 release cross-compilation/packaging, dependency advisory/license auditing,
 live paid-provider tests, and performance benchmarks. The installed compiler
 was 1.96.0; Linux was unavailable. No independent `cargo check` invocations
@@ -77,6 +113,12 @@ these omissions for passes.
 The existing instructions say the theme role-list test fails in a workspace
 build. It passed in this review. That historical failure must not be reported
 as a current defect without new evidence.
+
+The remediation pass ran `cargo xtask full` (which now includes the workspace
+build and the ACP suite), the 1024-case repaint sweep, the tmux suites, and
+`cargo +1.94.0 test --workspace --locked` on the newly declared minimum. It
+did not run anything on Linux, did not package a release, and did not audit
+dependencies — the same omissions as above, and for the same reasons.
 
 ## Findings
 
@@ -112,7 +154,7 @@ the offending value in its message. Correct the misleading comment.
 files and wrong value types containing a unique fake secret. Assert the secret
 is absent from every log, stderr message, `Debug`, and error-chain rendering.
 
-**Status: fixed.** `pluto-engine/src/toml_diagnostic.rs` replaces the parser's
+**Status: fixed (4ec1eb9).** `pluto-engine/src/toml_diagnostic.rs` replaces the parser's
 error with a category (syntax/shape) plus a 1-based line and column, and
 nothing from the document. `credentials::load`, `EngineConfig::load`,
 `CliConfig::load`, and `parse_config_doc` all decode in two steps and report
@@ -160,7 +202,7 @@ request a sandboxed environment read; assert an ordinary control variable is
 visible and the secret is absent. Repeat after adding/reloading a provider
 without restarting. Cover built-in, custom, and web-search credentials.
 
-**Status: fixed.** `providers::credential_environment` now contributes both a
+**Status: fixed (caa20c8).** `providers::credential_environment` now contributes both a
 built-in kind's default variable and any `api_key_env` override its section
 declares, sorted and deduplicated. `runtime::credential_environment` is the
 single derivation over providers *and* web search, used by `build` and by
@@ -213,7 +255,7 @@ backend and an independent terminal oracle, using control-bearing output and
 filenames. Assert no unrequested cursor movement, screen erasure, or OSC
 sequence reaches the terminal. Include controls split across stream chunks.
 
-**Status: fixed.** `pluto-tui/src/sanitize.rs` defines two contracts:
+**Status: fixed (fbbd273).** `pluto-tui/src/sanitize.rs` defines two contracts:
 `for_layout` runs before wrapping, truncation, and span construction, and
 `for_emission` runs in `encode_span`. Both remove C0/C1/DEL and CSI, OSC, DCS
 and two-character escape sequences, including truncated ones; the layout
@@ -278,7 +320,7 @@ while refusing credential overwrite, unlink, rename, and executable replacement.
 Place denied controls outside all generally writable temporary roots. Test
 both absent and existing credential files and parents.
 
-**Status: fixed for macOS; Linux follows R05.** `WRITABLE_HOME_CACHES` now
+**Status: fixed for macOS (af45406); Linux follows R05.** `WRITABLE_HOME_CACHES` now
 names cache subdirectories (`.cargo/registry`, `.npm/_cacache`,
 `.gradle/caches`, `.m2/repository`, …) instead of whole tool homes, which is
 what removes the write from both backends: Seatbelt denies by default and
@@ -368,7 +410,7 @@ repository containing a hostile synthetic `pluto.toml`. Assert it neither
 persists those global settings nor activates approval/sandbox changes. Test
 the authorized migration path separately.
 
-**Status: fixed.** `migrate_workspace_config` is replaced by
+**Status: fixed (c720099).** `migrate_workspace_config` is replaced by
 `legacy_workspace_config` (reports) and `import_workspace_config` (copies,
 refusing to overwrite). All three frontends now warn and continue instead of
 importing; first-run defaults come from the binary. The authorized path is
@@ -420,7 +462,7 @@ large line, and a growing file. Measure allocation or enforce a process memory
 limit while driving the real tools. Assert a classified size/line error and
 unchanged files, with resource use proportional to the configured limit.
 
-**Status: fixed.** `read_file` reads each line through `take(scan_limit + 1)`,
+**Status: fixed (2c6db42).** `read_file` reads each line through `take(scan_limit + 1)`,
 so a line is bounded by the limit rather than by the file, and the look-ahead
 that proves "there is more" is bounded with it. An over-long line is now its
 own classified error instead of the misleading "start_line 1 lies beyond the
@@ -468,7 +510,7 @@ actor, and release the barrier. Assert the final file state, persisted outcome,
 idle/composer state, and behavior of a follow-up request and second process.
 Use deterministic synchronization; a sleep around a tiny write is insufficient.
 
-**Status: fixed.** `MutationSupervisor` on `ExecutionContext` owns the blocking
+**Status: fixed (8dc4b5d).** `MutationSupervisor` on `ExecutionContext` owns the blocking
 workers: `spawn` tracks them, `token` is what they check, and `settle` cancels,
 waits for every in-flight worker, then reopens with a fresh token so the next
 turn is not born cancelled. `write_file` and `edit_file` check the token
@@ -515,7 +557,7 @@ joins or aborts reader tasks and accounts for descendants.
 one that writes more than a pipe buffer before reading, and one that forks
 before blocking. Verify deadline, process death, and subsequent tool reuse.
 
-**Status: fixed.** `ProcessGroupGuard` is taken immediately after the spawn,
+**Status: fixed (374089a).** `ProcessGroupGuard` is taken immediately after the spawn,
 before anything that can block, and the request write moved inside the `run`
 future — so it is under the same deadline as the wait and happens after both
 output readers are draining. The payload is serialized before the spawn, which
@@ -562,7 +604,7 @@ open/stage/rename using isolated inside/outside sentinels. Prove outside
 contents are neither read nor changed and no outside directories are created.
 Include symlinks and independent processes, not only two in-process tool calls.
 
-**Status: partially fixed — the race remains.** Two of the three items are
+**Status: partially fixed (e0e1dc3) — the race remains.** Two of the three items are
 done: `ExecutionContext::workspace_root` is private behind an accessor, so a
 caller cannot build paths by concatenation around the resolvers, and
 `ExecutionContext::new` is fallible, so production construction rejects a root
@@ -613,7 +655,7 @@ an explicit adapter policy, rather than treating every EOF as success.
 finish-without-sentinel compatibility, HTTP 200 HTML, and partial buffered text.
 Assert persisted partial content and terminal status, not just parser output.
 
-**Status: fixed.** Three changes. `stream_error_message` rejects an upstream
+**Status: fixed (f0e6ddb).** Three changes. `stream_error_message` rejects an upstream
 `{"error": …}` frame before the chunk shape is applied — narrowly, an object
 with `error` and no `choices`, so a vendor extension on a real chunk is still
 a real chunk. `SseStreamParser` gains `on_eof`, making "what a closed
@@ -659,7 +701,7 @@ bounded partial content where useful.
 small argument fragments. Assert bounded allocation and a classified failure;
 do not allocate the whole attack payload in the test client before measuring.
 
-**Status: fixed.** `providers::limits` states the four caps in one place —
+**Status: fixed (0ced2bc).** `providers::limits` states the four caps in one place —
 whole response, tool-call arguments, error body, catalog document — with the
 reasoning for the numbers. `bounded_bytes` wraps the byte stream *before*
 `eventsource` sees it, because that is what buffers until a frame terminator,
@@ -708,7 +750,7 @@ processes changing different keys. The original or complete replacement must
 remain parseable, unrelated keys/comments must survive, and failure reports
 must say whether a change landed.
 
-**Status: fixed.** `pluto_engine::persist` is the one persistence boundary.
+**Status: fixed (adec3d5).** `pluto_engine::persist` is the one persistence boundary.
 `update` holds a lock on `<path>.lock` across read, edit and rename — reading
 *inside* the lock, since a caller that read first would merge into a stale
 copy — and `write_atomic` is the rename half alone, with the temporary file
@@ -763,7 +805,7 @@ operation. Add durable writes and a common lock for credential mutations.
 credential files containing fake existing keys. After failure, assert exact
 original bytes. Test concurrent additions preserving both credentials.
 
-**Status: fixed.** `load` keeps its tolerance, which is right for starting a
+**Status: fixed (233ee7f).** `load` keeps its tolerance, which is right for starting a
 session; `load_strict` returns a typed `CredentialReadError` distinguishing
 "absent" from "could not be read", and `update` takes the `persist` lock,
 strict-reads under it, applies the edit, and writes. Provider setup uses
@@ -806,7 +848,7 @@ statistics if reliable diagnostics are part of the contract.
 content. Verify ordinary logs contain useful diagnostics without that content;
 test the configured retention bound and the explicit diagnostic opt-in.
 
-**Status: fixed.** The default filter is `pluto=info`, not `pluto=debug` —
+**Status: fixed (4aeaf30).** The default filter is `pluto=info`, not `pluto=debug` —
 debug is where payload-adjacent detail lives, so a default that recorded it
 made every install keep a second copy of its conversations. The log now
 rotates daily and keeps seven files instead of growing one for the life of the
@@ -855,7 +897,7 @@ supported platforms rather than claiming Unix modes cover them all.
 inspect directory, database, sidecar, log, and config modes. Start with a
 `0600` config and add a provider; it must remain private.
 
-**Status: fixed.** `persist::create_private_dir` is the one place a state
+**Status: fixed (f93aeca).** `persist::create_private_dir` is the one place a state
 directory is made: `~/.pluto` (bootstrap and ACP), the log directory, and
 every parent `persist` writes into. It narrows an existing directory as well
 as creating a new one — an install from before this policy is exactly the case
@@ -902,7 +944,7 @@ Pin release toolchains if reproducibility is a claimed property.
 on stable, with benchmark/example targets and supported features included.
 Verify the README installation command, including which binaries it installs.
 
-**Status: fixed.** The declared minimum is 1.94, the graph's floor rather than
+**Status: fixed (baadab9).** The declared minimum is 1.94, the graph's floor rather than
 the edition's: `sqlx 0.9` requires 1.94.0 and nothing on the promised 1.85
 could build at all. Verified, not asserted — `cargo +1.94.0 test --workspace
 --locked` was installed and run here and exited 0 — and a new `msrv` CI job
@@ -941,7 +983,7 @@ temporary workspace-feature-sensitive failing assertion and confirm the
 required job rejects it; restore afterward. Check that missing required
 platform tooling fails rather than silently bypassing containment coverage.
 
-**Status: fixed.** `cargo xtask full` now begins with
+**Status: fixed (c5a388a).** `cargo xtask full` now begins with
 `cargo test --locked --workspace` — the build that ships, and the one feature
 unification changes — and ends with the ACP suite, which neither stage ran.
 CI runs `cargo xtask full` rather than `fast`, on `ubuntu-24.04` *and*
@@ -987,7 +1029,7 @@ unintentionally.
 catalog entry point. Cover Unicode before the fence, a BOM, final newline
 presence/absence, and exact prompt content.
 
-**Status: fixed.** `split` iterates with `split_inclusive('\n')` instead of
+**Status: fixed (c48f88d).** `split` iterates with `split_inclusive('\n')` instead of
 `lines`, so each piece carries its own terminator and the byte cursor is exact
 for LF and CRLF alike. The closing fence's terminator is consumed by the piece
 itself, which also removes the `strip_prefix('\n')` that silently emptied the
@@ -1026,7 +1068,7 @@ handling explicit and deterministic.
 unused file. The valid choices must remain usable and the corrupt path must be
 reported. Explicitly selecting the bad file must fail clearly.
 
-**Status: fixed.** `with_directory` collects `AgentLoadFailure` per file
+**Status: fixed (e6afa91).** `with_directory` collects `AgentLoadFailure` per file
 instead of propagating the first error, mirroring `ProviderFailure`.
 Startup logs each one and prints it to stderr, then carries on. `with_file`
 is unchanged and still fails hard: a file the user asked for cannot be
@@ -1078,7 +1120,7 @@ selectors, and representative emoji sequences with an independent emulator
 and selected real-terminal tests. Add Unicode cases to the repaint property
 generator, and verify a relevant width mutation causes a failure.
 
-**Status: fixed, and it found a shipped bug.** `VirtualTerminal`'s cell became
+**Status: fixed (8a016eb), and it found a shipped bug.** `VirtualTerminal`'s cell became
 a base character plus its combining marks, with a `None` base marking a
 double-width continuation column. A zero-width mark now attaches to the
 character before it and does not advance the cursor.
@@ -1130,7 +1172,7 @@ semantic styling contract.
 especially foreground/background Reset following a nondefault color. Compare
 with Crossterm output; keep this separate from screenshot-only goldens.
 
-**Status: fixed.** `sgr_foreground` and `sgr_background` handle `Color::Reset`
+**Status: fixed (8e5144a).** `sgr_foreground` and `sgr_background` handle `Color::Reset`
 before the `38;`/`48;` introducer, emitting the standalone `39` and `49`.
 `sgr_color` keeps its `Reset` arm — now unreachable through those two — so
 adding a `Color` variant is still a compile error at that site rather than a
@@ -1170,7 +1212,7 @@ solely for testing.
 visibility. Inspect generated public documentation and ensure implementing a
 new `LlmProvider` does not require knowledge of another adapter's wire types.
 
-**Status: fixed.** `openai_types`, `utils` and the `eventsource_stream`
+**Status: fixed (33b1eee).** `openai_types`, `utils` and the `eventsource_stream`
 re-export are `pub(crate)` unless the new `wire-types` feature is on, which it
 is not by default. The feature exists for one stated reason — Pluto's own mock
 harness serves the OpenAI wire format, and one test feeds its output to the
@@ -1210,7 +1252,7 @@ truncation helpers.
 zero, one, and narrow budgets, including wide and combining characters. Drive
 the public helper and retain a named zero-width regression.
 
-**Status: fixed.** `truncate_plain` returns empty for a zero budget instead of
+**Status: fixed (086a9a3).** `truncate_plain` returns empty for a zero budget instead of
 reserving the ellipsis's column out of nothing and then appending it anyway.
 Writing the guard as one contract over all three helpers found that
 `truncate_middle_spans` overflowed too, for the R21 reason — `take_span_prefix`
