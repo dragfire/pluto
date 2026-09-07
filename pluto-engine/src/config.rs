@@ -4,6 +4,7 @@ use thiserror::Error;
 
 use crate::agent::{AgentSpec, PromptTurnBudget};
 use crate::credentials::SecretString;
+use crate::toml_diagnostic::RedactedTomlError;
 use crate::tools::ApprovalPolicy;
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,11 +22,14 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
+    // The source is redacted rather than the `toml` error itself: this file
+    // may hold an inline `api_key`, and the parser's `Display` quotes the
+    // line it failed on. See `toml_diagnostic`.
     #[error("unable to parse configuration {path}")]
     Parse {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: RedactedTomlError,
     },
     /// A key that has been removed in favor of a replacement.
     ///
@@ -831,15 +835,19 @@ impl EngineConfig {
             path: path.clone(),
             source,
         })?;
+        // Two steps, and the two failures are different categories: the
+        // document is not TOML, or it is TOML that does not fit. Neither
+        // error is rendered — see `toml_diagnostic`.
         let document: toml::Table =
             toml::from_str(&content).map_err(|source| ConfigError::Parse {
                 path: path.clone(),
-                source,
+                source: RedactedTomlError::syntax(&content, &source),
             })?;
         reject_removed_keys(&path, &document)?;
-        let config: EngineConfig = document
-            .try_into()
-            .map_err(|source| ConfigError::Parse { path, source })?;
+        let config: EngineConfig = document.try_into().map_err(|source| ConfigError::Parse {
+            path,
+            source: RedactedTomlError::shape(&content, &source),
+        })?;
         Ok(config)
     }
 }
@@ -988,6 +996,53 @@ mod tests {
         let path = dir.join("pluto.toml");
         fs::write(&path, body).expect("write config");
         path
+    }
+
+    /// Everything a caller can print: the message, the `Debug`, and every
+    /// link of the source chain the CLI's `{error:#}` walks.
+    fn full_rendering(error: &ConfigError) -> String {
+        let mut rendered = format!("{error} | {error:?}");
+        let mut source: Option<&dyn std::error::Error> = std::error::Error::source(error);
+        while let Some(link) = source {
+            rendered.push_str(&format!(" | {link} | {link:?}"));
+            source = link.source();
+        }
+        rendered
+    }
+
+    /// R01. An inline `api_key` next to a syntax mistake put the key in the
+    /// startup error, which the CLI prints and users paste into issues.
+    #[test]
+    fn a_malformed_config_keeps_an_inline_key_out_of_the_error() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = write_config(
+            directory.path(),
+            "[providers.openrouter]\napi_key = \"sk-or-v1-REVIEWSECRET\" trailing\n",
+        );
+
+        let error = EngineConfig::load(&path).expect_err("malformed");
+
+        let rendered = full_rendering(&error);
+        assert!(!rendered.contains("sk-or-v1-REVIEWSECRET"), "{rendered}");
+        assert!(rendered.contains("line 2"), "{rendered}");
+    }
+
+    /// The second route: the file is valid TOML, but a value does not fit the
+    /// target type, and `serde` quotes the rejected value in its own message
+    /// with no source excerpt involved. A key pasted onto the wrong line is
+    /// how it reaches a closed enum.
+    #[test]
+    fn a_wrongly_typed_config_value_stays_out_of_the_error() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = write_config(
+            directory.path(),
+            "[tools]\napproval = \"sk-or-v1-REVIEWSECRET\"\n",
+        );
+
+        let error = EngineConfig::load(&path).expect_err("wrong type");
+
+        let rendered = full_rendering(&error);
+        assert!(!rendered.contains("sk-or-v1-REVIEWSECRET"), "{rendered}");
     }
 
     mod merge {

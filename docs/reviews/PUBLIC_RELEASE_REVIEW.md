@@ -3,9 +3,12 @@
 ## Status and scope
 
 Reviewed on 2026-09-06 at commit `2c41103c8886a58d0bb5bafe6bd0925de121eb50`.
-All findings below are **open**. This review changes documentation only; it
-does not implement fixes. Line references describe this commit. Use the named
-symbols to relocate them after subsequent changes.
+Line references describe that commit. Use the named symbols to relocate them
+after subsequent changes.
+
+Findings were open as written; each one now carries a **Status** line. A
+finding is marked fixed only with the change that fixed it and the evidence
+that it stays fixed. Anything without a Status line is still open.
 
 Scope: `pluto-engine`, `pluto-cli`, and `pluto-tui`, plus their shared build,
 CI, installation, and release configuration. `pluto-acp`, `repomap`, and
@@ -108,6 +111,23 @@ the offending value in its message. Correct the misleading comment.
 **Acceptance:** capture actual startup/credential-load diagnostics for malformed
 files and wrong value types containing a unique fake secret. Assert the secret
 is absent from every log, stderr message, `Debug`, and error-chain rendering.
+
+**Status: fixed.** `pluto-engine/src/toml_diagnostic.rs` replaces the parser's
+error with a category (syntax/shape) plus a 1-based line and column, and
+nothing from the document. `credentials::load`, `EngineConfig::load`,
+`CliConfig::load`, and `parse_config_doc` all decode in two steps and report
+through it. Guards: `credentials::tests::a_malformed_file_does_not_log_the_credential`
+and `a_wrongly_typed_value_does_not_log_the_credential` capture the real
+`tracing` output of `load`; `config::tests::a_malformed_config_keeps_an_inline_key_out_of_the_error`
+and `a_wrongly_typed_config_value_stays_out_of_the_error` walk the whole error
+chain. All four fail with the original rendering restored;
+`toml_diagnostic::tests::a_position_counts_characters_from_the_enclosing_line`
+fails under an `rfind`→`find` mutation of the position helper.
+
+The parser's `message()` is not retained even with the source excerpt removed:
+`serde` quotes the rejected value in its own message, which the shape tests
+cover. The cost is that the diagnostic no longer says *what* was expected;
+the position is what locates the mistake.
 
 ### R02 — P1 — Provider credentials and shell exclusions can disagree
 

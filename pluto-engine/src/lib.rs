@@ -8,4 +8,5 @@ pub mod providers;
 pub mod registry;
 pub mod runtime;
 mod store;
+pub mod toml_diagnostic;
 pub mod tools;

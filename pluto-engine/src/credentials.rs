@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::toml_diagnostic::RedactedTomlError;
+
 /// A secret that does not print itself.
 ///
 /// Exists because an API key has to travel through types that derive `Debug` —
@@ -118,11 +120,12 @@ pub fn load(path: impl AsRef<Path>) -> Credentials {
             return Credentials::default();
         }
     };
-    match toml::from_str(&content) {
+    match decode(&content) {
         Ok(credentials) => credentials,
         Err(error) => {
-            // The error is logged without the body: a parse failure names a
-            // span, and echoing the line would put the key in the log.
+            // `error` is a `RedactedTomlError`, not the parser's own: this
+            // file is entirely secrets, and `toml`'s `Display` quotes the
+            // line it stopped on.
             tracing::warn!(
                 path = %path.display(),
                 %error,
@@ -131,6 +134,18 @@ pub fn load(path: impl AsRef<Path>) -> Credentials {
             Credentials::default()
         }
     }
+}
+
+/// Decode credentials, reporting failure without echoing the file.
+///
+/// Split into the two decoding steps so the failure can be categorized
+/// without reading the parser's message, which embeds the rejected value.
+fn decode(content: &str) -> Result<Credentials, RedactedTomlError> {
+    let document: toml::Table =
+        toml::from_str(content).map_err(|error| RedactedTomlError::syntax(content, &error))?;
+    document
+        .try_into()
+        .map_err(|error| RedactedTomlError::shape(content, &error))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -212,6 +227,71 @@ mod tests {
         std::fs::write(&path, "not [[ toml").expect("write");
 
         assert!(load(&path).is_empty());
+    }
+
+    /// Run `load` against `body` and return everything it logged.
+    ///
+    /// The assertion is on the emitted log bytes rather than on a returned
+    /// error, because the log is where the credential went: `load` degrades
+    /// to `Credentials::default()` and the only rendering of the failure is
+    /// the `tracing` event.
+    fn log_of_loading(body: &str) -> String {
+        use std::sync::{Arc, Mutex};
+
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("log buffer").extend_from_slice(buffer);
+                Ok(buffer.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("credentials.toml");
+        std::fs::write(&path, body).expect("write");
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = {
+            let captured = Arc::clone(&captured);
+            move || Shared(Arc::clone(&captured))
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+
+        let loaded = tracing::subscriber::with_default(subscriber, || load(&path));
+
+        assert!(loaded.is_empty(), "a rejected file yields no credentials");
+        let captured = captured.lock().expect("log buffer");
+        String::from_utf8(captured.clone()).expect("utf-8 log")
+    }
+
+    /// R01. A stray token next to a key made `toml`'s `Display` quote the
+    /// line, and the warning carried the credential into the log file.
+    #[test]
+    fn a_malformed_file_does_not_log_the_credential() {
+        let log = log_of_loading("[providers]\nopenrouter = \"sk-or-v1-REVIEWSECRET\" trailing\n");
+
+        assert!(!log.contains("sk-or-v1-REVIEWSECRET"), "{log}");
+        assert!(log.contains("unreadable"), "{log}");
+        assert!(
+            log.contains("line 2"),
+            "the position still has to survive: {log}"
+        );
+    }
+
+    /// The other route in: `serde`'s message embeds the rejected value, with
+    /// no source excerpt involved.
+    #[test]
+    fn a_wrongly_typed_value_does_not_log_the_credential() {
+        let log = log_of_loading("[providers]\nopenrouter = [\"sk-or-v1-REVIEWSECRET\"]\n");
+
+        assert!(!log.contains("sk-or-v1-REVIEWSECRET"), "{log}");
+        assert!(log.contains("wrong type"), "{log}");
     }
 
     /// The whole point of the separate file. A key written world-readable is

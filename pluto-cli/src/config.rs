@@ -5,8 +5,23 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use pluto_engine::toml_diagnostic::{RedactedTomlError, TomlErrorKind};
 
 use crate::ui::screen::ActivityDetail;
+
+/// A config parse failure with the file's own text left out of it.
+///
+/// This crate is on a different `toml` major version from the engine, so the
+/// span is passed rather than the error; the redaction contract is the
+/// engine's (`toml_diagnostic`), and it is the same file being decoded.
+fn redacted_parse_error(
+    kind: TomlErrorKind,
+    content: &str,
+    span: Option<std::ops::Range<usize>>,
+) -> anyhow::Error {
+    anyhow::Error::new(RedactedTomlError::new(kind, content, span))
+        .context("Failed to parse TOML config")
+}
 
 /// The smallest useful configuration, annotated for a first-time reader.
 ///
@@ -287,10 +302,19 @@ impl ThemeConfig {
 /// `toml::Value`: the value round-trip drops every comment and reorders keys,
 /// and this file is user-facing documentation as much as it is configuration
 /// (see `DEFAULT_CONFIG`).
+///
+/// The parse error is replaced by a redacted one before it reaches the error
+/// chain: `config.toml` may hold an inline `api_key`, and `toml_edit`'s
+/// `Display` quotes the line it stopped on.
 fn parse_config_doc(content: &str, path: &Path) -> Result<toml_edit::DocumentMut> {
-    content
-        .parse::<toml_edit::DocumentMut>()
-        .with_context(|| format!("Failed to parse config file at {}", path.display()))
+    content.parse::<toml_edit::DocumentMut>().map_err(|error| {
+        anyhow::Error::new(RedactedTomlError::new(
+            TomlErrorKind::Syntax,
+            content,
+            error.span(),
+        ))
+        .context(format!("Failed to parse config file at {}", path.display()))
+    })
 }
 
 /// The `section.key` assignment shared by the persist writers: create missing
@@ -353,7 +377,13 @@ impl CliConfig {
     pub fn load(path: &str) -> Result<Self> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file at {}", path))?;
-        let config: CliConfig = toml::from_str(&content).context("Failed to parse TOML config")?;
+        // Decoded in two steps so the failure can be categorized without
+        // rendering the parser's message, which quotes the file.
+        let document: toml::Table = toml::from_str(&content)
+            .map_err(|error| redacted_parse_error(TomlErrorKind::Syntax, &content, error.span()))?;
+        let config: CliConfig = document
+            .try_into()
+            .map_err(|error| redacted_parse_error(TomlErrorKind::Shape, &content, error.span()))?;
         Ok(config)
     }
 
