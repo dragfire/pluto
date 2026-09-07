@@ -112,10 +112,7 @@ impl ModelSource for OpenRouterSource {
                 status: status.as_u16(),
             });
         }
-        let value = response
-            .json::<Value>()
-            .await
-            .map_err(|error| super::transport_error(&self.provider, &error))?;
+        let value = super::bounded_catalog_json(&self.provider, response).await?;
         parse_catalog(&self.provider, value)
     }
 

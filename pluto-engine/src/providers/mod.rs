@@ -111,6 +111,27 @@ pub enum ProviderError {
 
 pub type Result<T> = std::result::Result<T, ProviderError>;
 
+/// Byte limits at the provider boundary.
+///
+/// Timeouts and token accounting do not cap memory: a malfunctioning or
+/// hostile endpoint can send one enormous event, one enormous argument
+/// string, or an enormous error page long before either control notices.
+/// Backpressure bounds the number of queued events, not the size of one.
+///
+/// The numbers are chosen to be far above any legitimate traffic — a tool
+/// call that writes a whole file is normal, an 8 MiB one is not — so hitting
+/// one is evidence of a fault rather than of a large request.
+pub mod limits {
+    /// Whole streamed response, across every event.
+    pub const RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+    /// Accumulated argument JSON for one tool call.
+    pub const TOOL_CALL_ARGS_BYTES: usize = 8 * 1024 * 1024;
+    /// Error body read for its message.
+    pub const ERROR_BODY_BYTES: usize = 64 * 1024;
+    /// Model catalog or metadata document.
+    pub const CATALOG_BYTES: usize = 32 * 1024 * 1024;
+}
+
 // --------- Streaming ------------
 #[derive(Debug)]
 pub enum StreamEvent {

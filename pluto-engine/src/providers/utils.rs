@@ -7,12 +7,47 @@ use crate::providers::{
     ProviderError, SseStreamParser, StreamEvent, TokenStream, ToolCall, ToolCallId,
 };
 
+/// Stop a byte stream once it has produced more than `limit` bytes.
+///
+/// Errors are `io::Error` because this must be able to *construct* one: a
+/// `reqwest::Error` cannot be built outside reqwest, and the budget breach has
+/// to enter the stream as an error rather than as a silent truncation, which
+/// would look to the parser like a clean end.
+fn bounded_bytes<S, B, E>(
+    stream: S,
+    limit: usize,
+) -> impl futures::Stream<Item = std::io::Result<B>>
+where
+    S: futures::Stream<Item = std::result::Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: Into<std::io::Error>,
+{
+    let mut remaining = limit;
+    stream.map(move |chunk| {
+        let chunk = chunk.map_err(Into::into)?;
+        remaining = remaining.checked_sub(chunk.as_ref().len()).ok_or_else(|| {
+            std::io::Error::other(format!("response exceeded the {limit} byte limit"))
+        })?;
+        Ok(chunk)
+    })
+}
+
 pub fn stream_sse<P>(response: reqwest::Response, mut parser: P) -> TokenStream
 where
     P: SseStreamParser,
 {
     let stream = async_stream::stream! {
-        let mut event_stream = response.bytes_stream().eventsource();
+        // Bounded before `eventsource` sees the bytes: it buffers until a
+        // frame terminator, so a provider that never sends one would grow one
+        // frame without limit. Counting raw bytes caps the frame and the whole
+        // response in the same place.
+        let bounded = bounded_bytes(
+            response
+                .bytes_stream()
+                .map(|chunk| chunk.map_err(std::io::Error::other)),
+            crate::providers::limits::RESPONSE_BYTES,
+        );
+        let mut event_stream = bounded.eventsource();
         // Whether the stream ended by saying so. Falling off the end without
         // it is a closed connection, which is not the same thing.
         let mut terminated = false;
@@ -191,9 +226,25 @@ impl ToolCallAssembler {
             .filter(|name| !name.is_empty())
     }
 
-    pub fn push_args(&mut self, index: u32, args: String) {
+    /// Append argument JSON, refusing to grow one call past
+    /// [`limits::TOOL_CALL_ARGS_BYTES`].
+    ///
+    /// The cap is on the accumulation, not the fragment: a provider sending
+    /// many small fragments reaches the same memory as one large one, and only
+    /// the running total sees both.
+    pub fn push_args(&mut self, index: u32, args: String) -> crate::providers::Result<()> {
         let entry = self.calls.entry(index).or_default();
+        if entry.args.len() + args.len() > crate::providers::limits::TOOL_CALL_ARGS_BYTES {
+            return Err(ProviderError::Protocol {
+                provider: "openai-compatible".to_string(),
+                message: format!(
+                    "tool call arguments exceeded the {} byte limit",
+                    crate::providers::limits::TOOL_CALL_ARGS_BYTES
+                ),
+            });
+        }
         entry.args.push_str(&args);
+        Ok(())
     }
 
     /// How many bytes of argument JSON have accumulated for one call position.
@@ -215,6 +266,75 @@ impl ToolCallAssembler {
 #[cfg(test)]
 mod tests {
     use super::{StreamEvent, ThinkSplitter, ToolCallAssembler};
+
+    /// R12. `eventsource` buffers until a frame terminator, so a response
+    /// that never sends one grows a single frame without limit.
+    ///
+    /// Driven with a small limit and a lazily generated stream, so the test
+    /// never holds the payload either — allocating it to prove the client does
+    /// not would be self-defeating. The production limit is
+    /// `limits::RESPONSE_BYTES`, applied at the one call site in `stream_sse`.
+    #[tokio::test]
+    async fn a_stream_with_no_terminator_is_cut_off_at_its_byte_limit() {
+        use futures::StreamExt;
+
+        let limit = 4 * 1024;
+        let chunk = vec![b'x'; 512];
+        // Far more than the limit, produced one chunk at a time.
+        let source = futures::stream::iter(
+            std::iter::repeat_n(chunk.clone(), 10_000).map(Ok::<_, std::io::Error>),
+        );
+
+        let bounded = super::bounded_bytes(source, limit);
+        futures::pin_mut!(bounded);
+        let mut delivered = 0usize;
+        let mut failure = None;
+        while let Some(item) = bounded.next().await {
+            match item {
+                Ok(bytes) => delivered += bytes.len(),
+                Err(error) => {
+                    failure = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+
+        let failure = failure.expect("an unbounded stream must fail rather than be absorbed");
+        assert!(failure.contains("byte limit"), "{failure}");
+        assert!(
+            delivered <= limit,
+            "delivered {delivered} bytes against a {limit} byte limit"
+        );
+    }
+
+    /// R12. Backpressure bounds how many events are queued, not how large one
+    /// is. Many small fragments reach the same memory as one huge one, so the
+    /// cap has to be on the accumulation.
+    #[test]
+    fn tool_call_arguments_are_bounded_across_fragments() {
+        let mut assembler = ToolCallAssembler::new();
+        let fragment = "x".repeat(64 * 1024);
+        let mut pushed = 0usize;
+
+        let error = loop {
+            match assembler.push_args(0, fragment.clone()) {
+                Ok(()) => {
+                    pushed += fragment.len();
+                    assert!(
+                        pushed <= crate::providers::limits::TOOL_CALL_ARGS_BYTES,
+                        "accepted {pushed} bytes past the limit"
+                    );
+                }
+                Err(error) => break error,
+            }
+        };
+
+        assert!(error.to_string().contains("byte limit"), "{error}");
+        assert!(
+            pushed > crate::providers::limits::TOOL_CALL_ARGS_BYTES / 2,
+            "the limit is too tight to be reached by legitimate traffic: {pushed}"
+        );
+    }
 
     /// Feeds `chunks` through a splitter and renders the result as a compact
     /// script: `T(…)` for visible text, `R(…)` for reasoning.
@@ -283,9 +403,13 @@ mod tests {
         let mut assembler = ToolCallAssembler::new();
         assembler.push_id(0, "call-1".to_string());
         assembler.push_name(0, "read_".to_string());
-        assembler.push_args(0, r#"{"path":"/app/"#.to_string());
+        assembler
+            .push_args(0, r#"{"path":"/app/"#.to_string())
+            .unwrap();
         assembler.push_name(0, "file".to_string());
-        assembler.push_args(0, r#"input.txt"}"#.to_string());
+        assembler
+            .push_args(0, r#"input.txt"}"#.to_string())
+            .unwrap();
 
         let calls = assembler.assemble();
 

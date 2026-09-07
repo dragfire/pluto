@@ -118,13 +118,10 @@ impl ModelSource for LmStudioSource {
                 },
             ));
         }
-        let value = match response.json::<Value>().await {
+        let value = match super::bounded_catalog_json(&self.provider, response).await {
             Ok(value) => value,
             Err(error) => {
-                return Ok(with_native_issue(
-                    compatible,
-                    format_native_error(&super::transport_error(&self.provider, &error)),
-                ));
+                return Ok(with_native_issue(compatible, format_native_error(&error)));
             }
         };
         enrich_native(compatible, value)

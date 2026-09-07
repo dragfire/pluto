@@ -231,17 +231,36 @@ mod tests {
 
     /// Run `load` against `body` and return everything it logged.
     ///
-    /// The assertion is on the emitted log bytes rather than on a returned
-    /// error, because the log is where the credential went: `load` degrades
-    /// to `Credentials::default()` and the only rendering of the failure is
-    /// the `tracing` event.
+    /// The assertion is on emitted log bytes rather than a returned error,
+    /// because the log is where the credential went: `load` degrades to
+    /// `Credentials::default()` and the `tracing` event is the only rendering
+    /// of the failure.
+    ///
+    /// One *global* subscriber, installed once, with a sink the capture swaps
+    /// in under a lock. A per-call `with_default` is thread-local while
+    /// tracing's callsite interest cache is global, so under a parallel run
+    /// the warning could be cached as uninteresting and the capture came back
+    /// empty perhaps one run in three.
     fn log_of_loading(body: &str) -> String {
-        use std::sync::{Arc, Mutex};
+        use std::sync::{Arc, Mutex, OnceLock};
 
-        struct Shared(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Shared {
+        type Sink = Arc<Mutex<Vec<u8>>>;
+        static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+        static CAPTURE: Mutex<()> = Mutex::new(());
+        static INSTALLED: OnceLock<()> = OnceLock::new();
+
+        struct SinkWriter;
+        impl std::io::Write for SinkWriter {
             fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("log buffer").extend_from_slice(buffer);
+                if let Some(sink) = SINK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                {
+                    sink.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend_from_slice(buffer);
+                }
                 Ok(buffer.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -249,25 +268,39 @@ mod tests {
             }
         }
 
+        INSTALLED.get_or_init(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(|| SinkWriter)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .finish();
+            // An error means something else already installed one; the
+            // capture below then simply sees nothing and the test says so.
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        });
+
+        let _capture = CAPTURE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let directory = tempfile::tempdir().expect("temp dir");
         let path = directory.path().join("credentials.toml");
         std::fs::write(&path, body).expect("write");
-        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let writer = {
-            let captured = Arc::clone(&captured);
-            move || Shared(Arc::clone(&captured))
-        };
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(writer)
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .finish();
+        let buffer: Sink = Arc::new(Mutex::new(Vec::new()));
+        *SINK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&buffer));
 
-        let loaded = tracing::subscriber::with_default(subscriber, || load(&path));
+        let loaded = load(&path);
 
+        *SINK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         assert!(loaded.is_empty(), "a rejected file yields no credentials");
-        let captured = captured.lock().expect("log buffer");
-        String::from_utf8(captured.clone()).expect("utf-8 log")
+        let captured = buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        String::from_utf8(captured).expect("utf-8 log")
     }
 
     /// R01. A stray token next to a key made `toml`'s `Display` quote the

@@ -659,6 +659,29 @@ bounded partial content where useful.
 small argument fragments. Assert bounded allocation and a classified failure;
 do not allocate the whole attack payload in the test client before measuring.
 
+**Status: fixed.** `providers::limits` states the four caps in one place —
+whole response, tool-call arguments, error body, catalog document — with the
+reasoning for the numbers. `bounded_bytes` wraps the byte stream *before*
+`eventsource` sees it, because that is what buffers until a frame terminator,
+so one unterminated frame and the whole response are capped together.
+`push_args` became fallible and caps the accumulation rather than the
+fragment, since many small fragments reach the same memory as one large one.
+`bounded_body` replaces `Response::text` for error bodies, and
+`bounded_catalog_json` replaces `Response::json` in all four catalog and
+metadata readers.
+
+Guards: `a_stream_with_no_terminator_is_cut_off_at_its_byte_limit` drives
+`bounded_bytes` with a small limit and a lazily generated stream — neither
+side ever holds the payload, which is the point — and
+`tool_call_arguments_are_bounded_across_fragments` pushes 64 KiB at a time
+until it is refused. Both fail with their bound removed. A first attempt
+served the oversized stream from a real socket; it hung and moved 64 MiB per
+run, and the limit under test is the same code either way.
+
+Not bounded: the runner's accumulated assistant and reasoning strings. They
+grow under the prompt-turn token budget, which is a different control and a
+weaker one; nothing here changes that.
+
 ### R13 — P2 — Preference writes can truncate configuration or lose concurrent updates
 
 **Evidence: source-confirmed.** CLI `config.rs:317-319`, `write_config_doc`,

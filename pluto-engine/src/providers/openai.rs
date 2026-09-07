@@ -238,7 +238,7 @@ impl SseStreamParser for OpenAiParser {
 
                     if let Some(args) = &func.arguments {
                         self.tc_assembler
-                            .push_args(tc_delta.index, args.to_string());
+                            .push_args(tc_delta.index, args.to_string())?;
                         changed = true;
                     }
                 }
@@ -421,8 +421,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let status = response.status();
 
         if !status.is_success() {
-            let error_body = response
-                .text()
+            // Bounded: the body is read for one sentence a person can act on,
+            // and a rejection page can be arbitrarily large.
+            let error_body = bounded_body(response, crate::providers::limits::ERROR_BODY_BYTES)
                 .await
                 .map_err(|source| ProviderError::Transport {
                     provider: self.name.to_string(),
@@ -472,6 +473,31 @@ impl LlmProvider for OpenAiCompatibleProvider {
             OpenAiParser::new().with_reasoning_key(self.reasoning_key.clone()),
         ))
     }
+}
+
+/// Read at most `limit` bytes of a response body as text.
+///
+/// `Response::text` buffers whatever arrives; these bodies are read for a
+/// message or a catalog and must not be able to exhaust memory first. Bytes
+/// past the limit are dropped, since a message that long is already unusable.
+pub(crate) async fn bounded_body(
+    response: reqwest::Response,
+    limit: usize,
+) -> reqwest::Result<String> {
+    use futures::StreamExt;
+
+    let stream = response.bytes_stream();
+    let mut body = Vec::new();
+    futures::pin_mut!(stream);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let room = limit.saturating_sub(body.len());
+        if room == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// Read a rejection body for the one sentence a person can act on.
