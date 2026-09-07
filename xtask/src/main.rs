@@ -77,6 +77,12 @@ const FAST: &[Step] = &[
 /// Everything `FAST` runs, plus the suites that need a terminal or a build of
 /// every target. The tier to run before a change lands.
 const FULL: &[Step] = &[
+    // First, and not a duplicate of the per-package steps: cargo unifies
+    // features across a workspace build, so `-p pluto-engine` and
+    // `--workspace` compile dependencies differently and a test can pass under
+    // one and fail under the other. The workspace build is the one that ships.
+    // See "Feature unification" in AGENTS.md.
+    cargo("workspace tests", &["test", "--locked", "--workspace"]),
     cargo("cli all tests", &["test", "--locked", "-p", "pluto-cli"]),
     cargo(
         "cli targets",
@@ -94,6 +100,7 @@ const FULL: &[Step] = &[
         "tui targets",
         &["check", "--locked", "-p", "pluto-tui", "--all-targets"],
     ),
+    cargo("acp tests", &["test", "--locked", "-p", "pluto-acp"]),
 ];
 
 /// The sweeps that are too slow to run per change.

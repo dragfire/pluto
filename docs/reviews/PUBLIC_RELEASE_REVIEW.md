@@ -902,6 +902,18 @@ Pin release toolchains if reproducibility is a claimed property.
 on stable, with benchmark/example targets and supported features included.
 Verify the README installation command, including which binaries it installs.
 
+**Status: fixed.** The declared minimum is 1.94, the graph's floor rather than
+the edition's: `sqlx 0.9` requires 1.94.0 and nothing on the promised 1.85
+could build at all. Verified, not asserted — `cargo +1.94.0 test --workspace
+--locked` was installed and run here and exited 0 — and a new `msrv` CI job
+reads the number out of `Cargo.toml` and repeats it, so the declaration and
+the evidence cannot drift apart again. The README badge and install section
+say 1.94 and that `cargo install` produces a single `pluto` binary.
+
+Not verified on 1.94: the benchmark and example targets, which the workspace
+test run does not build. The stable-toolchain side of that is covered by the
+`full-gate` job's clippy step (R18), which does compile them.
+
 ### R18 — P2 — The advertised full/deep gates omit the build the project says must pass
 
 **Evidence: source-confirmed.** `.github/workflows/ci.yml` invokes only
@@ -928,6 +940,24 @@ under an explicit CI policy. Add a declared-minimum compiler job (R17).
 temporary workspace-feature-sensitive failing assertion and confirm the
 required job rejects it; restore afterward. Check that missing required
 platform tooling fails rather than silently bypassing containment coverage.
+
+**Status: fixed.** `cargo xtask full` now begins with
+`cargo test --locked --workspace` — the build that ships, and the one feature
+unification changes — and ends with the ACP suite, which neither stage ran.
+CI runs `cargo xtask full` rather than `fast`, on `ubuntu-24.04` *and*
+`macos-15`, installing tmux on both so the real-terminal suite's
+skip-unless-`CI` check has something to find. That also puts the macOS
+Seatbelt tests in required CI for the first time.
+
+Running the extended gate locally surfaced a pre-existing clippy failure in
+`event_loop.rs` that only the bench-feature invocation reports — evidence for
+the finding itself, since that invocation was in `xtask` but never in CI. It
+is fixed here.
+
+Not done: the negative test the acceptance asks for — introducing a
+feature-sensitive failure and confirming the required job rejects it — needs a
+CI run to observe, and nothing here can execute one. The commands are stated
+rather than proven.
 
 ### R19 — P2 — CRLF agent files are parsed with incorrect byte offsets
 

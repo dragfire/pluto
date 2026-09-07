@@ -920,10 +920,10 @@ fn spawn_agent_loop(
             let runner_for_loop = Arc::clone(&runner);
             tokio::spawn(async move {
                 let result = runner_for_loop.run_loop(&session_id, input_rx).await;
-                if let Err(error) = result {
-                    if let Err(send) = runner.emit(AgentEvent::Error(error.to_string())).await {
-                        tracing::warn!(%send, "could not surface an error to the transcript");
-                    }
+                if let Err(error) = result
+                    && let Err(send) = runner.emit(AgentEvent::Error(error.to_string())).await
+                {
+                    tracing::warn!(%send, "could not surface an error to the transcript");
                 }
             })
         }
