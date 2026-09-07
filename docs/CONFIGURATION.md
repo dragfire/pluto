@@ -96,7 +96,14 @@ With `compaction = "off"`, Pluto sends complete durable history and does not sil
 |---|---|---|
 | `default_model` | a `[models.*]` id, `"<provider>/<model>"` | unset (model picker opens) |
 | `default_reasoning_effort` | `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | unset (provider default) |
-| `log_level` | e.g. `info`, `debug`, `trace` | unset |
+| `log_level` | e.g. `info`, `debug`, `trace` | `pluto=info` |
+
+Logs go to the platform data directory, rotate daily, and the last seven days
+are kept. They record lifecycle metadata — provider, model, sizes, finish
+reasons — and not conversation content. Setting `PLUTO_LOG_PAYLOADS` adds tool
+arguments, reasoning, response chunks and provider error bodies to the log:
+useful when reporting a bug, and a second copy of your conversation and your
+source while it is set.
 
 ## `[agent]`
 

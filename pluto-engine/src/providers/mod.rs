@@ -111,6 +111,21 @@ pub enum ProviderError {
 
 pub type Result<T> = std::result::Result<T, ProviderError>;
 
+/// Whether conversation payloads may be written to the log.
+///
+/// Off unless `PLUTO_LOG_PAYLOADS` is set. Tool arguments, reasoning, assembled
+/// calls and response chunks are the conversation and the user's source; a
+/// log holding them is a second copy of both, with different access rules from
+/// the workspace and a good chance of being attached to a bug report. What
+/// stays on by default is lifecycle metadata — which provider, which model,
+/// how many bytes, which finish reason.
+///
+/// Read once: this is consulted per chunk.
+pub fn payload_logging_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PLUTO_LOG_PAYLOADS").is_some())
+}
+
 /// Byte limits at the provider boundary.
 ///
 /// Timeouts and token accounting do not cap memory: a malfunctioning or
@@ -1560,6 +1575,55 @@ mod usable_registry_tests {
             }
         }
         (text, Ok(()))
+    }
+
+    /// R15. Debug logging recorded assembled tool arguments, reasoning and
+    /// every response chunk by default, so an ordinary install kept a second
+    /// copy of the conversation and the user's source in a file with
+    /// different access rules and no retention bound.
+    ///
+    /// Driven through the real parser at TRACE with a capturing subscriber:
+    /// the question is what reaches a log, not what a predicate returns.
+    #[test]
+    fn stream_payloads_stay_out_of_the_default_log() {
+        use crate::providers::openai::OpenAiParser;
+
+        let sentinel = "REVIEW_PAYLOAD_SENTINEL";
+        let chunks = [
+            format!("{{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{sentinel}\"}}}}]}}"),
+            format!("{{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning\":\"{sentinel}\"}}}}]}}"),
+            format!(
+                "{{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\
+                 \"function\":{{\"name\":\"write_file\",\"arguments\":\"{sentinel}\"}}}}]}},\
+                 \"finish_reason\":\"tool_calls\"}}]}}"
+            ),
+        ];
+
+        let captured = crate::log_capture::capture(|| {
+            let mut parser = OpenAiParser::new();
+            for data in &chunks {
+                let _ = parser.parse_event(eventsource_stream::Event {
+                    event: "message".to_string(),
+                    data: data.clone(),
+                    id: String::new(),
+                    retry: None,
+                });
+            }
+            let _ = parser.parse_event(eventsource_stream::Event {
+                event: "message".to_string(),
+                data: "[DONE]".to_string(),
+                id: String::new(),
+                retry: None,
+            });
+        });
+
+        assert!(
+            !captured.contains(sentinel),
+            "the conversation reached the default log: {captured}"
+        );
+        // Still diagnosable: the lifecycle metadata a report needs survives.
+        assert!(captured.contains("write_file"), "{captured}");
+        assert!(captured.contains("assembled tool calls"), "{captured}");
     }
 
     /// R11. Every field of `StreamChunk` defaults, so an upstream error frame

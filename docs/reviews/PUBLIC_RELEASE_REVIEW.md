@@ -806,6 +806,27 @@ statistics if reliable diagnostics are part of the contract.
 content. Verify ordinary logs contain useful diagnostics without that content;
 test the configured retention bound and the explicit diagnostic opt-in.
 
+**Status: fixed.** The default filter is `pluto=info`, not `pluto=debug` —
+debug is where payload-adjacent detail lives, so a default that recorded it
+made every install keep a second copy of its conversations. The log now
+rotates daily and keeps seven files instead of growing one for the life of the
+install. `providers::payload_logging_enabled` gates tool arguments, reasoning,
+response chunks and provider error bodies behind `PLUTO_LOG_PAYLOADS`; without
+it those sites log sizes, names and finish reasons instead of content, so a
+report still has something to go on. `docs/CONFIGURATION.md` and the config
+template say what the log holds and what the opt-in adds.
+
+Guard: `stream_payloads_stay_out_of_the_default_log` drives the real parser
+over content, reasoning and tool-argument chunks with a capturing subscriber
+at TRACE, asserts the sentinel is absent and that the tool name and lifecycle
+line are still there. It fails when any of the payload sites logs
+unconditionally again. The capture helper moved to `log_capture` and is shared
+with the R01 credential tests.
+
+Not covered by a test: the seven-file retention bound and the opt-in's *on*
+path — both are `tracing_appender` configuration and an env-var read, asserted
+by inspection rather than by driving a week of logs.
+
 ### R16 — P2 — Sensitive state lacks a consistent private-file policy
 
 **Evidence: source-confirmed.** Credential storage explicitly sets `0600`

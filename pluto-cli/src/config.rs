@@ -67,7 +67,9 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Pluto configuration.
 # default_reasoning_effort = "medium"          # example
 
 # Log verbosity for the log file, e.g. "info", "debug", "trace".
-# Unset: the built-in level applies.
+# Unset: "pluto=info", which records lifecycle metadata and no conversation
+# content. Logs rotate daily and the last seven days are kept.
+# Set PLUTO_LOG_PAYLOADS to also log tool arguments, reasoning and responses.
 # log_level = "debug"                          # example
 
 [agent]

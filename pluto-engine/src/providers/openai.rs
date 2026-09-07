@@ -267,7 +267,15 @@ impl SseStreamParser for OpenAiParser {
             self.pending_stop = Some(StopReason::ToolCalls);
             let completed: Vec<ToolCall> = self.tc_assembler.assemble();
             if !completed.is_empty() {
-                tracing::debug!(assembled_tool_calls = ?completed, "Assembled tool calls");
+                if crate::providers::payload_logging_enabled() {
+                    tracing::debug!(assembled_tool_calls = ?completed, "assembled tool calls");
+                } else {
+                    tracing::debug!(
+                        count = completed.len(),
+                        names = ?completed.iter().map(|call| call.name.as_str()).collect::<Vec<_>>(),
+                        "assembled tool calls"
+                    );
+                }
                 events.push(StreamEvent::ToolCalls(completed));
             }
         }
@@ -276,7 +284,11 @@ impl SseStreamParser for OpenAiParser {
         if let Some(reasoning) = self.reasoning_text(&choice.delta)
             && !reasoning.is_empty()
         {
-            tracing::debug!(reasoning = %reasoning, "ReasoningChunk");
+            if crate::providers::payload_logging_enabled() {
+                tracing::debug!(reasoning = %reasoning, "reasoning chunk");
+            } else {
+                tracing::trace!(bytes = reasoning.len(), "reasoning chunk");
+            }
             events.push(StreamEvent::ReasoningChunk(reasoning));
         }
 
@@ -286,7 +298,11 @@ impl SseStreamParser for OpenAiParser {
         if let Some(content) = choice.delta.content.as_ref()
             && !content.is_empty()
         {
-            tracing::debug!(content = %content, "TextChunk");
+            if crate::providers::payload_logging_enabled() {
+                tracing::debug!(content = %content, "text chunk");
+            } else {
+                tracing::trace!(bytes = content.len(), "text chunk");
+            }
             events.extend(self.think.push(content));
         }
 
@@ -432,13 +448,26 @@ impl LlmProvider for OpenAiCompatibleProvider {
             // Tagged with the provider rather than hard-coded to "OpenRouter":
             // this path runs for every OpenAI-compatible endpoint, and the log
             // line named the wrong one for all but one of them.
-            tracing::error!(
-                provider = %self.name,
-                model = %self.model,
-                status = %status,
-                body = %error_body,
-                "streaming API error"
-            );
+            // The body reaches the user through `rejection` either way; what
+            // this decides is whether the log keeps a copy of a page that may
+            // echo the request.
+            if crate::providers::payload_logging_enabled() {
+                tracing::error!(
+                    provider = %self.name,
+                    model = %self.model,
+                    status = %status,
+                    body = %error_body,
+                    "streaming API error"
+                );
+            } else {
+                tracing::error!(
+                    provider = %self.name,
+                    model = %self.model,
+                    status = %status,
+                    body_bytes = error_body.len(),
+                    "streaming API error"
+                );
+            }
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 return Err(ProviderError::RateLimited {
                     provider: self.name.to_string(),
