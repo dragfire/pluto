@@ -5,6 +5,30 @@
 //! the target against the workspace immediately before the rename, and the
 //! digest check that turns a stale edit into an error instead of a silent
 //! overwrite. Those live here because the invariant is shared, not per-tool.
+//!
+//! # What the path checks do not guarantee
+//!
+//! Every check here resolves a *pathname* and then acts on that pathname
+//! later. Between the two, another process can replace a directory in the
+//! path with a symlink, so a name that resolved inside the workspace can name
+//! something else by the time it is opened or renamed over. Re-validating
+//! immediately before the rename narrows that window; it does not close it,
+//! and repeated path checks are not an atomic compare-and-swap.
+//!
+//! What actually bounds the exposure today:
+//!
+//! - the per-path mutation lock, which orders Pluto's *own* concurrent calls
+//!   and says nothing about another process;
+//! - the digest check, which turns a pre-image that moved into an error
+//!   rather than a silent overwrite;
+//! - `revalidate_target`, which rejects a target whose parent has come to
+//!   resolve outside the workspace.
+//!
+//! Closing the gap needs operations anchored in opened directory handles
+//! (`openat`-style) or the tools running inside an OS confinement boundary —
+//! these tools run in the host process, outside the `bash` sandbox. Until
+//! then the honest statement is: a cooperating workspace is assumed, and a
+//! concurrent adversarial writer is not defended against.
 
 mod edit;
 #[cfg(test)]

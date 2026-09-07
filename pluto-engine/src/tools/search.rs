@@ -93,7 +93,7 @@ impl Tool for SearchFilesTool {
         }
         let root = match &args.path {
             Some(path) => ctx.resolve_existing(path)?.into_path_buf(),
-            None => ctx.workspace_root.clone(),
+            None => ctx.workspace_root().to_path_buf(),
         };
         let output_limit = ctx.policy().max_output_bytes();
         let file_limit = ctx.policy().max_file_bytes();

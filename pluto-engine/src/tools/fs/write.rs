@@ -83,7 +83,7 @@ impl Tool for WriteFileTool {
         }
         validate_digest(args.expected_sha256.as_deref())?;
         let target = ctx.resolve_write_target(&args.absolute_path)?;
-        let workspace = ctx.workspace_root.clone();
+        let workspace = ctx.workspace_root().to_path_buf();
         let artifact_path = target.clone();
         let env = MutationEnv::from_context(ctx);
         let report = ctx

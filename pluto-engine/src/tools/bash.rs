@@ -199,7 +199,7 @@ impl Tool for BashTool {
                     command
                         .arg("-p")
                         .arg(sandbox::seatbelt_profile(
-                            &ctx.workspace_root,
+                            ctx.workspace_root(),
                             &home_directory(),
                             &pluto_home(),
                         ))
@@ -210,7 +210,7 @@ impl Tool for BashTool {
                     let mut command = tokio::process::Command::new(executable);
                     command
                         .args(sandbox::bubblewrap_args(
-                            &ctx.workspace_root,
+                            ctx.workspace_root(),
                             &home_directory(),
                             &pluto_home(),
                         ))
@@ -236,7 +236,7 @@ impl Tool for BashTool {
             }
         };
         command
-            .current_dir(&ctx.workspace_root)
+            .current_dir(ctx.workspace_root())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -257,7 +257,7 @@ impl Tool for BashTool {
             .then(|| {
                 serde_json::to_vec(&RunnerRequest {
                     protocol: "pluto.external-runner/v1",
-                    workspace: &ctx.workspace_root,
+                    workspace: ctx.workspace_root(),
                     command: &args.command,
                 })
             })

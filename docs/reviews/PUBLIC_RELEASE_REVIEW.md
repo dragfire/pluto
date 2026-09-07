@@ -562,6 +562,24 @@ open/stage/rename using isolated inside/outside sentinels. Prove outside
 contents are neither read nor changed and no outside directories are created.
 Include symlinks and independent processes, not only two in-process tool calls.
 
+**Status: partially fixed — the race remains.** Two of the three items are
+done: `ExecutionContext::workspace_root` is private behind an accessor, so a
+caller cannot build paths by concatenation around the resolvers, and
+`ExecutionContext::new` is fallible, so production construction rejects a root
+that cannot be canonicalized instead of silently retaining a non-canonical one
+that every later check compares against. `with_policy` keeps the lenient
+fallback and is now documented as test-only.
+
+The check/use gap itself is **not** closed. `tools/fs/mod.rs` now states what
+the checks do and do not guarantee: the per-path lock orders Pluto's own calls
+and nothing else, the digest check catches a moved pre-image, and
+`revalidate_target` narrows the rename window without closing it. Closing it
+needs `openat`-anchored operations or running these tools inside an OS
+confinement boundary — they run in the host process, outside the `bash`
+sandbox — which is a larger change than this pass. The acceptance test is
+therefore not written; writing one that passes against the current design
+would be the wrong outcome.
+
 ### R11 — P2 — Stream errors and incomplete responses can become successful turns
 
 **Evidence: reproduced parser behavior; completion behavior source-confirmed.**

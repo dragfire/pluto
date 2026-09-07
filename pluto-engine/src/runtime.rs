@@ -30,6 +30,8 @@ pub enum RuntimeError {
     Provider(#[from] ProviderError),
     #[error("invalid runtime policy: {0}")]
     Policy(#[source] anyhow::Error),
+    #[error("unusable workspace: {0}")]
+    Workspace(#[source] anyhow::Error),
     #[error("unable to resolve agent catalog entry: {0}")]
     Catalog(#[from] AgentCatalogError),
     #[error("unable to resolve agent: {0}")]
@@ -472,7 +474,7 @@ pub async fn build(config: &EngineConfig, options: RuntimeOptions) -> Result<Run
             history,
             providers,
             tools,
-            ExecutionContext::with_policy(workspace, policy),
+            ExecutionContext::new(workspace, policy).map_err(RuntimeError::Workspace)?,
             event_tx,
             input_tx,
             spec,

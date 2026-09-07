@@ -104,7 +104,7 @@ impl Tool for EditFileTool {
                 edits: file.edits,
             });
         }
-        let workspace = ctx.workspace_root.clone();
+        let workspace = ctx.workspace_root().to_path_buf();
         let env = MutationEnv::from_context(ctx);
         // Every file this call will refresh the ledger for, not just the first.
         // No one path can stand for a batch, and recording only one left the

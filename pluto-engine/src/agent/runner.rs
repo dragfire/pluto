@@ -366,7 +366,7 @@ impl AgentRunner {
         spec: Arc<dyn Agent>,
     ) -> Self {
         let selection = AgentSelection::new(spec.name(), spec.provider_id());
-        let workspace = WorkspaceKey::new(&execution_context.workspace_root);
+        let workspace = WorkspaceKey::new(execution_context.workspace_root());
         let provider = llm_providers.get(spec.provider_id());
         Self {
             history_store,
@@ -2276,7 +2276,7 @@ impl AgentRunner {
                         if this.compaction_mode() == CompactionMode::Auto => {
                             let system_bytes = system_message(
                                 spec.system_prompt(),
-                                &this.execution_context.workspace_root,
+                                this.execution_context.workspace_root(),
                                 &capabilities,
                             ).len();
                             let schema_bytes = serde_json::to_vec(&schemas).map_err(|error| {
@@ -2295,7 +2295,7 @@ impl AgentRunner {
                 };
                 let assembler = ContextAssembler {
                     system_prompt: spec.system_prompt(),
-                    workspace_root: &this.execution_context.workspace_root,
+                    workspace_root: this.execution_context.workspace_root(),
                     capabilities: &capabilities,
                     budget,
                     plan: this.execution_context.plan_handle().for_prompt(),

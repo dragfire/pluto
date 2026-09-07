@@ -4954,7 +4954,7 @@ tools = "maybe"
     async fn a_real_history_trim_revokes_the_evidence_a_write_established() {
         let workspace = tempfile::tempdir().unwrap();
         let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
-        let target = context.workspace_root.join("subject.txt");
+        let target = context.workspace_root().join("subject.txt");
         let ledger = context.read_ledger_handle();
 
         // Large enough that its tool result cannot survive the budget below.
@@ -5073,7 +5073,7 @@ tools = "maybe"
     async fn a_real_history_trim_revokes_evidence_from_a_failed_edit() {
         let workspace = tempfile::tempdir().unwrap();
         let context = ExecutionContext::with_test_policy(workspace.path().to_path_buf());
-        let target = context.workspace_root.join("subject.txt");
+        let target = context.workspace_root().join("subject.txt");
         std::fs::write(&target, "anchor\n").unwrap();
         let ledger = context.read_ledger_handle();
         let noise = "x".repeat(1_024);
@@ -5082,7 +5082,7 @@ tools = "maybe"
                 id: format!("write-{index}").into(),
                 name: "write_file".to_string(),
                 args: serde_json::json!({
-                    "absolute_path": context.workspace_root.join(format!("noise-{index}.txt")),
+                    "absolute_path": context.workspace_root().join(format!("noise-{index}.txt")),
                     "content": noise.clone(),
                     "mode": "create"
                 })

@@ -586,7 +586,7 @@ proptest! {
         let (_root, ctx) = context(1 << 16, 1 << 16);
         // From the canonical workspace root: the ledger is keyed by the
         // resolved path, and a `TempDir` on macOS hands back the /var symlink.
-        let path = ctx.workspace_root.join("subject");
+        let path = ctx.workspace_root().join("subject");
         let mut model = Model::default();
 
         let runtime = tokio::runtime::Builder::new_current_thread()

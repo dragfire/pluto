@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -304,7 +304,10 @@ type ArtifactLedger = Arc<Mutex<HashMap<String, Vec<String>>>>;
 
 #[derive(Debug)]
 pub struct ExecutionContext {
-    pub workspace_root: PathBuf,
+    /// Private: holding a `&Path` to the root is not a capability over it, and
+    /// a public field invited callers to build paths by concatenation instead
+    /// of through the resolvers. See [`Self::workspace_root`].
+    workspace_root: PathBuf,
     policy: ExecutionPolicy,
     read_ledger: ReadLedger,
     artifact_ledger: ArtifactLedger,
@@ -445,6 +448,24 @@ impl ExecutionContext {
         Self::with_policy(workspace_root, ExecutionPolicy::default())
     }
 
+    /// Build a context whose root is known to be canonical.
+    ///
+    /// Every path check in this module compares against the root, so a root
+    /// that is not canonical silently weakens all of them — on macOS
+    /// `/var/x` and `/private/var/x` are the same directory and only one of
+    /// them shares a prefix with a resolved path. Production construction
+    /// goes through here; [`Self::with_policy`] keeps the lenient fallback for
+    /// tests, which build roots that may not exist yet.
+    pub fn new(workspace_root: PathBuf, policy: ExecutionPolicy) -> Result<Self> {
+        let workspace_root = std::fs::canonicalize(&workspace_root).with_context(|| {
+            format!(
+                "workspace root {} could not be resolved",
+                workspace_root.display()
+            )
+        })?;
+        Ok(Self::with_policy(workspace_root, policy))
+    }
+
     pub fn with_policy(workspace_root: PathBuf, policy: ExecutionPolicy) -> Self {
         // Canonicalize eagerly so the root itself is a clean absolute path.
         // If the path doesn't exist yet, fall back to the original.
@@ -458,6 +479,11 @@ impl ExecutionContext {
             plan: PlanLedger::default(),
             mutations: MutationSupervisor::default(),
         }
+    }
+
+    /// The canonical workspace root every path check compares against.
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
     }
 
     /// The supervisor owning this context's file-mutation workers.
@@ -888,6 +914,28 @@ mod tests {
         );
         symlink("/tmp", dir.path().join("escape")).unwrap();
         assert!(ctx.resolve_write_target("escape/file").is_err());
+    }
+
+    /// R10. A root that cannot be canonicalized is not a root: every path
+    /// check compares against it, so keeping the unresolved path silently
+    /// weakens all of them.
+    #[test]
+    fn a_workspace_root_that_cannot_be_resolved_is_rejected() {
+        let missing = std::env::temp_dir().join("pluto-nonexistent-workspace-root");
+
+        let error = ExecutionContext::new(missing.clone(), ExecutionPolicy::default())
+            .expect_err("a root that does not exist cannot be canonical");
+
+        assert!(
+            error.to_string().contains("could not be resolved"),
+            "{error}"
+        );
+        // The lenient constructor is test-only and keeps the old behavior.
+        assert_eq!(
+            ExecutionContext::with_policy(missing.clone(), ExecutionPolicy::default())
+                .workspace_root(),
+            missing
+        );
     }
 
     /// R08. `settle` must not return while a blocking worker is still able to
