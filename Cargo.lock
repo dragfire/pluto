@@ -4620,6 +4620,7 @@ dependencies = [
  "iai-callgrind",
  "insta",
  "jsonschema",
+ "libc",
  "proptest",
  "pulldown-cmark",
  "reqwest",

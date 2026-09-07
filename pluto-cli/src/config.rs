@@ -163,14 +163,20 @@ enabled = true
 pub fn ensure_config_file(path: impl AsRef<Path>) -> Result<bool> {
     let path = path.as_ref();
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
+    pluto_engine::persist::create_private_dir(parent)
         .with_context(|| format!("creating config directory {}", parent.display()))?;
 
-    let mut file = match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    // Owner-only from the start: an inline `api_key` is still supported here,
+    // and the mode is set at creation because widening later is easy and
+    // narrowing an already-live file leaves a readable window.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(pluto_engine::persist::OWNER_ONLY);
+    }
+    let mut file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
         Err(error) => {

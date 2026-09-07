@@ -855,6 +855,28 @@ supported platforms rather than claiming Unix modes cover them all.
 inspect directory, database, sidecar, log, and config modes. Start with a
 `0600` config and add a provider; it must remain private.
 
+**Status: fixed.** `persist::create_private_dir` is the one place a state
+directory is made: `~/.pluto` (bootstrap and ACP), the log directory, and
+every parent `persist` writes into. It narrows an existing directory as well
+as creating a new one — an install from before this policy is exactly the case
+that otherwise never gets fixed. `restrict_database_files` sets the session
+database and its `-wal`/`-shm` sidecars to `0600` after migration, warning
+rather than failing if it cannot. `ensure_config_file` creates `config.toml`
+with `0600` at open time rather than chmod-ing a live file, and R13's
+`preserved_mode` keeps a restricted config restricted across every atomic
+replacement.
+
+Guards: `mock_headless::an_installation_is_private_under_a_permissive_umask`
+runs the real binary under `umask 000` — the developer's own 077 would make
+every directory owner-only regardless, so the test would pass for the wrong
+reason — and checks the directory, the config and the database files. It fails
+when the narrowing is removed. `persist::tests::a_state_directory_is_owner_only`
+and `a_restricted_file_stays_restricted_across_an_update` cover the unit
+claims.
+
+Windows has no equivalent policy: the mode calls are `#[cfg(unix)]` and no ACL
+strategy is implemented, so the private-state claim is Unix-only.
+
 ### R17 — P1 — Rust 1.85 is an incorrect installation promise
 
 **Evidence: source-confirmed from pinned dependency manifests.** Workspace

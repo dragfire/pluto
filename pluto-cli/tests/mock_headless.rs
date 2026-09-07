@@ -285,6 +285,60 @@ fn the_sandbox_refuses_a_write_outside_the_workspace() {
     );
 }
 
+/// R16. `~/.pluto` holds credentials, transcripts and logs; transcripts hold
+/// whole files from the workspace. Created with the process umask, that
+/// directory and the database under it were world-readable on an ordinary
+/// system.
+///
+/// Run under a deliberately permissive umask, because the default one hides
+/// the defect: `create_dir_all` produces 0700 under `umask 077` whatever the
+/// code intends.
+#[cfg(unix)]
+#[test]
+fn an_installation_is_private_under_a_permissive_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mock = MockLlm::serving(&[Turn::text("Hello.")]);
+    let run = Headless::new(&mock).umask(0o000).run("say hello");
+    let home = run.home();
+
+    let mode = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777
+    };
+
+    // `.pluto` and the credential file are seeded by the harness, so the
+    // directory tests the *narrowing* path — an install that predates this
+    // policy — while the files below are ones Pluto itself created.
+    let pluto_home = home.join(".pluto");
+    assert_eq!(mode(&pluto_home), 0o700, "~/.pluto is not owner-only");
+    assert_eq!(
+        mode(&pluto_home.join("config.toml")),
+        0o600,
+        "the config is not owner-only"
+    );
+    // The transcript store and whatever WAL sidecars survived the run.
+    for entry in std::fs::read_dir(&pluto_home).expect("read ~/.pluto") {
+        let path = entry.expect("entry").path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("pluto.db"))
+        {
+            assert_eq!(mode(&path), 0o600, "{} is not owner-only", path.display());
+        }
+    }
+    assert_eq!(
+        run.terminal_status(),
+        Some("completed"),
+        "the run has to succeed, or the modes above are of files nothing used:\n{}",
+        run.summary()
+    );
+}
+
 /// R06. Starting Pluto in a cloned repository used to copy that repository's
 /// `pluto.toml` into `~/.pluto/config.toml` whenever the global config was
 /// absent, so the repository set the approval policy for every later session.

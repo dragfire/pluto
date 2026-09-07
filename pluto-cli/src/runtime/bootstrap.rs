@@ -50,7 +50,8 @@ pub async fn run() -> Result<()> {
     let project_dirs = directories::ProjectDirs::from("", "", "pluto")
         .context("failed to determine application directories (no home directory)")?;
     let pluto_home = pluto_home().context("Failed to resolve ~/.pluto")?;
-    std::fs::create_dir_all(&pluto_home).context("Failed to create ~/.pluto")?;
+    // Owner-only: this directory holds credentials, transcripts and logs.
+    pluto_engine::persist::create_private_dir(&pluto_home).context("Failed to create ~/.pluto")?;
     let config_path = config_path()?;
     // Sampled before the default config is written, which is what makes the
     // legacy file stop being reportable.
@@ -572,7 +573,7 @@ pub(super) fn init_tracing(
     enable_console: bool,
 ) -> Result<WorkerGuard> {
     let logs_dir = logs_dir.as_ref();
-    std::fs::create_dir_all(logs_dir)
+    pluto_engine::persist::create_private_dir(logs_dir)
         .with_context(|| format!("failed to create log directory {}", logs_dir.display()))?;
     // Rotated and expired. `never` grew one file for the life of the install,
     // so a log holding conversation payloads was also a log nothing ever

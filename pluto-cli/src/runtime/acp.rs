@@ -37,7 +37,7 @@ pub async fn run(args: &[String]) -> Result<()> {
     let project_dirs = directories::ProjectDirs::from("", "", "pluto")
         .context("failed to determine application directories (no home directory)")?;
     let pluto_home = pluto_home().context("failed to resolve ~/.pluto")?;
-    std::fs::create_dir_all(&pluto_home).context("failed to create ~/.pluto")?;
+    pluto_engine::persist::create_private_dir(&pluto_home).context("failed to create ~/.pluto")?;
 
     let config_path = config_path()?;
     let legacy_config = legacy_workspace_config()?;

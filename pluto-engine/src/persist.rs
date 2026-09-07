@@ -135,20 +135,24 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: Option<u32>) -> io::Resu
     Ok(())
 }
 
-/// Create a directory that only its owner can enter.
+/// Create — or narrow — a directory that only its owner can enter.
 ///
 /// `~/.pluto` holds credentials, transcripts and logs. Created with the
 /// process umask it is world-readable on an ordinary system, and the files
 /// beneath it are only as private as the walk to them.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
     fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        // Narrowed even when the directory already exists: an install created
+        // by an older version, or under a permissive umask, is exactly the
+        // case that leaves credentials readable, and it is the case that
+        // never gets fixed if creation is the only moment this runs.
+        let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
     }
     Ok(())
 }

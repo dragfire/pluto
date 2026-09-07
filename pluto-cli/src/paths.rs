@@ -83,7 +83,7 @@ pub fn import_workspace_config(legacy: &std::path::Path) -> Result<PathBuf> {
         config.display()
     );
     if let Some(parent) = config.parent() {
-        std::fs::create_dir_all(parent)
+        pluto_engine::persist::create_private_dir(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     std::fs::copy(legacy, &config).with_context(|| {
