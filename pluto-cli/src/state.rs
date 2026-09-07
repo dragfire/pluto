@@ -59,13 +59,16 @@ impl CliState {
         }
     }
 
+    /// Replace the state file atomically.
+    ///
+    /// Deliberately no lock, unlike `config.toml`: this file is written whole
+    /// from the value in memory rather than merged, so the worst a concurrent
+    /// writer costs is one session's MRU ordering. What the rename buys is
+    /// that a crash cannot leave a truncated file behind — the old contents
+    /// stay until the new ones are complete on disk.
     pub fn store(&self, path: &Path) -> Result<()> {
         let contents = toml::to_string(self).context("failed to serialize CLI state")?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-        std::fs::write(path, contents)
+        pluto_engine::persist::write_atomic(path, contents.as_bytes(), None)
             .with_context(|| format!("failed to write CLI state at {}", path.display()))
     }
 

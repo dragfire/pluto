@@ -708,6 +708,39 @@ processes changing different keys. The original or complete replacement must
 remain parseable, unrelated keys/comments must survive, and failure reports
 must say whether a change landed.
 
+**Status: fixed.** `pluto_engine::persist` is the one persistence boundary.
+`update` holds a lock on `<path>.lock` across read, edit and rename — reading
+*inside* the lock, since a caller that read first would merge into a stale
+copy — and `write_atomic` is the rename half alone, with the temporary file
+created in the destination directory, its mode set before the contents are
+written, `fsync` on the file, and `fsync` on the parent so the new name
+survives a power loss as well as the new bytes. Replacement preserves the
+existing file's mode, so an atomic write can no longer widen permissions on a
+config the user restricted.
+
+`CliConfig::persist_compaction`, `persist_ui*` and `persist_ui_activity_detail`
+go through `edit_config_doc`, which is `persist::update` plus the
+format-preserving `toml_edit` parse. `provider_section::append` takes the same
+lock and re-reads under it, so its duplicate-section check is made against the
+file as it is rather than as it was; its private copies of the atomic writer
+are gone. `CliState::store` uses `write_atomic` without a lock, documented:
+that file is written whole rather than merged, so the cost of a race is one
+session's MRU ordering.
+
+Guards: `two_processes_changing_different_keys_do_not_lose_either` spawns real
+processes that take the lock, signal that they hold it, and sleep — so the
+Rust writer contends with a lock another process holds rather than running
+before them — and `concurrent_updates_do_not_lose_each_other` covers the
+in-process case. Both fail with the lock removed;
+`a_failed_edit_leaves_the_original` and
+`a_restricted_file_stays_restricted_across_an_update` cover the other two
+claims.
+
+Not done: injecting a failure between rename and parent fsync. The
+`AppliedNotDurable` distinction that `tools/fs` makes for file mutations has
+no equivalent here — a failed config write reports failure without saying
+whether the rename landed.
+
 ### R14 — P2 — Adding a credential can overwrite a damaged credential store
 
 **Evidence: source-confirmed.** `credentials::load` (`credentials.rs:105-141`)

@@ -338,9 +338,28 @@ fn set_config_value(
     Ok(())
 }
 
-fn write_config_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
-    fs::write(path, doc.to_string())
-        .with_context(|| format!("Failed to write config file at {}", path.display()))
+/// Read, edit and replace `config.toml` under the shared lock.
+///
+/// The read has to happen inside the lock: every caller here is a
+/// read-modify-write over a file two Pluto processes can hold at once, and one
+/// that read first would merge its change into a stale copy and write back
+/// over the other's. `persist::update` also replaces by rename, so a crash
+/// cannot leave behind the truncated file Pluto needs to start.
+fn edit_config_doc(
+    path: &Path,
+    edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+) -> Result<()> {
+    // A missing config is still an error rather than a file to create: these
+    // are preference writes, and `ensure_config_file` owns creation.
+    if !path.exists() {
+        bail!("Failed to read config file at {}", path.display());
+    }
+    pluto_engine::persist::update::<anyhow::Error>(path, |current| {
+        let mut doc = parse_config_doc(current, path)?;
+        edit(&mut doc)?;
+        Ok(doc.to_string())
+    })
+    .with_context(|| format!("Failed to write config file at {}", path.display()))
 }
 
 fn string_array(items: &[&str]) -> toml_edit::Array {
@@ -363,15 +382,13 @@ impl CliConfig {
         path: &Path,
         mode: pluto_engine::config::CompactionMode,
     ) -> Result<()> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config file at {}", path.display()))?;
-        let mut doc = parse_config_doc(&content, path)?;
         let value = match mode {
             pluto_engine::config::CompactionMode::Auto => "auto",
             pluto_engine::config::CompactionMode::Off => "off",
         };
-        set_config_value(&mut doc, "context", "compaction", value)?;
-        write_config_doc(path, &doc)
+        edit_config_doc(path, |doc| {
+            set_config_value(doc, "context", "compaction", value)
+        })
     }
 
     pub fn load(path: &str) -> Result<Self> {
@@ -453,66 +470,61 @@ impl CliConfig {
         reasoning_effort: Option<pluto_engine::config::ReasoningEffort>,
         statusline: Option<StatusLinePreferences<'_>>,
     ) -> Result<()> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config file at {path}"))?;
-        let mut doc = parse_config_doc(&content, Path::new(path))?;
+        edit_config_doc(Path::new(path), |doc| {
+            if let Some(model) = default_model {
+                replace_value_preserving_decor(&mut doc["default_model"], model);
+            }
+            match reasoning_effort {
+                Some(effort) => {
+                    replace_value_preserving_decor(
+                        &mut doc["default_reasoning_effort"],
+                        effort.as_str(),
+                    );
+                }
+                None => {
+                    doc.as_table_mut().remove("default_reasoning_effort");
+                }
+            }
 
-        if let Some(model) = default_model {
-            replace_value_preserving_decor(&mut doc["default_model"], model);
-        }
-        match reasoning_effort {
-            Some(effort) => {
+            // The active agent belongs in `[agent] active` — the key the
+            // engine reads at bootstrap — so there is exactly one on-disk home
+            // for it. The legacy `[ui] mode` is dropped on the way past, which
+            // is what retires it for an existing install.
+            if let Some(agent) = agent {
+                set_config_value(doc, "agent", "active", agent)?;
+            }
+
+            set_config_value(doc, "ui", "layout", layout)?;
+            let ui_table = doc["ui"].as_table_mut().context("[ui] must be a table")?;
+            ui_table.remove("mode");
+            if let Some(statusline) = &statusline {
                 replace_value_preserving_decor(
-                    &mut doc["default_reasoning_effort"],
-                    effort.as_str(),
+                    &mut ui_table["statusline"],
+                    string_array(statusline.visible),
+                );
+                replace_value_preserving_decor(
+                    &mut ui_table["statusline_order"],
+                    string_array(statusline.order),
                 );
             }
-            None => {
-                doc.as_table_mut().remove("default_reasoning_effort");
-            }
-        }
 
-        // The active agent belongs in `[agent] active` — the key the engine
-        // reads at bootstrap — so there is exactly one on-disk home for it. The
-        // legacy `[ui] mode` is dropped on the way past, which is what retires
-        // it for an existing install.
-        if let Some(agent) = agent {
-            set_config_value(&mut doc, "agent", "active", agent)?;
-        }
-
-        set_config_value(&mut doc, "ui", "layout", layout)?;
-        let ui_table = doc["ui"].as_table_mut().context("[ui] must be a table")?;
-        ui_table.remove("mode");
-        if let Some(statusline) = &statusline {
-            replace_value_preserving_decor(
-                &mut ui_table["statusline"],
-                string_array(statusline.visible),
-            );
-            replace_value_preserving_decor(
-                &mut ui_table["statusline_order"],
-                string_array(statusline.order),
-            );
-        }
-
-        // Reuse the existing `[theme]` table (also how `ThemeConfig` reads it)
-        // rather than inventing a parallel key.
-        set_config_value(&mut doc, "theme", "name", theme)?;
-        let theme_table = doc["theme"]
-            .as_table_mut()
-            .context("[theme] must be a table")?;
-        theme_table.remove("file");
-
-        write_config_doc(Path::new(path), &doc)
+            // Reuse the existing `[theme]` table (also how `ThemeConfig` reads
+            // it) rather than inventing a parallel key.
+            set_config_value(doc, "theme", "name", theme)?;
+            let theme_table = doc["theme"]
+                .as_table_mut()
+                .context("[theme] must be a table")?;
+            theme_table.remove("file");
+            Ok(())
+        })
     }
 
     /// Update only the activity presentation preference, preserving the
     /// shared engine configuration and all unrelated UI keys.
     pub fn persist_ui_activity_detail(path: &str, detail: ActivityDetail) -> Result<()> {
-        let content = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config file at {path}"))?;
-        let mut doc = parse_config_doc(&content, Path::new(path))?;
-        set_config_value(&mut doc, "ui", "activity_detail", detail.label())?;
-        write_config_doc(Path::new(path), &doc)
+        edit_config_doc(Path::new(path), |doc| {
+            set_config_value(doc, "ui", "activity_detail", detail.label())
+        })
     }
 }
 
