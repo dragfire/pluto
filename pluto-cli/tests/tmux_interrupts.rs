@@ -14,6 +14,47 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_startup_themes_warn_and_leave_the_composer_usable() {
+    if !require_tmux("tmux theme fallback regression") {
+        return;
+    }
+    for (theme_config, args) in [
+        ("[theme]\nname = \"does-not-exist\"\n", Vec::new()),
+        ("[theme]\nfile = \"invalid.json\"\n", Vec::new()),
+        ("", vec!["--theme-file", "/nonexistent/pluto-theme.json"]),
+    ] {
+        let home = IsolatedHome::mock_playback();
+        let path = home.path().join(".pluto/config.toml");
+        let mut config = std::fs::read_to_string(&path).unwrap();
+        config.push_str(theme_config);
+        std::fs::write(&path, config).unwrap();
+        std::fs::write(home.path().join(".pluto/invalid.json"), "{broken").unwrap();
+        let session = TmuxSession::start(
+            home,
+            LaunchSpec {
+                binary: Path::new(env!("CARGO_BIN_EXE_pluto")),
+                args: args.into_iter().map(String::from).collect(),
+                workspace: workspace(),
+                width: 140,
+                height: 35,
+                linger_after_exit: false,
+            },
+        )
+        .unwrap();
+        let pane = session.capture_until(TIMEOUT, |pane| pane.contains("using kanagawa-wave"));
+        assert!(pane.contains("⚠"), "{pane}");
+        assert!(pane.contains("using kanagawa-wave"), "{pane}");
+        session.send_text("theme fallback works").unwrap();
+        let pane = session.capture_until(TIMEOUT, |pane| pane.contains("❯ theme fallback works"));
+        assert!(pane.contains("❯ theme fallback works"), "{pane}");
+        session.send_ctrl_c().unwrap();
+        session.capture_until(TIMEOUT, |pane| pane.contains("Press Ctrl+C again to exit"));
+        session.send_ctrl_c().unwrap();
+        assert_eq!(session.wait_for_exit(TIMEOUT).unwrap(), 0);
+    }
+}
+
 /// The first run of a fresh install.
 ///
 /// The default config used to name `openrouter` with no section behind it, so

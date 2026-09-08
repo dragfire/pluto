@@ -82,6 +82,7 @@ pub(super) struct RunAppArgs<'a> {
     /// Unknown labels are shown once below the session header, in addition to
     /// the bootstrap log warning that is useful outside the interactive TUI.
     pub(super) experiment_notices: &'a [ExperimentNotice],
+    pub(super) theme_warning: Option<&'a str>,
 }
 
 enum UiMessage {
@@ -129,6 +130,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         startup_refresh,
         initial_prompt,
         experiment_notices,
+        theme_warning,
     } = args;
     let mut configured_provider_names = configured_provider_names;
     let runner = Arc::clone(runtime_session.runner());
@@ -174,6 +176,9 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     state.set_auto_approve(auto_approve);
     state.set_context_limit(context_limit);
     state.start_session(session_id)?;
+    if let Some(warning) = theme_warning {
+        state.note_session(warning);
+    }
     for problem in experiment_notices {
         state.note_session(&problem.notice());
     }

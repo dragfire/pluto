@@ -129,7 +129,7 @@ pub async fn run() -> Result<()> {
     // between iterations, so every session in a `/resume` chain is scoped to,
     // and bound to, the one workspace this process was launched in.
     let workspace_key = WorkspaceKey::new(&workspace);
-    let (initial_theme, initial_selection) =
+    let (initial_theme, initial_selection, theme_warning) =
         resolve_initial_theme(&args, &cli_config, &theme_catalog, &config_path)?;
     let providers = provider_choices(&config);
 
@@ -289,6 +289,7 @@ pub async fn run() -> Result<()> {
             startup_refresh,
             initial_prompt,
             experiment_notices: &experiment_notices,
+            theme_warning: theme_warning.as_deref(),
         })
         .await?;
 
@@ -485,35 +486,25 @@ fn resolve_initial_theme(
     config: &CliConfig,
     catalog: &ThemeCatalog,
     config_path: &Path,
-) -> Result<(Theme, ThemeSelection)> {
-    if let Some(path) = theme_file_arg(args)? {
-        let loaded = Theme::load_file(&path)
-            .with_context(|| format!("failed to load theme file {}", path.display()))?;
-        return Ok((loaded.theme, ThemeSelection::File(path)));
-    }
-
-    let selection = selection_from_config(&config.theme, config_path);
+) -> Result<(Theme, ThemeSelection, Option<String>)> {
+    let selection = match theme_file_arg(args)? {
+        Some(path) => ThemeSelection::File(path),
+        None => selection_from_config(&config.theme, config_path),
+    };
     match catalog.resolve(selection.clone()) {
-        Ok(loaded) => Ok((loaded.theme, selection)),
-        Err(error) if matches!(&selection, ThemeSelection::Bundled(slug) if slug != "dark" && slug != "kanagawa-wave") => {
-            Err(error).context("configured theme name is unavailable")
-        }
+        Ok(loaded) => Ok((loaded.theme, selection, None)),
         Err(error) => {
-            tracing::warn!(
-                %error,
-                "configured theme unavailable; falling back to kanagawa-wave"
-            );
+            let warning = format!("⚠ {error}; using kanagawa-wave.");
+            tracing::warn!(%error, "selected theme unavailable; falling back to kanagawa-wave");
             let fallback = ThemeSelection::Bundled("kanagawa-wave".into());
-            match catalog.resolve(fallback.clone()) {
-                Ok(loaded) => Ok((loaded.theme, fallback)),
+            let theme = match catalog.resolve(fallback.clone()) {
+                Ok(loaded) => loaded.theme,
                 Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "bundled fallback unavailable; using hard-coded dark theme"
-                    );
-                    Ok((Theme::dark(), fallback))
+                    tracing::warn!(%error, "bundled fallback unavailable; using hard-coded dark theme");
+                    Theme::dark()
                 }
-            }
+            };
+            Ok((theme, fallback, Some(warning)))
         }
     }
 }
@@ -667,21 +658,51 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_theme_is_rejected_at_startup_rather_than_silently_falling_back() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("crate manifest dir always has a workspace parent");
+    fn an_unknown_theme_falls_back_with_a_warning() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let catalog = ThemeCatalog::load(root);
         let mut config = CliConfig::default();
         config.theme.name = Some("does-not-exist".into());
+        let (theme, selection, warning) =
+            resolve_initial_theme(&[], &config, &catalog, &root.join("pluto.toml")).unwrap();
+        assert!(warning.is_some());
+        assert_eq!(theme, Theme::dark());
+        assert_eq!(selection, ThemeSelection::Bundled("kanagawa-wave".into()));
+        assert!(warning.unwrap().contains("does-not-exist"));
+    }
 
-        let error = resolve_initial_theme(&[], &config, &catalog, &root.join("pluto.toml"))
-            .expect_err("unknown theme");
-        assert!(
-            error
-                .chain()
-                .any(|cause| cause.to_string().contains("unknown bundled theme"))
-        );
+    #[test]
+    fn valid_theme_selection_is_preserved_without_warning() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let catalog = ThemeCatalog::load(root);
+        let mut config = CliConfig::default();
+        config.theme.name = Some("kanagawa-lotus".into());
+        let (theme, selection, warning) =
+            resolve_initial_theme(&[], &config, &catalog, &root.join("pluto.toml")).unwrap();
+        assert_eq!(theme, Theme::light());
+        assert_eq!(selection, ThemeSelection::Bundled("kanagawa-lotus".into()));
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn invalid_theme_files_fall_back_from_config_and_cli() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("invalid.json");
+        std::fs::write(&path, "{broken").unwrap();
+        let catalog = ThemeCatalog::load(root.path());
+        let mut config = CliConfig::default();
+        config.theme.file = Some("invalid.json".into());
+        for args in [
+            Vec::new(),
+            vec!["--theme-file".into(), path.display().to_string()],
+        ] {
+            let (theme, selection, warning) =
+                resolve_initial_theme(&args, &config, &catalog, &root.path().join("config.toml"))
+                    .unwrap();
+            assert_eq!(theme, Theme::dark());
+            assert_eq!(selection, ThemeSelection::Bundled("kanagawa-wave".into()));
+            assert!(warning.unwrap().contains("failed to parse theme file"));
+        }
     }
 
     #[test]
@@ -690,9 +711,10 @@ mod tests {
         let catalog = ThemeCatalog::load(root.path());
         let config = CliConfig::default();
 
-        let (theme, selection) =
+        let (theme, selection, warning) =
             resolve_initial_theme(&[], &config, &catalog, &root.path().join("pluto.toml"))
                 .expect("default fallback");
+        assert!(warning.is_some());
         assert_eq!(theme, Theme::dark());
         assert_eq!(selection, ThemeSelection::Bundled("kanagawa-wave".into()));
     }
