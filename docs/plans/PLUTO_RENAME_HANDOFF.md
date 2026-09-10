@@ -229,7 +229,26 @@ Every replacement used `visor` **not preceded by a letter**, which protects `adv
 3. Update installer and release workflow archive members, checksum paths, build metadata and upload/download artifact names as one set; each archive contains exactly one executable. Never publish during this phase.
 4. Update current documentation and examples; preserve or label historical demonstrations, schemas and design studies. Update moved file links in the Python preview scripts and scoped instructions.
 
-### Phase F — Review and handoff
+### Phase F — Review and handoff — **done 2026-09-10**
+
+**Exception table.** After the final audit, `visor` survives in exactly these places, all deliberate:
+
+| Where | Count | Why it stays |
+|---|---|---|
+| `pluto-engine/src/tools/sandbox.rs` | 12 | Denies `~/.visor` so an upgraded user's old provider keys stay unreadable from a confined shell, plus the tests holding that denial in place |
+| `pluto-cli/src/paths.rs` | 4 | The test proving the resolver never consults the legacy tree |
+| `pluto-cli/src/runtime/headless.rs` | 1 | Comment stating a legacy `visor.db` in an explicit state directory is not opened |
+| `docs/plans/PLUTO_RENAME_HANDOFF.md`, `docs/pluto-brand-ideas.md` | 73 | The two documents that describe the rename; Phase G must still find these names in history |
+
+No file name contains `visor`. The `.git` hit is the worktree's gitdir pointer into `~/dev/visor/.git`, which is a directory name outside the repository, not tracked content.
+
+**Staged install**, from `cargo install --path pluto-cli --root <tmp>` run outside the checkout against an isolated `HOME` seeded with a populated `~/.visor`: `pluto --version` reports `pluto 0.1.0`; only `pluto` and `mock-llm` are installed and no `visor` executable exists; the run created `~/.pluto/config.toml` and onboarded as a first run; the legacy tree was byte-identical afterwards and neither its `default_model` nor its credential reached the new config.
+
+**Header captured from that installed binary** in a real 116-column terminal: the four wordmark rows are byte-identical to `header_ideas.py --design 2 --width 116`. A 56-column terminal falls back to the compact `PLUTO` line. The long absolute workspace path wraps under the metadata column without altering the lettering. Ember dark paints the wordmark `38;2;224;128;96` (`#E08060`) and Ember light `38;2;159;62;39` (`#9F3E27`) — the approved adjustment, not upstream's `#B84C30` — which also proves the embedded catalog resolves outside the checkout.
+
+**Gates not run**, and why: `mock_openai/build_local.py` and `mock_openai/run_gate.py` need a Docker daemon, which is installed but not running on this machine; the published-release Harbor gate additionally needs a real immutable Pluto artifact and hash, which does not exist because nothing has been released. Release packaging was therefore verified only by reading `release.yml`, not by building an archive.
+
+### Phase F — original scope
 
 1. Run all applicable gates below. Review remaining `visor` occurrences against the exception list; zero grep matches is not the goal.
 2. Verify a staged install outside the checkout with isolated state; inspect archive listings/checksums and run the installed `pluto`.
