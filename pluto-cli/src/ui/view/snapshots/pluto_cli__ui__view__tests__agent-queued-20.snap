@@ -1,12 +1,10 @@
 ---
 source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 3139
 expression: "text.join(\"\\n\")"
 ---
-◉ >_ ◉  PLUTO
-model    not set
-session  session-id
-────────────────────
-Tip: tip
+PLUTO  not set
+/ for commands
 
 • Agent switch to 
 plan queued; 

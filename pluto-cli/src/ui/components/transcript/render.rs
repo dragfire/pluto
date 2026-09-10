@@ -173,11 +173,7 @@ pub(crate) fn render_cemented_item(
     truncated_ordinal: Option<usize>,
 ) -> Vec<Row> {
     match &item.content {
-        LiveContent::SessionHeader {
-            session_id,
-            model,
-            tip,
-        } => render_session_header(session_id, model, tip, width, theme),
+        LiveContent::SessionHeader(meta) => render_session_header(meta, width, theme),
         LiveContent::SessionUpdate(message) => render_session_update(message, width, theme),
         LiveContent::ToolComplete { output, .. } => {
             render_tool(item, output, width, theme, layout, truncated_ordinal)

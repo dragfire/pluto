@@ -18,7 +18,6 @@ use crate::ui::components::Behavior;
 use crate::ui::components::input::InputBehavior;
 use crate::ui::components::palette::PaletteBehavior;
 use crate::ui::contract::{Effects, Key, PlutoEvent, Reducer, UiCommand, UiEffect, UiEvent};
-use crate::ui::header_tips::HeaderTips;
 use crate::ui::modal::Modal;
 use crate::ui::modal::approval::ApprovalAction;
 use crate::ui::screen::statusline::{StatusLineConfig, UiLayout};
@@ -153,11 +152,14 @@ impl UiState {
     }
 
     /// Cement session identity after bootstrap preferences and before resume.
-    pub fn start_session(&mut self, session_id: &str) -> anyhow::Result<()> {
-        let tips = HeaderTips::bundled().map_err(anyhow::Error::msg)?;
-        self.model
-            .start_session(session_id, tips.for_session(session_id));
-        Ok(())
+    pub fn start_session(&mut self, session_id: &str) {
+        self.model.start_session(session_id);
+    }
+
+    /// Use ASCII lettering in the session header. Must precede
+    /// [`UiState::start_session`], which cements it.
+    pub fn set_ascii_glyphs(&mut self, ascii: bool) {
+        self.model.set_ascii_glyphs(ascii);
     }
 
     /// Cement a bootstrap-time line under the session header — what the
@@ -964,7 +966,7 @@ mod tests {
     #[test]
     fn resume_picker_command_opens_the_session_picker_overlay() {
         let mut state = UiState::new(test_registry());
-        state.screen_mut().start_session("current", "tip");
+        state.screen_mut().start_session("current");
 
         let sessions = vec![crate::ui::session_picker::SessionChoice::new(
             "past",
@@ -996,7 +998,7 @@ mod tests {
     #[test]
     fn an_approval_over_an_open_picker_renders_and_routes_to_the_same_modal() {
         let mut state = UiState::new(test_registry());
-        state.screen_mut().start_session("current", "tip");
+        state.screen_mut().start_session("current");
         state.reduce(UiEvent::App(PlutoEvent::Command(UiCommand::ResumePicker(
             vec![crate::ui::session_picker::SessionChoice::new(
                 "past",
@@ -1365,7 +1367,7 @@ mod tests {
     #[test]
     fn onboarding_refuses_prompts_and_keeps_the_composer_text() {
         let mut state = UiState::new(test_registry());
-        state.start_session("session").expect("bundled tips");
+        state.start_session("session");
         state.begin_provider_onboarding();
         // The form is open; the user dismisses it and types anyway.
         state.reduce(UiEvent::Key(Key::Esc));
@@ -1402,7 +1404,7 @@ mod tests {
     #[test]
     fn onboarding_announces_itself_and_opens_the_provider_form() {
         let mut state = UiState::new(test_registry());
-        state.start_session("session").expect("bundled tips");
+        state.start_session("session");
         state.note_session("No model provider yet");
         state.begin_provider_onboarding();
 
@@ -1426,7 +1428,7 @@ mod tests {
     #[test]
     fn a_provider_reload_without_a_model_keeps_the_session_blocked() {
         let mut state = UiState::new(test_registry());
-        state.start_session("session").expect("bundled tips");
+        state.start_session("session");
         state.begin_provider_onboarding();
         assert_eq!(
             state.screen().prompt_block(),
@@ -2197,7 +2199,7 @@ mod tests {
     #[test]
     fn model_picker_reflow_stays_inline_below_transcript_history() {
         let mut state = UiState::new(test_registry());
-        state.screen_mut().start_session("session-id", "stable tip");
+        state.screen_mut().start_session("session-id");
         state
             .screen_mut()
             .transcript_mut()
@@ -2295,7 +2297,7 @@ mod tests {
     fn accepted_model_switch_commits_and_persists_after_engine_acknowledgement() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_model("provider/initial".to_string());
-        state.screen_mut().start_session("session-id", "stable tip");
+        state.screen_mut().start_session("session-id");
 
         state
             .screen_mut()
@@ -2326,7 +2328,7 @@ mod tests {
     fn a_session_scoped_switch_commits_without_persisting_anything() {
         let mut state = UiState::new(test_registry());
         state.screen_mut().set_model("provider/initial".to_string());
-        state.screen_mut().start_session("session-id", "stable tip");
+        state.screen_mut().start_session("session-id");
 
         state
             .screen_mut()
@@ -2404,7 +2406,7 @@ mod tests {
         state
             .screen_mut()
             .set_model("opencode/deepseek-v4-flash-free".to_string());
-        state.screen_mut().start_session("session-id", "stable tip");
+        state.screen_mut().start_session("session-id");
         state
             .screen_mut()
             .transcript_mut()
@@ -2951,7 +2953,7 @@ mod tests {
         use pluto_engine::tools::{ChangeKind, DiffOutcome};
 
         let mut state = UiState::new(test_registry());
-        state.screen_mut().start_session("test-id", "tip");
+        state.screen_mut().start_session("test-id");
         let outcomes = vec![DiffOutcome::Rendered {
             path: "src/main.rs".to_string(),
             operation: ChangeKind::Modified,

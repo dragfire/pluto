@@ -9,11 +9,11 @@ use pluto_engine::history::WorkspaceKey;
 use pluto_engine::models::{RefreshReason, RefreshScope, RefreshService};
 use pluto_engine::tools::ApprovalPolicy;
 
-use super::home_relative;
 use super::renderer::ActiveRenderer;
 use super::session::TaskRegistrar;
 use crate::config::{CliConfig, StatusLinePreferences};
 use crate::paths::StateLayout;
+use crate::paths::home_relative;
 use crate::state::CliState;
 use crate::theme::ThemeSelection;
 use crate::ui::contract::SessionLaunch;

@@ -290,14 +290,23 @@ async fn every_persisted_setting_survives_a_restart() {
 
     // The half a file check cannot make: that the next session reads them.
     let second = launch(home);
-    let pane = second.capture_until(TIMEOUT, |pane| pane.contains("│ ❯"));
+    // The header is the readiness signal: this session restored into zen,
+    // which renders no status line.
+    let pane = second.capture_until(TIMEOUT, |pane| pane.contains("/ for commands"));
     assert!(
         !pane.contains("Select a model") && !pane.contains("No model selected"),
         "the saved model did not survive the restart:\n{pane}"
     );
+    // The header carries the readable name and the provider on separate rows
+    // rather than the `provider/model` id, and in zen it is the only surface
+    // naming the model at all.
     assert!(
-        pane.contains("test/model-a"),
+        pane.contains("model-a"),
         "the restored session is not on the saved model:\n{pane}"
+    );
+    assert!(
+        pane.contains("test"),
+        "the restored session does not name the saved provider:\n{pane}"
     );
     assert!(
         !pane.contains("[build]"),

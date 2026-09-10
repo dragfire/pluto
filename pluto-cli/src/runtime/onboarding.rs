@@ -86,7 +86,7 @@ impl ProviderState {
             // and collapsing several into one sentence loses exactly that.
             Self::Unusable(failures) => std::iter::once(format!(
                 "No usable model provider. Add one below, or press Esc and fix {}:",
-                super::home_relative(config_path)
+                crate::paths::home_relative(config_path)
             ))
             .chain(failures.iter().map(describe_failure))
             .collect(),

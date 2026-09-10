@@ -84,6 +84,8 @@ pub(super) struct RunAppArgs<'a> {
     pub(super) experiment_notices: &'a [ExperimentNotice],
     /// The state root bootstrap resolved.
     pub(super) layout: crate::paths::StateLayout,
+    /// Draw the session header with ASCII lettering.
+    pub(super) ascii_glyphs: bool,
 }
 
 enum UiMessage {
@@ -132,6 +134,7 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
         initial_prompt,
         experiment_notices,
         layout,
+        ascii_glyphs,
     } = args;
     let mut configured_provider_names = configured_provider_names;
     let runner = Arc::clone(runtime_session.runner());
@@ -176,7 +179,8 @@ pub(super) async fn run_app(args: RunAppArgs<'_>) -> Result<Option<SessionLaunch
     state.set_reasoning_effort(reasoning_effort);
     state.set_auto_approve(auto_approve);
     state.set_context_limit(context_limit);
-    state.start_session(session_id)?;
+    state.set_ascii_glyphs(ascii_glyphs);
+    state.start_session(session_id);
     for problem in experiment_notices {
         state.note_session(&problem.notice());
     }

@@ -179,7 +179,7 @@ fn a_lone_agent_has_nothing_to_cycle_to() {
 #[test]
 fn a_queued_switch_is_cemented_and_marked_before_it_lands() {
     let mut screen = Screen::new();
-    screen.start_session("s", "tip");
+    screen.start_session("s");
     screen.set_agent_catalog(vec![
         crate::ui::agent_picker::AgentChoice::new("build", None, "built-in"),
         crate::ui::agent_picker::AgentChoice::new("plan", None, "built-in"),
@@ -203,7 +203,7 @@ fn a_queued_switch_is_cemented_and_marked_before_it_lands() {
 #[test]
 fn a_rejected_switch_leaves_the_active_agent_and_says_why() {
     let mut screen = Screen::new();
-    screen.start_session("s", "tip");
+    screen.start_session("s");
     screen.reject_agent_switch("ghost", "unknown agent".to_string());
 
     assert_eq!(screen.selection().agent(), "build");
@@ -217,7 +217,7 @@ fn a_rejected_switch_leaves_the_active_agent_and_says_why() {
 fn session_header_precedes_history_and_transitions_append_compact_updates() {
     let mut screen = Screen::new();
     screen.set_model("provider/initial".to_string());
-    screen.start_session("session-id", "stable tip");
+    screen.start_session("session-id");
     screen.restore(
         &[StoredMessage {
             role: Role::User,
@@ -259,7 +259,7 @@ fn session_header_precedes_history_and_transitions_append_compact_updates() {
 fn clear_transcript_keeps_the_session_header_and_model_only() {
     let mut screen = Screen::new();
     screen.set_model("provider/kept".to_string());
-    screen.start_session("session-id", "stable tip");
+    screen.start_session("session-id");
     screen
         .transcript_mut()
         .push_cemented_for_test(truncated_tool(2, &long_tool_output("first")));
@@ -329,7 +329,7 @@ fn clear_transcript_without_a_header_drops_everything() {
 fn a_cleared_transcript_still_stacks_session_updates() {
     let mut screen = Screen::new();
     screen.set_model("provider/kept".to_string());
-    screen.start_session("session-id", "stable tip");
+    screen.start_session("session-id");
     screen
         .transcript_mut()
         .push_cemented_for_test(CementedItem::new(2, LiveContent::Echo("old".to_string())));

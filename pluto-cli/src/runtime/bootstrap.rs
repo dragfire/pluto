@@ -14,7 +14,6 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use super::event_loop::{RunAppArgs, run_app};
-use super::home_relative;
 use super::session;
 use crate::config::{
     CliConfig, ResumeTarget, agent_arg, agent_file_arg, ensure_config_file, resume_arg,
@@ -22,6 +21,7 @@ use crate::config::{
 };
 use crate::mock;
 use crate::paths::StateLayout;
+use crate::paths::home_relative;
 use crate::state::CliState;
 use crate::theme::{ThemeSelection, selection_from_config, theme_file_arg};
 use crate::ui;
@@ -55,6 +55,9 @@ pub async fn run() -> Result<()> {
     // one message the user actually reads.
     let config = EngineConfig::load(&config_path).context("startup failed")?;
     let yolo_requested = args.iter().any(|arg| arg == "--yolo");
+    // The only glyph choice. Unicode is the default; this exists for
+    // terminals without box-drawing glyphs, not as a logo setting.
+    let ascii_glyphs = args.iter().any(|arg| arg == "--ascii");
     let log_level_filter = config.log_level.as_deref().unwrap_or("pluto=debug");
     let _guard = init_tracing(
         project_dirs.data_dir().join("logs"),
@@ -284,6 +287,7 @@ pub async fn run() -> Result<()> {
             initial_prompt,
             experiment_notices: &experiment_notices,
             layout: layout.clone(),
+            ascii_glyphs,
         })
         .await?;
 

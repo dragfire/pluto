@@ -1,12 +1,12 @@
 ---
 source: pluto-cli/src/ui/view/tests.rs
+assertion_line: 3180
 expression: "text.join(\"\\n\")"
 ---
-╭───────────┬──────────────────────────────────────────────────────────────────╮
-│ ◉  >_  ◉  │ model    not set                                                 │
-│   PLUTO   │ session  session-id                                              │
-╰───────────┴──────────────────────────────────────────────────────────────────╯
-Tip: tip
+  ╭────╮  ╷       ╷    ╷  ──┬───  ╭────╮    not set
+  │    │  │       │    │    │     │ >_ │    / for commands
+  ├────╯  │       │    │    │     │    │
+  ╵       ╰─────  ╰────╯    ╵     ╰────╯
 
 ❯ refactor the budget
 

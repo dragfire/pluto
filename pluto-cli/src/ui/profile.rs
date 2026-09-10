@@ -108,10 +108,7 @@ pub fn profile_production_resize_workload(
     // Production sessions always begin with a durable header, which must be
     // included in the resize-replay workload because it is deliberately kept
     // outside the bounded tail.
-    screen.start_session(
-        "profile-session-0000-0000-0000-000000000000",
-        "profile session tip",
-    );
+    screen.start_session("profile-session-0000-0000-0000-000000000000");
     for index in 0..history_items {
         set_input_with_registry(
             &mut screen,
@@ -657,7 +654,7 @@ pub fn profile_palette_reflow_workload(
     let content_width =
         inline_content_width(size.width).context("palette profile width is too narrow")?;
     let mut screen = Screen::new();
-    screen.start_session("profile-palette-session", "profile palette reflow");
+    screen.start_session("profile-palette-session");
     for index in 0..4 {
         set_input_with_registry(
             &mut screen,

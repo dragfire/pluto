@@ -41,6 +41,22 @@ fn borders_balanced(capture: &str) -> bool {
         })
 }
 
+/// Everything below the session header.
+///
+/// The wordmark is lettering, not a box: its P row closes with a lone `╯`,
+/// which `borders_balanced` would read as a half-drawn border. The header is
+/// cemented first and ends at the command hint.
+fn below_session_header(capture: &str) -> &str {
+    match capture.find(HEADER_HINT) {
+        Some(index) => &capture[index + HEADER_HINT.len()..],
+        None => capture,
+    }
+}
+
+/// The header's last row, and the only part of it whose text is stable
+/// across widths and glyph modes.
+const HEADER_HINT: &str = "/ for commands";
+
 fn occurrences(haystack: &str, needle: &str) -> usize {
     haystack.match_indices(needle).count()
 }
@@ -105,7 +121,7 @@ fn rapid_resize_while_streaming_rebuilds_native_tmux_history() {
         "expected one live status footer:\n{capture}"
     );
     assert!(
-        borders_balanced(&capture),
+        borders_balanced(below_session_header(&capture)),
         "partial border from an intermediate width:\n{capture}"
     );
 }
@@ -286,7 +302,7 @@ fn theme_switch_repaints_cemented_native_history() {
     );
 
     assert_eq!(
-        occurrences(&after, "PLUTO"),
+        occurrences(&after, HEADER_HINT),
         1,
         "session header was duplicated by input immediately after the theme switch:\n{after}"
     );
@@ -302,7 +318,7 @@ fn theme_switch_repaints_cemented_native_history() {
         );
     }
     assert!(
-        borders_balanced(&plain),
+        borders_balanced(below_session_header(&plain)),
         "partial border after the theme repaint:\n{plain}"
     );
 }

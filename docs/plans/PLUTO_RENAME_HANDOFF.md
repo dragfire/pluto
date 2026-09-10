@@ -204,7 +204,9 @@ Crates, binary, symbols, gate selectors and snapshot filenames renamed; workspac
 3. Update both sandbox backends with dual-root credential protection in the same phase as new Pluto storage, and comment why the inactive root is still denied. Add process-level coverage before treating this phase as complete.
 4. Rename the product env variables and remove the `VISOR_*` reads. Leave `~/.visor` untouched on disk and keep protocol stdout clean.
 
-### Phase D — Header and Ember
+### Phase D — Header and Ember — **done 2026-09-10**
+
+Ember added and defaulted; the catalog is compiled in, which also fixed an installed binary having no themes at all. The Outline header replaces the eyes/box/tip: `SessionHeader` now carries a `SessionHeaderMeta` DTO resolved once at cement time, the tip catalog and its asset are deleted, and `--ascii` is the single glyph option. Both wordmarks verified byte-identical to the locked preview, with the same inset and gap. Workspace tests 1500 passed / 2 ignored; fmt, clippy, the 1024-case sweep and both tmux gates green. 16 goldens re-recorded, each diff confirmed to contain only header rows. The profiling workloads still run and were not invalidated: they exercise resize, theme-switch and palette repaint volume, none of which the header's composition changes.
 
 1. Add Ember themes through the existing catalog; update application default and generated config comments, studios and contrast tooling together. Existing explicit theme selections stay authoritative.
 2. Introduce header metadata at the producer boundary; port exact Outline rows to Rust foreground spans, then implement the compact and long-metadata layouts using existing width utilities.
