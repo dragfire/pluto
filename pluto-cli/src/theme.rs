@@ -20,12 +20,13 @@ pub fn selection_from_config(
         }
         return ThemeSelection::File(base.join(file));
     }
+    // The application's default. `pluto_tui::Theme::dark()` stays Kanagawa:
+    // the framework must not carry this product's brand.
     ThemeSelection::Bundled(
         config
             .name
-            .as_deref()
-            .unwrap_or("kanagawa-wave")
-            .to_string(),
+            .clone()
+            .unwrap_or_else(crate::config::ThemeConfig::default_name),
     )
 }
 

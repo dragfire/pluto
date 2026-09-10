@@ -33,11 +33,6 @@ fn home_directory() -> std::path::PathBuf {
 }
 
 /// The state directories whose credentials a sandboxed command must not read.
-///
-/// Delegates to [`sandbox::protected_state_roots`] rather than rebuilding the
-/// list: the probe that decides a backend is usable and the command that
-/// actually runs must be confined by the same set, or the probe proves nothing
-/// about the run.
 fn protected_state_roots() -> Vec<std::path::PathBuf> {
     sandbox::protected_state_roots(&home_directory())
 }

@@ -205,8 +205,13 @@ impl Theme {
             path: path.to_path_buf(),
             source,
         })?;
+        Self::parse(&content, path)
+    }
+
+    /// Parse the interchange format. `path` only labels errors.
+    pub fn parse(content: &str, path: &Path) -> Result<LoadedTheme, ThemeError> {
         let file: ThemeFile =
-            serde_json::from_str(&content).map_err(|source| ThemeError::Parse {
+            serde_json::from_str(content).map_err(|source| ThemeError::Parse {
                 path: path.to_path_buf(),
                 source: Box::new(source),
             })?;
@@ -244,7 +249,66 @@ impl Theme {
     }
 }
 
+/// Every bundled theme, compiled in.
+///
+/// [`ThemeCatalog::load`] reads `themes/` beside a root, which an installed
+/// binary does not have; without this the shipped catalog is empty and every
+/// `/theme` selection falls back to [`Theme::dark`].
+const EMBEDDED_THEMES: &[(&str, &str)] = &[
+    (
+        "kanagawa-wave",
+        include_str!("../../themes/kanagawa-wave.json"),
+    ),
+    (
+        "kanagawa-lotus",
+        include_str!("../../themes/kanagawa-lotus.json"),
+    ),
+    (
+        "catppuccin-mocha",
+        include_str!("../../themes/catppuccin-mocha.json"),
+    ),
+    (
+        "catppuccin-latte",
+        include_str!("../../themes/catppuccin-latte.json"),
+    ),
+    (
+        "gruvbox-dark",
+        include_str!("../../themes/gruvbox-dark.json"),
+    ),
+    (
+        "gruvbox-light",
+        include_str!("../../themes/gruvbox-light.json"),
+    ),
+    (
+        "solarized-dark",
+        include_str!("../../themes/solarized-dark.json"),
+    ),
+    (
+        "solarized-light",
+        include_str!("../../themes/solarized-light.json"),
+    ),
+    ("ember-dark", include_str!("../../themes/ember-dark.json")),
+    ("ember-light", include_str!("../../themes/ember-light.json")),
+];
+
 impl ThemeCatalog {
+    /// The catalog a shipped binary uses. Compiled in, so it does not depend
+    /// on a `themes/` directory beside the working directory.
+    pub fn bundled() -> Self {
+        let mut themes = BTreeMap::new();
+        for (slug, source) in EMBEDDED_THEMES {
+            match Theme::parse(source, Path::new(slug)) {
+                Ok(theme) => {
+                    themes.insert((*slug).to_string(), theme);
+                }
+                Err(error) => {
+                    tracing::warn!(theme = slug, %error, "invalid embedded theme excluded")
+                }
+            }
+        }
+        Self { themes }
+    }
+
     pub fn load(root: impl AsRef<Path>) -> Self {
         let directory = root.as_ref().join("themes");
         let mut themes = BTreeMap::new();
@@ -318,6 +382,8 @@ pub const BUNDLED_THEME_SLUGS: &[&str] = &[
     "gruvbox-light",
     "solarized-dark",
     "solarized-light",
+    "ember-dark",
+    "ember-light",
 ];
 
 fn canonical_slug(slug: &str) -> String {
@@ -657,6 +723,27 @@ mod tests {
         }
     }
 
+    /// The embedded copies are what ships; `themes/` is what the contrast
+    /// tooling and the studios regenerate. Drift means a released binary
+    /// renders a palette no asset in the repo describes.
+    #[test]
+    fn the_embedded_catalog_matches_the_shipped_assets() {
+        let embedded = ThemeCatalog::bundled();
+        let on_disk = ThemeCatalog::load(repo_root());
+
+        let mut expected = BUNDLED_THEME_SLUGS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(embedded.slugs().collect::<Vec<_>>(), expected);
+        for slug in BUNDLED_THEME_SLUGS {
+            let selection = ThemeSelection::Bundled((*slug).to_string());
+            assert_eq!(
+                embedded.resolve(selection.clone()).unwrap(),
+                on_disk.resolve(selection).unwrap(),
+                "embedded {slug} differs from themes/{slug}.json"
+            );
+        }
+    }
+
     #[test]
     fn variant_classification_splits_the_catalog_with_margin() {
         let catalog = ThemeCatalog::load(repo_root());
@@ -669,6 +756,7 @@ mod tests {
             light,
             vec![
                 "catppuccin-latte",
+                "ember-light",
                 "gruvbox-light",
                 "kanagawa-lotus",
                 "solarized-light"

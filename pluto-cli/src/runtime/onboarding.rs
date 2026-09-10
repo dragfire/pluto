@@ -71,11 +71,7 @@ impl ProviderState {
 
     /// Lines to cement under the session header, in order. A `Ready` state
     /// with nothing broken has nothing to say.
-    /// `config_path` is the resolved file rather than a hardcoded literal —
-    /// this notice's whole job is to send the user somewhere to fix something,
-    /// and `HOME` decides where that is. It is shown home-relative, so the
-    /// common case still reads as the short `~/.pluto/config.toml` the user
-    /// recognises instead of an absolute path that crowds a narrow terminal.
+    /// `config_path` is resolved, not a literal, and shown home-relative.
     pub(crate) fn notices(&self, config_path: &std::path::Path) -> Vec<String> {
         match self {
             Self::Ready { warnings } => warnings.iter().map(describe_failure).collect(),

@@ -82,8 +82,7 @@ pub(super) struct RunAppArgs<'a> {
     /// Unknown labels are shown once below the session header, in addition to
     /// the bootstrap log warning that is useful outside the interactive TUI.
     pub(super) experiment_notices: &'a [ExperimentNotice],
-    /// The state root bootstrap resolved. Passed down rather than re-resolved
-    /// so every persist in this session writes to the tree it was loaded from.
+    /// The state root bootstrap resolved.
     pub(super) layout: crate::paths::StateLayout,
 }
 

@@ -252,11 +252,11 @@ fn theme_switch_repaints_cemented_native_history() {
     // Observe a role owned by the cemented transcript itself. `tool_call` used
     // to appear in the status line too, which let this assertion pass without
     // proving that native history had been repainted.
-    let wave = role_sequence("kanagawa-wave", |theme| theme.tool_result);
+    let default_palette = role_sequence("ember-dark", |theme| theme.tool_result);
     let solarized = role_sequence("solarized-dark", |theme| theme.tool_result);
     assert!(
-        before.contains(&wave),
-        "expected the default palette's tool-result color ({wave}) before the switch"
+        before.contains(&default_palette),
+        "expected the default palette's tool-result color ({default_palette}) before the switch"
     );
 
     server
@@ -271,7 +271,9 @@ fn theme_switch_repaints_cemented_native_history() {
         .expect("submit the theme command and immediately start typing");
 
     let after = server.capture_pane_until(true, Duration::from_secs(10), |capture| {
-        capture.contains(&solarized) && !capture.contains(&wave) && capture.contains("│ ❯ x")
+        capture.contains(&solarized)
+            && !capture.contains(&default_palette)
+            && capture.contains("│ ❯ x")
     });
     assert!(
         after.contains(&solarized),
@@ -279,7 +281,7 @@ fn theme_switch_repaints_cemented_native_history() {
          cemented rows were never repainted:\n{after}"
     );
     assert!(
-        !after.contains(&wave),
+        !after.contains(&default_palette),
         "part of the transcript is still painted in the previous palette:\n{after}"
     );
 

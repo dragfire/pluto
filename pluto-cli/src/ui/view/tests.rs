@@ -3211,9 +3211,8 @@ fn golden_onboarding_states() {
             },
         )]));
         screen.start_session("7c57b6cb-7783-4f2e-a6f6-99d04e4afbaa", "stable tip");
-        // Built from the real `HOME` so the notice renders home-relative and
-        // the golden stays stable across machines; a literal absolute path
-        // would not strip and would bake this developer's home into the snap.
+        // From the real `HOME` so the notice renders home-relative and the
+        // golden does not bake in a developer path.
         let config_path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
             .join(".pluto/config.toml");
         for notice in state.notices(&config_path) {

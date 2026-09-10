@@ -49,17 +49,12 @@ pub(super) struct EffectDeps {
     /// shutdown can account for it.
     tasks: TaskRegistrar,
     refresh: Option<RefreshService>,
-    /// The state root this session was launched against. Carried rather than
-    /// re-resolved per effect so a persist cannot write to a different tree
-    /// than the one the session was loaded from.
+    /// Carried rather than re-resolved per effect, so a persist cannot write
+    /// to a different tree than the session was loaded from.
     layout: StateLayout,
 }
 
 /// What an [`EffectDeps`] is built from.
-///
-/// A struct rather than a parameter list: these are eight values of which four
-/// are paths, channels, or handles that would read as interchangeable at a call
-/// site, and a named field is what stops two of them being swapped silently.
 pub(super) struct EffectParts {
     pub(super) runner: Arc<AgentRunner>,
     pub(super) session_id: String,

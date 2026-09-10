@@ -915,7 +915,7 @@ pub fn run_resize_profiler() -> Result<()> {
             "warning: debug build timings are diagnostic only; use `cargo run --release -p pluto-cli -- --profile-resize`"
         );
     }
-    let catalog = ThemeCatalog::load(std::env::current_dir()?);
+    let catalog = ThemeCatalog::bundled();
     let registry = builtin_registry(&catalog, &std::collections::BTreeMap::new(), &[])?;
     let resize = profile_production_resize_workload(&registry, 10_100, 10_000)?;
     println!(

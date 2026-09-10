@@ -119,19 +119,13 @@ impl SandboxBackend {
     }
 }
 
-/// The state directories a sandboxed command must never be able to read.
+/// The state directories a sandboxed command must never read.
 ///
-/// One producer, used by both the probe in [`detect`] and by the live command
-/// in `tools::bash`. They were separate before the rename, which is precisely
-/// how a root gets added to one and missed by the other while every test still
-/// passes.
+/// Shared by [`detect`]'s probe and by `tools::bash`, so the backend proved
+/// usable is confined by the same set as the command that runs.
 ///
-/// Two entries, and the second is not dead weight. Pluto only ever reads
-/// `~/.pluto` — the rename was a clean break with no migration — but a user
-/// upgrading from Pluto still has `~/.pluto/credentials.toml` on disk with live
-/// provider keys in it. Those keys are no less real for being unreferenced.
-/// Drop the legacy entry only when you are willing to assert no machine
-/// anywhere still holds that file.
+/// `~/.visor` is denied although Pluto never reads it: an upgraded user's old
+/// provider keys are still in it.
 pub(crate) fn protected_state_roots(home: &Path) -> Vec<PathBuf> {
     vec![home.join(".pluto"), home.join(".visor")]
 }
@@ -495,18 +489,11 @@ mod tests {
         }
     }
 
-    /// Both state roots, and inside the deny block rather than merely present
-    /// somewhere in the profile — a path named only in the read *allowance*
-    /// would satisfy a `contains` while being fully readable.
+    /// Inside the deny block, not merely present: a path named only in the
+    /// read allowance would satisfy a `contains` while staying readable.
     ///
-    /// The roots come from [`protected_state_roots`] rather than being written
-    /// out here. That is the whole point: the defect being guarded is someone
-    /// dropping `~/.pluto` from that list as apparent dead code, and a test
-    /// that passes its own pair in would keep passing while it happened.
-    ///
-    /// `~/.pluto` is the load-bearing half. Nothing else in the system refers
-    /// to it any more, so if this assertion goes, an upgraded user's old
-    /// provider keys become readable by any sandboxed command.
+    /// The roots come from the producer, and the legacy one is named
+    /// explicitly, so dropping it there fails here.
     #[test]
     fn every_protected_root_reaches_the_seatbelt_deny_block() {
         let home = Path::new("/Users/tester");
@@ -783,19 +770,15 @@ mod tests {
         );
     }
 
-    /// The bubblewrap half of `both_state_roots_are_denied_not_merely_mentioned`.
-    ///
-    /// Written separately because the two generators share no code: the
-    /// Seatbelt profile denies by subpath and bwrap masks with a tmpfs, so a
-    /// root dropped from one would still be covered in the other's test.
+    /// Separate from the Seatbelt case because the generators share no code:
+    /// one denies by subpath, the other masks with a tmpfs.
     #[test]
     fn bubblewrap_masks_every_protected_root() {
         let workspace = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let roots = protected_state_roots(home.path());
-        // Named explicitly, not just iterated. Deriving the expectation from
-        // the same list under test would let a dropped root pass as "every
-        // root is masked" — vacuously true of a shorter list.
+        // Named explicitly: deriving it from the list under test would make
+        // a dropped root pass vacuously.
         assert!(
             roots.iter().any(|root| root.ends_with(".visor")),
             "the legacy credential root is no longer protected: {roots:?}"

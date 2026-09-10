@@ -116,7 +116,7 @@ enabled = true
 #                                # limit; "off" disables. Toggle with /compact.
 
 # [theme]
-# name = "dark"                  # built-in theme name
+# name = "ember-dark"            # built-in theme name; this is the default
 # file = "~/.pluto/my-theme.json"  # example: custom theme file; wins over
 #                                  # `name`. Unset by default.
 
@@ -278,8 +278,10 @@ impl Default for ThemeConfig {
 }
 
 impl ThemeConfig {
-    fn default_name() -> String {
-        "dark".to_string()
+    /// The application's default theme slug. The only place it is spelled;
+    /// `theme::selection_from_config` reads it rather than repeating a literal.
+    pub fn default_name() -> String {
+        "ember-dark".to_string()
     }
 }
 

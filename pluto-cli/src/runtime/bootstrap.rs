@@ -118,7 +118,7 @@ pub async fn run() -> Result<()> {
     // picks, and the MRU they are built from — and reused verbatim across a
     // `/resume` chain. The runtime parts below, whose channels a run consumes,
     // are rebuilt per iteration, because a resumed session gets a fresh runner.
-    let theme_catalog = ThemeCatalog::load(env::current_dir()?);
+    let theme_catalog = ThemeCatalog::bundled();
     // Hoisted for the same reason: the process working directory does not move
     // between iterations, so every session in a `/resume` chain is scoped to,
     // and bound to, the one workspace this process was launched in.
@@ -491,7 +491,12 @@ fn resolve_initial_theme(
     let selection = selection_from_config(&config.theme, config_path);
     match catalog.resolve(selection.clone()) {
         Ok(loaded) => Ok((loaded.theme, selection)),
-        Err(error) if matches!(&selection, ThemeSelection::Bundled(slug) if slug != "dark" && slug != "kanagawa-wave") => {
+        // Only the default degrades. A name the user actually chose is a typed
+        // error, so a typo is reported rather than silently ignored.
+        Err(error)
+            if matches!(&selection, ThemeSelection::Bundled(slug)
+                if *slug != crate::config::ThemeConfig::default_name()) =>
+        {
             Err(error).context("configured theme name is unavailable")
         }
         Err(error) => {
@@ -691,6 +696,32 @@ mod tests {
                 .expect("default fallback");
         assert_eq!(theme, Theme::dark());
         assert_eq!(selection, ThemeSelection::Bundled("kanagawa-wave".into()));
+    }
+
+    /// What actually ships: the catalog is compiled in, so the default resolves
+    /// to real Ember rather than the empty-catalog fallback above.
+    #[test]
+    fn the_shipped_catalog_resolves_the_default_to_ember_dark() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (theme, selection) = resolve_initial_theme(
+            &[],
+            &CliConfig::default(),
+            &ThemeCatalog::bundled(),
+            &root.path().join("config.toml"),
+        )
+        .expect("default resolves");
+
+        assert_eq!(selection, ThemeSelection::Bundled("ember-dark".into()));
+        assert_ne!(theme, Theme::dark(), "fell back instead of loading Ember");
+        assert_eq!(
+            theme.status,
+            crossterm::style::Color::Rgb {
+                r: 0xE0,
+                g: 0x80,
+                b: 0x60
+            },
+            "header accent is not Ember coral"
+        );
     }
 
     /// The one-time `[ui] mode` migration: an install that sat on the cosmetic

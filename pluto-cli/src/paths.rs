@@ -3,12 +3,8 @@ use std::path::{Path, PathBuf};
 
 /// Every file Pluto owns, under one root resolved once.
 ///
-/// Built at a process entry point and passed down. The accessors are the only
-/// way to name a file under the root, which is what keeps a caller from
-/// resolving `HOME` a second time and reaching a different tree than the one
-/// its neighbours are reading — the config, the credentials, the model cache
-/// and the session database have to come from the same installation or they
-/// describe different ones.
+/// Built at a process entry point and passed down, so config, credentials,
+/// model cache and history cannot come from different trees.
 #[derive(Debug, Clone)]
 pub struct StateLayout {
     root: PathBuf,
@@ -17,10 +13,8 @@ pub struct StateLayout {
 impl StateLayout {
     /// The default root, `~/.pluto`.
     ///
-    /// `~/.visor` is never consulted. This release does not read, migrate, or
-    /// even look for the pre-rename tree: an absent `~/.pluto` is an ordinary
-    /// first run, whatever else is on disk. Users upgrading from Pluto
-    /// re-onboard, and their old state is left untouched where it is.
+    /// `~/.visor` is never consulted: an absent `~/.pluto` is an ordinary first
+    /// run whatever else is on disk.
     pub fn from_home() -> Result<Self> {
         let home = std::env::var_os("HOME").context("HOME is not set")?;
         Ok(Self {
@@ -33,9 +27,8 @@ impl StateLayout {
         Self { root: root.into() }
     }
 
-    /// The state root itself. Use this for diagnostics rather than printing a
-    /// literal `~/.pluto`: `--state-dir` and `HOME` both move it, and a
-    /// message naming the wrong path sends the user to the wrong file.
+    /// The state root. Diagnostics use this rather than a `~/.pluto` literal,
+    /// which `--state-dir` and `HOME` both move.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -118,9 +111,8 @@ mod tests {
 
     #[test]
     fn the_default_root_is_pluto_and_ignores_a_legacy_tree() {
-        // Drives `from_home` rather than asserting on a hand-built path: the
-        // defect this guards is the resolver consulting `~/.visor`, and a test
-        // that constructs the expected root itself could not observe that.
+        // Drives `from_home`; a hand-built expected path could not observe the
+        // resolver consulting `~/.visor`.
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join(".visor")).unwrap();
         std::fs::write(home.path().join(".visor/config.toml"), "legacy = true").unwrap();

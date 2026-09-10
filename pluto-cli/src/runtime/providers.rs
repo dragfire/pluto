@@ -343,8 +343,7 @@ async fn add_command(args: &[String]) -> Result<()> {
     // secret and then telling them it was never wanted is a bad trade for one
     // duplicated cheap check.
     validate_name(name)?;
-    // Resolved once and reused for the write and the report below: a second
-    // resolution here could name a different file than the one `add` wrote to.
+    // One resolution for both the write and the report below.
     let paths = ProviderPaths::from_environment()?;
     ensure_not_configured(name, &paths.config)?;
 
@@ -478,9 +477,6 @@ fn report(outcome: &SetupOutcome, config_path: &std::path::Path) {
     if let Some(note) = &outcome.discovery_note {
         println!("{}: discovery unavailable ({note})", outcome.name);
     }
-    // The resolved path, not a literal `~/.pluto/config.toml`: `HOME` moves
-    // this, and a message naming the wrong file sends the user to edit one
-    // that setup never touched.
     println!("added to {}", config_path.display());
 }
 
