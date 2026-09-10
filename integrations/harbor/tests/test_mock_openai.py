@@ -96,6 +96,57 @@ def first_results() -> list[dict[str, Any]]:
     ]
 
 
+def scripted_tool_names() -> set[str]:
+    """Every tool name the scenario drives, read off the turns themselves."""
+    messages = first_results()
+    messages.extend(
+        [
+            assistant_call("create-result", "write_file"),
+            assistant_call("append-result", "write_file"),
+            assistant_call("edit-result", "edit_file"),
+            assistant_call("verify-result", "bash"),
+        ]
+    )
+    return {
+        str(call["function"]["name"])
+        for message in messages
+        for call in message.get("tool_calls", [])
+    }
+
+
+def test_required_tools_match_the_scripted_calls() -> None:
+    """`REQUIRED_TOOLS` is what the scenario calls, derived rather than restated.
+
+    Without this, adding a turn that calls a fifth tool would leave
+    `REQUIRED_TOOLS` behind and the registry check would stop guarding it.
+    """
+    assert REQUIRED_TOOLS == scripted_tool_names()
+
+
+def test_a_registry_missing_a_scripted_tool_is_rejected_by_name() -> None:
+    """The defect the check exists to catch: a build whose agent cannot run the
+    scenario, because a tool it scripts is not registered."""
+    for absent in sorted(REQUIRED_TOOLS):
+        payload = request([{"role": "user", "content": "do work"}])
+        payload["tools"] = [
+            tool for tool in tool_registry() if tool["function"]["name"] != absent
+        ]
+        with pytest.raises(ValueError, match=f"missing {absent}"):
+            validate_request(payload)
+
+
+def test_a_registry_carrying_extra_tools_is_accepted() -> None:
+    """The gate configures no tool filter, so the agent runs with every tool the
+    product ships. Requiring an exact set made this scenario fail whenever an
+    unrelated tool was added, which is what it did."""
+    payload = request([{"role": "user", "content": "do work"}])
+    payload["tools"] = tool_registry() + [
+        {"type": "function", "function": {"name": name, "parameters": {}}}
+        for name in ("list_directory", "search_files", "update_plan", "web_search")
+    ]
+    assert validate_request(payload) == Turn(1, {})
+
+
 def test_initial_request_and_idempotent_retry() -> None:
     payload = request([{"role": "user", "content": "do work"}])
     assert validate_request(payload) == Turn(1, {})

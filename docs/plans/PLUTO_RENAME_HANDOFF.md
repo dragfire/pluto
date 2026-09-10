@@ -258,18 +258,38 @@ No file name contains `visor`. The `.git` hit is the worktree's gitdir pointer i
 
 All three are fixed in `builder.Dockerfile`, after which `build_local.py` produces a working `x86_64-unknown-linux-musl` binary.
 
-**The mock gate itself is still blocked**, by a pre-existing defect unrelated to the rename:
+#### The mock gate's tool-registry contract — resolved 2026-09-10
 
-```
-uv run python mock_openai/run_gate.py --local-binary artifacts/pluto
-→ NonZeroAgentExitCodeError; the emitted pluto.events/v2 log records
-  "provider failed: openai-compatible rejected the request (HTTP 400):
-   unexpected tool registry"
-```
+`server.py` pinned `REQUIRED_TOOLS = {"read_file", "write_file", "edit_file", "bash"}` and rejected any request whose set *differed*. The engine registers eight.
 
-`mock_openai/server.py` pins `REQUIRED_TOOLS = {"read_file", "write_file", "edit_file", "bash"}` and rejects any request whose tool set differs. The engine registers eight: those four plus `list_directory`, `search_files`, `update_plan` and `web_search`. `REQUIRED_TOOLS` is unchanged at `3305adb` and the rename added no tool, so the mismatch predates this work. **Remaining requirement:** decide what the mock should assert — the current four, the full eight, or a subset the gate configures on the agent — and update `server.py` accordingly. That is a decision about the gate's contract, not a rename fix, so it is left for the owner rather than widened here to force a pass.
+The contract is a **required subset**, and three independent readings agree:
 
-What the run did prove: the renamed binary builds for musl, installs into the container, launches under Harbor, and emits `pluto.events/v2` records carrying `pluto_version` into `agent/pluto-events.jsonl`, with its state in `agent/state/pluto.db`.
+1. The scenario scripts calls to exactly those four (`read-input`→`read_file`, `list-app`→`bash`, `create-`/`append-result`→`write_file`, `edit-result`→`edit_file`, `verify-result`→`bash`). It never calls the other four and has no stake in them.
+2. The engine *does* support restricting a registry — `ToolFilter::All | Subset | None` in `agent/spec.rs` — but the gate configures none. `harbor_pluto.agent` invokes `pluto run` with no `--agent` flag, so the built-in `build` agent runs with `ToolFilter::All`. Nothing in the gate has ever arranged an exact set, so an exact assertion had nothing to hold it up.
+3. The constant is named `REQUIRED_TOOLS` — "required" is a subset claim. The `!=` operator was the part that disagreed with its own name.
+
+So the violating side was the assertion operator, not the engine. It now checks `REQUIRED_TOOLS - names` and names the missing tools instead of reporting a generic "unexpected tool registry". This is narrower than weakening: the check still fails when a tool the scenario drives is absent, which is the defect it exists for.
+
+Coverage added in `tests/test_mock_openai.py`, all three verified to fail against a reintroduced defect:
+
+- `test_a_registry_missing_a_scripted_tool_is_rejected_by_name` — drops each required tool in turn and expects rejection naming it. Fails when the check is removed.
+- `test_a_registry_carrying_extra_tools_is_accepted` — pins the subset contract. **Fails against the original `!=`**, so this coverage would have caught the defect.
+- `test_required_tools_match_the_scripted_calls` — derives the scripted tool names from the turns and asserts `REQUIRED_TOOLS` equals them, so adding a turn that calls a fifth tool cannot leave the constant behind.
+
+Harbor suite is now 31 passed (was 28), with ruff and mypy clean.
+
+#### What the gate now reaches, and the two drifts still blocking it
+
+With the registry contract fixed the gate executes the **whole scenario**. Harbor's own verifier awards `reward = 1.0` and the trial records no exception: all six turns run, `write_file` creates and appends, `edit_file` applies its hunk, and `terminal` is reached.
+
+`run_gate.py`'s *additional* validation, which is stricter than the task's verifier, still fails on two drifts that predate the rename and are unrelated to it:
+
+1. **`read_file` argument drift.** The mock sends `{"absolute_path":…,"start_line":1,"line_count":1,…}`; the tool rejects it with ``unknown field `line_count`, expected one of `absolutePath`, `absolute_path`, `startLine`, `start_line`, `endLine`, `end_line`, …``. The scenario was written against a `line_count` parameter that the tool no longer has. Harbor's verifier tolerates the resulting tool error; `run_gate.py` does not. **Remaining requirement:** decide whether the scenario should send `end_line`, or whether `read_file` should accept `line_count` again, then update whichever side is wrong.
+2. **No sandbox inside the task container**, so both `bash` calls escalate to host approval and headless denies them — leaving `verify-result` as `user denied host execution`, and `run_gate.py`'s `"Bash did not confirm credential isolation"` unsatisfiable. Installing `bubblewrap` in the task image does **not** fix this and was reverted after testing: under Docker's default profile `bwrap` fails with `Creating new namespace failed: Operation not permitted`. **Remaining requirement:** a privileged or seccomp-relaxed task environment, or a deliberate decision that this scenario runs with host approval. That is a security-posture choice, not a rename fix.
+
+Both are consequences of the engine growing a sandbox backend and changing a tool schema while this gate could not be run — it could not build at all until the Dockerfile fixes above.
+
+What the run does prove: the renamed binary builds for musl, installs into the container, launches under Harbor, completes the scripted tool loop, emits `pluto.events/v2` records carrying `pluto_version` into `agent/pluto-events.jsonl`, keeps state in `agent/state/pluto.db`, and satisfies the task verifier.
 
 **Still pending.** Phase F closes when these are struck off:
 
@@ -292,37 +312,85 @@ Decided 2026-09-10: the user is the only user, nothing is published, and `visor`
 
 Preconditions, all of them:
 
-1. Every branch is merged or explicitly parked by the user. See the inventory below: a rewrite changes all **930** commits across **14** refs and invalidates the HEAD of all **12** worktrees.
+1. **The user has explicitly decided each branch and worktree.** Phase G stays blocked until then. See the inventory and decision table below: a rewrite changes all **930** commits across **16** refs — 14 heads plus `refs/stash` and a leftover `refs/original/` namespace — and invalidates the HEAD of all **12** worktrees.
 2. No other session is working in this repository. The worktrees share one object store and one stash stack.
 3. A fresh mirror backup is taken and its path recorded in the PR. This is separate from the 2026-08-15 backups.
 4. `~/dev/visor-history-rewrite/preserved/` is not touched, moved, or cleaned. It is the only copy of three stashes, five dropped branch commits, and the `feat/slash_export` uncommitted work, whose base commit no longer exists in the repo. `--rollback` does not restore any of it.
 
-#### Inventory, read-only, taken 2026-09-10
+#### Inventory and branch decisions, read-only, taken 2026-09-10
 
-930 commits, 14 refs, 12 worktrees. Nothing below has been changed.
+930 commits and **16 refs**: 14 heads, plus `refs/stash` and one leftover `refs/original/refs/heads/fix/edit_tool` (479 commits, a backup namespace from the 2026-08-15 rewrite whose tip matches `backup/pre-msg-rewrite`). A rewrite must decide about all sixteen, not just the branches. Nothing below has been changed.
 
-| Branch | Ahead of master | Behind | Worktree working tree |
-|---|---|---|---|
-| `master` | 0 | 0 | clean |
-| `feat/header_redesign` | 7 | 1 | 2 unstaged (this work) |
-| `feat/header_redesign_kimi` | 0 | 0 | **83 unstaged, 1 untracked** |
-| `feat/models_sync` | 0 | 2 | clean |
-| `feat/themes_v2` | 0 | 17 | clean |
-| `ref/review_1` | 0 | 4 | clean |
-| `ref/screen` | 0 | 1 | clean |
-| `backup/pre-msg-rewrite` | 349 | 384 | (no worktree) |
-| `feat/model_persistence` | 330 | 384 | 4 unstaged, 1 untracked |
-| `feat/acp_agents` | 292 | 384 | clean |
-| `feat/themes_revamp` | 277 | 384 | clean |
-| `fix/context_run_cost` | 262 | 384 | (no worktree) |
-| `feat/slash_new` | 188 | 384 | 16 unstaged |
-| `review_overall` | 31 | 2 | clean |
+**Ancestry divergence badly overstates the real work.** "Ahead of master" counts every commit not reachable from master, including ones already applied to master under a different SHA. `git cherry` separates them:
 
-**Needs a decision before Phase G.** Seven branches hold commits that are not in `master`: `backup/pre-msg-rewrite` (349), `feat/model_persistence` (330), `feat/acp_agents` (292), `feat/themes_revamp` (277), `fix/context_run_cost` (262), `feat/slash_new` (188) and `review_overall` (31). They are rewritten in place if included, and left pointing at dead SHAs if not. Note `feat/themes_revamp`'s tip is "Add ember" — a parallel run at the same work Phase D shipped, so it needs a read before it is either merged or dropped.
+| Branch | Ahead | Genuinely unique | Patch-equivalent | Verdict |
+|---|---|---|---|---|
+| `backup/pre-msg-rewrite` | 349 | **0** | 322 | Superseded |
+| `feat/model_persistence` | 330 | **0** | 304 | Superseded |
+| `fix/context_run_cost` | 262 | **0** | 240 | Superseded |
+| `feat/slash_new` | 188 | **0** | 175 | Superseded |
+| `feat/acp_agents` | 292 | 20 | 248 | Unique work |
+| `feat/themes_revamp` | 277 | 5 | 248 | Competing design |
+| `review_overall` | 31 | 31 | 0 | Unique work |
+| `feat/header_redesign` | 8 | 8 | 0 | This work |
 
-**Uncommitted work in three other worktrees** survives a rewrite on disk but its worktree HEAD does not: `feat/header_redesign_kimi` (83 unstaged files and 1 untracked), `feat/slash_new` (16 unstaged) and `feat/model_persistence` (4 unstaged, 1 untracked). Commit, stash to a named entry, or copy these out before the rewrite; re-creating a worktree over uncommitted changes is how they get lost.
+Four of the seven branches that looked like 1,129 commits of stranded work contain **nothing** that is not already in master. Their divergence is entirely rebase noise — every commit is patch-equivalent to one master already has.
 
-**This branch is not on top of master.** `feat/header_redesign` is 1 behind, so the rename has to be merged before or as part of the rewrite, not after it.
+| Branch | What it actually contributes | Recommendation |
+|---|---|---|
+| `backup/pre-msg-rewrite` | Nothing unique. Duplicated again by `refs/original/…/fix/edit_tool`. | **Drop**, once the mirror backup exists |
+| `feat/model_persistence` | Nothing unique | **Drop** (its worktree holds uncommitted work — see below) |
+| `fix/context_run_cost` | Nothing unique | **Drop** |
+| `feat/slash_new` | Nothing unique | **Drop** (its worktree holds 16 unstaged files) |
+| `feat/acp_agents` | 20 unique commits: an external-agent ACP client driver (`visor-acp-client`), activity-rail routing for external tools, agent-published usage/modes/commands, agent-owned model selection with a real-terminal gate. A coherent feature, not scraps. | **Merge or preserve deliberately.** This is the only branch with substantial unique product work |
+| `feat/themes_revamp` | 5 unique commits that *replace* the theme system — see below | **Investigate; do not merge blind** |
+| `review_overall` | 31 unique commits, tip is `build(xtask): run pluto-cli's cheap …`, dated today | **Investigate** — recent and entirely unique |
+
+**`feat/themes_revamp` is not a parallel Ember; it is a different theme architecture.** Its `feat(theme): replace eight bundled palettes with three modes and eleven roles` deletes every `themes/*.json`, deletes both studios, and rewrites `scripts/theme_contrast.py`; `Add ember` then adds `EmberDark`/`Ember` as Rust enum variants under an elevation model, with values (`#1E1E2E`, `#1A190B`) that are not Ember's published palette. Phase D shipped the opposite: Ember as two nine-role JSON assets in the existing catalog, values verified against upstream, contrast-checked, with the studios kept because `pluto-tui`'s tests read them. The two cannot both be true. Merging this branch would delete files the current test suite depends on. It needs a design decision, not a merge.
+
+**Master's one extra commit collides with this branch head-on.** `ac588232f fix(theme): fall back gracefully on invalid startup themes` rewrites `resolve_initial_theme` in `bootstrap.rs` — the same function Phase D changed — and the two are semantically opposed:
+
+| | master `ac588232f` | this branch |
+|---|---|---|
+| Signature | `Result<(Theme, ThemeSelection, Option<String>)>` | `Result<(Theme, ThemeSelection)>` |
+| Unresolvable configured theme | warns, falls back, surfaces `⚠ …; using kanagawa-wave.` | typed error |
+| Invalid `--theme-file` | falls back | error with context |
+| Which selection degrades | all of them | only the default |
+
+Master also adds five lines in `event_loop.rs` to display that warning and a 41-line tmux test asserting the graceful path — a test that would fail against this branch's error behaviour. A textual conflict is certain (the return type differs), and the resolution is a product decision: *should a theme name the user typed wrongly be an error, or a warning?* My recommendation is to take master's structure — graceful fallback plus a visible warning is the better behaviour and it has a terminal test — and re-apply this branch's correction on top, namely keying "is this the default?" off `ThemeConfig::default_name()` rather than the hardcoded `"dark"`/`"kanagawa-wave"` alias, which no longer names the default. Note the fallback is now nearly unreachable anyway: since Phase D the catalog is compiled in, so `ember-dark` resolves without touching the filesystem.
+
+#### Dirty worktrees, and how their content survives Phase G
+
+Inventoried without modification. The three stash entries are **repository-wide**, not per-worktree — the same stack is visible from every worktree, and other sessions can push or pop it.
+
+| Worktree | Branch | Staged | Unstaged | Untracked |
+|---|---|---|---|---|
+| `visor-feat-header_redesign_kimi` | `feat/header_redesign_kimi` | 0 | 83 | 1 (`docs/pluto-brand-exploration.html`) |
+| `visor-feat-slash_new` | `feat/slash_new` | 0 | 16 | 0 |
+| `visor-feat-model_persistence` | `feat/model_persistence` | 0 | 4 | 1 (`pty_capture.py`) |
+| shared `refs/stash` | — | 3 entries, dated 2026-08-15/17/18 | | |
+
+A rewrite does not touch files in a working tree, but it invalidates the commit each worktree's HEAD names, and re-creating a worktree over uncommitted changes is how they get lost. Back up per worktree, **before** the rewrite and without `git stash` (the stack is shared and another session may pop it):
+
+```sh
+# per dirty worktree, into a directory outside the repo
+git -C "$wt" diff --cached            > "$dest/staged.patch"     # empty here
+git -C "$wt" diff                     > "$dest/unstaged.patch"
+git -C "$wt" ls-files -o --exclude-standard -z \
+  | xargs -0 tar -C "$wt" -czf        "$dest/untracked.tar.gz"
+git -C "$wt" rev-parse HEAD           > "$dest/head.txt"
+```
+
+Restore after the rewrite, against the *rewritten* commit that corresponds to the recorded HEAD — `git-filter-repo` writes that mapping to `.git/filter-repo/commit-map`, so translate `head.txt` through it rather than assuming the SHA survived:
+
+```sh
+new=$(awk -v old="$(cat "$dest/head.txt")" '$1==old {print $2}' .git/filter-repo/commit-map)
+git worktree add "$wt" "$new"
+git -C "$wt" apply "$dest/unstaged.patch"
+tar -C "$wt" -xzf "$dest/untracked.tar.gz"
+```
+
+The three stash entries need the same treatment or an explicit decision to drop them: they are commits like any other, so they are either included in the rewrite or left dangling. Note the leaked-keys memory records that a previous backup at `~/dev/visor-history-rewrite/preserved/` is the only copy of three stashes and some dropped work — do not conflate those with these.
 
 #### The preserve list — read this before writing any substitution
 

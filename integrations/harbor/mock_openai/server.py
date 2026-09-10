@@ -13,6 +13,13 @@ from typing import Any, ClassVar
 
 AUTHORIZATION = "Bearer mock-integration-secret"
 MODEL_ID = "mock/pluto-tool-loop"
+# The tools this scenario scripts a call to. It must be a *subset* of what the
+# agent registers, not the whole registry: the gate configures no tool filter,
+# so the agent runs with `ToolFilter::All` and legitimately carries every tool
+# the product ships. An equality check here fails whenever the product gains an
+# unrelated tool, which is a coupling the scenario never needed.
+# `test_required_tools_match_the_scripted_calls` keeps this in step with the
+# turns below.
 REQUIRED_TOOLS = {"read_file", "write_file", "edit_file", "bash"}
 USAGE_BY_TURN = (
     (101, 11),
@@ -60,8 +67,9 @@ def validate_request(payload: object) -> Turn:
         str(_as_dict(_as_dict(tool, "tool").get("function"), "function").get("name"))
         for tool in tools
     }
-    if names != REQUIRED_TOOLS:
-        raise RequestError("unexpected tool registry")
+    missing = REQUIRED_TOOLS - names
+    if missing:
+        raise RequestError("tool registry is missing " + ", ".join(sorted(missing)))
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise RequestError("messages are required")
