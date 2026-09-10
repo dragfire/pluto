@@ -37,7 +37,7 @@ Canonical artifacts:
 
 - [116-column Outline / Ember dark](../pluto-outline-header.html).
 - [Shared preview renderer](../../scripts/header_ideas.py): design `2`.
-- [Comparison board](../pluto-header-ideas.html): Solid and Cut are historical alternatives, not runtime choices.
+- The Solid and Cut comparison boards were deleted once Outline shipped; `header_ideas.py --design 1|3` still renders them.
 - [Brand decision notes](../pluto-brand-ideas.md).
 
 Reproduce the reference with:
@@ -165,7 +165,7 @@ Old archives, gate results and task digests under version control are the one ca
 
 `https://github.com/dragfire/visor` is the one `visor` string this checkout cannot remove on its own: the URL is correct until the owner renames the hosted repository, and rewriting links to a repository that does not answer yet would break them. The user has asked for no `visor` anywhere, so the hosted rename is now wanted rather than deferred — it is simply not a code change. Track it as an external task alongside `~/dev/visor` and the `visor-*` worktree directories, and update these URLs in the same change that the hosted rename lands, verifying each one resolves. Do not retarget them to an unverified name beforehand.
 
-`docs/assets/visor-demo.gif` shows the old VISOR eyes and cannot be renamed into correctness. Recapture it from the renamed binary; until that capture exists, remove it from the README rather than relabelling it, since a pre-rename demo is exactly the `visor` sighting the user asked to be rid of.
+The demo GIF showed the old VISOR eyes and was deleted on 2026-09-10 along with its README embed, rather than being relabelled. A replacement, if wanted, is a fresh capture of the renamed binary.
 
 ## 5. Design boundaries before implementation
 

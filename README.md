@@ -10,9 +10,6 @@ A terminal-native AI coding agent, written in Rust.
 > configuration, and on-disk formats change without notice. Pin a commit if you
 > depend on it.
 
-![Pluto terminal demo](docs/assets/pluto-demo.gif)
-
-*Tool batching, code edits, and a verified handoff, at 3× speed.*
 
 ## Install
 
