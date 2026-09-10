@@ -76,7 +76,7 @@ def first_results() -> list[dict[str, Any]]:
                         "name": "read_file",
                         "arguments": (
                             '{"absolute_path":"/app/input.txt","start_line":1,'
-                            '"line_count":1,"include_line_numbers":true,'
+                            '"end_line":1,"include_line_numbers":true,'
                             '"include_metadata":true}'
                         ),
                     },

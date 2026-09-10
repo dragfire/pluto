@@ -207,7 +207,7 @@ def response_chunks(turn: Turn) -> list[dict[str, Any]]:
                             _tool_part(
                                 0,
                                 arguments=(
-                                    'input.txt","start_line":1,"line_count":1,'
+                                    'input.txt","start_line":1,"end_line":1,'
                                     '"include_line_numbers":true,"include_metadata":true}'
                                 ),
                             ),

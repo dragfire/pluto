@@ -284,18 +284,59 @@ With the registry contract fixed the gate executes the **whole scenario**. Harbo
 
 `run_gate.py`'s *additional* validation, which is stricter than the task's verifier, still fails on two drifts that predate the rename and are unrelated to it:
 
-1. **`read_file` argument drift.** The mock sends `{"absolute_path":…,"start_line":1,"line_count":1,…}`; the tool rejects it with ``unknown field `line_count`, expected one of `absolutePath`, `absolute_path`, `startLine`, `start_line`, `endLine`, `end_line`, …``. The scenario was written against a `line_count` parameter that the tool no longer has. Harbor's verifier tolerates the resulting tool error; `run_gate.py` does not. **Remaining requirement:** decide whether the scenario should send `end_line`, or whether `read_file` should accept `line_count` again, then update whichever side is wrong.
-2. **No sandbox inside the task container**, so both `bash` calls escalate to host approval and headless denies them — leaving `verify-result` as `user denied host execution`, and `run_gate.py`'s `"Bash did not confirm credential isolation"` unsatisfiable. Installing `bubblewrap` in the task image does **not** fix this and was reverted after testing: under Docker's default profile `bwrap` fails with `Creating new namespace failed: Operation not permitted`. **Remaining requirement:** a privileged or seccomp-relaxed task environment, or a deliberate decision that this scenario runs with host approval. That is a security-posture choice, not a rename fix.
+1. **`read_file` argument drift — fixed 2026-09-10.** The mock sent `"line_count":1`; `ReadFileArgs` has no such field and is `deny_unknown_fields`, so the call was rejected with ``unknown field `line_count`, expected … `endLine`, `end_line` …``. The schema's `end_line` is one-based and inclusive, so `start_line:1, line_count:1` is `start_line:1, end_line:1`; both the server and the test fixture that mirrors it now send that. The call returns `status=ok` with `1: deterministic mock input` and the metadata footer.
+
+   `run_gate.py` gained the assertion that was missing and that let this drift reach a reward-1.0 run: it now requires **every** tool result to be `status == "ok"`, naming any that are not, and requires the `read-input` result to contain the file's content. The pre-existing checks only compared *sets of tool names*, which a tool that ran and failed satisfies.
+
+2. **No sandbox inside the task container.** Both `bash` calls escalate to host approval and headless denies them, so `verify-result` never runs. This is the only remaining blocker. See the proposal below.
 
 Both are consequences of the engine growing a sandbox backend and changing a tool schema while this gate could not be run — it could not build at all until the Dockerfile fixes above.
 
+#### Proposed sandbox configuration — awaiting approval, not applied
+
+The namespace error alone did not establish what is required, so each control was tested separately against a throwaway `ubuntu:24.04` + `bubblewrap` image running `bwrap --ro-bind / / --dev /dev --die-with-parent`:
+
+| Configuration | Result |
+|---|---|
+| Docker defaults | `Creating new namespace failed: Operation not permitted` |
+| `--security-opt seccomp=unconfined` alone | `Creating new namespace failed` |
+| `--security-opt apparmor=unconfined` alone | `Creating new namespace failed` |
+| `--cap-add SYS_ADMIN` alone | gets further — fails at `pivot_root: Operation not permitted` |
+| **`--cap-add SYS_ADMIN` + default seccomp profile with `pivot_root` allowed** | **works** |
+| `--cap-add SYS_ADMIN` + `seccomp=unconfined` | works |
+| `--privileged` | works |
+
+Docker's seccomp documentation explains the split exactly: `clone` and `unshare` "Deny cloning new namespaces. Also gated by `CAP_SYS_ADMIN` … except `CLONE_NEWUSER`", while `pivot_root` is denied outright as a "privileged operation" with no capability carve-out. That is why the capability alone advances the failure from namespace creation to `pivot_root`, and why relaxing seccomp alone changes nothing. The kernel is not the obstacle: `/proc/sys/user/max_user_namespaces` is 31735 and this LinuxKit 6.12 kernel has no `unprivileged_userns_clone` knob.
+
+**Minimum change, for approval:**
+
+```
+--cap-add SYS_ADMIN
+--security-opt seccomp=<docker default profile + {"names":["pivot_root"],"action":"SCMP_ACT_ALLOW"}>
+```
+
+**Security impact.** `CAP_SYS_ADMIN` is the broadest capability Linux has — mount, `setns`, and much else — so a compromised task container gains substantially more than the default. Allowing `pivot_root` on top of the default profile is comparatively narrow. This is still materially less than `--privileged`, which additionally grants every other capability, exposes host devices, and disables AppArmor and the seccomp profile wholesale. Note the exposure is bounded by what the container already is: a disposable, network-restricted task environment holding a mock credential, not a production host.
+
+**Alternatives, in order of decreasing confinement:**
+
+1. **Configure an external sandbox runner** for the task instead of relying on bubblewrap. The engine prefers a configured runner over any built-in (`SandboxBackend::External` wins outright), so a runner that is a no-op inside an already-isolated container would let the scenario run with no capability changes at all. This is the narrowest option and the one I would investigate first.
+2. The `--cap-add SYS_ADMIN` + targeted-seccomp pair above.
+3. Run the scenario with `--yolo` so host execution is auto-approved. **Not recommended:** it makes `bash` run unconfined, so the run would no longer demonstrate the confinement the credential check exists to prove.
+4. Accept that this scenario cannot verify credential isolation in-container, and cover it only by the macOS Seatbelt tests in `pluto-engine`. This loses the Linux side entirely, which is the platform that ships.
+
+**The strict credential check is preserved and strengthened either way.** `run_gate.py` now requires *both* halves of the scripted verification command in the same run: `result-ok`, proving the sandboxed Bash could read the workspace file the scenario wrote, and `credential-unavailable`, proving `MOCK_OPENAI_API_KEY` was absent from its environment. The control matters — `credential-unavailable` on its own is equally satisfied by a Bash that never ran, which is precisely the state the gate is in today.
+
+#### Reward is not gate success
+
+Worth separating, because they have disagreed at every step: Harbor's verifier awarded `reward = 1.0` on runs where two tool calls **errored** — the `line_count` rejection, and both denied `bash` calls. The task's own `test.sh` checks the workspace end state, which the `write_file`/`edit_file` chain reaches regardless. Only the strict gate inspects the event log for what actually happened. Treat `reward = 1.0` as "the files ended up right", not "the agent did the work".
+
 What the run does prove: the renamed binary builds for musl, installs into the container, launches under Harbor, completes the scripted tool loop, emits `pluto.events/v2` records carrying `pluto_version` into `agent/pluto-events.jsonl`, keeps state in `agent/state/pluto.db`, and satisfies the task verifier.
 
-**Still pending.** Phase F closes when these are struck off:
+**Still pending — Phase F is not complete.** It closes only when these pass, or when the user approves a scoped exception in writing:
 
-- [ ] The mock-model Harbor gate, blocked on the `REQUIRED_TOOLS` decision above.
-- [ ] The published-release Harbor gate, which needs a real immutable artifact and hash. Nothing has been released, and nothing should be published to satisfy a local gate.
-- [ ] Linux packaging. Only the macOS ARM64 half of `release.yml` was executed; the `x86_64-unknown-linux-musl` half was exercised only indirectly, through the Harbor container build.
+- [ ] **The strict mock-model gate.** One blocker remains: both `bash` calls are denied because the task container has no usable sandbox. Awaiting a decision on the proposed configuration above. Everything else in the gate now passes — the registry contract, the `read_file` call, all six turns, the token accounting.
+- [ ] **The published-release Harbor gate**, which needs a real immutable artifact and hash. Nothing has been released, and nothing should be published to satisfy a local gate.
+- [ ] **Linux packaging.** Only the macOS ARM64 half of `release.yml` was executed end to end; the `x86_64-unknown-linux-musl` half was exercised only indirectly, through the Harbor container build.
 
 ### Phase F — original scope
 
@@ -323,28 +364,30 @@ Preconditions, all of them:
 
 **Ancestry divergence badly overstates the real work.** "Ahead of master" counts every commit not reachable from master, including ones already applied to master under a different SHA. `git cherry` separates them:
 
-| Branch | Ahead | Genuinely unique | Patch-equivalent | Verdict |
-|---|---|---|---|---|
-| `backup/pre-msg-rewrite` | 349 | **0** | 322 | Superseded |
-| `feat/model_persistence` | 330 | **0** | 304 | Superseded |
-| `fix/context_run_cost` | 262 | **0** | 240 | Superseded |
-| `feat/slash_new` | 188 | **0** | 175 | Superseded |
-| `feat/acp_agents` | 292 | 20 | 248 | Unique work |
-| `feat/themes_revamp` | 277 | 5 | 248 | Competing design |
-| `review_overall` | 31 | 31 | 0 | Unique work |
-| `feat/header_redesign` | 8 | 8 | 0 | This work |
+| Branch | Ahead | Unique non-merge | Patch-equivalent | Merge commits | Unaccounted |
+|---|---|---|---|---|---|
+| `backup/pre-msg-rewrite` | 349 | 0 | 322 | 27 | 0 |
+| `feat/model_persistence` | 330 | 0 | 304 | 26 | 0 |
+| `fix/context_run_cost` | 262 | 0 | 240 | 22 | 0 |
+| `feat/slash_new` | 188 | 0 | 175 | 13 | 0 |
+| `feat/acp_agents` | 292 | 20 | 248 | 24 | 0 |
+| `feat/themes_revamp` | 277 | 5 | 248 | 24 | 0 |
+| `review_overall` | 31 | 31 | 0 | 0 | 0 |
+| `feat/header_redesign` | 8 | 8 | 0 | 0 | 0 |
 
-Four of the seven branches that looked like 1,129 commits of stranded work contain **nothing** that is not already in master. Their divergence is entirely rebase noise — every commit is patch-equivalent to one master already has.
+**What `git cherry` does not count.** It compares patch-ids of **non-merge commits only**, so every merge commit is invisible to both columns. The `Merge commits` column closes that gap — `ahead = unique + patch-equivalent + merges` exactly, for every branch — but it does not make those merges empty. A merge commit can carry a conflict resolution that exists in no other commit, and that resolution is real work that a patch-id comparison will never surface. So a zero in the unique column means *"no unique non-merge patch"*, not *"nothing here"*. Four branches carry 13–27 merges each that no one has read.
 
-| Branch | What it actually contributes | Recommendation |
+| Branch | What it appears to contribute | Recommendation |
 |---|---|---|
-| `backup/pre-msg-rewrite` | Nothing unique. Duplicated again by `refs/original/…/fix/edit_tool`. | **Drop**, once the mirror backup exists |
-| `feat/model_persistence` | Nothing unique | **Drop** (its worktree holds uncommitted work — see below) |
-| `fix/context_run_cost` | Nothing unique | **Drop** |
-| `feat/slash_new` | Nothing unique | **Drop** (its worktree holds 16 unstaged files) |
-| `feat/acp_agents` | 20 unique commits: an external-agent ACP client driver (`visor-acp-client`), activity-rail routing for external tools, agent-published usage/modes/commands, agent-owned model selection with a real-terminal gate. A coherent feature, not scraps. | **Merge or preserve deliberately.** This is the only branch with substantial unique product work |
+| `backup/pre-msg-rewrite` | No unique non-merge patch; 27 merges unreviewed. Duplicated again by `refs/original/…/fix/edit_tool`. | Committed patches appear superseded; **pending merge-commit and dirty-worktree review** |
+| `feat/model_persistence` | No unique non-merge patch; 26 merges unreviewed. Its worktree holds uncommitted work. | Committed patches appear superseded; **pending merge-commit and dirty-worktree review** |
+| `fix/context_run_cost` | No unique non-merge patch; 22 merges unreviewed. No worktree. | Committed patches appear superseded; **pending merge-commit review** |
+| `feat/slash_new` | No unique non-merge patch; 13 merges unreviewed. Its worktree holds 16 unstaged files. | Committed patches appear superseded; **pending merge-commit and dirty-worktree review** |
+| `feat/acp_agents` | 20 unique commits: an external-agent ACP client driver, activity-rail routing for external tools, agent-published usage/modes/commands, agent-owned model selection with a real-terminal gate. A coherent feature. | **Merge or preserve deliberately** — the only branch with substantial unique product work |
 | `feat/themes_revamp` | 5 unique commits that *replace* the theme system — see below | **Investigate; do not merge blind** |
-| `review_overall` | 31 unique commits, tip is `build(xtask): run pluto-cli's cheap …`, dated today | **Investigate** — recent and entirely unique |
+| `review_overall` | 31 unique commits, no merges, tip `build(xtask): run pluto-cli's cheap …` dated today | **Investigate** — recent and entirely unique |
+
+Nothing here is a recommendation to delete a ref. No branch should be dropped until its merge commits have been read and any dirty worktree on it has been backed up.
 
 **`feat/themes_revamp` is not a parallel Ember; it is a different theme architecture.** Its `feat(theme): replace eight bundled palettes with three modes and eleven roles` deletes every `themes/*.json`, deletes both studios, and rewrites `scripts/theme_contrast.py`; `Add ember` then adds `EmberDark`/`Ember` as Rust enum variants under an elevation model, with values (`#1E1E2E`, `#1A190B`) that are not Ember's published palette. Phase D shipped the opposite: Ember as two nine-role JSON assets in the existing catalog, values verified against upstream, contrast-checked, with the studios kept because `pluto-tui`'s tests read them. The two cannot both be true. Merging this branch would delete files the current test suite depends on. It needs a design decision, not a merge.
 
@@ -357,7 +400,26 @@ Four of the seven branches that looked like 1,129 commits of stranded work conta
 | Invalid `--theme-file` | falls back | error with context |
 | Which selection degrades | all of them | only the default |
 
-Master also adds five lines in `event_loop.rs` to display that warning and a 41-line tmux test asserting the graceful path — a test that would fail against this branch's error behaviour. A textual conflict is certain (the return type differs), and the resolution is a product decision: *should a theme name the user typed wrongly be an error, or a warning?* My recommendation is to take master's structure — graceful fallback plus a visible warning is the better behaviour and it has a terminal test — and re-apply this branch's correction on top, namely keying "is this the default?" off `ThemeConfig::default_name()` rather than the hardcoded `"dark"`/`"kanagawa-wave"` alias, which no longer names the default. Note the fallback is now nearly unreachable anyway: since Phase D the catalog is compiled in, so `ember-dark` resolves without touching the filesystem.
+Master also adds five lines in `event_loop.rs` to display that warning and a 41-line tmux test asserting the graceful path.
+
+**Behaviour, case by case — the two implementations agree on only one of three:**
+
+| Startup condition | master `ac588232f` | this branch |
+|---|---|---|
+| `[theme] name = "nope"` — a configured name that does not resolve | Warns, falls back to `kanagawa-wave`, shows `⚠ …; using kanagawa-wave.` Session starts. | **Typed error**, `configured theme name is unavailable`. Session does not start. |
+| `--theme-file /nope.json` — an explicit file that does not load | Warns, falls back the same way. Session starts. | **Typed error** with context, `failed to load theme file …`. Session does not start. |
+| The default theme is unavailable (catalog empty) | Warns, falls back to `kanagawa-wave`; if that also fails, hard-coded `Theme::dark()` | Same |
+
+**Recommended policy: master's.** A theme is cosmetic, and refusing to start over one is disproportionate to the harm — especially for `[theme] name`, which a user may have typed months ago and forgotten. AGENTS.md's rule is that a fallback must never be *silent*, not that it must be fatal, and master's visible `⚠` banner plus the `tracing::warn!` satisfies it. It is also the newer, deliberate change and it already carries a real-terminal test. The failure is close to unreachable now in any case: since Phase D the catalog is compiled in, so `ember-dark` resolves without touching the filesystem.
+
+Two things must carry over from this branch when the conflict is resolved:
+
+1. "Is this the default?" must key off `ThemeConfig::default_name()`, not the hardcoded `"dark"` / `"kanagawa-wave"` alias, which no longer names the default.
+2. The fallback target should be reconsidered: falling back to `kanagawa-wave` when `ember-dark` is what failed is reasonable *because it is a different theme*, but that is now a deliberate choice rather than "fall back to the default".
+
+**Tests each choice requires.** Taking master's policy: keep its tmux test; update `the_default_theme_uses_the_hard_coded_startup_fallback_without_bundled_assets` for the 3-tuple signature; **delete** this branch's assertion that an explicitly configured unknown theme is an error, and add one that it warns and starts; keep `the_shipped_catalog_resolves_the_default_to_ember_dark`. Taking this branch's policy instead: master's tmux test must be deleted or inverted, and a test is needed that a bad `--theme-file` aborts before the terminal is set up — which is the failure mode `runtime/onboarding.rs` documents as the worst one, since the form that fixes the problem cannot be reached from the failure that requires it.
+
+**This decision is pending and is not resolved here.** Merging master into this branch will conflict on the return type; do not let a conflict resolution pick a policy by accident.
 
 #### Dirty worktrees, and how their content survives Phase G
 
@@ -390,7 +452,16 @@ git -C "$wt" apply "$dest/unstaged.patch"
 tar -C "$wt" -xzf "$dest/untracked.tar.gz"
 ```
 
-The three stash entries need the same treatment or an explicit decision to drop them: they are commits like any other, so they are either included in the rewrite or left dangling. Note the leaked-keys memory records that a previous backup at `~/dev/visor-history-rewrite/preserved/` is the only copy of three stashes and some dropped work — do not conflate those with these.
+#### `refs/stash` and `refs/original` — preserve until understood
+
+Both are **preserved, not dropped**, and neither has been inspected beyond its subject line.
+
+- `refs/stash` holds three entries dated 2026-08-15/17/18, subjects referring to a multiline-paste fix, effort-command WIP, and a `/resume` overlay. The stack is repository-wide and other sessions can push or pop it.
+- `refs/original/refs/heads/fix/edit_tool` is 479 commits, a backup namespace left by the 2026-08-15 rewrite; its tip matches `backup/pre-msg-rewrite`.
+
+Neither is safe to drop on the strength of a subject line: a stash can be the only copy of work, and the leaked-keys note records that `~/dev/visor-history-rewrite/preserved/` is the only copy of three stashes and five dropped commits — which may or may not be these. **Remaining requirement:** read each entry's diff and decide, then record the decision here before Phase G runs.
+
+One constraint on that reading. The leaked-keys note records that `.env` blobs with live, still-unrotated provider keys existed in history before the 2026-08-15 purge. When reviewing old refs, inspect *paths and stats* — `git show --stat`, `git diff --name-only` — and do not print blob contents of anything resembling `.env`, `credentials.toml`, or a key-bearing file. The keys are unrotated, so echoing one into a terminal or a log re-exposes it.
 
 #### The preserve list — read this before writing any substitution
 

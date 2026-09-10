@@ -28,6 +28,9 @@ OVERLAY = ROOT / "docker-compose.yaml"
 CREDENTIAL_NAME = "MOCK_OPENAI_API_KEY"
 CREDENTIAL = "mock-integration-secret"
 BASE_URL = "http://mock-openai:8080/v1/chat/completions"
+# The single line the task image writes to /app/input.txt, which the scenario's
+# first read_file call asks for by range.
+EXPECTED_READ_CONTENT = "deterministic mock input"
 EXPECTED_PROMPT_TOKENS = sum(item[0] for item in USAGE_BY_TURN)
 EXPECTED_COMPLETION_TOKENS = sum(item[1] for item in USAGE_BY_TURN)
 
@@ -294,6 +297,25 @@ def validate_output(output: Path) -> None:
         raise RuntimeError("tool-start set does not match the scenario")
     if {item.get("name") for item in tool_results} != expected_tools:
         raise RuntimeError("tool-result set does not match the scenario")
+    # The name sets above are satisfied by a tool that ran and *failed*, which
+    # is how a stale `line_count` argument reached a reward-1.0 run unnoticed.
+    failed = [
+        f"{item.get('id')}({item.get('name')}): {str(item.get('output'))[:120]}"
+        for item in tool_results
+        if item.get("status") != "ok"
+    ]
+    if failed:
+        raise RuntimeError("tool calls did not succeed: " + "; ".join(failed))
+    read_result = next(
+        (item for item in tool_results if item.get("id") == "read-input"), None
+    )
+    if read_result is None or EXPECTED_READ_CONTENT not in str(
+        read_result.get("output")
+    ):
+        raise RuntimeError(
+            f"read_file did not return {EXPECTED_READ_CONTENT!r}: "
+            f"{str(read_result and read_result.get('output'))[:200]}"
+        )
     initial_starts = [
         item for item in starts if item.get("id") in {"read-input", "list-app"}
     ]
@@ -310,8 +332,17 @@ def validate_output(output: Path) -> None:
     bash_result = next(
         item for item in bash_results if item.get("id") == "verify-result"
     )
-    if "credential-unavailable" not in str(bash_result.get("output")):
-        raise RuntimeError("Bash did not confirm credential isolation")
+    # Both halves, from the one command, in the same run. "credential-unavailable"
+    # alone is satisfied by a Bash that never reached the workspace at all —
+    # a denied call, a broken sandbox, an empty environment. `result-ok` is the
+    # control that proves the command really ran and could read what it should.
+    verify_output = str(bash_result.get("output"))
+    for token, claim in (
+        ("result-ok", "Bash could not read the workspace file it wrote"),
+        ("credential-unavailable", "Bash did not confirm credential isolation"),
+    ):
+        if token not in verify_output:
+            raise RuntimeError(f"{claim} (missing {token!r} in: {verify_output[:160]})")
     if FINAL_TEXT not in "".join(
         str(item.get("content", ""))
         for item in events
